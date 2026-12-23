@@ -22,7 +22,6 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -38,9 +37,9 @@ if TYPE_CHECKING:
 
 MatchedStageName = Literal["a0", "b", "a1"]
 _TEMPORAL_KEYS = frozenset({"temporal_conditioning"})
-_MATCHED_PLAN_KEYS = frozenset({"mode", "units_per_update", "a0", "b", "a1"})
+_MATCHED_PLAN_KEYS = frozenset({"mode", "units_per_update", "weight_average", "a0", "b", "a1"})
 # Every stage authors its own memory batch: an execution setting outside identity that changes only floating-point rounding.
-_MATCHED_A0_KEYS = frozenset({"budget_epochs", "sampling", "memory_batch"})
+_MATCHED_A0_KEYS = frozenset({"budget_epochs", "sampling", "memory_batch", "start_state_noise"})
 _MATCHED_B_KEYS = frozenset({"sampling", "curriculum", "lr_scale", "memory_batch"})
 _MATCHED_A1_KEYS = frozenset({"lr_scale", "memory_batch"})
 _MATCHED_INITIALIZATION = "a0_best_full_common_fresh_controller"
@@ -89,11 +88,6 @@ def _validate_exact_keys(value: Mapping[str, Any], expected: frozenset[str], *, 
         raise loader.ConfigError(message)
 
 
-def _positive_finite(value: object) -> bool:
-    """Return whether one authored value is a positive finite real number."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value)) and value > 0
-
-
 def stage_a_only_experiment(raw: Mapping[str, Any], *, budget_epochs: int) -> dict[str, Any]:
     """
     Return the authored stage-A-only A0 of a matched plan, trained for another epoch budget.
@@ -108,8 +102,8 @@ def stage_a_only_experiment(raw: Mapping[str, Any], *, budget_epochs: int) -> di
     Returns
     -------
     dict[str, Any]
-        Independent experiment with the plan's shared sections, k, A0's memory batch and A0
-        sampling, and a ``stage_a_only`` schedule over ``budget_epochs``; B and A1 are dropped.
+        Independent experiment with the plan's shared sections, k, weight average, A0's memory batch, start-state
+        noise and sampling, and a ``stage_a_only`` schedule over ``budget_epochs``; B and A1 are dropped.
 
     Raises
     ------
@@ -140,6 +134,8 @@ def stage_a_only_experiment(raw: Mapping[str, Any], *, budget_epochs: int) -> di
         "stage_schedule": {"mode": "stage_a_only", "budget_unit": "units", "budget_epochs": budget_epochs},
         "units_per_update": training["units_per_update"],
         "memory_batch": a0["memory_batch"],
+        "weight_average": training["weight_average"],
+        "start_state_noise": a0["start_state_noise"],
     }
     return authored
 
@@ -178,8 +174,8 @@ def resolve_matched_a1_b_plan(
     Notes
     -----
     A1 is A0's teacher-forced protocol continued from A0's selected checkpoint, so its
-    sampling is taken from ``a0``; ``units_per_update`` is authored once and shared by all
-    three stages, the memory batch once per stage; only A1's learning-rate scale and memory
+    sampling is taken from ``a0``, its start-state noise is not; ``units_per_update`` and
+    ``weight_average`` are authored once and shared by all three stages, the memory batch once per stage; only A1's learning-rate scale and memory
     batch are authored. Only B has a curriculum: teacher forcing draws no rollout horizon.
     A0 trains for ``budget_epochs`` K of the full Train set, B for K x N supervised
     transitions (N the full Train set's), A1 for B's committed transitions from its receipt;
@@ -205,7 +201,7 @@ def resolve_matched_a1_b_plan(
         msg = "training.a0.budget_epochs must be a positive integer."
         raise loader.ConfigError(msg)
     for name, stage in (("b", b), ("a1", a1_authored)):
-        if not _positive_finite(stage["lr_scale"]):
+        if not loader.is_positive_finite(stage["lr_scale"]):
             msg = f"training.{name}.lr_scale must be a positive finite continuation learning-rate factor."
             raise loader.ConfigError(msg)
     stages = {"a0": dict(a0), "b": b, "a1": {"sampling": a0["sampling"], "memory_batch": a1_authored["memory_batch"]}}
@@ -225,6 +221,8 @@ def resolve_matched_a1_b_plan(
             # One k serves every stage, each counting it in its own unit; the memory batch is the stage's own.
             "units_per_update": training["units_per_update"],
             "memory_batch": stage["memory_batch"],
+            "weight_average": training["weight_average"],
+            **({"start_state_noise": stage["start_state_noise"]} if name == "a0" else {}),
             **({"curriculum": copy.deepcopy(stage["curriculum"])} if name == "b" else {}),
             "teacher_handoff": None if name == "a0" else {"source_run_name": a0_name},
             protocol_key: {

@@ -1,5 +1,5 @@
 # Role: steady_flow Optuna study; its experiment section states only what differs from base.yaml and the U-NO defaults. Edit: freely.
-# Supervised U-NO search: 30 trials of half the 600-epoch budget on validation; copy the selected values into experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-0p000532.yaml (renamed with the selected learning rate, `lr`) and the pi-uno_search study.
+# Supervised U-NO search: 30 trials of half the 600-epoch budget on validation; copy the selected values into experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-5p3em4.yaml (renamed with the selected learning rate, `lr`, which best_config.yaml rounds to two significant digits) and the pi-uno_search study.
 
 study:
   n_trials: 30  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
@@ -38,7 +38,7 @@ experiment:
       n_layers: 7  # Search base value: number of U-NO layers; uno_scalings stays unset so each depth uses its default scaling schedule.
       mode_ratio: 0.4951318201313778  # Search base value: fraction controlling the intermediate Fourier-mode allocation.
   optimizer:
-    lr: 5.319714363424885e-4  # Search base value: initial learning rate.
+    lr: 5.3e-4  # Search base value: initial learning rate.
   tracking:
     wandb:
       workflow: optuna_trial  # Workflow label attached to tracking metadata.

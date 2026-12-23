@@ -4,7 +4,8 @@ Responsibilities:
   - Resolve the Train or validation membership of a Dataset from its manifest partition
   - Materialize steady-flow Dataset cases as task-ordered physical tensors
   - Rebuild exact float64 Cartesian coordinates from float32 Dataset grids
-  - Read transient Dataset trajectories through the canonical HDF5 runtime
+  - Read transient stored cases (regular states on the stored clock and the inlet schedule)
+    through the canonical HDF5 runtime, independent of any model step
   - Read COMSOL global balance series and case constants from admitted sources
   - Merge maintained learning configurations over the task defaults for read-only inspection
 
@@ -162,14 +163,16 @@ class TransientReferenceCase:
     membership : {"train", "validation"}
         Dataset partition role of the case.
     time_hours : numpy.ndarray
-        Regular stored-state times ``[T]`` in h.
+        Regular stored-state times ``[T]`` in h on the Dataset's stored clock.
+    stored_interval_h : float
+        The Dataset's stored interval in h; model steps are whole multiples of it.
     states : dict[str, numpy.ndarray]
         ``T``, ``phi``, ``w_surf``, and ``w_int`` as float32 ``[T, y, x]``.
     static : dict[str, numpy.ndarray]
         ``x``, ``y``, ``u``, ``v``, ``p``, ``eps_bed``, and ``rho_bu_dry`` as
         float64 ``[y, x]`` fields.
-    boundary : dict[str, numpy.ndarray]
-        Per-transition inlet conditioning ``[T-1]`` keyed by Dataset name.
+    inlet_schedule : domain.time_axis.PiecewiseLinearSchedule
+        The case's stored inlet schedule with value columns ``T_in_bc`` and ``omega_in_bc``.
     scalars : dict[str, float]
         Case-level material scalars of the Dataset contract.
     global_series : dict[str, numpy.ndarray]
@@ -187,9 +190,10 @@ class TransientReferenceCase:
     material_family: str
     membership: Membership
     time_hours: np.ndarray
+    stored_interval_h: float
     states: dict[str, np.ndarray]
     static: dict[str, np.ndarray]
-    boundary: dict[str, np.ndarray]
+    inlet_schedule: domain.time_axis.PiecewiseLinearSchedule
     scalars: dict[str, float]
     global_series: dict[str, np.ndarray]
     constants: dict[str, float]
@@ -515,7 +519,6 @@ def iter_transient_reference_cases(
     step = contract.TRANSIENT_STEP_CONTRACT
     state_names = tuple(field.name for field in step.dynamic_state)
     static_names = tuple(field.name for field in step.static_spatial_conditioning)
-    boundary_names = tuple(field.name for field in step.step_boundary_conditioning)
     scalar_names = tuple(field.name for field in step.scalar_conditioning)
     binding = dataset.manifest_binding
     try:
@@ -526,7 +529,7 @@ def iter_transient_reference_cases(
         source_paths = [(dataset.source_root / str(case["source_relative_path"])).resolve() for case in selected]
         admitted_stats = [_file_stat(path) for path in source_paths]
         for case, source_path, admitted_stat in zip(selected, source_paths, admitted_stats, strict=True):
-            arrays = dataset.read_case_arrays(str(case["package_case_id"]))
+            stored = dataset.read_stored_case(str(case["package_case_id"]))
             global_series, constants = _read_source_balances(
                 source_path, expected_sha256=str(case["source_hdf5_sha256"]), admitted_stat=admitted_stat
             )
@@ -535,14 +538,15 @@ def iter_transient_reference_cases(
                 case_id=str(case["package_case_id"]),
                 material_family=str(case["material_family"]),
                 membership=membership,
-                time_hours=np.asarray(arrays.time, dtype=np.float64),
-                states={name: arrays.states[:, index] for index, name in enumerate(state_names)},
-                static={name: np.asarray(arrays.static[index], dtype=np.float64) for index, name in enumerate(static_names)},
-                boundary={name: np.asarray(arrays.boundary[:, index], dtype=np.float64) for index, name in enumerate(boundary_names)},
-                scalars={name: float(arrays.scalars[index]) for index, name in enumerate(scalar_names)},
+                time_hours=stored.state_time,
+                stored_interval_h=stored.stored_interval_h,
+                states={name: stored.states[:, index] for index, name in enumerate(state_names)},
+                static={name: np.asarray(stored.static[index], dtype=np.float64) for index, name in enumerate(static_names)},
+                inlet_schedule=stored.schedule,
+                scalars={name: float(stored.scalars[index]) for index, name in enumerate(scalar_names)},
                 global_series=global_series,
                 constants=constants,
-                exact_stop_time=arrays.exact_stop_time,
+                exact_stop_time=stored.exact_stop_time,
             )
     finally:
         dataset.close()

@@ -9,8 +9,8 @@ Responsibilities:
     CDFs in a band above them or one flux-balance profile in a band right of them on the maps' y range; a comparison's title
     names the one dataset whose models are the columns
   - Draw flux-balance profiles as thin lines with about ten markers each (a dotted role thinner, with half as many between the
-    others'), their key placed by the shared single-panel legend in a free corner, else with headroom from the profile's own value
-    axis, never from the maps' y range, and in more columns where one column would stand taller than the panel
+    others'), their key placed by the shared single-panel legend (free corner, headroom from the profile's own value axis, never
+    from the maps' y range, more columns)
   - Calculate pressure-drop mismatch from admitted pressure and boundary fields
   - Pair only scalar distributions and maps that represent the same quantity
   - Present descriptive physical statistics in colored tables
@@ -39,8 +39,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
 
 from src.analysis.evaluation import evaluation_dataframe as dataframe
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
@@ -57,21 +55,20 @@ from src.analysis.ui import analysis_ui_plot_layout as map_layout
 from src.analysis.ui import analysis_ui_tables as tables
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     import ipywidgets as widgets
     from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
     from matplotlib.layout_engine import ConstrainedLayoutEngine
 
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
     from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 
 _DEFAULT_CASE_LIMIT = 100
 _CDF_BAND_IN = 3.0  # height of the residual-CDF band above the maps
-_PROFILE_BAND_IN = 3.0  # least width of the flux-balance profile band right of the maps
-# The most of that band the padded key may take: the data, with Matplotlib's 5 % margin below them, keep (1 - 0.36) / 1.05 = 61 %
-# of a value axis widened for the key.
-_KEY_SHARE = 0.36
-_KEY_PAD_IN = 0.15  # beside and under the key's frame: Matplotlib's border pad (4.5 pt), the legend helper's clearance (3 pt) and a margin
+_PROFILE_BAND_IN = 3.0  # width of the flux-balance profile band right of the maps
 _DIMENSIONLESS = field_labels.display_unit("1")
 _HIDDEN_NOTE_GID = "cdf-values-not-shown"
 _RESIDUAL_COLORBAR_LABEL = rf"mean $\sqrt{{R_x^2+R_y^2}}$ [{_DIMENSIONLESS}]"  # R_x, R_y are already scaled by the pressure gradient
@@ -145,11 +142,16 @@ def _finish(
     count_headings: Mapping[str, str],
     *,
     points: bool = False,
+    drawn: Collection[str] | None = None,
     note: str | None = None,
 ) -> None:
-    """Write the dataset header of every row, the legend naming the models (and differing roles of lines) and the title with its ``note``."""
+    """
+    Write the dataset header of every row, the legend naming the models (and differing roles of lines) and the title with its ``note``.
+
+    ``drawn`` names the series that draw a point, whose markers alone key a model (``layout.add_series_legend``; ``None``: all).
+    """
     figure_layout.set_row_headers(figure, axes, [count_headings[dataset] or dataset for dataset in groups])
-    layout.add_series_legend(figure, axes, datasets, groups, styles, points=points, name_roles=not points)  # a row header names its role
+    layout.add_series_legend(figure, axes, datasets, groups, styles, points=points, drawn=drawn, name_roles=not points)  # a row header names its role
     figure_layout.set_figure_title(figure, axes, title, note=layout.series_note(styles, note))
 
 
@@ -159,60 +161,6 @@ def _row_heading(labels: Iterable[tuple[str, str]]) -> str:
     if len({model for _dataset, model in pairs}) == 1:
         return "Dataset"
     return "Model" if len({dataset for dataset, _model in pairs}) == 1 else "Model · dataset"
-
-
-def _key_size_in(entries: Sequence[tuple[str, visual_semantics.SeriesStyle]], panel_in: float) -> tuple[int, float, float]:
-    """
-    Return the columns of a key naming the (label, style) ``entries`` of profile lines, as the shared legend draws it, and its padded size.
-
-    The size is the width and height in inches with ``_KEY_PAD_IN``; the key takes one more column while it would stand taller than a
-    panel ``panel_in`` high, at most one per entry.
-    """
-    probe = Figure()
-    axis = probe.add_subplot()
-    handles = [Line2D([], [], color=style.color, linestyle=style.linestyle, marker=style.marker, linewidth=_PROFILE_WIDTH) for _, style in entries]
-    columns = 0
-    while True:
-        columns += 1
-        legend = axis.legend(handles, [label for label, _ in entries], fontsize=figure_layout.TICK_PT, ncols=columns)  # laid out once, so anew
-        probe.draw_without_rendering()
-        box = legend.get_window_extent()
-        width, height = box.width / probe.dpi + _KEY_PAD_IN, box.height / probe.dpi + _KEY_PAD_IN
-        if height <= panel_in or columns >= len(entries):
-            return columns, width, height
-
-
-def _clear_profile_key(axis: Axes, key: tuple[float, float], *, widen: bool) -> None:
-    """
-    Widen the profile panel's log value axis on its high side until a key of ``key`` (padded width, height as panel shares) clears the right.
-
-    Unless ``widen`` is set, a free corner comes first: within the band of rows a corner's key spans, a profile reaches farthest at a
-    vertex there or where it crosses the band's edge, as a line is straight between rows. The widening puts the finite data maximum at
-    ``1 - key[0]`` of the axis and its minimum a 5 % margin above the low end, both from the finite data, never from the autoscaled
-    limits, so the data's own extrema fill at least 60 % of it (``_KEY_SHARE``) whatever the margins; a flat profile spans one decade.
-    """
-    low, high = np.log10(axis.get_xlim())
-    bottom, top = axis.get_ylim()
-    profiles = []
-    for line in axis.lines:
-        x, y = (np.asarray(values, dtype=float) for values in line.get_data())
-        kept = np.isfinite(x) & (x > 0.0) & np.isfinite(y)
-        order = np.argsort(y[kept])
-        if order.size:
-            profiles.append((((np.log10(x[kept]) - low) / (high - low))[order], ((y[kept] - bottom) / (top - bottom))[order]))
-    if not profiles:
-        return
-    width, height = key
-    for lower, upper in ((0.0, height), (1.0 - height, 1.0)):
-        reach = np.concatenate([np.append(x[(y >= lower) & (y <= upper)], np.interp((lower, upper), y, x)) for x, y in profiles])
-        if not widen and (reach.max() < 1.0 - width or reach.min() > width):
-            return
-    # The limits come from the finite data extrema, never the autoscaled ones: a 5 % margin below them, the key's share above.
-    first, last = (low + (high - low) * edge for edge in (min(float(x.min()) for x, _y in profiles), max(float(x.max()) for x, _y in profiles)))
-    if last <= first:  # a flat profile spans one decade around its value
-        first, last = first - 0.5, last + 0.5
-    left = first - 0.05 * (last - first)
-    axis.set_xlim(10.0**left, 10.0 ** (left + (last - left) / (1.0 - width)))
 
 
 def _plot_profile(axis: Axes, summary: sessions.FullEvaluationSummary, style: visual_semantics.SeriesStyle, label: str | None = None) -> None:
@@ -237,9 +185,9 @@ def _plot_profile(axis: Axes, summary: sessions.FullEvaluationSummary, style: vi
     )
 
 
-def build_physical_consistency_summary_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+def build_physical_consistency_summary_table(datasets: Mapping[str, SteadyTable], *, session: EvaluationSession | None = None) -> pd.DataFrame:
     """Build current named residual statistics without a composite score."""
-    dataframe.validate_comparison(datasets, require_physics=True)
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
     statistics = (
         ("median", np.median),
         ("mean", np.mean),
@@ -250,20 +198,22 @@ def build_physical_consistency_summary_table(datasets: Mapping[str, pd.DataFrame
     for label, frame in datasets.items():
         row: dict[str, Any] = {"Model": label}
         for metric in dataframe.STEADY_PHYSICS_METRICS:
-            values = _values(frame, metric, len(frame))
+            values = _values(frame.rows, metric, len(frame.rows))
             for statistic, reducer in statistics:
                 row[f"{metric} {statistic}"] = float(reducer(values)) if values.size else float("nan")
         rows.append(row)
     return pd.DataFrame(rows).set_index("Model")
 
 
-def plot_physical_consistency_summary_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def plot_physical_consistency_summary_table(*, datasets: Mapping[str, SteadyTable], session: EvaluationSession | None = None) -> widgets.VBox:
     """
     Return the summary table with display headings, each residual column shaded against its own values (lower is better).
 
     The row heading names what the rows of the displayed frames are; the builder keeps its raw ``<metric> <statistic>`` keys.
     """
-    summary = build_physical_consistency_summary_table(datasets).rename(columns=lambda key: display_labels.table_heading(f"{key} [1]"))
+    summary = build_physical_consistency_summary_table(datasets, session=session).rename(
+        columns=lambda key: display_labels.table_heading(f"{key} [1]")
+    )
     title, count_headings = layout.aggregate_title_context(
         "Physical consistency summary",
         layout.effective_case_counts(datasets),
@@ -278,11 +228,12 @@ def plot_flux_balance(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot the flux-balance distribution beside its mean per-row profile: a row per dataset, the models as lines."""
-    dataframe.validate_comparison(datasets, require_physics=True)
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {key: active_session.full_summary(frame, max_cases).require_residuals() for key, frame in datasets.items()}
     figure_title, count_headings = layout.dataset_title_context(
         "Mass conservation: cross-section flux balance", datasets, {key: summary.sample_count for key, summary in summaries.items()}
@@ -290,8 +241,8 @@ def plot_flux_balance(
     figure, axes = figure_layout.panel_figure(len(groups), 2)
     for (cdf_axis, profile_axis), models in zip(axes, groups.values(), strict=True):
         for model, key in models.items():
-            values = _values(datasets[key], "flux_balance_mse", max_cases)
-            _cdf(cdf_axis, values, styles[key], name=model, case_count=min(max_cases, len(datasets[key])))
+            values = _values(datasets[key].rows, "flux_balance_mse", max_cases)
+            _cdf(cdf_axis, values, styles[key], name=model, case_count=min(max_cases, len(datasets[key].rows)))
             _plot_profile(profile_axis, summaries[key], styles[key])
         cdf_axis.set_xlabel(f"{_RESIDUAL_LABELS['flux_balance_mse']} [{_DIMENSIONLESS}]")
         cdf_axis.set_ylabel("CDF")
@@ -308,13 +259,15 @@ def plot_flux_balance(
 
 def plot_brinkman_residual(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot momentum-residual distribution and its corresponding map."""
     return _metric_map_composite(
         datasets=datasets,
         max_cases=max_cases,
+        session=session,
         metric="momentum_residual_mse",
         attribute="momentum_mean",
         title="Darcy–Brinkman momentum residual",  # noqa: RUF001
@@ -323,12 +276,14 @@ def plot_brinkman_residual(
 
 
 def _pressure_drop_values(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int,
+    *,
+    session: EvaluationSession | None,
 ) -> dict[str, np.ndarray]:
     """Return the pressure-drop mismatch relative to the declared drop per admitted case; a non-positive declared drop fails."""
-    dataframe.validate_comparison(datasets, require_physics=True)
-    with sessions.scoped_session(datasets) as active_session:
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {id(frame): active_session.full_summary(frame, max_cases).require_pressure() for frame in datasets.values()}
     result = {}
     for label, frame in datasets.items():
@@ -346,12 +301,13 @@ def plot_pressure_consistency(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Place pressure-drop and boundary-condition CDFs in one honest view: a row per dataset, the models as lines."""
-    dataframe.validate_comparison(datasets, require_physics=True)
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    pressure_drop = _pressure_drop_values(datasets, max_cases)
-    pressure_boundary = {key: _values(frame, "pressure_boundary_mse", max_cases) for key, frame in datasets.items()}
+    pressure_drop = _pressure_drop_values(datasets, max_cases, session=session)
+    pressure_boundary = {key: _values(frame.rows, "pressure_boundary_mse", max_cases) for key, frame in datasets.items()}
     figure_title, count_headings = layout.dataset_title_context(
         "Pressure and boundary-condition consistency", datasets, layout.effective_case_counts(datasets, max_cases=max_cases)
     )
@@ -364,7 +320,7 @@ def plot_pressure_consistency(
         for column, values, axis_title, xlabel in specifications:
             axis = axes[row, column]
             for model, key in models.items():
-                _cdf(axis, values[key], styles[key], name=model, case_count=min(max_cases, len(datasets[key])))
+                _cdf(axis, values[key], styles[key], name=model, case_count=min(max_cases, len(datasets[key].rows)))
             figure_layout.set_log_scale(axis, "x")
             axis.set_xlabel(xlabel)
             figure_layout.set_panel_title(axis, axis_title)
@@ -435,22 +391,23 @@ def _residual_maps(
 
 def _metric_map_composite(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int,
     metric: str,
     attribute: str,
     title: str,
     colorbar_label: str,
+    session: EvaluationSession | None,
 ) -> Figure:
     """Compose the scalar-residual CDFs in a band above one row of matching maps, a column per dataset."""
-    dataframe.validate_comparison(datasets, require_physics=True)
-    with sessions.scoped_session(datasets) as active_session:
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {label: active_session.full_summary(frame, max_cases).require_residuals() for label, frame in datasets.items()}
     figure_title, count_headings = layout.aggregate_title_context(
         f"{title}: distribution and map{layout.dataset_suffix(datasets)}",
         {label: summary.sample_count for label, summary in summaries.items()},
         models=datasets.title_labels.values() if isinstance(datasets, dataset_cuts.DisplayFrames) else (),
-        eligible={label: len(frame) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
+        eligible={label: len(frame.rows) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
     )
     headings = {label: count_headings[label] or label for label in datasets}
     figure, geometry = _residual_maps(
@@ -465,7 +422,14 @@ def _metric_map_composite(
     styles = series.series_styles(datasets)
     line_axis = figure.add_axes(map_layout.band_rect(geometry, "above"))
     for label, frame in datasets.items():
-        _cdf(line_axis, _values(frame, metric, max_cases), styles[label], name=label, case_count=min(max_cases, len(frame)), label=headings[label])
+        _cdf(
+            line_axis,
+            _values(frame.rows, metric, max_cases),
+            styles[label],
+            name=label,
+            case_count=min(max_cases, len(frame.rows)),
+            label=headings[label],
+        )
     figure_layout.set_log_scale(line_axis, "x")
     line_axis.set_xlabel(f"{_RESIDUAL_LABELS[metric]} [{_DIMENSIONLESS}]")
     line_axis.set_ylabel("CDF")
@@ -479,11 +443,12 @@ def plot_physical_consistency_cdf_grid(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render the four residual CDFs of every dataset as a row of panels, the models as lines, with one legend beside them."""
-    dataframe.validate_comparison(datasets, require_physics=True)
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    pressure_drop = _pressure_drop_values(datasets, max_cases)
+    pressure_drop = _pressure_drop_values(datasets, max_cases, session=session)
     figure_title, count_headings = layout.dataset_title_context(
         "Physical consistency distributions", datasets, layout.effective_case_counts(datasets, max_cases=max_cases)
     )
@@ -497,8 +462,8 @@ def plot_physical_consistency_cdf_grid(
     for row, models in enumerate(groups.values()):
         for axis, (metric, xlabel, title) in zip(axes[row], specifications, strict=True):
             for model, key in models.items():
-                values = pressure_drop[key] if metric is None else _values(datasets[key], metric, max_cases)
-                _cdf(axis, values, styles[key], name=model, case_count=min(max_cases, len(datasets[key])))
+                values = pressure_drop[key] if metric is None else _values(datasets[key].rows, metric, max_cases)
+                _cdf(axis, values, styles[key], name=model, case_count=min(max_cases, len(datasets[key].rows)))
             figure_layout.set_log_scale(axis, "x")
             axis.set_xlabel(f"{xlabel} [{_DIMENSIONLESS}]")
             figure_layout.set_panel_title(axis, title)
@@ -510,36 +475,30 @@ def plot_physical_consistency_cdf_grid(
 
 def plot_spatial_residuals(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int | None = None,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """
     Plot the mean momentum-residual map of every dataset side by side and one flux-balance profile of all of them right of the maps.
 
     The profile panel stands in a band of the maps' height and shares their y axis (``sharey``), so each profile row lies at the height of
-    its map row; its lines take the datasets' fixed colours and line styles. Its key stands inside it, placed by the shared single-panel
-    legend in a free corner; without one, the profile's own log value (x) axis widens on its high side until the key is clear
-    (``_clear_profile_key``), the band being wide enough that the profiles' extrema keep at least 60 % of that axis. A key that would
-    stand taller than the panel takes more columns, which the shared legend, drawing one, cannot give it: the axis then always widens
-    and the key stands in the upper right.
+    its map row; its lines take the datasets' fixed colours and line styles. Its key stands inside it, placed only by the shared
+    single-panel legend: in a free corner, else with the log value (x) axis widened, else in more columns.
     """
-    limit = min(len(frame) for frame in datasets.values()) if max_cases is None else max_cases
-    dataframe.validate_comparison(datasets, require_physics=True)
-    with sessions.scoped_session(datasets) as active_session:
+    limit = min(len(frame.rows) for frame in datasets.values()) if max_cases is None else max_cases
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {label: active_session.full_summary(frame, limit).require_residuals() for label, frame in datasets.items()}
     figure_title, count_headings = layout.aggregate_title_context(
         "Spatial residuals" + layout.dataset_suffix(datasets),
         {label: summary.sample_count for label, summary in summaries.items()},
         models=datasets.title_labels.values() if isinstance(datasets, dataset_cuts.DisplayFrames) else (),
-        eligible={label: len(frame) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
+        eligible={label: len(frame.rows) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
     )
     headings = {label: count_headings[label] or label for label in datasets}
     styles = series.series_styles(datasets)
     extent = next(iter(summaries.values())).grid.extent
-    domain = (extent[1] - extent[0], extent[3] - extent[2])
-    panel_in = map_layout.plan_geometry(1, len(summaries), domain, row_labels=False, width_cap=None).grid_height
-    columns, key_width, key_height = _key_size_in([(headings[label], styles[label]) for label in datasets], panel_in)
-    band_in = max(_PROFILE_BAND_IN, key_width / _KEY_SHARE)
     figure, geometry = _residual_maps(
         summaries,
         list(headings.values()),
@@ -547,7 +506,7 @@ def plot_spatial_residuals(
         title=figure_title,
         attribute="momentum_mean",
         colorbar_label=_RESIDUAL_COLORBAR_LABEL,
-        right_in=band_in,
+        right_in=_PROFILE_BAND_IN,
     )
     profile_axis = figure.add_axes(map_layout.band_rect(geometry, "right"))
     panel = np.array([[profile_axis]], dtype=object)
@@ -557,15 +516,9 @@ def plot_spatial_residuals(
     profile_axis.sharey(figure.axes[0])  # the first map: the shared-axis guard of the key then never moves y, only x
     profile_axis.tick_params(labelleft=False)
     figure_layout.set_log_scale(profile_axis, "x")
-    # The shared legend places a one-column key: one taller than the panel needs the high side cleared for its columns.
-    _clear_profile_key(profile_axis, (key_width / band_in, key_height / panel_in), widen=columns > 1)
     profile_axis.set_xlabel(r"mean $|q(y)-\bar{q}|/Q$ [-]")
     profile_axis.grid(True, which="both", linestyle="--", alpha=0.3)
-    entries = figure_layout.legend_entries([profile_axis])
-    if columns > 1:  # in the upper right, which the widening cleared over the panel's full height
-        profile_axis.legend(*entries, loc="upper right", ncols=columns, fontsize=figure_layout.TICK_PT)
-    else:
-        figure_layout.add_legend(figure, panel, *entries)  # the single-panel key rule places it
+    figure_layout.add_legend(figure, panel, *figure_layout.legend_entries([profile_axis]))  # the single-panel key rule places it
     map_layout.set_column_headers(panel, ["Mean flux-balance profile"], ())
     return figure
 
@@ -575,33 +528,40 @@ def _median(values: np.ndarray) -> float:
     return float(np.median(values)) if values.size else float("nan")
 
 
-def build_pressure_boundary_summary(datasets: Mapping[str, pd.DataFrame], max_cases: int = _DEFAULT_CASE_LIMIT) -> pd.DataFrame:
+def build_pressure_boundary_summary(
+    datasets: Mapping[str, SteadyTable], max_cases: int = _DEFAULT_CASE_LIMIT, *, session: EvaluationSession | None = None
+) -> pd.DataFrame:
     """Build the medians of the pressure-boundary components and of the pressure-drop error over the finite cases of the saved prefix."""
-    dataframe.validate_comparison(datasets, require_physics=True)
-    with sessions.scoped_session(datasets) as active_session:
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {label: active_session.full_summary(frame, max_cases).require_pressure() for label, frame in datasets.items()}
     rows = []
     for label, frame in datasets.items():
         rows.append(
             {
                 "Model": label,
-                **{name: _median(_values(frame, column, max_cases)) for name, column in _PRESSURE_COMPONENTS},
+                **{name: _median(_values(frame.rows, column, max_cases)) for name, column in _PRESSURE_COMPONENTS},
                 _PRESSURE_DROP_COLUMN: _median(validity_contract.finite_case_values(summaries[label].pressure_absolute_error)),
             }
         )
     return pd.DataFrame(rows).set_index("Model")
 
 
-def plot_pressure_boundary_summary(*, datasets: dataset_cuts.DisplayFrames, max_cases: int = _DEFAULT_CASE_LIMIT) -> Figure:
+def plot_pressure_boundary_summary(
+    *, datasets: dataset_cuts.DisplayFrames, max_cases: int = _DEFAULT_CASE_LIMIT, session: EvaluationSession | None = None
+) -> Figure:
     """
     Compare the median pressure-boundary components ([-]) and the pressure-drop error (Pa) on two panels per dataset row, a point per model.
 
     Points, not bars: on the log axis of positive medians a bar's length would suggest a baseline that does not exist. A zero median
-    keeps the panel linear, where its point stands at 0. A model without any finite median of a panel is named on the panel; one
-    that lacks only some keeps its other points and their scale, and the note names it and the components it lacks.
+    keeps the panel linear, where its point stands at 0. A point's marker is its material's, a single run's too. A model without
+    any finite median of a panel is named on the panel; one that lacks only some keeps its other points and their scale, and the
+    note names it and the components it lacks. The key names every model of a selection of several, by the markers of its series
+    that draw a point (``drawn`` of ``layout.add_series_legend``), never by those of a series without a finite median in either
+    panel, and a model that draws none by a neutral circle, so the colour of every drawn model stays attributable.
     """
-    table = build_pressure_boundary_summary(datasets, max_cases)
-    groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
+    table = build_pressure_boundary_summary(datasets, max_cases, session=session)
+    groups, styles = series.panel_groups(datasets.labels), series.with_material_markers(datasets, series.series_styles(datasets))
     figure_title, count_headings = layout.dataset_title_context(
         "Pressure boundary and drop summary", datasets, layout.effective_case_counts(datasets, max_cases=max_cases)
     )
@@ -612,6 +572,7 @@ def plot_pressure_boundary_summary(*, datasets: dataset_cuts.DisplayFrames, max_
         (1, [_PRESSURE_DROP_COLUMN], f"Median absolute error [{field_labels.display_unit('Pa')}]"),
     )
     gaps: list[str] = []
+    drawn: set[str] = set()  # the series with a point in some panel, the only ones whose markers the key counts
     for row, (dataset, models) in enumerate(groups.items()):
         width = 0.8 / len(models)
         for column, columns, ylabel in panels:
@@ -623,8 +584,9 @@ def plot_pressure_boundary_summary(*, datasets: dataset_cuts.DisplayFrames, max_
                 medians = table.loc[key, columns].to_numpy(dtype=float)
                 finite = np.isfinite(medians)
                 if not finite.any():
-                    layout.mark_empty_prefix(axis, case_count=min(max_cases, len(datasets[key])), model=model)
+                    layout.mark_empty_prefix(axis, case_count=min(max_cases, len(datasets[key].rows)), model=model)
                     continue
+                drawn.add(key)
                 if not finite.all():
                     gaps.append(f"{model} on {dataset} ({', '.join(name for name, ok in zip(names, finite, strict=True) if not ok)})")
                 shown.extend(medians[finite])
@@ -639,5 +601,5 @@ def plot_pressure_boundary_summary(*, datasets: dataset_cuts.DisplayFrames, max_
             if shown and min(shown) > 0.0:
                 figure_layout.set_log_scale(axis, "y")
     note = "Not plotted, no finite median: " + "; ".join(gaps) if gaps else None
-    _finish(figure, axes, figure_title, datasets, groups, styles, count_headings, points=True, note=note)
+    _finish(figure, axes, figure_title, datasets, groups, styles, count_headings, points=True, drawn=drawn, note=note)
     return figure

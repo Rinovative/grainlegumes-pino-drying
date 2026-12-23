@@ -1,4 +1,4 @@
-# Role: one transient_drying matched A0 -> {B, A1} experiment; states only what differs from base.yaml and the U-NO defaults. Edit: freely.
+# Role: the 15 min model step of the 15 against 60 min comparison (items 245, 246); the U-NO of architecture_comparison with data.time_steps_h [0.25], with the base's 100 epochs (every stored state is an origin at either step, so both arms train nearly the same supervised transitions) and with B's window, stride and curriculum at the hourly arm's model-call counts. Edit: only for this comparison.
 
 model:
   kind: uno  # Architecture family; its params below are interpreted by that family.
@@ -10,8 +10,11 @@ model:
     mode_ratio: 0.4951318201313778  # Fraction controlling the intermediate Fourier-mode allocation.
     uno_scalings: [[1, 1], [0.5, 0.5], [0.5, 0.5], [1, 1], [1, 1], [2, 2], [2, 2]]  # Per-layer [y, x] spatial scaling schedule; its length must match n_layers.
 
+data:
+  time_steps_h: [0.25]  # The 15 min model step; the 60 min arm is the maintained architecture_comparison config with [1.0].
+
 optimizer:
-  lr: 5.319714363424885e-4  # Initial learning rate; placeholder until the uno_a0_search study selects it.
+  lr: 5.3e-4  # Initial learning rate; the same placeholder as the 60 min arm, so the step is the only difference.
 
 training:
   a0:
@@ -21,9 +24,13 @@ training:
   b:
     memory_batch: 2  # Rollout windows computed at once in B (GPU probe 156).
     sampling:
-      mode: rollout_window  # Self-fed rollout windows of the base rollout_length.
-      window_stride: 32  # Step between rollout-window starts in the sampled trajectory.
-      window_offset: 0  # Starting offset applied when selecting rollout windows.
+      mode: rollout_window  # Self-fed rollout windows.
+      rollout_length_h: 8  # 32 model calls at 0.25 h, the hourly arm's 32 h window in calls.
+      window_stride_h: 8  # Hours between rollout-window starts along a chain: one window per 32 calls, as the hourly arm's 32 h stride.
+      window_offset_h: 0  # Hours from the chain start to the first rollout-window placement.
+    curriculum:
+      lengths_h: [0.5, 1, 2, 4, 8]  # 2, 4, 8, 16 and 32 calls, the hourly arm's curriculum in calls.
+      milestone_fractions: [0.0, 0.2, 0.4, 0.6, 0.8]  # The base's milestones, stated with the lengths as the loader requires.
   a1:
     memory_batch: 16  # A1 trains A0's teacher-forced protocol, so it computes as many units at once as A0.
 

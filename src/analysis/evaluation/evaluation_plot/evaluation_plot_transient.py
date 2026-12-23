@@ -10,40 +10,48 @@ Responsibilities:
   - Draw aggregate error maps and parity at one exact time or drying phase on the same geometry: a row per field, a column per context,
     the signed mean by default (or the absolute or train-sigma-normalized one), one round scale per field and dataset shared by the
     runs compared on it, a unit on every bar, each context's n(t) or n(τ) in its header (also 0), its run on a line of its own
-    from the given dataset labels, else from all its given records; parity limits per field and dataset, a case's moisture mean
-    over the cells valid in both
+    from the given dataset labels, else from all its given records; parity limits per field and dataset
   - Plot physical state trajectories and exact grain-moisture derivations, and the error over physical time, in time
     windows (the first 24 h, the middle in days, the last 24 h) or over the drying phase: a prediction-minus-reference row
     under each state mean, one line per distinct target moisture on the grain moisture, its value in a strip right of the last
     window, a case-count row with staggered series markers, one legend outside at the top right
   - Plot rollout error across horizons and reduction scopes, one grey x on the axis line where only some series have no case at
     a horizon, a tick that says when no series has one, one keyed ring for the full-horizon points and one grouped
-    missing-horizon note
+    missing-horizon note; given the frames' steps, every fixed horizon, one a step cannot evaluate marked not applicable,
+    never a missing case
+  - Name an evaluated model step in the one form every view, table and export shows (``evaluated_step_label``)
   - Plot per-field relative norms over physical time or the drying phase, one curve per dataset choice and frame, with their
     supported case counts in a strip under each norm and an x where a non-finite prediction voids a field
   - Present target, matched-compute (one panel per mode and horizon), pipeline-degradation (one panel per selected run in
     its colour on one shared value scale, C's reason in words, each distinct note line once, runs without evidence named), and
     timing evidence; duration ratios as a point at the median of the paired per-case ratios with their 10th to 90th
     percentile as whisker, the ratio of summed durations in the note
-  - Name the values an error-vs-magnitude trend leaves out, one line per run in the legend's order, wrapped to the panel width:
-    raw non-finite apart from display-masked water
+  - Name the values an error-vs-magnitude trend leaves out (non-finite, or water with no wet-basis value) and the negative water it
+    keeps, one line per run in the legend's order, wrapped to the panel width
 
 Design principles:
   - Styles are resolved once per comparison from all its loaded runs (``series.comparison_styles``) and passed to every view, which
-    looks each series up by its entities (model kind, Dataset role, material, selected checkpoint, read alike from record
-    identity and session provenance) and never resolves its own rows: a run (model kind and checkpoint) keeps one colour in every
-    view, also where a view holds evidence for only some runs; a figure of run colours says «colour = run» in its context line;
+    looks each series up by its entities (model kind, Dataset role, material, selected checkpoint, evaluated step, read alike from
+    record identity and session provenance) and never resolves its own rows: a run (model kind and checkpoint) keeps one colour in
+    every view, also where a view holds evidence for only some runs, and its frames at several steps keep it too, told apart by
+    line style per step and marker per role where a view draws a line style (bars, boxes and points keep the style of one step,
+    ``series.base_styles``); a figure of run colours says «colour = run» in its context line;
     legends follow ``figure_layout.add_legend``, from two runs on grouped under each run with the entries without it; a point
     legend names a run whose series share one colour but differ in marker once, as a colour swatch, beside a key of the
     material markers in the dataset selector's order
-  - A linear axis of run values turns logarithmic when a run's largest value exceeds 20 times the largest median of every other
-    run's plotted groups (box, bar, point series); its label says so and the note counts the non-positive values it cannot show.
+  - The channel error, the case-error distributions and endpoint vs cumulative take their value axis from the one rule of
+    ``plot_layout.value_axis`` over their series (run, role and material) under the view's mode: a log axis says so in its label
+    and note and shows bars as points in their material's marker, a limited linear axis marks and counts what lies beyond it.
     A linear error axis never reaches below zero, and a parity plot keeps equal limits on both axes, so a later legend fit
     (``figure_layout``) widens them alike; an endpoint pair with an unavailable or non-finite side is counted, never drawn
   - Dynamic states follow the shared EDA labels, units, and display conversions in the active label style: phi in
     percent with errors in pp, and the water densities w_surf, w_int and w_gr as surface, internal and grain moisture in
-    percent of wet basis with errors in pp, converted per case with its dry bulk density; cells with negative or
-    non-finite water are masked
+    percent of wet basis with errors in pp, converted per case with its dry bulk density; negative water shows as negative
+    moisture, counted in a note, and a cell of non-finite water or without positive dry plus water mass is masked; the state map
+    and the error trend name the latter as having no wet-basis value, never as non-finite
+  - Negative water never sets a colour limit: a state map without a physically valid cell takes the other side's valid cells, an
+    error map without a pair of valid cells (pooled: in every case, else in any) those of either side, and both
+    ``moisture_display.FALLBACK_SCALE`` without any
   - Normalized errors stay on the stored states and saved train scales
   - Physical times are selected exactly and never nearest-neighbour substituted
   - Cases whose ends differ (exactly compared) share the last window as hours before their own end; the windows only select
@@ -64,9 +72,9 @@ Design principles:
     bands never blend into a tint or share a time where avoidable, a reference's wide and pale like its curve, a zero-width one
     a short stroke across its curve; a whisker takes no line style, so it never reads as a series of a role, and one neutral key
     names each kind
-  - A trajectory's reference curve is the reference's own mean, so a second run never changes it; its moisture prediction and
-    difference use the cells valid in both, its difference is the mean of each case's own difference, and a raw non-finite
-    value voids its time (marked); a snapshot keeps that case on the cells valid in both
+  - A trajectory's reference curve is the reference's own mean, so a second run never changes it, and its difference is the mean
+    of each case's own difference; a state with a raw non-finite value has no spatial mean, in the trajectory (marked) and the
+    parity (counted) alike, while a map masks its cells alone
   - A final time that stands in for an unreached target time is a lower bound and is marked as one, never drawn like an observed time
 
 This module does NOT:
@@ -79,7 +87,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -121,6 +129,8 @@ if TYPE_CHECKING:
     from matplotlib.colors import Colormap
     from matplotlib.figure import Figure
 
+    from src.analysis.evaluation import evaluation_tables
+
 _LOGGER = logging.getLogger(__name__)
 _STATE_ARRAY_RANK = 4
 _STATE_MAP_COLUMNS = 3  # reference, prediction, error
@@ -141,7 +151,6 @@ _MAX_ERROR_BATCH_INPUT_BYTES = 64 * 1024 * 1024
 _ERROR_PAIR_MASK_BYTES = 17
 _MIN_BAND_CASES = 2
 _SEVERAL_RUNS = 2  # from this many runs a legend groups its entries by run
-_WIDE_RANGE = 20.0  # a run's largest value beyond this many times every other run's largest group median puts the axis on a log scale
 _LOG_PAD = 1.25  # factor of a log parity axis beyond its smallest and largest value
 _WINDOW_PANEL_WIDTH_IN = 4.4  # one time window's column; the legend grows the figure by its own width
 _WINDOW_PANELS_MIN_IN = 8.8  # the windows together, so a single (phase) window keeps its data readable beside a wide legend
@@ -150,11 +159,14 @@ _HALF_ROW = 0.5  # a difference or case-count row against a full row of 1
 _FOOTER_LINE_IN = 0.15  # one 8 pt line of a map footer: the band below the maps grows by this per phase-note line
 _LINE_SPACING = 1.25  # of a text line against its font size
 _POINTS_PER_INCH = 72.0
+_MINUTES_PER_HOUR = 60.0
+_STEP_DISPLAY_DECIMALS = 9  # a Δt in hours is read on these decimals, far finer than it shows, so 0.7 + 0.3 h reads «Δt 1 h»
 _REFERENCE_LINE: Final = {"linewidth": 3.2, "alpha": 0.35}  # the reference is wide and pale beside the prediction in its series style
 _PREDICTION_WIDTH = 1.6
 _WHISKER: Final = {"linewidth": 1.2}  # a prediction's 10th-90th whisker; a reference's is wide and pale like its curve (``_REFERENCE_LINE``)
 _WHISKER_KEY_PT = 10.0  # height of a whisker key's stroke
 _FLAT_WHISKER_PT = 6.0  # height of the stroke a zero-width whisker shows, taller than its curve is wide, so it shows across it
+_WHISKER_ROOM_PT = 5.0  # a time window's frame beyond its first and last time: half a reference whisker (1.6 pt) plus a clear gap
 _CONDITION_COLUMNS = 4  # panels per row of the matched-budget facets, one per mode and horizon
 _STAGE_LABELS: Final = {"B/A": "B vs A\ndrying surrogate", "C/A": "C vs A\ncomplete pipeline", "C/B": "C vs B\nairflow substitution"}
 _PIPELINE_CONDITIONS = (
@@ -168,9 +180,11 @@ _TARGET_COLOUR = "0.35"
 _TARGET_LABEL_GAP_PT = 11.0  # target values closer than this are pushed apart
 _TARGET_LABEL_OFFSET_PT = 4.0  # frame to the target value
 _UNAVAILABLE_LABEL = "non-finite, unavailable"  # the legend shows the x marker beside it
+_NO_BASIS = "no wet-basis value"  # of finite water that leaves no positive dry plus water mass, never called non-finite
 _REASON_TOKEN = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")  # a recorded reason token, read in words; any other reason text is prose
-_NOTE_WORD = re.compile(r"(?:\$[^$]*\$|\S)+")  # a word of a note line, a mathtext span whole, since a break inside one fails to render
+_RING: Final[dict[str, Any]] = {"s": 120, "facecolors": "none", "edgecolors": _NEUTRAL_COLOUR, "linewidths": 1.2}  # a keyed mark around a point
 _FULL_HORIZON = "full horizon: each case to its own end"  # the key of the ring on a full-horizon point
+_NEGATIVE_WATER = "prediction with negative water up to this time"  # the key of the ring on a target pair
 _PARTIAL_HORIZON = "no case for a series the note names"  # the key of the x on a horizon some drawn series lack
 _UNAVAILABLE_HEIGHT = 0.06  # of the row, above its x axis
 _PAD_FRACTION = 0.05  # of a scatter or time axis's span on each side, so no point sits on the frame
@@ -221,7 +235,9 @@ def _record_entity(record: Any) -> tuple[Any, ...]:
     identity = _value(record, "identity")
     checkpoint = identity.get("checkpoint_identity")
     selected = checkpoint.get("best_checkpoint_sha256") if isinstance(checkpoint, Mapping) else None
-    return identity.get("model_kind"), identity.get("dataset_role"), material, selected
+    evaluated = identity.get("evaluation_step")
+    step = evaluated.get("time_step_h") if isinstance(evaluated, Mapping) else None
+    return identity.get("model_kind"), identity.get("dataset_role"), material, selected, step
 
 
 def _record_styles(groups: Mapping[str, Sequence[Any]], styles: series.SeriesStyles) -> series.SeriesStyles:
@@ -229,9 +245,9 @@ def _record_styles(groups: Mapping[str, Sequence[Any]], styles: series.SeriesSty
     return series.select_styles({label: [_record_entity(record) for record in records] for label, records in groups.items()}, styles)
 
 
-def _require_provenance(label: str, rows: pd.DataFrame) -> None:
-    """Refuse session summary rows without their provenance columns ``series.ENTITY_COLUMNS``."""
-    if missing := [column for column in series.ENTITY_COLUMNS if column not in rows]:
+def _require_provenance(label: str, rows: pd.DataFrame, columns: Sequence[str] = series.ENTITY_COLUMNS) -> None:
+    """Refuse session summary rows without their provenance ``columns``, by default every entity fact (``series.ENTITY_COLUMNS``)."""
+    if missing := [column for column in columns if column not in rows]:
         msg = f"Summary rows of series {label!r} lack the session provenance columns {missing}."
         raise ValueError(msg)
 
@@ -249,6 +265,27 @@ def horizon_order(horizon: Any) -> float:
     return math.inf if horizon == "full" else float(horizon)
 
 
+def _horizon_text(horizon: Any) -> str:
+    """Return a requested horizon as text: its hours (``0.25``) or ``full``."""
+    return "full" if horizon == "full" else f"{float(horizon):g}"
+
+
+def _step_text(time_step_h: float) -> str:
+    """Return a model step as every label and note names it: minutes below an hour (``Δt 15 min``), else hours (``Δt 1.5 h``)."""
+    hours = round(float(time_step_h), _STEP_DISPLAY_DECIMALS)  # for display alone: no grouping reads this rounding
+    return f"Δt {hours * _MINUTES_PER_HOUR:g} min" if hours < 1.0 else f"Δt {hours:g} h"
+
+
+def step_display(time_step_h: float, step_mode: str) -> str:
+    """Return an evaluated model step as every view names it, ``Δt 15 min``, with `` (untrained Δt)`` after an untrained one."""
+    return _step_text(time_step_h) + ("" if step_mode == "trained_step" else " (untrained Δt)")
+
+
+def evaluated_step_label(time_step_h: float, step_mode: str) -> str:
+    """Return the one label of an evaluated model step, ``evaluated at Δt 15 min``, with `` (untrained Δt)`` after an untrained one."""
+    return f"evaluated at {step_display(time_step_h, step_mode)}"
+
+
 def dataset_order(material: str, role: str) -> tuple[int, str]:
     """Return the display position of a dataset: its role group (``dataset_selection.EVALUATION_GROUP_ORDER``), then its material's display label."""
     roles = dataset_selection.EVALUATION_GROUP_ORDER
@@ -264,7 +301,7 @@ def _summary_series(rows: pd.DataFrame, run_labels: Mapping[str, str] | None = N
     checkpoint, over all its role frames) stand together in the run's first-appearance order, sorted like the dataset selector:
     by role group (``dataset_selection.EVALUATION_GROUP_ORDER``), then material, so every grouped view and its legend list them alike.
     """
-    _require_provenance(", ".join(dict.fromkeys(rows["frame"])), rows)
+    _require_provenance(", ".join(dict.fromkeys(rows["frame"])), rows, series.RUN_COLUMNS)  # the run, not its step, tells series apart
     include_run = rows["frame"].nunique() > rows["dataset_role"].nunique()
     run_of = dict(zip(rows["frame"], zip(rows["model_kind"], rows["checkpoint_sha256"], strict=True), strict=True))  # a frame is one run's
     runs = list(dict.fromkeys(run_of.values()))
@@ -452,7 +489,7 @@ def _display_state_values(
 
 
 def _absolute_display(record: Any, field: str, raw: np.ndarray) -> np.ndarray:
-    """Return displayed absolute values: wet-basis % with masked unphysical cells for water densities, else the EDA conversion."""
+    """Return displayed absolute values: signed wet-basis % for water densities, else the EDA conversion."""
     if moisture_display.is_moisture_field(field):
         return moisture_display.wet_basis_percent(raw, _dry_bulk_density(record))
     return _display_state_values(field, raw, error=False)
@@ -478,49 +515,21 @@ def _display_label(field: str) -> str:
     return f"{_display_symbol(field)} [{_display_unit(field, difference=False)}]"
 
 
-def _spatial_means(record: Any, field: str, reference: np.ndarray, prediction: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _spatial_means(record: Any, field: str, values: np.ndarray) -> np.ndarray:
     """
-    Return displayed per-time spatial means [time] of reference and prediction [time,Y,X].
+    Return the displayed per-time spatial means [time] of one side's raw ``values`` [time,Y,X], void where a state holds a non-finite value.
 
-    Wet-basis moisture is the bulk value 100 Σw/(Σρ_bu,dry + Σw) over the cells valid in both at that time, so the two
-    lines share one cell set; other states average all cells.
+    Wet-basis moisture is the bulk value 100 Σw/(Σρ_bu,dry + Σw) of the signed water, so negative water is no gap. A side's means
+    depend on it alone, so the runs of one cohort share their reference curve exactly.
     """
-    if not moisture_display.is_moisture_field(field):
+    finite = np.isfinite(values)
+    if moisture_display.is_moisture_field(field):
+        density = _dry_bulk_density(record)
+        means = np.asarray([moisture_display.bulk_wet_basis_percent(water, density, cells) for water, cells in zip(values, finite, strict=True)])
+    else:
         with np.errstate(invalid="ignore", over="ignore"):
-            return (
-                np.mean(_display_state_values(field, reference, error=False), axis=(-2, -1)),
-                np.mean(_display_state_values(field, prediction, error=False), axis=(-2, -1)),
-            )
-    density = _dry_bulk_density(record)
-    valid = np.isfinite(_absolute_display(record, field, reference)) & np.isfinite(_absolute_display(record, field, prediction))
-    reference_means, prediction_means = (
-        np.asarray([moisture_display.bulk_wet_basis_percent(water, density, cells) for water, cells in zip(values, valid, strict=True)])
-        for values in (reference, prediction)
-    )
-    return reference_means, prediction_means
-
-
-def _voided(means: np.ndarray, values: np.ndarray) -> np.ndarray:
-    """Return the per-time ``means`` void at every time at which ``values`` [time,Y,X] hold a raw non-finite value; negative water is no gap."""
-    return np.where(np.isfinite(values).all(axis=(-2, -1)), means, np.nan)
-
-
-def _reference_means(record: Any, field: str, reference: np.ndarray) -> np.ndarray:
-    """
-    Return the displayed per-time spatial means [time] of the reference alone, independent of any prediction.
-
-    Wet-basis moisture is the bulk value over the reference's own valid cells, so the runs of one cohort share this curve
-    exactly; a time with a raw non-finite reference value is void (``_voided``).
-    """
-    if not moisture_display.is_moisture_field(field):
-        with np.errstate(invalid="ignore", over="ignore"):
-            return np.mean(_display_state_values(field, reference, error=False), axis=(-2, -1))
-    density = _dry_bulk_density(record)
-    valid = np.isfinite(_absolute_display(record, field, reference))
-    return _voided(
-        np.asarray([moisture_display.bulk_wet_basis_percent(water, density, cells) for water, cells in zip(reference, valid, strict=True)]),
-        reference,
-    )
+            means = np.mean(_display_state_values(field, values, error=False), axis=(-2, -1))
+    return np.where(finite.all(axis=(-2, -1)), means, np.nan)
 
 
 def _grain_moisture(record: Any, states: np.ndarray) -> np.ndarray:
@@ -571,15 +580,19 @@ def _selected_error(
     """
     Compute one displayed error map over the full grid, with diverging prediction cells masked.
 
-    A signed or absolute water-density error is the difference of the wet-basis fields in pp, masked where either is
-    unphysical; the normalized error stays on the stored states, so it needs no ``record``.
+    A signed or absolute water-density error is the difference of the wet-basis fields in pp, masked where either has no
+    value, and unavailable for that reason where finite water has one nowhere; the normalized error stays on the stored
+    states, so it needs no ``record``.
     """
     reference, prediction, unit = raw_reference, raw_prediction, _state_unit(field)
     finite = np.isfinite(raw_prediction)
     if moisture_display.is_moisture_field(field) and mode != error_diagnostics.NORMALIZED_ABSOLUTE_ERROR:
+        stored = finite & np.isfinite(raw_reference)
         reference, prediction = _absolute_display(record, field, raw_reference), _absolute_display(record, field, raw_prediction)
         unit = moisture_display.ABSOLUTE_UNIT
         finite = np.isfinite(reference) & np.isfinite(prediction)
+        if stored.any() and not finite.any():
+            return error_diagnostics.SelectedErrorMap(None, mode, unit, _NO_BASIS, None)
     # A fully diverging field keeps the whole grid, so the shared map reports it as non-finite.
     support = finite if finite.any() else np.ones(raw_prediction.shape, dtype=bool)
     return error_diagnostics.selected_error_map(
@@ -600,11 +613,46 @@ def _error_display(field: str, error_mode: str, error_result: error_diagnostics.
     return _difference_display(field, error_result.map_values)
 
 
-def _error_definition(field: str, error_mode: str, finite_errors: np.ndarray) -> field_maps.FieldMapDefinition:
-    """Build one field's error colour scale from its finite displayed errors; errors beyond it set the bar's arrows."""
+def _invalid_counts(field: str, shown: np.ndarray, sides: Sequence[np.ndarray]) -> tuple[int, int, int]:
+    """
+    Return how many elements hold a non-finite stored value, finite ones without a ``shown`` value, and finite negative water.
+
+    ``sides`` are the stored fields that ``shown`` displays. Only negative water can lack a wet-basis value, so the third count
+    includes the second.
+    """
+    finite = np.logical_and.reduce([np.isfinite(side) for side in sides])
+    negative = finite & np.logical_or.reduce([side < 0.0 for side in sides])
+    return (
+        int(np.count_nonzero(~finite)),
+        int(np.count_nonzero(finite & ~np.isfinite(shown))),
+        int(np.count_nonzero(negative)) if moisture_display.is_moisture_field(field) else 0,
+    )
+
+
+def _negative_water_text(without_basis: int) -> str:
+    """Return the words after a count of negative water, naming how much of it has no wet-basis value."""
+    return "negative water" + (f" ({without_basis} with {_NO_BASIS})" if without_basis else "")
+
+
+def _on_scale(field: str, reference: np.ndarray, prediction: np.ndarray) -> np.ndarray:
+    """Return the cells whose displayed error may set a colour scale: both sides finite and neither a negative moisture."""
+    return np.isfinite(moisture_display.scale_values(field, reference)) & np.isfinite(moisture_display.scale_values(field, prediction))
+
+
+def _error_definition(
+    field: str, error_mode: str, finite_errors: np.ndarray, scale_errors: np.ndarray | None = None, companions: Iterable[np.ndarray] = ()
+) -> field_maps.FieldMapDefinition:
+    """
+    Build one field's error colour scale from its finite displayed errors; errors beyond it set the bar's arrows.
+
+    ``scale_errors`` are the errors of the cells ``_on_scale``, which alone set the limits. Where there is none, the first of
+    ``companions`` with a valid value sets them (``moisture_display.scale_support``): the moisture of either side, on the error's
+    scale, or for pooled cases the errors of those that are ``_on_scale``.
+    """
     signed = error_mode == error_diagnostics.SIGNED_ERROR
     normalized = error_mode == error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
-    boundaries = field_maps.error_boundaries(finite_errors, signed=signed)
+    limits = finite_errors if scale_errors is None else scale_errors
+    boundaries = field_maps.error_boundaries(limits if limits.size else moisture_display.scale_support(field, *companions), signed=signed)
     return field_maps.build_field_map(
         # The scale's own ends keep a uniform error (all zero included) from being a constant field, whose map refuses locked boundaries.
         np.append(finite_errors, boundaries[[0, -1]]),
@@ -699,26 +747,27 @@ def state_map_norms(
     for field in fields:
         raw_reference, raw_prediction = _field_snapshots(record, field, reference, prediction, indices)
         scale = None if reference_scales is None else reference_scales.get(field)
-        errors = [
-            values[np.isfinite(values)]
-            for position in range(len(indices))
-            if (
-                values := _error_display(
-                    field, error_mode, _selected_error(record, field, error_mode, raw_reference[position], raw_prediction[position], scale)
-                )
-            )
-            is not None
-        ]
-        finite_errors = np.concatenate(errors) if errors else np.empty(0)
         frames_reference = [_absolute_display(record, field, raw) for raw in raw_reference]
         frames_prediction = [_absolute_display(record, field, raw) for raw in raw_prediction]
+        errors, scale_errors = [np.empty(0)], [np.empty(0)]
+        for position in range(len(indices)):
+            selected = _selected_error(record, field, error_mode, raw_reference[position], raw_prediction[position], scale)
+            values = _error_display(field, error_mode, selected)
+            if values is not None:
+                finite = np.isfinite(values)
+                errors.append(values[finite])
+                scale_errors.append(values[finite & _on_scale(field, frames_reference[position], frames_prediction[position])])
+        finite_errors = np.concatenate(errors)
+        companions: Iterable[np.ndarray] = (*frames_reference, *frames_prediction)
+        if error_mode == error_diagnostics.NORMALIZED_ABSOLUTE_ERROR and isinstance(scale, error_diagnostics.ReferenceScale):
+            companions = (water / scale.value for water in (*raw_reference, *raw_prediction))  # that error reads the stored water
         shown_reference, shown_prediction = frames_reference, frames_prediction
         pooled = field in fixed_fields
         if pooled:  # one pooled "frame" per panel kind
             shown_reference, shown_prediction = [np.concatenate(frames_reference)], [np.concatenate(frames_prediction)]
         steps = []
         for shown in shown_reference if lock_scale else (*shown_reference, *shown_prediction):
-            state_range = _frame_range(shown)
+            state_range = _frame_range(moisture_display.scale_values(field, shown))
             if state_range is None:  # a constant frame keeps one tick and never sets the format
                 continue
             # A near-uniform frame records the finer step it needs: it never sets the format, but keeps three decimals if no frame fits.
@@ -733,7 +782,7 @@ def state_map_norms(
             for shown, other in zip(frames_reference, frames_prediction, strict=True)
         ]
         norms[field] = StateMapNorm(
-            _error_definition(field, error_mode, finite_errors) if finite_errors.size else None,
+            _error_definition(field, error_mode, finite_errors, np.concatenate(scale_errors), companions) if finite_errors.size else None,
             state_format,
             (_union_extend(frames_reference, frame_norms, 0), _union_extend(frames_prediction, frame_norms, 1)),
             fixed,
@@ -796,11 +845,14 @@ def _state_norms(
 
     Shared: both panels take the reference's percentile scale, so one colour means one value and the prediction never
     widens it; a reference without finite values leaves each panel its own scale. Otherwise each panel scales to its own
-    5th to 95th percentile.
+    5th to 95th percentile. A panel of negative moisture alone takes the other one's valid cells (``moisture_display.scale_support``).
     """
-    if shared and (together := _state_norm(field, reference, decimals)) is not None:
-        return together, together
-    return _state_norm(field, reference, decimals), _state_norm(field, prediction, decimals)
+
+    def scale(shown: np.ndarray, companion: np.ndarray) -> Normalize | None:
+        return _state_norm(field, moisture_display.scale_support(field, shown, companion), decimals) if np.isfinite(shown).any() else None
+
+    together = scale(reference, prediction)
+    return together, (together if shared and together is not None else scale(prediction, reference))
 
 
 def _static_conditioning(record: Any) -> np.ndarray:
@@ -878,7 +930,7 @@ def plot_state_maps(
     axes positions. ``title_context`` (the case) replaces the generic figure title before the
     time, which is then written at the fixed width of the record's stored times; the short labels
     ``models`` of the compared run end the title (``layout.models_suffix``), after the time. Panels without
-    finite values state that instead of raising.
+    finite values, or of finite water with no wet-basis value, state that instead of raising.
     """
     fields = _selected_fields(state_fields)
     if not isinstance(lock_scale, bool):
@@ -926,10 +978,10 @@ def plot_state_maps(
         exponent = layout.error_format(None if norm.error is None else norm.error.boundaries, signed=signed_error).exponent
         error_unit = None if normalized_error else _display_unit(field, difference=True)
         error_texts.append(plot_layout.mean_error_text(values[2], unit=error_unit, exponent=exponent))
-        masked_note = "Negative or non-finite water masked" if moisture_display.is_moisture_field(field) else "Non-finite cells masked"
         reference_norm, prediction_norm = (
             _state_norms(field, values[0], values[1], shared=lock_scale, decimals=norm.state_format.decimals) if norm.fixed is None else norm.fixed
         )
+        counts = [_invalid_counts(field, shown, (raw,)) for shown, raw in zip(values[:2], (raw_reference, raw_prediction), strict=True)]
         for column, value in enumerate(values):
             axis = axes[row, column]
             is_error = column == _SPATIAL_MAP_ERROR_COLUMN
@@ -944,8 +996,16 @@ def plot_state_maps(
                 colormap = error_scale.colormap.with_extremes(over=_BEYOND_SCALE_COLOUR, under=_BEYOND_SCALE_COLOUR)
                 normalizer = error_scale.normalizer
             image: ScalarMappable
+            gap = "no finite values"
+            if not is_error:  # its note stands in the line above its map, never over the data, also where no cell can be drawn
+                non_finite, without_basis, negative = counts[column]
+                water = f"{negative} cells with {_negative_water_text(without_basis)}" if negative else ""
+                masked = "Non-finite cells masked" if 0 < non_finite < raw_prediction.size else ""
+                if note := "; ".join(filter(None, (water, masked))):
+                    layout.add_map_note(axis, note)
+                gap = _NO_BASIS if without_basis else gap
             if value is None or not np.isfinite(value).any():
-                reason = "unavailable: no finite values" if value is not None else f"Unavailable: {error_result.reason}"
+                reason = f"unavailable: {gap}" if value is not None else f"Unavailable: {error_result.reason}"
                 axis.text(0.5, 0.5, reason, ha="center", va="center", wrap=True, transform=axis.transAxes)
                 if normalizer is None:
                     continue
@@ -963,8 +1023,6 @@ def plot_state_maps(
                     cmap=colormap,
                     norm=normalizer,
                 )
-                if not is_error and not np.isfinite(value).all():  # in the note line above its map, never over the data
-                    layout.add_map_note(axis, masked_note)
             unit = f"[{_display_unit(field, difference=is_error)}]"
             slot = slots[row, column]
             if error_scale is None:
@@ -1135,9 +1193,18 @@ def _window_rows(window: time_ui.TimeWindow, rows: Sequence[tuple[np.ndarray, np
 
 
 def _phase_cohort(records: Sequence[Any]) -> time_ui.PhaseCohort:
-    """Return the phase cohort of records over all their stored times, each classified by its reference completion."""
+    """
+    Return the phase cohort of records over all their stored times, each classified by its reference completion.
+
+    A reached record without a time after its origin, which the cohort counts out, is refused: a rollout record always holds one.
+    """
     completion: list[time_ui.Completion] = [transient_session.reference_completion(record) for record in records]
-    return time_ui.phase_cohort([_value(record, "physical_times") for record in records], completion)
+    cohort = time_ui.phase_cohort([_value(record, "physical_times") for record in records], completion)
+    if cohort.origin_only:
+        short = [str(_value(record, "case_id")) for case, record in enumerate(records) if completion[case] == "reached" and case not in cohort.cases]
+        msg = f"Reached records of cases {short} end at their origin, so they have no drying phase τ = t / t_end; a case is refused, not left out."
+        raise ValueError(msg)
+    return cohort
 
 
 def _phase_rows(cohort: time_ui.PhaseCohort, rows: Sequence[tuple[np.ndarray, np.ndarray]]) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -1382,14 +1449,20 @@ def _finish_window_figure(
     Title the windows and the figure, style every time axis and write the one legend outside right, top aligned with the top frame.
 
     Tick numbers and the time label stay under the bottom row; the case-count row (last) gets its own label and integer ticks.
+    Each window's frame lies ``_WHISKER_ROOM_PT`` beyond its first and last time, so a whisker there stands fully inside it.
     The target values stand in a strip right of ``target_axis``. The legend (``figure_layout.add_legend``) collects the entries of
     every axis once by label, grouped by ``runs`` (``_legend``), then ``keys``, right of that strip, and grows the figure, never a row.
     """
     last_row = axes.shape[0] - 1
+    column_in = figure.get_figwidth() / len(windows)  # about a panel's width before the legend grows the figure
     for column, window in enumerate(windows):
         figure_layout.set_panel_title(axes[0, column], window.title)
         for row in range(axes.shape[0]):
             time_ui.style_window_axis(axes[row, column], window, bottom=row == last_row)
+            # A whisker at the window's first or last time (τ = 1) stands fully inside the frame, clear of it.
+            start, stop = axes[row, column].get_xlim()
+            room = (stop - start) * _WHISKER_ROOM_PT / _POINTS_PER_INCH / column_in
+            axes[row, column].set_xlim(start - room, stop + room)
             axes[row, column].grid(axis="y", alpha=0.25)
     axes[last_row, 0].set_ylabel(_count_symbol(windows))
     axes[last_row, 0].set_ylim(bottom=0)
@@ -1423,8 +1496,8 @@ def plot_state_trajectory_summary(
     identity; its reference is drawn wide and pale under its prediction, a reference several runs share once in grey under the
     key «Reference» (``_reference_keys``), and every 10th-90th band of a panel as whiskers at times of its own
     (``_whisker_positions``, ``_draw_band``), keyed once per kind. A reference curve is the reference's own mean, so adding a run
-    never changes it; moisture predictions and differences use the cells valid in both. The difference row is the mean of each
-    case's own difference, so a case enters it with both sides or voids that time, never with one.
+    never changes it. The difference row is the mean of each case's own difference, so a case enters it with both sides or voids
+    that time, never with one.
     """
     fields = _selected_fields(state_fields)
     phase = time_ui.is_phase(time_axis)
@@ -1448,19 +1521,17 @@ def plot_state_trajectory_summary(
         drawn: set[str] = set()  # the band kinds with a whisker, each keyed once
         for row, field in enumerate(fields):
             quantity_axes, difference_axes = axes[2 * row], axes[2 * row + 1]
-            # Per series and window: paired differences and prediction means over the cells valid in both, the reference's own means and rows.
+            # Per series and window: paired differences, prediction means, the reference's own means and rows.
             summaries: dict[tuple[str, int], tuple[_ExactTimeSummary, _ExactTimeSummary, _ExactTimeSummary, list[tuple[np.ndarray, np.ndarray]]]] = {}
             for label, records in admitted.items():
                 rows: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {"difference": [], "prediction": [], "own": []}
                 for record in records:
-                    record_times, reference, prediction = _trajectory_values(record, field)
-                    reference_means, prediction_means = _spatial_means(record, field, reference, prediction)
-                    # A raw non-finite value voids its time here, so the trajectory marks it; a snapshot keeps the cells valid in both.
-                    prediction_means = _voided(prediction_means, prediction)
+                    record_times, *sides = _trajectory_values(record, field)
+                    reference_means, prediction_means = (_spatial_means(record, field, values) for values in sides)
                     rows["prediction"].append((record_times, prediction_means))
                     # Each case's own difference, void where either side is, so no case enters the difference with one side alone.
-                    rows["difference"].append((record_times, _voided(prediction_means - reference_means, reference)))
-                    rows["own"].append((record_times, _reference_means(record, field, reference)))
+                    rows["difference"].append((record_times, prediction_means - reference_means))
+                    rows["own"].append((record_times, reference_means))
                 for column, window in enumerate(windows):
                     shown_rows = {
                         kind: _phase_rows(cohorts[label], held) if phase else _window_rows(window, held, ends[label]) for kind, held in rows.items()
@@ -1519,8 +1590,6 @@ def plot_state_trajectory_summary(
                 axis.axhline(0.0, color="0.6", linewidth=0.8)
         where = "spatial means at each case's stored state nearest to each phase point" if phase else "exact-time spatial means"
         note = f"{where}; 10th-90th percentile whiskers require {_count_symbol(windows)} ≥ 2"
-        if any(moisture_display.is_moisture_field(field) for field in fields):
-            note += "; moisture predictions and differences over the cells valid in both"
         return _finish_window_figure(
             figure,
             axes,
@@ -1583,7 +1652,7 @@ def plot_error_over_physical_time(
     (``_whisker_positions``, ``_draw_band``) span the 10th to 90th quantile of the per-case RMSEs, under one key. With
     ``time_axis="phase"`` the contexts pool by ``time_ui.phase_cohort`` over all stored states, the origin included, and the cases
     are reduced per phase point as per exact time; the note names each context's cohort label. A record without a time after its
-    origin raises ``ValueError``, in phase mode only a reached one (``time_ui.phase_cohort``).
+    origin raises ``ValueError``, in phase mode only a reached one, which the phase cohort would count out.
     """
     phase = time_ui.is_phase(time_axis)
     fields = tuple(field for field in _selected_fields(state_fields) if field in artifact.STATE_ORDER)
@@ -1641,7 +1710,9 @@ def plot_error_over_physical_time(
         raise
 
 
-def plot_relative_norms_over_time(curves: Mapping[str, pd.DataFrame], *, styles: series.SeriesStyles, models: Sequence[str] = ()) -> Figure:
+def plot_relative_norms_over_time(
+    curves: Mapping[str, evaluation_tables.RelativeNormCurve], *, styles: series.SeriesStyles, models: Sequence[str] = ()
+) -> Figure:
     """
     Plot the per-field relative L2 and H1 of complete rollouts over physical time or the drying phase with their supported case counts.
 
@@ -1651,22 +1722,21 @@ def plot_relative_norms_over_time(curves: Mapping[str, pd.DataFrame], *, styles:
     step line counts the supported cases and carries its series' marker. A norm line carries its material marker where its style
     has one (a run over several materials beside other runs, whose curves share colour and line style), its key too; the markers
     of both are sparse and staggered per curve (``_staggered``), so equal values stay apart without moving and a short curve keeps one.
-    A curve takes the comparison style of ``styles`` (:meth:`TransientEvaluationSession.series_styles`) that its entity facts
-    ``attrs["members"]`` select; a curve without them, or one the comparison lacks, raises ``ValueError``. One legend stands outside right.
+    A curve takes the comparison style of ``styles`` (:meth:`TransientEvaluationSession.series_styles`) that the entity facts of
+    its record's ``members`` select; a curve the comparison lacks raises ``ValueError``. Style facts and phase labels are read
+    from each curve's record, also when its rows are a selection. One legend stands outside right.
     """
-    if not curves or any(frame.empty for frame in curves.values()):
+    if not curves or any(curve.rows.empty for curve in curves.values()):
         msg = "Relative-norm curves require at least one labelled non-empty curve."
         raise ValueError(msg)
-    if missing := [label for label, frame in curves.items() if "members" not in frame.attrs]:
-        msg = f"Relative-norm curves {missing} lack the entity facts of their members."
-        raise ValueError(msg)
-    styles = series.select_styles({label: frame.attrs["members"] for label, frame in curves.items()}, styles)
-    phase = {"phase" in frame for frame in curves.values()}
+    styles = series.select_styles({label: curve.metadata.members for label, curve in curves.items()}, styles)
+    frames = {label: curve.rows for label, curve in curves.items()}
+    phase = {"phase" in frame for frame in frames.values()}
     if len(phase) != 1:
         msg = "Relative-norm curves of one figure must all be in hours or all over the drying phase."
         raise ValueError(msg)
     clock = "phase" if phase == {True} else "physical_time"
-    all_times = np.concatenate([frame[clock].to_numpy(dtype=np.float64) for frame in curves.values()])
+    all_times = np.concatenate([frame[clock].to_numpy(dtype=np.float64) for frame in frames.values()])
     display_time = None if clock == "phase" else time_ui.physical_time_display(all_times, preferred_unit="auto")
     heights = (1.0, _SUPPORT_ROW, 1.0, _SUPPORT_ROW)  # each norm row with its supported-case strip below it
     figure, axes = plt.subplots(
@@ -1681,7 +1751,7 @@ def plot_relative_norms_over_time(curves: Mapping[str, pd.DataFrame], *, styles:
     for row, norm in enumerate(("l2", "h1")):
         for column, field in enumerate(artifact.STATE_ORDER):
             axis, support_axis = axes[2 * row, column], axes[2 * row + 1, column]
-            for index, (label, frame) in enumerate(curves.items()):
+            for index, (label, frame) in enumerate(frames.items()):
                 selected = frame.loc[frame["metric_id"] == f"physical_relative_{norm}_{field}"].sort_values(clock)
                 plotted_time = selected[clock].to_numpy(dtype=np.float64)
                 plotted_time = plotted_time if display_time is None else display_time.values(plotted_time)
@@ -1710,10 +1780,14 @@ def plot_relative_norms_over_time(curves: Mapping[str, pd.DataFrame], *, styles:
             support_axis.yaxis.set_major_locator(MaxNLocator(integer=True))
         axes[2 * row, 0].set_ylabel(f"Relative {norm.upper()} [-]")
         axes[2 * row + 1, 0].set_ylabel("n(τ)" if clock == "phase" else "n(t)")
-    datasets = {label: _dataset_label({(member[2], member[1]) for member in frame.attrs["members"]}) for label, frame in curves.items()}
-    labels = _cohort_note({label: (datasets[label], frame.attrs["phase_label"]) for label, frame in curves.items()}) if clock == "phase" else None
+    datasets = {label: _dataset_label({(member[2], str(member[1])) for member in curve.metadata.members}) for label, curve in curves.items()}
+    cohorts = {label: curve.metadata.phase_label for label, curve in curves.items()}
+    if clock == "phase" and (unlabelled := [label for label, text in cohorts.items() if text is None]):
+        msg = f"Relative-norm curves {unlabelled} over the drying phase lack their cohort label."
+        raise ValueError(msg)
+    labels = _cohort_note({label: (datasets[label], str(text)) for label, text in cohorts.items()}) if clock == "phase" else None
     basis = moisture_display.density_basis_note(artifact.STATE_ORDER)
-    pooled = any(len({member[2] for member in frame.attrs["members"]}) > 1 for frame in curves.values())
+    pooled = any(len({member[2] for member in curve.metadata.members}) > 1 for curve in curves.values())
     reduction = "per-case ratios, equal over the cases of a curve's material" + ("; a pooled role weighs its materials equally" if pooled else "")
     note = plot_layout.series_note(styles, f"{reduction}; gaps are unavailable", basis, labels)
     title = ("Relative norms over drying phase" if clock == "phase" else "Relative norms over physical time") + plot_layout.models_suffix(models)
@@ -1729,14 +1803,16 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
     physical_times: Sequence[float],
     compute_device: str = "cpu",
     device_evidence: dict[str, str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Pool exact-time case evidence without stacking complete trajectories.
 
     ``physical_times`` holds each record's stored hour. Returns the grid coordinates, the pooled mean absolute, mean signed
-    (``error_sum`` over the count) and signed-error standard deviation maps in displayed difference units, and the displayed
-    case spatial means (see ``_spatial_means``) of reference and prediction. A cell any case left non-finite is NaN in all three maps,
-    and a cell with fewer than two finite cases also in the standard deviation map.
+    (``error_sum`` over the count) and signed-error standard deviation maps in displayed difference units, the cells that may
+    set their colour scale (``_on_scale`` in every case), the two companions [2,Y,X] that set it where there is none (per cell
+    the largest absolute error of a case ``_on_scale`` there, then the largest value of either side), and the displayed case
+    spatial means (see ``_spatial_means``) of reference and prediction. A cell any case left without a value is NaN in all three
+    maps, and a cell with fewer than two finite cases also in the standard deviation map.
     """
     if state_field not in {*artifact.STATE_ORDER, _GRAIN_MOISTURE_FIELD}:
         msg = f"Aggregate transient snapshot field is unsupported: {state_field!r}."
@@ -1750,6 +1826,8 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
     error_square_sum: np.ndarray | None = None
     counts: np.ndarray | None = None
     divergent: np.ndarray | None = None
+    on_scale = np.ones((), dtype=bool)
+    valid_error = largest = np.full((), np.nan)  # per cell over the cases: of the pairs ``_on_scale`` the error, of either side the value
     x_values: np.ndarray | None = None
     y_values: np.ndarray | None = None
     reference_means: list[float] = []
@@ -1825,16 +1903,19 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
         if error_sum is None or absolute_error_sum is None or error_square_sum is None or counts is None or divergent is None:
             msg = "Aggregate transient snapshot accumulators were not initialized."
             raise RuntimeError(msg)
-        reference_mean, prediction_mean = _spatial_means(record, state_field, *snapshots)
-        reference_means.append(float(reference_mean[0]))
-        prediction_means.append(float(prediction_mean[0]))
+        reference_means.append(float(_spatial_means(record, state_field, snapshots[0])[0]))
+        prediction_means.append(float(_spatial_means(record, state_field, snapshots[1])[0]))
         # Each case converts to its displayed values before pooling (water with its own dry bulk density), so the pooled
         # errors carry the displayed difference unit, such as pp for phi and water.
         reference_snapshot = _absolute_display(record, state_field, reference_snapshot)
         prediction_snapshot = _absolute_display(record, state_field, prediction_snapshot)
-        # A diverging or unphysical cell gets no pooled error; the remaining cells keep their evidence.
+        # A cell without a value gets no pooled error; the remaining cells keep their evidence.
         finite = mask & np.isfinite(reference_snapshot) & np.isfinite(prediction_snapshot)
         divergent |= mask & ~finite
+        pair = _on_scale(state_field, reference_snapshot, prediction_snapshot)
+        on_scale = on_scale & pair
+        valid_error = np.fmax(valid_error, np.where(pair, np.abs(prediction_snapshot - reference_snapshot), np.nan))
+        largest = np.fmax(largest, np.fmax(reference_snapshot, prediction_snapshot))
         if selected_device is not None and selected_device.backend == "cuda":
             cuda_reference.append(reference_snapshot)
             cuda_prediction.append(prediction_snapshot)
@@ -1882,6 +1963,8 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
         mean_absolute_error,
         mean_error,
         np.sqrt(error_variance),
+        on_scale,
+        np.stack((valid_error, largest)),
         np.asarray(reference_means, dtype=np.float64),
         np.asarray(prediction_means, dtype=np.float64),
     )
@@ -2030,13 +2113,13 @@ def plot_aggregate_error_maps(
     signed = statistic == "mean" and error_mode == error_diagnostics.SIGNED_ERROR
     normalized = statistic == "mean" and error_mode == error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
     divisors = _aggregate_divisors(series, fields, reference_scales) if normalized else {}
-    cells: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    cells: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
     routes: set[str] = set()
     for column, (context, current_records) in enumerate(series.items()):
         for row, field in enumerate(fields):
             if current_records:
                 device_evidence: dict[str, str] = {}
-                x_values, y_values, absolute, signed_mean, std_error, *_ = _aggregate_snapshot_evidence(
+                x_values, y_values, absolute, signed_mean, std_error, on_scale, companions, *_ = _aggregate_snapshot_evidence(
                     current_records,
                     state_field=field,
                     physical_times=selected_times[context],
@@ -2045,7 +2128,7 @@ def plot_aggregate_error_maps(
                 )
                 routes.update(device_evidence.values())
                 displayed = std_error if statistic == "std" else signed_mean if signed else absolute / divisors.get(field, 1.0)
-                cells[row, column] = (x_values, y_values, displayed)
+                cells[row, column] = (x_values, y_values, displayed, on_scale, companions)
     extents = {_map_extent(record) for current_records in admitted.values() for record in current_records}  # also where none is pooled
     if len(extents) != 1:
         msg = "The maps of one figure share one physical extent, but the given contexts have different grids."
@@ -2063,10 +2146,12 @@ def plot_aggregate_error_maps(
         unit = "1" if normalized else _display_unit(field, difference=True)
         definitions: dict[frozenset[tuple[str, str]], field_maps.FieldMapDefinition | None] = {}
         for dataset in dict.fromkeys(datasets):  # one scale per dataset, over the cells of its runs
-            pooled = [cells[row, column][2] for column, key in enumerate(datasets) if key == dataset and (row, column) in cells]
-            available = np.concatenate([values[np.isfinite(values)] for values in pooled]) if pooled else np.empty(0)
+            pooled = [cells[row, column][2:] for column, key in enumerate(datasets) if key == dataset and (row, column) in cells]
+            available = np.concatenate([np.empty(0), *(values[np.isfinite(values)] for values, *_support in pooled)])
+            scaled = np.concatenate([np.empty(0), *(values[np.isfinite(values) & on_scale] for values, on_scale, _held in pooled)])
+            ordered = [held[level] for level in (0, 1) for *_errors, held in pooled]  # every run's valid errors before any value
             mode = error_mode if statistic == "mean" else "Absolute error"
-            definitions[dataset] = _error_definition(field, mode, available) if available.size else None
+            definitions[dataset] = _error_definition(field, mode, available, scaled, ordered) if available.size else None
         bar_label = f"{error_diagnostics.NORMALIZED_ERROR_SYMBOL} [{field_labels.display_unit('1')}]" if normalized else f"[{unit}]"
         for column in range(len(series)):
             definition = definitions[datasets[column]]
@@ -2118,12 +2203,13 @@ def plot_predicted_vs_reference_channels(
     Every panel title ends with its context's case count n(t) (n(τ) at a phase), also 0, also where no context has a case at that
     phase; such a panel says so and the note keeps the phase cohorts. A ``run · dataset`` title breaks after the run as the map
     headers do (``context_labels``). The compared runs of one dataset share one padded range per channel on both axes, so their
-    panels compare by eye; the titles name every series, so no legend repeats them.
+    panels compare by eye; the titles name every series, so no legend repeats them. A predicted state with any non-finite value
+    has no mean (``_spatial_means``), as in the trajectories; its panel counts it.
     """
     fields = _selected_fields(state_fields)
     admitted = _labelled_record_series(records, allow_empty_contexts=True)
     contexts, selected_times, time_text, phase_note = _snapshot_selection(admitted, physical_time=physical_time, phase=phase)
-    styles = _record_styles(contexts, styles)
+    styles = _record_styles(contexts, series.base_styles(styles))  # points: no series line style
     figure, raw_axes = plt.subplots(
         len(fields), len(contexts), figsize=(max(7.2, 5.8 * len(contexts)), max(5.2, 4.6 * len(fields))), layout="constrained", squeeze=False
     )
@@ -2137,7 +2223,7 @@ def plot_predicted_vs_reference_channels(
     }
     for row, field in enumerate(fields):
         limits = {}
-        for dataset in dict.fromkeys(datasets):  # a wet-basis reference mean is NaN where no cell of the case is valid
+        for dataset in dict.fromkeys(datasets):  # a mean is NaN where its state has none (``_spatial_means``)
             pairs = [value for (cell, column), pair in means.items() if cell == row and datasets[column] == dataset for value in pair]
             shown = np.concatenate(pairs) if pairs else np.empty(0)
             shown = shown[np.isfinite(shown)]
@@ -2175,13 +2261,16 @@ def plot_error_distributions(
     state_fields: Sequence[str] = artifact.STATE_ORDER,
     models: Sequence[str] = (),
     run_labels: Mapping[str, str] | None = None,
+    value_axis: str = "auto",
 ) -> Figure:
     """
     Show complete-rollout case-error distributions by stored channel, one box per frame and material in its comparison colour and role hatch.
 
     A box's median line takes the series colour; a series of one case has no box to draw and is one point in its colour instead.
     Where a run spans several materials, its boxes share colour and hatch, so each median carries its material's marker, as does
-    its legend key. ``run_labels`` name the run of each frame in the series labels (``_summary_series``).
+    its legend key. ``run_labels`` name the run of each frame in the series labels (``_summary_series``). ``value_axis`` is the
+    value-axis mode of ``plot_layout.value_axis`` over the series; a box or point above a limited axis is an arrow at its edge
+    with its largest value (``plot_layout.mark_beyond``).
     """
     selected = _full_autonomous_cumulative(case_frame)
     fields = tuple(field for field in _selected_fields(state_fields) if field in artifact.STATE_ORDER)
@@ -2196,19 +2285,36 @@ def plot_error_distributions(
         msg = "Transient case errors must be finite."
         raise ValueError(msg)
     groups = _summary_series(selected, run_labels)
-    styles = _frame_styles(groups, styles)
+    styles = _frame_styles(groups, series.base_styles(styles))  # boxes: no series line style
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=_GROUPED_PANEL_IN)
     axis, width = axes[0, 0], 0.8 / len(groups)
+    plotted = {label: [rows[column].to_numpy(dtype=np.float64) for column in columns] for label, rows in groups.items()}
+    shown = plot_layout.value_axis(plotted, value_axis, boxes=True)
     handles: list[Any] = []
+    beyond: list[plot_layout.Beyond] = []
     for offset, (label, rows) in enumerate(groups.items()):
         style = styles[label]
         positions = np.arange(len(fields)) - 0.4 + width * (offset + 0.5)
-        values = [rows[column].to_numpy(dtype=np.float64) for column in columns]
+        values = plotted[label]
+        if (limit := shown.limit) is not None:  # each box, or the point of one case, above the limited axis
+            kind: Literal["box", "point"] = "point" if len(rows) == 1 else "box"
+            beyond += [
+                plot_layout.Beyond(kind, float(x), None, layout.significant(float(v.max())), int(np.count_nonzero(v > limit)))
+                for x, v in zip(positions, values, strict=True)
+                if v.max() > limit
+            ]
         if len(rows) == 1:  # a zero-height box would show only its median line
             points = [value[0] for value in values]
             handles.append(axis.scatter(positions, points, s=_SINGLETON_MARKER_SIZE, color=style.color, marker=style.marker or "o", zorder=3))
             continue
-        boxes = axis.boxplot(values, positions=positions, widths=0.9 * width, patch_artist=True, medianprops={"color": style.color, "linewidth": 2.0})
+        boxes = axis.boxplot(
+            values,
+            positions=positions,
+            widths=0.9 * width,
+            patch_artist=True,
+            medianprops={"color": style.color, "linewidth": 2.0},
+            flierprops=dict(plot_layout.FLIER_PROPS),
+        )
         for box in boxes["boxes"]:
             box.set(facecolor=style.color, hatch=style.hatch, alpha=0.45, edgecolor=style.color)
         handles.append(Patch(facecolor=style.color, hatch=style.hatch))
@@ -2219,77 +2325,76 @@ def plot_error_distributions(
     axis.set_xticks(np.arange(len(fields)), [field_labels.field_label(field, mathtext=True) for field in fields])
     axis.set_ylabel(f"Normalized RMSE [{field_labels.display_unit('1')}]")
     axis.grid(axis="y", alpha=0.25)
-    wide = _log_if_wide(axis, _run_values(groups, columns))
+    plot_layout.apply_value_axis(axis, shown)
     _at_least_zero(axis)
+    plot_layout.mark_beyond(axis, beyond)
     figure_layout.set_figure_title(
         figure,
         axes,
         "Full-rollout case error distributions" + plot_layout.models_suffix(models),
-        note=plot_layout.series_note(styles, moisture_display.density_basis_note(fields), wide),
+        note=plot_layout.series_note(styles, moisture_display.density_basis_note(fields), shown.note),
     )
     labels, legend_groups = _run_entries(handles, list(groups), _summary_runs(groups))
     figure_layout.add_legend(figure, axes, handles, labels, groups=legend_groups)
     return figure
 
 
-def _thinned_finite_errors(record: Any, field: str) -> tuple[np.ndarray, np.ndarray, int, int, int]:
+def _thinned_finite_errors(record: Any, field: str) -> tuple[np.ndarray, np.ndarray, int, tuple[int, int, int]]:
     """
-    Return one record's thinned finite reference values (signed), absolute errors, element, raw non-finite and masked counts.
+    Return one record's thinned finite reference values (signed) and absolute errors, its element count and its ``_invalid_counts``.
 
-    An element is raw non-finite where a stored value of either side is; it is display-masked where both are finite but the
-    wet-basis conversion masks it (negative water). Finite errors are kept at fixed element positions up to the point limit;
-    index arrays copy them, so the record's full arrays are released when this returns.
+    An element of finite negative water on either side keeps its error where it has a wet-basis value. Finite errors are kept at
+    fixed element positions up to the point limit; index arrays copy them, so the record's full arrays are released when this returns.
     """
     _times, reference, prediction = _trajectory_values(record, field)
     shown_reference = _absolute_display(record, field, reference[1:])
     target = shown_reference.ravel()
     if moisture_display.is_moisture_field(field):
-        # Each record converts with its own dry bulk density; a cell unphysical in either field is masked.
+        # Each record converts with its own dry bulk density.
         difference = _absolute_display(record, field, prediction[1:]) - shown_reference
     else:
         difference = _display_state_values(field, prediction[1:] - reference[1:], error=True)
     error = np.abs(difference.ravel())
-    finite = np.isfinite(error)
-    raw = int(np.count_nonzero(~(np.isfinite(reference[1:]) & np.isfinite(prediction[1:]))))
     kept = np.arange(0, error.size, max(1, int(np.ceil(error.size / _TARGET_MAGNITUDE_POINT_LIMIT))))
-    kept = kept[finite[kept]]
-    return target[kept], error[kept], error.size, raw, error.size - int(np.count_nonzero(finite)) - raw
+    kept = kept[np.isfinite(error[kept])]
+    return target[kept], error[kept], error.size, _invalid_counts(field, difference, (reference[1:], prediction[1:]))
 
 
-def _finite_error_trend(records: Sequence[Any], field: str) -> tuple[np.ndarray, np.ndarray, int, int, int]:
+def _finite_error_trend(records: Sequence[Any], field: str) -> tuple[np.ndarray, np.ndarray, int, int, int, int]:
     """
-    Return target-magnitude bin centers and median finite absolute errors, plus the exact raw non-finite, display-masked and total counts.
+    Return target-magnitude bin centers and median finite absolute errors, plus the exact ``_invalid_counts`` and total count.
 
-    The bins and medians describe the thinned finite errors only. The excluded errors are counted over every element, raw
-    non-finite (diverging) apart from those the wet-basis display masks, so the plot names them instead of hiding them.
+    The bins and medians describe the thinned finite errors only. The errors left out (non-finite, or of water with no wet-basis
+    value) and the elements of negative water are counted over every element, so the plot names them instead of hiding them.
     """
     target_chunks: list[np.ndarray] = []
     error_chunks: list[np.ndarray] = []
-    total = diverging = masked = 0
+    total = diverging = without_basis = negative = 0
     for record in records:
-        target, error, count, non_finite, display_masked = _thinned_finite_errors(record, field)
+        target, error, count, invalid = _thinned_finite_errors(record, field)
         target_chunks.append(target)
         error_chunks.append(error)
         total += count
-        diverging += non_finite
-        masked += display_masked
+        diverging += invalid[0]
+        without_basis += invalid[1]
+        negative += invalid[2]
     targets = np.concatenate(target_chunks)
     errors = np.concatenate(error_chunks)
     if not targets.size:
-        return np.empty(0), np.empty(0), diverging, masked, total
+        return np.empty(0), np.empty(0), diverging, without_basis, negative, total
     edges = np.unique(np.quantile(targets, np.linspace(0.0, 1.0, _TARGET_MAGNITUDE_BIN_COUNT + 1)))
     count = max(1, len(edges) - 1)
     bins = np.clip(np.digitize(targets, edges[1:-1], right=True), 0, count - 1)
     present = [index for index in range(count) if np.any(bins == index)]
     centers = np.asarray([float(np.median(targets[bins == index])) for index in present])
     medians = np.asarray([float(np.median(errors[bins == index])) for index in present])
-    return centers, medians, diverging, masked, total
+    return centers, medians, diverging, without_basis, negative, total
 
 
 def _wrapped(figure: Figure, text: str, width_in: float) -> str:
     """Return ``text`` broken at spaces outside its mathtext into lines no wider than ``width_in`` at the note size; a longer word stays whole."""
     lines = [""]
-    for word in _NOTE_WORD.findall(text):
+    for word in figure_layout.TEXT_WORD.findall(text):
         probe = figure.text(0.0, 0.0, f"{lines[-1]} {word}", fontsize=figure_layout.NOTE_PT)
         fits = probe.get_window_extent().width / figure.dpi <= width_in
         probe.remove()
@@ -2310,8 +2415,9 @@ def plot_error_vs_target_magnitude(
     """
     Plot bounded trajectory-element error trends against the displayed (signed) reference value, one panel per field.
 
-    Each series takes its comparison style; the exact counts of non-finite values a series leaves out stand in the note, one line
-    per run in the legend's order with each of its datasets' counts and their denominator, wrapped to the panel's width.
+    Each series takes its comparison style; the exact counts of its non-finite values, which it leaves out, and of its negative
+    water, kept where it has a wet-basis value, stand in the note, one line per run in the legend's order with each of its
+    datasets' counts and their denominator, wrapped to the panel's width.
     """
     fields = _selected_fields(state_fields)
     admitted = {label: tuple(records) for label, records in series.items()}
@@ -2320,17 +2426,18 @@ def plot_error_vs_target_magnitude(
         raise ValueError(msg)
     styles = _record_styles(admitted, styles)
     figure, axes = figure_layout.panel_figure(len(fields), 1, panel_in=(7.0, 3.6))
-    # Per series in the legend's order, its fields' excluded values: raw non-finite apart from display-masked water.
-    excluded: dict[str, list[str]] = {label: [] for label in admitted}
+    # Per series in the legend's order, its fields' counts of non-finite values and of negative water.
+    invalid: dict[str, list[str]] = {label: [] for label in admitted}
     for row, field in enumerate(fields):
         axis = axes[row, 0]
         for label, records in admitted.items():
-            centers, medians, diverging, masked, total = _finite_error_trend(records, field)
+            centers, medians, diverging, without_basis, negative, total = _finite_error_trend(records, field)
             style = styles[label]
             axis.plot(centers, medians, color=style.color, linestyle=style.linestyle, marker=style.marker or "o", linewidth=2.0, label=label)
-            parts = [f"{count} {kind}" for count, kind in ((diverging, "non-finite"), (masked, "negative water masked")) if count]
-            if parts:  # the medians describe finite errors; the exact counts of excluded values are named, never hidden
-                excluded[label].append(f"{_display_symbol(field)} {', '.join(parts)} of {total}")
+            kinds = ((diverging, "non-finite"), (negative, _negative_water_text(without_basis)))
+            parts = [f"{count} {kind}" for count, kind in kinds if count]
+            if parts:  # the medians describe finite errors; the exact counts of invalid values are named, never hidden
+                invalid[label].append(f"{_display_symbol(field)} {', '.join(parts)} of {total}")
         axis.set_xlabel(f"Reference value — {_display_label(field)}")  # the parity plot's form, so the label keeps its own capital
         axis.set_ylabel(f"Median absolute error [{_display_unit(field, difference=True)}]")
         axis.grid(alpha=0.25)
@@ -2338,9 +2445,9 @@ def plot_error_vs_target_magnitude(
     datasets = {label: _dataset_label(_dataset_key(records)) for label, records in admitted.items()}
     runs = _series_runs(datasets)
     # One line per run, each of its datasets with its own counts, a series without a run alone; the legend's run order holds
-    # before a run without an excluded value drops out.
-    lines: dict[str, list[str]] = {runs.get(label, label): [] for label in excluded}
-    for label, parts in excluded.items():
+    # before a run without an invalid value drops out.
+    lines: dict[str, list[str]] = {runs.get(label, label): [] for label in invalid}
+    for label, parts in invalid.items():
         if parts:
             lines[runs.get(label, label)].append(f"{datasets[label]} ({'; '.join(parts)})" if label in runs else "; ".join(parts))
     lines = {heading: entries for heading, entries in lines.items() if entries}
@@ -2349,8 +2456,8 @@ def plot_error_vs_target_magnitude(
         figure.draw_without_rendering()
         width_in = axes[0, 0].get_window_extent().width / figure.dpi
     notes = [_wrapped(figure, f"{heading}: {'; '.join(entries)}", width_in) for heading, entries in lines.items()]
-    intro = "all stored post-origin times; deterministic bounded bins" + ("; excluded values:" if notes else "")
-    note = plot_layout.series_note(styles, intro, *notes)
+    counted = f"non-finite values and those with {_NO_BASIS} left out, other negative water kept:" if notes else None
+    note = plot_layout.series_note(styles, "all stored post-origin times; deterministic bounded bins", counted, *notes)
     figure_layout.set_figure_title(figure, axes, "Error vs reference value" + plot_layout.models_suffix(models), note=note)
     _legend(figure, axes, runs)
     return figure
@@ -2390,40 +2497,6 @@ def maximum_error_physical_time(
     return float(times[1 + int(np.argmax(np.where(np.isfinite(scores), scores, np.inf)))])
 
 
-def _run_values(groups: Mapping[str, pd.DataFrame], columns: Sequence[str]) -> dict[tuple[str, str], list[np.ndarray]]:
-    """Return every run's (model kind, checkpoint) plotted groups: the values of each of ``columns`` in each of its series (``_summary_series``)."""
-    values: dict[tuple[str, str], list[np.ndarray]] = {}
-    for rows in groups.values():
-        run = (str(rows["model_kind"].iloc[0]), str(rows["checkpoint_sha256"].iloc[0]))
-        values.setdefault(run, []).extend(rows[column].to_numpy(dtype=np.float64) for column in columns)
-    return values
-
-
-def _log_if_wide(axis: Axes, values: Mapping[Any, Sequence[np.ndarray]], *, sides: Sequence[Literal["x", "y"]] = ("y",)) -> str | None:
-    """
-    Put the ``sides`` of ``axis`` on a labelled log scale when a run's largest value exceeds ``_WIDE_RANGE`` times every other run's medians.
-
-    ``values`` holds each run's plotted groups (a box, a bar, a series of points); another run's median is the largest median of
-    its groups, never the median of its pooled values. The returned note says so and counts the non-positive values the log axis
-    cannot show, never clipping them silently. Without another run with a value, or below the ratio, nothing changes (``None``).
-    """
-    finite = {run: [group[np.isfinite(group)] for group in groups] for run, groups in values.items()}
-    finite = {run: shown for run, groups in finite.items() if (shown := [group for group in groups if group.size])}
-    if len(finite) < _SEVERAL_RUNS:
-        return None
-    medians = {run: max(float(np.median(group)) for group in groups) for run, groups in finite.items()}
-    largest = {run: max(float(group.max()) for group in groups) for run, groups in finite.items()}
-    if not any(largest[run] > _WIDE_RANGE * max(median for other, median in medians.items() if other != run) for run in finite):
-        return None
-    for side in sides:
-        figure_layout.set_log_scale(axis, side)
-        label = axis.yaxis.get_label() if side == "y" else axis.xaxis.get_label()
-        label.set_text(f"{label.get_text()} (log scale)")
-    hidden = sum(int(np.count_nonzero(group <= 0.0)) for groups in finite.values() for group in groups)
-    note = f"log scale: one run exceeds {_WIDE_RANGE:g} times the largest group median of every other run"
-    return note + (f"; {hidden} non-positive values cannot be shown on it" if hidden else "")
-
-
 def _at_least_zero(axis: Axes) -> None:
     """Keep the lower limit of a linear non-negative error axis at zero or above, so no later widening shows negative errors."""
     lower, upper = axis.get_ylim()
@@ -2459,12 +2532,16 @@ def plot_channel_error(
     state_fields: Sequence[str] = artifact.STATE_ORDER,
     models: Sequence[str] = (),
     run_labels: Mapping[str, str] | None = None,
+    value_axis: str = "auto",
 ) -> Figure:
     """
     Compare complete-rollout normalized RMSE for selected stored states, one bar per frame and material in its comparison colour and role hatch.
 
     Where a run spans several materials, each bar carries its material's marker at its top. A frame of ``summary_frame``
     without a finite full-rollout error has no bar, and the note names it. ``run_labels`` name the runs as in ``_summary_series``.
+    ``value_axis`` is the value-axis mode of ``plot_layout.value_axis`` over the series: on a log axis, where a bar's length
+    would start at an arbitrary floor, each bar is a point in its colour and its material's marker instead; a bar above a
+    limited linear axis ends at its edge with a break mark and its value (``plot_layout.mark_beyond``).
     """
     selected = _full_autonomous_cumulative(summary_frame)
     fields = tuple(field for field in _selected_fields(state_fields) if field in artifact.STATE_ORDER)
@@ -2476,20 +2553,31 @@ def plot_channel_error(
         msg = "Transient channel-error plot lacks per-state normalized RMSE."
         raise ValueError(msg)
     groups = _summary_series(selected, run_labels)
-    styles = _frame_styles(groups, styles)
+    styles = _frame_styles(groups, series.base_styles(styles))  # bars: no series line style
     positions = np.arange(len(columns), dtype=np.float64)
     width = 0.8 / len(groups)
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=_GROUPED_PANEL_IN)
     axis = axes[0, 0]
-    handles: list[Any] = []
-    for offset, (label, rows) in enumerate(groups.items()):
+    for label, rows in groups.items():
         if len(rows) != 1:
             msg = f"Transient channel-error plot requires one summary row per frame and material; {label!r} has {len(rows)}."
             raise ValueError(msg)
+    plotted = {label: list(rows[columns].to_numpy(dtype=np.float64)[0, :, None]) for label, rows in groups.items()}
+    shown = plot_layout.value_axis(plotted, value_axis)
+    handles: list[Any] = []
+    beyond: list[plot_layout.Beyond] = []
+    for offset, (label, rows) in enumerate(groups.items()):
         style = styles[label]
         values = rows[columns].to_numpy(dtype=np.float64)[0]
         centres = positions - 0.4 + width * (offset + 0.5)
+        if shown.log:  # a bar's length on a log axis starts at an arbitrary floor: the value is a point in the bar's colour and marker
+            marker = style.marker or _material_marker(str(rows["material_family"].iloc[0]))
+            handles.append(axis.scatter(centres, values, s=_SINGLETON_MARKER_SIZE, color=style.color, marker=marker, edgecolors="0.2", zorder=3))
+            continue
         bars = axis.bar(centres, values, width=width, color=style.color, hatch=style.hatch, edgecolor="0.2", label=label)
+        if (limit := shown.limit) is not None:
+            cut = [(float(x), float(v)) for x, v in zip(centres, values, strict=True) if v > limit]
+            beyond += [plot_layout.Beyond("bar", x, None, layout.significant(v)) for x, v in cut]
         handles.append(bars)
         if style.marker is not None:  # the bars of one run's materials share colour and hatch: the material marker tells them apart
             marks = axis.scatter(centres, values, marker=style.marker, color="white", edgecolors="0.2", s=_SINGLETON_MARKER_SIZE, zorder=3)
@@ -2497,11 +2585,12 @@ def plot_channel_error(
     axis.set_xticks(positions, [field_labels.field_label(field, mathtext=True) for field in fields])
     axis.set_ylabel(f"Normalized RMSE [{field_labels.display_unit('1')}]")
     axis.grid(axis="y", alpha=0.25)
-    wide = _log_if_wide(axis, _run_values(groups, columns))
-    shown = set(selected.loc[np.asarray(np.isfinite(selected[columns].to_numpy(dtype=np.float64)).any(axis=1), dtype=bool), "frame"])
-    missing = [f"{frame}: no finite full-rollout error" for frame in dict.fromkeys(summary_frame["frame"]) if frame not in shown]
+    plot_layout.apply_value_axis(axis, shown)
+    plot_layout.mark_beyond(axis, beyond)
+    drawn = set(selected.loc[np.asarray(np.isfinite(selected[columns].to_numpy(dtype=np.float64)).any(axis=1), dtype=bool), "frame"])
+    missing = [f"{frame}: no finite full-rollout error" for frame in dict.fromkeys(summary_frame["frame"]) if frame not in drawn]
     title = "Full-rollout per-state error" + plot_layout.models_suffix(models)
-    note = plot_layout.series_note(styles, moisture_display.density_basis_note(fields), wide, *missing)
+    note = plot_layout.series_note(styles, moisture_display.density_basis_note(fields), shown.note, *missing)
     figure_layout.set_figure_title(figure, axes, title, note=note)
     labels, legend_groups = _run_entries(handles, list(groups), _summary_runs(groups))
     figure_layout.add_legend(figure, axes, handles, labels, groups=legend_groups)
@@ -2509,20 +2598,32 @@ def plot_channel_error(
 
 
 def plot_horizon_error(
-    summary_frame: pd.DataFrame, *, styles: series.SeriesStyles, models: Sequence[str] = (), run_labels: Mapping[str, str] | None = None
+    summary_frame: pd.DataFrame,
+    *,
+    styles: series.SeriesStyles,
+    steps: Mapping[str, float],
+    models: Sequence[str] = (),
+    run_labels: Mapping[str, str] | None = None,
 ) -> Figure:
     """
     Plot rollout-index and physical-time views without conflating axes; ``run_labels`` name the runs as in ``_summary_series``.
 
-    A frame and material keeps its comparison colour and role line style and takes its material's marker; the reduction scope is
-    the marker fill (cumulative filled, endpoint open). Every requested horizon keeps its place, also one without a supported
-    case; both panels break a line at a horizon the series lacks, the elapsed-time panel on padded limits with hour ticks that
-    follow the span. A horizon without a case of any series says so under its tick, one that only some drawn series lack carries
-    one grey x on the axis line, at no error value, under its own key. In the elapsed-time panel a full-horizon point, which ends
-    each case at its own time, carries a keyed ring. A frame of ``summary_frame`` without a finite rolling-origin error, rows or
-    not, has no line, and the note names it; the note also lists each frame and material's horizons without a case, a zero-case
-    row or no row at all, and names one without a case at any horizon, which has no line either. Without a case of any series at
-    any horizon both panels stay empty, every tick saying so; a summary without rolling-origin rows raises ``ValueError``.
+    A frame and material keeps its comparison colour and line style and takes its comparison marker, else its material's (the role's
+    where the comparison holds several steps); the reduction scope is the marker fill (cumulative filled, endpoint open). Every
+    requested horizon keeps its place, also one without a supported case; both panels break a line at a horizon the series lacks,
+    the elapsed-time panel on padded limits with hour ticks that follow the span. A horizon without a case of any series says so
+    under its tick, one that only some drawn series lack carries one grey x on the axis line, at no error value, under its own
+    key. In the elapsed-time panel a full-horizon point, which ends each case at its own time, carries a keyed ring. A frame of
+    ``summary_frame`` without a finite rolling-origin error, rows or not, has no line, and the note names it; the note also lists
+    each frame and material's horizons without a case, a zero-case row or no row at all, and names one without a case at any
+    horizon, which has no line either. Without a case of any series at any horizon both panels stay empty, every tick saying so;
+    a summary without rolling-origin rows raises ``ValueError``.
+
+    ``steps`` holds each frame's evaluated step in hours, by which every fixed horizon (``artifact.FIXED_HORIZONS_H``) keeps its
+    place too. One that is no whole multiple of a step (``artifact.applicable_horizons_h``) is not applicable, never a missing
+    case: the frames of one role at different steps are scored on the times they share, so it is not applicable to every series
+    of that role. Its tick says «n/a» where it applies to no series, and the note names each step's horizons «not applicable at
+    Δt 1 h». A frame without its step raises ``ValueError``.
     """
     required = {
         "frame",
@@ -2544,8 +2645,16 @@ def plot_horizon_error(
         msg = "Horizon-error plot requires rolling-origin summaries."
         raise ValueError(msg)
     selected = rolling.loc[rolling["contributing_record_count"] > 0].copy()
-    # Every requested horizon keeps its place, also one no series supports, so no line joins across it in either panel.
-    horizons = tuple(sorted(rolling["requested_horizon"].unique(), key=horizon_order))
+    roles = dict(zip(rolling["frame"].astype(str), rolling["dataset_role"].astype(str), strict=True))
+    if stepless := [frame for frame in roles if frame not in steps]:
+        msg = f"Horizon-error plot needs every frame's evaluated Δt to tell an inapplicable horizon from a missing case; {stepless} lack one."
+        raise ValueError(msg)
+    inapplicable = {step: artifact.applicable_horizons_h(step)[1] for step in sorted({float(steps[frame]) for frame in roles})}
+    not_applicable: dict[str, set[Any]] = {}  # per role: the horizons one of its frames' steps cannot evaluate
+    for frame, role in roles.items():
+        not_applicable.setdefault(role, set()).update(inapplicable[float(steps[frame])])
+    # Every requested and fixed horizon keeps its place, also one no series supports, so no line joins across it in either panel.
+    horizons = tuple(sorted({*rolling["requested_horizon"], *artifact.FIXED_HORIZONS_H}, key=horizon_order))
     horizon_positions = {value: position for position, value in enumerate(horizons)}
     elapsed_hours = selected["elapsed_physical_time_median"].to_numpy(dtype=np.float64)
     display_time = time_ui.physical_time_display(elapsed_hours if elapsed_hours.size else (0.0,), preferred_unit="auto")  # hours without a case
@@ -2561,10 +2670,10 @@ def plot_horizon_error(
             unsupported.append(f"{series_label}: no case at any horizon")
             continue
         for value in horizons:
-            if value not in set(rows["requested_horizon"]):
+            if value not in set(rows["requested_horizon"]) and value not in not_applicable[str(held["dataset_role"].iloc[0])]:
                 lacking_by_horizon.setdefault(value, []).append(series_label)
         style = styles[series_label]
-        marker = _material_marker(str(rows["material_family"].iloc[0]))
+        marker = style.marker or _material_marker(str(rows["material_family"].iloc[0]))
         for scope, group in rows.groupby("scope", sort=False):
             ordered = group.assign(_position=group["requested_horizon"].map(horizon_positions)).sort_values("_position")
             line = {"color": style.color, "linestyle": style.linestyle, "marker": marker}
@@ -2578,12 +2687,13 @@ def plot_horizon_error(
             axes[1].plot(elapsed, errors, **line)
             full = (gaps["requested_horizon"] == "full").to_numpy()
             if full.any():  # the full horizon ends each case at its own time, unlike a fixed number of transitions: a keyed ring marks it
-                ring = {"s": 120, "facecolors": "none", "edgecolors": _NEUTRAL_COLOUR, "linewidths": 1.2}
-                axes[1].scatter(elapsed[full], errors[full], **ring, label=_FULL_HORIZON)
-    # A horizon no series supports says so under its tick; one some drawn series lack gets one grey x on the axis line, which
-    # claims no error value; the note names each horizon's drawn series without a case once.
+                axes[1].scatter(elapsed[full], errors[full], **_RING, label=_FULL_HORIZON)
+    # A horizon no series supports says so under its tick («n/a» where it applies to none); one some drawn series lack gets one
+    # grey x on the axis line, which claims no error value; the note names each horizon's drawn series without a case once.
     supported = set(selected["requested_horizon"])
-    axes[0].set_xticks(np.arange(len(horizons)), [str(value) if value in supported else f"{value}\nno case" for value in horizons])
+    applies = {value: any(value not in excluded for excluded in not_applicable.values()) for value in horizons}
+    ticks = [_horizon_text(value) + ("" if value in supported else "\nno case" if applies[value] else "\nn/a") for value in horizons]
+    axes[0].set_xticks(np.arange(len(horizons)), ticks)
     if partial := [horizon_positions[value] for value in horizons if value in supported and value in lacking_by_horizon]:
         axes[0].plot(
             partial,
@@ -2598,11 +2708,14 @@ def plot_horizon_error(
         )
     drawn = len(groups) - len(unsupported)
     unsupported.extend(
-        f"no case at horizon {value}: " + ("every drawn series" if len(lacking) == drawn > 1 else ", ".join(lacking))
+        f"no case at horizon {_horizon_text(value)}: " + ("every drawn series" if len(lacking) == drawn > 1 else ", ".join(lacking))
         for value in horizons
         if (lacking := lacking_by_horizon.get(value))
     )
-    axes[0].set_xlabel("Requested horizon [transitions]")
+    unsupported.extend(
+        f"not applicable at {_step_text(step)}: {', '.join(map(_horizon_text, values))} h" for step, values in inapplicable.items() if values
+    )
+    axes[0].set_xlabel("Requested horizon [h]")
     if elapsed_hours.size:
         display_time.configure(axes[1])
         axes[1].set_xlim(*_padded(*display_time.values((display_time.minimum_hours, display_time.maximum_hours))))
@@ -2623,14 +2736,21 @@ def plot_horizon_error(
 
 
 def plot_endpoint_vs_cumulative(
-    summary_frame: pd.DataFrame, *, styles: series.SeriesStyles, models: Sequence[str] = (), run_labels: Mapping[str, str] | None = None
+    summary_frame: pd.DataFrame,
+    *,
+    styles: series.SeriesStyles,
+    models: Sequence[str] = (),
+    run_labels: Mapping[str, str] | None = None,
+    value_axis: str = "auto",
 ) -> Figure:
     """
     Compare endpoint and cumulative central error without conflating scopes: a point per mode and horizon of a frame and material, in its style.
 
     A pair with an unavailable (a missing scope row included) or non-finite side is left out and counted in the note; a frame of
     ``summary_frame`` without a finite pair has no point, and the note names it. Both axes share one range, from zero on the
-    linear scale. ``run_labels`` name the runs as in ``_summary_series``.
+    linear scale. ``run_labels`` name the runs as in ``_summary_series``; ``value_axis`` is the mode of ``plot_layout.value_axis``
+    over the series, for both axes: a point beyond a limited linear range is an arrow out of the edge that cuts it, with both its
+    values (``plot_layout.mark_beyond``).
     """
     required = {
         "frame",
@@ -2659,32 +2779,42 @@ def plot_endpoint_vs_cumulative(
     if not pairs:
         msg = "Endpoint comparison requires paired cumulative and endpoint evidence."
         raise ValueError(msg)
-    styles = _frame_styles({label: groups[label] for label in pairs}, styles)
+    styles = _frame_styles({label: groups[label] for label in pairs}, series.base_styles(styles))  # points: no series line style
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(5.5, 5.0))
     axis = axes[0, 0]
-    values: dict[tuple[str, str], list[np.ndarray]] = {}
     for label, pivot in pairs.items():
         style = styles[label]
         axis.scatter(pivot["cumulative"], pivot["endpoint"], color=style.color, marker=style.marker or "o", label=label)
-        run = (str(groups[label]["model_kind"].iloc[0]), str(groups[label]["checkpoint_sha256"].iloc[0]))
-        values.setdefault(run, []).append(pivot[["cumulative", "endpoint"]].to_numpy(dtype=np.float64).ravel())
+    values = {label: [pivot[["cumulative", "endpoint"]].to_numpy(dtype=np.float64).ravel()] for label, pivot in pairs.items()}
+    scale = plot_layout.value_axis(values, value_axis)
     shown_values = np.concatenate([part for parts in values.values() for part in parts])
     axis.set_xlabel(f"Cumulative central error [{field_labels.display_unit('1')}]")
     axis.set_ylabel(f"Endpoint central error [{field_labels.display_unit('1')}]")
-    wide = _log_if_wide(axis, values, sides=("x", "y"))
+    plot_layout.apply_value_axis(axis, scale, sides=("x", "y"))
     positive = shown_values[shown_values > 0.0]
-    lower = float(positive.min()) if wide and positive.size else 0.0  # a log diagonal starts at the smallest positive value
-    maximum = float(np.max(shown_values))
+    lower = float(positive.min()) if scale.log and positive.size else 0.0  # a log diagonal starts at the smallest positive value
+    maximum = float(np.max(shown_values)) if scale.limit is None else scale.limit
     axis.plot((lower, maximum), (lower, maximum), linestyle="--", color="black", gid=figure_layout.REFERENCE_GID)
     # Equal limits on either scale keep the diagonal the parity line, the linear ones from zero, so a legend fit widens both alike.
-    limits = (lower / _LOG_PAD, maximum * _LOG_PAD) if wide else (0.0, _padded(0.0, maximum)[1])
+    limits = (lower / _LOG_PAD, maximum * _LOG_PAD) if scale.log else (0.0, maximum if scale.limit is not None else _padded(0.0, maximum)[1])
     axis.set_xlim(limits)
     axis.set_ylim(limits)
+    if (limit := scale.limit) is not None:  # a pair beyond the limited range: on the edge that cuts it, ``None`` there
+        points = np.concatenate([pivot[["cumulative", "endpoint"]].to_numpy(dtype=np.float64) for pivot in pairs.values()])
+        significant = layout.significant
+        plot_layout.mark_beyond(
+            axis,
+            [
+                plot_layout.Beyond("pair", None if x > limit else float(x), None if y > limit else float(y), f"{significant(x)}, {significant(y)}")
+                for x, y in points
+                if max(x, y) > limit
+            ],
+        )
     axis.grid(alpha=0.25)
     shown = {groups[label]["frame"].iloc[0] for label in pairs}
     missing = [f"{frame}: no paired endpoint and cumulative evidence" for frame in dict.fromkeys(summary_frame["frame"]) if frame not in shown]
     dropped = f"{left_out} pair{'s' if left_out > 1 else ''} with an unavailable or non-finite error not shown" if left_out else None
-    note = plot_layout.series_note(styles, wide, dropped, *missing)
+    note = plot_layout.series_note(styles, scale.note, dropped, *missing)
     figure_layout.set_figure_title(figure, axes, "Endpoint vs cumulative error" + plot_layout.models_suffix(models), note=note)
     _legend(figure, axes, _summary_runs({label: groups[label] for label in pairs}))
     return figure
@@ -2706,9 +2836,10 @@ def plot_target_time(
     two times to target, in hours like every time axis. A censored pair (both sides available, one or both without reaching the
     target) is an open marker at the bounds it has: a side that did not reach the target stands at its final time, a lower bound
     marked by a grey arrow toward later times on that side's axis (right for the reference, up for the prediction), so neither a
-    bound nor two equal bounds read as observed times; a censored pair without a final time is only counted. Both axes share
-    padded limits, and a panel without any reached pair says so. The note keeps every frame's reached, censored and unavailable
-    counts, also of a frame without a drawn pair.
+    bound nor two equal bounds read as observed times; a censored pair without a final time is only counted. A pair whose
+    predicted target evidence rests on a state with negative water carries a keyed ring. Both axes share padded limits, and a
+    panel without any reached pair says so. The note keeps every frame's reached, censored and unavailable counts, also of a
+    frame without a drawn pair, and the count of its pairs with negative predicted water where there is one.
     """
     groups = {str(label): tuple(selected) for label, selected in (records if isinstance(records, Mapping) else {"": records}).items()}
     runs = {label: (run_labels or {}).get(label, label) for label in groups}
@@ -2716,10 +2847,11 @@ def plot_target_time(
     by_material: dict[str, list[Any]] = {}  # the records of each model and material, the series a style is resolved for
     points: dict[tuple[str, str, bool], list[tuple[float, float]]] = {}  # (series, material, censored): (reference, prediction) hours
     bounded: dict[str, list[tuple[float, float]]] = {side: [] for side, _direction in _BOUND_ARROWS}  # the pairs whose side is a bound
+    ringed: list[tuple[float, float]] = []  # the pairs whose prediction holds negative water up to its target evidence
     notices = []
     datasets: dict[str, str] = {}  # each series' dataset label, which its name ends with
     for label, selected in groups.items():
-        reached = censored = unavailable = 0
+        reached = censored = unavailable = negative = 0
         for record in sorted(selected, key=lambda held: _material_label(_record_material(held))):  # the views' material order
             material = _record_material(record)
             dataset = _dataset_label({(material, str(_value(record, "identity").get("dataset_role")))})
@@ -2738,17 +2870,21 @@ def plot_target_time(
             pair_reached = all(isinstance(time, Real) for time in times)
             reached += pair_reached
             censored += not pair_reached
+            marked = target.get("predicted_negative_water") is True
+            negative += marked
             reference_value, predicted_value = (
                 time if isinstance(time, Real) else target.get(f"{side}_final_time") for time, side in zip(times, sides, strict=True)
             )
             if isinstance(reference_value, Real) and isinstance(predicted_value, Real):
                 pair = (float(reference_value), float(predicted_value))
                 points.setdefault((name, material, not pair_reached), []).append(pair)
+                ringed += [pair] if marked else []
                 for (side, _direction), time in zip(_BOUND_ARROWS, times, strict=True):  # reference, then prediction, as ``sides``
                     if not isinstance(time, Real):
                         bounded[side].append(pair)
         role = display_labels.evaluation_role_display_label(str(_value(selected[0], "identity").get("dataset_role"))) if selected else label
-        notices.append(f"{f'{runs[label]} · ' if several else ''}{role}: paired reached {reached}, censored {censored}, unavailable {unavailable}")
+        counts = f"paired reached {reached}, censored {censored}, unavailable {unavailable}" + (f", negative water {negative}" if negative else "")
+        notices.append(f"{f'{runs[label]} · ' if several else ''}{role}: {counts}")
     styles = _record_styles(by_material, styles)
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(6.5, 6.0))
     axis = axes[0, 0]
@@ -2774,6 +2910,9 @@ def plot_target_time(
             )
             label = f"{side.capitalize()} not reached: final time, a lower bound"  # the arrow's legend key, under the open marker
             axis.plot([], [], color=_NEUTRAL_COLOUR, marker=glyph, markersize=10, linestyle="none", label=label)
+    if ringed:
+        x_values, y_values = (display_time.values(pair[side] for pair in ringed) for side in (0, 1))
+        axis.scatter(x_values, y_values, **_RING, label=_NEGATIVE_WATER)
     display_time.configure(axis)
     display_time.configure(axis, dimension="y")
     lower, upper = _padded(*display_time.values((display_time.minimum_hours, display_time.maximum_hours)))
@@ -2795,7 +2934,7 @@ def plot_target_time(
 
 
 def plot_training_performance_vs_compute(
-    performance: pd.DataFrame,
+    performance: evaluation_tables.MatchedPerformanceTable,
     *,
     lineage: comparison.LineageComparison,
     styles: series.SeriesStyles | None = None,
@@ -2823,19 +2962,20 @@ def plot_training_performance_vs_compute(
         "requested_horizon",
         "scope",
     }
-    if not isinstance(performance, pd.DataFrame) or not required.issubset(performance):
+    rows = performance.rows
+    if not required.issubset(rows):
         msg = "Matched-compute plot requires arm, compute, metric, checkpoint, mode, horizon, and scope."
         raise ValueError(msg)
-    arms = set(performance["comparison_arm"])
+    arms = set(rows["comparison_arm"])
     if arms != {"A0", "A1", "B"}.difference(arm.arm for arm in unavailable):
         msg = "Matched-compute plot requires rows for exactly the A0/A1/B arms that have a result."
         raise ValueError(msg)
-    matched_rows = performance["comparison_arm"].isin(("A1", "B"))
-    clocks = set(performance.loc[matched_rows, "compute_clock"]) if "compute_clock" in performance else set()
+    matched_rows = rows["comparison_arm"].isin(("A1", "B"))
+    clocks = set(rows.loc[matched_rows, "compute_clock"]) if "compute_clock" in rows else set()
     if matched_rows.any() and clocks != {"supervised_transitions"}:
         msg = "Matched A1/B plot requires persisted committed supervised transitions for every arm with a result."
         raise ValueError(msg)
-    selected = performance.loc[performance["scope"] == "cumulative"].copy()
+    selected = rows.loc[rows["scope"] == "cumulative"].copy()
     if selected.empty:
         msg = "Matched-compute plot requires cumulative Evaluation evidence."
         raise ValueError(msg)
@@ -2868,7 +3008,7 @@ def plot_training_performance_vs_compute(
                 axis.scatter(row[spent], row[error], color=colour, marker=_material_marker(material), zorder=3)
                 points[run if run_styles is None else f"{run} · {_material_label(material)}"] = (run, material, "id", colour)
         mode_label = display_labels.evaluation_mode_display_label(str(mode))
-        figure_layout.set_panel_title(axis, mode_label if mode != "rolling_origin" else f"{mode_label}, horizon {horizon}")
+        figure_layout.set_panel_title(axis, mode_label if mode != "rolling_origin" else f"{mode_label}, horizon {_horizon_text(horizon)}")
         if index + columns >= len(conditions):  # the lowest panel of its column
             axis.set_xlabel(f"Committed post-handoff supervised transitions [{field_labels.display_unit('1')}]")
         axis.grid(alpha=0.25)
@@ -2907,7 +3047,8 @@ def plot_pipeline_degradation(
 
     A, B and C are the pipeline conditions, not the training stages: the note defines them, names the scope (the complete
     autonomous rollouts of the ``role`` cases, cumulative, reduced as checkpoint selection does) and each evidence's upstream
-    airflow error, and names an unavailable C with its reason as display text, each distinct line once (without names where every
+    airflow error, that an available C reduces all three over the paired cases, and an unavailable C with its reason as display
+    text, each distinct line once (without names where every
     panel shares it). A panel's bars take its series style of ``styles``, colour and role hatch (plain grey without), so the
     stages are named only by their tick labels; only a stage with a value is a bar, so an unavailable stage has neither bar nor
     key. All panels share one value scale, so their heights compare. ``unavailable`` names each selected run without evidence
@@ -2935,10 +3076,12 @@ def plot_pipeline_degradation(
         axis.set_ylabel(f"{display_labels.evaluation_protocol_display_label(item.metric_id)} [{field_labels.display_unit('1')}]")
         if labels:
             figure_layout.set_panel_title(axis, labels[number - 1])
-        upstream = "unavailable" if item.upstream_airflow_error is None else plot_layout.significant(item.upstream_airflow_error)
+        upstream = "unavailable" if item.upstream_airflow_error is None else layout.significant(item.upstream_airflow_error)
         name = labels[number - 1] if labels else f"Panel {number}"
         lines[0].setdefault(f"upstream airflow error {upstream}", []).append(name)
-        if not item.c_available:
+        if item.c_available:
+            lines[1].setdefault("B/A, C/A and C/B over paired cases (complete B and C rollouts)", []).append(name)
+        else:
             lines[1].setdefault(f"C unavailable: {unavailable_reason_text(item.c_unavailable_reason)}", []).append(name)
     # Each distinct line stands once: without names where every panel shares it, else after the panels it holds for.
     notes.extend(
@@ -2997,7 +3140,7 @@ def plot_timing_speedups(
     axis.set_xlabel(f"Duration ratio, median and 10th-90th percentile of the paired cases [{field_labels.display_unit('1')}]")
     axis.grid(axis="x", which="both", alpha=0.25)
     sums = "; ".join(
-        f"{name} {plot_layout.significant(summary.ratio_of_sums)}"
+        f"{name} {layout.speedup_text(summary.ratio_of_sums)}"
         for name, summary in zip(names, summaries, strict=True)
         if summary.ratio_of_sums is not None
     )

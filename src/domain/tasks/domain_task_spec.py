@@ -23,10 +23,18 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from typing import Final, Literal, get_args
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, get_args
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # The one Train-only scaling of inputs and states in every task; the fitted normalizer and artifacts record it.
 TRAIN_SCALING_KIND: Final = "case_equal_train_channel_scaling"
+FieldTransform = Literal["identity", "log", "logit"]
+# The closed list of representations that name the transform in which the Train scaling fits and standardizes a physical input.
+_TRANSFORM_SUFFIX: Final = "_before_train_normalization"
+TRAIN_TRANSFORMS: Final[Mapping[str, FieldTransform]] = MappingProxyType({f"{name}{_TRANSFORM_SUFFIX}": name for name in get_args(FieldTransform)})
 FieldRole = Literal[
     "airflow",
     "boundary",
@@ -35,6 +43,7 @@ FieldRole = Literal[
     "permeability",
     "porosity",
     "state",
+    "state_derived",
 ]
 MetricSpace = Literal["normalized", "physical"]
 MetricReduction = Literal["material_case_mean"]
@@ -68,12 +77,13 @@ class FieldSpec:
     unit : str
         Physical unit before train-fitted normalization.
     representation : str
-        Stored/model representation distinct from the physical unit.
+        Stored/model representation distinct from the physical unit; one that ends in
+        ``_before_train_normalization`` names a transform of ``TRAIN_TRANSFORMS``.
 
     Raises
     ------
     ValueError
-        If names, units, or representations are empty or the role is unsupported.
+        If names, units, or representations are empty, or the role or a named transform is unsupported.
 
     """
 
@@ -91,6 +101,9 @@ class FieldSpec:
         if self.role not in _FIELD_ROLES:
             msg = f"Field {self.name!r} has unsupported role {self.role!r}."
             raise ValueError(msg)
+        if self.representation.endswith(_TRANSFORM_SUFFIX) and self.representation not in TRAIN_TRANSFORMS:
+            msg = f"Field {self.name!r} names an unsupported transform {self.representation!r}; supported are {sorted(TRAIN_TRANSFORMS)}."
+            raise ValueError(msg)
 
     def as_dict(self) -> dict[str, str]:
         """
@@ -107,52 +120,6 @@ class FieldSpec:
             "role": self.role,
             "unit": self.unit,
             "representation": self.representation,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class InputProfileSpec:
-    """
-    Describe one task-owned model input profile.
-
-    Attributes
-    ----------
-    id : str
-        Stable profile identifier persisted with runs and checkpoints.
-    fields : tuple[str, ...]
-        Exact ordered subset of the task input fields.
-    coordinate_policy : str
-        Exclusive coordinate representation used by every supported model.
-
-    """
-
-    id: str
-    fields: tuple[str, ...]
-    coordinate_policy: str
-
-    def __post_init__(self) -> None:
-        """Reject empty identifiers, duplicate fields, and implicit coordinates."""
-        if not isinstance(self.id, str) or not self.id:
-            msg = "Input profile id must be a non-empty string."
-            raise ValueError(msg)
-        if (
-            not isinstance(self.fields, tuple)
-            or not self.fields
-            or any(not isinstance(field, str) or not field for field in self.fields)
-            or len(set(self.fields)) != len(self.fields)
-        ):
-            msg = f"Input profile {self.id!r} fields must be a unique non-empty tuple of strings."
-            raise ValueError(msg)
-        if not isinstance(self.coordinate_policy, str) or not self.coordinate_policy:
-            msg = f"Input profile {self.id!r} coordinate_policy must be a non-empty string."
-            raise ValueError(msg)
-
-    def as_dict(self) -> dict[str, object]:
-        """Return the JSON-serializable profile identity."""
-        return {
-            "id": self.id,
-            "fields": list(self.fields),
-            "coordinate_policy": self.coordinate_policy,
         }
 
 
@@ -563,10 +530,11 @@ class TaskSpec:
     metric_fields : tuple[FieldSpec, ...], optional
         Reconstructed physical fields used for metric reporting when model
         outputs represent increments or another derived quantity.
-    input_profiles : tuple[InputProfileSpec, ...], optional
-        Exact named model input subsets retained in the persisted contract.
-    primary_input_profile : str | None, optional
-        Default input-profile identifier, or ``None`` when all inputs apply.
+    input_alternatives : tuple[FieldSpec, ...], optional
+        Model-only input fields that a network may select instead of or beside ``inputs``. The complete contract binds
+        them, the data contract never does.
+    data_profile : tuple[str, str] | None, optional
+        Name and coordinate policy of the one profile under which the data contract also lists ``inputs``.
     temporal_conditioning_kinds : tuple[str, ...], optional
         Explicit task-supported temporal conditioning identifiers.
     training_airflow_source : str | None, optional
@@ -602,8 +570,8 @@ class TaskSpec:
     output_groups: tuple[OutputGroupSpec, ...] = ()
     reference_floors: tuple[ReferenceFloorSpec, ...] = ()
     metric_fields: tuple[FieldSpec, ...] = ()
-    input_profiles: tuple[InputProfileSpec, ...] = ()
-    primary_input_profile: str | None = None
+    input_alternatives: tuple[FieldSpec, ...] = ()
+    data_profile: tuple[str, str] | None = None
     temporal_conditioning_kinds: tuple[str, ...] = ()
     training_airflow_source: str | None = None
 
@@ -612,7 +580,7 @@ class TaskSpec:
         self._validate_identity_and_axes()
         self._validate_field_and_nested_contracts()
         self._validate_metrics_and_losses()
-        self._validate_input_profiles_and_temporal_contract()
+        self._validate_temporal_contract()
         self._validate_output_groups_and_metric_references()
 
     def _validate_identity_and_axes(self) -> None:
@@ -653,10 +621,11 @@ class TaskSpec:
         if not isinstance(self.output_groups, tuple) or not all(isinstance(group, OutputGroupSpec) for group in self.output_groups):
             msg = f"Task {self.id!r} output_groups must be an OutputGroupSpec tuple."
             raise TypeError(msg)
-        if not isinstance(self.metric_fields, tuple) or not all(isinstance(field, FieldSpec) for field in self.metric_fields):
-            msg = f"Task {self.id!r} metric_fields must be a FieldSpec tuple."
-            raise TypeError(msg)
-        names = (*self.input_names, *self.output_names)
+        for label, fields in (("metric_fields", self.metric_fields), ("input_alternatives", self.input_alternatives)):
+            if not isinstance(fields, tuple) or not all(isinstance(field, FieldSpec) for field in fields):
+                msg = f"Task {self.id!r} {label} must be a FieldSpec tuple."
+                raise TypeError(msg)
+        names = tuple(field.name for field in (*self.inputs, *self.input_alternatives, *self.outputs))
         if len(names) != len(set(names)):
             msg = f"Task {self.id!r} contains duplicate field names: {names!r}."
             raise ValueError(msg)
@@ -689,23 +658,8 @@ class TaskSpec:
             msg = f"Task {self.id!r} metrics reference unknown output fields: {unknown!r}."
             raise ValueError(msg)
 
-    def _validate_input_profiles_and_temporal_contract(self) -> None:
-        """Validate optional input profiles and temporal provenance declarations."""
-        if not isinstance(self.input_profiles, tuple) or not all(isinstance(profile, InputProfileSpec) for profile in self.input_profiles):
-            msg = f"Task {self.id!r} input_profiles must be an InputProfileSpec tuple."
-            raise TypeError(msg)
-        if self.input_profiles:
-            profile_ids = tuple(profile.id for profile in self.input_profiles)
-            if len(profile_ids) != len(set(profile_ids)) or self.primary_input_profile not in profile_ids:
-                msg = f"Task {self.id!r} primary_input_profile must select one uniquely declared profile."
-                raise ValueError(msg)
-            unknown = sorted({field for profile in self.input_profiles for field in profile.fields if field not in self.input_names})
-            if unknown:
-                msg = f"Task {self.id!r} input profiles reference unknown fields: {unknown!r}."
-                raise ValueError(msg)
-        elif self.primary_input_profile is not None:
-            msg = f"Task {self.id!r} cannot declare primary_input_profile without input_profiles."
-            raise ValueError(msg)
+    def _validate_temporal_contract(self) -> None:
+        """Validate optional temporal conditioning and airflow provenance declarations."""
         valid_temporal = (
             isinstance(self.temporal_conditioning_kinds, tuple)
             and all(isinstance(kind, str) and kind for kind in self.temporal_conditioning_kinds)
@@ -795,22 +749,6 @@ class TaskSpec:
         msg = f"Unknown metric field {name!r} for task {self.id!r}. Available fields: {available}."
         raise ValueError(msg)
 
-    def input_profile(self, profile_id: str | None = None) -> InputProfileSpec:
-        """Resolve one declared input profile, defaulting only to the task primary."""
-        selected_id = self.primary_input_profile if profile_id is None else profile_id
-        if selected_id is None:
-            return InputProfileSpec(
-                id="task_inputs",
-                fields=self.input_names,
-                coordinate_policy="task_declared",
-            )
-        for profile in self.input_profiles:
-            if profile.id == selected_id:
-                return profile
-        available = ", ".join(profile.id for profile in self.input_profiles)
-        msg = f"Unknown input profile {selected_id!r} for task {self.id!r}. Available profiles: {available}."
-        raise ValueError(msg)
-
     @property
     def in_channels(self) -> int:
         """
@@ -857,7 +795,7 @@ class TaskSpec:
         Parameters
         ----------
         name : str
-            Canonical task input or output field name.
+            Canonical task input, input alternative or output field name.
 
         Returns
         -------
@@ -870,10 +808,11 @@ class TaskSpec:
             If `name` is not declared by the task.
 
         """
-        for field in (*self.inputs, *self.outputs):
+        declared = (*self.inputs, *self.input_alternatives, *self.outputs)
+        for field in declared:
             if field.name == name:
                 return field
-        available = ", ".join((*self.input_names, *self.output_names))
+        available = ", ".join(field.name for field in declared)
         msg = f"Unknown field {name!r} for task {self.id!r}. Available fields: {available}."
         raise ValueError(msg)
 
@@ -889,8 +828,9 @@ class TaskSpec:
 
         Notes
         -----
-        Metrics, output groups, losses, physics choices, and dataset defaults do
-        not alter learned tensor content and therefore remain outside this digest.
+        Metrics, output groups, losses, physics choices, dataset defaults, and input
+        alternatives do not alter learned tensor content and therefore remain outside
+        this digest.
 
         """
         payload: dict[str, object] = {
@@ -904,9 +844,10 @@ class TaskSpec:
         }
         if self.metric_fields:
             payload["metric_fields"] = [field.as_dict() for field in self.metric_fields]
-        if self.input_profiles:
-            payload["input_profiles"] = [profile.as_dict() for profile in self.input_profiles]
-            payload["primary_input_profile"] = self.primary_input_profile
+        if self.data_profile is not None:
+            profile, coordinate_policy = self.data_profile
+            payload["input_profiles"] = [{"id": profile, "fields": list(self.input_names), "coordinate_policy": coordinate_policy}]
+            payload["primary_input_profile"] = profile
         if self.temporal_conditioning_kinds:
             payload["temporal_conditioning_kinds"] = list(self.temporal_conditioning_kinds)
         if self.training_airflow_source is not None:
@@ -954,9 +895,8 @@ class TaskSpec:
             payload["reference_floors"] = [floor.as_dict() for floor in self.reference_floors]
         if self.metric_fields:
             payload["metric_fields"] = [field.as_dict() for field in self.metric_fields]
-        if self.input_profiles:
-            payload["input_profiles"] = [profile.as_dict() for profile in self.input_profiles]
-            payload["primary_input_profile"] = self.primary_input_profile
+        if self.input_alternatives:
+            payload["input_alternatives"] = [field.as_dict() for field in self.input_alternatives]
         if self.temporal_conditioning_kinds:
             payload["temporal_conditioning_kinds"] = list(self.temporal_conditioning_kinds)
         if self.training_airflow_source is not None:

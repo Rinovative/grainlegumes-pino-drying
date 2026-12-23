@@ -156,7 +156,7 @@ _TARGET_WEIGHTS = {"momentum": 2.0, "continuity": 4.0, "boundary": 3.0}
 
 def _physics_config(*, model_kind: str = "fno") -> dict[str, object]:
     """
-    Resolve a PI recipe with distinct term targets, four-epoch linear warmups, and crop one.
+    Resolve a PI recipe with distinct term targets, linear warmups over half of eight epochs, and crop one.
 
     Distinct momentum, continuity, and boundary targets make every midpoint weight
     observable while retaining the selected FNO or UNO recipe.
@@ -168,8 +168,9 @@ def _physics_config(*, model_kind: str = "fno") -> dict[str, object]:
     for term, target in _TARGET_WEIGHTS.items():
         raw["loss"]["physics"][f"{term}_weight"] = {  # type: ignore[index]
             "target": target,
-            "warmup": {"kind": "linear", "epochs": 4},
+            "warmup": {"kind": "linear", "budget_share": 0.5},
         }
+    raw["training"]["budget_epochs"] = 8
     raw["loss"]["physics"]["interior_crop"] = 1  # type: ignore[index]
     return configs.resolve(raw)
 
@@ -282,8 +283,33 @@ def test_physics_composition_weighting_and_linear_warmup() -> None:
     forward_total = loss(pred, x=inputs, y=target)
     assert forward_total == pytest.approx(midpoint["total"])
     assert int(loss.state_dict()["current_epoch"].item()) == _MIDPOINT_EPOCH
-    with pytest.raises(ValueError, match="non-negative integer"):
+    with pytest.raises(ValueError, match="non-negative number"):
         loss.set_epoch(-1)
+
+
+@pytest.mark.parametrize(
+    ("share", "budget_epochs", "ramp"),
+    [
+        (0.2, 1, {0.0: 0.0, 0.1: 0.5, 0.2: 1.0, 0.9: 1.0}),
+        (0.5, 5, {0.0: 0.0, 0.5: 0.2, 1.25: 0.5, 2.5: 1.0, 4.9: 1.0}),
+        (0.0, 5, {0.0: 1.0, 4.9: 1.0}),
+    ],
+    ids=["inside-the-first-pass", "over-2.5-passes", "without-a-ramp"],
+)
+def test_a_physics_weight_ramps_in_fractions_of_a_pass_over_its_share_of_the_budget(
+    share: float, budget_epochs: int, ramp: dict[float, float]
+) -> None:
+    """The applied weight is linear in the committed passes, also between whole ones, and reaches its target at its share of the budget."""
+    config = _physics_config()
+    config["training"]["budget_epochs"] = budget_epochs  # type: ignore[index]
+    config["loss"]["physics"]["momentum_weight"]["warmup"]["budget_share"] = share  # type: ignore[index]
+    loss = learning.losses.factory.build_training_loss(config, device=torch.device("cpu"), grid_spacing=_GRID_SPACING)
+    applied = {}
+    for passes in ramp:
+        loss.set_epoch(passes)
+        applied[passes] = loss.component_weights()["momentum"] / _TARGET_WEIGHTS["momentum"]
+
+    assert applied == pytest.approx(ramp)
 
 
 def _constant_errors(errors: Sequence[float], *, shape: tuple[int, int] = (5, 7)) -> tuple[torch.Tensor, torch.Tensor]:

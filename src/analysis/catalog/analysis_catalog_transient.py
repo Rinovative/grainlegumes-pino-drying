@@ -2,8 +2,9 @@
 
 Responsibilities:
   - Declare one catalog entry per transient sub-type, each drawn through its real builder
-  - Build the synthetic transient Evaluation records, frames and scaling state that the catalog and the tests share
-  - Build one small transient Dataset EDA frame set with schedules, trajectories and completion evidence, and one saved
+  - Build the synthetic transient Evaluation records, typed transient inputs (table, record and eager sequence source) and
+    scaling state that the catalog and the tests share
+  - Build one small transient Dataset EDA table set with schedules, trajectories and completion evidence, and one saved
     two-run Evaluation session over synthetic records
 
 Design principles:
@@ -19,10 +20,11 @@ This module does NOT:
 
 from __future__ import annotations
 
+import copy
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import cache
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Final
 
 import numpy as np
@@ -30,14 +32,17 @@ import pandas as pd
 import torch
 
 from src import datasets, domain
+from src.analysis.eda import eda_tables
 from src.analysis.eda.plots import eda_plot_transient as eda_plots
-from src.analysis.evaluation import evaluation_dataframe as dataframe
 from src.analysis.evaluation import evaluation_panel as panel
+from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
+from src.analysis.evaluation import evaluation_tables
 from src.analysis.evaluation import evaluation_transient_artifact as artifact
 from src.analysis.evaluation import evaluation_transient_comparison as comparison
 from src.analysis.evaluation import evaluation_transient_session as session_module
 from src.analysis.evaluation import evaluation_transient_timing as timing
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_transient as plots
+from src.analysis.presentation import analysis_presentation_tables as presentation_tables
 from src.datasets.contracts import dataset_contracts_transient as step_contract
 from src.learning.transient import learning_transient_contracts as transient_contracts
 
@@ -46,14 +51,17 @@ from .analysis_catalog_entries import CatalogPlot
 ANALYSIS_SHA256 = "9" * 64
 GRID_SHAPE = (5, 5)
 _STATIC_CONSTANTS = (1.0, 1.0, 101325.0, 0.4, 100.0)
-_STEP_HOURS: Final = 12.0
+_MODEL_INPUTS: Final = MappingProxyType({"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"})
+_STEP_HOURS: Final = 8.0  # the evaluated model step; the rolling-origin horizons are one and two of its steps
 _RUNS: Final = (("FNO run A", "z-run", "a" * 64, 1.0), ("FNO run B", "a-run", "b" * 64, 2.0))
-_TARGET_HOURS: Final = 26.0
+_TARGET_HOURS: Final = 18.0
 # The first case carries the case ID of the one timing case that ``production_frame`` records, so runtime evidence pairs with it.
 _MATERIALS: Final = (("case", "lentil", 1.0), ("b", "chickpea", 2.0))
 _FIELDS: Final = ("T", "phi")
 _EDA_SHAPE: Final = (4, 6)
+_EDA_INTERVAL_HOURS: Final = 12.0  # the stored interval of the EDA cases
 _EDA_LABELS: Final = ("Lentil · batch A", "Lentil · batch B")
+_LACKING_HORIZON: Final = ("FNO run B", "chickpea", 2 * _STEP_HOURS)  # the run, material and horizon the horizon view leaves without a case
 
 
 def scaling_state(*, membership_digest: str = "a" * 64) -> dict[str, object]:
@@ -67,16 +75,18 @@ def scaling_state(*, membership_digest: str = "a" * 64) -> dict[str, object]:
         "effective_ny": GRID_SHAPE[0],
         "effective_nx": GRID_SHAPE[1],
     }
-    tensorizer = transient_contracts.TransientTensorizerSpec("canonical_physics_complete", transient_contracts.TemporalConditioningSpec("none"))
+    tensorizer = transient_contracts.TransientTensorizerSpec.from_mapping(
+        {"model_inputs": _MODEL_INPUTS, "temporal_conditioning": {"kind": "none"}}
+    ).as_dict()
     groups = {}
-    for name, names in normalization.expected_groups(task.id).items():
+    for name, names in normalization.expected_groups(task.id, tensorizer).items():
         std = 2.0 if name in {"state", "physical_state"} else 1.0
         groups[name] = normalization.ChannelStatistics(names=names, mean=torch.zeros(len(names)), std=torch.full((len(names),), std))
     return normalization.TrainScaling(
         task=task.id,
         task_contract_digest=task.contract_digest,
         data_contract_digest=task.data_contract_digest,
-        preprocessing=normalization.preprocessing_spec(task.id, spatial_view=view, tensorizer=tensorizer.as_dict()),
+        preprocessing=normalization.preprocessing_spec(task.id, spatial_view=view, tensorizer=tensorizer),
         dataset_identity={"synthetic": "session"},
         train_membership_digest=membership_digest,
         train_case_count=1,
@@ -94,7 +104,7 @@ def static_conditioning() -> np.ndarray:
 
 def sequence_record(
     mode: str,
-    horizon: int | str,
+    horizon: float | str,
     *,
     case_id: str = "case",
     offset: float = 2.0,
@@ -110,6 +120,8 @@ def sequence_record(
     prediction[1:] = offset
     full_reference = mode == "autonomous_full" and horizon == "full"
     target = {
+        # A wet-fraction limit that keeps the persisted gaps below physical fractions: 0.4 predicted, 0.7 reference.
+        "limit": 0.5,
         "target_moisture_wb": target_moisture_wb,
         "predicted_evidence_scope": "regular_sequence_grid",
         "predicted_available": True,
@@ -129,7 +141,7 @@ def sequence_record(
     return SimpleNamespace(
         mode=mode,
         case_id=case_id,
-        requested_horizon=horizon,
+        requested_horizon=horizon if horizon == "full" else float(horizon),
         origin_index=0,
         physical_times=np.arange(length, dtype=np.float64),
         reference_states=reference,
@@ -138,31 +150,32 @@ def sequence_record(
         scalar_conditioning=np.asarray([0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
         identity={
             "material_family": material_family,
-            "input_profile": "canonical_physics_complete",
+            "model_inputs": dict(_MODEL_INPUTS),
             "model_kind": "fno",
             "pt_payload_identity": "a" * 64,
             "timing_evidence_identity": "b" * 64,
             "scaling_identity": {"semantic_digest": "c" * 64},
             "evaluation_assignment": None,
             "spatial_representation": {"grid_identity_sha256": "f" * 64},
+            "evaluation_step": {"time_step_h": 1.0, "step_mode": "trained_step", "stored_interval_h": 1.0},
         },
         target=target,
+        prediction_validity={"status": validity_contract.VALID},
     )
 
 
-def sequence_frame(records: tuple[SimpleNamespace, ...]) -> pd.DataFrame:
-    """Return an artifact frame carrying the given in-memory sequence records and their recorded analysis producer."""
-    frame = pd.DataFrame()
-    frame.attrs.update(
-        {
-            "artifact_kind": "transient_sequence",
-            "artifact_provenance": {"producer": {"analysis_sha256": ANALYSIS_SHA256}},
-            "transient_sequence_records": records,
-            "transient_unavailable_horizons": ({"case_id": "case", "requested_horizon": 4, "reason": "short"},),
-            "transient_scaling_state": scaling_state(),
-        }
+def sequence_frame(records: tuple[SimpleNamespace, ...]) -> evaluation_tables.TransientEvaluationInput:
+    """
+    Return a transient table recording its analysis producer, with the given in-memory sequence records as its eager source.
+
+    The records are runtime objects, kept by reference as the envelope's source, as the loader keeps its sequence index.
+    """
+    metadata = evaluation_tables.TransientEvaluationMetadata(
+        artifact_provenance=presentation_tables.snapshot_document({"producer": {"analysis_sha256": ANALYSIS_SHA256}}),
+        unavailable_horizons=(presentation_tables.snapshot_document({"case_id": "case", "requested_horizon": 4.0, "reason": "short"}),),
+        scaling_state=presentation_tables.snapshot_document(scaling_state()),
     )
-    return frame
+    return evaluation_tables.TransientEvaluationInput(evaluation_tables.TransientTable(pd.DataFrame(), metadata), records)
 
 
 def production_frame(
@@ -171,9 +184,9 @@ def production_frame(
     artifact_root: str,
     dataset_name: str = "transient_dataset",
     dataset_role: str = "id",
-) -> pd.DataFrame:
-    """Return a sequence frame with complete run, Dataset, timing, and lineage provenance and the completed run's summary."""
-    frame = sequence_frame(records)
+) -> evaluation_tables.TransientEvaluationInput:
+    """Return a sequence input with complete run, Dataset, timing, and lineage provenance, its root and the completed run's summary."""
+    data = sequence_frame(records)
     report = timing.build_transient_timing_report(
         (
             timing.TransientTimingCase(
@@ -195,78 +208,83 @@ def production_frame(
             ),
         )
     )
-    frame.attrs.update(
-        {
-            "artifact_root": artifact_root,
-            "artifact_provenance": {
-                "producer": {"analysis_sha256": ANALYSIS_SHA256},
-                "run": {
-                    "best_checkpoint_sha256": "d" * 64,
-                    "best_checkpoint_epoch": 3,
-                },
-                "dataset": {
-                    "name": dataset_name,
-                    "role": dataset_role,
-                    "source_dataset_ids": [dataset_name],
-                    "source_identities": [{"dataset_id": dataset_name}],
-                    "case_ids_by_source": [[record.case_id for record in records]],
-                    "membership_digests": ["e" * 64],
-                    "evaluation_assignments": [],
-                },
-                "evaluation": {
-                    "pipeline_analysis": {
-                        "conditions": [
-                            "A_comsol_reference",
-                            "B_drying_on_comsol_airflow",
-                            "C_drying_on_airflow_no",
-                        ],
-                        "c_available": False,
-                        "c_unavailable_reasons": ["compatible_airflow_checkpoint_not_selected"],
-                        "fabricated_prediction_count": 0,
-                    },
-                },
-                "timing": {
-                    "report": json.loads(json.dumps(asdict(report))),
-                    "component_availability": {
-                        "case": {"dataset_materialization_seconds": 0.005},
-                    },
-                },
-                "lineage": {
-                    "stage_identity": {"stage": "b", "comparison_arm": "b"},
-                    "training_strategy": "rollout",
-                    "matched_compute_manifest": {
-                        "planned": None,
-                        "actual": {"arm": "B", "stage": "stage_b_self_fed"},
-                        "training_outcome": {"status": "completed", "budget_progress": 1.0, "eligible_points": 1, "divergence": None},
-                        "budget": {
-                            "unit": "supervised_transitions",
-                            "total": 8,
-                            "units": 4,
-                            "supervised_transitions": 8,
-                            "train_seconds": 1.0,
-                            "validated_point": 20,
-                            "skipped_points": [],
-                        },
-                    },
+    provenance = {
+        "producer": {"analysis_sha256": ANALYSIS_SHA256},
+        "run": {
+            "best_checkpoint_sha256": "d" * 64,
+            "best_checkpoint_epoch": 3,
+        },
+        "dataset": {
+            "name": dataset_name,
+            "role": dataset_role,
+            "source_dataset_ids": [dataset_name],
+            "source_identities": [{"dataset_id": dataset_name}],
+            "case_ids_by_source": [[record.case_id for record in records]],
+            "membership_digests": ["e" * 64],
+            "evaluation_assignments": [],
+        },
+        "evaluation": {
+            "pipeline_analysis": {
+                "conditions": [
+                    "A_comsol_reference",
+                    "B_drying_on_comsol_airflow",
+                    "C_drying_on_airflow_no",
+                ],
+                "c_available": False,
+                "c_unavailable_reasons": ["compatible_airflow_checkpoint_not_selected"],
+                "fabricated_prediction_count": 0,
+            },
+        },
+        "timing": {
+            "report": json.loads(json.dumps(asdict(report))),
+            "component_availability": {
+                "case": {"dataset_materialization_seconds": 0.005},
+            },
+        },
+        "lineage": {
+            "stage_identity": {"stage": "b", "comparison_arm": "b"},
+            "training_strategy": "rollout",
+            "matched_compute_manifest": {
+                "planned": None,
+                "actual": {"arm": "B", "stage": "stage_b_self_fed"},
+                "training_outcome": {"status": "completed", "budget_progress": 1.0, "eligible_points": 1, "divergence": None},
+                "budget": {
+                    "unit": "supervised_transitions",
+                    "total": 8,
+                    "units": 4,
+                    "supervised_transitions": 8,
+                    "train_seconds": 1.0,
+                    "validated_point": 20,
+                    "skipped_points": [],
                 },
             },
-            # The loader attaches the completed run's summary; this one records only the run and its arm.
-            dataframe.COMPLETED_RUN_SUMMARY_ATTR: {
-                "task": "transient_drying",
-                "run_name": "transient-fixture",
-                "ended_at": "2026-11-11T00:00:00+00:00",
-                "terminal_controller": {"arm": "B"},
-            },
-        }
+        },
+    }
+    # The loader attaches the completed run's summary; this one records only the run and its arm.
+    summary = {
+        "task": "transient_drying",
+        "run_name": "transient-fixture",
+        "ended_at": "2026-11-11T00:00:00+00:00",
+        "terminal_controller": {"arm": "B"},
+    }
+    metadata = replace(
+        data.table.metadata,
+        artifact_root=artifact_root,
+        artifact_provenance=presentation_tables.snapshot_document(provenance),
+        completed_run_summary=presentation_tables.snapshot_document(summary),
     )
-    return frame
+    return evaluation_tables.TransientEvaluationInput(evaluation_tables.TransientTable(data.table.rows, metadata), data.source)
 
 
-def _record(case_id: str, material: str, mode: str, horizon: int | str, *, level: float, offset: float, checkpoint: str) -> SimpleNamespace:
-    """Return a record on a 12-hour grid whose states vary in space and time, scaled by ``level``, and whose error grows from the origin."""
-    length = {1: 2, 2: 3}.get(horizon, 4) if isinstance(horizon, int) else 4
+def _record(case_id: str, material: str, mode: str, horizon: float | str, *, level: float, offset: float, checkpoint: str) -> SimpleNamespace:
+    """Return a record on the evaluated step's grid; its states vary in space and time, scaled by ``level``, its error grows from the origin."""
+    length = 4 if horizon == "full" else 1 + round(float(horizon) / _STEP_HOURS)
     record = sequence_record(mode, horizon, case_id=case_id, material_family=material, length=length)
-    record.identity.update(dataset_role="id", checkpoint_identity={"best_checkpoint_sha256": checkpoint})
+    record.identity.update(
+        dataset_role="id",
+        checkpoint_identity={"best_checkpoint_sha256": checkpoint},
+        evaluation_step={"time_step_h": _STEP_HOURS, "step_mode": "trained_step", "stored_interval_h": _STEP_HOURS},
+    )
     record.physical_times = np.arange(length, dtype=np.float64) * _STEP_HOURS
     final_time = float(record.physical_times[-1])
     record.target.update(
@@ -290,15 +308,18 @@ def _record(case_id: str, material: str, mode: str, horizon: int | str, *, level
 @cache
 def _session() -> session_module.TransientEvaluationSession:
     """Return a saved two-run Evaluation session: full and rolling-origin records of two materials per run."""
-    frames = {}
+    frames: dict[str, evaluation_tables.TransientEvaluationInput] = {}
     for name, run_name, checkpoint, scale in _RUNS:
         records = tuple(
             _record(case, material, mode, horizon, level=level, offset=scale * level, checkpoint=checkpoint)
             for case, material, level in _MATERIALS
-            for mode, horizon in (("autonomous_full", "full"), ("rolling_origin", 1), ("rolling_origin", 2))
+            for mode, horizon in (("autonomous_full", "full"), ("rolling_origin", _STEP_HOURS), ("rolling_origin", 2 * _STEP_HOURS))
         )
-        frames[name] = production_frame(records, artifact_root=f"synthetic-catalog/{run_name}")
-        frames[name].attrs["artifact_provenance"]["run"].update(name=run_name, best_checkpoint_sha256=checkpoint)
+        data = production_frame(records, artifact_root=f"synthetic-catalog/{run_name}")
+        provenance = data.table.metadata.artifact_provenance
+        run = {**provenance["run"], "name": run_name, "best_checkpoint_sha256": checkpoint}
+        metadata = replace(data.table.metadata, artifact_provenance=presentation_tables.snapshot_document({**provenance, "run": run}))
+        frames[name] = evaluation_tables.TransientEvaluationInput(evaluation_tables.TransientTable(data.table.rows, metadata), data.source)
     return session_module.TransientEvaluationSession(frames)
 
 
@@ -309,9 +330,9 @@ def _records() -> dict[str, tuple[Any, ...]]:
 
 
 def _eda_case(position: int, shift: float) -> dict[str, object]:
-    """Return one Source case of the EDA frames: a reached case stops at 24 h, a right-censored one at its 48 h horizon."""
+    """Return one Source case of the EDA frames, stored every 12 h: a reached case stops at 24 h, a right-censored one at its 48 h horizon."""
     reached = position == 0
-    hours = np.asarray((0.0, 1.0, 24.0 if reached else 48.0))
+    hours = np.arange(0.0, (24.0 if reached else 48.0) + _EDA_INTERVAL_HOURS / 2.0, _EDA_INTERVAL_HOURS)
     y, x = np.meshgrid(np.linspace(0.0, 0.3, _EDA_SHAPE[0]), np.linspace(0.0, 0.9, _EDA_SHAPE[1]), indexing="ij")
     ramp = x / 0.9
     levels = (300.0 + shift + position, 0.5, 20.0, 25.0)
@@ -320,6 +341,9 @@ def _eda_case(position: int, shift: float) -> dict[str, object]:
         for field, level in zip(step_contract.TRANSIENT_STEP_CONTRACT.dynamic_state, levels, strict=True)
     }
     schedule_end = float(hours[-1])
+    # The stored f_wet_dm series falls linearly; the reached case crosses the limit 0.05 at 23.75 h, 0.25 h before its stop.
+    fractions = np.linspace(1.0, 0.04 if reached else 0.7, len(hours))
+    time_to_target, _reached = domain.time_axis.first_crossing(hours, fractions, 0.05)
     return {
         "state_trajectories": states,
         "static_fields": {
@@ -332,12 +356,12 @@ def _eda_case(position: int, shift: float) -> dict[str, object]:
             "rho_bu_dry": np.full(_EDA_SHAPE, 650.0),
             "p_in_bc": np.full(_EDA_SHAPE, 50.0 + 10.0 * position),
         },
-        "boundary_intervals": {},
         "scalar_conditioning": {},
         "time": {
             "regular_state_hours": hours,
             "valid_state_mask": np.ones(len(hours), dtype=bool),
             "trajectory_length": len(hours),
+            "stored_interval_hours": _EDA_INTERVAL_HOURS,
             "configured_horizon_hours": 48.0,
             "classification_tolerance_hours": 1.0e-9,
         },
@@ -351,10 +375,14 @@ def _eda_case(position: int, shift: float) -> dict[str, object]:
         "completion": {
             "target_reached": reached,
             "right_censored": not reached,
-            "physical_duration_hours": float(hours[-1]),
-            "time_to_target_hours": 24.0 if reached else None,
-            "final_wet_fraction": 0.04 if reached else 0.7,
+            "physical_duration_hours": schedule_end,
+            "time_to_target_hours": time_to_target,
+            "stop_offset_hours": None if time_to_target is None else schedule_end - time_to_target,
+            "wet_fraction_series": {"time_hours": hours, "f_wet_dm": fractions},
+            "final_wet_fraction": float(fractions[-1]),
             "target_wet_fraction_limit": 0.05,
+            "physical_duration_availability": "available",
+            "target_wet_fraction_limit_availability": "available",
             "final_bulk_moisture_wb": 0.10 if reached else 0.28,
             "target_moisture_wb": 0.12,
         },
@@ -372,34 +400,32 @@ def _eda_case(position: int, shift: float) -> dict[str, object]:
 
 
 @cache
-def _eda_datasets() -> dict[str, pd.DataFrame]:
+def _eda_datasets() -> dict[str, eda_tables.EDATable]:
     """Return two Source batches of two cases each, with schedules, trajectories and completion evidence."""
     task = domain.tasks.registry.get_task("transient_drying")
     names = tuple(field.name for field in step_contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
     statics = ("x", "y", "u", "v", "p", "eps_bed", "rho_bu_dry", "p_in_bc")
     units = {**{field.name: field.unit for field in step_contract.TRANSIENT_STEP_CONTRACT.dynamic_state}}
     units.update(x="m", y="m", u="m/s", v="m/s", p="Pa", eps_bed="1", rho_bu_dry="kg/m^3", p_in_bc="Pa")
-    frames = {}
-    for label, shift in zip(_EDA_LABELS, (0.0, 5.0), strict=True):
-        frame = pd.DataFrame([_eda_case(position, shift) for position in range(2)], index=pd.Index(["case_0001", "case_0002"], name="sample_id"))
-        frame.attrs.update(
-            {
-                "task_id": task.id,
-                "task_contract_digest": task.contract_digest,
-                "field_names": names,
-                "field_categories": {"dynamic_state": names, "static_spatial": statics},
-                "field_units": units,
-                "field_representations": dict.fromkeys(names, "absolute_physical_state"),
-                "source_manifest_sha256": "a" * 64,
-                "total_discovered_case_count": 2,
-                "failed_case_count": 0,
-                "incomplete_case_count": 0,
-                "exclusion_reasons": {},
-                "case_accounting_scope": "synthetic_catalog",
-            }
-        )
-        frames[label] = frame
-    return frames
+    metadata = eda_tables.EDAMetadata(
+        task_id=task.id,
+        task_contract_digest=task.contract_digest,
+        field_names=names,
+        field_categories=MappingProxyType({"dynamic_state": names, "static_spatial": statics}),
+        field_units=MappingProxyType(units),
+        field_representations=MappingProxyType(dict.fromkeys(names, "absolute_physical_state")),
+        source_manifest_sha256="a" * 64,
+        total_discovered_case_count=2,
+        failed_case_count=0,
+        incomplete_case_count=0,
+        exclusion_reasons=MappingProxyType({}),
+        case_accounting_scope="synthetic_catalog",
+    )
+    index = pd.Index(["case_0001", "case_0002"], name="sample_id")
+    return {
+        label: eda_tables.EDATable(pd.DataFrame([_eda_case(position, shift) for position in range(2)], index=index), metadata)
+        for label, shift in zip(_EDA_LABELS, (0.0, 5.0), strict=True)
+    }
 
 
 def _eda_styles() -> dict[str, Any]:
@@ -411,7 +437,7 @@ def _draw_map_grid_02() -> object:
     """Draw the retained spatial fields of two Source batches."""
     sets = _eda_datasets()
     return eda_plots.plot_spatial_field_comparison(
-        datasets=sets, case_ids=dict.fromkeys(sets, "case_0001"), fields=("T", "p"), physical_time_hours=1.0
+        datasets=sets, case_ids=dict.fromkeys(sets, "case_0001"), fields=("T", "p"), physical_time_hours=_EDA_INTERVAL_HOURS
     )
 
 
@@ -431,7 +457,7 @@ def _draw_map_plus_lines_03() -> object:
     return eda_plots.plot_state_snapshot_comparison(
         datasets=sets,
         case_ids=dict.fromkeys(sets, "case_0001"),
-        physical_time_hours=1.0,
+        physical_time_hours=_EDA_INTERVAL_HOURS,
         styles=_eda_styles(),
         channels=("T", "phi"),
     )
@@ -450,18 +476,30 @@ def _draw_time_series_04() -> object:
 
 
 def _draw_time_series_05() -> object:
-    """Draw the error of both runs over the drying phase, the pooled views' default."""
+    """Draw the error of both runs over the drying phase, the pooled views' default; run B's two cases agree, so its whiskers have zero width."""
     evaluation = _session()
     scales = {name: evaluation.scaling_state(name) for name in evaluation.frame_names}
+    records = _records()
+    first = records["FNO run B"][0]
+    twin = copy.deepcopy(first)
+    twin.case_id = "twin"  # a second case of the same material and states, so the cases agree at every time
     return plots.plot_error_over_physical_time(
-        _records(), scaling_states=scales, state_fields=_FIELDS, styles=evaluation.series_styles(), time_axis="phase"
+        {**records, "FNO run B": (first, twin)}, scaling_states=scales, state_fields=_FIELDS, styles=evaluation.series_styles(), time_axis="phase"
     )
 
 
 def _draw_time_series_06() -> object:
-    """Draw the error over the rollout horizon."""
+    """
+    Draw the error over the rollout horizon; run B's chickpea has no case at the 16 h horizon, which the others have (a grey x).
+
+    Every run is evaluated at the 8 h step, so the fixed horizons below it keep their places as not applicable.
+    """
     evaluation = _session()
-    return plots.plot_horizon_error(evaluation.dataset_dataframe(), styles=evaluation.series_styles())
+    summary = evaluation.dataset_dataframe()
+    frame, material, horizon = _LACKING_HORIZON
+    lacking = (summary["frame"] == frame) & (summary["material_family"] == material) & (summary["requested_horizon"] == horizon)
+    steps = dict.fromkeys(evaluation.frame_names, _STEP_HOURS)
+    return plots.plot_horizon_error(summary.loc[~lacking], styles=evaluation.series_styles(), steps=steps)
 
 
 def _draw_time_series_07() -> object:
@@ -473,7 +511,7 @@ def _draw_time_series_07() -> object:
             architecture_id="fno",
             dataset_id="dataset",
             split_id="split",
-            input_profile_id="profile",
+            model_inputs_id="inputs",
             scaling_id="scaling",
             boundary_representation_id="boundary",
             strategy="rollout",
@@ -502,7 +540,8 @@ def _draw_time_series_07() -> object:
     lineage = comparison.LineageComparison(
         a0=arms["A0"], a1=arms["A1"], b=arms["B"], primary_comparison="B versus A1 at matched compute", separate_comparison="A0 as the shared handoff"
     )
-    return plots.plot_training_performance_vs_compute(pd.DataFrame(rows), lineage=lineage)
+    labels = evaluation_tables.MatchedPerformanceMetadata(lineage.primary_comparison, lineage.separate_comparison)
+    return plots.plot_training_performance_vs_compute(evaluation_tables.MatchedPerformanceTable(pd.DataFrame(rows), labels), lineage=lineage)
 
 
 def _draw_scatter_parity_06() -> object:

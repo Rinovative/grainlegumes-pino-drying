@@ -3,12 +3,13 @@
 Responsibilities:
   - Check that the published checkpoint shares A0's bytes on disk and survives A0's atomic replacement unchanged
   - Check that a failed hard link publishes nothing and never falls back to a copy
+  - Check that a target trained on other model steps or network inputs is refused
 
 Design principles:
   - Minimal synthetic bytes and configuration exercise the real publication and validation owners
 
 This module does NOT:
-  - Restore checkpoint state or check the scientific compatibility of a handoff
+  - Restore checkpoint state or check every scientific compatibility field of a handoff
 """
 
 from __future__ import annotations
@@ -33,14 +34,14 @@ def _config() -> dict[str, Any]:
     return {
         "task": "transient_drying",
         "task_contract": {"digest": "t" * 64},
-        "input_profile": "profile",
+        "model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"},
         "temporal": {"sampling": {}, "horizon": 2},
         "model": {"kind": "fno"},
         "loss": {},
         "optimizer": {},
         "scheduler": None,
         "run": {"deterministic": True, "seed": 1},
-        "data": {"train_dataset": "train", "material_ood_datasets": []},
+        "data": {"train_dataset": "train", "material_ood_datasets": [], "time_steps_h": [0.25, 1.0]},
         "training": {},
     }
 
@@ -66,7 +67,6 @@ def _publish(run_dir: Path) -> dict[str, Any]:
         task_contract_digest="t" * 64,
         tensorizer_digest="z" * 64,
         model_kind="fno",
-        input_profile="profile",
         device=_DEVICE,
         config=_config(),
     )
@@ -85,6 +85,17 @@ def test_handoff_checkpoint_shares_a0_bytes_and_survives_its_atomic_replacement(
     assert published.read_bytes() == b"selected best state"
     assert not best.samefile(published)
     handoff.validate_stage_a_handoff(run_dir / handoff.HANDOFF_DIRECTORY, target_config=_config(), expected_source_run_name="a0")
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [("data", "time_steps_h", [1.0]), ("model_inputs", "pressure", False)])
+def test_a_target_on_other_model_steps_or_inputs_is_incompatible(tmp_path: Path, section: str, key: str, value: object) -> None:
+    """B and A1 must train on exactly the model steps and network inputs A0 was trained on."""
+    run_dir = _source_run(tmp_path)
+    _publish(run_dir)
+    target = _config()
+    target[section][key] = value
+    with pytest.raises(ValueError, match="incompatible"):
+        handoff.validate_stage_a_handoff(run_dir / handoff.HANDOFF_DIRECTORY, target_config=target, expected_source_run_name="a0")
 
 
 def test_failed_hard_link_publishes_nothing_and_does_not_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

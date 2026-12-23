@@ -14,8 +14,10 @@ This module does NOT:
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
+import pytest
 from support import configs
 
 from src import common, experiments
@@ -23,7 +25,9 @@ from src import common, experiments
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+# One rendered wall duration: ``12 s``, ``3 min 05 s`` or ``1 h 02 min``.
+_DURATION = r"\b(?:\d+ h \d+ min|\d+ min \d+ s|\d+ s)\b"
+_UNIT_SECONDS = {"h": 3600, "min": 60, "s": 1}
 
 
 def _reporter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> experiments.console.ConsoleReporter:
@@ -33,6 +37,23 @@ def _reporter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> experiments.co
         config=configs.resolve(configs.direct_config()),
         run_dir=tmp_path / "03_experiments" / "run-a",
     )
+
+
+def _field(line: str, pattern: str) -> tuple[str, ...]:
+    """Return the groups of the field ``pattern`` locates in ``line``; a missing field fails the test."""
+    match = re.search(pattern, line)
+    assert match is not None, f"{pattern!r} locates no field in {line!r}"
+    return match.groups()
+
+
+def _seconds(duration: str) -> int:
+    """Return the whole seconds one rendered duration shows."""
+    return sum(int(value) * _UNIT_SECONDS[unit] for value, unit in re.findall(r"(\d+) (h|min|s)\b", duration))
+
+
+def _parameters(line: str) -> dict[str, float]:
+    """Return the ``name=value`` parameters one Optuna line shows."""
+    return {name: float(value) for name, value in re.findall(r"(\w+)=(\S+)", line)}
 
 
 def test_run_lines_carry_progress_information_with_storage_relative_paths(
@@ -71,6 +92,8 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     )
     plain_event = {"epoch": 3.0, "budget/progress": 0.55, "train/loss_total": 0.03, "train/loss_data": 0.03, "optimization/learning_rate": 3.88e-4}
     reporter.event(8, plain_event)
+    # A controlled clock: training starts 4 s after the reporter, whatever this test's own setup took.
+    monkeypatch.setattr(experiments.console.time, "perf_counter", lambda: reporter._started + 4.0)
     reporter.startup_phase("training_start", {"updates_per_epoch": 1})
     budget = {
         "unit": "units",
@@ -83,19 +106,27 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     }
     reporter.final({"best_epoch": 2, "completed_epoch": 3, "best_metric": 0.01234, "budget": budget}, total_wall_seconds=125.0)
     evaluated, plain, _startup, end = capsys.readouterr().out.splitlines()
-    for expected in ("epoch 2", "step 7", "50.0%", "point 10/20", "loss 3.215e-02", "val 1.234e-02 *best", "lr 3.88e-04", "13 s", "45.0 units/s"):
-        assert expected in evaluated
+    assert _field(evaluated, r"\bepoch (\d+)") == ("2",)
+    assert _field(evaluated, r"\bstep (\d+)") == ("7",)
+    assert float(_field(evaluated, r"(\d+(?:\.\d+)?)\s*%")[0]) == pytest.approx(50.0)
+    assert _field(evaluated, r"\bpoint\s+(\d+)/(\d+)") == ("10", "20")
+    assert float(_field(evaluated, r"\bloss (\S+)")[0]) == pytest.approx(0.03215, rel=1e-3)
+    assert float(_field(evaluated, r"\bval (\S+)\s+\*best\b")[0]) == pytest.approx(0.01234, rel=1e-3)
+    assert float(_field(evaluated, r"\blr (\S+)")[0]) == pytest.approx(3.88e-4, rel=1e-3)
+    assert _seconds(_field(evaluated, f"({_DURATION})")[0]) == pytest.approx(12.8, abs=0.5)
+    assert float(_field(evaluated, r"(\d+(?:\.\d+)?) units/s")[0]) == pytest.approx(45.0)
     assert "val" not in plain
     assert "point" not in plain
     assert "[" not in evaluated  # a single loss term is not repeated as a component
-    for expected in (
-        "completed after 3 epochs (40 of 40 units, ",
-        "best epoch 2",
-        reporter.objective_id,
-        "total 2 min 05 s (startup 0 s, training 10 s, validation 2 s, other 1 min 53 s)",
-        "03_experiments/run-a",
-    ):
-        assert expected in end
+    assert end.split()[0] == "completed"
+    assert _field(end, r"\b(\d+) epochs\b") == ("3",)
+    assert _field(end, r"\b(\d+) of (\d+) (\w+)") == ("40", "40", "units")
+    assert _seconds(_field(end, rf"({_DURATION}) optimisation")[0]) == pytest.approx(budget["train_seconds"], abs=0.5)
+    assert _field(end, r"\bbest epoch (\d+)") == ("2",)
+    assert float(_field(end, rf"\b{re.escape(reporter.objective_id)} (\S+)")[0]) == pytest.approx(0.01234, rel=1e-3)
+    seconds = {name: _seconds(_field(end, rf"\b{name} ({_DURATION})")[0]) for name in ("total", "startup", "training", "validation", "other")}
+    assert seconds == {"total": 125, "startup": 4, "training": 10, "validation": 2, "other": 125 - 4 - 10 - 2}
+    assert _field(end, r"\brun (\S+)") == ("03_experiments/run-a",)
     assert str(tmp_path) not in "".join(start_lines) + evaluated + plain + end
 
 
@@ -130,7 +161,11 @@ def test_end_line_names_a_supervised_transition_budget_and_reports_the_optimisat
 
     reporter.final({"best_epoch": 3, "completed_epoch": 3, "best_metric": 0.5, "budget": budget}, total_wall_seconds=30.0)
 
-    assert "completed after 3 epochs (42 of 40 supervised_transitions, 10 s optimisation)" in capsys.readouterr().out
+    end = capsys.readouterr().out
+    assert end.split()[0] == "completed"
+    assert _field(end, r"\b(\d+) epochs\b") == ("3",)
+    assert _field(end, r"\b(\d+) of (\d+) (\w+)") == ("42", "40", "supervised_transitions")
+    assert _seconds(_field(end, rf"({_DURATION}) optimisation")[0]) == pytest.approx(budget["train_seconds"], abs=0.5)
 
 
 def test_loss_components_share_the_epoch_line_only_when_several_remain(
@@ -221,22 +256,26 @@ def test_optuna_lines_report_each_finished_trial_and_the_study_end(capsys: pytes
     experiments.console.optuna_trial_event("pruned", trial=2, sampled=sampled, duration_seconds=60.0, objective=2.0, step=5)
     captured = capsys.readouterr()
     completed, pruned = captured.out.splitlines()
-    for expected in ("trial   1", "completed", "1.379e+00", "9 min 03 s", "batch=16", "lr=0.001539"):
-        assert expected in completed
-    assert "pruned@5" in pruned
+    trial_state = r"\btrial\s+(\d+)\s+(\S+)"
+    assert _field(completed, trial_state) == ("1", "completed")
+    assert float(_field(completed, r"\bval (\S+)")[0]) == pytest.approx(1.379134, rel=1e-3)
+    assert _seconds(_field(completed, f"({_DURATION})")[0]) == pytest.approx(543.0, abs=0.5)
+    assert _parameters(completed) == pytest.approx(sampled, rel=1e-3)
+    assert _field(pruned, trial_state) == ("2", "pruned@5")
     assert captured.err == ""
 
     experiments.console.optuna_trial_event("diverged", trial=4, sampled=sampled, duration_seconds=1.0, objective=0.9, step=3)
     experiments.console.optuna_trial_event("failed", trial=3, sampled=sampled, duration_seconds=1.0)
     captured = capsys.readouterr()
-    assert "diverged@3" in captured.out
-    assert "trial   3  failed" in captured.err
+    assert _field(captured.out, trial_state) == ("4", "diverged@3")
+    assert _field(captured.err, trial_state) == ("3", "failed")
 
+    trial_counts = {"completed": 4, "pruned": 3, "diverged": 2, "no_eligible_checkpoint": 0, "failed": 1}
     experiments.console.optuna_study_event(
         "completed",
         study="fno_search",
-        attempted_trials=4,
-        trial_counts={"completed": 1, "pruned": 1, "diverged": 1, "no_eligible_checkpoint": 0, "failed": 1},
+        attempted_trials=10,
+        trial_counts=trial_counts,
         best_trial=1,
         best_objective=1.379134,
         best_parameters=sampled,
@@ -245,6 +284,15 @@ def test_optuna_lines_report_each_finished_trial_and_the_study_end(capsys: pytes
         storage="sqlite://<configured>",
     )
     study = capsys.readouterr().out
-    for expected in ("fno_search", "4 trials", "1 pruned, 1 diverged, 1 failed", "best trial 1", "study 20 min", "batch=16"):
-        assert expected in study
+    assert _field(study, r"^study (\S+) (\S+)") == ("fno_search", "completed")
+    assert _field(study, r"\b(\d+) trials\b") == ("10",)
+    shown = {name: int(count) for count, name in re.findall(rf"\b(\d+) ({'|'.join(trial_counts)})\b", study)}
+    assert shown == {name: count for name, count in trial_counts.items() if count}
     assert "no_eligible_checkpoint" not in study
+    best_trial, best_objective = _field(study, r"\bbest trial (\d+) (\S+)")
+    assert int(best_trial) == 1
+    assert float(best_objective) == pytest.approx(1.379134, rel=1e-3)
+    # The study's seconds carry their label; the other duration is the invocation's.
+    assert _seconds(_field(study, rf"\bstudy ({_DURATION})")[0]) == 1200
+    assert sorted(_seconds(duration) for duration in re.findall(_DURATION, study)) == [590, 1200]
+    assert _parameters(study) == pytest.approx(sampled, rel=1e-3)

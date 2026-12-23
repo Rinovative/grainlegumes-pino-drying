@@ -6,6 +6,7 @@ Provides:
 - generation: deterministic Parquet and NPZ artifact production
 - plan: artifact roles of an evaluable run, shared by both tasks
 - service: artifact lifecycle, cache, rebuilding, and publication
+- tables: typed metadata record and table alias of a raw steady analysis table
 - timing: COMSOL and neural runtime evidence
 - transient: sequence-aware transient artifact planning and generation
 """
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from . import analysis_artifact_generation as generation
     from . import analysis_artifact_plan as plan
     from . import analysis_artifact_service as service
+    from . import analysis_artifact_tables as tables
     from . import analysis_artifact_timing as timing
     from . import analysis_artifact_transient as transient
 
@@ -28,10 +30,11 @@ _MODULES = {
     "generation": "analysis_artifact_generation",
     "plan": "analysis_artifact_plan",
     "service": "analysis_artifact_service",
+    "tables": "analysis_artifact_tables",
     "timing": "analysis_artifact_timing",
     "transient": "analysis_artifact_transient",
 }
-__all__ = ["contracts", "generation", "plan", "service", "timing", "transient"]
+__all__ = ["contracts", "generation", "plan", "service", "tables", "timing", "transient"]
 
 
 def __getattr__(name: str) -> object:

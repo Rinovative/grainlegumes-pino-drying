@@ -48,8 +48,17 @@ exports:
     m_dot_v_in: m_dot_v_in
     m_dot_v_out: m_dot_v_out
     mt_mass_balance: mt_mass_balance
+    # Energy balance of the bed (decision 247, option (b)): bed energy content E_bed in J; inlet and outlet enthalpy flows,
+    # wall loss and the heat-capacity term of the drying water in W (units owned by the profile contract GLOBAL_FIELD_UNITS).
+    E_bed: E_bed
+    H_in: H_in
+    H_out: H_out
+    Q_wall: Q_wall
+    S_w: S_w
     T_out_mean: T_out_mean
     phi_out_mean: phi_out_mean
+    M_v_in: M_v_in
+    M_v_out: M_v_out
 - role: final_status
   temporal_kind: final_status
   source: final_status.csv

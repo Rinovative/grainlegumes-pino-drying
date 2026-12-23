@@ -851,7 +851,20 @@ def test_cli_runs_the_worker_and_returns_its_exit_code(harness: Harness, capsys:
     """run-node-worker prints its result as one plain line, which only a reader of the node log consumes, and returns the worker's status."""
     harness.stop(1)
     assert cli_generation.main(["run-node-worker", str(harness.node_directory), "--cores", "4"]) == 0
-    assert capsys.readouterr().out == "Node worker ended: stop ticket 000001 (stop_ticket); steps started 0, finished 0\n"
+    printed = capsys.readouterr().out
+    assert printed.startswith("Node worker ended:")  # the documented marker of the node log
+    assert printed.count("\n") == 1
+    reason = re.search(r"\((\w+)\)", printed)
+    assert reason is not None
+    assert reason[1] == "stop_ticket"
+    # Whole tokens, so neither a longer sequence number nor a fractional count passes for the expected value.
+    ticket = re.search(r"\bstop ticket (\S+)", printed)
+    assert ticket is not None
+    assert ticket[1] == "000001"  # the stop ticket's own sequence number
+    tokens = re.findall(r"[^\s,;()]+", printed)
+    counts = [(label, tokens[index + 1]) for index, label in enumerate(tokens) if label in {"started", "finished"}]
+    assert sorted(counts) == [("finished", "0"), ("started", "0")]  # each step count once
+    assert harness.started() == []
 
 
 def test_cli_links_a_campaign_node_job_log_and_a_failed_link_keeps_the_exit_code(
@@ -879,7 +892,9 @@ def test_cli_links_a_campaign_node_job_log_and_a_failed_link_keeps_the_exit_code
     fresh.stop(1)
     monkeypatch.setattr(cli_generation.cluster_service, "node_job_log_templates", unresolvable)
     assert cli_generation.main(["run-node-worker", str(fresh.node_directory), "--cores", "4"]) == 0
-    assert capsys.readouterr().err.count("Warning: could not link the node job logs: runtime root unavailable") == 2
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "runtime root unavailable" in line]
+    assert len(warnings) == 2  # one warning at the start of the worker and one at its end
+    assert all(line.startswith("Warning") for line in warnings)
 
 
 @pytest.mark.parametrize("mode", ["returns", "raises", "raises-silently"])
@@ -1021,7 +1036,7 @@ def _submission(tmp_path: Path, **overrides: Any) -> list[str]:
 def test_node_job_submission_binds_seat_token_resources_and_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One node job per slot: singleton name, recoverable token, fixed node type, no requeue, and the generic worker command."""
     _launch_evidence(monkeypatch)
-    command = _submission(tmp_path, scheduler_options=["--account=grain"])
+    command = _submission(tmp_path, scheduler_options=["--account=grain", "--mail-type=END"])
     runtime_logs = common.paths.get_runtime_root().resolve() / "logs" / "generation"
     repository = common.paths.get_project_root().resolve()
     assert command[:-1] == [
@@ -1045,6 +1060,7 @@ def test_node_job_submission_binds_seat_token_resources_and_worker(tmp_path: Pat
         "--open-mode=append",
         "--signal=B:TERM@120",
         "--account=grain",
+        "--mail-type=END",
     ]
     assert command[-1].startswith("--wrap=")
     worker = shlex.split(command[-1].removeprefix("--wrap="))
@@ -1094,12 +1110,14 @@ def test_node_job_submission_without_exclusions_omits_the_exclude_option(tmp_pat
         {"scheduler_options": ["--dependency=afterok:1"]},
         {"scheduler_options": ["-N 2"]},
         {"scheduler_options": ["--comment=x"]},
+        {"scheduler_options": ["--time-min=00:10:00"]},
+        {"scheduler_options": ["--time-m=00:10:00"]},
         {"comsol_module": ""},
         {"comsol_executable": "a\nb"},
     ],
 )
 def test_node_job_submission_rejects_invalid_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, Any]) -> None:
-    """Every input is validated fail-closed, and owned options cannot be overridden."""
+    """Every input is validated fail-closed, and owned options cannot be overridden, not even by an abbreviation sbatch expands."""
     _launch_evidence(monkeypatch)
     with pytest.raises(ValueError, match=r"\w"):
         _submission(tmp_path, **override)

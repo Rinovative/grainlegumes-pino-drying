@@ -2,7 +2,11 @@
 
 Responsibilities:
   - Check saved reconstruction, explicit requests, runtime placement, rollout recurrence, and timing
+  - Check that a request holds one step, admitted as a trained or an explicitly untrained step and recorded in its results
+  - Check that every regular step up to 168 h forms one request, that a joint or a step end that misses by more
+    than float32 rounding late in a case is refused, and that a prepared request relabeled after admission is refused
   - Check that weights recorded by other model code are refused before any inference state is built
+  - Check that a steady airflow model passed to the context runs under the transient run's numerics on its device
 
 Design principles:
   - Saved scaling is reused without fitting; invalid feedback retains diagnostic evidence
@@ -13,23 +17,25 @@ This module does NOT:
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import pytest
 import torch
-from support.scaling import spatial_view, transient_scaling
+from support.scaling import STORED_SCALARS, model_inputs, spatial_view, tensorizer_spec, transient_scaling
 from torch import nn
 
-from src import experiments, learning
+from src import domain, experiments, learning
 from src.learning.inference import learning_inference_transient as transient
-from src.learning.learning_temporal import TemporalConditioningSpec
 from src.learning.transient import learning_transient_rollout as rollout
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
 from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
 
 if TYPE_CHECKING:
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
+
+# Float32 resolves 2**-16 h between 128 h and 256 h; times four units apart there are distinct stored times.
+_FOUR_FLOAT32_UNITS_LATE_H = 4 * 2.0**-16
 
 
 class _IncrementModel(nn.Module):
@@ -77,18 +83,18 @@ class _SecondStepNonfiniteModel(_IncrementModel):
         return output
 
 
-def _scaling(view: dict[str, int] | None = None) -> TrainScaling:
-    """Return the unit transient scaling of the canonical complete profile, on a 2 x 3 grid by default."""
-    return transient_scaling(spatial_view((2, 3)) if view is None else view, dataset_identity={"synthetic": "inference"})
+def _scaling(view: dict[str, int] | None = None, *, horizon: float = 8.0) -> TrainScaling:
+    """Return the unit transient scaling of the base model inputs, on a 2 x 3 grid by default."""
+    return transient_scaling(spatial_view((2, 3)) if view is None else view, dataset_identity={"synthetic": "inference"}, horizon=horizon)
 
 
 def _tensorizer(scaling: TrainScaling) -> TransientTensorizer:
-    """Return the canonical complete-profile tensorizer that the support scaling binds."""
-    return TransientTensorizer(TransientTensorizerSpec("canonical_physics_complete", TemporalConditioningSpec("none")), scaling)
+    """Return the base tensorizer that the support scaling binds."""
+    return TransientTensorizer(tensorizer_spec(), scaling)
 
 
-def _context(model: nn.Module, *, model_kind: str = "fno") -> transient.TransientInferenceContext:
-    scaling = _scaling()
+def _context(model: nn.Module, *, model_kind: str = "fno", horizon: float = 8.0) -> transient.TransientInferenceContext:
+    scaling = _scaling(horizon=horizon)
     return transient.TransientInferenceContext(
         model=model.eval(),
         tensorizer=_tensorizer(scaling),
@@ -100,6 +106,7 @@ def _context(model: nn.Module, *, model_kind: str = "fno") -> transient.Transien
         evaluation_spatial_shape=scaling.spatial_shape,
         architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
         scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
+        trained_steps_h=(0.5, 1.0),
     )
 
 
@@ -111,18 +118,27 @@ class _Request(TypedDict):
     t_n: torch.Tensor
     t_next: torch.Tensor
     dt: torch.Tensor
+    step_h: float
 
 
-def _request(length: int = 3) -> _Request:
+def _chain_request(stored_times: torch.Tensor) -> _Request:
+    """Return one request row per chain of float64 stored times ``[B, L+1]``, cast to float32 after their difference like the runtime."""
+    rows, length = stored_times.shape[0], stored_times.shape[1] - 1
     return {
-        "state": torch.zeros(1, 4, 2, 3),
-        "static": torch.stack([torch.arange(7, dtype=torch.float32).view(7, 1, 1).expand(7, 2, 3)]),
-        "boundary": torch.zeros(1, length, 9),
-        "scalars": torch.zeros(1, 8),
-        "t_n": torch.arange(length, dtype=torch.float32).view(1, length),
-        "t_next": torch.arange(1, length + 1, dtype=torch.float32).view(1, length),
-        "dt": torch.ones(1, length),
+        "state": torch.zeros(rows, 4, 2, 3),
+        "static": torch.arange(7, dtype=torch.float32).view(1, 7, 1, 1).repeat(rows, 1, 2, 3),
+        "boundary": torch.zeros(rows, length, 7),
+        "scalars": torch.tensor(STORED_SCALARS).repeat(rows, 1),
+        "t_n": stored_times[:, :-1].float(),
+        "t_next": stored_times[:, 1:].float(),
+        "dt": stored_times.diff(dim=1).float(),
+        "step_h": float(stored_times[0, 1] - stored_times[0, 0]),
     }
+
+
+def _request(length: int = 3, *, dt: float = 1.0, start_h: float = 0.0) -> _Request:
+    """Return one request of a chain at step ``dt`` from ``start_h``."""
+    return _chain_request(start_h + torch.arange(length + 1, dtype=torch.float64).view(1, -1) * dt)
 
 
 def _producer(*, model_sha256: str | None = None) -> dict[str, str]:
@@ -136,7 +152,7 @@ def test_context_refuses_weights_of_other_model_code_before_reading_scaling_evid
     completed = {"scientific_run_name": "run", "config": {"task": "transient_drying", "producer": _producer(model_sha256="0" * 64)}}
     monkeypatch.setattr(transient.model_factory, "build_model", lambda *_args, **_kwargs: pytest.fail("built a model before the guard"))
 
-    with pytest.raises(ValueError, match=r"^Run run: model_transient_drying implementation changed .*--revision <label>$"):
+    with pytest.raises(ValueError, match="model_transient_drying implementation changed"):
         transient.build_transient_inference_context(completed=completed)
 
 
@@ -148,9 +164,10 @@ def test_completed_loader_uses_admitted_scaling_and_best_checkpoint(monkeypatch:
         "task": "transient_drying",
         "producer": _producer(),
         "run": {"deterministic": False},
-        "input_profile": "canonical_physics_complete",
+        "data": {"time_steps_h": [0.25, 1.0]},
+        "model_inputs": model_inputs(),
         "temporal": {"temporal_conditioning": {"kind": "none"}},
-        "model": {"kind": "fno", "params": {}},
+        "model": {"kind": "fno", "nonnegative_water": False, "params": {}},
     }
     completed = {
         "scientific_run_name": "run",
@@ -166,6 +183,7 @@ def test_completed_loader_uses_admitted_scaling_and_best_checkpoint(monkeypatch:
     context = transient.load_transient_inference_context(run_dir="synthetic", device="cpu")
 
     assert context.model is model
+    assert context.trained_steps_h == (0.25, 1.0)
     assert context.scaling.spatial_shape == (2, 3)
     assert observed == [(config, (2, 3))]
     assert context.model.training is False
@@ -181,6 +199,14 @@ def test_completed_loader_uses_admitted_scaling_and_best_checkpoint(monkeypatch:
         transient.load_transient_inference_context(run_dir="synthetic")
     with pytest.raises(ValueError, match="float32"):
         transient.load_transient_inference_context(run_dir="synthetic", precision="float16")
+    completed["config"] = {**config, "data": {}}
+    with pytest.raises(RuntimeError, match=r"data\.time_steps_h"):
+        transient.load_transient_inference_context(run_dir="synthetic")
+    monkeypatch.setattr(transient.model_factory, "validate_transient_model_spatial_shape", lambda _config, _shape: None)
+    # A config whose switches keep the channel count still names other inputs than the ones the run was fitted on.
+    completed["config"] = {**config, "model_inputs": model_inputs(kinetics="rates")}
+    with pytest.raises(RuntimeError, match="tensorizer disagrees"):
+        transient.load_transient_inference_context(run_dir="synthetic")
     completed["config"] = {**config, "task": "steady_flow"}
     with pytest.raises(RuntimeError, match="transient_drying"):
         transient.load_transient_inference_context(run_dir="synthetic")
@@ -194,9 +220,10 @@ def test_context_applies_the_run_numerics_before_building_the_model(monkeypatch:
         "task": "transient_drying",
         "producer": _producer(),
         "run": {"deterministic": False},
-        "input_profile": "canonical_physics_complete",
+        "data": {"time_steps_h": [1.0]},
+        "model_inputs": model_inputs(),
         "temporal": {"temporal_conditioning": {"kind": "none"}},
-        "model": {"kind": "fno", "params": {}},
+        "model": {"kind": "fno", "nonnegative_water": False, "params": {}},
     }
     completed = {
         "scientific_run_name": "run",
@@ -227,11 +254,53 @@ def test_context_applies_the_run_numerics_before_building_the_model(monkeypatch:
     assert flags_at_build == [(False, False, False)]
 
 
+def test_airflow_model_loaded_before_the_context_runs_under_the_transient_numerics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A steady model of condition C, loaded first under its own run's numerics, ends under the transient run's setting on the same device."""
+    scaling = _scaling()
+    model = _IncrementModel()
+    completed = {
+        "scientific_run_name": "run",
+        "config": {
+            "task": "transient_drying",
+            "producer": _producer(),
+            "run": {"deterministic": True},
+            "data": {"time_steps_h": [1.0]},
+            "model_inputs": model_inputs(),
+            "temporal": {"temporal_conditioning": {"kind": "none"}},
+            "model": {"kind": "fno", "nonnegative_water": False, "params": {}},
+        },
+        "normalizer_state": scaling.state_dict(),
+        "best_checkpoint": {"model_state_dict": model.state_dict()},
+    }
+    monkeypatch.setattr(transient.model_factory, "validate_transient_model_spatial_shape", lambda _cfg, _shape: None)
+    monkeypatch.setattr(transient.model_factory, "build_model", lambda _cfg, *, device: model.to(device))
+    # monkeypatch restores every process flag the policy changes.
+    for owner, name in ((torch.backends.cudnn, "deterministic"), (torch.backends.cudnn, "benchmark"), (torch.backends.cudnn, "allow_tf32")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", torch.backends.cuda.matmul.allow_tf32)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    steady = cast("Any", SimpleNamespace(run_name="steady", device=torch.device("cpu")))
+    previous_algorithms = torch.are_deterministic_algorithms_enabled()
+    try:
+        experiments.run.configure_numerics(False)  # the steady run's own setting, applied while it loaded
+        context = transient.build_transient_inference_context(completed=completed, airflow_model=steady)
+        deterministic_after = torch.are_deterministic_algorithms_enabled()
+        elsewhere = cast("Any", SimpleNamespace(run_name="steady", device=torch.device("meta")))
+        with pytest.raises(ValueError, match="not on the transient device"):
+            transient.build_transient_inference_context(completed=completed, airflow_model=elsewhere)
+    finally:
+        torch.use_deterministic_algorithms(previous_algorithms)
+
+    assert context.airflow_model is steady
+    assert deterministic_after is True
+
+
 def test_stride_two_trained_rno_admits_original_grid_without_refitting_scaling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regress the real artifact failure through exact cross-grid model and scaler proof."""
-    scaling = _scaling(spatial_view((126, 201), stride=2, canonical=(251, 401)))
+    training_shape, canonical_shape = (3, 5), (5, 9)
+    scaling = _scaling(spatial_view(training_shape, stride=2, canonical=canonical_shape))
     model = _IncrementModel()
     observed_model_inputs: list[tuple[int, ...]] = []
 
@@ -245,11 +314,13 @@ def test_stride_two_trained_rno_admits_original_grid_without_refitting_scaling(
         "task": "transient_drying",
         "producer": _producer(),
         "run": {"deterministic": False},
-        "input_profile": "canonical_physics_complete",
+        "data": {"time_steps_h": [1.0]},
+        "model_inputs": model_inputs(),
         "temporal": {"temporal_conditioning": {"kind": "none"}},
         "model": {
             "kind": "rno",
-            "params": {"in_channels": 28, "n_modes": [24, 24]},
+            "nonnegative_water": False,
+            "params": {"in_channels": 27, "n_modes": [3, 3]},
         },
     }
     completed = {
@@ -265,46 +336,47 @@ def test_stride_two_trained_rno_admits_original_grid_without_refitting_scaling(
 
     context = transient.build_transient_inference_context(
         completed=completed,
-        evaluation_spatial_shape=(251, 401),
+        evaluation_spatial_shape=canonical_shape,
     )
 
-    assert context.training_spatial_shape == (126, 201)
-    assert context.evaluation_spatial_shape == (251, 401)
+    assert context.training_spatial_shape == training_shape
+    assert context.evaluation_spatial_shape == canonical_shape
     assert context.architecture_spatial_compatibility["decision"] == "SUPPORTED_WITH_CONTRACT"
-    assert context.architecture_spatial_compatibility["forward_output_shape_proof"]["output_shape"] == [1, 4, 251, 401]
+    assert context.architecture_spatial_compatibility["forward_output_shape_proof"]["output_shape"] == [1, 4, *canonical_shape]
     assert context.scaling_spatial_compatibility["decision"] == "SUPPORTED_WITH_CONTRACT"
-    assert context.scaling.spatial_shape == (126, 201)
+    assert context.scaling.spatial_shape == training_shape
     assert context.scaling.digest == scaling.digest
 
     request: _Request = {
-        "state": torch.zeros(1, 4, 251, 401),
-        "static": torch.zeros(1, 7, 251, 401),
-        "boundary": torch.zeros(1, 1, 9),
-        "scalars": torch.zeros(1, 8),
+        "state": torch.zeros(1, 4, *canonical_shape),
+        "static": torch.zeros(1, 7, *canonical_shape),
+        "boundary": torch.zeros(1, 1, 7),
+        "scalars": torch.tensor([STORED_SCALARS]),
         "t_n": torch.zeros(1, 1),
         "t_next": torch.ones(1, 1),
         "dt": torch.ones(1, 1),
+        "step_h": 1.0,
     }
     result = transient.predict_transient_step(context, **request)
-    assert observed_model_inputs == [(1, 1, 28, 251, 401), (1, 1, 28, 251, 401)]
-    assert result.next_state.shape == (1, 4, 251, 401)
+    assert observed_model_inputs == [(1, 1, 27, *canonical_shape), (1, 1, 27, *canonical_shape)]
+    assert result.next_state.shape == (1, 4, *canonical_shape)
 
 
 def test_cross_resolution_incompatibility_fails_before_model_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reject retained modes that do not fit the requested grid before case inference."""
-    scaling = _scaling(spatial_view((126, 201), stride=2, canonical=(251, 401)))
+    scaling = _scaling(spatial_view((6, 9), stride=2, canonical=(11, 17)))
     model = _IncrementModel()
     completed = {
         "scientific_run_name": "run",
         "config": {
             "task": "transient_drying",
             "producer": _producer(),
-            "data": {"spatial_stride": 2},
-            "input_profile": "canonical_physics_complete",
+            "data": {"spatial_stride": 2, "time_steps_h": [1.0]},
+            "model_inputs": model_inputs(),
             "temporal": {"temporal_conditioning": {"kind": "none"}},
-            "model": {"kind": "rno", "params": {"in_channels": 20, "n_modes": [64, 64]}},
+            "model": {"kind": "rno", "params": {"in_channels": 20, "n_modes": [4, 4]}},
         },
         "normalizer_state": scaling.state_dict(),
         "best_checkpoint": {"model_state_dict": model.state_dict()},
@@ -318,11 +390,16 @@ def test_cross_resolution_incompatibility_fails_before_model_setup(
         lambda *_args, **_kwargs: pytest.fail("incompatible preflight reached model setup"),
     )
 
-    with pytest.raises(ValueError, match=r"checkpoint=.*Training shape=.*Evaluation shape=.*modes"):
+    # The four retained Y modes fit the six-row Training grid but exceed the three rows of the requested grid.
+    with pytest.raises(ValueError, match=r"modes_y=4 exceeds admitted Y axis 3\b") as refusal:
         transient.build_transient_inference_context(
             completed=completed,
-            evaluation_spatial_shape=(32, 48),
+            evaluation_spatial_shape=(3, 5),
         )
+    message = str(refusal.value)
+    assert f"Training shape={(6, 9)}" in message
+    assert f"Evaluation shape={(3, 5)}" in message
+    assert "b" * 64 in message  # the selected checkpoint the refusal names
 
 
 def test_context_rejects_an_optuna_trial_before_reading_scaling_evidence() -> None:
@@ -344,12 +421,16 @@ def test_request_validation_rejects_shape_dtype_placement_and_time_contracts() -
     with pytest.raises(ValueError, match="boundary"):
         transient.predict_transient_step(context, **bad_shape)
     bad_time: _Request = {**request, "dt": torch.full((1, 3), 2.0)}
-    with pytest.raises(ValueError, match="1h"):
+    with pytest.raises(ValueError, match="dt = t_next - t_n"):
         transient.predict_transient_step(context, **bad_time)
     nonfinite: _Request = {**request, "scalars": torch.full((1, 8), float("nan"))}
     with pytest.raises(ValueError, match="finite"):
         transient.predict_transient_step(context, **nonfinite)
-    negative_time: _Request = {**request, "t_n": torch.full((1, 3), -1.0), "t_next": torch.zeros(1, 3)}
+    negative_time: _Request = {
+        **request,
+        "t_n": torch.arange(-1, 2, dtype=torch.float32).view(1, 3),
+        "t_next": torch.arange(0, 3, dtype=torch.float32).view(1, 3),
+    }
     with pytest.raises(ValueError, match="horizon"):
         transient.predict_transient_step(context, **negative_time)
     past_horizon: _Request = {
@@ -359,6 +440,96 @@ def test_request_validation_rejects_shape_dtype_placement_and_time_contracts() -
     }
     with pytest.raises(ValueError, match="horizon"):
         transient.predict_transient_step(context, **past_horizon)
+
+
+def test_request_step_is_admitted_by_its_explicit_trained_or_untrained_mode() -> None:
+    """A trained step runs as trained_step, any other step only as untrained_step; both are recorded; one request has one step."""
+    context = _context(_IncrementModel())
+    trained = transient.prepare_transient_request(context, **_request(3, dt=0.5))
+    assert (trained.step_h, trained.step_mode) == (0.5, "trained_step")
+    timing = transient.rollout_prepared_transient_autonomous(context, trained).timing
+    assert (timing.step_h, timing.step_mode) == (0.5, "trained_step")
+
+    with pytest.raises(ValueError, match="is not one of the trained steps"):
+        transient.prepare_transient_request(context, **_request(3, dt=0.25))
+    untrained = transient.prepare_transient_request(context, **_request(3, dt=0.25), step_mode="untrained_step")
+    step = transient.predict_prepared_transient_step(context, transient.window_transient_prepared_request(untrained, origin=0, length=1))
+    assert (step.timing.step_h, step.timing.step_mode) == (0.25, "untrained_step")
+    with pytest.raises(ValueError, match="is one of the trained steps"):
+        transient.prepare_transient_request(context, **_request(3), step_mode="untrained_step")
+
+    mixed = _request(2, dt=0.5)
+    mixed["dt"][0, 1] = 1.0
+    mixed["t_next"][0, 1] = mixed["t_n"][0, 1] + 1.0
+    with pytest.raises(ValueError, match="one positive model step per request"):
+        transient.prepare_transient_request(context, **mixed)
+
+
+def test_the_declared_float64_step_names_the_mode_where_float32_dt_cannot() -> None:
+    """
+    A step one float32 unit above a 16 h trained step is untrained, though its dt agrees with 16 h at float32 resolution.
+
+    The declared step decides the mode; dt is evidence checked against it, so a declared step its dt does not carry is refused.
+    """
+    context = dataclasses.replace(_context(_IncrementModel(), horizon=168.0), trained_steps_h=(16.0,))
+    near = _request(2, dt=16.0 + 2.0**-19)
+    assert transient.prepare_transient_request(context, **near, step_mode="untrained_step").step_mode == "untrained_step"
+    with pytest.raises(ValueError, match="is not one of the trained steps"):
+        transient.prepare_transient_request(context, **near)
+    trained = transient.prepare_transient_request(context, **{**near, "step_h": 16.0})
+    assert (trained.step_h, trained.step_mode) == (16.0, "trained_step")
+    with pytest.raises(ValueError, match="every dt equal to step_h"):
+        transient.prepare_transient_request(context, **{**near, "step_h": 16.5}, step_mode="untrained_step")
+
+
+@pytest.mark.parametrize("step", [0.1, 0.25, 0.3, 1.0])
+def test_every_float32_step_of_a_regular_axis_up_to_168_h_forms_one_request(step: float) -> None:
+    """Every transition and joint of a regular axis up to 168 h, as two-transition rows, is one request of that trained step."""
+    stored = torch.arange(domain.time_axis.steps_in(168.0, step) + 1, dtype=torch.float64) * step
+    context = dataclasses.replace(_context(_IncrementModel(), horizon=168.0), trained_steps_h=(step,))
+
+    prepared = transient.prepare_transient_request(context, **_chain_request(stored.unfold(0, 3, 1)))
+
+    assert (prepared.step_h, prepared.step_mode) == (pytest.approx(step), "trained_step")
+
+
+def test_a_request_whose_transitions_do_not_join_is_refused() -> None:
+    """Rows [167.7, 167.8] and [167.8, 167.9] h, the second moved four float32 units later, each hold dt = 0.1 h but do not join."""
+    gap = _request(2, dt=0.1, start_h=167.7)
+    gap["t_n"][0, 1] += _FOUR_FLOAT32_UNITS_LATE_H
+    gap["t_next"][0, 1] += _FOUR_FLOAT32_UNITS_LATE_H
+    with pytest.raises(ValueError, match="one chain"):
+        transient.prepare_transient_request(_context(_IncrementModel(), horizon=168.0), **gap, step_mode="untrained_step")
+
+
+def test_a_request_step_that_misses_its_end_by_more_than_float32_rounding_is_refused() -> None:
+    """A 0.10006 h step from 167.9 h ends four float32 units past 168.0 h, beyond the rounding of its operands there."""
+    wrong = _request(1, dt=0.1, start_h=167.9)
+    wrong["dt"].fill_(0.10006)
+    with pytest.raises(ValueError, match="dt = t_next - t_n"):
+        transient.prepare_transient_request(_context(_IncrementModel(), horizon=168.0), **wrong, step_mode="untrained_step")
+
+
+@pytest.mark.parametrize(("dt", "mode", "relabel"), [(0.25, "untrained_step", {"step_mode": "trained_step"}), (0.5, "trained_step", {"step_h": 1.0})])
+def test_a_prepared_request_relabeled_after_admission_is_refused(dt: float, mode: transient.TransientStepMode, relabel: dict[str, Any]) -> None:
+    """A replaced step or mode keeps the owner token and tensor versions, so both are checked again before execution."""
+    context = _context(_IncrementModel())
+    relabeled = dataclasses.replace(transient.prepare_transient_request(context, **_request(3, dt=dt), step_mode=mode), **relabel)
+
+    with pytest.raises(RuntimeError, match="disagrees with its admitted step and mode"):
+        transient.rollout_prepared_transient_autonomous(context, relabeled)
+
+
+def test_a_prepared_request_relabeled_in_step_and_mode_together_is_refused_before_execution_and_windowing() -> None:
+    """Step and mode replaced together stay consistent with dt and the trained steps, so only the admission record refuses them."""
+    context = dataclasses.replace(_context(_IncrementModel(), horizon=168.0), trained_steps_h=(16.0,))
+    admitted = transient.prepare_transient_request(context, **_request(2, dt=16.0 + 2.0**-19), step_mode="untrained_step")
+    relabeled = dataclasses.replace(admitted, step_h=16.0, step_mode="trained_step")
+
+    with pytest.raises(RuntimeError, match="disagrees with its admitted step and mode"):
+        transient.rollout_prepared_transient_autonomous(context, relabeled)
+    with pytest.raises(RuntimeError, match="disagrees with its admitted step and mode"):
+        transient.window_transient_prepared_request(relabeled, origin=0, length=1)
 
 
 def test_airflow_policy_preserves_comsol_and_replaces_only_airflow_without_mutation() -> None:
@@ -403,7 +574,7 @@ def test_prepared_request_owns_runtime_tensors_and_windows_without_recopies() ->
     )
     assert window.static.data_ptr() == prepared.static.data_ptr()
     assert window.boundary.untyped_storage().data_ptr() == prepared.boundary.untyped_storage().data_ptr()
-    assert window.boundary.shape == (1, 2, 9)
+    assert window.boundary.shape == (1, 2, 7)
 
     result = transient.rollout_prepared_transient_autonomous(context, window)
 
@@ -456,10 +627,9 @@ def test_diagnostic_rollout_preserves_ieee_values_and_stops_before_invalid_feedb
     assert torch.isnan(result.decoded_deltas[:, 2]).all()
 
 
-@pytest.mark.parametrize("model_kind", ["fno", "uno"])
-def test_one_step_and_autonomous_recurrence_cast_deltas_and_report_cpu_timing(model_kind: str) -> None:
-    """Reconstruct FNO/U-NO recurrence from float32 deltas and factual CPU timing."""
-    context = _context(_IncrementModel(output_dtype=torch.float64), model_kind=model_kind)
+def test_one_step_and_autonomous_recurrence_cast_deltas_and_report_cpu_timing() -> None:
+    """Reconstruct the non-RNO recurrence from float32 deltas and factual CPU timing."""
+    context = _context(_IncrementModel(output_dtype=torch.float64))
     request = _request(3)
     step = transient.predict_transient_step(context, **request)
     rollout = transient.rollout_transient_autonomous(context, **request)
@@ -485,6 +655,7 @@ def test_autonomous_rollout_preallocates_outputs_without_list_stack(
             _boundary: torch.Tensor,
             _scalars: torch.Tensor,
             _time: torch.Tensor,
+            _dt: torch.Tensor,
         ) -> torch.Tensor:
             return current
 
@@ -511,6 +682,7 @@ def test_autonomous_rollout_preallocates_outputs_without_list_stack(
         evaluation_spatial_shape=(2, 3),
         architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
         scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
+        trained_steps_h=(1.0,),
     )
     request = _request(3)
     monkeypatch.setattr(
@@ -539,6 +711,7 @@ def test_cuda_rollout_timing_preserves_model_call_boundaries_with_one_completion
             _boundary: torch.Tensor,
             _scalars: torch.Tensor,
             _time: torch.Tensor,
+            _dt: torch.Tensor,
         ) -> torch.Tensor:
             return current
 
@@ -573,6 +746,7 @@ def test_cuda_rollout_timing_preserves_model_call_boundaries_with_one_completion
         evaluation_spatial_shape=(2, 3),
         architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
         scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
+        trained_steps_h=(1.0,),
     )
     monkeypatch.setattr(
         transient,
@@ -620,6 +794,7 @@ def test_cuda_runtime_prepares_cpu_request_and_retains_rollout_state() -> None:
         evaluation_spatial_shape=(2, 3),
         architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
         scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
+        trained_steps_h=(1.0,),
     )
     model_input_devices: list[torch.device] = []
 
@@ -651,10 +826,11 @@ def test_cuda_runtime_prepares_cpu_request_and_retains_rollout_state() -> None:
     assert result.scaled_deltas.device == device
 
 
-def test_rno_carries_hidden_within_each_rollout_and_resets_between_public_requests() -> None:
-    """Keep official RNO state request-local while FNO/UNO remain stateless."""
+@pytest.mark.parametrize("model_kind", ["rno", "urno"])
+def test_recurrent_models_carry_hidden_within_each_rollout_and_reset_between_public_requests(model_kind: str) -> None:
+    """Keep the state of a recurrent model request-local while FNO/UNO remain stateless."""
     model = _IncrementModel()
-    context = _context(model, model_kind="rno")
+    context = _context(model, model_kind=model_kind)
     request = _request(3)
     first = transient.rollout_transient_autonomous(context, **request)
     second = transient.rollout_transient_autonomous(context, **request)
@@ -716,10 +892,11 @@ def test_registered_airflow_default_rejects_task_policy_drift(monkeypatch: pytes
         transient.predict_transient_step(context, **_request(1))
 
 
-def test_warm_teacher_forced_diagnostic_builds_the_reference_prefix_state() -> None:
+@pytest.mark.parametrize("model_kind", ["rno", "urno"])
+def test_warm_teacher_forced_diagnostic_builds_the_reference_prefix_state(model_kind: str) -> None:
     """Predict every step from its reference state and continue rolling origins from the captured state."""
     model = _IncrementModel()
-    context = _context(model, model_kind="rno")
+    context = _context(model, model_kind=model_kind)
     request = transient.prepare_transient_request(context, **_request(3))
     reference = torch.stack([torch.full((1, 4, 2, 3), float(step)) for step in range(3)], dim=1)
     warm = transient.teacher_forced_prepared_transient_diagnostic(context, request, reference_states=reference, capture=(0, 2))

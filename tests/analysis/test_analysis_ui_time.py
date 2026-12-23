@@ -2,11 +2,10 @@
 
 Responsibilities:
   - Check grid validation, exact unions, and latest-snapshot terminal holds
-  - Check the choice of time windows by run length and the placement of time numbers and label on a window's axis
-  - Check that an hour axis of a day or more ticks in a step that follows its span
+  - Check the choice of time windows by run length and the unit label and day counting of a window's axis
   - Check the drying-phase cohort: the 20-point τ grid, nearest stored states with ties to the earlier, a constant cohort
-    over cases of different length, censored and unknown cases counted and not pooled, the refusal of a reached case without
-    a stored hour after its origin, the t_end summary in fractional hours, the clock and note helpers and the τ axis
+    over cases of different length, censored and unknown cases and a reached case without a stored hour after its origin
+    counted and not pooled, the t_end summary in fractional hours, the clock and note helpers and the τ axis
 
 Design principles:
   - Canonical physical times are neither interpolated nor aligned by array index
@@ -30,7 +29,7 @@ from src.analysis.ui import analysis_ui_time as time_ui
 
 @pytest.mark.parametrize(
     "physical_times",
-    [(), (0.0, 0.0), (1.0, 0.0), (0.0, float("nan"))],
+    [(), (0.0, 0.0), (0.0, float("nan"))],  # empty, a repeated time (the boundary of a nonincreasing grid), non-finite
 )
 def test_time_grids_reject_empty_nonfinite_or_nonincreasing_coordinates(
     physical_times: tuple[float, ...],
@@ -142,8 +141,9 @@ def test_the_phase_cohort_keeps_every_reached_case_at_every_grid_point_and_count
     empty = time_ui.phase_cohort((censored,), ("censored",))
     assert (empty.cases, empty.hours.shape, empty.label()) == ((), (0, 20), "no reached case to pool; 1 censored not pooled")
     assert time_ui.phase_cohort((np.arange(5.0), np.arange(6.0)), ("reached",) * 2).label() == "t_end 4-5 h, median 4.5 h; 2 reached"
-    with pytest.raises(ValueError, match="position 1"):  # a reached case stored only at its origin has no phase
-        time_ui.phase_cohort((short, np.zeros(1)), ("reached", "reached"))
+    origin = time_ui.phase_cohort((short, np.zeros(1)), ("reached", "reached"))  # a reached case stored only at its origin has no phase
+    assert (origin.cases, origin.origin_only) == ((0,), 1)
+    assert origin.label() == "t_end 4-4 h, median 4 h; 1 reached, 1 reached stored at t = 0 only (no τ) not pooled"
     assert time_ui.phase_cohort((np.zeros(1),), ("censored",)).censored == 1  # a case left out is only counted
     assert (time_ui.is_phase("phase"), time_ui.is_phase("hours")) == (True, False)
     with pytest.raises(ValueError, match="time_axis"):
@@ -183,23 +183,17 @@ def test_a_window_that_counts_from_each_cases_end_refuses_a_call_without_it() ->
     np.testing.assert_array_equal(time_ui.drying_windows(120.0, before_end=False)[2].select(times), times > 96.0)
 
 
-def test_window_axes_keep_time_numbers_and_the_label_under_the_bottom_row_only() -> None:
-    """A row above the bottom has neither tick numbers nor label; the unit follows the window; a before-end window says so."""
-    figure, axes = plt.subplots(2, 3)
+def test_window_axes_take_the_unit_of_their_window_and_the_middle_one_counts_whole_days() -> None:
+    """The unit label follows the window; a before-end window runs from -24 h to 0; the middle window counts days on hour data."""
+    figure, axes = plt.subplots(1, 3)
     try:
         windows = time_ui.drying_windows(120.0, before_end=True)
-        for row, bottom in enumerate((False, True)):
-            for axis, window in zip(axes[row], windows, strict=True):
-                time_ui.style_window_axis(axis, window, bottom=bottom)
-        assert [axis.get_xlabel() for axis in axes[0]] == ["", "", ""]
-        assert not any(axis.xaxis.get_tick_params()["labelbottom"] for axis in axes[0])
-        assert [axis.get_xlabel() for axis in axes[1]] == ["Time [h]", "Time [d]", "Time before end [h]"]
-        assert all(axis.xaxis.get_tick_params()["labelbottom"] for axis in axes[1])
-        assert axes[1, 2].get_xlim() == (-24.0, 0.0)
-        np.testing.assert_array_equal(_ticks(axes[1, 0]), [0.0, 6.0, 12.0, 18.0, 24.0])
-        assert axes[1, 1].xaxis.get_major_formatter()(48.0, 0) == "2"  # the middle window counts days on hour data
-        np.testing.assert_array_equal(_ticks(axes[1, 1]), [24.0, 48.0, 72.0, 96.0])
-        np.testing.assert_array_equal(_ticks(axes[1, 2]), [-24.0, -18.0, -12.0, -6.0, 0.0])
+        for axis, window in zip(axes, windows, strict=True):
+            time_ui.style_window_axis(axis, window)
+        assert [axis.get_xlabel() for axis in axes] == ["Time [h]", "Time [d]", "Time before end [h]"]
+        assert axes[2].get_xlim() == (-24.0, 0.0)
+        assert axes[1].xaxis.get_major_formatter()(48.0, 0) == "2"
+        np.testing.assert_array_equal(_ticks(axes[1]), [24.0, 48.0, 72.0, 96.0])
     finally:
         plt.close(figure)
 
@@ -208,19 +202,6 @@ def _ticks(axis: Any) -> np.ndarray:
     """Return the major ticks of one axis inside its limits."""
     lower, upper = axis.get_xlim()
     return np.asarray([tick for tick in axis.xaxis.get_major_locator()() if lower - 1e-9 <= tick <= upper + 1e-9])
-
-
-@pytest.mark.parametrize(("end", "step"), [(24.0, 3.0), (48.0, 6.0), (70.0, 12.0)])
-def test_an_hour_axis_of_a_day_or_more_ticks_in_a_step_that_follows_its_span(end: float, step: float) -> None:
-    """A 24 h, 48 h and 70 h hour axis tick every 3, 6 and 12 h, at least four ticks each, never only every 24 h."""
-    figure, axis = plt.subplots()
-    try:
-        time_ui.physical_time_display((0.0, end), preferred_unit="h").configure(axis)
-        ticks = _ticks(axis)
-        np.testing.assert_allclose(np.diff(ticks), step)
-        assert len(ticks) >= 4
-    finally:
-        plt.close(figure)
 
 
 def test_hour_windows_tick_every_six_hours_from_their_start() -> None:

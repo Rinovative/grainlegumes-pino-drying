@@ -1,41 +1,49 @@
 """Measure the paired field-test endpoints of two cases of one task in physical units.
 
 Responsibilities:
-  - Read the fields, stored times, per-hour wet fractions and completion evidence of one Source-format ``case.h5``
-    through the Generation field-test output reader
+  - Read the fields, stored times, declared stored interval and wet fractions per stored time of one Source-format
+    ``case.h5`` through the Generation field-test output reader, and its completion as the Dataset's completion-record
+    builder builds and admits it on the stored hours and the exact stop: the D1 time to target and the exact stop
+  - Put a transient case on a model step's grid (``on_step_grid``): its stored times that are whole multiples of the step,
+    admitted at its clock's declared interval and named k times the step
   - Own the field-test regions: 16 x 16 cell patches of the interior, the wall strips and the inlet and outlet rows
   - Measure steady relative L2, patch maxima and wall-minus-core contrast of p, u, v and speed, and the same input norms
-  - Measure transient per-hour RMSE and patch maxima, increment differences over the shared stored window, outlet edge
-    means and completion, plus the wet-fraction change at the window's end
+  - Measure transient RMSE and patch maxima per common stored time, increment differences over the shared stored window,
+    outlet edge means and completion, plus the wet-fraction change at the window's end
   - Measure the envelope a tolerance table or a replicate needs: every endpoint plus the increments at every window end
   - Name every endpoint once and hash the endpoint code, so tolerances and verdicts share one definition
 
 Design principles:
   - One function measures a pair, whether the second case is a field-test variant or a model prediction
-  - States are compared only at stored hours both cases hold; the shared stored window is the run of consecutive stored
-    hours both hold from their first common hour, and its increments are named by its end h, so a tolerance is always
-    looked up over the same window
-  - A censored duration is a lower bound, never a value; an endpoint without support is missing (``None``)
+  - States are compared only at stored times (in h) both cases hold, whatever either stored interval or model step; the
+    shared stored window is the run of common times from the first one on at the spacing of the first two, and its
+    increments are named by that interval and the window's end h, so a tolerance is always looked up over the same window
+  - Field-test and validation pairs are measured on the step grid with its nominal times, so a table and a verdict at one
+    step name every endpoint alike, whatever clock drift each Source's admission tolerated
+  - Every time to target is the D1 crossing (``domain.time_axis.first_crossing``), each on its own samples: a Source's
+    from its admitted completion record, a prediction's on its own chain; a case that becomes wet again after its first
+    crossing stays reached; a censored case's final time bounds it from below, never as a value
+  - An endpoint without support is missing (``None``)
   - Input-field norms, initial-hour states and the horizon wet fraction are reported but never enter a verdict
 
 This module does NOT:
   - Read rosters, seals or trained runs, or decide verdicts
-  - Validate a ``case.h5`` beyond the members it reads; the Generation writer owns the format and the reached rule
+  - Validate a ``case.h5`` beyond the members it reads and its completion record; the Generation writer owns the format
 """
 
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import h5py
 import numpy as np
 import torch
 
-from src import common, domain, generation, learning
+from src import common, datasets, domain, generation, learning
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -50,20 +58,40 @@ DURATION: Final = "transient/duration"
 WET_FRACTION_HORIZON: Final = "transient/wet_fraction_horizon"
 HOUR_ATOL: Final = 1.0e-6
 _HOUR_PREFIX: Final = "@h="
+# Every duration is measured with the time axis's D1 crossing, on a Source's record that the Dataset contract builds and
+# admits and on a prediction's target evidence from the Evaluation rollout module, whose wet fraction weights cells with the
+# Evaluation metrics and converts moisture with the domain and which the table builder maps into the predicted completion; a
+# steady relative L2 is the shared case metric over the floors the steady task declares, on the table builder's predicted
+# fields and speed. Every module that computes a frozen endpoint is a member, so a change of any refuses frozen tables.
 ENDPOINT_PROJECTION: Final = common.code_identity.CodeProjection(
     name="field_test_endpoints",
-    files=("analysis/field_tests/field_tests_endpoints.py", "generation/field_tests/generation_field_tests_outputs.py"),
+    files=(
+        "analysis/evaluation/evaluation_transient_metrics.py",
+        "analysis/evaluation/evaluation_transient_rollout.py",
+        "analysis/field_tests/field_tests_endpoints.py",
+        "analysis/field_tests/field_tests_tolerances.py",
+        "datasets/contracts/dataset_contracts_transient.py",
+        "domain/domain_moisture.py",
+        "domain/domain_time_axis.py",
+        "domain/tasks/domain_task_steady_flow.py",
+        "generation/field_tests/generation_field_tests_outputs.py",
+        "learning/metrics/learning_metrics.py",
+    ),
 )
 _STEADY_TASK: Final = domain.tasks.registry.get_task("steady_flow")
 
 
 @dataclass(frozen=True, slots=True)
 class Completion:
-    """Stop time, target flag, final dry-mass fraction above target, horizon and target definition of one transient case."""
+    """
+    D1 time to target, final time, horizon and target definition of one transient case.
 
-    t_stop: float
-    reached: bool
-    wet_fraction_final: float
+    ``time_to_target`` is ``None`` when the case does not reach the target; ``final_time`` is the last time it holds (a
+    Source's exact stop, a prediction's last chain time), after which a censored case can only reach the target.
+    """
+
+    time_to_target: float | None
+    final_time: float
     horizon: float
     fraction_limit: float
     target_wet_basis: float
@@ -89,6 +117,9 @@ class CaseFields:
     wet_fractions : numpy.ndarray | None
         Dry-mass fraction above target ``[N]`` at each stored hour, from the case's global diagnostics; ``None`` for a
         prediction.
+    interval_h : float | None
+        Interval in h of the case's clock: the stored interval its Source's scientific config declares, which defines the
+        clock also when it stores one regular state, or a prediction's model step; ``None`` for a steady case.
 
     """
 
@@ -98,6 +129,7 @@ class CaseFields:
     states: np.ndarray | None = None
     completion: Completion | None = None
     wet_fractions: np.ndarray | None = None
+    interval_h: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,13 +159,16 @@ def read_case_fields(path: Path | str) -> CaseFields:
     Returns
     -------
     CaseFields
-        Steady outputs, speed and inputs, or transient stored states with per-hour wet fractions and exact completion
-        evidence.
+        Steady outputs, speed and inputs, or transient stored states with per-hour wet fractions, the stored interval its
+        scientific config declares and the completion of the record the Dataset's ``build_completion_record`` builds and
+        admits on its stored axis, as the Dataset build does: the D1 time to target of the stored f_wet_dm series (the
+        stored hours, then the exact stop) and the exact stop as final time.
 
     Raises
     ------
     ValueError
-        If the file is not a Generation source case of a supported profile, or a transient case lacks its final status.
+        If the file is not a Generation source case of a supported profile, a transient case lacks its final status, or
+        the Dataset completion-record validator refuses its completion record.
 
     """
     outputs = generation.field_tests.outputs
@@ -159,19 +194,72 @@ def read_case_fields(path: Path | str) -> CaseFields:
             msg = f"{path} lacks the transient final status."
             raise ValueError(msg)
         times = np.asarray(outputs.dataset(handle, "time")[()], dtype=np.float64)
+        exact_stop = float(outputs.dataset(handle, "exact_stop/time")[0]) if "exact_stop" in handle else None
+        # The global diagnostics hold f_wet_dm at the stored hours, then at the exact stop; their own t column is not the axis.
+        series = outputs.named_values(handle, "global/values", axis=-1)
+        try:
+            record = datasets.contracts.transient.build_completion_record(
+                times,
+                exact_stop,
+                series["f_wet_dm"],
+                limit=final.fraction_limit,
+                physical_duration_hours=final.physical_duration_hours,
+                final_wet_fraction=final.wet_fraction_final,
+            )
+        except (TypeError, ValueError) as error:
+            msg = f"{path} has a completion record the Dataset validator refuses: {error}"
+            raise ValueError(msg) from error
         completion = Completion(
-            t_stop=final.t_final,
-            reached=final.reached,
-            wet_fraction_final=final.wet_fraction_final,
+            time_to_target=record["time_to_target_hours"],
+            final_time=record["physical_duration_hours"],
             horizon=final.horizon,
-            fraction_limit=final.fraction_limit,
+            fraction_limit=record["target_wet_fraction_limit"],
             target_wet_basis=float(outputs.named_values(handle, "scalar/values")["X_target_wb"]),
         )
-        # The global diagnostics hold the stored hours first, then the exact stop.
-        wet_fractions = outputs.named_values(handle, "global/values", axis=-1)["f_wet_dm"][: times.size]
+        wet_fractions = series["f_wet_dm"][: times.size]
+        raw = outputs.dataset(handle, "provenance/scientific_config_json")[()]
+        interval_h = float(json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))["time"]["interval"])
         return CaseFields(
-            task=task, times=times, states=np.asarray(transient[()], dtype=np.float32), completion=completion, wet_fractions=wet_fractions
+            task=task,
+            times=times,
+            states=np.asarray(transient[()], dtype=np.float32),
+            completion=completion,
+            wet_fractions=wet_fractions,
+            interval_h=interval_h,
         )
+
+
+def on_step_grid(case: CaseFields, time_step_h: float | None) -> CaseFields:
+    """
+    Return a transient case on the grid of a model step: its stored times that are whole multiples of the step from t = 0.
+
+    Tolerances come from predictions on that grid, so every transient pair, field-test or validation, is measured there:
+    states, times and wet fractions are thinned together, while the completion stays (full-series D1 time). The clock is
+    admitted at the case's declared interval, so a case of one regular state is measured too; the thinned times must lie on
+    the step's grid over their whole extent and are then named ``k * time_step_h``, so a clock drift within the admitted
+    tolerance never changes an endpoint name. Without a step (steady) the case is returned as stored.
+
+    Raises
+    ------
+    ValueError
+        If the case declares no clock interval, its stored times are not a regular clock from zero at that interval, the
+        interval does not divide the model step, or the thinned times drift off the step's grid.
+
+    """
+    if time_step_h is None or case.times is None or case.states is None:
+        return case
+    if case.interval_h is None:
+        msg = "A transient field-test case must declare the interval of its clock."
+        raise ValueError(msg)
+    try:
+        stride = domain.time_axis.RegularClock.from_times_at(case.times, case.interval_h).stride(time_step_h)
+        # A stride admitted within tolerance can still drift: each selected time must lie on the step's grid, or no endpoint matches it.
+        grid = domain.time_axis.RegularClock.from_times_at(case.times[::stride], time_step_h)
+    except ValueError as error:
+        msg = f"A transient case stored every {case.interval_h} h cannot be measured on the {time_step_h:g} h grid of its tolerances: {error}"
+        raise ValueError(msg) from error
+    wet_fractions = None if case.wet_fractions is None else case.wet_fractions[::stride]
+    return replace(case, times=grid.times(), states=case.states[::stride], wet_fractions=wet_fractions)
 
 
 def _tile_starts(size: int) -> list[int]:
@@ -287,16 +375,19 @@ def split_hour(name: str) -> tuple[str, float | None]:
 
 def duration_endpoint(reference: Completion, other: Completion) -> Endpoint:
     """
-    Return the duration difference, or the censoring lower bound when exactly one case missed the target.
+    Return the difference of the D1 times to target, or the censoring lower bound when exactly one case missed the target.
 
-    Both reached gives ``|t_stop(other) - t_stop(reference)|``. One censored gives ``horizon - t_stop`` of the case that
-    reached, flagged ``censored``. Both censored gives no value: their wet fractions bound nothing.
+    Both reached gives ``|time_to_target(other) - time_to_target(reference)|``. One censored gives its ``final_time`` minus
+    the other's time to target, at least zero, flagged ``censored``: the censored case reaches the target only after its
+    final time. Both censored gives no value: their wet fractions bound nothing.
     """
-    if reference.reached and other.reached:
-        return Endpoint(abs(other.t_stop - reference.t_stop), 1)
-    if reference.reached != other.reached:
-        reached = reference if reference.reached else other
-        return Endpoint(max(reached.horizon - reached.t_stop, 0.0), 1, censored=True)
+    first, second = reference.time_to_target, other.time_to_target
+    if first is not None and second is not None:
+        return Endpoint(abs(second - first), 1)
+    if first is not None:
+        return Endpoint(max(other.final_time - first, 0.0), 1, censored=True)
+    if second is not None:
+        return Endpoint(max(reference.final_time - second, 0.0), 1, censored=True)
     return Endpoint(None, 0)
 
 
@@ -308,14 +399,26 @@ def _trajectories(reference: CaseFields, other: CaseFields) -> tuple[np.ndarray,
     return reference.times, reference.states, other.states
 
 
-def _shared_window(reference: CaseFields, other: CaseFields) -> list[tuple[int, int]]:
-    """Return the index pairs of the shared stored window: the consecutive stored hours both cases hold from their first common hour."""
+def _shared_window(reference: CaseFields, other: CaseFields) -> tuple[list[tuple[int, int]], float | None]:
+    """
+    Return the shared stored window and its interval in h, ``None`` without two common hours.
+
+    The window is the run of common stored hours from the first one on while they keep the spacing of the first two, so a
+    finer clock in one case (a Source against a prediction at a longer model step) still forms a window at the common
+    interval, and an irregular gap ends it.
+    """
+    times, _reference_states, _other_states = _trajectories(reference, other)
     window: list[tuple[int, int]] = []
     for pair in common_hours(reference, other):
-        if window and (pair[0] != window[-1][0] + 1 or pair[1] != window[-1][1] + 1):
+        if len(window) > 1 and abs(times[pair[0]] - times[window[-1][0]] - (times[window[1][0]] - times[window[0][0]])) > HOUR_ATOL:
             break
         window.append(pair)
-    return window
+    return window, float(times[window[1][0]] - times[window[0][0]]) if len(window) > 1 else None
+
+
+def increment_quantity(name: str, measure: str, interval: float) -> str:
+    """Return the increment endpoint quantity of one state, bound to the window interval its increments span."""
+    return f"transient/{name}/{measure}_over_{interval:g}h"
 
 
 def _increment_squares(reference: CaseFields, other: CaseFields, window: Sequence[tuple[int, int]]) -> np.ndarray:
@@ -335,14 +438,14 @@ def _increment_squares(reference: CaseFields, other: CaseFields, window: Sequenc
     return np.asarray(squares, dtype=np.float64).reshape(max(len(window) - 1, 0), len(TRANSIENT_STATES))
 
 
-def _window(squares: np.ndarray, end: float, cells: int) -> dict[str, Endpoint]:
+def _window(squares: np.ndarray, end: float, interval: float, cells: int) -> dict[str, Endpoint]:
     """Return the peak increment difference and the trajectory RMS of every state over one stored window ending at ``end``."""
     result: dict[str, Endpoint] = {}
     for channel, name in enumerate(TRANSIENT_STATES):
         column = squares[:, channel]
         contributors = int(column.size) * cells
-        result[f"transient/{name}/increment_peak{hour_label(end)}"] = Endpoint(math.sqrt(float(column.max())), contributors)
-        result[f"transient/{name}/increment_rms{hour_label(end)}"] = Endpoint(math.sqrt(float(column.mean())), contributors)
+        result[f"{increment_quantity(name, 'increment_peak', interval)}{hour_label(end)}"] = Endpoint(math.sqrt(float(column.max())), contributors)
+        result[f"{increment_quantity(name, 'increment_rms', interval)}{hour_label(end)}"] = Endpoint(math.sqrt(float(column.mean())), contributors)
     return result
 
 
@@ -365,9 +468,9 @@ def transient_endpoints(reference: CaseFields, other: CaseFields) -> dict[str, E
     both named by h. Completion: duration (or its censoring bound), and the wet-fraction change at h, reported only.
     """
     times, ref_states, other_states = _trajectories(reference, other)
-    window = _shared_window(reference, other)
+    window, interval = _shared_window(reference, other)
     squares = _increment_squares(reference, other, window)
-    startup = len(window) > 1 and window[0][0] == 0
+    startup = interval is not None and window[0][0] == 0
     result: dict[str, Endpoint] = {}
     cells = int(np.prod(ref_states.shape[-2:]))
     for ref_index, other_index in common_hours(reference, other):
@@ -382,14 +485,15 @@ def transient_endpoints(reference: CaseFields, other: CaseFields) -> dict[str, E
             channel = TRANSIENT_STATES.index(name)
             result[f"transient/outlet_{name}{suffix}"] = Endpoint(float(abs(difference[channel, -1].mean())), difference.shape[-1], verdict=verdict)
     for channel, name in enumerate(TRANSIENT_STATES):
-        value = math.sqrt(float(squares[0, channel])) if startup else None
-        result[f"transient/{name}/increment_startup"] = Endpoint(value, cells if value is not None else 0)
-        if len(window) <= 1:
+        if interval is None:
             # Without a shared stored interval there is no window: the increment endpoints are missing and block removal.
-            result[f"transient/{name}/increment_peak"] = Endpoint(None, 0)
-            result[f"transient/{name}/increment_rms"] = Endpoint(None, 0)
-    if len(window) > 1:
-        result.update(_window(squares, float(times[window[-1][0]]), cells))
+            for measure in ("increment_startup", "increment_peak", "increment_rms"):
+                result[f"transient/{name}/{measure}"] = Endpoint(None, 0)
+        else:
+            value = math.sqrt(float(squares[0, channel])) if startup else None
+            result[increment_quantity(name, "increment_startup", interval)] = Endpoint(value, cells if value is not None else 0)
+    if interval is not None:
+        result.update(_window(squares, float(times[window[-1][0]]), interval, cells))
     if reference.completion is None or other.completion is None:
         result[DURATION] = Endpoint(None, 0)
     else:
@@ -416,9 +520,9 @@ def envelope_endpoints(reference: CaseFields, other: CaseFields) -> dict[str, En
     result = endpoints(reference, other)
     if reference.task == "transient_drying":
         times, ref_states, _other_states = _trajectories(reference, other)
-        window = _shared_window(reference, other)
+        window, interval = _shared_window(reference, other)
         squares = _increment_squares(reference, other, window)
         cells = int(np.prod(ref_states.shape[-2:]))
         for count in range(1, len(window)):
-            result.update(_window(squares[:count], float(times[window[count][0]]), cells))
+            result.update(_window(squares[:count], float(times[window[count][0]]), cast("float", interval), cells))
     return result

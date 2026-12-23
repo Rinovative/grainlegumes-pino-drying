@@ -10,6 +10,7 @@ Responsibilities:
 
 Design principles:
   - The real snapshot, restore, lease and prune tool runs; Git and the scheduler are controlled
+  - A test that only needs an existing tree starts from a private copy of one session-frozen project; live freezing stays fresh
 
 This module does NOT:
   - Run Slurm, COMSOL or a real Git repository
@@ -50,6 +51,8 @@ _SOURCE_VARIABLES = (
     "PROJECT_ROOT",
     "RUNTIME_ROOT",
 )
+# The documented outcome of a failed lease (docs/07): the tree stays protected by its recency window, in hours.
+_RECENCY_PROTECTION = re.compile(r"stays protected by its (\d+)-hour recency\b")
 
 
 def _live_layout(project: FrozenProject, **extra: str) -> host_service.HostLayout:
@@ -82,13 +85,13 @@ def test_read_only_admission_leaves_no_snapshot_or_tree_and_cannot_schedule(froz
         host_service.GenerationHost(layout, admission).call("resolve-generation-run", scheduled=True)
 
 
-def test_submitting_a_driver_requires_a_live_launcher_and_a_frozen_admission(frozen_project: FrozenProject) -> None:
+def test_submitting_a_driver_requires_a_live_launcher_and_a_frozen_admission(frozen_baseline: tuple[FrozenProject, dict[str, str]]) -> None:
     """A read-only admission names no tree, and a process inside a tree cannot submit from or materialize another one."""
+    frozen_project, receipt = frozen_baseline
     layout = _live_layout(frozen_project)
     unfrozen = host_service.admit_source(layout, freeze=False)
     with pytest.raises(RuntimeError, match="Only a frozen admission"):
         host_service.submit_source_tree(layout, unfrozen, module="m", arguments=[], explicit_transition=False, job=_JOB)
-    receipt = frozen_project.materialize()
     tree_layout = host_service.HostLayout.resolve(Path(receipt["tree_path"]), environment=frozen_project.tree_environment(receipt))
     with pytest.raises(RuntimeError, match="already runs from a frozen source tree"):
         host_service.submit_source_tree(tree_layout, unfrozen, module="m", arguments=[], explicit_transition=False, job=_JOB)
@@ -96,12 +99,12 @@ def test_submitting_a_driver_requires_a_live_launcher_and_a_frozen_admission(fro
         host_service.admit_snapshot_tree(tree_layout, Path(receipt["snapshot_path"]))
 
 
-def _enter_tree_mode(project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Run this process as if launched from the project's current tree and return its receipt."""
-    receipt = project.materialize()
+def _enter_tree_mode(frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch) -> tuple[FrozenProject, dict[str, str]]:
+    """Run this process as if launched from the project's materialized tree and return project and receipt."""
+    project, receipt = frozen_baseline
     for key, value in project.tree_environment(receipt).items():
         monkeypatch.setenv(key, value)
-    return receipt
+    return project, receipt
 
 
 def _fake_job_submission(monkeypatch: pytest.MonkeyPatch, *, output: str, lease_fails: bool = False) -> None:
@@ -118,12 +121,14 @@ def _fake_job_submission(monkeypatch: pytest.MonkeyPatch, *, output: str, lease_
     monkeypatch.setattr(subprocess, "run", run)
 
 
-def test_node_jobs_are_submitted_only_from_a_tree_and_leased_after_recording(frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_node_jobs_are_submitted_only_from_a_tree_and_leased_after_recording(
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live submission is refused; a tree submission returns the job ID, and the dispatcher's lease then protects the tree for it."""
     monkeypatch.delenv("SOURCE_TREE_ID", raising=False)
     with pytest.raises(RuntimeError, match="only from a frozen source tree"):
         cluster_service.submit_node_job(["sbatch", "--parsable", "node.sh"], git_commit="a" * 40, environment={})
-    receipt = _enter_tree_mode(frozen_project, monkeypatch)
+    frozen_project, receipt = _enter_tree_mode(frozen_baseline, monkeypatch)
     _fake_job_submission(monkeypatch, output="31337\n")
     job_id = cluster_service.submit_node_job(["sbatch", "--parsable", "node.sh"], git_commit=receipt["git_commit"], environment={})
 
@@ -135,10 +140,10 @@ def test_node_jobs_are_submitted_only_from_a_tree_and_leased_after_recording(fro
 
 
 def test_a_failed_lease_after_submission_keeps_the_job_id_and_warns_once(
-    frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The job is already queued, so the lease failure only warns and the caller still receives and records the job ID."""
-    receipt = _enter_tree_mode(frozen_project, monkeypatch)
+    frozen_project, receipt = _enter_tree_mode(frozen_baseline, monkeypatch)
     _fake_job_submission(monkeypatch, output="31337\n", lease_fails=True)
 
     job_id = cluster_service.submit_node_job(["sbatch", "--parsable", "job.sh"], git_commit=receipt["git_commit"], environment={})
@@ -149,7 +154,7 @@ def test_a_failed_lease_after_submission_keeps_the_job_id_and_warns_once(
     assert len(warnings) == 1
     assert "31337" in warnings[0]
     assert receipt["tree_id"] in warnings[0]
-    assert "stays protected by its 24-hour recency" in warnings[0]
+    assert _RECENCY_PROTECTION.findall(warnings[0]) == ["24"]
     assert not (frozen_project.trees / ".leases").exists()
 
 
@@ -243,7 +248,7 @@ def test_submitted_launcher_keeps_its_job_id_when_the_lease_fails(
     assert len(warnings) == 1
     assert "4711" in warnings[0]
     assert str(admission.tree_id) in warnings[0]
-    assert "stays protected by its 24-hour recency" in warnings[0]
+    assert _RECENCY_PROTECTION.findall(warnings[0]) == ["24"]
 
 
 def test_job_logs_link_only_into_an_existing_owner_and_never_replace_another_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -330,10 +335,10 @@ def test_job_logs_come_from_the_submission_templates_and_a_file_swapped_while_li
 
 @pytest.mark.parametrize(("continue_with_current_code", "bound_tree"), [(False, True), (True, False)])
 def test_run_launcher_is_submitted_from_the_tree_the_controller_chooses(
-    frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch, continue_with_current_code: bool, bound_tree: bool
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch, continue_with_current_code: bool, bound_tree: bool
 ) -> None:
     """The bound tree, restored after pruning, is chosen unless the current code is requested, which marks an explicit transition."""
-    bound = frozen_project.materialize()
+    frozen_project, bound = frozen_baseline
     frozen_project.unfreeze()
     host_service.subprocess.run(["rm", "-rf", bound["tree_path"]], check=True)  # pruned meanwhile
     (frozen_project.repository / "notes.txt").write_text("newer code\n", encoding="utf-8")
@@ -377,15 +382,14 @@ def test_launcher_job_rejects_unsupported_scheduler_options(field: str, value: A
         replace(_JOB, **{field: value})
 
 
-def test_freezing_is_refused_inside_a_slurm_allocation_before_any_git_call(frozen_project: FrozenProject) -> None:
+def test_freezing_is_refused_inside_a_slurm_allocation_before_any_git_call(frozen_baseline: tuple[FrozenProject, dict[str, str]]) -> None:
     """Compute nodes never capture or archive source: live freezing and snapshot restoration fail on the login-node message."""
-    bound = frozen_project.materialize()
+    frozen_project, bound = frozen_baseline
     failing_git, git_log = frozen_project.failing_git()
     in_job = _live_layout(frozen_project, SLURM_JOB_ID="4242", PATH=f"{failing_git}{os.pathsep}{os.environ['PATH']}")
 
-    with pytest.raises(
-        RuntimeError, match=re.escape("Freeze the source on the login node: start this command there; it submits its own Slurm work.")
-    ):
+    # docs/07_reproducibility_and_validation.md names this stop by its first sentence.
+    with pytest.raises(RuntimeError, match="Freeze the source on the login node"):
         host_service.admit_source(in_job, freeze=True)
     with pytest.raises(RuntimeError, match="Freeze the source on the login node"):
         host_service.admit_snapshot_tree(in_job, Path(bound["snapshot_path"]))
@@ -430,9 +434,9 @@ def test_bound_campaign_refuses_other_code_unless_the_transition_is_explicit(mon
     campaign_service._require_explicit_source_transition("source~steady_flow~x", source_changed=True)
 
 
-def test_materialize_snapshot_receipt_matches_the_snapshot(frozen_project: FrozenProject) -> None:
+def test_materialize_snapshot_receipt_matches_the_snapshot(frozen_baseline: tuple[FrozenProject, dict[str, str]]) -> None:
     """Restoring an existing snapshot reports the snapshot's own commit and fingerprint, not the checkout's current state."""
-    bound = frozen_project.materialize()
+    frozen_project, bound = frozen_baseline
     (frozen_project.repository / "notes.txt").write_text("newer code\n", encoding="utf-8")
     result = subprocess.run(  # noqa: S603 -- test-owned interpreter and controlled argument vector
         [

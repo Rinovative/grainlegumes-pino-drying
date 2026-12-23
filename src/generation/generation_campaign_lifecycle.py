@@ -5,20 +5,27 @@ Responsibilities:
   - Reserve material-local case IDs durably before case execution
   - Record distinct operational attempts and terminal candidate decisions
   - Require a solver attempt's reason to be the runtime's typed stop reason (stalled, timed_out, solver_error) or unclassified
-  - Own the attempt reasons the campaign decides as failed by itself (typed solver stops and negative_water_state)
+  - Own the attempt reasons the campaign decides as failed by itself (typed solver stops, negative_water_state,
+    transient_early_end, transient_final_status_out_of_range and transient_target_disagreement)
   - Derive deterministic selected-success membership from canonical evidence
   - Pre-register a Dataset plan's minimum success rate per material at creation and append later explicit lowerings with their reason,
     each as one atomic numbered record of the material
   - Report each original batch's material rate, its material's amendment history and decided counts and whether it is stopped
   - Resolve the execution batch that carries each reserved candidate's scheduler and input identity
-  - Derive a batch's next replacement (the next unused point of its own design), or raise one exception when its deficit
-    is closed or its material's rate stops it
+  - Derive a batch's next replacement (the next unused point of its own design with the OOD unit and tail of the slot it
+    fills), or raise one exception when its deficit is closed or its material's rate stops it
+  - Rebuild a published replacement from frozen records alone, also of a Source whose former design recipe admits no new draw
+  - Freeze an authored point list (digest, authored and canonical points, support-batch assignment) and refuse a plan whose
+    recipe or digest disagrees, or whose authored points, support batches, seeds or assignments differ from their
+    rederivation; a point list admits no replacement, rate stop or amendment
+  - Reserve a point-list case only as the primary of one frozen point, with its canonical design key and frozen case ID
 
 Design principles:
   - Candidate IDs are never recycled after a failure
   - Immutable records live in their scientific case's _record/ folder, outside controller state
   - An immutable record is staged in the campaign's record staging area below .state/, which no reader enumerates, and
-    linked to its name on the same filesystem; it never replaces one, and a second writer must hold identical bytes
+    linked to its name on the same filesystem; it never replaces one, and a second writer must hold identical bytes or
+    gets an ImmutableRecordConflictError naming the record
   - A reservation survives interruption and is reconciled before new allocation
 
 This module does NOT:
@@ -56,10 +63,20 @@ _ATTEMPT_SCHEMA_KIND: Final = "generation_candidate_attempt"
 RUNTIME_SOLVER_REASONS: Final = frozenset({"stalled", "timed_out", "solver_error"})
 UNCLASSIFIED_SOLVER_REASON: Final = "unclassified"
 # The (class, reason) pairs of a non-retryable attempt that the campaign decides as failed by itself: a runtime-stopped
-# solve and a conversion that found a negative stored water state. Every other failure waits for an explicit decision.
+# solve and a conversion that found a negative stored water state, an unreached target before the horizon, a final wet
+# fraction outside its physical range or a final status that contradicts its stored series. Every other failure waits
+# for an explicit decision.
 AUTOMATIC_FAILURE_REASONS: Final = frozenset(
-    {*(("solver", reason) for reason in RUNTIME_SOLVER_REASONS), ("validation", storage_service.NegativeWaterStateError.reason_code)}
+    {
+        *(("solver", reason) for reason in RUNTIME_SOLVER_REASONS),
+        ("validation", storage_service.NegativeWaterStateError.reason_code),
+        ("validation", storage_service.TransientEarlyEndError.reason_code),
+        ("validation", storage_service.TransientFinalStatusOutOfRangeError.reason_code),
+        ("validation", storage_service.TransientTargetDisagreementError.reason_code),
+    }
 )
+# The reason a point-list run settles blocked once every point is decided: a point keeps a recorded failure that no replacement covers.
+POINT_LIST_FAILURE_REASON: Final = "point_list_point_failed"
 _AMENDMENT_SCHEMA_KIND: Final = "generation_minimum_success_rate_amendment"
 _REPLACEMENT_DESIGN_SCHEMA_KIND: Final = "generation_source_replacement_design"
 _REPLACEMENT_DESIGN_KEYS: Final = frozenset(
@@ -91,6 +108,15 @@ if TYPE_CHECKING:
 
 class NoReplacementError(RuntimeError):
     """The batch needs or admits no replacement now: its success deficit is closed or its minimum success rate stops it."""
+
+
+class ImmutableRecordConflictError(FileExistsError):
+    """A writer of an immutable campaign record holds other bytes than the record already published at ``path``."""
+
+    def __init__(self, message: str, *, path: Path) -> None:
+        """Keep the conflicting record's path, so a caller can tell the conflict of one known record from any other."""
+        super().__init__(message)
+        self.path = path
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -139,7 +165,7 @@ def _write_new_json(root: Path, path: Path, value: Mapping[str, Any]) -> None:
     except FileExistsError as error:
         if path.is_symlink() or path.read_bytes() != encoded:
             msg = f"Immutable campaign evidence conflicts at {path}."
-            raise FileExistsError(msg) from error
+            raise ImmutableRecordConflictError(msg, path=path) from error
     finally:
         Path(temporary).unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # best effort, as for atomic replacement: not every filesystem syncs a directory
@@ -205,6 +231,13 @@ def _source_records(campaign: config_service.CampaignConfig) -> list[dict[str, s
     return records
 
 
+def _plan_ood_units(plan: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the ordered units that identify a plan's parameter-OOD designs; neither the former recipe nor a point list has any."""
+    batches = plan["batches"] if plan["design_recipe"] == sampling_service.DESIGN_RECIPE else ()
+    policies = [batch["scientific_values"]["parameter_ood"] for batch in batches if batch["sampling_regime"] == "parameter_ood"]
+    return tuple(str(unit["unit_id"]) for unit in policies[0]["eligible_units"]) if policies else ()
+
+
 def _plan_seed_key(plan: Mapping[str, Any]) -> str:
     """Recompute the scientific seed key from the plan fields it is derived from."""
     return seeding.campaign_seed_key(
@@ -214,7 +247,43 @@ def _plan_seed_key(plan: Mapping[str, Any]) -> str:
         design_recipe=str(plan["design_recipe"]),
         seed_base=int(plan["root_seed"]),
         purpose=str(plan["campaign_purpose"]),
+        point_list_sha256=str(plan["point_list"]["sha256"]) if "point_list" in plan else None,
+        ood_units=_plan_ood_units(plan),
     )
+
+
+def _require_design_recipe(plan: Mapping[str, Any]) -> None:
+    """Refuse a frozen plan whose recipe, point-list digest or point-list derivation disagrees with its batches.
+
+    A Sobol plan holds no point list; a point-list plan holds the canonical list under its digest, and its authored list,
+    batches, seeds and assignments are exactly what the loader derives from that list (``require_frozen_point_list``).
+    """
+    from src.generation.cases import generation_cases_config as config_service  # noqa: PLC0415 -- runtime-only point-list derivation
+
+    recipe, points = plan.get("design_recipe"), plan.get("point_list")
+    recipes = {batch["scientific_values"]["sampling"]["recipe"] for batch in plan["batches"]}
+    if recipe in sampling_service.SOBOL_DESIGN_RECIPES and points is None and recipes == {recipe}:
+        return
+    if recipe != sampling_service.POINT_LIST_DESIGN_RECIPE or not isinstance(points, dict) or recipes != {recipe}:
+        msg = f"Frozen campaign plan has an unsupported or inconsistent design recipe {recipe!r}."
+        raise ValueError(msg)
+    canonical = points.get("canonical")
+    if not isinstance(canonical, list) or common.serialization.canonical_json_sha256(canonical) != points.get("sha256"):
+        msg = "Frozen campaign plan point list disagrees with its digest."
+        raise ValueError(msg)
+    config_service.require_frozen_point_list(
+        points,
+        plan["batches"],
+        materials_in_order=plan["materials"],
+        designs=plan["original_design_sizes"],
+        root_seed=int(plan["root_seed"]),
+        profile_id=str(plan["task"]),
+    )
+
+
+def primary_design_key(sampling_regime: str, case_index: int) -> str:
+    """Return the design key of a primary reservation: its batch's design kind and its material-local case index."""
+    return f"{sampling_regime}:{case_index}"
 
 
 def _require_unique_execution_keys(batches: Sequence[Mapping[str, Any]]) -> None:
@@ -240,7 +309,7 @@ def _resolved_plan(campaign: config_service.CampaignConfig) -> dict[str, Any]:
         "campaign_id": campaign.campaign_id,
         "root_seed": campaign.root_seed,
         "seed_key": "",
-        "design_recipe": sampling_service.DESIGN_RECIPE,
+        "design_recipe": campaign.design_recipe,
         "selected_targets": dict(campaign.selected_targets),
         "original_design_sizes": copy.deepcopy(campaign.designs),
         "materials": list(campaign.material_inventory),
@@ -272,6 +341,8 @@ def _resolved_plan(campaign: config_service.CampaignConfig) -> dict[str, Any]:
         "source_files": _source_records(campaign),
         "template": {"relative_path": campaign.template_relative_path, "sha256": campaign.template_sha256},
     }
+    if campaign.point_list is not None:
+        plan["point_list"] = copy.deepcopy(dict(campaign.point_list))
     plan["seed_key"] = _plan_seed_key(plan)
     _require_unique_execution_keys(plan["batches"])
     return plan
@@ -340,10 +411,14 @@ def load_campaign_plan(
     ):
         msg = f"Frozen campaign plan disagrees with its directory: {root}."
         raise ValueError(msg)
+    if plan.get("design_recipe") not in {*sampling_service.SOBOL_DESIGN_RECIPES, sampling_service.POINT_LIST_DESIGN_RECIPE}:
+        msg = f"Source {campaign_name!r} records no supported design recipe: {plan.get('design_recipe')!r}."
+        raise ValueError(msg)
     if plan.get("seed_key") != _plan_seed_key(plan):
         msg = f"Frozen campaign plan seed key disagrees with its scientific design: {root}."
         raise ValueError(msg)
     _require_unique_execution_keys(plan["batches"])
+    _require_design_recipe(plan)
     if requested is not None and (rate := _authored_rate(requested)) != (frozen_rate := _plan_rate(plan)):
         raise _rate_conflict(campaign_name, frozen_rate, rate)
     for material in _plan_materials(plan):
@@ -534,7 +609,11 @@ def reserve_candidate(
     expected_case_id: str | None = None,
     storage_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Atomically bind one candidate ID to an immutable design position."""
+    """Atomically bind one candidate ID to an immutable design position.
+
+    A point-list reservation is the primary of one frozen point: its canonical design key and the case ID of its frozen
+    assignment, so no reservation reaches beyond the roster.
+    """
     plan = load_campaign_plan(task, campaign_name, storage_root=storage_root)
     if material not in plan["selected_targets"] or origin not in _ORIGINS:
         msg = "Reservation material or origin is outside the frozen campaign plan."
@@ -566,6 +645,18 @@ def reserve_candidate(
         raise ValueError(msg)
     if origin == "primary" and candidate_position not in batch["case_indices"]:
         msg = "Primary reservation is outside its exact frozen batch membership."
+        raise ValueError(msg)
+    if "point_list" in plan and (
+        origin != "primary"
+        or design_key != primary_design_key(str(batch["sampling_regime"]), candidate_position)
+        or [expected_case_id]
+        != [
+            f"case_{row['case_index']:04d}"
+            for row in plan["point_list"]["assignment"]
+            if (row["material_family"], row["sampling_regime"], row["case_index"]) == (material, batch["sampling_regime"], candidate_position)
+        ]
+    ):
+        msg = "A point-list reservation must be the primary of one frozen point, with its canonical design key and frozen case ID."
         raise ValueError(msg)
     root = _root(task, campaign_name, storage_root)
     with common.locking.exclusive_file_lock(_controller_lock(root), blocking=True):
@@ -960,7 +1051,8 @@ def replacement_policy(
                 ],
                 "successful": successful,
                 "decided": decided,
-                "stopped": selection_service.success_rate_stopped(successful, decided, minimum_success_rate=rate),
+                # A finite point list runs every point: no statistical stop holds one back.
+                "stopped": "point_list" not in plan and selection_service.success_rate_stopped(successful, decided, minimum_success_rate=rate),
             }
         )
     return policy
@@ -1032,8 +1124,8 @@ def amend_minimum_success_rate(
         msg = "A minimum success rate amendment requires a non-empty reason."
         raise ValueError(msg)
     plan = load_campaign_plan(task, campaign_name, storage_root=storage_root)
-    if material_family not in _plan_materials(plan):
-        msg = f"Campaign {campaign_name!r} has no original batch of material {material_family!r}."
+    if material_family not in _plan_materials(plan) or "point_list" in plan:
+        msg = f"Campaign {campaign_name!r} has no original batch of material {material_family!r} that a rate amendment could reopen."
         raise ValueError(msg)
     root = _root(task, campaign_name, storage_root)
     with common.locking.exclusive_file_lock(_controller_lock(root), blocking=True):
@@ -1120,6 +1212,20 @@ def _replacement_locators(parent: config_service.GenerationConfig, design: Mappi
     return config_service.resolve_batch_locators(parent.profile.id, parent.material_family, parent.sampling_regime, {"replacement_design": design})
 
 
+def _replacement_assignment(parent: config_service.GenerationConfig, design: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the assignment of one replacement: point ``design_index`` of the design with the OOD unit and tail of the slot it fills.
+
+    Under the former recipe a replacement took the unit of its own design point instead, in turn over the frozen units.
+    """
+    point = {"case_index": int(design["material_case_index"]), "design_index": int(design["design_index"])}
+    assignment = {**parent.assignments[int(design["target_slot"])], **point}
+    if parent.sampling_regime == "parameter_ood" and parent.scientific_values["sampling"]["recipe"] == sampling_service.FORMER_DESIGN_RECIPE:
+        units = tuple(parent.scientific_values["parameter_ood"]["eligible_units"])
+        (unit,) = sampling_service.allocate_ood_units(units, case_count=1, first_point=point["design_index"])
+        assignment |= {"assignment_role": unit["unit_id"], "ood_group": unit["ood_group"], "ood_unit_id": unit["unit_id"]}
+    return assignment
+
+
 def _resolved_replacement_batch(
     campaign: config_service.CampaignConfig,
     parent: config_service.GenerationConfig,
@@ -1128,15 +1234,8 @@ def _resolved_replacement_batch(
     """Rebuild one one-case batch that executes the next point ``design_index`` of its parent's design."""
     from src.generation.cases import generation_cases_config as config_service  # noqa: PLC0415 -- runtime-only config materialization
 
-    case_index = int(design["material_case_index"])
-    assignment = config_service.design_point_assignment(
-        parent.material_family,
-        parent.sampling_regime,
-        material_role=parent.material_role,
-        case_index=case_index,
-        design_index=int(design["design_index"]),
-        eligible_units=tuple(parent.scientific_values["parameter_ood"]["eligible_units"]),
-    )
+    assignment = _replacement_assignment(parent, design)
+    case_index = assignment["case_index"]
     scientific = copy.deepcopy(parent.scientific_values)
     scientific.update(
         {"case_count": 1, "case_index_start": case_index, "assignments": [assignment], "replacement_design": copy.deepcopy(dict(design))}
@@ -1164,7 +1263,7 @@ def replacement_batch_from_reservation(
     *,
     storage_root: Path | str | None = None,
 ) -> config_service.GenerationConfig:
-    """Reconstruct a published replacement without mutable YAML or a new campaign."""
+    """Reconstruct a published replacement from its frozen assignment, without mutable YAML, a new campaign or a new draw."""
     design = reservation.get("design_evidence")
     if (
         reservation.get("origin") != "replacement"
@@ -1192,6 +1291,7 @@ def replacement_batch_from_reservation(
         or design.get("parent_batch_id") != parent.batch_id
         or design.get("parent_scientific_config_digest") != parent.scientific_config_digest
         or design.get("design_index") != len(parent.case_indices) + ordinal - 1
+        or design["target_slot"] not in parent.assignments
         or reservation.get("material_family") != parent.material_family
         or reservation.get("case_id") != f"case_{case_index:04d}"
         or design.get("batch_locator_regime") != _replacement_locators(parent, design)[1]
@@ -1201,9 +1301,7 @@ def replacement_batch_from_reservation(
     if design.get("candidate_id") != _replacement_candidate_id(design):
         msg = "Replacement candidate identity disagrees with its deterministic design."
         raise ValueError(msg)
-    batch = _resolved_replacement_batch(campaign, parent, design)
-    sampling_service.sample_case(batch, batch.case_indices[0])
-    return batch
+    return _resolved_replacement_batch(campaign, parent, design)
 
 
 def materialize_replacement_batch(
@@ -1214,7 +1312,8 @@ def materialize_replacement_batch(
 ) -> config_service.GenerationConfig:
     """Derive the one-case replacement batch that executes the next unused point of the batch's own design.
 
-    The k-th replacement of a batch of N originals takes design point N + k - 1, so replacements are prefix-stable.
+    The k-th replacement of a batch of N originals takes design point N + k - 1, so replacements are prefix-stable. A
+    parameter-OOD replacement takes the unit and tail of the failed slot it fills, so the accepted counts stay balanced.
 
     Raises
     ------
@@ -1229,6 +1328,9 @@ def materialize_replacement_batch(
     if plan["campaign_digest"] != campaign.campaign_digest:
         msg = "Replacement campaign differs from its frozen scientific plan."
         raise ValueError(msg)
+    if "point_list" in plan:
+        msg = "A finite point list admits no replacement: a failed point keeps its recorded failure."
+        raise NoReplacementError(msg)
     matches = [batch for batch in campaign.batches if batch.batch_id == batch_id]
     if len(matches) != 1:
         msg = "Replacement requires one original frozen batch."
@@ -1397,7 +1499,7 @@ def campaign_from_frozen_run(
         evaluation_regimes=(),
         profile=profile,
         template=template,
-        material_roles={"seen": tuple(plan["materials"]), "near_family_ood": (), "far_family_ood": (), "extreme_family_ood": ()},
+        material_inventory=tuple(plan["materials"]),
         material_memberships={},
         membership={},
         source_registry=copy.deepcopy(plan["source_registry"]),
@@ -1414,6 +1516,7 @@ def campaign_from_frozen_run(
         scientific_overrides=copy.deepcopy(plan["scientific_overrides"]),
         producer_identity=copy.deepcopy(plan["producer_identity"]),
         execution_overrides=copy.deepcopy(plan.get("execution_overrides", {})),
+        point_list=copy.deepcopy(plan.get("point_list")),
     )
     replacements = tuple(
         replacement_batch_from_reservation(campaign, row["reservation"], storage_root=storage)

@@ -1,42 +1,56 @@
 """Orchestrate transient-drying Evaluation through the public inference service.
 
 Responsibilities:
-  - Assemble complete case trajectories from Dataset-owned one-step items
-  - Evaluate teacher-forced, autonomous and rolling-origin requests
-  - Build validated sequence records and truthful unsupported-horizon evidence
-  - Benchmark bounded full rollouts and retain canonical target-completion evidence
+  - Assemble one stored case on the zero-offset chain of the evaluated model step, its boundary rows from the shared
+    contract function
+  - Evaluate teacher-forced, autonomous and rolling-origin requests at that step, origins and horizons in hours
+  - Roll one prepared case autonomously over its full chain, on COMSOL or external airflow, for Evaluation and condition C
+  - Build validated sequence records and truthful unavailable origin and horizon evidence
+  - Classify predicted target evidence on given samples, the native chain of a record or the common times of a
+    cross-step comparison, with the first-crossing rule the Dataset reference uses
+  - Admit the reference completion record with the Dataset's shared validator and carry it, exact as persisted, as the
+    full rollout's reference target evidence
+  - Benchmark bounded full rollouts and validate the canonical Source stop against the stored clock
 
 Design principles:
   - Each autonomous request resets from its explicit reference origin
   - Physical time, conditioning and reference trajectories remain case-bound
-  - Reference trajectories are the stored states the Dataset items carry, never reconstructed from increments
+  - Reference states are the stored states at the chain's positions, never reconstructed from increments
+  - A regular tail after the last chain position is support loss of the step, distinct from the exact stop
   - Generation-admitted target evidence remains distinct from prediction diagnostics
 
 This module does NOT:
   - Load checkpoints, construct models or fit scaling
   - Publish final artifacts or replace Dataset and Generation admission
+
+Notes:
+  Rolling origins:
+    The origins are 0 h, the whole hour at or below half the last stored regular time, and the last whole hour with at
+    least one hour left (``evaluation_transient_artifact.rolling_origin_times``); so they are identical for every step
+    that divides one hour. An origin that is not a chain time of the step, or the chain's last time, is unavailable.
+
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import numpy as np
 import torch
 
 from src import domain
+from src.analysis.artifacts.analysis_artifact_plan import STEP_MODES, StepMode
+from src.datasets.contracts import dataset_contracts_transient as transient_contract
 from src.learning.inference import learning_inference_transient as inference
+from src.learning.models import learning_models_factory as model_factory
 
 from . import evaluation_prediction_validity as validity_contract
 from . import evaluation_transient_metrics as transient_metrics
 from . import evaluation_transient_validity as transient_validity
 from .evaluation_transient_artifact import (
-    BOUNDARY_ORDER,
-    FIXED_HORIZONS,
     SCALAR_ORDER,
     STATE_ORDER,
     STATIC_ORDER,
@@ -44,34 +58,48 @@ from .evaluation_transient_artifact import (
     DatasetRole,
     TransientSequenceRecord,
     UnavailableHorizon,
+    rolling_inventory,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 _MAX_BENCHMARK_REPETITIONS = 32
-_SPATIAL_STATE_RANK = 3
 _F_SURF_SCALAR_INDEX = SCALAR_ORDER.index("f_surf")
 _RHO_BULK_DENSITY_STATIC_INDEX = STATIC_ORDER.index("rho_bu_dry")
 _SURFACE_MOISTURE_STATE_INDEX = STATE_ORDER.index("w_surf")
 _INTERNAL_MOISTURE_STATE_INDEX = STATE_ORDER.index("w_int")
-_FRACTION_ROUNDOFF_TOLERANCE = 4.0 * math.ulp(1.0)
+_TOLERANCE_H = domain.time_axis.TIME_TOLERANCE_H
 
 
 @dataclass(frozen=True, slots=True)
 class TransientEvaluationCase:
-    """Hold one complete physical regular-time case assembled from Dataset items."""
+    """Hold one stored case on the zero-offset chain of its evaluated model step, with its Source support."""
 
     case_id: str
     dataset_role: DatasetRole
+    time_step_h: float
+    step_mode: StepMode
+    stored_interval_h: float
+    stored_positions: np.ndarray
     physical_times: np.ndarray
     reference_states: np.ndarray
     static_conditioning: np.ndarray
     boundary_conditioning: np.ndarray
     scalar_conditioning: np.ndarray
+    last_regular_time_h: float
+    exact_stop_time_h: float | None
     metadata: Mapping[str, Any]
 
     @property
     def transition_count(self) -> int:
-        """Return the number of consecutive regular transitions."""
+        """Return the number of model calls along the chain."""
         return int(self.reference_states.shape[0] - 1)
+
+    @property
+    def evaluation_step(self) -> dict[str, Any]:
+        """Return the step evidence every record identity binds."""
+        return {"time_step_h": self.time_step_h, "step_mode": self.step_mode, "stored_interval_h": self.stored_interval_h}
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +125,17 @@ class TransientRolloutEvaluation:
 
 
 @dataclass(frozen=True, slots=True)
+class FullAutonomousRollout:
+    """Return one full autonomous rollout: states from the initial reference state on, raw increments, availability and timing."""
+
+    predicted: np.ndarray
+    scaled_deltas: np.ndarray
+    decoded_deltas: np.ndarray
+    prediction_available: np.ndarray
+    timing: inference.TransientTiming
+
+
+@dataclass(frozen=True, slots=True)
 class TransientRolloutBenchmark:
     """Store cold and warmed model and prepared diagnostic-rollout wall clocks."""
 
@@ -112,163 +151,58 @@ class TransientRolloutBenchmark:
     warmed_prepared_rollout_wall_seconds: tuple[float, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class CanonicalTargetCompletion:
-    """Hold Generation-admitted completed-case target and censoring evidence."""
-
-    physical_duration_hours: float
-    time_to_target_hours: float | None
-    target_reached: bool
-    right_censored: bool
-    final_wet_fraction: float
-    target_fraction_limit: float
-
-
-def _numpy(value: Any, *, label: str) -> np.ndarray:
-    """Detach one tensor or admit one numeric array as owned CPU evidence."""
-    array = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
-    if array.dtype.kind not in {"f", "i", "u"} or not np.isfinite(array).all():
-        message = f"Transient case {label} must contain finite real values."
-        raise ValueError(message)
-    return np.ascontiguousarray(array)
-
-
-def _scalar_float(value: Any, *, label: str) -> float:
-    """Return one finite scalar from a scalar tensor or numeric value."""
-    array = _numpy(value, label=label)
-    if array.size != 1:
-        message = f"Transient case {label} must be scalar."
-        raise ValueError(message)
-    return float(array.reshape(-1)[0])
-
-
-def assemble_transient_evaluation_case(  # noqa: C901
-    items: Sequence[Mapping[str, Any]],
+def assemble_transient_evaluation_case(
+    stored: transient_contract.StoredTransientCase,
     *,
+    time_step_h: float,
+    step_mode: StepMode,
     dataset_role: DatasetRole,
+    metadata: Mapping[str, Any],
 ) -> TransientEvaluationCase:
-    """Assemble one exact contiguous case from ordered physical one-step items."""
-    if not items or isinstance(items, (str, bytes)):
-        message = "Transient Evaluation case assembly requires ordered one-step items."
+    """
+    Assemble one stored case on the zero-offset chain of the evaluated step.
+
+    The references are the stored states at the chain's positions, the boundary rows come from
+    :func:`dataset_contracts_transient.boundary_rows` on the stored schedule, and the stored clock's
+    last regular time and exact stop stay the Source support the records are checked against.
+
+    Raises
+    ------
+    ValueError
+        If the role or step mode is unknown, the step is not a whole multiple of the stored interval, or
+        the case has no transition at the step.
+
+    """
+    if not isinstance(stored, transient_contract.StoredTransientCase):
+        message = "Transient Evaluation assembly requires one admitted stored transient case."
+        raise TypeError(message)
+    if dataset_role not in get_args(DatasetRole) or step_mode not in STEP_MODES:
+        message = f"Transient Evaluation needs a role of {list(get_args(DatasetRole))} and a step mode of {list(STEP_MODES)}."
         raise ValueError(message)
-    if dataset_role not in get_args(DatasetRole):
-        message = f"Transient Evaluation dataset_role must be one of {list(get_args(DatasetRole))}."
+    clock = stored.clock
+    chains = clock.chains(time_step_h)
+    if not chains:
+        message = f"Stored case {stored.package_case_id!r} ends at {clock.extent_h} h, before one model step of {time_step_h} h."
         raise ValueError(message)
-    states: list[np.ndarray] = []
-    boundaries: list[np.ndarray] = []
-    times: list[float] = []
-    first_static: np.ndarray | None = None
-    first_scalars: np.ndarray | None = None
-    first_metadata: dict[str, Any] | None = None
-    previous_next: np.ndarray | None = None
-    previous_index: int | None = None
-    case_id: str | None = None
-    final_time = math.nan
-    for position, item in enumerate(items):
-        if not isinstance(item, Mapping) or set(item) != {"state", "static", "boundary", "scalars", "time", "next_state", "metadata"}:
-            message = f"Transient one-step item {position} does not match the Dataset item contract."
-            raise ValueError(message)
-        metadata = item["metadata"]
-        time = item["time"]
-        if not isinstance(metadata, Mapping) or not isinstance(time, Mapping):
-            message = f"Transient one-step item {position} metadata/time must be mappings."
-            raise TypeError(message)
-        if metadata.get("sample_mode") != "one_step_transition" or metadata.get("rollout_length") != 1:
-            message = "Transient Evaluation assembly accepts only Dataset one-step transition items."
-            raise ValueError(message)
-        current_case = metadata.get("simulation_case_id")
-        if not isinstance(current_case, str) or not current_case:
-            message = "Transient Dataset metadata lacks simulation_case_id."
-            raise TypeError(message)
-        if case_id is None:
-            case_id = current_case
-        elif current_case != case_id:
-            message = "Transient Evaluation case assembly cannot cross simulation cases."
-            raise ValueError(message)
-        index_n = metadata.get("time_index_n")
-        index_next = metadata.get("time_index_n_plus_1")
-        if (
-            isinstance(index_n, bool)
-            or not isinstance(index_n, int)
-            or isinstance(index_next, bool)
-            or not isinstance(index_next, int)
-            or index_next != index_n + 1
-            or (previous_index is not None and index_n != previous_index + 1)
-        ):
-            message = "Transient Evaluation items must form one contiguous transition chain."
-            raise ValueError(message)
-        state = _numpy(item["state"], label=f"item[{position}].state").astype(np.float32, copy=False)
-        next_state = _numpy(item["next_state"], label=f"item[{position}].next_state").astype(np.float32, copy=False)
-        static = _numpy(item["static"], label=f"item[{position}].static").astype(np.float32, copy=False)
-        boundary = _numpy(item["boundary"], label=f"item[{position}].boundary").astype(np.float32, copy=False)
-        scalars = _numpy(item["scalars"], label=f"item[{position}].scalars").astype(np.float32, copy=False)
-        if state.ndim != _SPATIAL_STATE_RANK or state.shape[0] != len(STATE_ORDER) or next_state.shape != state.shape:
-            message = "Transient Evaluation state and next state must share [4,Y,X] shape."
-            raise ValueError(message)
-        if (
-            static.shape != (len(STATIC_ORDER), *state.shape[-2:])
-            or boundary.shape != (len(BOUNDARY_ORDER),)
-            or scalars.shape != (len(SCALAR_ORDER),)
-        ):
-            message = "Transient Evaluation conditioning does not match the canonical Dataset field-group sizes."
-            raise ValueError(message)
-        # Both are the same stored state, so the chain must agree exactly.
-        if previous_next is not None and not np.array_equal(state, previous_next):
-            message = "Consecutive Dataset transitions disagree at their shared stored state."
-            raise ValueError(message)
-        t_n = _scalar_float(time.get("t_n"), label=f"item[{position}].time.t_n")
-        t_next = _scalar_float(time.get("t_n_plus_1"), label=f"item[{position}].time.t_n_plus_1")
-        dt = _scalar_float(time.get("dt"), label=f"item[{position}].time.dt")
-        if not t_next > t_n or not math.isclose(t_next - t_n, dt, rel_tol=0.0, abs_tol=1.0e-6):
-            message = "Transient Dataset time endpoints and dt are inconsistent."
-            raise ValueError(message)
-        if position and not math.isclose(t_n, final_time, rel_tol=0.0, abs_tol=1.0e-6):
-            message = "Transient Dataset physical times are not contiguous."
-            raise ValueError(message)
-        if first_static is None:
-            first_static = static
-            first_scalars = scalars
-            first_metadata = dict(metadata)
-            times.append(t_n)
-        elif first_scalars is None:
-            message = "Transient Evaluation scalar initialization is inconsistent."
-            raise RuntimeError(message)
-        elif not np.array_equal(static, first_static) or not np.array_equal(scalars, first_scalars):
-            message = "Static and scalar conditioning changed within one transient case."
-            raise ValueError(message)
-        states.append(state)
-        boundaries.append(boundary)
-        times.append(t_next)
-        previous_next = np.ascontiguousarray(next_state)
-        previous_index = index_n
-        final_time = t_next
-    if case_id is None or first_static is None or first_scalars is None or first_metadata is None or previous_next is None:
-        message = "Transient Evaluation case assembly produced no materialized evidence."
-        raise RuntimeError(message)
-    states.append(previous_next)
-    state_array = np.stack(states, axis=0)
-    expected_states = first_metadata.get("sequence_length")
-    if isinstance(expected_states, bool) or not isinstance(expected_states, int) or expected_states != state_array.shape[0]:
-        message = "Assembled trajectory length contradicts Dataset case metadata."
-        raise ValueError(message)
+    positions = chains[0]
+    times = np.ascontiguousarray(stored.state_time[positions], dtype=np.float64)
+    boundary = transient_contract.boundary_rows(stored.schedule, times[:-1], times[1:], T_amb=float(stored.T_amb))
     return TransientEvaluationCase(
-        case_id=case_id,
+        case_id=stored.package_case_id,
         dataset_role=dataset_role,
-        physical_times=np.asarray(times, dtype=np.float64),
-        reference_states=state_array,
-        static_conditioning=np.ascontiguousarray(first_static),
-        boundary_conditioning=np.stack(boundaries, axis=0),
-        scalar_conditioning=np.ascontiguousarray(first_scalars),
-        metadata=first_metadata,
+        time_step_h=float(time_step_h),
+        step_mode=step_mode,
+        stored_interval_h=float(stored.stored_interval_h),
+        stored_positions=np.ascontiguousarray(positions, dtype=np.int64),
+        physical_times=times,
+        reference_states=np.ascontiguousarray(stored.states[positions]),
+        static_conditioning=np.ascontiguousarray(stored.static),
+        boundary_conditioning=np.ascontiguousarray(boundary, dtype=np.float32),
+        scalar_conditioning=np.ascontiguousarray(stored.scalars),
+        last_regular_time_h=float(clock.extent_h),
+        exact_stop_time_h=None if stored.exact_stop_time is None else float(stored.exact_stop_time),
+        metadata=dict(metadata),
     )
-
-
-def default_rolling_origins(transition_count: int) -> tuple[int, ...]:
-    """Return unique early, middle, and late origins with future support."""
-    if isinstance(transition_count, bool) or not isinstance(transition_count, int) or transition_count < 1:
-        message = "transition_count must be a positive integer."
-        raise ValueError(message)
-    return tuple(dict.fromkeys((0, (transition_count - 1) // 2, transition_count - 1)))
 
 
 def _tensor(value: np.ndarray, *, add_batch: bool = True) -> torch.Tensor:
@@ -333,6 +267,8 @@ def prepare_transient_evaluation_case(
     prepared = inference.prepare_transient_request(
         context,
         **cast("dict[str, Any]", request),
+        step_h=case.time_step_h,
+        step_mode=case.step_mode,
     )
     reference_states = _tensor(case.reference_states).to(
         device=context.device,
@@ -501,83 +437,45 @@ def benchmark_transient_full_rollout(
     )
 
 
-def _admit_canonical_target_completion(
-    value: Mapping[str, Any],
-    *,
-    expected_limit: float,
-) -> CanonicalTargetCompletion:
-    """Admit exact completed-case target evidence from the Generation timing owner."""
-    required = {
-        "physical_duration_hours",
-        "time_to_target_hours",
-        "target_reached",
-        "right_censored",
-        "final_wet_fraction",
-        "target_wet_fraction_limit",
-        "physical_duration_availability",
-        "target_wet_fraction_limit_availability",
-    }
-    if not isinstance(value, Mapping) or set(value) != required:
-        message = "Canonical reference completion fields do not match the Generation timing contract."
-        raise ValueError(message)
-    if value["physical_duration_availability"] != "available" or value["target_wet_fraction_limit_availability"] != "available":
-        message = "Transient Evaluation requires available canonical duration and target-limit evidence."
-        raise ValueError(message)
-
-    def finite(value_0: Any, *, label: str, unit_interval: bool = False) -> float:
-        """Return one finite non-negative completion scalar."""
-        if isinstance(value_0, bool) or not isinstance(value_0, (int, float)):
-            message_0 = f"Canonical reference completion {label} must be a real scalar."
-            raise TypeError(message_0)
-        result = float(value_0)
-        above_unit_interval = (
-            unit_interval
-            and result > 1.0
-            and not math.isclose(
-                result,
-                1.0,
-                rel_tol=0.0,
-                abs_tol=_FRACTION_ROUNDOFF_TOLERANCE,
-            )
-        )
-        if not math.isfinite(result) or result < 0.0 or above_unit_interval:
-            message_0 = f"Canonical reference completion {label} is outside its physical range."
-            raise ValueError(message_0)
-        return result
-
-    duration = finite(value["physical_duration_hours"], label="physical_duration_hours")
-    final_fraction = finite(value["final_wet_fraction"], label="final_wet_fraction", unit_interval=True)
-    limit = finite(value["target_wet_fraction_limit"], label="target_wet_fraction_limit", unit_interval=True)
-    if not 0.0 < limit < 1.0 or not math.isclose(limit, expected_limit, rel_tol=0.0, abs_tol=1.0e-12):
+def _admit_canonical_target_completion(value: Mapping[str, Any], *, expected_limit: float) -> transient_contract.TransientCompletionRecord:
+    """Admit the Dataset completion record with the shared validator and bind its limit to the Evaluation request."""
+    completion = transient_contract.admit_completion_record(value)
+    if not math.isclose(completion.target_wet_fraction_limit, expected_limit, rel_tol=0.0, abs_tol=1.0e-12):
         message = "Canonical reference completion target limit contradicts the Evaluation request."
         raise ValueError(message)
-    reached = value["target_reached"]
-    censored = value["right_censored"]
-    if not isinstance(reached, bool) or not isinstance(censored, bool) or reached is censored:
-        message = "Canonical reference reached and right-censored states must be complementary booleans."
-        raise TypeError(message)
-    raw_time = value["time_to_target_hours"]
-    if reached:
-        target_time = finite(raw_time, label="time_to_target_hours")
-        if not math.isclose(target_time, duration, rel_tol=0.0, abs_tol=1.0e-12):
-            message = "Canonical reached-only target time must equal the completed physical duration."
-            raise ValueError(message)
-    elif raw_time is not None:
-        message = "Canonical right-censored completion must not fabricate a target time."
+    return completion
+
+
+def _require_source_stop(case: TransientEvaluationCase, completion: transient_contract.TransientCompletionRecord) -> None:
+    """
+    Validate the canonical Generation stop against the stored clock, and the chain's regular tail against the step.
+
+    The stop is the exact stop when one is stored, within one stored interval after the last stored regular time, and
+    that last regular time otherwise; the chain ends less than one step minus one interval before it.
+    """
+    regular_end, exact, interval = case.last_regular_time_h, case.exact_stop_time_h, case.stored_interval_h
+    expected_stop = regular_end if exact is None else exact
+    tail = regular_end - float(case.physical_times[-1])
+    if (
+        abs(completion.physical_duration_hours - expected_stop) > _TOLERANCE_H
+        or (exact is not None and not regular_end < exact <= regular_end + interval + _TOLERANCE_H)
+        or not -_TOLERANCE_H <= tail <= case.time_step_h - interval + _TOLERANCE_H
+    ):
+        message = (
+            f"Canonical Generation stop {completion.physical_duration_hours} h of case {case.case_id!r} contradicts its stored clock "
+            f"(last regular time {regular_end} h, interval {interval} h, exact stop {exact}) or its chain at {case.time_step_h} h."
+        )
         raise ValueError(message)
-    else:
-        target_time = None
-    if reached != (final_fraction <= limit):
-        message = "Canonical reference completion status contradicts its signed final target gap."
+
+
+def _grain_water(states: np.ndarray, scalars: np.ndarray) -> np.ndarray:
+    """Return the signed grain water ``[time, Y, X]`` of ``states``, negative or non-finite where a prediction is."""
+    f_surf = float(scalars[_F_SURF_SCALAR_INDEX])
+    if not 0.0 <= f_surf <= 1.0:
+        message = "f_surf must lie in [0, 1]."
         raise ValueError(message)
-    return CanonicalTargetCompletion(
-        physical_duration_hours=duration,
-        time_to_target_hours=target_time,
-        target_reached=reached,
-        right_censored=censored,
-        final_wet_fraction=final_fraction,
-        target_fraction_limit=limit,
-    )
+    surface, internal = (np.asarray(states[:, index], dtype=np.float64) for index in (_SURFACE_MOISTURE_STATE_INDEX, _INTERNAL_MOISTURE_STATE_INDEX))
+    return f_surf * surface + (1.0 - f_surf) * internal
 
 
 def wet_fraction_series(
@@ -587,13 +485,13 @@ def wet_fraction_series(
     scalars: np.ndarray,
     target_wet_basis: float,
 ) -> np.ndarray:
-    """Return canonical dry-solid-mass fraction above the local wet-basis target over the full Evaluation grid."""
+    """
+    Return canonical dry-solid-mass fraction above the local wet-basis target over the full Evaluation grid.
+
+    A cell with negative grain water lies below the target; only a state with non-finite grain water has no fraction (NaN).
+    """
     if not 0.0 < target_wet_basis < 1.0:
         message = "target_wet_basis must lie strictly inside (0, 1)."
-        raise ValueError(message)
-    f_surf = float(scalars[_F_SURF_SCALAR_INDEX])
-    if not 0.0 <= f_surf <= 1.0:
-        message = "f_surf must lie in [0, 1]."
         raise ValueError(message)
     rho = np.asarray(static[_RHO_BULK_DENSITY_STATIC_INDEX], dtype=np.float64)
     if np.any(rho <= 0.0):
@@ -602,18 +500,72 @@ def wet_fraction_series(
     cell_weights = transient_metrics.trapezoidal_cell_weights(rho.shape)
     values: list[float] = []
     dry_total = float(np.sum(rho * cell_weights, dtype=np.float64))
-    for state in states:
-        w_gr = f_surf * np.asarray(state[_SURFACE_MOISTURE_STATE_INDEX], dtype=np.float64) + (1.0 - f_surf) * np.asarray(
-            state[_INTERNAL_MOISTURE_STATE_INDEX],
-            dtype=np.float64,
-        )
-        if not bool(np.isfinite(w_gr).all()) or np.any(w_gr < 0.0):
+    for w_gr in _grain_water(states, scalars):
+        if not bool(np.isfinite(w_gr).all()):
             values.append(math.nan)
             continue
-        wet = domain.moisture.wet_basis_moisture(w_gr, rho) > target_wet_basis
+        wet = w_gr >= 0.0
+        wet[wet] = domain.moisture.wet_basis_moisture(w_gr[wet], rho[wet]) > target_wet_basis
         wet_dry_mass = float(np.sum(rho[wet] * cell_weights[wet], dtype=np.float64))
         values.append(wet_dry_mass / dry_total)
     return np.asarray(values, dtype=np.float64)
+
+
+def unavailable_predicted_target_evidence(reason: str) -> dict[str, Any]:
+    """Return the predicted target evidence of a prediction that cannot be classified, with ``reason``."""
+    return {
+        "predicted_available": False,
+        "predicted_unavailable_reason": reason,
+        "predicted_reached": False,
+        "predicted_time_to_target": None,
+        "predicted_censored": False,
+        "predicted_final_gap": None,
+        "predicted_final_time": None,
+        "predicted_negative_water": False,
+    }
+
+
+def predicted_target_evidence(
+    predicted: np.ndarray,
+    times: np.ndarray,
+    *,
+    static: np.ndarray,
+    scalars: np.ndarray,
+    target_wet_basis: float,
+    target_fraction_limit: float,
+    prediction_status: validity_contract.PredictionValidityStatus,
+) -> dict[str, Any]:
+    """
+    Classify predicted states at ``times`` (the origin first) against the target, on exactly these samples.
+
+    The predicted time to target is ``domain.time_axis.first_crossing`` of the wet fraction at the given times through
+    ``target_fraction_limit``, the rule of the Dataset reference; its final gap and final time are those of the last
+    given time. ``predicted_negative_water`` marks a prediction with negative grain water in any cell of a state up to the
+    crossing (its later bracketing sample included), or of any given state without one. A prediction whose validity status is
+    non-finite, or with non-finite grain water at any given time, is unavailable with that reason. The keys exclude the
+    evidence scope, which the caller names for the samples it passes.
+    """
+    if not 0.0 < target_fraction_limit < 1.0:
+        message = "target_fraction_limit must lie strictly inside (0, 1)."
+        raise ValueError(message)
+    unavailable = unavailable_predicted_target_evidence("prediction_contains_nonfinite_model_output")
+    if prediction_status == validity_contract.NONFINITE:  # before any arithmetic on its infinities
+        return unavailable
+    values = wet_fraction_series(predicted, static=static, scalars=scalars, target_wet_basis=target_wet_basis)
+    if not bool(np.isfinite(values).all()):
+        return unavailable
+    time_to_target, reached = domain.time_axis.first_crossing(times, values, target_fraction_limit)
+    considered = int(np.argmax(values <= target_fraction_limit)) + 1 if reached else len(values)
+    return {
+        "predicted_available": True,
+        "predicted_unavailable_reason": None,
+        "predicted_reached": reached,
+        "predicted_time_to_target": time_to_target,
+        "predicted_censored": not reached,
+        "predicted_final_gap": float(values[-1] - target_fraction_limit),
+        "predicted_final_time": float(times[-1]),
+        "predicted_negative_water": bool((_grain_water(predicted[:considered], scalars) < 0.0).any()),
+    }
 
 
 def _target_evidence(
@@ -624,32 +576,19 @@ def _target_evidence(
     scalars: np.ndarray,
     target_wet_basis: float,
     target_fraction_limit: float,
-    reference_completion: CanonicalTargetCompletion | None,
+    reference_completion: transient_contract.TransientCompletionRecord | None,
     prediction_status: validity_contract.PredictionValidityStatus,
 ) -> dict[str, Any]:
     """Build distinct canonical-reference and regular-grid prediction target evidence."""
-    if not 0.0 < target_fraction_limit < 1.0:
-        message = "target_fraction_limit must lie strictly inside (0, 1)."
-        raise ValueError(message)
-    predicted_fraction = wet_fraction_series(
+    predicted_evidence = predicted_target_evidence(
         predicted,
+        times,
         static=static,
         scalars=scalars,
         target_wet_basis=target_wet_basis,
+        target_fraction_limit=target_fraction_limit,
+        prediction_status=prediction_status,
     )
-
-    def classify(values: np.ndarray) -> tuple[bool, bool, str | None, float | None, float | None, float | None]:
-        """Classify one prediction on its exact regular sequence grid."""
-        if prediction_status == validity_contract.NONFINITE:
-            return False, False, "prediction_contains_nonfinite_model_output", None, None, None
-        if not bool(np.isfinite(values).all()):
-            return False, False, "target_fraction_unavailable_for_nonphysical_state", None, None, None
-        reached_positions = np.flatnonzero(values <= target_fraction_limit)
-        reached = bool(reached_positions.size)
-        target_time = float(times[int(reached_positions[0])]) if reached else None
-        return True, reached, None, target_time, float(values[-1] - target_fraction_limit), float(times[-1])
-
-    predicted_available, predicted_reached, predicted_reason, predicted_time, predicted_gap, predicted_final_time = classify(predicted_fraction)
     if reference_completion is None:
         reference = {
             "reference_evidence_scope": "unavailable_partial_interval",
@@ -669,7 +608,7 @@ def _target_evidence(
             "reference_reached": reference_completion.target_reached,
             "reference_time_to_target": reference_completion.time_to_target_hours,
             "reference_censored": reference_completion.right_censored,
-            "reference_final_gap": reference_completion.final_wet_fraction - reference_completion.target_fraction_limit,
+            "reference_final_gap": reference_completion.final_wet_fraction - reference_completion.target_wet_fraction_limit,
             "reference_final_time": reference_completion.physical_duration_hours,
         }
     return {
@@ -678,13 +617,7 @@ def _target_evidence(
         "target_moisture_wb": float(target_wet_basis),
         **reference,
         "predicted_evidence_scope": "regular_sequence_grid",
-        "predicted_available": predicted_available,
-        "predicted_unavailable_reason": predicted_reason,
-        "predicted_reached": predicted_reached,
-        "predicted_time_to_target": predicted_time,
-        "predicted_censored": predicted_available and not predicted_reached,
-        "predicted_final_gap": predicted_gap,
-        "predicted_final_time": predicted_final_time,
+        **predicted_evidence,
     }
 
 
@@ -693,7 +626,7 @@ def _record(
     case: TransientEvaluationCase,
     mode: Literal["teacher_forced_one_step", "autonomous_full", "rolling_origin"],
     origin: int,
-    requested_horizon: int | Literal["full"],
+    requested_horizon: float | Literal["full"],
     predicted: np.ndarray,
     scaled_model_outputs: np.ndarray,
     decoded_physical_increments: np.ndarray,
@@ -702,7 +635,7 @@ def _record(
     timing: Mapping[str, Any],
     target_wet_basis: float,
     target_fraction_limit: float,
-    reference_completion: CanonicalTargetCompletion | None,
+    reference_completion: transient_contract.TransientCompletionRecord | None,
 ) -> TransientSequenceRecord:
     """Construct one validated artifact record for an available interval."""
     carries_completion = mode == "autonomous_full" and origin == 0 and requested_horizon == "full"
@@ -753,8 +686,9 @@ def _record(
         requested_horizon=requested_horizon,
         available_horizon=length,
         trajectory_length=case.transition_count + 1,
+        last_regular_time_h=case.last_regular_time_h,
         physical_times=times,
-        transition_indices=np.arange(origin, stop, dtype=np.int64),
+        stored_positions=np.ascontiguousarray(case.stored_positions[origin : stop + 1]),
         reference_states=reference,
         predicted_states=np.ascontiguousarray(predicted, dtype=np.float32),
         reference_increments=np.diff(reference, axis=0),
@@ -775,6 +709,28 @@ def _record(
     ).validated()
 
 
+def rollout_full_autonomous(
+    context: inference.TransientInferenceContext,
+    prepared_case: PreparedTransientEvaluationCase,
+) -> FullAutonomousRollout:
+    """Roll one prepared case autonomously from its initial reference state over all its transitions, on its airflow policy."""
+    case = prepared_case.case
+    result = inference.rollout_prepared_transient_autonomous_diagnostic(
+        context,
+        _prepared_request(prepared_case, origin=0, length=case.transition_count),
+    )
+    if result.decoded_deltas is None or result.prediction_available is None:
+        message = "Diagnostic autonomous inference omitted raw availability evidence."
+        raise RuntimeError(message)
+    return FullAutonomousRollout(
+        predicted=np.concatenate((case.reference_states[0:1], result.states.detach().cpu().numpy()[0]), axis=0),
+        scaled_deltas=result.scaled_deltas.detach().cpu().numpy()[0],
+        decoded_deltas=result.decoded_deltas.detach().cpu().numpy()[0],
+        prediction_available=result.prediction_available.detach().cpu().numpy()[0],
+        timing=result.timing,
+    )
+
+
 def evaluate_transient_case(
     context: inference.TransientInferenceContext,
     case: TransientEvaluationCase,
@@ -786,23 +742,22 @@ def evaluate_transient_case(
     airflow_source: Literal["comsol_reference", "external"] = "comsol_reference",
     external_airflow: np.ndarray | None = None,
     prepared_case: PreparedTransientEvaluationCase | None = None,
-    rolling_origins: Sequence[int] | None = None,
-    fixed_horizons: Sequence[int] = FIXED_HORIZONS,
 ) -> TransientRolloutEvaluation:
     """
-    Evaluate all required modes of one case.
+    Evaluate all required modes of one case at its evaluated step.
 
     One teacher-forced pass predicts every one-step record from its reference
-    state. For the RNO this pass also builds the hidden state over the reference
+    state. For a recurrent model this pass also builds the hidden state over the reference
     prefix, so each one-step record and each rolling origin starts from the
     state the model reaches on the true trajectory up to that origin; the
-    autonomous full rollout starts from the model's own initial state.
+    autonomous full rollout starts from the model's own initial state. Rolling
+    origins and fixed horizons follow :func:`evaluation_transient_artifact.rolling_inventory`.
     """
     if not isinstance(context, inference.TransientInferenceContext):
         message = "context must be one public TransientInferenceContext."
         raise TypeError(message)
-    if context.model_kind not in {"fno", "uno", "rno"}:
-        message = "Transient Evaluation supports only FNO, U-NO, and official RNO contexts."
+    if context.model_kind not in model_factory.TRANSIENT_MODEL_KINDS:
+        message = "Transient Evaluation supports only FNO, U-NO, RNO, and U-RNO contexts."
         raise ValueError(message)
     if airflow_source == "comsol_reference" and external_airflow is not None:
         message = "COMSOL-airflow Evaluation cannot accept external airflow fields."
@@ -810,39 +765,18 @@ def evaluate_transient_case(
     if airflow_source == "external" and external_airflow is None:
         message = "External-airflow Evaluation requires explicit u, v, p fields."
         raise ValueError(message)
-    horizons = tuple(fixed_horizons)
-    if (
-        not horizons
-        or any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in horizons)
-        or len(set(horizons)) != len(horizons)
-        or tuple(sorted(horizons)) != horizons
-    ):
-        message = "fixed_horizons must be unique increasing positive integers."
-        raise ValueError(message)
     canonical_completion = _admit_canonical_target_completion(
         reference_completion,
         expected_limit=target_fraction_limit,
     )
-    regular_end = float(case.physical_times[-1])
-    regular_step = float(case.physical_times[-1] - case.physical_times[-2])
-    tolerance = 1.0e-6
-    metadata_stop = case.metadata.get("t_stop_exact")
-    metadata_has_exact = case.metadata.get("has_exact_stop_state")
-    if (
-        isinstance(metadata_stop, bool)
-        or not isinstance(metadata_stop, (int, float))
-        or not math.isclose(canonical_completion.physical_duration_hours, float(metadata_stop), rel_tol=0.0, abs_tol=tolerance)
-        or not isinstance(metadata_has_exact, bool)
-        or metadata_has_exact is not (canonical_completion.physical_duration_hours > regular_end + tolerance)
-        or canonical_completion.physical_duration_hours < regular_end - tolerance
-        or canonical_completion.physical_duration_hours > regular_end + regular_step + tolerance
-    ):
-        message = "Canonical target completion contradicts the Dataset regular/exact-stop time contract."
-        raise ValueError(message)
-
+    _require_source_stop(case, canonical_completion)
     admitted_identity = dict(identity)
-    if admitted_identity.get("case_id") != case.case_id or admitted_identity.get("dataset_role") != case.dataset_role:
-        message = "Rollout identity must bind the exact case and Dataset role."
+    if (
+        admitted_identity.get("case_id") != case.case_id
+        or admitted_identity.get("dataset_role") != case.dataset_role
+        or admitted_identity.get("evaluation_step") != case.evaluation_step
+    ):
+        message = "Rollout identity must bind the exact case, Dataset role and evaluated step."
         raise ValueError(message)
     if admitted_identity.get("model_kind") != context.model_kind or admitted_identity.get("inference_airflow_source") != airflow_source:
         message = "Rollout identity contradicts the admitted model or airflow policy."
@@ -855,21 +789,19 @@ def evaluate_transient_case(
         external_airflow=external_airflow,
     )
 
-    origins = default_rolling_origins(case.transition_count) if rolling_origins is None else tuple(rolling_origins)
-    if (
-        not origins
-        or any(isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < case.transition_count for value in origins)
-        or len(set(origins)) != len(origins)
-        or tuple(sorted(origins)) != origins
-    ):
-        message = "rolling_origins must be unique ordered case-local transition indices."
-        raise ValueError(message)
-    unavailable: list[UnavailableHorizon] = []
+    available, unavailable = rolling_inventory(
+        case_id=case.case_id,
+        dataset_role=case.dataset_role,
+        evaluation_step=case.evaluation_step,
+        trajectory_length=case.transition_count + 1,
+        last_regular_time_h=case.last_regular_time_h,
+    )
+    origins = tuple(dict.fromkeys(ordinal for ordinal, _horizon, _calls in available))
     warm = inference.teacher_forced_prepared_transient_diagnostic(
         context,
         _prepared_request(runtime_case, origin=0, length=case.transition_count),
         reference_states=runtime_case.reference_states[:, : case.transition_count],
-        capture=origins if context.model_kind == "rno" else (),
+        capture=origins if model_factory.carries_hidden_state(context.model_kind) else (),
     )
     warm_states = warm.next_states.detach().cpu().numpy()[0]
     warm_scaled = warm.scaled_deltas.detach().cpu().numpy()[0]
@@ -879,7 +811,7 @@ def evaluate_transient_case(
             case=case,
             mode="teacher_forced_one_step",
             origin=origin,
-            requested_horizon=1,
+            requested_horizon=case.time_step_h,
             predicted=np.concatenate((case.reference_states[origin : origin + 1], warm_states[origin : origin + 1]), axis=0),
             scaled_model_outputs=warm_scaled[origin : origin + 1],
             decoded_physical_increments=warm_decoded[origin : origin + 1],
@@ -899,45 +831,24 @@ def evaluate_transient_case(
         for origin in range(case.transition_count)
     ]
 
-    full_request = _prepared_request(
-        runtime_case,
-        origin=0,
-        length=case.transition_count,
-    )
-    full_result = inference.rollout_prepared_transient_autonomous_diagnostic(
-        context,
-        full_request,
-    )
-    if full_result.decoded_deltas is None or full_result.prediction_available is None:
-        message = "Diagnostic autonomous inference omitted raw availability evidence."
-        raise RuntimeError(message)
-    full_predicted = np.concatenate(
-        (
-            case.reference_states[0:1],
-            full_result.states.detach().cpu().numpy()[0],
-        ),
-        axis=0,
-    )
-    full_scaled = full_result.scaled_deltas.detach().cpu().numpy()[0]
-    full_decoded = full_result.decoded_deltas.detach().cpu().numpy()[0]
-    full_available = full_result.prediction_available.detach().cpu().numpy()[0]
+    full = rollout_full_autonomous(context, runtime_case)
     records.append(
         _record(
             case=case,
             mode="autonomous_full",
             origin=0,
             requested_horizon="full",
-            predicted=full_predicted,
-            scaled_model_outputs=full_scaled,
-            decoded_physical_increments=full_decoded,
-            prediction_available=full_available,
+            predicted=full.predicted,
+            scaled_model_outputs=full.scaled_deltas,
+            decoded_physical_increments=full.decoded_deltas,
+            prediction_available=full.prediction_available,
             identity=admitted_identity,
             timing={
                 "kind": "model_only_public_inference",
-                "seconds": full_result.timing.model_seconds,
-                "model_calls": full_result.timing.model_calls,
-                "device": full_result.timing.device,
-                "precision": full_result.timing.precision,
+                "seconds": full.timing.model_seconds,
+                "model_calls": full.timing.model_calls,
+                "device": full.timing.device,
+                "precision": full.timing.precision,
             },
             target_wet_basis=target_wet_basis,
             target_fraction_limit=target_fraction_limit,
@@ -970,18 +881,8 @@ def evaluate_transient_case(
         origin_scaled = origin_result.scaled_deltas.detach().cpu().numpy()[0]
         origin_decoded = origin_result.decoded_deltas.detach().cpu().numpy()[0]
         origin_available = origin_result.prediction_available.detach().cpu().numpy()[0]
-        for horizon in horizons:
-            if remaining < horizon:
-                unavailable.append(
-                    UnavailableHorizon(
-                        case_id=case.case_id,
-                        dataset_role=case.dataset_role,
-                        origin_index=origin,
-                        requested_horizon=horizon,
-                        available_transitions=remaining,
-                        reason="requested_fixed_horizon_exceeds_case_future_support",
-                    )
-                )
+        for ordinal, horizon, calls in available:
+            if ordinal != origin or horizon == "full":
                 continue
             records.append(
                 _record(
@@ -989,15 +890,15 @@ def evaluate_transient_case(
                     mode="rolling_origin",
                     origin=origin,
                     requested_horizon=horizon,
-                    predicted=origin_predicted[: horizon + 1],
-                    scaled_model_outputs=origin_scaled[:horizon],
-                    decoded_physical_increments=origin_decoded[:horizon],
-                    prediction_available=origin_available[:horizon],
+                    predicted=origin_predicted[: calls + 1],
+                    scaled_model_outputs=origin_scaled[:calls],
+                    decoded_physical_increments=origin_decoded[:calls],
+                    prediction_available=origin_available[:calls],
                     identity=admitted_identity,
                     timing={
                         "kind": "shared_origin_rollout_prefix",
                         "seconds": None,
-                        "model_calls": int(origin_available[:horizon].sum()),
+                        "model_calls": int(origin_available[:calls].sum()),
                         "device": origin_result.timing.device,
                         "precision": origin_result.timing.precision,
                         "source_full_request_seconds": origin_result.timing.model_seconds,
@@ -1039,7 +940,7 @@ def evaluate_transient_case(
     model_calls = sum(int(record.timing["model_calls"]) for record in unique_chains)
     return TransientRolloutEvaluation(
         records=tuple(records),
-        unavailable_horizons=tuple(unavailable),
+        unavailable_horizons=unavailable,
         prediction_validity=prediction_validity,
         model_calls=model_calls,
     )

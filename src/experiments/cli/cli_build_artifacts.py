@@ -5,10 +5,11 @@ Responsibilities:
   - Report material discovery, inference, or publication failures as exit 1
   - Request the rename-based replacement of existing targets only through explicit ``--rebuild``
   - Forward each ``--run-dir`` as one exact run and only ``--task``/``--runs-root`` as a discovery root
+  - Forward the evaluated transient model steps of ``--time-step-h``, none for the trained steps
 
 Design principles:
   - This explicit call is the only evaluation of the held-out roles (ID test and OOD), and it evaluates only the roles
-    ``--split`` names; a bounded build names exactly one
+    ``--split`` names, the unlocked validation role alike but alone; a bounded build names exactly one
   - Parser and dispatch code stays thin, import-light, and service-agnostic
   - Runtime device policy is forwarded unchanged for service-owned resolution
   - Material service failures remain observable through the process exit code
@@ -26,7 +27,7 @@ from pathlib import Path
 
 from . import cli_device
 
-_HELD_OUT_ROLES = ("id", "material_ood", "parameter_ood")
+_ARTIFACT_ROLES = ("id", "material_ood", "parameter_ood", "validation")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -34,7 +35,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Generate or validate the held-out artifacts (ID test, material OOD, parameter OOD) of terminal evaluable runs; "
-            "training never evaluates these roles, so this explicit call is their release."
+            "training never evaluates these roles, so this explicit call is their release. The validation cases, which are "
+            "not held out, build the same way."
         ),
     )
     selection = parser.add_mutually_exclusive_group(required=True)
@@ -102,11 +104,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--split",
         dest="splits",
         action="append",
-        choices=_HELD_OUT_ROLES,
+        choices=_ARTIFACT_ROLES,
         default=None,
         help=(
-            "Held-out role this call releases (id is the ID test); repeat it for several roles. Required: no role is "
-            "evaluated unless named, and a bounded build (--one-case or --case-id) names exactly one."
+            "Held-out role this call releases (id is the ID test), repeated for several, or validation alone, which is built first. "
+            "Required: no role is evaluated unless named, and a bounded build (--one-case or --case-id) names exactly one."
         ),
     )
     parser.add_argument(
@@ -114,6 +116,26 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="New noncanonical output directory required for bounded generation.",
+    )
+    parser.add_argument(
+        "--time-step-h",
+        dest="time_steps_h",
+        action="append",
+        type=float,
+        default=None,
+        help=(
+            "Evaluated model step of transient runs in hours. May be repeated; the default is each run's trained steps. "
+            "A step a run was not trained on is built as an untrained step in its own labelled folder; a bounded build names at most one."
+        ),
+    )
+    parser.add_argument(
+        "--airflow-run-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Completed steady_flow run whose predicted airflow adds condition C (drying surrogate on predicted airflow) to "
+            "transient artifacts, canonical or bounded; an incompatible run refuses the build."
+        ),
     )
     return parser
 
@@ -155,9 +177,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.run_dirs is not None and args.run_names is not None:
             parser.error("--run-name selects storage aliases below --task/--runs-root and cannot accompany --run-dir")
         if not args.splits:
-            parser.error(f"an artifact build evaluates a held-out role only when --split names it; choose from {', '.join(_HELD_OUT_ROLES)}")
+            parser.error(f"an artifact build evaluates a role only when --split names it; choose from {', '.join(_ARTIFACT_ROLES)}")
         if len(set(args.splits)) != len(args.splits):
-            parser.error("--split names each held-out role at most once")
+            parser.error("--split names each role at most once")
         bounded = bool(args.one_case or args.case_ids)
         if bounded:
             if args.run_dirs is None or len(args.run_dirs) != 1:
@@ -167,7 +189,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.rebuild:
                 parser.error("bounded generation never replaces an existing output; omit --rebuild")
             if len(args.splits) != 1:
-                parser.error("bounded generation names exactly one held-out role with --split")
+                parser.error("bounded generation names exactly one role with --split")
+            if args.time_steps_h is not None and len(args.time_steps_h) != 1:
+                parser.error("bounded generation evaluates at most one --time-step-h")
             scoped = analysis.artifacts.service.build_scoped_transient_artifact(
                 run_dir=args.run_dirs[0],
                 dataset_root=dataset_root,
@@ -176,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
                 case_ids=args.case_ids,
                 one_case=args.one_case,
                 device_policy=args.device,
+                airflow_run_dir=args.airflow_run_dir,
+                time_step_h=None if args.time_steps_h is None else args.time_steps_h[0],
             )
             print(f"artifacts done: scoped transient artifact for {len(scoped.case_ids)} case(s) in {scoped.root}")
             return 0
@@ -196,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_names=args.run_names,
                 device_policy=args.device,
                 rebuild=args.rebuild,
+                airflow_run_dir=args.airflow_run_dir,
+                time_steps_h=args.time_steps_h,
             )
             result_count += len(results)
     except Exception as error:  # noqa: BLE001

@@ -2,7 +2,9 @@
 
 Responsibilities:
   - Bind caches to canonical run, role, membership, and output-manifest identity
-  - Derive the attrs of a dataset cut and admit a cut only as an exact ordered subset of its bound source
+  - Derive the record of a dataset cut and admit a cut only as an exact ordered subset of its bound source
+  - Hold each bound table's exact-grid proof in its binding, so repeated comparison checks reuse it
+  - Keep one live owner per bound row table through a private weak claim table that only binding and closing consult
   - Reuse immutable selected cases under explicit entry and byte limits
   - Compute all-field full-membership and bounded-prefix reductions once
   - Expose operation and retained-byte counters for reproducible benchmarks
@@ -15,7 +17,9 @@ Design principles:
   - Local-error curves use one bounded empirical-quantile definition
   - A case whose reference RMS lies below the field's floor has no local relative error; it is counted, never stabilised
   - A case with a non-finite reference or error value is left out of local relative errors whole and counted apart, never below a floor
-  - Direct plot calls receive a scoped ephemeral session without global state
+  - A binding holds the exact pair it bound; a replacement pair with other metadata is a different table and never
+    inherits cached results
+  - Plot entry points receive their session explicitly; direct calls without one bind a scoped ephemeral session
 
 This module does NOT:
   - Load run directories, generate artifacts, run inference, or repair payloads
@@ -24,13 +28,13 @@ This module does NOT:
 
 Notes:
   Session lifecycle:
-    - Bind provenance-complete frames directly or from strict loaded-run results; a dataset cut binds only beside its bound source.
+    - Bind provenance-complete tables directly or from strict loaded-run results; a dataset cut binds only beside its bound source.
     - Use load_case for immutable selected cases, full_summary for full-membership or bounded all-field spatial reductions, and prefix_summary for
       deterministic saved-order prefix diagnostics.
-    - Close explicitly or use context management to detach frames, release caches, and remove session scratch; a failed or interrupted
-      binding closes the session it was building.
+    - Close explicitly or use context management to release claims, bindings, grid proofs, caches, and session scratch; a failed or
+      interrupted binding closes the session it was building.
   Identity and scratch:
-    - Frame and payload witnesses guard access; changed evidence invalidates associated case and summary caches.
+    - Table and payload witnesses guard access; changed evidence invalidates associated case and summary caches.
     - Exact spatial reductions use session-owned temporary projections within explicit byte limits.
 
 """
@@ -43,10 +47,10 @@ import math
 import mmap
 import tempfile
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
-from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
 from itertools import pairwise
 from numbers import Integral
@@ -61,21 +65,20 @@ from src.analysis.artifacts import contracts
 from src.analysis.evaluation import evaluation_case as cases
 from src.analysis.evaluation import evaluation_dataframe as dataframe
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
+from src.analysis.presentation import analysis_presentation_tables as tables
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable, Iterator
+    from collections.abc import Iterable, Iterator
 
     import pandas as pd
 
     from src.analysis.evaluation.evaluation_artifact_loader import LoadedRunArtifacts
+    from src.analysis.evaluation.evaluation_tables import SteadyEvaluationMetadata, SteadyTable
 
-SESSION_ATTR = "_evaluation_session"
-SESSION_KEY_ATTR = "_evaluation_artifact_key"
-# A dataset cut keeps the unchanged provenance of the frame it was cut from under this attr, which marks the frame as a cut.
-SOURCE_PROVENANCE_ATTR = "source_artifact_provenance"
-# Live references and caches on a frame, which a cut never inherits: this session's binding and the exact-grid cache of
-# the comparison admission (a deepcopy of the session returns the session itself, so a copied reference would stay live).
-_RUNTIME_ATTRS = frozenset({SESSION_ATTR, SESSION_KEY_ATTR, "_exact_comparison_grid_cache"})
+# Live owner of each bound row table: id(rows) -> (weak rows, weak session). Only binding and closing consult it; an entry
+# whose referents died, or whose session closed, is free. Weak references keep a dropped table or session collectable.
+_CLAIMS: dict[int, tuple[weakref.ref[pd.DataFrame], weakref.ref[EvaluationSession]]] = {}
+_CLAIMS_LOCK = threading.Lock()
 LOCAL_EMPIRICAL_QUANTILE_DEFINITION = "local_relative_error_empirical_quantiles"
 _MINIMUM_MAGNITUDE_COMPONENTS = 2
 LOCAL_EMPIRICAL_QUANTILE_GRID_SIZE = 1025
@@ -104,8 +107,7 @@ __all__ = [
     "PrefixEvaluationSummary",
     "PrefixMagnitudeSummary",
     "SpectralFieldSummary",
-    "bound_session",
-    "cut_attrs",
+    "cut_metadata",
     "radial_power_spectrum",
     "scoped_session",
 ]
@@ -160,7 +162,7 @@ class ArtifactKey:
     manifest_digest : str
         Canonical digest of the persisted artifact output manifest.
     frame_digest : str
-        Digest of live identity attrs and ordered row membership.
+        Digest of the identity-bearing record fields and ordered row membership.
 
     """
 
@@ -526,28 +528,31 @@ class PrefixEvaluationSummary:
 @dataclass(slots=True)
 class _Binding:
     """
-    Store one live frame binding and its immutable identity witnesses.
+    Store one live table binding and its immutable identity witnesses.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Exact live frame owned by the binding.
+    frame : SteadyTable
+        Exact live pair owned by the binding.
     key : ArtifactKey
         Canonical run-role and payload cache identity.
     frame_token : str
-        Digest of identity-bearing frame attrs and ordered row membership.
+        Digest of the identity-bearing record fields and ordered row membership.
     witnesses : tuple[tuple[str, int, int], ...]
         Path, byte-size, and nanosecond-mtime payload witnesses.
     invalid : bool, optional
         Whether a detected change permanently rejected this binding.
+    grid_proof : object | None, optional
+        Exact-grid proof of the comparison admission, checked against its own payload witnesses before reuse.
 
     """
 
-    frame: pd.DataFrame
+    frame: SteadyTable
     key: ArtifactKey
     frame_token: str
     witnesses: tuple[tuple[str, int, int], ...]
     invalid: bool = False
+    grid_proof: object | None = None
 
 
 @dataclass(slots=True)
@@ -637,45 +642,51 @@ def _membership(frame: pd.DataFrame) -> list[tuple[int, int, int, str]]:
 
 
 def _shaped(value: Any) -> Any:
-    """Return a value with every nested tuple and list tagged by its type, which the JSON-normalized digest would equate."""
+    """Return a value with every nested tuple and list tagged as one, which the JSON-normalized digest would equate; a snapshot list is a list."""
     if isinstance(value, Mapping):
         return {key: _shaped(item) for key, item in value.items()}
     if isinstance(value, tuple | list):
-        return {type(value).__name__: [_shaped(item) for item in value]}
+        return {"tuple" if isinstance(value, tuple) else "list": [_shaped(item) for item in value]}
     return value
 
 
-def _frame_identity_payload(frame: pd.DataFrame) -> dict[str, Any]:
+def _frame_identity_payload(frame: SteadyTable) -> dict[str, Any]:
     """
-    Return the identity-bearing attrs, including the output groups and reference floors the reductions read, and the ordered row membership.
+    Return the identity-bearing record fields, including the output groups and reference floors the reductions read, and the ordered row membership.
 
     The output groups keep their container types: the strict group lookup refuses a list in place of the canonical tuple,
     which the JSON-normalized digest would not tell apart. A cut's recorded source provenance is identity too, so a cut
-    of a cut and a cut of the canonical frame holding the same rows are two cuts, neither taken for a changed other.
+    of a cut and a cut of the canonical table holding the same rows are two cuts, neither taken for a changed other.
     """
+    metadata = frame.metadata
     return {
-        "task_id": frame.attrs.get("task_id"),
-        "output_fields": frame.attrs.get("output_fields"),
-        "output_units": frame.attrs.get("output_units"),
-        "input_fields": frame.attrs.get("input_fields"),
-        "input_units": frame.attrs.get("input_units"),
-        "output_groups": _shaped(frame.attrs.get("output_groups")),
-        "reference_floors": frame.attrs.get("reference_floors"),
-        "artifact_root": frame.attrs.get("artifact_root"),
-        "artifact_provenance": frame.attrs.get("artifact_provenance"),
-        SOURCE_PROVENANCE_ATTR: frame.attrs.get(SOURCE_PROVENANCE_ATTR),
-        "membership": _membership(frame),
+        "task_id": metadata.task_id,
+        "output_fields": metadata.output_fields,
+        "output_units": metadata.output_units,
+        "input_fields": metadata.input_fields,
+        "input_units": metadata.input_units,
+        "output_groups": _shaped(metadata.output_groups),
+        "reference_floors": metadata.reference_floors,
+        "artifact_root": metadata.artifact_root,
+        "artifact_provenance": metadata.artifact_provenance,
+        "source_artifact_provenance": metadata.source_artifact_provenance,
+        "membership": _membership(frame.rows),
     }
 
 
-def _artifact_key(frame: pd.DataFrame) -> ArtifactKey:
+def _record_projection(metadata: SteadyEvaluationMetadata) -> dict[str, Any]:
+    """Return the record's fields as a mapping that shares every value, for a digest that tells containers apart."""
+    return {field.name: getattr(metadata, field.name) for field in fields(metadata)}
+
+
+def _artifact_key(frame: SteadyTable) -> ArtifactKey:
     """
     Build a run, role, membership, and output-manifest-bound key.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Provenance-complete evaluation artifact frame.
+    frame : SteadyTable
+        Provenance-complete evaluation artifact table.
 
     Returns
     -------
@@ -695,7 +706,7 @@ def _artifact_key(frame: pd.DataFrame) -> ArtifactKey:
     if not isinstance(run, Mapping) or not isinstance(dataset, Mapping) or not isinstance(selection, Mapping):
         msg = "Evaluation session requires run, dataset, and selection provenance mappings."
         raise TypeError(msg)
-    root = str(Path(str(frame.attrs.get("artifact_root", ""))).resolve())
+    root = str(Path(frame.metadata.artifact_root or "").resolve())
     frame_digest = _digest(_frame_identity_payload(frame))
     outputs = provenance.get("outputs", {})
     manifest_digest = _digest(outputs)
@@ -714,48 +725,38 @@ def _artifact_key(frame: pd.DataFrame) -> ArtifactKey:
     )
 
 
-def _same_cut(registered: pd.DataFrame, fresh: pd.DataFrame) -> bool:
-    """
-    Return whether a registered dataset cut still has the rows and every attr of the freshly built cut.
-
-    Attrs the fresh cut lacks (the session reference and caches consumers add) are ignored. Attr values are compared
-    through one canonical digest, so NaN and nested containers compare stably.
-    """
-    canonical = common.serialization.canonical_json_sha256
-    return (
-        registered.equals(fresh)
-        and fresh.attrs.keys() <= registered.attrs.keys()
-        and canonical(_jsonable({key: registered.attrs[key] for key in fresh.attrs})) == canonical(_jsonable(fresh.attrs))
-    )
+def _record_digest(metadata: SteadyEvaluationMetadata) -> str:
+    """Return one canonical digest of every record field, container types included; it admits NaN, which a run summary may hold."""
+    return common.serialization.canonical_json_sha256(_jsonable(_shaped(_record_projection(metadata))))
 
 
-def _is_cut_of(cut: pd.DataFrame, source: pd.DataFrame) -> bool:
-    """
-    Return whether a frame holds an exact ordered subset of the rows of ``source`` with the attrs a cut of them has.
+def _same_cut(registered: SteadyTable, fresh: SteadyTable) -> bool:
+    """Return whether a registered dataset cut still has the rows and every record field of the freshly built cut."""
+    return registered.rows.equals(fresh.rows) and _record_digest(registered.metadata) == _record_digest(fresh.metadata)
 
-    The rows must be source rows in source order, each at most once (``source_index`` is unique in an admitted frame),
-    and every attr :func:`cut_attrs` derives for them must be present and equal, container types included. The digest
-    admits non-finite values, which a persisted run summary may hold.
+
+def _is_cut_of(cut: SteadyTable, source: SteadyTable) -> bool:
     """
-    positions = dict(zip(source["source_index"].tolist(), range(len(source)), strict=True))
-    rows = [positions.get(int(index), -1) for index in cut["source_index"].tolist()]
-    if not all(earlier < later for earlier, later in pairwise([-1, *rows])) or not cut.equals(source.iloc[rows]):
+    Return whether a table holds an exact ordered subset of the rows of ``source`` with the record a cut of them has.
+
+    The rows must be source rows in source order, each at most once (``source_index`` is unique in an admitted table),
+    and every field :func:`cut_metadata` derives for them must be equal, container types included.
+    """
+    positions = dict(zip(source.rows["source_index"].tolist(), range(len(source.rows)), strict=True))
+    rows = [positions.get(int(index), -1) for index in cut.rows["source_index"].tolist()]
+    if not all(earlier < later for earlier, later in pairwise([-1, *rows])) or not cut.rows.equals(source.rows.iloc[rows]):
         return False
-    derived = cut_attrs(source, cut)
-    canonical = common.serialization.canonical_json_sha256
-    return derived.keys() <= cut.attrs.keys() and canonical(_jsonable(_shaped({key: cut.attrs[key] for key in derived}))) == canonical(
-        _jsonable(_shaped(derived))
-    )
+    return _record_digest(cut.metadata) == _record_digest(cut_metadata(source, cut.rows))
 
 
-def _payload_paths(frame: pd.DataFrame) -> tuple[Path, ...]:
+def _payload_paths(frame: SteadyTable) -> tuple[Path, ...]:
     """
     Return every live file whose stat witness protects cached case data.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Bound evaluation artifact frame.
+    frame : SteadyTable
+        Bound evaluation artifact table.
 
     Returns
     -------
@@ -763,9 +764,9 @@ def _payload_paths(frame: pd.DataFrame) -> tuple[Path, ...]:
         Sorted resolved NPZ, provenance, parquet, and manifest-declared paths.
 
     """
-    paths = {Path(str(value)).resolve() for value in frame["npz_path"].tolist()}
-    root_value = frame.attrs.get("artifact_root")
-    provenance = frame.attrs.get("artifact_provenance")
+    paths = {Path(str(value)).resolve() for value in frame.rows["npz_path"].tolist()}
+    root_value = frame.metadata.artifact_root
+    provenance = frame.metadata.artifact_provenance
     if root_value is not None:
         root = Path(str(root_value)).resolve()
         provenance_path = root / "artifact_provenance.json"
@@ -788,14 +789,14 @@ def _payload_paths(frame: pd.DataFrame) -> tuple[Path, ...]:
     return tuple(sorted(paths))
 
 
-def _witnesses(frame: pd.DataFrame) -> tuple[tuple[str, int, int], ...]:
+def _witnesses(frame: SteadyTable) -> tuple[tuple[str, int, int], ...]:
     """
     Snapshot stat witnesses for every identity-bearing payload file.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Bound evaluation artifact frame.
+    frame : SteadyTable
+        Bound evaluation artifact table.
 
     Returns
     -------
@@ -813,6 +814,29 @@ def _witnesses(frame: pd.DataFrame) -> tuple[tuple[str, int, int], ...]:
         stat = path.stat()
         result.append((str(path), int(stat.st_size), int(stat.st_mtime_ns)))
     return tuple(result)
+
+
+def _require_unclaimed(rows: pd.DataFrame, *, by: EvaluationSession) -> None:
+    """Refuse rows another live session claims, dropping a stale claim; the caller holds ``_CLAIMS_LOCK``."""
+    entry = _CLAIMS.get(id(rows))
+    if entry is None:
+        return
+    claimed, owner_reference = entry
+    owner = owner_reference()
+    if claimed() is not rows or owner is None or owner.closed:
+        del _CLAIMS[id(rows)]
+    elif owner is not by:
+        msg = "Evaluation table rows are already bound to another live session."
+        raise ValueError(msg)
+
+
+def _release_claims(session: EvaluationSession, rows: Iterable[pd.DataFrame]) -> None:
+    """Drop the claims ``session`` holds on ``rows``."""
+    with _CLAIMS_LOCK:
+        for row_table in rows:
+            entry = _CLAIMS.get(id(row_table))
+            if entry is not None and entry[0]() is row_table and entry[1]() is session:
+                del _CLAIMS[id(row_table)]
 
 
 def _array_root(array: np.ndarray) -> np.ndarray:
@@ -1114,7 +1138,7 @@ def _boundary_region_mean(
     )
 
 
-def _pressure_group_field(frame: pd.DataFrame) -> tuple[str | None, str | None]:
+def _pressure_group_field(frame: SteadyTable) -> tuple[str | None, str | None]:
     """Resolve the task-owned scalar pressure group without field literals."""
     try:
         return dataframe.single_output_group_field(frame, group_id="pressure"), None
@@ -1265,13 +1289,13 @@ def _empirical_quantiles(values: np.ndarray, *, unavailable_case_count: int) -> 
 
 
 def _magnitude_group_specs(
-    frame: pd.DataFrame,
+    frame: SteadyTable,
     case: cases.EvaluationCase,
 ) -> tuple[tuple[str, tuple[str, ...], tuple[int, ...], str], ...]:
     """Return canonical same-unit multi-field TaskSpec groups and case indices."""
     units = dict(zip(case.fields, case.units, strict=True))
     result: list[tuple[str, tuple[str, ...], tuple[int, ...], str]] = []
-    for group_id_value, fields_value in frame.attrs.get("output_groups", ()):
+    for group_id_value, fields_value in frame.metadata.output_groups or ():
         group_id = str(group_id_value)
         component_fields = tuple(str(field) for field in fields_value)
         if len(component_fields) < _MINIMUM_MAGNITUDE_COMPONENTS:
@@ -1301,7 +1325,7 @@ class EvaluationSession:
 
     def __init__(
         self,
-        datasets: Mapping[str, pd.DataFrame] | None = None,
+        datasets: Mapping[str, SteadyTable] | None = None,
         *,
         max_case_entries: int = 8,
         max_case_bytes: int = 256 * 1024**2,
@@ -1310,12 +1334,12 @@ class EvaluationSession:
         working_bytes: int = 96 * 1024**2,
     ) -> None:
         """
-        Initialize one empty bounded cache lifetime and optionally bind frames.
+        Initialize one empty bounded cache lifetime and optionally bind tables.
 
         Parameters
         ----------
-        datasets : Mapping[str, pandas.DataFrame] | None, optional
-            Provenance-complete frames to bind. Mapping labels are presentation
+        datasets : Mapping[str, SteadyTable] | None, optional
+            Provenance-complete tables to bind. Mapping labels are presentation
             only and do not enter artifact keys.
         max_case_entries : int, optional
             Maximum selected cases retained by the LRU.
@@ -1349,9 +1373,9 @@ class EvaluationSession:
         self._lock = threading.RLock()
         self._closed = False
         self._bindings: dict[int, _Binding] = {}
-        self._canonical_frames: dict[tuple[str, str], pd.DataFrame] = {}
-        # Dataset cuts of bound frames, apart from the canonical frames: a cut holding every case of its source has the membership of its source.
-        self._cuts: dict[ArtifactKey, pd.DataFrame] = {}
+        self._canonical_frames: dict[tuple[str, str], SteadyTable] = {}
+        # Dataset cuts of bound tables, apart from the canonical tables: a cut holding every case of its source has the membership of its source.
+        self._cuts: dict[ArtifactKey, SteadyTable] = {}
         self._case_cache: OrderedDict[tuple[ArtifactKey, int], _CacheEntry] = OrderedDict()
         self._aggregate_cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
         self._case_bytes = 0
@@ -1476,9 +1500,10 @@ class EvaluationSession:
             role_artifacts = [("eval" if role == "id" else role, artifact) for role, artifact in loaded.role_artifacts().items()]
             for expected_role, artifact in role_artifacts:
                 split_role = getattr(artifact, "split_role", None)
-                frame = getattr(artifact, "frame", None)
-                if split_role != expected_role or frame is None:
-                    msg = f"Loaded run {run_name!r} must bind one {expected_role!r} artifact frame."
+                frame = getattr(artifact, "data", None)
+                # A steady role carries its table directly; a transient role carries a runtime envelope instead.
+                if split_role != expected_role or not isinstance(frame, tables.AnalysisTable):
+                    msg = f"Loaded run {run_name!r} must bind one steady {expected_role!r} artifact table."
                     raise ValueError(msg)
                 key = session.bind_frame(frame)
                 if key.run_name != run_name or key.split_role != expected_role:
@@ -1487,9 +1512,9 @@ class EvaluationSession:
                     raise ValueError(msg)
 
     @property
-    def canonical_frames(self) -> Mapping[tuple[str, str], pd.DataFrame]:
+    def canonical_frames(self) -> Mapping[tuple[str, str], SteadyTable]:
         """
-        Return a read-only map from canonical run-role keys to bound frames.
+        Return a read-only map from canonical run-role keys to bound tables.
 
         Returns
         -------
@@ -1504,23 +1529,6 @@ class EvaluationSession:
         """
         self._require_open()
         return MappingProxyType(dict(self._canonical_frames))
-
-    def __deepcopy__(self, _memo: dict[int, object]) -> EvaluationSession:
-        """
-        Keep the live session accessor stable when pandas copies frame attrs.
-
-        Parameters
-        ----------
-        _memo : dict[int, object]
-            Standard deepcopy memo, intentionally unused.
-
-        Returns
-        -------
-        EvaluationSession
-            This same stateful session instance.
-
-        """
-        return self
 
     def __enter__(self) -> Self:
         """
@@ -1606,17 +1614,17 @@ class EvaluationSession:
             msg = "EvaluationSession is closed."
             raise EvaluationSessionClosedError(msg)
 
-    def bind(self, datasets: Mapping[str, pd.DataFrame]) -> None:
+    def bind(self, datasets: Mapping[str, SteadyTable]) -> None:
         """
-        Bind validated frames while excluding presentation labels from identity.
+        Bind validated tables while excluding presentation labels from identity.
 
-        Frames bind in mapping order, so a dataset cut binds only when the canonical frame it was cut from is bound
+        Tables bind in mapping order, so a dataset cut binds only when the canonical table it was cut from is bound
         already or listed earlier.
 
         Parameters
         ----------
-        datasets : Mapping[str, pandas.DataFrame]
-            Non-empty provenance-complete frames. Mapping keys are ignored for
+        datasets : Mapping[str, SteadyTable]
+            Non-empty provenance-complete tables. Mapping keys are ignored for
             numerical identity and remain available to the caller for display.
 
         Raises
@@ -1635,18 +1643,19 @@ class EvaluationSession:
         for frame in datasets.values():
             self.bind_frame(frame)
 
-    def bind_frame(self, frame: pd.DataFrame) -> ArtifactKey:
+    def bind_frame(self, frame: SteadyTable) -> ArtifactKey:
         """
-        Bind one provenance-complete frame and return its exact artifact key.
+        Bind one provenance-complete table and return its exact artifact key.
 
-        A dataset cut (a frame recording its source provenance) binds only through :meth:`bind_cut`, against the
-        canonical frame of its run-role, which must already be bound here. A frame this session already holds is
-        revalidated, never rebound, so fresh payload witnesses cannot cover values cached under the old ones.
+        A dataset cut (a table recording its source provenance) binds only through :meth:`bind_cut`, against the
+        canonical table of its run-role, which must already be bound here. A pair this session already holds is
+        revalidated, never rebound, so fresh payload witnesses cannot cover values cached under the old ones; another
+        pair over the same rows is a different table that must pass admission on its own.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Strictly admitted evaluation artifact frame or dataset cut of one.
+        frame : SteadyTable
+            Strictly admitted evaluation artifact table or dataset cut of one.
 
         Returns
         -------
@@ -1658,13 +1667,13 @@ class EvaluationSession:
         EvaluationSessionClosedError
             If the session is closed.
         ValueError
-            If another live session owns the frame, the canonical run-role key is already bound to a different
-            frame, or a cut lacks its bound source, is refused by :meth:`bind_cut`, or equals a cut already bound.
+            If another live session owns the rows, the canonical run-role key is already bound to a different
+            table, or a cut lacks its bound source, is refused by :meth:`bind_cut`, or equals a cut already bound.
         EvaluationArtifactChangedError
-            If the binding of the frame, or for a cut that of its source or of the cut registered under its key, is
+            If the binding of the table, or for a cut that of its source or of the cut registered under its key, is
             invalid or its identity or a payload witness changed.
         TypeError, ComparisonCompatibilityError
-            If the frame lacks complete completed-run provenance.
+            If the table lacks complete completed-run provenance.
         OSError
             If an identity-bearing payload file cannot be inspected.
 
@@ -1673,10 +1682,10 @@ class EvaluationSession:
             if id(frame) in self._bindings:
                 return self._binding(frame).key
             key = self._attach(frame)
-            if SOURCE_PROVENANCE_ATTR in frame.attrs:
+            if frame.metadata.source_artifact_provenance is not None:
                 source = self._canonical_frames.get((key.run_name, key.split_role))
                 if source is None or self.bind_cut(source, frame) is not frame:
-                    msg = "A dataset cut binds once, and only in a session that holds its source frame."
+                    msg = "A dataset cut binds once, and only in a session that holds its source table."
                     raise ValueError(msg)
                 return key
             canonical_key = (key.run_name, key.split_role)
@@ -1687,20 +1696,20 @@ class EvaluationSession:
             self._canonical_frames[canonical_key] = frame
             return key
 
-    def bind_cut(self, source: pd.DataFrame, cut: pd.DataFrame) -> pd.DataFrame:
+    def bind_cut(self, source: SteadyTable, cut: SteadyTable) -> SteadyTable:
         """
-        Bind one dataset cut of a frame this session owns, once per exact artifact key.
+        Bind one dataset cut of a table this session owns, once per exact artifact key.
 
         Parameters
         ----------
-        source : pandas.DataFrame
-            Frame bound to this session that the cut was taken from.
-        cut : pandas.DataFrame
-            Provenance-complete cut of ``source`` that no session owns yet.
+        source : SteadyTable
+            Table bound to this session that the cut was taken from.
+        cut : SteadyTable
+            Provenance-complete cut of ``source`` whose rows no other live session owns.
 
         Returns
         -------
-        pandas.DataFrame
+        SteadyTable
             The cut already registered under an equal artifact key, else ``cut`` itself, now bound.
 
         Raises
@@ -1708,8 +1717,8 @@ class EvaluationSession:
         EvaluationSessionClosedError
             If the session is closed.
         ValueError
-            If ``source`` is not bound to this session, another live session owns ``cut``, or ``cut`` is not an exact
-            ordered subset of the rows of ``source`` with the attrs :func:`cut_attrs` derives for them.
+            If ``source`` is not bound to this session, another live session owns the rows of ``cut``, or ``cut`` is
+            not an exact ordered subset of the rows of ``source`` with the record :func:`cut_metadata` derives for them.
         EvaluationArtifactChangedError
             If the binding of the source or of the registered cut is invalid or its identity or a payload witness changed,
             or the registered cut no longer equals ``cut``; a changed registered cut is invalidated before the error.
@@ -1721,7 +1730,7 @@ class EvaluationSession:
             self._binding(source)
             key = self._attach(cut)
             if not _is_cut_of(cut, source):
-                msg = "A dataset cut must hold an exact ordered subset of its source's rows with the attrs derived from them."
+                msg = "A dataset cut must hold an exact ordered subset of its source's rows with the record derived from them."
                 raise ValueError(msg)
             registered = self._cuts.get(key)
             if registered is not None:
@@ -1735,55 +1744,73 @@ class EvaluationSession:
             self._cuts[key] = cut
             return cut
 
-    def _attach(self, frame: pd.DataFrame) -> ArtifactKey:
-        """Return the artifact key of a frame no other live session owns, while this session is open."""
+    def _attach(self, frame: SteadyTable) -> ArtifactKey:
+        """Return the artifact key of a table whose rows no other live session owns, while this session is open."""
         self._require_open()
-        existing = frame.attrs.get(SESSION_ATTR)
-        if existing is not None and existing is not self and not getattr(existing, "closed", False):
-            msg = "Evaluation frame is already bound to another live session."
-            raise ValueError(msg)
+        with _CLAIMS_LOCK:
+            _require_unclaimed(frame.rows, by=self)
         return _artifact_key(frame)
 
-    def _register(self, frame: pd.DataFrame, key: ArtifactKey) -> None:
-        """Record the binding of one frame under its key, whose frame digest is its identity token, and attach this session to its attrs."""
-        self._bindings[id(frame)] = _Binding(frame=frame, key=key, frame_token=key.frame_digest, witnesses=_witnesses(frame))
-        frame.attrs[SESSION_ATTR] = self
-        frame.attrs[SESSION_KEY_ATTR] = key.token
+    def _register(self, frame: SteadyTable, key: ArtifactKey) -> None:
+        """Record the binding of one table under its key, whose frame digest is its identity token, and claim its rows."""
+        witnesses = _witnesses(frame)
+        with _CLAIMS_LOCK:
+            _require_unclaimed(frame.rows, by=self)
+            _CLAIMS[id(frame.rows)] = (weakref.ref(frame.rows), weakref.ref(self))
+        self._bindings[id(frame)] = _Binding(frame=frame, key=key, frame_token=key.frame_digest, witnesses=witnesses)
 
-    def _binding(self, frame: pd.DataFrame) -> _Binding:
+    def grid_proof(self, frame: SteadyTable) -> object | None:
+        """
+        Return the exact-grid proof held for one bound table after its binding guards pass, or ``None``.
+
+        Raises
+        ------
+        ValueError, EvaluationSessionClosedError, EvaluationArtifactChangedError
+            As :meth:`load_case`, if the table is not bound here, the session ended or the table changed.
+
+        """
+        with self._lock:
+            return self._binding(frame).grid_proof
+
+    def remember_grid_proof(self, frame: SteadyTable, proof: object) -> None:
+        """Hold one exact-grid proof in the binding of a bound table until the session closes or the table changes."""
+        with self._lock:
+            self._binding(frame).grid_proof = proof
+
+    def _binding(self, frame: SteadyTable) -> _Binding:
         """
         Return one unchanged live binding after identity and payload guards.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Candidate frame expected to belong to this session.
+        frame : SteadyTable
+            Candidate pair expected to belong to this session.
 
         Returns
         -------
         _Binding
-            Original binding after live attrs and file witnesses still match.
+            Original binding after the identity digest and file witnesses still match.
 
         Raises
         ------
         EvaluationSessionClosedError
             If the session lifetime ended.
         ValueError
-            If the frame is not owned by this session.
+            If this exact pair is not bound to this session.
         EvaluationArtifactChangedError
-            If identity attrs or any protected payload witness changed.
+            If identity fields, row membership or any protected payload witness changed.
 
         """
         self._require_open()
         binding = self._bindings.get(id(frame))
-        if binding is None or binding.frame is not frame or frame.attrs.get(SESSION_ATTR) is not self:
-            msg = "Evaluation frame is not bound to this session."
+        if binding is None or binding.frame is not frame:
+            msg = "Evaluation table is not bound to this session."
             raise ValueError(msg)
         if binding.invalid:
             msg = "Bound evaluation artifact changed. Create a new load-only session."
             raise EvaluationArtifactChangedError(msg)
         current_token = _digest(_frame_identity_payload(frame))
-        if current_token != binding.frame_token or frame.attrs.get(SESSION_KEY_ATTR) != binding.key.token:
+        if current_token != binding.frame_token:
             self._invalidate(binding)
             msg = "Bound frame identity changed. Reload the artifact into a new session."
             raise EvaluationArtifactChangedError(msg)
@@ -1825,14 +1852,14 @@ class EvaluationSession:
             entry = self._aggregate_cache.pop(cache_key)
             self._aggregate_bytes -= entry.size
 
-    def _read_case(self, frame: pd.DataFrame, position: int) -> cases.EvaluationCase:
+    def _read_case(self, frame: SteadyTable, position: int) -> cases.EvaluationCase:
         """
         Open, fully validate, and freeze one uncached NPZ case.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Bound artifact frame defining exact saved membership.
+        frame : SteadyTable
+            Bound artifact table defining exact saved membership.
         position : int
             Zero-based row position in that membership.
 
@@ -1851,14 +1878,14 @@ class EvaluationSession:
         self._statistics["case_validations"] += 1
         return _freeze_case(loaded)
 
-    def load_case(self, frame: pd.DataFrame, row_position: int) -> cases.EvaluationCase:
+    def load_case(self, frame: SteadyTable, row_position: int) -> cases.EvaluationCase:
         """
         Return one immutable selected case through the byte-budget LRU.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Frame bound to this live session.
+        frame : SteadyTable
+            Table bound to this live session.
         row_position : int
             Zero-based position in exact saved membership order.
 
@@ -2012,22 +2039,22 @@ class EvaluationSession:
 
     def full_summary(
         self,
-        frame: pd.DataFrame,
+        frame: SteadyTable,
         max_cases: int | None = None,
     ) -> FullEvaluationSummary:
         """Return complete or explicitly bounded all-field spatial reductions."""
         with self._lock:
             binding = self._binding(frame)
             if max_cases is None:
-                count = len(frame)
+                count = len(frame.rows)
             else:
                 if isinstance(max_cases, bool) or not isinstance(max_cases, Integral) or int(max_cases) <= 0:
                     msg = "max_cases must be a positive integer when supplied."
                     raise ValueError(msg)
-                count = min(int(max_cases), len(frame))
+                count = min(int(max_cases), len(frame.rows))
             return self._aggregate(("full", binding.key, count), lambda: self._build_full(frame, count))
 
-    def _build_full(self, frame: pd.DataFrame, count: int) -> FullEvaluationSummary:  # noqa: PLR0915
+    def _build_full(self, frame: SteadyTable, count: int) -> FullEvaluationSummary:  # noqa: PLR0915
         """Build exact spatial, residual, pressure, and vector-magnitude reductions."""
         self._statistics["full_scans"] += 1
         first = self._read_case(frame, 0)
@@ -2218,14 +2245,14 @@ class EvaluationSession:
             pressure_error=pressure_error,
         )
 
-    def prefix_summary(self, frame: pd.DataFrame, max_cases: int) -> PrefixEvaluationSummary:
+    def prefix_summary(self, frame: SteadyTable, max_cases: int) -> PrefixEvaluationSummary:
         """
         Return all all-field reductions for one deterministic saved prefix.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Frame bound to this live session.
+        frame : SteadyTable
+            Table bound to this live session.
         max_cases : int
             Positive saved-membership prefix bound.
 
@@ -2253,17 +2280,17 @@ class EvaluationSession:
             if isinstance(max_cases, bool) or not isinstance(max_cases, Integral) or int(max_cases) <= 0:
                 msg = "max_cases must be a positive integer."
                 raise ValueError(msg)
-            count = min(int(max_cases), len(frame))
+            count = min(int(max_cases), len(frame.rows))
             return self._aggregate(("prefix", binding.key, count), lambda: self._build_prefix(frame, count))
 
-    def _build_prefix(self, frame: pd.DataFrame, count: int) -> PrefixEvaluationSummary:
+    def _build_prefix(self, frame: SteadyTable, count: int) -> PrefixEvaluationSummary:
         """
         Build all bounded-prefix reductions in one case pass across every field.
 
         Parameters
         ----------
-        frame : pandas.DataFrame
-            Bound artifact frame in exact saved membership order.
+        frame : SteadyTable
+            Bound artifact table in exact saved membership order.
         count : int
             Effective positive prefix length, already capped by frame length.
 
@@ -2432,22 +2459,18 @@ class EvaluationSession:
 
     def close(self) -> None:
         """
-        Release all caches, detach live frames, and delete session scratch.
+        Release row claims, bindings with their grid proofs, all caches, and session scratch.
 
         Notes
         -----
         Closing is idempotent. A closed session rejects every later access and
-        never reconstructs detached state.
+        never reconstructs released state.
 
         """
         with self._lock:
             if self._closed:
                 return
-            for binding in self._bindings.values():
-                frame = binding.frame
-                if frame.attrs.get(SESSION_ATTR) is self:
-                    frame.attrs.pop(SESSION_ATTR, None)
-                    frame.attrs.pop(SESSION_KEY_ATTR, None)
+            _release_claims(self, (binding.frame.rows for binding in self._bindings.values()))
             self._case_cache.clear()
             self._aggregate_cache.clear()
             self._case_bytes = 0
@@ -2460,110 +2483,85 @@ class EvaluationSession:
             self._closed = True
 
 
-def cut_attrs(source: pd.DataFrame, rows: pd.DataFrame) -> dict[Hashable | None, Any]:
+def cut_metadata(source: SteadyTable, rows: pd.DataFrame) -> SteadyEvaluationMetadata:
     """
-    Return the attrs of a dataset cut of ``source`` holding ``rows``: the one derivation that bind_cut verifies.
+    Return the record of a dataset cut of ``source`` holding ``rows``: the one derivation that bind_cut verifies.
 
     Parameters
     ----------
-    source : pandas.DataFrame
-        Provenance-complete frame the rows were taken from.
+    source : SteadyTable
+        Provenance-complete table the rows were taken from.
     rows : pandas.DataFrame
         Kept rows of ``source`` in source order.
 
     Returns
     -------
-    dict[Hashable | None, Any]
-        Deep copies of the source's attrs without live references and caches, the source's provenance under
-        ``SOURCE_PROVENANCE_ATTR``, and a provenance whose selection, aggregate and prediction validity describe the rows
-        alone; the primary objective is that aggregate, recomputed material-balanced on the rows.
+    SteadyEvaluationMetadata
+        The source's record, sharing every unchanged field, with the source's provenance as
+        ``source_artifact_provenance`` (also for a cut of a cut), a provenance whose selection, aggregate and prediction
+        validity describe the rows alone, and that aggregate, recomputed material-balanced on the rows, as primary
+        objective.
 
     Raises
     ------
-    TypeError, ComparisonCompatibilityError
-        If ``source`` lacks complete completed-run provenance.
+    ComparisonCompatibilityError
+        If ``source`` lacks complete provenance, its Train scales or its reference floors.
 
     """
     provenance = dataframe.require_complete_provenance(source)
-    aggregate = contracts.aggregate_normalized_group_macro_rmse(
-        rows,
-        output_groups=provenance["evaluator"]["output_groups"],
-        train_scales=source.attrs["train_scales"],
-        reference_floors=source.attrs["reference_floors"],
+    metadata = source.metadata
+    if metadata.train_scales is None or metadata.reference_floors is None:
+        msg = "A dataset cut needs the Train scales and reference floors of its source."
+        raise dataframe.ComparisonCompatibilityError(msg)
+    aggregate = tables.snapshot_document(
+        contracts.aggregate_normalized_group_macro_rmse(
+            rows,
+            output_groups=provenance["evaluator"]["output_groups"],
+            train_scales=metadata.train_scales,
+            reference_floors=metadata.reference_floors,
+        )
     )
-    attrs: dict[Hashable | None, Any] = {key: deepcopy(value) for key, value in source.attrs.items() if key not in _RUNTIME_ATTRS}
-    attrs["artifact_provenance"] = {
-        **attrs["artifact_provenance"],
+    cut_provenance = {
+        **provenance,
         "selection": {
-            **attrs["artifact_provenance"]["selection"],
+            **provenance["selection"],
             "effective_ordered_source_indices_sha256": contracts.ordered_indices_sha256(int(index) for index in rows["source_index"]),
             "effective_case_count": len(rows),
             "material_families": sorted({material for _case_id, material in contracts.artifact_case_membership(rows)}),
         },
-        "aggregate": deepcopy(dict(aggregate)),
+        "aggregate": aggregate,
         "evaluation": {"prediction_validity": validity_contract.table_role_prediction_validity(rows)},
     }
-    attrs[SOURCE_PROVENANCE_ATTR] = deepcopy(dict(provenance))
-    attrs[dataframe.PRIMARY_OBJECTIVE_ID] = dict(aggregate)
-    return attrs
-
-
-def bound_session(frame: pd.DataFrame) -> EvaluationSession | None:
-    """
-    Return a live frame-owned session or ``None`` for direct callers.
-
-    Parameters
-    ----------
-    frame : pandas.DataFrame
-        Candidate evaluation frame.
-
-    Returns
-    -------
-    EvaluationSession | None
-        Live attached session or ``None`` when no session was bound.
-
-    Raises
-    ------
-    TypeError
-        If the internal frame accessor is malformed.
-    EvaluationSessionClosedError
-        If the frame still references a released session.
-
-    """
-    value = frame.attrs.get(SESSION_ATTR)
-    if value is None:
-        return None
-    if not isinstance(value, EvaluationSession):
-        msg = "Evaluation frame contains an invalid session accessor."
-        raise TypeError(msg)
-    if value.closed:
-        msg = "Evaluation frame is bound to a closed session."
-        raise EvaluationSessionClosedError(msg)
-    return value
+    return replace(
+        metadata,
+        artifact_provenance=cut_provenance,
+        normalized_group_macro_rmse=aggregate,
+        source_artifact_provenance=provenance,
+    )
 
 
 @contextmanager
-def scoped_session(datasets: Mapping[str, pd.DataFrame]) -> Iterator[EvaluationSession]:
+def scoped_session(datasets: Mapping[str, SteadyTable], *, session: EvaluationSession | None = None) -> Iterator[EvaluationSession]:
     """
-    Reuse one bound session or create an ephemeral direct-call session.
+    Yield the supplied session or create an ephemeral direct-call session.
 
     Parameters
     ----------
-    datasets : Mapping[str, pandas.DataFrame]
-        Frames consumed by one public plot call.
+    datasets : Mapping[str, SteadyTable]
+        Tables consumed by one public plot call.
+    session : EvaluationSession | None, optional
+        Session that binds every table; its later accesses refuse a table it does not bind.
 
     Yields
     ------
     EvaluationSession
-        Existing shared session or scoped fallback released after the call.
+        The supplied session, or a scoped one released after the call.
 
     Raises
     ------
     ValueError
-        If input is empty, compared frames mix session ownership, or, without a shared session, a dataset cut is not
-        listed after the canonical frame it was cut from.
-    EvaluationSessionClosedError
-        If a frame references a released session.
+        Without a supplied session, if input is empty, another live session owns a table's rows, or a dataset cut is
+        not listed after the canonical table it was cut from.
     TypeError, ComparisonCompatibilityError, OSError
         If ephemeral-session binding cannot establish exact artifact identity.
 
@@ -2572,16 +2570,7 @@ def scoped_session(datasets: Mapping[str, pd.DataFrame]) -> Iterator[EvaluationS
     The fallback preserves direct plot behavior without creating global state.
 
     """
-    sessions = {bound_session(frame) for frame in datasets.values()}
-    sessions.discard(None)
-    if len(sessions) > 1:
-        msg = "Compared evaluation frames belong to different live sessions."
-        raise ValueError(msg)
-    if sessions:
-        session = cast("EvaluationSession", next(iter(sessions)))
-        if any(bound_session(frame) is not session for frame in datasets.values()):
-            msg = "Every compared frame must belong to the same evaluation session."
-            raise ValueError(msg)
+    if session is not None:
         yield session
         return
     with EvaluationSession(datasets) as ephemeral:

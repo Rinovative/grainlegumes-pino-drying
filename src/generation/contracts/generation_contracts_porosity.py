@@ -25,6 +25,9 @@ from typing import Any, Final
 
 PACKING_SCATTER_TRUNCATION_LOWER: Final = -3.0
 PACKING_SCATTER_TRUNCATION_UPPER: Final = 3.0
+# The OOD unit of the loose and dense packing records, and the support kind of a case whose porosity such a record sets.
+DENSITY_OOD_UNIT: Final = "density_calibration"
+DENSITY_OOD_SUPPORT: Final = "density_calibration_ood"
 _BISECTION_ITERATIONS: Final = 96
 _SUPPORT_TOLERANCE: Final = 1e-14
 _STANDARD_NORMAL: Final = NormalDist()
@@ -247,9 +250,15 @@ def resolve_porosity_coupling(
 
 
 def resolve_active_packing_support_for_value(
-    coupling: Mapping[str, Any], *, sampled_kappa_mean: float, active_ood_unit: str | None
+    coupling: Mapping[str, Any], *, sampled_kappa_mean: float, eps_bed_ref: float, active_ood_unit: str | None
 ) -> tuple[str, float, float]:
-    """Resolve the active scatter support from the case OOD unit and sampled permeability."""
+    """Resolve the active scatter support from the case OOD unit, its sampled permeability and its calibration porosity.
+
+    A density OOD record is one packing state: the bed takes the porosity of the record, without scatter, so that the dry
+    bulk density of the bed is the density of the record.
+    """
+    if active_ood_unit == DENSITY_OOD_UNIT:
+        return DENSITY_OOD_SUPPORT, eps_bed_ref, eps_bed_ref
     if active_ood_unit != "kappa_mean":
         natural_lower, natural_upper = _interval(coupling["natural_porosity_support"], label="Natural porosity support")
         return "natural", natural_lower, natural_upper

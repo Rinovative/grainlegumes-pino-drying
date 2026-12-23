@@ -39,7 +39,7 @@ experiment:
       hidden_channels: 64  # Search base value: width of the hidden feature representation.
       n_layers: 3  # Search base value: number of Fourier layers.
   optimizer:
-    lr: 3.883614530748613e-4  # Search base value: initial learning rate.
+    lr: 3.9e-4  # Search base value: initial learning rate.
   training:
     a0:
       memory_batch: 16  # The matched experiment's A0 memory batch; it changes only floating-point rounding.

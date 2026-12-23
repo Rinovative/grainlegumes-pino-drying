@@ -95,6 +95,14 @@ def _source_outcome_lines(outcomes: list[Mapping[str, Any]]) -> list[str]:
     return result
 
 
+def _payload_counts(record: Mapping[str, Any]) -> str:
+    """Name the payload counts the manifest of the record's Dataset view states, in its declared order."""
+    from .packages import dataset_packages_manifest as package_manifest  # noqa: PLC0415
+
+    labels = {"sample_count": "samples", "transition_count": "transitions", "case_count": "cases", "regular_state_count": "stored regular states"}
+    return "; ".join(f"{record[key]} {labels[key]}" for key in package_manifest.MANIFEST_COUNT_KEYS[record["dataset_view"]])
+
+
 def format_dataset_inspection(report: Mapping[str, Any]) -> str:
     """Present existing inspection evidence and exact reconstruction steps for a researcher."""
     from .contracts import dataset_contracts_partition as partition_contract  # noqa: PLC0415
@@ -169,10 +177,7 @@ def format_dataset_inspection(report: Mapping[str, Any]) -> str:
         ]
     lines = [
         f"Dataset: {report['dataset_id']} ({report['dataset_view']})",
-        (
-            f"Contents: {report['source_case_count']} Source cases; "
-            f"{report.get('sample_count', 'unknown')} samples; {report['transition_count']} transitions"
-        ),
+        f"Contents: {report['source_case_count']} Source cases; {_payload_counts(report)}",
         f"Selection: {selection_summary}",
         f"Grid shape: {report['grid']['shape']}; axes SHA-256 {report['grid']['axes_sha256']}",
         *channel_lines,
@@ -350,7 +355,7 @@ def format_run_summary(result: Mapping[str, Any], *, seconds: float) -> str:
     lines = [
         f"DATASET COMPLETE: {published['dataset_id']} ({published['dataset_view']})",
         f"Published: {Path(published['manifest_path']).parent.relative_to(storage)}",
-        f"Contents: {published['source_case_count']} Source cases; {published['sample_count']} samples; {published['transition_count']} transitions",
+        f"Contents: {published['source_case_count']} Source cases; {_payload_counts(published)}",
         f"Split: {split}",
         "Failures:" + ("" if failures else " none"),
         *failures,

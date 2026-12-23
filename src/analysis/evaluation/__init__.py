@@ -8,9 +8,11 @@ Provides:
 - panel: interactive evaluation notebook panel
 - presentation: current-native field, grid, and metadata presentation data
 - plots: scientific evaluation visualizations
+- rollout_variants: step-schedule and memory-length variants of a finished network on its validation cases
 - run_discovery: read-only persisted-run and artifact discovery, and completed-stage work rows
 - selection: synchronized task-aware notebook selection state
 - session: bounded steady evaluation-case and numerical-summary reuse
+- tables: typed metadata records, table aliases and the transient runtime envelope of evaluation tables
 - transient_artifact: strict sequence-artifact persistence and admission
 - transient_comparison: matched-compute and Airflow-to-Drying comparison contracts
 - transient_metrics: sequence-aware Drying metrics and diagnostics
@@ -33,9 +35,11 @@ if TYPE_CHECKING:
     from . import evaluation_panel as panel
     from . import evaluation_plot as plots
     from . import evaluation_presentation as presentation
+    from . import evaluation_rollout_variants as rollout_variants
     from . import evaluation_run_discovery as run_discovery
     from . import evaluation_selection as selection
     from . import evaluation_session as session
+    from . import evaluation_tables as tables
     from . import evaluation_transient_artifact as transient_artifact
     from . import evaluation_transient_comparison as transient_comparison
     from . import evaluation_transient_metrics as transient_metrics
@@ -52,9 +56,11 @@ _MODULES = {
     "panel": "evaluation_panel",
     "plots": "evaluation_plot",
     "presentation": "evaluation_presentation",
+    "rollout_variants": "evaluation_rollout_variants",
     "run_discovery": "evaluation_run_discovery",
     "selection": "evaluation_selection",
     "session": "evaluation_session",
+    "tables": "evaluation_tables",
     "transient_artifact": "evaluation_transient_artifact",
     "transient_comparison": "evaluation_transient_comparison",
     "transient_metrics": "evaluation_transient_metrics",
@@ -71,9 +77,11 @@ __all__ = [
     "panel",
     "plots",
     "presentation",
+    "rollout_variants",
     "run_discovery",
     "selection",
     "session",
+    "tables",
     "transient_artifact",
     "transient_comparison",
     "transient_metrics",

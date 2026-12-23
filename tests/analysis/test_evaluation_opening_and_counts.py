@@ -16,11 +16,11 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
 from typing import TYPE_CHECKING, Any, cast
 
 import matplotlib.pyplot as plt
-from support.steady_evaluation import steady_frame
+import pytest
+from support.steady_evaluation import edited, steady_frame
 
 from src import analysis
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
@@ -31,19 +31,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import ipywidgets as widgets
-    import pandas as pd
-    import pytest
+
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
 
 
-def _model_copies(frame: pd.DataFrame, labels: tuple[str, ...], *, role: str) -> dict[str, pd.DataFrame]:
+def _model_copies(frame: SteadyTable, labels: tuple[str, ...], *, role: str) -> dict[str, SteadyTable]:
     """Return independent copies of ``frame`` as the runs of one split role, each its own run so that one session binds them all."""
-    copies = {label: frame.copy(deep=True) for label in labels}
-    for label, copied in copies.items():
-        copied.attrs = copy.deepcopy(frame.attrs)
-        copied.attrs["dataset_role"] = role
-        copied.attrs["artifact_provenance"]["run"]["name"] = f"steady-{label}"
-        copied.attrs["artifact_provenance"]["split_role"] = role
-    return copies
+
+    def own_run(label: str) -> SteadyTable:
+        return edited(
+            frame, lambda provenance: provenance.update(run={**provenance["run"], "name": f"steady-{label}"}, split_role=role), dataset_role=role
+        )
+
+    return {label: own_run(label) for label in labels}
 
 
 def test_a_title_counting_a_bounded_prefix_names_it_with_the_eligible_cases() -> None:
@@ -65,13 +65,14 @@ def test_aggregate_titles_share_one_prefix_count_or_give_each_differing_dataset_
 def test_a_dataset_title_names_the_prefix_of_its_first_models_cases_once(tmp_path: Path) -> None:
     """Models A and B of one dataset drawn at one of their cases: the title names that prefix once for the dataset, not per model."""
     frame, _x_grid = steady_frame(tmp_path)
-    frames = {"A": frame, "B": frame.copy(deep=True)}
+    frames = {"A": frame, "B": edited(frame)}
     datasets = dataset_cuts.DisplayFrames(frames, {model: ("Lentil, ID", model) for model in frames})
     title, headings = layout.dataset_title_context("Error maps", datasets, {"A": 1, "B": 1})
-    assert title.startswith(f"Error maps — first 1 of {len(frame)} cases")
+    assert title.startswith(f"Error maps — first 1 of {len(frame.rows)} cases")
     assert set(headings.values()) == {""}
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_every_map_view_of_a_steady_comparison_opens_on_every_selected_dataset(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """The mean, std, residual and operator maps of models A and B open on the ID and the material-OOD dataset and draw both models on each."""
     frame, _x_grid = steady_frame(tmp_path)
@@ -83,8 +84,8 @@ def test_every_map_view_of_a_steady_comparison_opens_on_every_selected_dataset(t
     maps = {"Mean error maps", "Std error maps", "Spatial residuals", "Darcy–Brinkman operator residual"}  # noqa: RUF001
     bound = {f"{model}:{role}": copied for role, models in by_role.items() for model, copied in models.items()}
     drawn: dict[str, set[str]] = {}  # each view's panel titles
-    with analysis.evaluation.session.EvaluationSession(bound):  # bound like the workflow's frames, so the cuts bind beside them
-        registry = panel._build_sections(panel._SteadyScope(contexts, comparison=True, refused_roles={}), comparison=True)
+    with analysis.evaluation.session.EvaluationSession(bound) as live:  # bound like the workflow's frames, so the cuts bind beside them
+        registry = panel._build_sections(panel._SteadyScope(contexts, session=live, comparison=True, refused_roles={}), comparison=True)
         entries = [(title, factory) for section, _name in registry.values() for title, factory, _stem in section if title in maps]
         assert {title for title, _factory in entries} == maps
         try:
@@ -102,13 +103,21 @@ def test_every_map_view_of_a_steady_comparison_opens_on_every_selected_dataset(t
 def test_the_case_navigator_names_the_generation_case_of_each_row_and_none_where_the_plot_picks_its_cases(tmp_path: Path) -> None:
     """Stepping the rows of a steady case view shows each row's generation case beside the navigator; a ranked view names none."""
     frame, _x_grid = steady_frame(tmp_path)
-    scope = panel._SteadyScope([panel.EvaluationContext(key="id", label="ID", datasets={"M": frame})], comparison=False, refused_roles={})
-    export = {"export_state": None, "export_plot_name": "steady_case", "export_title": None}
-    arguments: dict[str, Any] = {"plot_func": lambda **_kwargs: None, "controls": {}, "selection_state": None, "export": export, "single_model": True}
-    view = panel._indexed_view(scope, **arguments)
-    field = cast("widgets.Box", cast("widgets.Box", view.rows[1]).children[0]).children[0]
-    for position in range(1, len(frame) + 1):
-        cast("widgets.IntText", field).value = position
-        assert view.status.text == f"generation case {int(frame['case_index'].iloc[position - 1])}"
-    ranked = panel._indexed_view(scope, **arguments, offered=lambda rows: rows)  # positions are ranks, not rows
-    assert ranked.status.text == ""
+    with analysis.evaluation.session.EvaluationSession({"M": frame}) as live:
+        contexts = [panel.EvaluationContext(key="id", label="ID", datasets={"M": frame})]
+        scope = panel._SteadyScope(contexts, session=live, comparison=False, refused_roles={})
+        export = {"export_state": None, "export_plot_name": "steady_case", "export_title": None}
+        arguments: dict[str, Any] = {
+            "plot_func": lambda **_kwargs: None,
+            "controls": {},
+            "selection_state": None,
+            "export": export,
+            "single_model": True,
+        }
+        view = panel._indexed_view(scope, **arguments)
+        field = cast("widgets.Box", cast("widgets.Box", view.rows[1]).children[0]).children[0]
+        for position in range(1, len(frame.rows) + 1):
+            cast("widgets.IntText", field).value = position
+            assert view.status.text.split()[-1] == str(int(frame.rows["case_index"].iloc[position - 1]))  # the case number ends the status line
+        ranked = panel._indexed_view(scope, **arguments, offered=lambda rows: rows)  # positions are ranks, not rows
+        assert ranked.status.text == ""

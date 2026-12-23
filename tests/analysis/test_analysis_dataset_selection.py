@@ -17,7 +17,7 @@ import pytest
 
 from src.analysis.presentation import dataset_selection as selection
 
-_LABELS = {"id": "ID", "parameter_ood": "Parameter OOD", "material_ood": "Material OOD"}
+_LABELS = {"id": "ID", "parameter_ood": "Parameter OOD", "material_ood": "Material OOD", "validation": "Validation"}
 
 
 def _item(material: str, group: str) -> selection.DatasetItem:

@@ -52,10 +52,10 @@ class FieldDisplayMetadata:
 
 
 _FIELD_DISPLAY: Final = {
-    "Kxx": FieldDisplayMetadata("κₓₓ", r"$\kappa_{xx}$", "Permeability xx"),
-    "Kxy": FieldDisplayMetadata("κₓᵧ", r"$\kappa_{xy}$", "Permeability xy"),
-    "Kyx": FieldDisplayMetadata("κᵧₓ", r"$\kappa_{yx}$", "Permeability yx"),
-    "Kyy": FieldDisplayMetadata("κᵧᵧ", r"$\kappa_{yy}$", "Permeability yy"),
+    "Kxx": FieldDisplayMetadata("κxx", r"$\kappa_{xx}$", "Permeability xx"),
+    "Kxy": FieldDisplayMetadata("κxy", r"$\kappa_{xy}$", "Permeability xy"),
+    "Kyx": FieldDisplayMetadata("κyx", r"$\kappa_{yx}$", "Permeability yx"),
+    "Kyy": FieldDisplayMetadata("κyy", r"$\kappa_{yy}$", "Permeability yy"),
     "K_min": FieldDisplayMetadata("κ_min", r"$\kappa_{\mathrm{min}}$", "Minimum principal permeability"),
     "K_max": FieldDisplayMetadata("κ_max", r"$\kappa_{\mathrm{max}}$", "Maximum principal permeability"),
     "K_anisotropy": FieldDisplayMetadata("κ_max/κ_min", r"$\kappa_{\mathrm{max}}/\kappa_{\mathrm{min}}$", "Anisotropy ratio"),

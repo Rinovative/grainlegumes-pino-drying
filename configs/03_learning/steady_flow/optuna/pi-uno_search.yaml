@@ -4,7 +4,7 @@
 study:
   n_trials: 20  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
   seed: 9  # Seed controlling Optuna sampling/pruning randomness.
-  twin_of: ../experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-0p000532.yaml  # Supervised twin: every value outside loss.physics, k (training.units_per_update, base.yaml's 16 there) included, must equal it.
+  twin_of: ../experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-5p3em4.yaml  # Supervised twin: every value outside loss.physics, k (training.units_per_update, base.yaml's 16 there) included, must equal it.
   budget_fraction: 0.5  # Trial budget as a fraction of the budget K (training.budget_epochs): 300 of 600 passes, each trial with its own cosine.
   sampler:
     kind: tpe  # Optuna sampler family used to propose trial values.
@@ -13,7 +13,7 @@ study:
     kind: median  # Optuna pruning rule for stopping unpromising trials.
     n_startup_trials: 5  # Completed trials before pruning decisions begin.
     n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
-    n_warmup_steps: 7  # Start point: point 7 is 105 of 300 epochs, the first validation point after the 100-epoch physics warm-up.
+    n_warmup_steps: 7  # Start point: point 7 is 105 of 300 epochs, after the physics warm-up over a sixth of the budget (50 epochs).
     interval_steps: 1  # Validation-point interval between pruning checks.
 
 # One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
@@ -33,7 +33,7 @@ experiment:
       mode_ratio: 0.4951318201313778  # Fraction controlling the intermediate Fourier-mode allocation; the supervised twin's.
       uno_scalings: [[1.0, 1.0], [0.5, 0.5], [0.5, 0.5], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]  # Per-layer [y, x] spatial scaling schedule; its length must match n_layers.
   optimizer:
-    lr: 5.319714363424885e-4  # Initial learning rate; placeholder until the uno_search study selects it.
+    lr: 5.3e-4  # Initial learning rate; placeholder until the uno_search study selects it.
   loss:
     physics:
       enabled: true  # Enable the physics residual and boundary loss terms.
@@ -42,15 +42,15 @@ experiment:
       momentum_weight:
         target: 1.0e-1  # Search base value: target multiplier for the dimensionless Brinkman momentum residual.
         warmup:
-          epochs: 100  # Epochs over which the momentum weight ramps linearly to its target; fixed for all three weights.
+          budget_share: 0.16666666666666666  # Share of the budget over which the momentum weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes; fixed for all three weights.
       continuity_weight:
         target: 1.0e+1  # Search base value: target multiplier for the dimensionless cross-section flux balance.
         warmup:
-          epochs: 100  # Epochs over which the continuity weight ramps linearly to its target.
+          budget_share: 0.16666666666666666  # Share of the budget over which the continuity weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes.
       boundary_weight:
         target: 1.0e+1  # Search base value: target multiplier for the dimensionless pressure-boundary residual.
         warmup:
-          epochs: 100  # Epochs over which the boundary weight ramps linearly to its target.
+          budget_share: 0.16666666666666666  # Share of the budget over which the boundary weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes.
   tracking:
     wandb:
       workflow: optuna_trial  # Workflow label attached to tracking metadata.

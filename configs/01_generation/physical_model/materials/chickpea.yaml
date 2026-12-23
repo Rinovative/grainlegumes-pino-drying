@@ -178,15 +178,15 @@ density_calibration:
     transform: log
   ood_records:
   - record_id: loose_low_density
-    rho_bu_dry_ref: 505.0
-    eps_bed_ref: 0.55401627
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 586.546064
+    eps_bed_ref: 0.482
+    basis: porosity 40 percent of the packing band above it; dry bulk density at the
+      inferred dry particle density of the reference
   - record_id: dense_high_density
-    rho_bu_dry_ref: 855.0
-    eps_bed_ref: 0.24491864
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 749.60134
+    eps_bed_ref: 0.338
+    basis: porosity 40 percent of the packing band below it; dry bulk density at the
+      inferred dry particle density of the reference
   selection_rule: complete_record_atomic
   provenance:
     evidence: coupled_record
@@ -201,8 +201,10 @@ density_calibration:
   ood_provenance:
     evidence: synthetic_design
     source_refs: []
-    method: Complete loose and dense packing records derived at the fixed reference
-      inferred dry particle density.
+    method: Complete loose and dense packing records of the registry-wide gap and width
+      policy. Their porosities lie 40 percent of the width of packing_porosity_mean_support
+      (15 percent gap plus 25 percent width) above and below that band, and their dry
+      bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
 # Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
 oswin:

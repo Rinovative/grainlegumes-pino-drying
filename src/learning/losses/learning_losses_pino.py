@@ -2,14 +2,14 @@
 
 Responsibilities:
   - Combine named data, momentum, continuity, and boundary contributions
-  - Apply one explicit weight and deterministic epoch warmup per physics term
+  - Apply one explicit weight and deterministic warmup per physics term
   - Construct physical tensor views once for domain-owned physics evaluators
   - Expose named components for every case of a batch and reusable domain diagnostics
 
 Design principles:
   - Named loss components remain stable across supervised and physics-enabled runs
   - Normalized predictions are converted to physical views explicitly and once
-  - Warmup is deterministic at completed-epoch boundaries
+  - Warmup is a function of the committed passes over the full Train set alone, in fractions of a pass
 
 This module does NOT:
   - Define equations, derivatives, residuals, or boundaries. ``domain`` owns them
@@ -19,8 +19,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 from torch import Tensor, nn
@@ -28,6 +27,9 @@ from torch import Tensor, nn
 from src import domain
 
 from .learning_losses_state import StateErrorLoss, StateScaling
+
+if TYPE_CHECKING:
+    from .learning_losses_warmup import LinearWarmup
 
 PHYSICS_TERMS = ("momentum", "continuity", "boundary")
 
@@ -42,63 +44,6 @@ class PhysicalScaling(StateScaling, Protocol):
     def decode_state(self, value: Tensor, *, reference: Tensor | None = None) -> Tensor:
         """Return physical states from standardized ones and the per-case reference."""
         ...
-
-
-@dataclass(frozen=True, slots=True)
-class LinearWarmup:
-    """
-    Define an immutable deterministic zero-to-target epoch schedule.
-
-    Parameters
-    ----------
-    target : float
-        Non-negative terminal component weight.
-    epochs : int
-        Non-negative number of zero-based epoch positions needed to reach it.
-
-    Raises
-    ------
-    ValueError
-        If either schedule value is negative.
-
-    """
-
-    target: float
-    epochs: int
-
-    def __post_init__(self) -> None:
-        """Validate non-negative schedule values."""
-        if self.target < 0:
-            msg = f"Warmup target must be non-negative, got {self.target}."
-            raise ValueError(msg)
-        if self.epochs < 0:
-            msg = f"Warmup epochs must be non-negative, got {self.epochs}."
-            raise ValueError(msg)
-
-    def fraction(self, epoch: int) -> float:
-        """
-        Return the applied zero-to-one fraction at a zero-based epoch position.
-
-        A zero-length schedule returns ``1.0`` immediately. Active schedules
-        start at zero and clamp at one. Negative epoch positions raise
-        ``ValueError``.
-        """
-        if epoch < 0:
-            msg = f"Warmup epoch must be non-negative, got {epoch}."
-            raise ValueError(msg)
-        if self.epochs == 0:
-            return 1.0
-        return min(float(epoch) / float(self.epochs), 1.0)
-
-    def value(self, epoch: int) -> float:
-        """
-        Return the scheduled weight for a zero-based epoch position.
-
-        Epoch zero has zero physics weight when warmup is active. ``epochs``
-        and later use the complete target. A zero-length warmup uses the target
-        immediately.
-        """
-        return self.target * self.fraction(epoch)
 
 
 class SemanticComposedLoss(nn.Module):
@@ -151,10 +96,10 @@ class SemanticComposedLoss(nn.Module):
         interior_crop: int,
     ) -> None:
         """
-        Validate composition inputs, resolve physics, and register epoch state.
+        Validate composition inputs, resolve physics, and register the warmup position.
 
-        The zero-based warmup position becomes persistent module state, whereas
-        the Train scaling remains runtime-only.
+        The position becomes persistent module state, whereas the Train scaling
+        remains runtime-only.
         """
         super().__init__()
         if data_weight < 0:
@@ -178,7 +123,12 @@ class SemanticComposedLoss(nn.Module):
         self.interior_crop = int(interior_crop)
         self._physics_evaluator = domain.physics.brinkman.resolve_physics_evaluator(physics_kind)
         self.scaling: PhysicalScaling | None = None
-        self.register_buffer("current_epoch", torch.zeros((), dtype=torch.long), persistent=True)
+        self.register_buffer("current_epoch", torch.zeros((), dtype=torch.float64), persistent=True)
+
+    @property
+    def physics_terms(self) -> tuple[str, ...]:
+        """Return the ordered names of the weighted physics components."""
+        return PHYSICS_TERMS
 
     @property
     def component_names(self) -> tuple[str, ...]:
@@ -200,23 +150,23 @@ class SemanticComposedLoss(nn.Module):
         self.data_loss.set_scaling(scaling)
         self.scaling = scaling
 
-    def set_epoch(self, epoch: int) -> None:
+    def set_epoch(self, epoch: float) -> None:
         """
-        Mutate the persistent zero-based warmup position.
+        Set the persistent warmup position: the committed passes over the full Train set, in fractions of a pass.
 
         The scalar buffer is checkpointed with the loss module. Booleans and
-        negative or non-integer positions raise ``ValueError``.
+        negative or non-finite positions raise ``ValueError``.
         """
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
-            msg = f"epoch must be a non-negative integer, got {epoch!r}."
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not 0 <= epoch < float("inf"):
+            msg = f"epoch must be a finite non-negative number, got {epoch!r}."
             raise ValueError(msg)
         self.current_epoch.fill_(epoch)
 
-    def _position(self, epoch: int | None) -> int:
-        """Return the explicit or checkpointed zero-based warmup position."""
-        return int(self.current_epoch.item()) if epoch is None else epoch
+    def _position(self, epoch: float | None) -> float:
+        """Return the explicit or checkpointed warmup position."""
+        return float(self.current_epoch.item()) if epoch is None else epoch
 
-    def component_weights(self, *, epoch: int | None = None) -> dict[str, float]:
+    def component_weights(self, *, epoch: float | None = None) -> dict[str, float]:
         """
         Return explicit weights for every named non-total component.
 
@@ -229,9 +179,9 @@ class SemanticComposedLoss(nn.Module):
             weights[term] = self.schedules[term].value(position) if self.physics_enabled else 0.0
         return weights
 
-    def telemetry_state(self, *, epoch: int | None = None) -> dict[str, float]:
+    def telemetry_state(self, *, epoch: float | None = None) -> dict[str, float]:
         """
-        Return applied physics weights and warmup fractions for one epoch.
+        Return applied physics weights and warmup fractions at one warmup position.
 
         Supervised configurations return no synthetic physics telemetry.
         """
@@ -290,7 +240,7 @@ class SemanticComposedLoss(nn.Module):
         *,
         x: Tensor | None,
         y: Tensor,
-        epoch: int | None = None,
+        epoch: float | None = None,
         reference: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """
@@ -306,8 +256,8 @@ class SemanticComposedLoss(nn.Module):
             Normalized supervised target tensor.
         reference : torch.Tensor or None, optional
             Per-case reference ``[U]`` of the batch's encoding, used only to decode for the physics terms.
-        epoch : int or None, optional
-            Explicit warmup position. Defaults to ``current_epoch``.
+        epoch : float or None, optional
+            Explicit warmup position in passes. Defaults to ``current_epoch``.
 
         Returns
         -------
@@ -351,7 +301,7 @@ class SemanticComposedLoss(nn.Module):
         y: Tensor | None = None,
         *,
         x: Tensor | None = None,
-        epoch: int | None = None,
+        epoch: float | None = None,
         reference: Tensor | None = None,
     ) -> Tensor:
         """Return the scalar total averaged over the batch; ``y`` is mandatory and physics also needs ``x`` and ``reference``."""

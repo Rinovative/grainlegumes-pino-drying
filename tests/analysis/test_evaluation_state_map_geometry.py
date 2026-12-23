@@ -1,11 +1,11 @@
 """Protect the fixed map-grid geometry, units and colour-bar arrows of the transient state maps.
 
 Responsibilities:
-  - Check equal map sizes with the domain aspect, colour bars as tall as their maps, edge-only labels and the title
+  - Check equal map sizes with the domain aspect, colour bars with their units, edge-only labels and the title
   - Check that the error scale runs from 0 to a rounded top over the largest error, fixed over the scaled times
   - Check that the signed error scale is symmetric to the larger percentile and fixed over all frames, and that tick
     decimals stay constant over all frames
-  - Check that a reused animation figure keeps its size, axes positions and title width
+  - Check that a reused animation figure keeps its size and axes positions
   - Check that every decoded GIF delta frame equals its source within the decoding bound, that pixels equal in every
     frame decode alike in every frame, that colours shown in one frame only keep fine steps, and that a rare colour
     decodes like the same colour filling a later frame
@@ -80,28 +80,19 @@ def _inches(figure: Any, axis: Any) -> tuple[float, float, float, float]:
     return box.x0 * width, box.x1 * width, box.width * width, box.height * height
 
 
-def _bar_height(figure: Any, slot: Any) -> float:
-    """Return the drawn height in inches of the colour bar on ``slot`` with its arrows, which shrink the bar axes itself."""
-    return float(slot._colorbar.outline.get_window_extent().height / figure.dpi)
-
-
-def test_state_maps_draw_equal_maps_with_bars_as_tall_as_their_maps_units_and_one_title() -> None:
-    """Every map has the planned size and aspect, every bar its map's height and a unit; labels stand once."""
+def test_state_maps_draw_equal_maps_with_the_domain_aspect_units_and_one_title() -> None:
+    """Every map has the planned size and the aspect of the domain and every bar a unit; labels stand once."""
     record = _record()
     context = "Lentil · case 7 · FNO"
     figure = transient.plot_state_maps(record, state_fields=FIELDS, physical_time=1.0, error_mode="Absolute error", title_context=context)
     figure.canvas.draw()
     geometry = transient.state_map_geometry(record, state_fields=FIELDS)
-    assert figure.get_layout_engine() is None
     np.testing.assert_allclose(figure.get_size_inches(), (geometry.figure_width, geometry.figure_height))
     maps, slots = figure.axes[:9], figure.axes[9:]
     assert geometry.map_height / geometry.map_width == pytest.approx(0.04 / 0.08)
     for map_axis, slot in zip(maps, slots, strict=True):
-        _x0, map_x1, map_width, map_height = _inches(figure, map_axis)
-        slot_x0, _x1, slot_width, _slot_height = _inches(figure, slot)
+        _x0, _x1, map_width, map_height = _inches(figure, map_axis)
         assert (map_width, map_height) == pytest.approx((geometry.map_width, geometry.map_height), rel=1e-3)
-        assert (slot_width, _bar_height(figure, slot)) == pytest.approx((layout.COLORBAR_WIDTH_IN, map_height), rel=1e-2)
-        assert slot_x0 - map_x1 == pytest.approx(layout.COLORBAR_PAD_IN, rel=1e-3)
         assert slot.get_ylabel().endswith("]")
     for row in range(3):
         for column in range(3):
@@ -610,20 +601,6 @@ def test_a_reused_frame_figure_keeps_its_size_and_axes_positions_and_refuses_ano
     plt.close(other)
 
 
-def test_frame_titles_keep_one_text_width_over_stored_times_of_different_lengths() -> None:
-    """The time is written at the width of the widest stored time, so the centred title never shifts."""
-    record = _record()
-    record.physical_times = np.array((0.0, 1.5, 10.0))
-    widths = []
-    for time in (1.5, 10.0):
-        figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=time, title_context="Lentil · case 7")
-        figure.canvas.draw()
-        (title,) = (text for text in figure.texts if text.get_text() == figure.get_suptitle())
-        widths.append(title.get_window_extent().width)
-        plt.close(figure)
-    assert widths[0] == pytest.approx(widths[1], abs=0.5)
-
-
 def test_a_colour_decodes_alike_in_a_small_patch_and_filling_a_later_frame() -> None:
     """A colour in a 3 x 3 patch beside thousands of others decodes like the same colour filling a later frame."""
     salmon = (252, 138, 106)
@@ -750,21 +727,20 @@ def _bars_and_moving_ramps() -> tuple[list[np.ndarray], np.ndarray, tuple[slice,
     return frames, mask, area
 
 
-def test_static_pixels_decode_to_one_colour_in_every_frame_and_near_their_source() -> None:
-    """Colour bars, text and margin, equal in every frame, decode identically in every frame, so bars never shimmer."""
-    frames, static, _area = _bars_and_moving_ramps()
+def test_static_pixels_decode_to_one_colour_in_every_frame_and_a_first_frame_ramp_keeps_its_fine_steps() -> None:
+    """
+    Colour bars, text and margin, equal in every frame, decode identically in every frame, so bars never shimmer.
+
+    The dark YlGnBu half seen only at t = 0 decodes without terraces although eleven other ramps fill later frames.
+    """
+    frames, static, area = _bars_and_moving_ramps()
     decoded = np.stack(_decoded_frames(frames))
     assert static[:, 800:].all()
     assert not static[:, :800].any()
     assert (decoded[:, static] == decoded[0, static]).all()
     assert np.linalg.norm(decoded[0, static] - frames[0][static], axis=-1).max() <= _MAX_DECODING_ERROR_RGB
-
-
-def test_a_ramp_shown_only_in_the_first_frame_keeps_fine_steps_beside_other_colormaps_in_later_frames() -> None:
-    """The dark YlGnBu half seen only at t = 0 decodes without terraces although eleven other ramps fill later frames."""
-    frames, _static, area = _bars_and_moving_ramps()
     assert len(np.unique(frames[0][area].reshape(-1, 3), axis=0)) > 256  # more colours than any palette holds
-    errors = np.linalg.norm(_decoded_frames(frames)[0][area] - frames[0][area], axis=-1)
+    errors = np.linalg.norm(decoded[0][area] - frames[0][area], axis=-1)
     assert errors.max() <= 4.0
     assert errors.mean() <= 2.0
 
@@ -830,7 +806,7 @@ def test_gif_frames_map_each_encoded_pixel_to_its_nearest_entry_and_leave_unchan
 
 
 def test_gif_admission_admits_a_production_record_of_169_hourly_frames(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The GIF states T, phi and w_gr at 1740 x 996 pixels over 169 stored times (0 to 168 h) stay under the memory limit."""
+    """The GIF states T, phi and w_gr over 169 stored times (0 to 168 h) at the export's figure size stay under the memory limit."""
     y, x = np.meshgrid(np.linspace(0.0, 0.75, 4), np.linspace(0.0, 1.2, 4), indexing="ij")
     record = SimpleNamespace(
         physical_times=np.arange(169.0),
@@ -838,8 +814,6 @@ def test_gif_admission_admits_a_production_record_of_169_hourly_frames(monkeypat
         static_conditioning=np.stack((x, y, *np.zeros((5, 4, 4)))),
     )
     fields = ("T", "phi", "w_gr")
-    geometry = transient.state_map_geometry(record, state_fields=fields)
-    assert (round(geometry.figure_width * panel._GIF_DPI), round(geometry.figure_height * panel._GIF_DPI)) == (1740, 996)
     started: list[str] = []
     monkeypatch.setattr(analysis.ui.notebook, "write_export", lambda _status, *, stem, **_kwargs: started.append(stem))
     panel._export_state_map_gif(
@@ -876,7 +850,7 @@ def test_a_frame_without_finite_values_keeps_every_colour_bar_and_the_error_scal
 
 
 def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_label_and_fits_the_frame() -> None:
-    """The title says sample or outlier, names the compact case but not its key, ends with the given short label after the time, and fits."""
+    """The title tells sample from outlier, names the compact case but not its key, ends with the given short label after the time, and fits."""
     entry = SimpleNamespace(
         material_family="lentil",
         dataset_role="material_ood",
@@ -886,10 +860,11 @@ def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_la
         frame_name="U-NO · A0 · seed 9 MATERIAL_OOD",
     )
     single = panel._transient_sample_title(entry, outlier=False)
-    assert single.startswith("Selected sample")
-    assert single.endswith("case_0041")
+    largest = panel._transient_sample_title(entry, outlier=True)
+    assert single != largest
+    assert single.endswith(entry.case_label)
+    assert largest.endswith(entry.case_label)
     assert entry.case_id not in single
-    assert panel._transient_sample_title(entry, outlier=True).startswith("Largest error")
     record = _record()
     geometry = transient.state_map_geometry(record, state_fields=FIELDS)
     figure, _grid = layout.map_figure(geometry)

@@ -3,15 +3,18 @@
 Responsibilities:
   - Check the shared scaling class and persisted format and the refusal of old payloads
   - Check the steady nondimensionalization by the mean inlet pressure: fit, encoding, round trip, equivariance and refusals
+  - Check the transient boundary encoding statistics and the refusal of a transient state without its fit policy
 
 Design principles:
   - Fixtures are tiny test-owned grids with known statistics
 
 This module does NOT:
-  - Test the transient case-ordered fit, which the transient foundation tests own, or the scaling cache
+  - Test the transient stored-case fit, which the transient foundation tests own, or the scaling cache
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import pytest
 import torch
@@ -137,6 +140,36 @@ def test_a_steady_state_without_the_inlet_pressure_reference_is_refused() -> Non
     del state["preprocessing"]["state_reference"]
     del state["groups"]["physical_state"]
     with pytest.raises(ValueError, match="must name the state reference 'mean_inlet_pressure'"):
+        datasets.preprocessing.normalization.TrainScaling.from_state_dict(state)
+
+
+def test_transient_boundary_encoding_gives_step_means_the_statistics_of_their_endpoints() -> None:
+    """Inlet and ambient temperatures, step mean included, take the T state mean and scale; humidity ratios the fitted omega ones."""
+    normalization = datasets.preprocessing.normalization
+    base = transient_scaling(spatial_view(_SHAPE))
+    state = base.group("state")
+    groups = {
+        **base.groups,
+        "state": normalization.ChannelStatistics(
+            names=state.names, mean=torch.tensor([290.0 if name == "T" else 0.5 for name in state.names]), std=torch.full((len(state.names),), 2.0)
+        ),
+        "omega_boundary": normalization.ChannelStatistics(names=("omega_in_bc",), mean=torch.tensor([0.015]), std=torch.tensor([0.004])),
+    }
+    scaling = dataclasses.replace(base, groups=groups)
+    names = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
+    raw = torch.tensor([[300.0, 302.0, 0.01, 0.03, 295.0, 301.0, 0.02]])
+    encoded = scaling.encode_boundary(raw)
+    temperature = [names.index(name) for name in ("T_in_bc_t_n", "T_in_bc_t_n_plus_1", "T_amb", "T_in_bc_step_mean")]
+    humidity = [names.index(name) for name in ("omega_in_bc_t_n", "omega_in_bc_t_n_plus_1", "omega_in_bc_step_mean")]
+    torch.testing.assert_close(encoded[:, temperature], (raw[:, temperature] - 290.0) / 2.0)
+    torch.testing.assert_close(encoded[:, humidity], (raw[:, humidity] - 0.015) / 0.004)
+
+
+def test_a_transient_state_without_the_fit_policy_is_refused() -> None:
+    """A transient scaling fitted before the stored-case fit policy (no fit_policy) is not read."""
+    state = transient_scaling(spatial_view(_SHAPE)).state_dict()
+    del state["preprocessing"]["fit_policy"]
+    with pytest.raises(ValueError, match="must name the fit policy"):
         datasets.preprocessing.normalization.TrainScaling.from_state_dict(state)
 
 

@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Check completion denominators, omissions, case details, and censoring classification
+  - Check that completion records enter only through the validator Evaluation uses
   - Check the spatial map scale semantic a field gets (diverging only for a quantity signed by meaning)
 
 Design principles:
@@ -22,16 +23,18 @@ import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from src import domain
+from src.analysis.eda import eda_tables
 from src.analysis.eda import eda_transient as transient
 from src.analysis.eda.plots import eda_plot_transient as plots
 from src.datasets.contracts import dataset_contracts_transient as contract
 
 
 def _case_row(*, reached: bool, position: int) -> dict[str, object]:
-    """Return one minimal valid transient semantic row."""
+    """Return one minimal valid transient semantic row; a reached case crosses 0.05 at 23.75 h and stops at 24 h."""
     state_names = tuple(field.name for field in contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
     states = {name: np.full((2, 2, 2), position + index + 1.0, dtype=np.float32) for index, name in enumerate(state_names)}
     final_wet_fraction = 0.04 if reached else min(0.98, 0.70 + 0.02 * position)
+    stop = 24.0 if reached else 168.0
     return {
         "state_trajectories": states,
         "static_fields": {
@@ -42,6 +45,7 @@ def _case_row(*, reached: bool, position: int) -> dict[str, object]:
         "scalar_conditioning": {},
         "time": {
             "regular_state_hours": np.asarray((0.0, 168.0)),
+            "stored_interval_hours": 168.0,
             "valid_state_mask": np.asarray((True, True)),
             "trajectory_length": 2,
             "configured_horizon_hours": 168.0,
@@ -56,10 +60,14 @@ def _case_row(*, reached: bool, position: int) -> dict[str, object]:
         "completion": {
             "target_reached": reached,
             "right_censored": not reached,
-            "physical_duration_hours": 24.0 if reached else 168.0,
-            "time_to_target_hours": 24.0 if reached else None,
+            "physical_duration_hours": stop,
+            "time_to_target_hours": 23.75 if reached else None,
+            "stop_offset_hours": 0.25 if reached else None,
+            "wet_fraction_series": {"time_hours": np.asarray((0.0, stop)), "f_wet_dm": np.asarray((1.0, final_wet_fraction))},
             "final_wet_fraction": final_wet_fraction,
             "target_wet_fraction_limit": 0.05,
+            "physical_duration_availability": "available",
+            "target_wet_fraction_limit_availability": "available",
             "final_bulk_moisture_wb": 0.10 if reached else 0.28,
             "target_moisture_wb": 0.12,
         },
@@ -83,8 +91,8 @@ def _frame(
     failed: int = 0,
     incomplete: int = 0,
     exclusions: dict[str, int] | None = None,
-) -> pd.DataFrame:
-    """Build one small validated frame with explicit discovery accounting."""
+) -> eda_tables.EDATable:
+    """Build one small validated table with explicit discovery accounting."""
     rows = [_case_row(reached=reached, position=position) for position, reached in enumerate(outcomes)]
     columns = (
         "state_trajectories",
@@ -106,18 +114,19 @@ def _frame(
         ),
     )
     task = domain.tasks.registry.get_task("transient_drying")
-    frame.attrs.update(
-        {
-            "task_id": task.id,
-            "task_contract_digest": task.contract_digest,
-            "total_discovered_case_count": len(rows) if total is None else total,
-            "failed_case_count": failed,
-            "incomplete_case_count": incomplete,
-            "exclusion_reasons": dict(exclusions or {}),
-            "case_accounting_scope": "test_owned_discovery",
-        }
+    metadata = eda_tables.EDAMetadata(
+        task_id=task.id,
+        task_contract_digest=task.contract_digest,
+        field_names=(),
+        field_units={},
+        field_representations={},
+        total_discovered_case_count=len(rows) if total is None else total,
+        failed_case_count=failed,
+        incomplete_case_count=incomplete,
+        exclusion_reasons=dict(exclusions or {}),
+        case_accounting_scope="test_owned_discovery",
     )
-    return frame
+    return eda_tables.EDATable(frame, metadata)
 
 
 @pytest.mark.parametrize(
@@ -179,7 +188,7 @@ def test_invalid_completion_evidence_is_omitted_from_the_denominator(
 ) -> None:
     """Keep malformed timing and fraction evidence out of scientific outcomes."""
     frame = _frame((True,))
-    completion = frame.loc["case_0001", "completion"]
+    completion = frame.rows.loc["case_0001", "completion"]
     assert isinstance(completion, dict)
     completion[field] = invalid_value
 
@@ -191,12 +200,35 @@ def test_invalid_completion_evidence_is_omitted_from_the_denominator(
     assert omission["omission_reasons"] == {"invalid_completion_evidence": 1}
 
 
+@pytest.mark.parametrize(
+    ("dropped", "changes"),
+    [
+        pytest.param(("stop_offset_hours", "wet_fraction_series"), {"time_to_target_hours": 24.0}, id="legacy-stop-time-record"),
+        pytest.param((), {"time_to_target_hours": 22.75, "stop_offset_hours": 1.25}, id="time-off-its-own-series"),
+    ],
+)
+def test_completion_records_are_admitted_only_through_the_evaluation_validator(dropped: tuple[str, ...], changes: dict[str, float]) -> None:
+    """A record without the stored series and stop offset, or whose time to target misses its own crossing, is omitted."""
+    frame = _frame((True,))
+    completion = frame.rows.loc["case_0001", "completion"]
+    assert isinstance(completion, dict)
+    for name in dropped:
+        del completion[name]
+    completion.update(changes)
+
+    analysis = transient.completion_target_analysis({"Lentil · Natural": frame})
+    assert analysis.outcomes["eligible_case_count"].eq(0).all()
+    assert analysis.omissions.iloc[0]["omission_reasons"] == {"invalid_completion_evidence": 1}
+
+
 def test_machine_roundoff_at_the_fraction_boundary_remains_eligible() -> None:
     """Keep canonical one-ULP fraction roundoff without admitting real overflow."""
     frame = _frame((False,))
-    completion = frame.loc["case_0001", "completion"]
+    completion = frame.rows.loc["case_0001", "completion"]
     assert isinstance(completion, dict)
-    completion["final_wet_fraction"] = 1.0 + math.ulp(1.0)
+    roundoff = 1.0 + math.ulp(1.0)
+    completion["final_wet_fraction"] = roundoff
+    completion["wet_fraction_series"] = {"time_hours": np.asarray((0.0, 168.0)), "f_wet_dm": np.asarray((1.0, roundoff))}
 
     analysis = transient.completion_target_analysis({"Lentil · Natural": frame})
     assert analysis.outcomes["eligible_case_count"].eq(1).all()
@@ -284,12 +316,15 @@ def test_batches_of_one_material_share_a_color_and_differ_in_line_style_with_one
 def test_right_censored_case_is_classified_and_plotted() -> None:
     """Classify a horizon stop without target attainment and still build the figure."""
     frame = _frame((False,))
-    time = frame.loc["case_0001", "time"]
-    completion = frame.loc["case_0001", "completion"]
+    time = frame.rows.loc["case_0001", "time"]
+    completion = frame.rows.loc["case_0001", "completion"]
     assert isinstance(time, dict)
     assert isinstance(completion, dict)
     time["regular_state_hours"] = np.asarray((0.0, 85.0))
+    time["stored_interval_hours"] = 85.0
     completion["physical_duration_hours"] = 85.0
+    completion["final_wet_fraction"] = 0.7
+    completion["wet_fraction_series"] = {"time_hours": np.asarray((0.0, 85.0)), "f_wet_dm": np.asarray((1.0, 0.7))}
 
     analysis = transient.completion_target_analysis({"Drying · Lentil · ID": frame})
     figure = plots.plot_completion_target_analysis(

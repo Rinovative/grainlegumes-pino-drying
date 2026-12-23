@@ -10,7 +10,8 @@ Design principles:
   - The checkpoint link fails closed: a filesystem that cannot link publishes no snapshot instead of a second copy
   - Checkpoints are only ever replaced by rename, so a later best checkpoint of the source never changes the linked snapshot bytes
   - Existing snapshots are accepted only when byte-identical and valid
-  - Compatibility separates scientific state from comparison execution policy
+  - Compatibility separates scientific state from comparison execution policy; it binds the trained model steps
+    ``data.time_steps_h``, so A0, B and A1 train on the same steps
   - The source A0's device is recorded, never required of B or A1: budgets count supervised transitions, not seconds
 
 This module does NOT:
@@ -68,7 +69,7 @@ def device_evidence(device: Mapping[str, Any]) -> dict[str, str | None]:
 
 def compatibility_payload(config: Mapping[str, Any]) -> dict[str, Any]:
     """Extract transient scientific compatibility while excluding comparison policy."""
-    required = {"task", "task_contract", "input_profile", "temporal", "model", "loss", "optimizer", "scheduler", "run", "data", "training"}
+    required = {"task", "task_contract", "model_inputs", "temporal", "model", "loss", "optimizer", "scheduler", "run", "data", "training"}
     missing = required.difference(config)
     if missing:
         msg = f"Transient handoff config lacks compatibility roots {sorted(missing)}."
@@ -79,10 +80,13 @@ def compatibility_payload(config: Mapping[str, Any]) -> dict[str, Any]:
     if not all(isinstance(item, Mapping) for item in (run, training, data)):
         msg = "Transient handoff config run, data, and training must be mappings."
         raise TypeError(msg)
+    if "time_steps_h" not in data:
+        msg = "Transient handoff config lacks data.time_steps_h, which A0, B and A1 must share."
+        raise ValueError(msg)
     return {
         "task": copy.deepcopy(config["task"]),
         "task_contract": copy.deepcopy(config["task_contract"]),
-        "input_profile": copy.deepcopy(config["input_profile"]),
+        "model_inputs": copy.deepcopy(config["model_inputs"]),
         "temporal": {key: copy.deepcopy(value) for key, value in config["temporal"].items() if key != "sampling"},
         "model": copy.deepcopy(config["model"]),
         "loss": copy.deepcopy(config["loss"]),
@@ -94,6 +98,7 @@ def compatibility_payload(config: Mapping[str, Any]) -> dict[str, Any]:
             "train_dataset": copy.deepcopy(data.get("train_dataset")),
             "material_ood_datasets": copy.deepcopy(data.get("material_ood_datasets")),
         },
+        "time_steps_h": copy.deepcopy(data["time_steps_h"]),
     }
 
 
@@ -108,7 +113,6 @@ def publish_stage_a_handoff(
     task_contract_digest: str,
     tensorizer_digest: str,
     model_kind: str,
-    input_profile: str,
     device: Mapping[str, Any],
     config: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -136,7 +140,6 @@ def publish_stage_a_handoff(
         "task_contract_digest": task_contract_digest,
         "tensorizer_digest": tensorizer_digest,
         "model_kind": model_kind,
-        "input_profile": input_profile,
         "checkpoint_identity": copy.deepcopy(dict(checkpoint_identity)),
         "best_epoch": best_epoch,
         "global_step": global_step,
@@ -189,7 +192,6 @@ def validate_local_teacher_handoff(
         "task_contract_digest",
         "tensorizer_digest",
         "model_kind",
-        "input_profile",
         "checkpoint_identity",
         "best_epoch",
         "global_step",
@@ -254,7 +256,6 @@ def validate_stage_a_handoff(
         "task_contract_digest",
         "tensorizer_digest",
         "model_kind",
-        "input_profile",
         "checkpoint_identity",
         "best_epoch",
         "global_step",

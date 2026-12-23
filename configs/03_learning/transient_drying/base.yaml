@@ -3,16 +3,18 @@
 
 training:
   mode: matched_a1_b  # A0 -> {B, A1}: B self-feeds rollouts, A1 stays teacher-forced; both start from A0's selected checkpoint. Every stage validates at each 1/20 of its budget; ID test and OOD are never evaluated in training, only by the separate artifact step.
-  units_per_update: 16  # k, units per optimizer update in every stage: FNO and UNO one transition in A0 and A1 and one rollout window in B; the RNO one whole trajectory (its configs set 4). Every Train case counts equally per epoch.
+  units_per_update: 16  # k, units per optimizer update in every stage: FNO and UNO one transition in A0 and A1 and one rollout window in B; the RNO and U-RNO one whole trajectory (their configs set 4). Every Train case counts equally per epoch.
+  weight_average: null  # Decay in (0, 1) of an exponential average of the weights in every stage, validated beside the current ones at every point; the better of the two becomes the best checkpoint. null keeps none.
   # Each experiment states training.a0/b/a1.memory_batch, the units computed at once per stage (no default here).
   a0:
-    budget_epochs: 100  # K, one value for every architecture: A0 trains K passes over the full Train set in seen units, B K x N supervised transitions (N the full Train set's transitions); the best validation checkpoint is handed to B and A1, and an A0 study trains a fraction of it. --epochs overrides it and names another run (seed-N__ep-E__k-k__sch-S).
+    budget_epochs: 100  # K, one value for every architecture: A0 trains K passes over the full Train set in seen units, B K x N supervised transitions (N the full Train set's transitions over every model step); the best validation checkpoint is handed to B and A1, and an A0 study trains a fraction of it. --epochs overrides it and names another run (seed-N__ep-E__k-k__sch-S).
+    start_state_noise: 0  # Strength of smooth random fields added to the start states A0 is fed, in Train standard deviations of each channel's one-step increment; the target stays the true next state. 0 adds none; B and A1 never perturb.
   b:
-    lr_scale: 1.0  # B restarts its own schedule at lr_scale times A0's start rate and keeps only A0's Adam moments and step counters. B stops after the group that crosses K x N supervised transitions; there is no epoch cap.
+    lr_scale: 1.0  # B restarts its own schedule at lr_scale times A0's start rate and inherits A0's checkpoint state (model, loss, Adam moments and step counters, random-number state; docs/08) but never its scheduler, budget or adapter state. B stops after the group that crosses K x N supervised transitions; there is no epoch cap.
     sampling:
-      rollout_length: 32  # Number of consecutive transitions in each sampled rollout window; a shorter case forms one window over its whole trajectory.
+      rollout_length_h: 32  # Hours of each sampled rollout window (32 model calls at a 1 h step); a shorter chain forms one window over its whole length.
     curriculum:
-      lengths: [2, 4, 8, 16, 32]  # Self-fed rollout lengths of this stage's curriculum, drawn per window and capped at a shorter window; they must fit the sampling rollout length.
+      lengths_h: [2, 4, 8, 16, 32]  # Self-fed rollout horizons in hours, drawn per window and capped at a shorter window; they must fit rollout_length_h and be whole multiples of every model step.
       milestone_fractions: [0.0, 0.2, 0.4, 0.6, 0.8]  # Fractions of the stage budget at which curriculum lengths advance.
   a1:  # Teacher-forced continuation with A0's sampling, from the same A0 checkpoint for exactly B's committed supervised transitions (B's receipt), on B's GPU type.
     lr_scale: 1.0  # A1 restarts its own schedule at lr_scale times A0's start rate; keep equal to B's unless a sweep selected otherwise.
@@ -21,7 +23,9 @@ data:
   train_dataset: null  # Exact built Dataset ID; null needs --train-dataset.
   train_subset: null  # null trains on every Train case; a power of two N trains on the first N Train cases per ID material (learning curve).
   evaluation_batch_size: 2  # Whole trajectories per evaluation batch; memory only, metrics accumulate over the whole role.
+  time_steps_h: [1.0]  # Model steps in hours the run trains on (one value, or several for multi-step training); each must be a whole multiple of the Dataset's stored interval, and every duration in hours a whole multiple of each step.
   spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 only for the stride comparison, and a stride that does not tile the grid is refused.
+  mirror: true  # Reflect each drawn Train unit left to right with probability one half (u changes sign), a window or trajectory as one, exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
   num_workers: 0  # Main-process loading; the loader benchmark measured 905 items/s with 0 workers against 33-37 with 2-4.
   persistent_workers: false  # No worker processes exist to keep alive.
@@ -45,11 +49,15 @@ evaluation:
     id: normalized_drying_group_macro_rmse  # Metric that compares trials and checkpoints and is the study objective.
 
 model:
+  nonnegative_water: false  # true sets negative w_surf and w_int to zero wherever a next state is formed: loss, self-fed training, validation, rollout and inference.
   params:
     positional_embedding: null  # No positional embedding: x and y are explicit input channels, and an embedding grid would give one physical point different coordinates at different strides.
     domain_padding: 0.1  # Symmetric zero padding of 10 % per side of the lifted field; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
 
-input_profile: canonical_physics_complete  # Transient input/state profile expected by the dataset and model.
+model_inputs:  # Which fields the network sees; the Dataset, the physics loss and the artifacts are the same for every choice.
+  pressure: true  # Whether the static pressure p is an input channel.
+  equilibrium_distance: false  # Whether w_surf - w_eq of the current state is an additional input channel; a self-fed rollout recomputes it from its own state.
+  kinetics: drawn  # drawn feeds the scalars r_surf_0 and r_int_surf, rates instead the two rates of the equations, f_surf r_surf_0 and (1 - f_surf) r_int_surf r_surf_0; f_surf is always an input.
 
 temporal:
   temporal_conditioning:

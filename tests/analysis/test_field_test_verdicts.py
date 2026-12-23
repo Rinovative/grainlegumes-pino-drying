@@ -1,12 +1,16 @@
 """Protect the field-test verdict contract from frozen tolerances to the published verdict files.
 
 Responsibilities:
-  - Freeze the tolerance table once and refuse a changed table, a table of another stage, or a linked analysis folder
+  - Freeze the tolerance table once and refuse a changed table, a table of another stage, a transient table without its
+    model step, or a linked analysis folder
   - Exclude and count physically invalid validation rollouts in the yardstick, record each run by its admitted identity
-    and refuse a run named twice
-  - Decide remove, keep, unresolved and merge from synthetic sealed members, including pairing validity, reproduced
-    failures, the replicate envelope at each comparison's own hours and window end, coupled-stream base counts, per-base
-    merge clearance, the joint removal test and duration censoring
+    and the runs' single model step, and refuse a run named twice or runs at different steps
+  - Decide remove, keep and unresolved from synthetic sealed members, including pairing validity, reproduced failures, the
+    replicate envelope at each comparison's own hours and window end, coupled-stream base counts, the joint removal test
+    and duration censoring
+  - Measure transient Sources finer than the table's model step on its grid, refuse a Source whose stored interval does
+    not divide the step or whose selected times drift off its grid, measure a Source of one regular state with its
+    completion, and name the endpoints of clocks that drift within tolerance as the table names them
   - Validate ``verdicts.json`` with its persisted measurements and read stage A's removals as stage B would
 
 Design principles:
@@ -27,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from PIL import Image as PilImage
 from support import field_test_fixtures as fixtures
 
 from src import common, generation
@@ -37,6 +42,12 @@ if TYPE_CHECKING:
 
 STEADY = "steady_flow"
 TRANSIENT = "transient_drying"
+
+
+@pytest.fixture
+def skip_figure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Publish no ``verdicts.png``: a verdict rule is no contract of the picture, which one test publishes and decodes."""
+    monkeypatch.setattr(field_tests.verdicts, "_write_figure", lambda _path, _rows: None)
 
 
 def _challenge(row: str, base: int, scale: float, task: str = STEADY, **extra: Any) -> dict[str, Any]:
@@ -55,6 +66,7 @@ def _build(storage: Path, task: str = STEADY) -> dict[str, Any]:
     return field_tests.verdicts.build_verdicts(task, fixtures.TEST_ID, storage_root=storage)
 
 
+@pytest.mark.usefixtures("skip_figure")
 def test_tolerance_freeze_is_write_once_and_verdicts_refuse_a_changed_table(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
     test_dir = fixtures.make_field_test(storage, task=STEADY, stage="A", bases=[("lentil", 1)], challenges=[_challenge("row.small", 0, 0.1)])
@@ -141,6 +153,29 @@ def test_the_yardstick_records_each_run_by_its_admitted_identity_and_refuses_a_r
         field_tests.tolerances.build_tolerance_table(STEADY, [*pairs, *alias])
 
 
+def test_the_yardstick_records_the_model_step_of_its_runs_and_refuses_mixed_steps() -> None:
+    table = field_tests.tolerances.build_tolerance_table(TRANSIENT, fixtures.validation_pairs(TRANSIENT))
+
+    assert table["time_step_h"] == 1.0
+    assert "time_step_h" not in field_tests.tolerances.build_tolerance_table(STEADY, fixtures.validation_pairs(STEADY))
+    coarse = [dataclasses.replace(pair, time_step_h=2.0) for pair in fixtures.validation_pairs(TRANSIENT, run="coarse-run")]
+    with pytest.raises(ValueError, match=r"coarse-run at 2\.0 h, 03_experiments/demo-run at 1\.0 h"):
+        field_tests.tolerances.build_tolerance_table(TRANSIENT, [*fixtures.validation_pairs(TRANSIENT), *coarse])
+
+
+def test_a_transient_table_without_its_model_step_is_refused_on_load(tmp_path: Path) -> None:
+    table = field_tests.tolerances.build_tolerance_table(TRANSIENT, fixtures.validation_pairs(TRANSIENT))
+    field_tests.tolerances.freeze_tolerances(tmp_path / "with_step.json", table)
+    # The same table without its step, under a valid self digest: only the missing step refuses it.
+    stepless = {key: value for key, value in table.items() if key not in {"time_step_h", "table_sha256"}}
+    stepless["table_sha256"] = common.serialization.canonical_json_sha256(stepless)
+    field_tests.tolerances.freeze_tolerances(tmp_path / "stepless.json", stepless)
+
+    assert field_tests.tolerances.load_frozen_tolerances(tmp_path / "with_step.json").time_step_h == 1.0
+    with pytest.raises(ValueError, match="lacks its model step"):
+        field_tests.tolerances.load_frozen_tolerances(tmp_path / "stepless.json")
+
+
 def test_steady_rules_pairing_failures_coupled_rows_and_stage_b_reading(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
     bases = [("lentil", 1), ("lentil", 2), ("chickpea", 3), ("chickpea", 4)]
@@ -188,7 +223,9 @@ def test_steady_rules_pairing_failures_coupled_rows_and_stage_b_reading(tmp_path
     assert rows["pressure_bc.profile_amp"]["verdict"] == "remove"
     assert any("provisional" in note for note in rows["pressure_bc.profile_amp"]["notes"])
     assert (test_dir / "analysis" / "verdicts.md").is_file()
-    assert (test_dir / "analysis" / "verdicts.png").stat().st_size > 0
+    with PilImage.open(test_dir / "analysis" / "verdicts.png") as figure:
+        assert figure.format == "PNG"
+        figure.load()
 
     published = field_tests.verdicts.load_verdicts(STEADY, fixtures.TEST_ID, storage_root=storage)
     assert set(published) >= {"schema_kind", "schema_version", "test_id", "roster_sha256", "tolerances_sha256", "rows"}
@@ -204,6 +241,7 @@ def test_steady_rules_pairing_failures_coupled_rows_and_stage_b_reading(tmp_path
     assert [item["problem"] for item in published["replicates"]] == [None] * len(bases)
 
 
+@pytest.mark.usefixtures("skip_figure")
 def test_a_replicate_difference_at_the_margin_blocks_removal_at_its_base(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
     test_dir = fixtures.make_field_test(
@@ -226,6 +264,7 @@ def test_a_replicate_difference_at_the_margin_blocks_removal_at_its_base(tmp_pat
     assert replicates["lentil/sobol/2"]["steady/p/patch_interior"][1] == 0.0
 
 
+@pytest.mark.usefixtures("skip_figure")
 def test_a_transient_replicate_beyond_the_base_window_carries_the_largest_ratio_of_its_quantity(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
 
@@ -258,11 +297,117 @@ def test_a_transient_replicate_beyond_the_base_window_carries_the_largest_ratio_
     assert "replicate envelope carried from the base window (max ratio 0.8): c1-1" in rows["row.other"]["notes"]
     # Hours 3 and 4 carry the base's state ratios (0.2 at most); only the window end 4 carries the blocking increment.
     blocked = next(note for note in rows["row.other"]["notes"] if note.startswith("replicate difference at lentil/sobol/2"))
-    assert "8 endpoints (transient/T/increment_peak@h=4, transient/T/increment_rms@h=4" in blocked
+    assert "8 endpoints (transient/T/increment_peak_over_1h@h=4, transient/T/increment_rms_over_1h@h=4" in blocked
     replicates = {item["base"]: item["endpoints"] for item in payload["replicates"]}
-    assert {f"transient/T/increment_peak@h={hour}" for hour in (1, 2)} <= set(replicates["lentil/sobol/1"])
+    assert {f"transient/T/increment_peak_over_1h@h={hour}" for hour in (1, 2)} <= set(replicates["lentil/sobol/1"])
 
 
+@pytest.mark.usefixtures("skip_figure")
+def test_sources_finer_than_the_model_step_are_measured_on_the_grid_of_the_table(tmp_path: Path) -> None:
+    def field_test(storage: Path, interval_h: float) -> None:
+        """Write a field test whose members are all stored every ``interval_h`` and freeze the 1 h table of the fixture runs."""
+        stored = {"interval_h": interval_h}
+        test_dir = fixtures.make_field_test(
+            storage,
+            task=TRANSIENT,
+            stage="A",
+            bases=[("lentil", 1)],
+            base_completion={0: stored},
+            challenges=[_challenge("row.small", 0, 0.1, TRANSIENT, completion=stored)],
+        )
+        fixtures.freeze(test_dir, TRANSIENT)
+
+    field_test(tmp_path / "quarter", 0.25)
+    payload = _build(tmp_path / "quarter", TRANSIENT)
+
+    assert _rows(payload)["row.small"]["verdict"] == "remove"
+    measured, replicate = payload["comparisons"][0]["measured"], payload["replicates"][0]["endpoints"]
+    # The comparison and the replicate are measured on the whole hours and 1 h windows the table holds; none is blocked.
+    for names in (measured, replicate):
+        assert {field_tests.endpoints.split_hour(name)[1] for name in names} == {None, 1.0, 2.0, 3.0, 4.0}
+        assert "transient/T/increment_peak_over_1h@h=4" in names
+        assert not any("_over_0.25h" in name for name in names)
+    assert all(ratio is not None for _value, ratio in replicate.values())
+    # A Source whose stored interval does not divide the model step is refused, never measured.
+    field_test(tmp_path / "awkward", 0.4)
+    with pytest.raises(ValueError, match=r"not a whole multiple of the stored interval 0\.4 h"):
+        _build(tmp_path / "awkward", TRANSIENT)
+    # A clock whose stride is whole within tolerance but whose selected times drift off the step's grid is refused, never measured short.
+    field_test(tmp_path / "drift", 0.2500001)
+    with pytest.raises(ValueError, match=r"stored every 0\.2500001 h cannot be measured on the 1 h grid"):
+        _build(tmp_path / "drift", TRANSIENT)
+
+
+@pytest.mark.usefixtures("skip_figure")
+def test_clocks_that_drift_within_tolerance_name_their_endpoints_on_the_step_grid_of_the_table(tmp_path: Path) -> None:
+    """
+    A table frozen at a one-minute step judges Sources on other minutes within the admitted drift, and finds every tolerance.
+
+    After t = 0 the validation clocks run 9e-8 h late and the field test's 2e-8 h early: read as stored, their first minute
+    would name «0.0166668» and «0.0166666», while on the step grid the table and the verdict both name k minutes.
+    """
+    minute = 1.0 / 60.0
+    exact = np.arange(fixtures.HOURS.size) * minute
+
+    def drifted(shift_h: float) -> np.ndarray:
+        return exact + np.r_[0.0, np.full(exact.size - 1, shift_h)]
+
+    storage = tmp_path / "storage"
+    stored = {"times": drifted(-2.0e-8), "interval_h": minute}
+    test_dir = fixtures.make_field_test(
+        storage,
+        task=TRANSIENT,
+        stage="A",
+        bases=[("lentil", 1)],
+        base_completion={0: stored},
+        challenges=[_challenge("row.small", 0, 0.1, TRANSIENT, completion=stored)],
+    )
+    late = drifted(9.0e-8)
+    pairs = [
+        dataclasses.replace(
+            pair,
+            reference=dataclasses.replace(pair.reference, times=late, interval_h=minute),
+            prediction=dataclasses.replace(pair.prediction, times=late, interval_h=minute),
+            time_step_h=minute,
+        )
+        for pair in fixtures.validation_pairs(TRANSIENT)
+    ]
+    table = field_tests.tolerances.build_tolerance_table(TRANSIENT, pairs)
+    field_tests.tolerances.freeze_tolerances(test_dir / "analysis" / "tolerances.json", table)
+
+    payload = _build(storage, TRANSIENT)
+
+    measured = payload["comparisons"][0]["measured"]
+    assert "transient/T/increment_peak_over_0.0166667h@h=0.0666667" in measured
+    assert set(measured) <= set(table["entries"])
+    assert set(payload["replicates"][0]["endpoints"]) <= set(table["entries"])
+    assert _rows(payload)["row.small"]["verdict"] == "remove"
+
+
+@pytest.mark.usefixtures("skip_figure")
+def test_a_source_that_stops_within_its_first_stored_interval_is_measured_with_its_completion(tmp_path: Path) -> None:
+    """A 0.25 h Source that stops exactly at 0.1 h stores only t = 0; its declared interval admits it, so it is measured, not refused."""
+
+    def stopped(seed: int) -> dict[str, Any]:
+        case = fixtures.case_kwargs(TRANSIENT, seed, interval_h=0.25, t_final=0.1)
+        return {**case, "times": case["times"][:1], "states": case["states"][:1]}
+
+    storage = tmp_path / "storage"
+    challenge = {"row": "row.early_stop", "level": "high", "base": 0, "case": stopped(0)}
+    test_dir = fixtures.make_field_test(
+        storage, task=TRANSIENT, stage="A", bases=[("lentil", 1)], challenges=[challenge], published_cases={0: stopped(0)}
+    )
+    fixtures.freeze(test_dir, TRANSIENT)
+
+    payload = _build(storage, TRANSIENT)
+
+    # The duration is measured, while hour 0 alone is common, so no window forms: the hourly reference reaches the target
+    # at 3.5 h, the early stop at 0.0875 h (f_wet_dm falls from 0.26 at 0 h to 0.02 at its stop 0.1 h).
+    assert payload["comparisons"][0]["measured"][field_tests.endpoints.DURATION][0] == pytest.approx(3.4125)
+    assert payload["replicates"][0]["problem"] is None  # the one-state base is measured against its gate too
+
+
+@pytest.mark.usefixtures("skip_figure")
 def test_cross_cpu_pairs_stay_valid_and_record_their_cpu_models(tmp_path: Path) -> None:
     storage = tmp_path / "storage"
     test_dir = fixtures.make_field_test(
@@ -276,19 +421,7 @@ def test_cross_cpu_pairs_stay_valid_and_record_their_cpu_models(tmp_path: Path) 
     assert "cpu models (evidence only): fixture, other" in row["notes"]
 
 
-@pytest.mark.parametrize(("layout", "expected"), [(((0, 1), (0, 2), (1, 1), (1, 2)), "merge"), (((0, 1), (0, 2), (0, 3), (1, 1)), "unresolved")])
-def test_stage_b_merges_need_two_clearing_displacements_at_every_base(tmp_path: Path, layout: tuple[tuple[int, int], ...], expected: str) -> None:
-    storage = tmp_path / "storage"
-    # The producer's format: the reference's intervention with exactly the two merge parameters moved.
-    displacements = [
-        {**_challenge("merge:a+b", base, 0.1), "level": "merge", "intervention": {"fixture.nominal": 0.0, "a": shift, "b": -shift}}
-        for base, shift in layout
-    ]
-    fixtures.make_field_test(storage, task=STEADY, stage="B", bases=[("kidney_bean", 7), ("kidney_bean", 8)], challenges=displacements)
-
-    assert _rows(_build(storage))["merge:a+b"]["verdict"] == expected
-
-
+@pytest.mark.usefixtures("skip_figure")
 @pytest.mark.parametrize(("joint_scale", "cleared", "verdict"), [(0.1, True, "remove"), (3.0, False, "unresolved")])
 def test_the_joint_test_gates_every_stage_b_removal_against_stage_a_table(tmp_path: Path, joint_scale: float, cleared: bool, verdict: str) -> None:
     storage = tmp_path / "storage"
@@ -322,25 +455,32 @@ def test_the_joint_test_gates_every_stage_b_removal_against_stage_a_table(tmp_pa
         _build(storage)
 
 
+@pytest.mark.usefixtures("skip_figure")
 def test_transient_duration_censoring_rules(tmp_path: Path) -> None:
+    """Every reference reaches the target at its D1 time 3.5 h; a censored challenge bounds the duration by its own stop."""
     storage = tmp_path / "storage"
-    censored = {"wet_final": 0.2, "t_final": 4.0}
+    censored = {"wet_final": 0.2}  # f_wet_dm never falls to 0.05, so the case is censored at its stop, the last stored hour
     test_dir = fixtures.make_field_test(
         storage,
         task=TRANSIENT,
         stage="A",
         bases=[("lentil", 1), ("chickpea", 2)],
-        base_completion={1: {"horizon": 4.0, "t_final": 3.5}},
+        base_completion={1: {"horizon": 4.0}},
         challenges=[
-            _challenge("dur.both", 0, 0.1, TRANSIENT, completion={"t_final": 3.9}),
-            _challenge("dur.censored_far", 0, 0.1, TRANSIENT, completion=censored),
+            # 0.08 at 3 h and 0.04 at 4 h cross 0.05 at 3.75 h, 0.25 h after the reference.
+            _challenge("dur.both", 0, 0.1, TRANSIENT, completion={"wet_fractions": np.array([0.26, 0.2, 0.14, 0.08, 0.04])}),
+            # Stored up to its horizon 10 h: the target time is at least 10 - 3.5 = 6.5 h after the reference's.
+            _challenge("dur.censored_far", 0, 0.1, TRANSIENT, completion={**censored, "times": np.arange(11.0)}),
             _challenge("dur.censored_near", 1, 0.1, TRANSIENT, completion={**censored, "horizon": 4.0}),
         ],
     )
     fixtures.freeze(test_dir, TRANSIENT)
 
-    rows = _rows(_build(storage, TRANSIENT))
+    payload = _build(storage, TRANSIENT)
 
+    rows = _rows(payload)
+    durations = {item["row"]: item["measured"][field_tests.endpoints.DURATION][0] for item in payload["comparisons"]}
+    assert durations == {"dur.both": pytest.approx(0.25), "dur.censored_far": pytest.approx(6.5), "dur.censored_near": pytest.approx(0.5)}
     assert rows["dur.both"]["verdict"] == "remove"
     assert rows["dur.censored_far"]["verdict"] == "keep"
     assert rows["dur.censored_far"]["worst_at"]["endpoint"] == field_tests.endpoints.DURATION

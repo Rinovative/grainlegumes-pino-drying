@@ -1558,31 +1558,29 @@ def test_query_seat_jobs_reports_an_unrunnable_squeue(monkeypatch: pytest.Monkey
 
 
 def _sacct_row(job_id: str, name: str, state: str = "COMPLETED", *, exit_code: str = "0:0", max_rss: str = "") -> str:
-    """Return one parsable2 row in STEP_ACCOUNTING_FORMAT order."""
-    times = ["2026-10-27T10:00:00", "2026-10-27T10:00:05", "2026-10-27T10:10:00", "00:09:55"]
-    return "|".join([job_id, name, state, exit_code, *times, "hpc117", "4", "standard", max_rss])
-
-
-def test_step_accounting_format_lists_the_fields_the_step_rows_are_parsed_from() -> None:
-    """The single sacct format starts with the row identity, then carries every parsed field."""
-    assert cluster.STEP_ACCOUNTING_FORMAT.split(",") == [
-        "JobIDRaw",
-        "JobName",
-        "State",
-        "ExitCode",
-        "Submit",
-        "Start",
-        "End",
-        "Elapsed",
-        "NodeList",
-        "AllocCPUS",
-        "Partition",
-        "MaxRSS",
-    ]
+    """Return one parsable2 row whose columns are the requested ``STEP_ACCOUNTING_FORMAT`` fields, each carrying its own value."""
+    values = {
+        "JobIDRaw": job_id,
+        "JobName": name,
+        "State": state,
+        "ExitCode": exit_code,
+        "Submit": "2026-10-27T10:00:00",
+        "Start": "2026-10-27T10:00:05",
+        "End": "2026-10-27T10:10:00",
+        "Elapsed": "00:09:55",
+        "NodeList": "hpc117",
+        "AllocCPUS": "4",
+        "Partition": "standard",
+        "MaxRSS": max_rss,
+    }
+    return "|".join(values[column] for column in cluster.STEP_ACCOUNTING_FORMAT.split(","))
 
 
 def test_parse_step_accounting_keeps_only_numeric_steps_and_normalizes_states() -> None:
-    """Allocation, batch and extern rows are skipped; the step state loses its annotation and suffix."""
+    """Allocation, batch and extern rows are skipped; the step state loses its annotation and suffix.
+
+    The rows carry the requested sacct columns, so the query format and the parsed fields are checked together.
+    """
     output = "\n".join(
         [
             _sacct_row("100", "gen-seat-1", "RUNNING"),

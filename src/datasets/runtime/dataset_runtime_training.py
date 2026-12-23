@@ -146,6 +146,7 @@ def create_dataloaders(
     split_persist_callback: Callable[[Mapping[str, Any]], None] | None = None,
     startup_callback: scaling.StartupCallback | None = None,
     held_out_loaders: bool = False,
+    mirror: bool = False,
 ) -> tuple[DataLoader[Any], dict[str, DataLoader[Any] | None], normalization.TrainScaling, dict[str, Any], dict[str, Any]]:
     """
     Create steady-flow loaders from the Dataset-owned fixed case partition.
@@ -196,6 +197,9 @@ def create_dataloaders(
     held_out_loaders : bool, optional
         Also build the ``id_test``, ``material_ood`` and ``parameter_ood`` loaders; only the explicit full-data
         acceptance asks, never training or tuning. Their membership is in the split either way.
+    mirror : bool, optional
+        ``data.mirror``: the unit sampler marks half of the drawn Train cases for a left-right reflection, which the
+        training loop applies; evaluation loaders and the scaling fit never see it.
 
     Returns
     -------
@@ -307,6 +311,7 @@ def create_dataloaders(
         memory_batch=memory_batch,
         seed=loader_seed,
         full_set_units=len(fixed["train"]),
+        mirror=mirror,
     )
     train_loader = runtime_factory.make_data_loader(
         train_set,

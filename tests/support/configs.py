@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Build direct, matched transient, stage-A-only transient, steady and transient-A0 Optuna requests and write temporary YAML files
+  - Build a complete enabled transient physics-loss block
   - Derive the in-memory test-owned config source named like a request's model label and resolve requests with it
 
 Design principles:
@@ -69,15 +70,15 @@ def direct_config(
             "interior_crop": 1,
             "momentum_weight": {
                 "target": 2.0e-3,
-                "warmup": {"kind": "linear", "epochs": 2},
+                "warmup": {"kind": "linear", "budget_share": 0.5},
             },
             "continuity_weight": {
                 "target": 4.0e-3,
-                "warmup": {"kind": "linear", "epochs": 2},
+                "warmup": {"kind": "linear", "budget_share": 0.5},
             },
             "boundary_weight": {
                 "target": 3.0e-3,
-                "warmup": {"kind": "linear", "epochs": 2},
+                "warmup": {"kind": "linear", "budget_share": 0.5},
             },
         }
 
@@ -97,6 +98,7 @@ def direct_config(
             "pin_memory": True,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "mirror": False,
         },
         "model": {"kind": model_kind, "params": model_params},
         "loss": {
@@ -110,6 +112,7 @@ def direct_config(
             "budget_epochs": 3,
             "units_per_update": 2,
             "memory_batch": 2,
+            "weight_average": None,
         },
         "tracking": {
             "wandb": {
@@ -151,7 +154,7 @@ def _transient_model_params(model_kind: str) -> dict[str, Any]:
             "positional_embedding": None,
             "domain_padding": 0.1,
         }
-    if model_kind == "uno":
+    if model_kind in {"uno", "urno"}:
         return {
             "modes_x": 4,
             "modes_y": 5,
@@ -183,8 +186,10 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "mirror": False,
+            "time_steps_h": [1.0],
         },
-        "input_profile": "canonical_physics_complete",
+        "model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"},
         "temporal": temporal,
         "loss": {
             "data": {"kind": "mse", "weight": 1.0},
@@ -206,6 +211,7 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
         },
         "model": {
             "kind": model_kind,
+            "nonnegative_water": False,
             "params": _transient_model_params(model_kind),
         },
     }
@@ -213,8 +219,8 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
 
 def _teacher_forced_sampling(*, model_kind: str) -> dict[str, Any]:
     """Return the A0 sampling that A1 inherits; teacher forcing draws no rollout horizon, so neither stage has a curriculum."""
-    if model_kind == "rno":
-        return {"mode": "trajectory", "rollout_length": 4}
+    if model_kind in {"rno", "urno"}:
+        return {"mode": "trajectory", "rollout_length_h": 4.0}
     return {"mode": "one_step_transition"}
 
 
@@ -224,25 +230,42 @@ def transient_matched_config(
     seed: int = 17,
 ) -> dict[str, Any]:
     """Return a compact artificial authored matched A0 -> {B, A1} plan owned by the tests."""
-    a0 = {"budget_epochs": 4, "memory_batch": 2, "sampling": _teacher_forced_sampling(model_kind=model_kind)}
-    b_sampling: dict[str, Any] = {"mode": "rollout_window", "rollout_length": 4, "window_stride": 4, "window_offset": 0}
-    if model_kind == "rno":
-        b_sampling = {"mode": "trajectory", "rollout_length": 4}
+    a0 = {"budget_epochs": 4, "memory_batch": 2, "start_state_noise": 0.0, "sampling": _teacher_forced_sampling(model_kind=model_kind)}
+    b_sampling: dict[str, Any] = {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}
+    if model_kind in {"rno", "urno"}:
+        b_sampling = {"mode": "trajectory", "rollout_length_h": 4.0}
     b = {
         "lr_scale": 1.0,
         "memory_batch": 1,
         "sampling": b_sampling,
-        "curriculum": {"lengths": [2, 4], "milestone_fractions": [0.0, 0.5]},
+        "curriculum": {"lengths_h": [2.0, 4.0], "milestone_fractions": [0.0, 0.5]},
     }
     config = _transient_base(model_kind=model_kind, seed=seed, temporal={"temporal_conditioning": {"kind": "none"}})
     config["training"] = {
         "mode": "matched_a1_b",
         "units_per_update": 2,
+        "weight_average": None,
         "a0": a0,
         "b": b,
         "a1": {"lr_scale": 1.0, "memory_batch": 2},
     }
     return config
+
+
+def transient_physics(
+    *, targets: Mapping[str, float] | None = None, warmup_share: float = 0.5, time_scheme: str = "trapezoid", start_h: float = 0.0
+) -> dict[str, Any]:
+    """Return a complete enabled transient ``loss.physics`` block with test-owned targets (0.5 for every term unless given)."""
+    weights = {"heat": 0.5, "vapour": 0.5, "surface_water": 0.5, "internal_water": 0.5, "total_water": 0.5, "boundary": 0.5, **(targets or {})}
+    return {
+        "enabled": True,
+        "derivatives": {"kind": "physical"},
+        "interior_crop": 1,
+        "time_scheme": time_scheme,
+        "chi": 1,
+        "start_h": start_h,
+        **{f"{term}_weight": {"target": target, "warmup": {"kind": "linear", "budget_share": warmup_share}} for term, target in weights.items()},
+    }
 
 
 def transient_stage_a_only_config(
@@ -264,6 +287,8 @@ def transient_stage_a_only_config(
         "comparison_arm": "a0",
         "units_per_update": 2,
         "memory_batch": 2,
+        "weight_average": None,
+        "start_state_noise": 0.0,
         "teacher_handoff": None,
     }
     return config

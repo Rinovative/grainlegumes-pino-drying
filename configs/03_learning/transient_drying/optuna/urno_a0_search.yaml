@@ -1,0 +1,59 @@
+# Role: transient_drying U-RNO A0 study (stage_a_only); its experiment section states only what differs from base.yaml and the U-RNO defaults. Edit: freely.
+# Tunes the teacher-forced A0 of the matched plan alone, without B's budget; copy the selected values into the matched experiment config under experiments/architecture_comparison/.
+
+study:
+  n_trials: 24  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
+  mode: stage_a_only  # Transient protocol searched by this study: the plan's A0 alone.
+  role: production  # Study role used by the experiment workflow.
+  seed: 9  # Seed controlling Optuna sampling/pruning randomness.
+  budget_fraction: 0.5  # Trial budget as a fraction of the A0 budget K (training.a0.budget_epochs): 50 of 100 passes, each trial with its own cosine.
+  sampler:
+    kind: tpe  # Optuna sampler family used to propose trial values.
+    multivariate: true  # Allow the TPE sampler to model parameter interactions.
+  pruner:
+    kind: median  # Optuna pruning rule for stopping unpromising trials.
+    n_startup_trials: 5  # Completed trials before pruning decisions begin.
+    n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
+    n_warmup_steps: 4  # Start point: the first of the 20 validation points at which a trial can be pruned.
+    interval_steps: 1  # Validation-point interval between pruning checks.
+
+# One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
+# Admission rule (decided 13.11., before the HPO): every corner of this space must train within 2x the cost per supervised transition
+# of the configured experiment (experiments/architecture_comparison/urno_*) and fit B with one unit at horizon 32 on the longest
+# Train trajectory, with warm Adam state and validation, in at most 85 % of the usable GPU memory, checked per depth (n_layers
+# changes the resolution path and the grid of the hidden states); the axes are cut until the corners pass.
+# The axes are the U-NO study's, already cut by its GPU probes; the U-RNO's own probe is still open and must pass before this study runs.
+search_space:
+  model.params.modes_x: {name: modes_x, kind: categorical, values: [32, 48, 64]}
+  model.params.modes_y: {name: modes_y, kind: categorical, values: [32, 48, 64]}
+  model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 32]}
+  model.params.n_layers: {name: n_layers, kind: categorical, values: [5, 7]}  # Exactly 5 or 7 layers, with the memory on half or a quarter of the grid resolution per axis.
+  model.params.mode_ratio: {name: mode_ratio, kind: float, low: 0.4, high: 0.6}
+  optimizer.lr: {name: lr, kind: float, low: 1.0e-4, high: 1.0e-2, log: true}
+  training.units_per_update: {name: k, kind: categorical, values: [1, 2, 4, 8, 16]}  # Whole trajectories per update, as in the RNO study.
+
+experiment:
+  model:
+    kind: urno  # Architecture family: the U-NO below with gated memory on the layers that stay on its coarsest grid.
+    params:
+      modes_x: 64  # Search base value: Fourier modes along the x axis.
+      modes_y: 64  # Search base value: Fourier modes along the y axis.
+      hidden_channels: 32  # Search base value: width of the hidden feature representation and of each hidden state.
+      n_layers: 7  # Search base value: number of layers; uno_scalings stays unset so each depth uses its default [y, x] scaling schedule.
+      mode_ratio: 0.4951318201313778  # Search base value: fraction of the modes kept by the intermediate layers.
+  optimizer:
+    lr: 5.3e-4  # Search base value: initial learning rate.
+  training:
+    units_per_update: 4  # Search base value: k, whole trajectories per optimizer update.
+    a0:
+      memory_batch: 1  # The matched experiment's A0 memory batch; it changes only floating-point rounding.
+      sampling:
+        mode: trajectory  # Trains on whole trajectories cut into consecutive windows in temporal order, the last a shorter rest window.
+        rollout_length_h: 32  # Window length in hours; the hidden states carry across windows of one chain while gradients stop at each boundary.
+  run:
+    device: auto  # Requested compute device; auto selects an available supported device.
+  tracking:
+    wandb:
+      workflow: optuna_trial  # Workflow label attached to tracking metadata.
+  task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
+  base: ../base.yaml  # Shared task settings; every value set in this section overrides them.

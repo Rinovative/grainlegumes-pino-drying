@@ -5,6 +5,9 @@ Responsibilities:
     kinds, a cut archive as unreadable content and a failed read or exhausted CPU memory, also as
     torch's allocator reports it, as the environment's, a global step equal to the committed updates,
     transactional restore, evaluation cadence, and objective selection
+  - Check that a validation point and the best take the better of the current and the averaged weights, and that a
+    saved average is bound to the model's parameters and the committed updates
+  - Check that the warm-up position follows the committed passes in fractions of a pass, also across a resume
   - Check that a failed rename of the last after its new best's, which leaves a pair no resume admits, is
     no failed write of the environment but a ``RuntimeError`` naming the pair
   - Check that checkpoint and history admit a resume only in the producing container, while reading
@@ -165,10 +168,10 @@ class _StatefulLoss(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.register_buffer("epoch_index", torch.tensor(-1, dtype=torch.long))
+        self.register_buffer("epoch_index", torch.tensor(-1.0, dtype=torch.float64))
 
-    def set_epoch(self, epoch_index: int) -> None:
-        """Persist the completed training epoch in module state."""
+    def set_epoch(self, epoch_index: float) -> None:
+        """Persist the completed training epochs, in fractions of an epoch, in module state."""
         self.epoch_index.fill_(epoch_index)
 
     def unit_components(self, pred: torch.Tensor, *, x: torch.Tensor, y: torch.Tensor, reference: object = None) -> dict[str, torch.Tensor]:
@@ -180,9 +183,11 @@ class _StatefulLoss(nn.Module):
 class _WarmupStatefulLoss(_StatefulLoss):
     """Expose deterministic selected-epoch weights without changing train semantics."""
 
-    def telemetry_state(self, *, epoch: int | None = None) -> dict[str, float]:
-        position = int(self.epoch_index.item()) if epoch is None else epoch
-        fraction = min(float(position) / 10.0, 1.0)
+    physics_terms = ("momentum", "continuity", "boundary")
+
+    def telemetry_state(self, *, epoch: float | None = None) -> dict[str, float]:
+        position = float(self.epoch_index.item()) if epoch is None else epoch
+        fraction = min(position / 10.0, 1.0)
         return {
             "weight_momentum": fraction,
             "weight_continuity": 3.0 * fraction,
@@ -200,7 +205,7 @@ class _DivergingLoss(_StatefulLoss):
     def unit_components(self, pred: torch.Tensor, *, x: torch.Tensor, y: torch.Tensor, reference: object = None) -> dict[str, torch.Tensor]:
         """Return the MSE until the divergence epoch, then NaN on the prediction graph."""
         components = super().unit_components(pred, x=x, y=y, reference=reference)
-        if int(self.epoch_index.item()) >= self.diverge_at_epoch:
+        if float(self.epoch_index.item()) >= self.diverge_at_epoch:
             return {"total": components["total"] * math.nan}
         return components
 
@@ -403,6 +408,138 @@ def _assert_nested_equal(left: Any, right: Any) -> None:
             _assert_nested_equal(left_value, right_value)
     else:
         assert left == right
+
+
+def _averaged_run(
+    run_dir: Path,
+    *,
+    epochs: int,
+    decay: float | None = 0.5,
+    metric: _DatasetMSE | None = None,
+    event_callback: Callable[[int, dict[str, float]], None] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, torch.Tensor]]]:
+    """Train the synthetic model without dropout and with a weight average of ``decay``; return the result and the weights after every epoch."""
+    run_dir.mkdir()
+    _model, _optimizer, _scheduler, loss, train_loader, eval_loader = _components(61)
+    model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 2))
+    optimizer = SGD(model.parameters(), lr=0.05, momentum=0.8)
+    weights: list[dict[str, torch.Tensor]] = []
+
+    def observe(step: int, values: dict[str, float]) -> None:
+        weights.append(copy.deepcopy(model.state_dict()))
+        if event_callback is not None:
+            event_callback(step, values)
+
+    result = learning.training.loop.train_loop(
+        config=_config(epochs),
+        device=torch.device("cpu"),
+        model=model,
+        optimizer=optimizer,
+        train_loader=train_loader,
+        eval_loader=eval_loader,
+        train_loss=loss,
+        eval_metrics={"mse": _DatasetMSE() if metric is None else metric},
+        scheduler=learning.training.optim.CosineSchedule(optimizer, start_rate=0.05),
+        save_dir=run_dir,
+        event_callback=observe,
+        checkpoint_identity=_identity(),
+        budget=_budget(epochs),
+        weight_average=learning.training.optim.build_weight_average(model, {"training": {"weight_average": decay}}),
+    )
+    return result, weights
+
+
+def _saved(run_dir: Path, role: str) -> dict[str, Any]:
+    """Return one saved checkpoint payload."""
+    return torch.load(run_dir / f"{role}_checkpoint.pt", map_location="cpu", weights_only=False)
+
+
+def test_the_best_checkpoint_holds_the_better_of_the_current_and_the_averaged_weights(tmp_path: Path) -> None:
+    """
+    Every point validates both weights in turn; the point and the best take the better value and name its weights.
+
+    The prescribed objectives are (current, averaged) = (0.5, 0.6), (0.4, 0.3), (0.2, 0.7) and (0.9, 0.9): the average leads
+    after epoch 2, the current weights after epoch 3. The average moves half-way to the weights of every step after the first.
+    """
+    objectives = [0.5, 0.6, 0.4, 0.3, 0.2, 0.7, 0.9, 0.9]
+    events: list[dict[str, float]] = []
+    bests: list[dict[str, Any]] = []
+
+    def observe(_step: int, values: dict[str, float]) -> None:
+        events.append(values)
+        bests.append(_saved(tmp_path / "run", "best"))
+
+    result, weights = _averaged_run(tmp_path / "run", epochs=4, metric=_ObjectiveStreamMetric(objectives), event_callback=observe)
+
+    average = weights[0]
+    averages = [average]
+    for current in weights[1:]:
+        average = {name: value + 0.5 * (current[name] - value) for name, value in average.items()}
+        averages.append(average)
+    assert [best["best_weights"] for best in bests] == ["current", "averaged", "current", "current"]
+    for best, expected in zip(bests, (weights[0], averages[1], weights[2], weights[2]), strict=True):
+        assert all(torch.allclose(value, expected[name], rtol=1.0e-6, atol=1.0e-7) for name, value in best["model_state_dict"].items())
+    assert [event["id/mse"] for event in events] == [0.5, 0.3, 0.2, 0.9]
+    assert [(event["weight_average/objective_current"], event["weight_average/objective_averaged"]) for event in events] == list(
+        itertools.batched(objectives, 2)
+    )
+    assert [entry["value"] for entry in result["objective_history"]] == [0.5, 0.3, 0.2, 0.9]
+    last = _saved(tmp_path / "run", "last")
+    assert last["best_weights"] == "current"
+    for name, value in averages[3].items():
+        torch.testing.assert_close(last["weight_average_state_dict"][f"module.{name}"], value)
+
+
+def test_a_weight_average_leaves_training_unchanged(tmp_path: Path) -> None:
+    """The average only observes: the trained weights equal those without it, and a run without it saves none."""
+    _result, plain = _averaged_run(tmp_path / "plain", epochs=4, decay=None)
+    _result, averaged = _averaged_run(tmp_path / "averaged", epochs=4)
+    _assert_nested_equal(averaged, plain)
+    assert _saved(tmp_path / "plain", "last")["weight_average_state_dict"] is None
+
+
+def test_with_every_option_off_the_loop_is_the_plain_seeded_training_step(tmp_path: Path) -> None:
+    """Without mirroring and averaging every epoch gives bit for bit the weights of a hand-written shuffle, accumulation and step."""
+    _result, trained = _averaged_run(tmp_path / "run", epochs=4, decay=None)
+
+    _components(61)
+    model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 2))
+    optimizer = SGD(model.parameters(), lr=0.05, momentum=0.8)
+    dataset, orders = _MappingDataset(), torch.Generator().manual_seed(62)
+    for epoch in range(4):
+        for group in optimizer.param_groups:
+            group["lr"] = 0.05 * learning.training.optim.cosine_factor(epoch / 4)
+        optimizer.zero_grad()
+        for cases in torch.randperm(12, generator=orders).split(4):
+            errors = (model(dataset.x[cases]) - dataset.y[cases]).square().mean(dim=1)
+            (errors.sum() / 12).backward()
+        optimizer.step()
+        _assert_nested_equal(trained[epoch], dict(model.state_dict()))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda state: state.update(n_averaged=torch.tensor(0)),
+        lambda state: state.pop("module.0.weight"),
+        lambda state: state.update({"module.foreign": torch.zeros(1)}),
+    ],
+    ids=["other-update-count", "missing-parameter", "foreign-parameter"],
+)
+def test_a_saved_average_must_hold_the_parameters_and_the_committed_updates(tmp_path: Path, damage: Callable[[dict[str, Any]], object]) -> None:
+    """An average that counts other updates than the stage committed, or holds other parameters than its model, is refused before any restore."""
+    _averaged_run(tmp_path / "run", epochs=2)
+    payload = _saved(tmp_path / "run", "last")
+
+    def validate() -> None:
+        learning.training.checkpoint.validate_checkpoint(
+            payload, expected_identity=_identity(), expected_role="last", payload_kind="full", scheduler_expected=True, require_best=True
+        )
+
+    validate()
+    damage(payload["weight_average_state_dict"])
+    with pytest.raises(ValueError, match="weight average must hold"):
+        validate()
 
 
 def test_uninterrupted_and_resumed_training_are_state_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1096,7 +1233,7 @@ def test_the_training_identity_binds_the_held_out_evaluation_gate() -> None:
     assert common.serialization.canonical_json_sha256(contract) == learning.training.checkpoint.TRAINING_IDENTITY_CONTRACT_DIGEST
 
 
-@pytest.mark.parametrize("mismatch", ["config", "numerical_environment", "former_resume_contract", "other_a0_lineage"])
+@pytest.mark.parametrize("mismatch", ["config", "numerical_environment", "former_resume_contract", "other_a0_lineage", "other_model_inputs"])
 def test_schema_or_identity_failure_precedes_runtime_mutation(tmp_path: Path, mismatch: str) -> None:
     """
     Replace the saved checkpoint identity before restoring into fresh components.
@@ -1104,8 +1241,9 @@ def test_schema_or_identity_failure_precedes_runtime_mutation(tmp_path: Path, mi
     Validation must fail before any model parameter changes, protecting runtime
     state from partial application of an incompatible continuation payload. A
     checkpoint of the former identity contract, whose resume digest left out the
-    epoch budget so that a run could be extended, is such a payload, and so is a
-    B checkpoint whose own settings are unchanged but whose A0 lineage differs.
+    epoch budget so that a run could be extended, is such a payload, and so are a
+    B checkpoint whose own settings are unchanged but whose A0 lineage differs and
+    a checkpoint trained on other network inputs whose weights would fit the model.
     """
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -1120,6 +1258,14 @@ def test_schema_or_identity_failure_precedes_runtime_mutation(tmp_path: Path, mi
         other_b["run"]["layout"]["a0_id"] = "f" * 16
         payload["identity"]["effective_config_digest"] = learning.training.checkpoint.config_digest(saved_b)
         expected["effective_config_digest"] = learning.training.checkpoint.config_digest(other_b)
+    elif mismatch == "other_model_inputs":
+        raw = configs.transient_stage_a_only_config()
+        drawn = configs.resolve(copy.deepcopy(raw))
+        raw["model_inputs"]["kinetics"] = "rates"
+        rates = configs.resolve(raw)
+        assert drawn["model"] == rates["model"]  # the same architecture and channel count, so no weight shape tells them apart
+        payload["identity"]["effective_config_digest"] = learning.training.checkpoint.config_digest(drawn)
+        expected["effective_config_digest"] = learning.training.checkpoint.config_digest(rates)
     elif mismatch == "former_resume_contract":
         payload["identity"] = {**payload["identity"], "identity_contract_sha256": "0" * 64, "resume_contract_digest": "1" * 64}
     else:
@@ -1890,9 +2036,13 @@ def test_selected_checkpoint_evaluation_uses_one_best_state_for_all_science(
         _metrics: dict[str, Any],
         _device: torch.device,
         _scaling: Any,
+        *,
+        time_steps_h: tuple[float, ...] | None,
     ) -> dict[str, float]:
         assert_best_state(current)
         assert loader is eval_loader
+        # A steady run has no model steps to validate.
+        assert time_steps_h is None
         return {"mse": 0.2, "nonfinite_cases": 0.0, **id_science_metrics}
 
     def selected_physics(
@@ -1919,9 +2069,9 @@ def test_selected_checkpoint_evaluation_uses_one_best_state_for_all_science(
     selected_config["loss"] = {
         "physics": {
             "enabled": True,
-            "momentum_weight": {"target": 1.0, "warmup": {"epochs": 10}},
-            "continuity_weight": {"target": 3.0, "warmup": {"epochs": 10}},
-            "boundary_weight": {"target": 2.0, "warmup": {"epochs": 10}},
+            "momentum_weight": {"target": 1.0, "warmup": {"budget_share": 0.5}},
+            "continuity_weight": {"target": 3.0, "warmup": {"budget_share": 0.5}},
+            "boundary_weight": {"target": 2.0, "warmup": {"budget_share": 0.5}},
         }
     }
     selected = learning.training.loop.evaluate_selected_checkpoint(
@@ -1951,7 +2101,7 @@ def test_selected_checkpoint_evaluation_uses_one_best_state_for_all_science(
 
     settled_config = copy.deepcopy(selected_config)
     for term in ("momentum", "continuity", "boundary"):
-        settled_config["loss"]["physics"][f"{term}_weight"]["warmup"]["epochs"] = 0
+        settled_config["loss"]["physics"][f"{term}_weight"]["warmup"]["budget_share"] = 0.0
     settled = learning.training.loop.evaluate_selected_checkpoint(
         config=settled_config,
         model=model,
@@ -2081,7 +2231,7 @@ def test_missing_best_prevents_successful_loop_completion(
 
 def _subset_run(
     run_dir: Path,
-    positions: list[int],
+    positions: list[float],
     *,
     resume_from: Path | None = None,
     stop_after: int | None = None,
@@ -2094,7 +2244,7 @@ def _subset_run(
     sampler = UnitSampler(unit_kind="case", cases=range(12), keys=None, units_per_update=6, memory_batch=3, seed=24, full_set_units=18)
 
     def record(_epoch: int, _values: dict[str, float]) -> None:
-        positions.append(int(active_loss.epoch_index.item()))
+        positions.append(float(active_loss.epoch_index.item()))
         if len(positions) == stop_after:
             raise _StopRunError
 
@@ -2116,16 +2266,15 @@ def _subset_run(
     )
 
 
-def test_warmup_counts_full_set_passes_per_group_across_a_mid_epoch_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Set the loss warm-up per group from committed full-set passes; a resume inside a subset epoch applies the same positions."""
-    uninterrupted: list[int] = []
+def test_warmup_follows_the_full_set_passes_in_fractions_across_a_mid_epoch_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set the loss warm-up per group from the committed fraction of full-set passes; a resume inside a subset epoch applies the same positions."""
+    uninterrupted: list[float] = []
     _subset_run(tmp_path / "full", uninterrupted)
-    # Six groups of six units start at 0, 6, ..., 30 committed units: 0 or 1 pass of the 18-case full set. The second
-    # pass begins inside the second subset epoch, which a sampler-epoch count would miss.
-    assert uninterrupted == [0, 0, 0, 1, 1, 1]
+    # Six groups of six units start at 0, 6, ..., 30 committed units of the 18-case full set, not of the 12-case subset epoch.
+    assert uninterrupted == [units / 18 for units in range(0, 36, 6)]
 
     monkeypatch.setattr(learning.training.loop, "LAST_CHECKPOINT_INTERVAL_SECONDS", 0.0)
-    resumed: list[int] = []
+    resumed: list[float] = []
     with pytest.raises(_StopRunError):
         _subset_run(tmp_path / "resumed", resumed, stop_after=3)
     _subset_run(tmp_path / "resumed", resumed, resume_from=tmp_path / "resumed" / "last_checkpoint.pt")
@@ -2135,13 +2284,13 @@ def test_warmup_counts_full_set_passes_per_group_across_a_mid_epoch_resume(tmp_p
 
 def test_divergence_at_a_warmup_boundary_keeps_the_committed_position(tmp_path: Path) -> None:
     """Keep the warm-up position of the last committed group when the group that starts the second full-set pass diverges."""
-    positions: list[int] = []
-    # The fourth group starts at 18 committed units, position 1, and diverges there.
+    positions: list[float] = []
+    # The fourth group starts at 18 committed units, position 1, and diverges there; the third started at 12.
     result = _subset_run(tmp_path, positions, loss=_DivergingLoss(diverge_at_epoch=1))
 
     assert result["training_outcome"]["status"] == "diverged"
     last = torch.load(tmp_path / "last_checkpoint.pt", map_location="cpu", weights_only=False)
-    assert int(last["loss_state_dict"]["epoch_index"]) == positions[-1] == 0
+    assert float(last["loss_state_dict"]["epoch_index"]) == positions[-1] == 12 / 18
 
 
 def test_validation_bound_evidence_survives_checkpoint_resume_and_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2149,8 +2298,8 @@ def test_validation_bound_evidence_survives_checkpoint_resume_and_result(tmp_pat
     real_eval = learning.training.loop.eval_one_epoch
     evaluations = itertools.count(1)
 
-    def eval_with_bounds(*args: Any, bound_cases: dict[str, dict[str, float]] | None = None) -> dict[str, float]:
-        values = real_eval(*args)
+    def eval_with_bounds(*args: Any, bound_cases: dict[str, dict[str, float]] | None = None, **kwargs: Any) -> dict[str, float]:
+        values = real_eval(*args, **kwargs)
         # The ID evaluation of each point reports one violating case of its own.
         if bound_cases is not None:
             bound_cases["T"] = {f"case-{next(evaluations)}": 1.5}

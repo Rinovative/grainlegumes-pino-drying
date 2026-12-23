@@ -9,7 +9,7 @@ model:
     candidate_activation: tanh  # Recurrent candidate activation; tanh bounds the hidden state (project deviation from neuraloperator's SELU, docs/05_training.md).
 
 optimizer:
-  lr: 3.883614530748613e-4  # Initial learning rate; placeholder until the rno_a0_search study selects it.
+  lr: 3.9e-4  # Initial learning rate; placeholder until the rno_a0_search study selects it.
 
 training:
   units_per_update: 4  # k, whole trajectories per optimizer update (about 400 transitions); 16 would leave only 24 updates per epoch.
@@ -17,7 +17,7 @@ training:
     memory_batch: 1  # One whole trajectory at a time; gradients accumulate up to k, so it changes only floating-point rounding, never the science (GPU probe 156).
     sampling:
       mode: trajectory  # RNO trains on whole trajectories cut into consecutive windows in temporal order, the last a shorter rest window.
-      rollout_length: 32  # Window length; the hidden state carries across windows while gradients stop at each boundary.
+      rollout_length_h: 32  # Window length in hours; the hidden state carries across windows of one chain while gradients stop at each boundary.
   b:
     memory_batch: 1  # One whole trajectory at a time in B (GPU probe 156).
     sampling:

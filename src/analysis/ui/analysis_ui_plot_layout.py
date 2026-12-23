@@ -15,7 +15,8 @@ Responsibilities:
     keeps its decades, which are powers of ten already, and a linear bar whose steps would need more than three decimals
     in the row's power keeps its own
   - Write a value positionally with three significant digits, trailing zeros kept and a negative one with the true minus
-    sign (``significant``): the labels of a narrow geometric bar and the values of figure notes and tables
+    sign (``significant``): the labels of a narrow geometric bar and the values of figure notes and tables; a speed-up
+    the same with the multiplication sign (``speedup_text``)
   - Lay out a line figure's time windows as columns of one grid inside a given grid cell, rows sharing their y axis
     (``window_axes``), and head a row of such a figure with a formula and unit (``add_channel_row_label``)
   - Normalize finite constant and varying physical fields predictably
@@ -79,6 +80,8 @@ MARGIN_LEFT_ROW_LABEL_IN = 1.50  # plus the row labels
 MARGIN_RIGHT_IN = 1.10  # tick labels and unit label of the last colour bar
 MARGIN_TOP_IN = 0.50  # column headers with one note line
 MARGIN_TOP_TITLE_IN = 0.95  # plus the figure title
+MAP_NOTE_PT = 9.0  # the scale note under a map grid's title (``evaluation_plot_layout.add_scale_note``)
+_MAP_NOTE_LINE_IN = MAP_NOTE_PT * 1.25 / 72.0  # one of its lines: 1.25 font sizes
 MARGIN_BOTTOM_IN = 0.75  # x tick labels and "x [m]"
 TICK_LABEL_SPACING_MIN_IN = 0.16  # colour-bar labels closer than this are thinned; every tick keeps its mark
 _LOG_DECADE_RATIO = 30.0  # a geometric scale wider than this factor ...
@@ -164,6 +167,11 @@ def significant(value: float, digits: int = _SIGNIFICANT_DIGITS, exponent: int =
         return "0"
     rounded = Decimal(f"{Decimal(repr(float(value))).scaleb(-exponent):.{digits - 1}e}")
     return f"{rounded:.{max(0, digits - 1 - rounded.adjusted())}f}".replace("-", "\N{MINUS SIGN}")
+
+
+def speedup_text(ratio: float) -> str:
+    """Write a speed-up ratio with three significant digits and a trailing multiplication sign (see ``significant``)."""
+    return f"{significant(ratio)}\N{MULTIPLICATION SIGN}"
 
 
 class _BarLabels(Formatter):
@@ -507,7 +515,8 @@ def plan_geometry(
     Return the fixed-inch geometry of one map grid.
 
     Every map has the same width and the physical aspect of ``domain`` (width, height). The left margin holds the row
-    labels (``row_labels``), the top margin the figure title (``title``) above the column headers. ``above_in``,
+    labels (``row_labels``), the top margin the figure title (``title``) above the column headers, and below the title one
+    more scale-note line per line of the current subtitle (``figure_layout.current_subtitle``). ``above_in``,
     ``below_in`` and ``right_in`` reserve non-map bands of that height or width beside the maps, each behind one fixed
     gap (``band_rect``). The maps shrink uniformly when the figure would be wider than ``width_cap``; ``None`` never
     shrinks them, so the figure grows with its columns. Non-positive counts, a non-finite or non-positive domain, a
@@ -533,7 +542,9 @@ def plan_geometry(
             message = f"A width cap of {width_cap!r} in leaves no room for {columns} maps."
             raise ValueError(message)
         map_width = min(MAP_WIDTH_IN, available)
-    return MapGeometry(rows, columns, map_width, map_width * height / width, left, MARGIN_TOP_TITLE_IN if title else MARGIN_TOP_IN, *bands)
+    subtitle = len((figure_layout.current_subtitle() or "").splitlines())  # the scale note writes each line above its text
+    top = MARGIN_TOP_TITLE_IN + subtitle * _MAP_NOTE_LINE_IN if title else MARGIN_TOP_IN
+    return MapGeometry(rows, columns, map_width, map_width * height / width, left, top, *bands)
 
 
 def band_rect(geometry: MapGeometry, where: Literal["above", "below", "right"]) -> tuple[float, float, float, float]:

@@ -3,16 +3,20 @@
 Responsibilities:
   - Reconstruct a transient model, tensorizer, and fitted scaling artifact from one completed run
   - Refuse saved weights whose recorded model digest differs from the running model code before building any state
-  - Validate explicit physical one-step and rollout request evidence
+  - Validate explicit physical one-step and rollout request evidence of one model step, each row one chain
+  - Admit a request's step as a trained or an explicitly untrained step of the run and record both in every result
+  - Derive a prepared request's step and mode again from its dt before every execution
   - Apply the admitted airflow-source policy without mutating caller tensors
   - Execute stateless or recurrent model calls and return physical reconstructed states with factual timing
-  - Build the RNO hidden state over reference prefixes for warm one-step and rolling-origin diagnostics
+  - Build the hidden state of recurrent models over reference prefixes for warm one-step and rolling-origin diagnostics
+  - Carry an already loaded steady airflow model on the context's device, under the transient run's numerics
 
 Design principles:
-  - Completed-run admission is the sole persisted-artifact read boundary
+  - Completed-run admission is the sole persisted-artifact read boundary; a run without ``data.time_steps_h`` is refused
+  - A step outside the trained steps runs only under the explicit ``untrained_step`` mode, never silently
   - Tensorizer and scaling artifacts remain authoritative for channel assembly and reconstruction
   - Public recurrent requests start with no hidden state and carry it only within that request
-  - Diagnostic requests may start from a state the caller built over the same trajectory's reference prefix
+  - Diagnostic requests may start from a state the caller built over the earlier part of the same trajectory
   - Model timing excludes request validation, transfer, tensorization, scaling, and reconstruction
 
 This module does NOT:
@@ -34,40 +38,45 @@ from torch import nn
 from src import common, datasets, domain, experiments, learning
 from src.learning.models import learning_models_factory as model_factory
 from src.learning.transient import learning_transient_rollout as rollout
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
+from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec, steps_end_at, times_agree
 from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from .learning_inference import SteadyModelContext
+
 _COMSOL_REFERENCE_AIRFLOW_SOURCE = "comsol_reference"
 _AIRFLOW_SOURCES = {_COMSOL_REFERENCE_AIRFLOW_SOURCE, "external"}
-_MODEL_KINDS = {"fno", "uno", "rno"}
 _PRECISION = "float32"
 _MODEL_CHANGED_REMEDY = "evaluate it with the model code it was trained with or train a new run with --revision <label>"
-_TIME_ATOL = 1.0e-6
+_TIME_ATOL = domain.time_axis.TIME_TOLERANCE_H
 _PREPARED_REQUEST_TOKEN = object()
+TransientStepMode = Literal["trained_step", "untrained_step"]
+_STEP_MODES = ("trained_step", "untrained_step")
 
 
 @dataclass(frozen=True, slots=True)
 class TransientInferenceContext:
-    """Hold one completed-run transient model and its admitted preprocessing evidence."""
+    """Hold one completed-run transient model, its trained model steps in hours, and its admitted preprocessing evidence."""
 
     model: nn.Module
     tensorizer: TransientTensorizer
     scaling: datasets.preprocessing.normalization.TrainScaling
     device: torch.device
-    model_kind: Literal["fno", "uno", "rno"]
+    model_kind: rollout.ModelKind
     precision: Literal["float32"]
     training_spatial_shape: tuple[int, int]
     evaluation_spatial_shape: tuple[int, int]
     architecture_spatial_compatibility: Mapping[str, Any]
     scaling_spatial_compatibility: Mapping[str, Any]
+    trained_steps_h: tuple[float, ...]
+    airflow_model: SteadyModelContext | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TransientPreparedRequest:
-    """Hold one strictly admitted transient request on its inference device."""
+    """Hold one strictly admitted transient request of one model step on its inference device."""
 
     context: TransientInferenceContext
     state: torch.Tensor
@@ -77,8 +86,11 @@ class TransientPreparedRequest:
     t_n: torch.Tensor
     t_next: torch.Tensor
     dt: torch.Tensor
+    step_h: float
+    step_mode: TransientStepMode
     _versions: tuple[int, ...] = field(repr=False)
     _owner_token: object = field(repr=False)
+    _admitted_step: tuple[float, TransientStepMode] = field(repr=False)
 
     def __post_init__(self) -> None:
         """Reject construction outside the strict preparation owner."""
@@ -94,13 +106,15 @@ class TransientPreparedRequest:
 
 @dataclass(frozen=True, slots=True)
 class TransientTiming:
-    """Describe factual elapsed model-call time for one transient request."""
+    """Describe factual elapsed model-call time for one transient request at its model step and step mode."""
 
     model_seconds: float
     device: str
     precision: Literal["float32"]
     mode: Literal["one_step", "autonomous_rollout"]
     model_calls: int
+    step_h: float
+    step_mode: TransientStepMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,13 +129,14 @@ class TransientStepResult:
 
 @dataclass(frozen=True, slots=True)
 class TransientRolloutResult:
-    """Return autonomous physical states, scaled increments, and model timing."""
+    """Return autonomous physical states, scaled increments, model timing and, from the diagnostic rollout, the hidden state after its last call."""
 
     states: torch.Tensor
     scaled_deltas: torch.Tensor
     timing: TransientTiming
     decoded_deltas: torch.Tensor | None = None
     prediction_available: torch.Tensor | None = None
+    final_hidden: object | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +159,7 @@ class TransientTeacherForcedResult:
 
 _STATE_BATCH_RANK = 4
 _STATE_CHANNEL_COUNT = 4
-_BOUNDARY_CHANNEL_COUNT = 9
+_BOUNDARY_CHANNEL_COUNT = len(datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
 _BOUNDARY_BATCH_RANK = 3
 
 
@@ -156,12 +171,12 @@ def _require_precision(value: str) -> Literal["float32"]:
     return cast('Literal["float32"]', _PRECISION)
 
 
-def _require_model_kind(value: object) -> Literal["fno", "uno", "rno"]:
+def _require_model_kind(value: object) -> rollout.ModelKind:
     """Require one persisted transient model kind."""
-    if value not in _MODEL_KINDS:
-        msg = "Transient inference model.kind must be 'fno', 'uno', or 'rno'."
+    if value not in model_factory.TRANSIENT_MODEL_KINDS:
+        msg = f"Transient inference model.kind must be one of {sorted(model_factory.TRANSIENT_MODEL_KINDS)}."
         raise ValueError(msg)
-    return cast('Literal["fno", "uno", "rno"]', value)
+    return cast("rollout.ModelKind", value)
 
 
 def _resolve_device(device: str | torch.device) -> torch.device:
@@ -207,6 +222,43 @@ def _place_model_float32(model: nn.Module, *, device: torch.device) -> nn.Module
     return model
 
 
+def _trained_steps(config: Mapping[str, Any]) -> tuple[float, ...]:
+    """Return the run's trained model steps in hours from its resolved ``data.time_steps_h``."""
+    data = config.get("data")
+    steps = data.get("time_steps_h") if isinstance(data, Mapping) else None
+    if (
+        not isinstance(steps, (list, tuple))
+        or not steps
+        or any(isinstance(step, bool) or not isinstance(step, (int, float)) or not float(step) > _TIME_ATOL for step in steps)
+    ):
+        msg = "Completed transient run lacks positive data.time_steps_h; runs trained before model steps in hours are not read. Retrain it."
+        raise RuntimeError(msg)
+    return tuple(float(step) for step in steps)
+
+
+def _step_mode(context: TransientInferenceContext, step_h: float) -> TransientStepMode:
+    """
+    Return the mode the request step ``step_h`` runs under: ``trained_step`` for one of the context's trained steps, else ``untrained_step``.
+
+    The declared float64 step names the step, compared with the configured trained steps within the time tolerance
+    alone; the float32 ``dt``, whose resolution is coarser than the tolerance above about 8 h, is only evidence checked
+    against it, so a step one float32 unit off a trained step is never taken for that step.
+    """
+    return "trained_step" if any(abs(step_h - step) <= _TIME_ATOL for step in context.trained_steps_h) else "untrained_step"
+
+
+def _admit_step(context: TransientInferenceContext, step_h: float, step_mode: object) -> TransientStepMode:
+    """Admit the declared request step ``step_h`` under its explicit mode against the context's trained steps."""
+    if step_mode not in _STEP_MODES:
+        msg = f"step_mode must be one of {list(_STEP_MODES)}, got {step_mode!r}."
+        raise ValueError(msg)
+    if _step_mode(context, step_h) != step_mode:
+        relation = "is not" if step_mode == "trained_step" else "is"
+        msg = f"Request step {step_h} h {relation} one of the trained steps {list(context.trained_steps_h)} h, so it is not a {step_mode} request."
+        raise ValueError(msg)
+    return cast("TransientStepMode", step_mode)
+
+
 def _spatial_preflight_error(
     *,
     model_kind: object,
@@ -227,7 +279,7 @@ def _spatial_preflight_error(
 def _prove_cross_resolution_output_shape(
     *,
     model: nn.Module,
-    model_kind: Literal["fno", "uno", "rno"],
+    model_kind: rollout.ModelKind,
     config: Mapping[str, Any],
     device: torch.device,
     training_shape: tuple[int, int],
@@ -266,7 +318,7 @@ def _prove_cross_resolution_output_shape(
         "kind": "synthetic_single_step_exact_output",
         "input_shape": list(probe.shape),
         "output_shape": list(prediction.shape),
-        "hidden_state_scope": "single_request" if model_kind == "rno" else "not_applicable",
+        "hidden_state_scope": "single_request" if model_factory.carries_hidden_state(model_kind) else "not_applicable",
     }
 
 
@@ -276,6 +328,7 @@ def build_transient_inference_context(
     device: str | torch.device = "cpu",
     precision: str = _PRECISION,
     evaluation_spatial_shape: tuple[int, int] | None = None,
+    airflow_model: SteadyModelContext | None = None,
 ) -> TransientInferenceContext:
     """
     Build one inference context from already admitted completed-run evidence.
@@ -283,6 +336,9 @@ def build_transient_inference_context(
     The caller retains ownership of completed-run admission. This construction
     validates tensorizer, scaler, architecture, checkpoint, requested grid, and
     cross-resolution output shape without reopening persisted run evidence.
+    An ``airflow_model`` (a steady run that predicts the airflow of condition C) is
+    loaded before this call, so the transient run's numerics set here also govern
+    its forwards; it must sit on the context's device.
     """
     resolved_precision = _require_precision(precision)
     config = completed.get("config")
@@ -299,12 +355,16 @@ def build_transient_inference_context(
         unit=f"Run {completed['scientific_run_name']}",
         remedy=_MODEL_CHANGED_REMEDY,
     )
+    trained_steps_h = _trained_steps(config)
     normalizer_state = completed.get("normalizer_state")
     if not isinstance(normalizer_state, Mapping):
         msg = "Completed transient run must provide one scaling-artifact mapping."
         raise TypeError(msg)
     scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(normalizer_state)
     resolved_device = _resolve_device(device)
+    if airflow_model is not None and airflow_model.device != resolved_device:
+        msg = f"Airflow model of run {airflow_model.run_name} is on {airflow_model.device}, not on the transient device {resolved_device}."
+        raise ValueError(msg)
     scaling = scaling.to(resolved_device)
     training_shape = scaling.spatial_shape
     requested_shape = training_shape if evaluation_spatial_shape is None else evaluation_spatial_shape
@@ -335,7 +395,7 @@ def build_transient_inference_context(
         )
     spec = TransientTensorizerSpec.from_mapping(
         {
-            "input_profile": config.get("input_profile"),
+            "model_inputs": config.get("model_inputs"),
             "temporal_conditioning": config.get("temporal", {}).get("temporal_conditioning") if isinstance(config.get("temporal"), Mapping) else None,
         }
     )
@@ -369,7 +429,7 @@ def build_transient_inference_context(
         )
     return TransientInferenceContext(
         model=model,
-        tensorizer=TransientTensorizer(spec, scaling),
+        tensorizer=TransientTensorizer(spec, scaling, nonnegative_water=bool(model_config["nonnegative_water"])),
         scaling=scaling,
         device=resolved_device,
         model_kind=kind,
@@ -378,6 +438,8 @@ def build_transient_inference_context(
         evaluation_spatial_shape=requested_shape,
         architecture_spatial_compatibility=architecture_evidence,
         scaling_spatial_compatibility=scaling_compatibility,
+        trained_steps_h=trained_steps_h,
+        airflow_model=airflow_model,
     )
 
 
@@ -442,6 +504,18 @@ def _resolve_airflow_source(value: str | None) -> str:
     return source
 
 
+def _request_step(*, t_n: torch.Tensor, t_next: torch.Tensor, dt: torch.Tensor, step_h: object) -> float:
+    """Return the declared model step in hours of request times ``[B,L]`` whose every row is one chain at that step."""
+    step = domain.time_axis.positive_hours(step_h, label="request step_h")
+    if not step > _TIME_ATOL or not times_agree(dt, step) or not steps_end_at(t_n, dt, t_next):
+        msg = "Transient inference requires one positive model step per request: every dt equal to step_h and dt = t_next - t_n."
+        raise ValueError(msg)
+    if not times_agree(t_next[:, :-1], t_n[:, 1:]):
+        msg = "Transient inference requires one chain per request row: every t_n must equal the previous t_next."
+        raise ValueError(msg)
+    return step
+
+
 def _validate_request(
     *,
     state: torch.Tensor,
@@ -451,12 +525,13 @@ def _validate_request(
     t_n: torch.Tensor,
     t_next: torch.Tensor,
     dt: torch.Tensor,
+    step_h: object,
     external_airflow: torch.Tensor | None,
     airflow_source: str,
     spatial_shape: tuple[int, int],
     horizon: float,
-) -> tuple[int, int, int, int]:
-    """Validate exact source-side physical transient request evidence."""
+) -> float:
+    """Validate exact source-side physical transient request evidence and return its declared model step in hours."""
     tensors = {
         "state": state,
         "static": static,
@@ -487,7 +562,7 @@ def _validate_request(
         or boundary.shape[2] != _BOUNDARY_CHANNEL_COUNT
         or boundary.shape[1] < 1
     ):
-        msg = "Transient inference boundary must have non-empty shape [B,L,9]."
+        msg = f"Transient inference boundary must have non-empty shape [B,L,{_BOUNDARY_CHANNEL_COUNT}]."
         raise ValueError(msg)
     length = int(boundary.shape[1])
     if scalars.shape != (batch_size, 8):
@@ -509,14 +584,11 @@ def _validate_request(
         if external.shape != (batch_size, 3, height, width) or external.device != source_device:
             msg = "external_airflow must have shape [B,3,Y,X] on the request source device."
             raise ValueError(msg)
-    ones = torch.ones_like(dt)
-    if not torch.allclose(dt, ones, rtol=0.0, atol=_TIME_ATOL) or not torch.allclose(t_next - t_n, dt, rtol=0.0, atol=_TIME_ATOL):
-        msg = "Transient inference requires exact regular fixed 1h time evidence."
-        raise ValueError(msg)
+    step = _request_step(t_n=t_n, t_next=t_next, dt=dt, step_h=step_h)
     if bool((t_n < -_TIME_ATOL).any()) or bool((t_next > horizon + _TIME_ATOL).any()):
         msg = "Transient inference time evidence must remain within the admitted scaling horizon."
         raise ValueError(msg)
-    return batch_size, length, height, width
+    return step
 
 
 def _owned_runtime_inputs(
@@ -558,15 +630,34 @@ def prepare_transient_request(
     t_n: torch.Tensor,
     t_next: torch.Tensor,
     dt: torch.Tensor,
+    step_h: float,
+    step_mode: TransientStepMode = "trained_step",
     airflow_source: str | None = None,
     external_airflow: torch.Tensor | None = None,
 ) -> TransientPreparedRequest:
-    """Strictly validate one request once and place its tensors for reuse."""
+    """
+    Strictly validate one request once and place its tensors for reuse.
+
+    A request runs one model step, declared as the float64 ``step_h`` the caller configured:
+    every ``dt`` agrees with it within the time tolerance plus the float rounding of both,
+    ``t_n + dt`` ends at ``t_next`` within it plus the rounding of the float operands, and
+    each row is one chain whose joints agree within the tolerance alone.
+    ``step_mode="trained_step"`` requires ``step_h`` to be one of the context's trained
+    steps within the tolerance, ``"untrained_step"`` requires it to be none of them; the
+    step and its mode are recorded in the prepared request and every result's timing.
+
+    Raises
+    ------
+    ValueError
+        If the request evidence is malformed, holds more than one step, or its step
+        contradicts ``step_mode``.
+
+    """
     if not isinstance(context, TransientInferenceContext):
         msg = "context must be one TransientInferenceContext."
         raise TypeError(msg)
     resolved_airflow_source = _resolve_airflow_source(airflow_source)
-    _validate_request(
+    step = _validate_request(
         state=state,
         static=static,
         boundary=boundary,
@@ -574,11 +665,13 @@ def prepare_transient_request(
         t_n=t_n,
         t_next=t_next,
         dt=dt,
+        step_h=step_h,
         external_airflow=external_airflow,
         airflow_source=resolved_airflow_source,
         spatial_shape=context.evaluation_spatial_shape,
         horizon=context.scaling.regular_horizon,
     )
+    resolved_mode = _admit_step(context, step, step_mode)
     values = _owned_runtime_inputs(
         context=context,
         state=state,
@@ -602,8 +695,11 @@ def prepare_transient_request(
         t_n=runtime_t_n,
         t_next=runtime_t_next,
         dt=runtime_dt,
+        step_h=step,
+        step_mode=resolved_mode,
         _versions=tuple(value._version for value in owned),  # noqa: SLF001 -- PyTorch mutation counters and owned request versions protect input identity
         _owner_token=_PREPARED_REQUEST_TOKEN,
+        _admitted_step=(step, resolved_mode),
     )
 
 
@@ -626,7 +722,7 @@ def _require_prepared_request(
     context: TransientInferenceContext,
     request: TransientPreparedRequest,
 ) -> None:
-    """Require one request created for the exact active inference context."""
+    """Require one request created for the exact active inference context, its step and mode still the admitted ones and those of its ``dt``."""
     if not isinstance(request, TransientPreparedRequest) or request.context is not context:
         msg = "Prepared transient request must belong to the exact inference context."
         raise TypeError(msg)
@@ -636,6 +732,18 @@ def _require_prepared_request(
         raise RuntimeError(msg)
     if tuple(value._version for value in tensors) != request._versions:  # noqa: SLF001 -- PyTorch mutation counters and owned request versions protect input identity
         msg = "Prepared transient request tensors were mutated after strict admission."
+        raise RuntimeError(msg)
+    # A dataclass replacement keeps the owner token and the tensor versions, so the step and mode must still be the
+    # admitted ones, and the step must still be the one of dt and the mode the one of the trained steps.
+    if (
+        (request.step_h, request.step_mode) != request._admitted_step  # noqa: SLF001 -- the owner's admission record of its own request
+        or not times_agree(request.dt, request.step_h)
+        or _step_mode(context, request.step_h) != request.step_mode
+    ):
+        msg = (
+            f"Prepared transient request step {request.step_h} h or mode {request.step_mode!r} "
+            "disagrees with its admitted step and mode, its dt or the trained steps."
+        )
         raise RuntimeError(msg)
 
 
@@ -693,8 +801,11 @@ def window_transient_prepared_request(
         t_n=tensors[4],
         t_next=tensors[5],
         dt=tensors[6],
+        step_h=request.step_h,
+        step_mode=request.step_mode,
         _versions=tuple(value._version for value in tensors),  # noqa: SLF001 -- PyTorch mutation counters and owned request versions protect input identity
         _owner_token=_PREPARED_REQUEST_TOKEN,
+        _admitted_step=request._admitted_step,  # noqa: SLF001 -- a window keeps its source request's admission record
     )
 
 
@@ -771,14 +882,16 @@ def _timed_predict(
     return prediction, next_hidden, timer.finish()
 
 
-def _timing(*, seconds: float, context: TransientInferenceContext, mode: Literal["one_step", "autonomous_rollout"], calls: int) -> TransientTiming:
-    """Build factual timing metadata without derived performance claims."""
+def _timing(*, seconds: float, request: TransientPreparedRequest, mode: Literal["one_step", "autonomous_rollout"], calls: int) -> TransientTiming:
+    """Build factual timing metadata of one request, with its step and mode, without derived performance claims."""
     return TransientTiming(
         model_seconds=seconds,
-        device=str(context.device),
-        precision=context.precision,
+        device=str(request.context.device),
+        precision=request.context.precision,
         mode=mode,
         model_calls=calls,
+        step_h=request.step_h,
+        step_mode=request.step_mode,
     )
 
 
@@ -794,6 +907,7 @@ def predict_prepared_transient_step(
         request.boundary[:, 0],
         request.scalars,
         request.t_n[:, 0],
+        request.dt[:, 0],
     )
     scaled_delta, _, seconds = _timed_predict(context, step_input, hidden=None)
     scaled_delta = scaled_delta.to(
@@ -806,7 +920,7 @@ def predict_prepared_transient_step(
     )
     timing = _timing(
         seconds=seconds,
-        context=context,
+        request=request,
         mode="one_step",
         calls=1,
     )
@@ -827,6 +941,8 @@ def predict_transient_step(
     t_n: torch.Tensor,
     t_next: torch.Tensor,
     dt: torch.Tensor,
+    step_h: float,
+    step_mode: TransientStepMode = "trained_step",
     airflow_source: str | None = None,
     external_airflow: torch.Tensor | None = None,
 ) -> TransientStepResult:
@@ -840,6 +956,8 @@ def predict_transient_step(
         t_n=t_n,
         t_next=t_next,
         dt=dt,
+        step_h=step_h,
+        step_mode=step_mode,
         airflow_source=airflow_source,
         external_airflow=external_airflow,
     )
@@ -867,6 +985,7 @@ def rollout_prepared_transient_autonomous(
                 request.boundary[:, index],
                 request.scalars,
                 request.t_n[:, index],
+                request.dt[:, index],
             )
             scaled_delta, hidden = rollout.predict_step(
                 context.model,
@@ -891,7 +1010,7 @@ def rollout_prepared_transient_autonomous(
         scaled_deltas=deltas,
         timing=_timing(
             seconds=seconds,
-            context=context,
+            request=request,
             mode="autonomous_rollout",
             calls=request.length,
         ),
@@ -906,7 +1025,7 @@ def teacher_forced_prepared_transient_diagnostic(
     capture: Iterable[int] = (),
 ) -> TransientTeacherForcedResult:
     """
-    Predict every step from its reference state while carrying the RNO state.
+    Predict every step from its reference state while carrying the hidden state of a recurrent model.
 
     Parameters
     ----------
@@ -947,7 +1066,7 @@ def teacher_forced_prepared_transient_diagnostic(
     if any(isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= request.length for value in positions):
         msg = "Captured hidden-state positions must be step counts within the request."
         raise ValueError(msg)
-    if context.model_kind != "rno" and positions:
+    if positions and not model_factory.carries_hidden_state(context.model_kind):
         msg = "Stateless transient models expose no hidden state."
         raise ValueError(msg)
     next_states = reference_states.new_empty(expected_shape)
@@ -965,6 +1084,7 @@ def teacher_forced_prepared_transient_diagnostic(
                 request.boundary[:, index],
                 request.scalars,
                 request.t_n[:, index],
+                request.dt[:, index],
             )
             scaled_delta, hidden = rollout.predict_step(
                 context.model,
@@ -987,7 +1107,7 @@ def teacher_forced_prepared_transient_diagnostic(
         scaled_deltas=scaled_deltas,
         decoded_deltas=decoded_deltas,
         step_seconds=step_seconds,
-        timing=_timing(seconds=sum(step_seconds), context=context, mode="one_step", calls=request.length),
+        timing=_timing(seconds=sum(step_seconds), request=request, mode="one_step", calls=request.length),
         captured_hidden=captured,
     )
 
@@ -1002,9 +1122,9 @@ def rollout_prepared_transient_autonomous_diagnostic(
     Preserve each case's computed prediction prefix and stop that case before non-finite feedback.
 
     The other cases of the request continue (see :func:`rollout.autonomous_rollout`).
-    ``initial_hidden`` continues an RNO state built over the reference prefix
-    of the same trajectory, for example by
-    :func:`teacher_forced_prepared_transient_diagnostic`.
+    ``initial_hidden`` continues a hidden state built over the earlier part of the same
+    trajectory: over its reference prefix by :func:`teacher_forced_prepared_transient_diagnostic`,
+    or over its own predictions, as the ``final_hidden`` of the preceding request.
     """
     _require_prepared_request(context, request)
     timer = _ModelCallTimer(context.device)
@@ -1017,6 +1137,7 @@ def rollout_prepared_transient_autonomous_diagnostic(
             boundary=request.boundary,
             scalars=request.scalars,
             t_n=request.t_n,
+            dt=request.dt,
             model_kind=context.model_kind,
             initial_hidden=initial_hidden,
             model_call=timer.measure,
@@ -1024,9 +1145,10 @@ def rollout_prepared_transient_autonomous_diagnostic(
     return TransientRolloutResult(
         states=result.physical_prediction,
         scaled_deltas=result.scaled_delta,
-        timing=_timing(seconds=timer.finish(), context=context, mode="autonomous_rollout", calls=int(result.prediction_available.any(0).sum())),
+        timing=_timing(seconds=timer.finish(), request=request, mode="autonomous_rollout", calls=int(result.prediction_available.any(0).sum())),
         decoded_deltas=result.decoded_delta,
         prediction_available=result.prediction_available,
+        final_hidden=result.final_hidden,
     )
 
 
@@ -1040,6 +1162,8 @@ def rollout_transient_autonomous(
     t_n: torch.Tensor,
     t_next: torch.Tensor,
     dt: torch.Tensor,
+    step_h: float,
+    step_mode: TransientStepMode = "trained_step",
     airflow_source: str | None = None,
     external_airflow: torch.Tensor | None = None,
 ) -> TransientRolloutResult:
@@ -1053,6 +1177,8 @@ def rollout_transient_autonomous(
         t_n=t_n,
         t_next=t_next,
         dt=dt,
+        step_h=step_h,
+        step_mode=step_mode,
         airflow_source=airflow_source,
         external_airflow=external_airflow,
     )

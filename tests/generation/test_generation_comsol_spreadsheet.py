@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
+from src import generation
 from src.generation.contracts import generation_contracts_comsol_spreadsheet as spreadsheet
 
 if TYPE_CHECKING:
@@ -202,6 +203,42 @@ def test_comment_after_numeric_data_fails_clearly(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("header", "repeated_temporal_descriptors", "admitted"),
+    [
+        ("T (K) @ t=27,T (K) @ t=27", True, True),
+        ("T (K) @ t=27,T (K) @ t=27", False, False),
+        ("x (m),x (m)", True, False),
+    ],
+    ids=["temporal_descriptor_admitted", "temporal_descriptor_by_default", "plain_name"],
+)
+def test_header_admits_repeated_temporal_descriptors_only_on_request(
+    tmp_path: Path, header: str, repeated_temporal_descriptors: bool, admitted: bool
+) -> None:
+    """A temporal caller may leave repeated temporal descriptors to temporal grouping; every other repeated header name fails closed."""
+    path = tmp_path / "repeated.csv"
+    path.write_text(f"% Model,model.mph\n% {header}\n0,1\n", encoding="utf-8")
+
+    def read() -> spreadsheet.ComsolSpreadsheetTable:
+        return spreadsheet.read_comsol_spreadsheet(path, delimiter=",", repeated_temporal_descriptors=repeated_temporal_descriptors)
+
+    if not admitted:
+        with pytest.raises(ValueError, match="duplicate fields"):
+            read()
+        return
+    assert read().raw_header == ("T (K) @ t=27", "T (K) @ t=27")
+
+
+def test_mapped_export_roles_refuse_repeated_temporal_descriptors(tmp_path: Path) -> None:
+    """Steady, global and final-status roles read without the temporal request, so a repeated descriptor beside their columns fails."""
+    path = tmp_path / "global.csv"
+    path.write_text("% Model,model.mph\n% x (m),T (K) @ t=27,T (K) @ t=27\n0,1,2\n", encoding="utf-8")
+    contract = {"role": "global", "delimiter": ",", "columns": {"x": "x"}, "units": {"x": "m"}}
+
+    with pytest.raises(ValueError, match="duplicate fields"):
+        generation.publication.storage._mapped_table([path], contract)
+
+
 def test_temporal_descriptor_preserves_expression_and_header_precision() -> None:
     """Parse only the trailing declared unit and temporal suffix."""
     descriptor = spreadsheet.parse_temporal_column_descriptor(
@@ -214,11 +251,46 @@ def test_temporal_descriptor_preserves_expression_and_header_precision() -> None
     assert descriptor.state_time_text_atol == pytest.approx(0.0005)
 
 
+@pytest.mark.parametrize("state_major", [True, False], ids=["state_major", "source_major"])
+def test_temporal_grouping_assigns_a_repeated_printed_time_to_successive_states(state_major: bool) -> None:
+    """A stop at 27.0003 h prints as a second t=27 state; the k-th descriptor of each source with that time belongs to the k-th state."""
+    times = (26.0, 27.0, 27.0003)
+    sources = tuple(_TEMPORAL_UNITS.items())
+    pairs = [(state, source) for state in range(len(times)) for source in range(len(sources))]
+    if not state_major:
+        pairs.sort(key=lambda pair: (pair[1], pair[0]))
+    header = [f"{sources[source][0]} ({sources[source][1]}) @ t={times[state]:.5g}" for state, source in pairs]
+    assert header.count("T (K) @ t=27") == 2
+
+    groups = spreadsheet.group_temporal_columns(header, expected_units=_TEMPORAL_UNITS)
+
+    assert [group.state_time for group in groups] == [26.0, 27.0, 27.0]
+    for state, group in enumerate(groups):
+        for source, (name, _unit) in enumerate(sources):
+            assert group.column_index(name) == pairs.index((state, source))
+
+
+def test_temporal_grouping_keeps_unique_printed_times_independent_of_source_order() -> None:
+    """Without a repeated printed time a later source may list its states in any order; the printed time owns each column."""
+    order = {"t": (0, 9)}
+    header = [f"{s} ({u}) @ t={t}" for s, u in _TEMPORAL_UNITS.items() for t in order.get(s, (9, 0))]
+
+    groups = spreadsheet.group_temporal_columns(header, expected_units=_TEMPORAL_UNITS)
+
+    assert [group.state_time for group in groups] == [0.0, 9.0]
+    assert groups[0].column_index("T") == header.index("T (K) @ t=0")
+
+
 @pytest.mark.parametrize(
     ("header", "match"),
     [
         (_wide_header((0.0,))[:-1], "incomplete"),
-        ([*_wide_header((0.0,)), "T (K) @ t=0"], "repeats logical"),
+        ([*_wide_header((0.0,)), "T (K) @ t=0"], "incomplete"),
+        ([*_wide_header((0.0, 1.0)), *_wide_header((0.0,))], "strictly increasing"),
+        (
+            [f"{s} ({u}) @ t={t:g}" for s, u in _TEMPORAL_UNITS.items() for t in ((0, 9, 27, 18, 27) if s == "T" else (0, 9, 18, 27, 27))],
+            "strictly increasing",
+        ),
         (_wide_header((1.0, 0.0)), "strictly increasing"),
         (["T (degC) @ t=0"], "exact declared unit"),
         (["T (K) @ t=broken"], "Malformed"),

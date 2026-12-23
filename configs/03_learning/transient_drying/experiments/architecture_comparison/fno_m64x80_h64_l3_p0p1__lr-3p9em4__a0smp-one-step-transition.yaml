@@ -8,7 +8,7 @@ model:
     n_layers: 3  # Number of Fourier layers; affects capacity and compute.
 
 optimizer:
-  lr: 3.883614530748613e-4  # Initial learning rate; placeholder until the fno_a0_search study selects it.
+  lr: 3.9e-4  # Initial learning rate; placeholder until the fno_a0_search study selects it.
 
 training:
   a0:
@@ -18,9 +18,9 @@ training:
   b:
     memory_batch: 1  # One rollout window at a time; this FNO's B exceeds 48 GB with two (GPU probe 156).
     sampling:
-      mode: rollout_window  # Self-fed rollout windows of the base rollout_length.
-      window_stride: 32  # Step between rollout-window starts in the sampled trajectory.
-      window_offset: 0  # Starting offset applied when selecting rollout windows.
+      mode: rollout_window  # Self-fed rollout windows of the base rollout_length_h.
+      window_stride_h: 32  # Hours between rollout-window starts along a chain.
+      window_offset_h: 0  # Hours from the chain start to the first rollout-window placement.
   a1:
     memory_batch: 16  # A1 trains A0's teacher-forced protocol, so it computes as many units at once as A0.
 

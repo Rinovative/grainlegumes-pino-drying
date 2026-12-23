@@ -4,6 +4,14 @@ Responsibilities:
   - Check persisted run catalogs, task-aware workspace dispatch, stage lineage, and comparison
     admission
   - Check the stage-history read after run admission and the study-summary read
+  - Check that a transient run is one catalog entry per evaluated step whose step and mode reach the single and comparison
+    loads, that a scoped artifact serves only the entry of its own step and mode, and that runs evaluated at different steps
+    of one Evaluation configuration pass the compatibility check
+  - Check that one run compared at two steps is named by each Δt once, in its label and in the label the panel shows, and
+    never by its artifact folder
+  - Check that custom run names keyed by the storage-relative run directory (``03_experiments/...``, also where the
+    experiments directory is a link) replace a run's label in its views stripped, and fail closed on an unknown key, an
+    empty name or a name shared once stripped
 
 Design principles:
   - Discovery stays read-only and distinguishes readiness from active staging
@@ -18,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -86,6 +95,7 @@ def _write_run(
     physics: bool | None = False,
     model_kind: str | None = "fno",
     a0_run_name: str | None = None,
+    time_steps_h: list[float] | None = None,
 ) -> Path:
     """Write one compact persisted leaf; its saved split holds the ID Dataset plus one additional OOD part unless ``split`` is false."""
     stage_id = comparison_arm if comparison_arm in {"a0", "b", "a1"} else "a0" if stage == "a" else "b" if stage == "b" else "single"
@@ -116,6 +126,7 @@ def _write_run(
         "data": {
             "train_dataset": "dataset-id",
             "material_ood_datasets": [],  # The OOD roles come from the saved split, never from these ids.
+            **({} if time_steps_h is None else {"time_steps_h": time_steps_h}),
         },
     }
     if model_kind is not None:  # None leaves the model block out, as an incomplete saved config does.
@@ -158,7 +169,7 @@ def _write_run(
         common.serialization.atomic_torch_save(payload, common.paths.resolve_split_indices_path(run_dir))
     if artifact:
         second_root = run_dir / "analysis" / "material_ood" / "dataset-ood"
-        for artifact_root in (run_dir / "analysis" / "id", second_root):
+        for role, artifact_root in (("id", run_dir / "analysis" / "id"), ("material_ood", second_root)):
             artifact_root.mkdir(parents=True)
             (artifact_root / "cases.parquet").write_bytes(b"parquet")
             payload_root = artifact_root / "npz"
@@ -168,6 +179,7 @@ def _write_run(
                 "artifact_kind": discovery.transient_artifact.TRANSIENT_ARTIFACT_KIND if task == "transient_drying" else "steady_artifact",
                 "task": task,
                 "run": {"task": task},
+                "dataset": {"role": role},
                 "outputs": artifact_contracts.artifact_output_manifest(artifact_root),
             }
             (artifact_root / "artifact_provenance.json").write_text(json.dumps(marker), encoding="utf-8")
@@ -179,8 +191,9 @@ def _write_scoped_artifact(
     *,
     run_dir: Path,
     role: str = "id",
+    evaluated_step: dict[str, Any] | None = None,
 ) -> Path:
-    """Write one compact marker-complete selected-case discovery fixture."""
+    """Write one compact marker-complete selected-case discovery fixture, at ``evaluated_step`` when given."""
     config = yaml.safe_load((run_dir / "config.yaml").read_text())
     summary = json.loads((run_dir / "summary.json").read_text())
     scoped = root / "transient_drying" / "scoped_artifacts" / "one-case"
@@ -208,7 +221,8 @@ def _write_scoped_artifact(
                 "canonical_publication_eligible": False,
                 "selected_case_ids": selected,
                 "saved_case_ids_by_source": [selected],
-            }
+            },
+            **({} if evaluated_step is None else {"evaluated_step": evaluated_step}),
         },
         "outputs": artifact_contracts.artifact_output_manifest(scoped),
     }
@@ -394,7 +408,7 @@ def test_selection_state_synchronizes_cross_experiment_task_and_artifact_coordin
     changes: list[frozenset[str]] = []
     state.observe(lambda _before, _after, changed: changes.append(changed))
 
-    state.select_catalog_runs((first, second))
+    state.select_catalog_runs((str(first.resolve()), str(second.resolve())))  # the catalog keys of runs without an evaluated step
     state.select_scope("single")
     state.bind_capabilities(
         selection.EvaluationViewCapabilities(
@@ -500,7 +514,8 @@ def test_run_overview_uses_material_first_roles_and_shared_protocol_labels(
         spatial_stride=1,
     )
     controller = workspace._EvaluationWorkspaceController.__new__(workspace._EvaluationWorkspaceController)
-    controller._labels = {record.run_dir: "FNO · seed 17"}
+    controller._labels = {record.key: "FNO · seed 17"}
+    controller._keys = workspace._run_keys([record], tmp_path)
     html = controller._status_html(
         record,
         selected_roles=("id", "material_ood"),
@@ -940,7 +955,7 @@ def test_a_selection_made_while_another_loads_is_the_one_that_stays(tmp_path: Pa
 
     newer, older = workflows["steady_flow"], workflows["transient_drying"]
     assert controller._workflow is newer
-    assert controller._labels[steady_run.resolve()] in controller.view.status.text
+    assert controller._labels[str(steady_run.resolve())] in controller.view.status.text
     assert controller.view.status.level == "normal"
     assert "older load failed" not in controller._details
     assert older.close_count == (0 if older_load_fails else 1)
@@ -1140,11 +1155,13 @@ def test_comparison_rejects_same_objective_with_different_persisted_protocol(
         tmp_path,
         leaf="protocol-one",
         evaluation={"objective": objective, "metrics": [{"id": "metric"}], "rollout": {"origins": "early"}},
+        time_steps_h=[1.0],
     )
     second = _write_run(
         tmp_path,
         leaf="protocol-two",
         evaluation={"objective": objective, "metrics": [{"id": "metric"}], "rollout": {"origins": "all"}},
+        time_steps_h=[1.0],
     )
     by_path = {run.run_dir: run for run in discovery.discover_evaluation_runs(tmp_path).runs}
     selected = (by_path[first.resolve()], by_path[second.resolve()])
@@ -1171,6 +1188,135 @@ def test_comparison_metadata_rejects_incompatible_scientific_contracts(tmp_path:
         issues = workspace._compatibility_issues((reference, peer), _labels_of((reference, peer)))
         assert len(issues) == 1
         assert expected_label in issues[0]
+
+
+def _write_step_artifact(role_root: Path, step: float, mode: discovery.artifact_plan.StepMode = "trained_step") -> Path:
+    """Write one marker-complete transient artifact in the folder of its evaluated step below one role folder."""
+    folder = role_root / discovery.artifact_plan.EvaluationStep(step, mode).folder_name
+    (folder / "npz").mkdir(parents=True)
+    (folder / "cases.parquet").write_bytes(b"parquet")
+    (folder / "npz" / "case-0.npz").write_bytes(b"npz")
+    marker = {
+        "artifact_kind": discovery.transient_artifact.TRANSIENT_ARTIFACT_KIND,
+        "task": "transient_drying",
+        "run": {"task": "transient_drying"},
+        "dataset": {"role": role_root.name},
+        "evaluation": {"evaluated_step": {"time_step_h": step, "step_mode": mode}},
+        "outputs": artifact_contracts.artifact_output_manifest(folder),
+    }
+    (folder / artifact_contracts.ARTIFACT_PROVENANCE_FILENAME).write_text(json.dumps(marker), encoding="utf-8")
+    return folder
+
+
+def test_each_evaluated_step_is_one_catalog_entry_whose_step_reaches_the_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run trained at 0.25 h and 1 h is listed once per step, and the single and comparison loads name the step they show."""
+    run_dir = _write_run(tmp_path, leaf="two-steps", time_steps_h=[0.25, 1.0]).resolve()
+    for step in (0.25, 1.0):
+        _write_step_artifact(run_dir / "analysis" / "id", step)
+    runs = discovery.discover_evaluation_runs(tmp_path).runs
+    steps = [discovery.artifact_plan.EvaluationStep(step, "trained_step") for step in (0.25, 1.0)]
+    recorded = [run.evaluation_step for run in runs]
+    assert None not in recorded
+    assert sorted((step for step in recorded if step is not None), key=lambda step: step.time_step_h) == steps
+    assert {run.id_artifact.state for run in runs} == {"ready"}
+    calls: list[dict[str, Any]] = []
+
+    def prepare(*_args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(panel=widgets.Label("loaded"), refused_roles={}, close=lambda: None)
+
+    monkeypatch.setattr(workspace.workflow, "prepare_single_model_evaluation_workspace", prepare)
+    monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
+    single = workspace.prepare_single_model_evaluation_workspace(experiments_root=tmp_path)
+    assert single._controller is not None
+    quarter = next(run for run in runs if run.evaluation_step == steps[0])
+    single._controller.runs.select([quarter.key])
+    assert calls[-1]["evaluation_step"] == steps[0]
+    single.close()
+    compared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path)
+    assert compared._controller is not None
+    compared._controller.runs.select([run.key for run in runs])
+    assert set(calls[-1]["evaluation_steps"]) == set(steps)
+    assert compared.selection_state is not None
+    assert compared.selection_state.selection.run_dirs == (run_dir, run_dir)
+    compared.close()
+
+
+def test_a_validation_artifact_is_listed_where_it_exists_and_shown_only_without_a_held_out_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without one no run lists «Validation»; alone it loads as such with the held-out roles missing; beside ID it stays unopened with its reason."""
+    leaves = {name: _write_run(tmp_path, leaf=name, time_steps_h=[1.0]).resolve() for name in ("plain", "alone", "beside")}
+    for name in ("alone", "beside"):
+        _write_step_artifact(leaves[name] / "analysis" / "validation", 1.0)
+    _write_step_artifact(leaves["beside"] / "analysis" / "id", 1.0)
+    runs = {run.run_dir: run for run in discovery.discover_evaluation_runs(tmp_path).runs}
+    plain, alone, beside = (runs[leaves[name]] for name in ("plain", "alone", "beside"))
+    assert plain.validation_artifact is None
+    assert not plain.action_enabled
+    assert alone.validation_artifact is not None
+    assert (alone.validation_artifact.state, alone.id_artifact.state, alone.action_enabled) == ("ready", "missing", True)
+    assert "--split validation" not in alone.artifact_command  # full coverage names the held-out roles only
+    calls: list[dict[str, Any]] = []
+
+    def prepare(*_args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(panel=widgets.Label("loaded"), refused_roles=kwargs.get("refused_roles", {}), close=lambda: None)
+
+    monkeypatch.setattr(workspace.workflow, "prepare_single_model_evaluation_workspace", prepare)
+    monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
+    single = workspace.prepare_single_model_evaluation_workspace(experiments_root=tmp_path)
+    controller = single._controller
+    assert controller is not None
+    controller.runs.select([plain.key])
+    assert "Validation" not in controller._details
+    controller.runs.select([alone.key])
+    assert calls[-1]["artifact_roles"] == ("validation",)
+    assert "Validation · available" in controller._details
+    assert "ID · missing" in controller._details
+    controller.runs.select([beside.key])
+    assert calls[-1]["artifact_roles"] == ("id",)
+    assert "Validation (never shown beside held-out cases)" in controller._details
+    single.close()
+
+    compared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path)
+    assert compared._controller is not None
+    compared._controller.runs.select([alone.key, beside.key])
+    assert calls[-1]["artifact_roles"] == ("validation",)  # the one role both hold
+    assert set(calls[-1]["refused_roles"]) == {"id"}
+    compared.close()
+    assert workspace._shown_together(("id", "validation")) == ("id",)
+
+
+def test_an_artifact_in_the_folder_of_another_role_is_never_listed_as_ready(tmp_path: Path) -> None:
+    """A complete validation artifact copied to ``analysis/id`` records validation, so the catalog offers no ID test."""
+    run_dir = _write_run(tmp_path, leaf="copied", time_steps_h=[1.0]).resolve()
+    _write_step_artifact(run_dir / "analysis" / "validation", 1.0)
+    shutil.copytree(run_dir / "analysis" / "validation", run_dir / "analysis" / "id")
+    (run,) = discovery.discover_evaluation_runs(tmp_path).runs
+    assert run.validation_artifact is not None
+    assert (run.validation_artifact.state, run.id_artifact.state) == ("ready", "invalid")
+
+
+def test_a_scoped_artifact_serves_only_the_entry_of_its_own_step_and_mode(tmp_path: Path) -> None:
+    """A selected-case artifact evaluated at an untrained 0.5 h step is not the 1 h entry's artifact but one of its own entry."""
+    run_dir = _write_run(tmp_path, leaf="scoped-step", run_name="scientific-scoped-step", time_steps_h=[1.0])
+    scoped = _write_scoped_artifact(tmp_path, run_dir=run_dir, evaluated_step={"time_step_h": 0.5, "step_mode": "untrained_step"})
+    by_step = {run.evaluation_step: run for run in discovery.discover_evaluation_runs(tmp_path).runs}
+    hourly = by_step[discovery.artifact_plan.EvaluationStep(1.0, "trained_step")]
+    assert hourly.id_artifact.state == "missing"
+    untrained = by_step[discovery.artifact_plan.EvaluationStep(0.5, "untrained_step")]
+    assert (untrained.id_artifact.state, untrained.id_artifact.root) == ("scoped_partial", scoped)
+
+
+def test_runs_evaluated_at_different_steps_pass_the_compatibility_check_of_their_shared_protocol(tmp_path: Path) -> None:
+    """A 1 h and a 0.25 h run with one Evaluation configuration are compatible; the evaluated step is no protocol difference."""
+    evaluation = {"objective": {"id": "normalized_drying_group_macro_rmse"}, "metrics": [{"id": "metric"}]}
+    for leaf, steps in (("hourly", [1.0]), ("quarter", [0.25])):
+        _write_run(tmp_path, leaf=leaf, evaluation=evaluation, time_steps_h=steps)
+    runs = discovery.discover_evaluation_runs(tmp_path).runs
+    assert {run.evaluation_step.time_step_h for run in runs if run.evaluation_step is not None} == {0.25, 1.0}
+    assert workspace._compatibility_issues(runs, _labels_of(runs)) == ()
 
 
 def _widget_tree(widget: widgets.Widget) -> tuple[widgets.Widget, ...]:
@@ -1221,11 +1367,11 @@ def test_evaluation_notebooks_execute_without_hardcoded_run_lists(
             options = tuple(str(key) for key in controller.runs.boxes)
             (selected_value,) = controller.runs.selected()
             assert isinstance(selected_value, (str, Path))
-            selected_run = controller._run_by_path(selected_value)
-            switched = next(value for value in options if controller._run_by_path(value).task != selected_run.task)
+            selected_run = controller._run_by_key(str(selected_value))
+            switched = next(value for value in options if controller._run_by_key(value).task != selected_run.task)
             controller.runs.select([switched])
             assert prepared.selection_state is not None
-            assert prepared.selection_state.selection.task == controller._run_by_path(switched).task
+            assert prepared.selection_state.selection.task == controller._run_by_key(switched).task
         else:
             assert len(controller.runs.boxes) == 4
         prepared.close()
@@ -1237,8 +1383,8 @@ def test_optuna_trials_are_skipped_by_recorded_layout_without_hashing_their_chec
 ) -> None:
     """Skip trial leaves (with or without a kept checkpoint) while a normal run is still listed."""
     experiments_root = tmp_path / "03_experiments"
-    kept = _write_run(experiments_root, leaf="trial-kept", trial="0007__fno_m2x2_h4_l1__lr-0p001")
-    removed = _write_run(experiments_root, leaf="trial-removed", trial="0008__fno_m2x2_h4_l1__lr-0p002")
+    kept = _write_run(experiments_root, leaf="trial-kept", trial="0007__fno_m2x2_h4_l1__lr-1em3")
+    removed = _write_run(experiments_root, leaf="trial-removed", trial="0008__fno_m2x2_h4_l1__lr-2em3")
     (removed / "best_checkpoint.pt").unlink()
     normal = _write_run(experiments_root, leaf="normal")
     study_root = common.paths.resolve_study_dir("transient_drying", "dataset-id", "fno_study", 3, output_root=experiments_root)
@@ -1318,18 +1464,19 @@ def test_comparison_labels_carry_seed(tmp_path: Path) -> None:
     assert len(set(labels)) == 2
 
 
-def test_comparison_labels_name_the_model_family_by_its_display_name(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("kind", "name"), [("fno", "FNO"), ("rno", "RNO"), ("urno", "U-RNO")])
+def test_comparison_labels_name_the_model_family_by_its_display_name(tmp_path: Path, kind: str, name: str) -> None:
     """A plain and a physics-informed run of one architecture and seed read FNO and PI-FNO, not their architecture descriptor."""
-    _write_run(tmp_path, leaf="plain", family="plain", seed=9)
-    _write_run(tmp_path, leaf="physics", family="physics", seed=9, physics=True)
-    runs = sorted(discovery.discover_evaluation_runs(tmp_path).runs, key=lambda run: run.model_family or "")
-    assert [run.model_family for run in runs] == ["fno", "pi-fno"]
-    assert workspace._run_labels(tuple(runs)) == ("FNO · seed 9", "PI-FNO · seed 9")
+    _write_run(tmp_path, leaf="plain", family="plain", seed=9, model_kind=kind)
+    _write_run(tmp_path, leaf="physics", family="physics", seed=9, model_kind=kind, physics=True)
+    runs = sorted(discovery.discover_evaluation_runs(tmp_path).runs, key=lambda run: run.model_family != kind)
+    assert [run.model_family for run in runs] == [kind, f"pi-{kind}"]
+    assert workspace._run_labels(tuple(runs)) == (f"{name} · seed 9", f"PI-{name} · seed 9")
 
 
-def _labels_of(runs: Any) -> dict[Path, str]:
-    """Return the short label of each run by its directory, as the workspace controller holds them."""
-    return dict(zip((run.run_dir for run in runs), workspace._run_labels(runs), strict=True))
+def _labels_of(runs: Any) -> dict[str, str]:
+    """Return the short label of each run by its catalog key, as the workspace controller holds them."""
+    return dict(zip((run.key for run in runs), workspace._run_labels(runs), strict=True))
 
 
 def _label_run(
@@ -1352,6 +1499,8 @@ def _label_run(
         dataset_id=None,
         run_name=run_name or Path(run_dir).name,
         run_dir=Path(run_dir),
+        evaluation_step=None,
+        key=run_dir,
     )
 
 
@@ -1371,7 +1520,7 @@ def test_run_labels_stay_unique_through_the_shortest_separating_facet() -> None:
 
 def test_run_labels_stay_unique_and_compact_when_no_saved_facet_separates_the_runs() -> None:
     """Runs no saved facet tells apart get a short digest of their directory, never their full run name or path."""
-    name = "architecture_comparison__fno_m64x64_h32_l7__lr-0p000532"
+    name = "architecture_comparison__fno_m64x64_h32_l7__lr-5p3em4"
     runs = (_label_run("B", run_dir="/x/a/b", run_name=name), _label_run("B", run_dir="/x/b/a", run_name=name))
     labels = workspace._run_labels(runs)
     assert len(set(labels)) == 2
@@ -1380,6 +1529,24 @@ def test_run_labels_stay_unique_and_compact_when_no_saved_facet_separates_the_ru
         assert "fno_m64x64" not in label
         assert "/x/" not in label
         assert len(label) <= len("FNO · B · seed 9 · ") + 24
+
+
+def test_one_run_compared_at_two_steps_is_named_by_each_delta_t_once_never_by_its_artifact_folder() -> None:
+    """One run selected at 0.25 h and at 1 h: the comparison labels and the labels the panel shows name each Δt once, no ``dt-`` folder."""
+    steps = [discovery.artifact_plan.EvaluationStep(step, "trained_step") for step in (0.25, 1.0)]
+    runs: tuple[Any, ...] = tuple(SimpleNamespace(**{**vars(_label_run("B")), "evaluation_step": step, "key": f"/x/a@{step}"}) for step in steps)
+    labels = workspace._run_labels(runs, compared=True)
+    panel = analysis.evaluation.panel
+    shown = panel._step_runs(
+        {label: panel.FrameRun(label, named=True) for label in labels},
+        {label: (step.time_step_h, step.step_mode) for label, step in zip(labels, steps, strict=True)},
+    )
+    assert shown is not None
+    for label, step in zip(labels, steps, strict=True):
+        delta_t = analysis.evaluation.plots.transient.step_display(step.time_step_h, step.step_mode)
+        for text in (label, shown[label].shown):
+            assert "dt-" not in text
+            assert (text.count("Δt"), text.count(delta_t)) == (1, 1), text
 
 
 def test_run_label_without_a_resolved_family_keeps_the_model_descriptor() -> None:
@@ -1393,13 +1560,15 @@ def test_details_table_labels_are_bold_nowrap_and_values_left_aligned(tmp_path: 
     _write_run(tmp_path, leaf="table")
     record = discovery.discover_evaluation_runs(tmp_path).runs[0]
     controller = workspace._EvaluationWorkspaceController.__new__(workspace._EvaluationWorkspaceController)
-    controller._labels = {record.run_dir: "FNO · seed 17"}
+    controller._labels = {record.key: "FNO · seed 17"}
+    controller._keys = workspace._run_keys([record], tmp_path)
     html = controller._status_html(record, selected_roles=())
-    assert html.count("<th style='font-weight:bold;text-align:left;vertical-align:top;white-space:nowrap;") == html.count("<th ") == 12
-    assert html.count("<td style='text-align:left;vertical-align:top'>") == 12
+    assert f"Run directory</th><td style='text-align:left;vertical-align:top'>{_run_key(record.run_dir, tmp_path)}</td>" in html
+    assert html.count("<th style='font-weight:bold;text-align:left;vertical-align:top;white-space:nowrap;") == html.count("<th ") == 13
+    assert html.count("<td style='text-align:left;vertical-align:top'>") == 13
     assert "margin-left:0" in html.split("<table style='", 1)[1].split("'", 1)[0]
     assert f"Model</th><td style='text-align:left;vertical-align:top'>FNO · seed 17 ({record.model_label})</td>" in html
-    controller._labels = {record.run_dir: f"{record.model_label} · seed 17"}  # a descriptor fallback label already names the descriptor
+    controller._labels = {record.key: f"{record.model_label} · seed 17"}  # a descriptor fallback label already names the descriptor
     assert f"'>{record.model_label} · seed 17</td>" in controller._status_html(record, selected_roles=())
 
 
@@ -1478,9 +1647,10 @@ def test_a_missing_or_unregistered_model_block_keeps_the_run_listed_disabled_wit
 
 
 def test_colliding_model_labels_are_distinct_at_actual_controller_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Open compatible cross-experiment models with distinct readable presentation labels."""
+    """Open compatible cross-experiment models with distinct readable labels; what they share reaches the panel once, as subtitle."""
     paths = tuple(_write_run(tmp_path, leaf=name, family=name, artifact=True) for name in ("first-experiment", "second-experiment"))
     calls: list[tuple[tuple[Path, ...], tuple[str, ...]]] = []
+    subtitles: list[str] = []
 
     def prepare(run_dirs: tuple[Path, ...], **kwargs: Any) -> Any:
         labels = kwargs["labels"]
@@ -1489,27 +1659,32 @@ def test_colliding_model_labels_are_distinct_at_actual_controller_handoff(tmp_pa
         return type("SavedComparison", (), {"panel": widgets.Label("saved comparison"), "refused_roles": {}, "close": lambda _self: None})()
 
     monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
+    monkeypatch.setattr(analysis.evaluation.panel, "set_figure_subtitle", lambda _panel, subtitle: subtitles.append(subtitle))
     prepared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path)
     assert calls
     selected, labels = calls[-1]
     assert set(selected) == set(paths)
     for path, label in zip(selected, labels, strict=True):
         assert path.relative_to(tmp_path).parts[2].split("-")[0] in label
-        assert label.startswith("FNO · seed 17")
+        assert "seed 17" not in label  # both runs share it: it stands in the subtitle, in no label
+    assert subtitles[-1] == "FNO · seed 17"
     controller = prepared._controller
     assert controller is not None
     listed_names = tuple(str(box.description) for box in controller.runs.boxes.values())
     assert len(set(listed_names)) == len(listed_names) == 2
-    assert all(f"{controller._labels[run.run_dir]}: {run.run_name}</li>" in controller._details for run in controller.catalog.runs)
+    passed = dict(zip(selected, labels, strict=True))  # the details name each run by the label its panel got
+    assert all(f"{passed[run.run_dir]}: {run.run_name} <code>" in controller._details for run in controller.catalog.runs)
     prepared.close()
 
 
 def test_a_comparison_that_fails_still_names_each_selected_run_by_its_label_and_full_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed load and an incompatible selection list each run's short label with its full name, as a prepared comparison does."""
+    """A failed load lists each run by its comparison label, an incompatible selection by its catalog label, each with its full name."""
     for name in ("first-experiment", "second-experiment"):
         _write_run(tmp_path, leaf=name, family=name, artifact=True)
+    passed: dict[Path, str] = {}
 
-    def prepare(_run_dirs: tuple[Path, ...], **_kwargs: Any) -> Any:
+    def prepare(run_dirs: tuple[Path, ...], **kwargs: Any) -> Any:
+        passed.update(zip(run_dirs, kwargs["labels"], strict=True))
         message = "the comparison cannot be prepared"
         raise ValueError(message)
 
@@ -1519,11 +1694,131 @@ def test_a_comparison_that_fails_still_names_each_selected_run_by_its_label_and_
     assert controller is not None
     runs = controller.catalog.runs
     assert controller.view.status.level == "error"  # the load failed
-    assert all(f"{controller._labels[run.run_dir]}: {run.run_name}</li>" in controller._details for run in runs)
+    assert all(f"{passed[run.run_dir]}: {run.run_name} <code>" in controller._details for run in runs)
     controller.runs.select([str(runs[0].run_dir)])  # one run alone is no compatible comparison
     assert controller.view.status.level == "warning"
-    assert f"{controller._labels[runs[0].run_dir]}: {runs[0].run_name}</li>" in controller._details
+    assert f"{controller._labels[runs[0].key]}: {runs[0].run_name} <code>" in controller._details
     prepared.close()
+
+
+def _run_key(run_dir: Path, tmp_path: Path) -> str:
+    """Return the ``run_names`` key of a run written below ``tmp_path`` as experiments root: its name, then the run directory below it."""
+    return f"{tmp_path.name}/{run_dir.resolve().relative_to(tmp_path.resolve()).as_posix()}"
+
+
+def test_custom_run_names_replace_the_labels_of_a_comparison_and_a_single_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A custom name keyed by the storage-relative run directory reaches the views as the run's label and gives it no run-key line.
+
+    The other run of the comparison keeps its automatic label; the details list each run with its key, and the run choice keeps
+    its automatic labels.
+    """
+    paths = tuple(_write_run(tmp_path, leaf=name, family=name, artifact=True, seed=seed) for name, seed in (("first", 17), ("second", 18)))
+    passed: list[dict[Path, str]] = []
+    subtitles: list[str] = []
+
+    def prepare(run_dirs: tuple[Path, ...], **kwargs: Any) -> Any:
+        passed.append(dict(zip(run_dirs, kwargs["labels"], strict=True)))
+        return type("SavedComparison", (), {"panel": widgets.Label("saved comparison"), "refused_roles": {}, "close": lambda _self: None})()
+
+    monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
+    monkeypatch.setattr(analysis.evaluation.panel, "set_figure_subtitle", lambda _panel, subtitle: subtitles.append(subtitle))
+    names = {_run_key(paths[0], tmp_path): "Baseline"}
+    prepared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path, run_names=names)
+    first, second = (path.resolve() for path in paths)
+    assert passed[-1] == {first: "Baseline", second: "seed 18"}
+    assert subtitles[-1] == "FNO"  # the seeds differ and the labels name them: no run key
+    controller = prepared._controller
+    assert controller is not None
+    assert f"Baseline: {controller._run_by_key(str(first)).run_name} <code>{_run_key(first, tmp_path)}</code></li>" in controller._details
+    assert "Baseline" not in {str(box.description) for box in controller.runs.boxes.values()}
+    prepared.close()
+
+    single: list[str] = []
+
+    def prepare_single(_run_dir: Path, **kwargs: Any) -> Any:
+        single.append(kwargs["label"])
+        return type("SavedSingle", (), {"panel": widgets.Label("saved single"), "close": lambda _self: None})()
+
+    monkeypatch.setattr(workspace.workflow, "prepare_single_model_evaluation_workspace", prepare_single)
+    both = {_run_key(first, tmp_path): "Baseline", _run_key(second, tmp_path): "Other"}
+    prepared = workspace.prepare_single_model_evaluation_workspace(experiments_root=tmp_path, run_names=both)
+    assert prepared._controller is not None
+    (chosen,) = prepared._controller.runs.selected()
+    assert single == [both[_run_key(Path(str(chosen)), tmp_path)]]
+    prepared.close()
+
+
+def test_a_padded_custom_name_reaches_the_views_stripped_and_the_automatic_label_it_meets_takes_a_facet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two runs alike in every label facet are both «FNO»; «FNO » names the first, which so reads «FNO», and only the second takes a facet."""
+    paths = tuple(_write_run(tmp_path, leaf=name, family=name, artifact=True) for name in ("first", "second"))
+    passed: list[dict[Path, str]] = []
+
+    def prepare(run_dirs: tuple[Path, ...], **kwargs: Any) -> Any:
+        passed.append(dict(zip(run_dirs, kwargs["labels"], strict=True)))
+        return type("SavedComparison", (), {"panel": widgets.Label("saved comparison"), "refused_roles": {}, "close": lambda _self: None})()
+
+    monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
+    monkeypatch.setattr(analysis.evaluation.panel, "set_figure_subtitle", lambda _panel, _subtitle: None)
+    prepared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path, run_names={_run_key(paths[0], tmp_path): "FNO "})
+    first, second = (passed[-1][path.resolve()] for path in paths)
+    assert first == "FNO"
+    assert second.startswith("FNO · ")
+    prepared.close()
+
+
+def test_a_run_key_starts_with_the_experiments_directory_also_where_that_directory_is_a_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    ``storage/03_experiments`` links to a relocated directory: ``03_experiments/`` and the run directory below it key the run.
+
+    The run reaches its view under the custom name of that key, and the details' «Run directory» shows the key.
+    """
+    relocated = tmp_path / "relocated"
+    path = _write_run(relocated, leaf="only", artifact=True)
+    experiments = tmp_path / "storage" / "03_experiments"
+    experiments.parent.mkdir()
+    experiments.symlink_to(relocated, target_is_directory=True)
+    key = f"03_experiments/{path.resolve().relative_to(relocated.resolve()).as_posix()}"
+    labels: list[str] = []
+
+    def prepare(_run_dir: Path, **kwargs: Any) -> Any:
+        labels.append(kwargs["label"])
+        return type("SavedSingle", (), {"panel": widgets.Label("saved single"), "close": lambda _self: None})()
+
+    monkeypatch.setattr(workspace.workflow, "prepare_single_model_evaluation_workspace", prepare)
+    prepared = workspace.prepare_single_model_evaluation_workspace(experiments_root=experiments, run_names={key: "Baseline"})
+    assert labels == ["Baseline"]
+    assert prepared._controller is not None
+    assert f"Run directory</th><td style='text-align:left;vertical-align:top'>{key}</td>" in prepared._controller._details
+    prepared.close()
+
+
+@pytest.mark.parametrize(
+    ("names", "match"),
+    [
+        ({"03_experiments/none": "A"}, "name no discovered run"),
+        ({"FIRST": " "}, "give an empty name"),
+        ({"FIRST": "A", "SECOND": "A"}, "give two runs one name"),
+        ({"FIRST": "Baseline", "SECOND": "Baseline "}, "give two runs one name"),
+    ],
+    ids=["unknown-key", "empty-name", "shared-name", "shared-name-but-whitespace"],
+)
+def test_custom_run_names_fail_closed_naming_the_keys(tmp_path: Path, names: dict[str, str], match: str) -> None:
+    """
+    A key that names no discovered run, an empty name, or one name for two runs refuses the workspace with the keys in the error.
+
+    Names are judged stripped, as every view shows them: «Baseline» and «Baseline » are one name.
+    """
+    keys = {
+        name.upper(): _run_key(_write_run(tmp_path, leaf=name, family=name, artifact=True, seed=seed), tmp_path)
+        for name, seed in (("first", 17), ("second", 18))
+    }
+    given = {keys.get(key, key): name for key, name in names.items()}
+    with pytest.raises(ValueError, match=match) as raised:
+        workspace.prepare_model_comparison_evaluation_workspace(experiments_root=tmp_path, run_names=given)
+    assert all(repr(key) in str(raised.value) for key in given)
 
 
 def test_single_workspace_passes_the_short_label_and_shows_it_in_the_header(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1540,7 +1835,7 @@ def test_single_workspace_passes_the_short_label_and_shows_it_in_the_header(tmp_
     assert labels == ["FNO · seed 17"]
     controller = prepared._controller
     assert controller is not None
-    assert controller.runs.header.summary == "Run: FNO · seed 17"
+    assert controller.runs.header.summary.endswith(labels[0])
     prepared.close()
 
 
@@ -1563,12 +1858,12 @@ def test_labels_come_from_the_whole_catalog_so_an_unselected_run_still_separates
     assert len(set(controller._labels.values())) == 2
     first = labels[-1]
     assert first.startswith("FNO · seed 17 · ")
-    assert controller.runs.header.summary == f"Run: {first}"
+    assert controller.runs.header.summary.endswith(first)
     other = next(key for key in controller.runs.boxes if key not in controller.runs.selected())
     controller.runs.select([other])
     assert labels[-1] != first
     assert labels[-1].startswith("FNO · seed 17 · ")
-    assert controller.runs.header.summary == f"Run: {labels[-1]}"
+    assert controller.runs.header.summary.endswith(labels[-1])
     prepared.close()
 
 
@@ -1581,9 +1876,11 @@ def test_a_b_or_a1_run_stands_below_its_listed_a0_and_an_orphan_stands_unindente
     runs = tuple(sorted(catalog.runs, key=lambda run: run.run_name))
     assert [run.a0_run_name for run in runs] == [None, "u__a0", "missing__a0"]
     monkeypatch.setattr(workspace._EvaluationWorkspaceController, "_render", lambda _self: None)
-    controller = workspace._EvaluationWorkspaceController(replace(catalog, runs=runs), kind="single", title="t", evaluation_compute_device="cpu")
+    controller = workspace._EvaluationWorkspaceController(
+        replace(catalog, runs=runs), kind="single", title="t", evaluation_compute_device="cpu", keys=workspace._run_keys(runs, tmp_path), names={}
+    )
     listed = [str(box.description) for box in controller.runs.boxes.values()]
-    assert listed == [controller._labels[run.run_dir] for run in runs]  # the full run names stay in the details
+    assert listed == [controller._labels[run.key] for run in runs]  # the full run names stay in the details
     assert not {run.run_name for run in runs} & set(listed)
     rows = [row for row in cast("widgets.Box", controller.runs.body).children if isinstance(row, widgets.HBox)]
     margins = [next(row.layout.margin for row in rows if row.children == (box,)) for box in controller.runs.boxes.values()]

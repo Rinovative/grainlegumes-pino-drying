@@ -2,8 +2,11 @@
 
 Responsibilities:
   - Check catalog accounting, lazy source admission, and steady/transient field projection
+  - Check that a point-list Source's views carry one label instead of a Sobol design regime
   - Check the «material, role» labels and evaluation order of published views and the summary naming each package once
   - Check that views no token separates take their exact package key, and that the first view in manifest order opens
+  - Check that a case with one regular state before its exact stop opens and its tensor inspection names the missing pair,
+    while frame admission refuses a one-state clock off its origin or without its declared interval
 
 Design principles:
   - Failed and pending candidates stay visible without fabricated success
@@ -23,18 +26,24 @@ import pandas as pd
 import pytest
 from support.generation_fixtures import successful_source_case
 
-from src import common, datasets, generation
-from src.analysis.eda import eda_capabilities as capabilities
+from src import common, datasets, domain, generation
 from src.analysis.eda import eda_dataframe as dataframe
 from src.analysis.eda import eda_selection as selection
 from src.analysis.eda import eda_sources as sources
+from src.analysis.eda import eda_tables
 from src.analysis.eda import eda_transient as transient
 from src.analysis.eda import eda_viewers as viewers
 from src.analysis.eda import eda_workspace as workspace
 from src.analysis.eda.plots import eda_plot_transient as transient_plots
+from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE, FORMER_DESIGN_RECIPE
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _never_loaded() -> eda_tables.EDATable:
+    """Stand in for the loader of a view whose label or selection alone is under test."""
+    raise AssertionError
 
 
 def _row(
@@ -73,7 +82,28 @@ def _campaign() -> dict:
         "campaign_purpose": "source_generation",
         "domain_profile": "reference_range",
         "original_design_sizes": {"lentil": 2},
+        "design_recipe": DESIGN_RECIPE,
     }
+
+
+def test_a_point_list_source_is_grouped_under_its_own_label_not_under_a_design_regime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A point list's ``test`` and ``parameter_ood`` support batches are bookkeeping: its cases show one label and stay admittable."""
+    rows = (
+        {**_row("case_0001", outcome="successful"), "sampling_regime": "test"},
+        {**_row("case_0002", outcome="successful", domain_profile="parameter_extension"), "sampling_regime": "parameter_ood"},
+    )
+
+    def regimes(recipe: str) -> list[str]:
+        monkeypatch.setattr(
+            sources.generation.publication.catalog,
+            "list_campaigns",
+            lambda task, **_kwargs: ({**_campaign(), "design_recipe": recipe},) if task == "transient_drying" else (),
+        )
+        monkeypatch.setattr(sources.generation.publication.catalog, "list_campaign_cases", lambda *_args, **_kwargs: rows)
+        return [batch.sampling_regime for batch in sources.discover_generated_output_eda_catalog(storage_root=tmp_path).batches]
+
+    assert sorted(regimes(DESIGN_RECIPE)) == sorted(regimes(FORMER_DESIGN_RECIPE)) == ["parameter_ood", "test"]
+    assert regimes("authored_point_list") == ["point_list", "point_list"]
 
 
 def test_catalog_preserves_current_campaign_decisions_without_opening_arrays(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -233,9 +263,15 @@ def test_published_transient_eda_uses_actual_inputs_targets_and_bounded_cases(tr
     frame = view.load()
     assert view.load() is frame
     assert len(calls) == 1
-    assert frame.attrs["available_case_count"] == 4
-    assert frame.attrs["loaded_case_count"] == 1
-    values = {(value.group, value.name): value for value in dataframe.published_tensor_values(frame, view.case_ids[0], transition=0)}
+    assert frame.metadata.available_case_count == 4
+    assert frame.metadata.loaded_case_count == 1
+    # A pair over two stored intervals: its endpoints are explicit stored positions, its boundary row derives from the inlet schedule.
+    values = {(value.group, value.name): value for value in dataframe.published_tensor_values(frame, view.case_ids[0], positions=(0, 2))}
+    inlet = cast("dict[str, Any]", frame.rows.loc[view.case_ids[0], "inlet_conditioning"])
+    times = cast("dict[str, np.ndarray]", frame.rows.loc[view.case_ids[0], "time"])["regular_state_hours"]
+    expected = datasets.contracts.transient.boundary_rows(inlet["schedule"], times[0], times[2], T_amb=inlet["T_amb"])
+    boundary_names = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning]
+    np.testing.assert_array_equal([values["boundary", name].array for name in boundary_names], expected)
     assert {group for group, _name in values} == {
         "state",
         "static",
@@ -243,12 +279,12 @@ def test_published_transient_eda_uses_actual_inputs_targets_and_bounded_cases(tr
         "scalars",
         "next_state",
     }
-    state_trajectories = frame.loc[view.case_ids[0], "state_trajectories"]
+    state_trajectories = frame.rows.loc[view.case_ids[0], "state_trajectories"]
     assert isinstance(state_trajectories, dict)
     states = cast("dict[str, np.ndarray]", state_trajectories)["T"]
-    np.testing.assert_array_equal(values["next_state", "T"].array, states[1])
+    np.testing.assert_array_equal(values["next_state", "T"].array, states[2])
     assert values["next_state", "T"].unit == "K"
-    static_fields = frame.loc[view.case_ids[0], "static_fields"]
+    static_fields = frame.rows.loc[view.case_ids[0], "static_fields"]
     assert isinstance(static_fields, dict)
     np.testing.assert_array_equal(
         values["static", "rho_bu_dry"].array,
@@ -256,7 +292,7 @@ def test_published_transient_eda_uses_actual_inputs_targets_and_bounded_cases(tr
     )
     assert values["static", "rho_bu_dry"].array.shape == (16, 16)
     assert all(value.array.ndim == 0 for (group, _), value in values.items() if group in {"scalars", "boundary"})
-    assert frame.attrs["field_categories"]["dynamic_state"] == (
+    assert (frame.metadata.field_categories or {})["dynamic_state"] == (
         "T",
         "phi",
         "w_surf",
@@ -278,11 +314,8 @@ def test_published_transient_eda_uses_actual_inputs_targets_and_bounded_cases(tr
     for figure in figures:
         assert figure.axes
         plt.close(figure)
-    time = frame.loc[view.case_ids[0], "time"]
-    assert isinstance(time, dict)
-    transition_count = len(cast("dict[str, np.ndarray]", time)["transition_t_n_hours"])
-    with pytest.raises(ValueError, match="exact stored transition"):
-        dataframe.published_tensor_values(frame, view.case_ids[0], transition=transition_count)
+    with pytest.raises(ValueError, match="stored positions"):
+        dataframe.published_tensor_values(frame, view.case_ids[0], positions=(0, len(times)))
 
 
 def test_a_bounded_material_view_of_a_mixed_package_counts_the_material_membership(transient_package: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,9 +328,15 @@ def test_a_bounded_material_view_of_a_mixed_package_counts_the_material_membersh
     monkeypatch.setattr(workspace.panel, "build_eda_panel", lambda **_kwargs: None)
     prepared = workspace.prepare_published_dataset_eda_workspace(storage_root=storage, max_cases=2)
     frame = prepared.catalog.view(f"{manifest['dataset_id']}/lentil").load()
-    assert frame.attrs["case_accounting_scope"] == "published_material_membership"
-    assert (frame.attrs["total_discovered_case_count"], frame.attrs["loaded_case_count"]) == (3, 2)
-    assert frame.attrs["dataset_manifest"] is manifest
+    assert frame.metadata.case_accounting_scope == "published_material_membership"
+    assert (frame.metadata.total_discovered_case_count, frame.metadata.loaded_case_count) == (3, 2)
+    published = frame.metadata.dataset_manifest
+    assert published is not None
+    assert published == manifest
+    with pytest.raises(TypeError, match="read-only snapshot"):
+        published["materials"].append("kidney_bean")
+    manifest["materials"].append("kidney_bean")  # the snapshot is detached from the admitted manifest
+    assert published["materials"] == ["chickpea", "lentil"]
     assert transient.target_attainment_diagnostic(frame).exclusion_reasons["bounded_or_unselected"] == 1
 
 
@@ -324,12 +363,14 @@ def _published_workspace(
     """Prepare the published workspace over ``packages``; its stub loader records the manifest and material it gets."""
     loaded: list[tuple[dict[str, Any], str | None]] = []
 
-    def load(manifest: dict[str, Any], *, material: str | None = None, **_kwargs: object) -> pd.DataFrame:
+    def load(manifest: dict[str, Any], *, material: str | None = None, **_kwargs: object) -> eda_tables.EDATable:
         loaded.append((manifest, material))
         identities = manifest["source_case_identities"] if material is None else dataframe.material_case_identities(manifest, material)
-        frame = pd.DataFrame(index=pd.Index(sorted(entry["source"]["simulation_case_id"] for entry in identities)))
-        frame.attrs.update(task_id="transient_drying")
-        return frame
+        rows = pd.DataFrame(index=pd.Index(sorted(entry["source"]["simulation_case_id"] for entry in identities)))
+        metadata = eda_tables.EDAMetadata(
+            task_id="transient_drying", task_contract_digest="test", field_names=(), field_units={}, field_representations={}
+        )
+        return eda_tables.EDATable(rows, metadata)
 
     monkeypatch.setattr(sources, "discover_published_dataset_eda_catalog", lambda **_kwargs: sources.PublishedDatasetEDACatalog(packages, ()))
     monkeypatch.setattr(dataframe, "load_published_dataset_frame", load)
@@ -382,8 +423,8 @@ def test_published_views_read_material_and_role_in_the_evaluation_order_and_name
     assert labels == ["Chickpea, ID", "Lentil, ID · seed-1", "Kidney bean, Material OOD", "Lentil, ID · seed-2"]
     assert all(prepared.summary_text.count(f": {key}\n") == 1 for key in ("demo__seed-1", "demo__seed-2"))
     assert "- Chickpea, ID; Lentil, ID · seed-1; Kidney bean, Material OOD: demo__seed-1\n" in prepared.summary_text
-    shown = {view.label: view.load().attrs[capabilities.DISPLAY_LABEL_ATTRIBUTE] for view in prepared.catalog.views}
-    assert shown == {  # a frame keeps its label without the alias, which a figure shows where that label is unique
+    shown = {view.label: view.load().metadata.display_label for view in prepared.catalog.views}
+    assert shown == {  # a table keeps its label without the alias, which a figure shows where that label is unique
         "Chickpea, ID": "Chickpea, ID",
         "Lentil, ID · seed-1": "Lentil, ID",
         "Kidney bean, Material OOD": "Kidney bean, Material OOD",
@@ -391,6 +432,81 @@ def test_published_views_read_material_and_role_in_the_evaluation_order_and_name
     }
     swapped, _loaded = _published_workspace(monkeypatch, tmp_path, (_package("a__b", ("lentil",)), _package("b__a", ("lentil",))))
     assert [view.label for view in swapped.catalog.views] == ["Lentil, no single role · a__b", "Lentil, no single role · b__a"]
+
+
+def test_a_case_stopping_within_its_first_stored_interval_opens_and_explains_its_missing_pair(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A case that stops at 0.1 h on a 0.25 h clock stores one regular state: its frame opens, and tensor inspection says why it has no pair."""
+    shape = (16, 16)
+    stored = datasets.contracts.transient.StoredTransientCase(
+        package_case_id="c1",
+        states=np.zeros((1, 4, *shape), dtype=np.float32),
+        state_time=np.zeros(1),
+        stored_interval_h=0.25,
+        static=np.ones((7, *shape), dtype=np.float32),
+        scalars=np.ones(8, dtype=np.float32),
+        T_amb=290.0,
+        schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 1.0]), np.array([[300.0, 0.01], [310.0, 0.012]])),
+        exact_stop_time=0.1,
+        exact_stop_state=np.zeros((4, *shape), dtype=np.float32),
+    )
+    frame = transient.frame_from_stored_cases([(stored, {"simulation_case_id": "1" * 64})], backend="test", configured_horizon_hours=1.0)
+    catalog = sources.PublishedDatasetEDACatalog((_package("early", ("lentil",)),), ())
+    monkeypatch.setattr(sources, "discover_published_dataset_eda_catalog", lambda **_kwargs: catalog)
+    monkeypatch.setattr(dataframe, "load_published_dataset_frame", lambda _manifest, **_kwargs: frame)
+    monkeypatch.setattr(workspace.panel, "build_eda_panel", lambda **_kwargs: None)
+    prepared = workspace.prepare_published_dataset_eda_workspace(storage_root=tmp_path, max_cases=None)
+    assert prepared.selection_state is not None
+    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "tensor", "title": "Tensor"}
+
+    view = viewers.make_published_tensor_view(
+        catalog=prepared.catalog,
+        selection_state=prepared.selection_state,
+        export_state=export_state,
+        export_plot_name="tensor",
+        export_title="Tensor",
+    )
+
+    try:
+        assert not view.failure.shown
+        assert export_state["fig"] is None
+        assert view.slot is not None
+        shown = view.slot.widget.children[0].value
+        assert "unavailable" in shown
+        assert "one regular state" in shown
+    finally:
+        plt.close("all")
+
+
+def test_frame_admission_refuses_a_one_state_clock_off_its_origin_or_without_its_declared_interval() -> None:
+    """A case stored only at 1 h, or without its declared stored interval or stored times, is refused at frame admission, the case named."""
+    shape = (4, 4)
+    stored = datasets.contracts.transient.StoredTransientCase(
+        package_case_id="c1",
+        states=np.zeros((1, 4, *shape), dtype=np.float32),
+        state_time=np.zeros(1),
+        stored_interval_h=0.25,
+        static=np.ones((7, *shape), dtype=np.float32),
+        scalars=np.ones(8, dtype=np.float32),
+        T_amb=290.0,
+        schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 1.0]), np.array([[300.0, 0.01], [310.0, 0.012]])),
+        exact_stop_time=0.1,
+        exact_stop_state=np.zeros((4, *shape), dtype=np.float32),
+    )
+    frame = transient.frame_from_stored_cases([(stored, {"simulation_case_id": "early"})], backend="test", configured_horizon_hours=1.0)
+    time = frame.rows.iloc[0]["time"]
+    time["regular_state_hours"] = np.ones(1)
+    with pytest.raises(ValueError, match=r"'early'.*start at t=0"):
+        transient.validate_transient_frame(frame)
+    time["regular_state_hours"] = np.zeros(1)
+    interval = time.pop("stored_interval_hours")
+    with pytest.raises(ValueError, match=r"'early'.*stored_interval_hours"):
+        transient.validate_transient_frame(frame)
+    time["stored_interval_hours"] = interval
+    del time["regular_state_hours"]
+    with pytest.raises(ValueError, match=r"'early'.*regular_state_hours"):
+        transient.validate_transient_frame(frame)
 
 
 def _empty_partition() -> dict[str, Any]:
@@ -405,7 +521,7 @@ def test_a_published_view_takes_the_one_evaluation_role_its_package_partition_gi
     mixed = _package("mixed", ("lentil", "chickpea", "lentil"), partition)
 
     def role(package: dict[str, Any], material: str | None, case_limit: int | None = None) -> str | None:
-        return selection.PublishedDatasetEDAView(manifest=package, case_limit=case_limit, loader=pd.DataFrame, material=material).role
+        return selection.PublishedDatasetEDAView(manifest=package, case_limit=case_limit, loader=_never_loaded, material=material).role
 
     assert role(mixed, "chickpea") == "material_ood"
     assert role(mixed, "lentil", case_limit=1) == "id"
@@ -416,9 +532,9 @@ def test_a_published_view_takes_the_one_evaluation_role_its_package_partition_gi
 def test_the_viewer_styles_give_a_published_view_the_line_style_of_its_role_and_a_view_without_one_stays_solid() -> None:
     """The role of a published view reaches ``batch_styles``; a package without a fixed partition has none."""
     partition = {"material_roles": {"chickpea": "ood"}, "train": [], "validation": [], "id_test": [], "parameter_ood": [], "ood": ["c1"]}
-    held_out = selection.PublishedDatasetEDAView(manifest=_package("ood", ("chickpea",), partition), case_limit=None, loader=pd.DataFrame)
-    plain = selection.PublishedDatasetEDAView(manifest=_package("plain", ("chickpea",)), case_limit=None, loader=pd.DataFrame)
-    styles = viewers._dataset_styles(cast("Any", SimpleNamespace(views=(held_out, plain))))
+    held_out = selection.PublishedDatasetEDAView(manifest=_package("ood", ("chickpea",), partition), case_limit=None, loader=_never_loaded)
+    plain = selection.PublishedDatasetEDAView(manifest=_package("plain", ("chickpea",)), case_limit=None, loader=_never_loaded)
+    styles = viewers._dataset_styles(cast("Any", SimpleNamespace(views=(held_out, plain))), (held_out, plain))
     semantics = transient_plots.visual_semantics
     assert (styles[held_out.label].linestyle, styles[held_out.label].hatch) == (
         semantics.ROLE_LINESTYLES["material_ood"],
@@ -426,6 +542,29 @@ def test_the_viewer_styles_give_a_published_view_the_line_style_of_its_role_and_
     )
     assert styles[plain.label].linestyle == "-"
     assert styles[held_out.label].color == styles[plain.label].color  # one material, so the role alone tells them apart
+
+
+def test_the_viewer_styles_shade_the_packages_of_the_drawn_tasks_so_a_lone_steady_package_keeps_its_material_color() -> None:
+    """A figure of one task shades only that task's packages; a figure that mixes both tasks tells all three packages apart."""
+    packages = (("t1", "transient_drying", "A transient"), ("t2", "transient_drying", "B transient"), ("s", "steady_flow", "Z steady"))
+    views = tuple(
+        selection.PublishedDatasetEDAView(
+            manifest={**_package(name, ("lentil",)), "dataset_view": task}, case_limit=None, loader=_never_loaded, label=label
+        )
+        for name, task, label in packages
+    )
+    catalog = cast("Any", SimpleNamespace(views=views))
+    plain = transient_plots.visual_semantics.material_color("lentil")
+
+    steady = viewers._dataset_styles(catalog, views[2:])
+    transient = viewers._dataset_styles(catalog, views[:1])
+    mixed = viewers._dataset_styles(catalog, (views[0], views[2]))
+
+    assert set(steady) == {"Z steady"}
+    assert steady["Z steady"].color == plain
+    assert transient["A transient"].color == plain
+    assert transient["B transient"].color != plain  # the second transient package still takes its shade
+    assert len({(style.color, style.linestyle) for style in mixed.values()}) == len(views)
 
 
 @pytest.mark.usefixtures("_dataset_producer_evidence")
@@ -498,14 +637,18 @@ def test_published_steady_eda_preserves_encoded_inputs_and_boundary_support(
     values = {value.name: value for value in dataframe.published_tensor_values(frame, view.case_ids[0])}
     assert values["Kxx"].unit == "1"
     assert values["Kxx"].representation == "dimensionless_log10_ratio_to_1_m2"
-    assert frame.attrs["field_units"]["Kxx"] == "1"
-    assert frame.attrs["field_units"]["Kxy"] == "1"
-    np.testing.assert_array_equal(values["Kxx"].array, frame.iloc[0]["Kxx"])
+    assert frame.metadata.field_units["Kxx"] == "1"
+    assert frame.metadata.field_units["Kxy"] == "1"
+    assert (frame.metadata.source_physical_field_units or {}).get("Kxx") not in {
+        None,
+        "1",
+    }  # the encoded unit replaces, never overwrites, the physical one
+    np.testing.assert_array_equal(values["Kxx"].array, frame.rows.iloc[0]["Kxx"])
     assert values["p"].purpose == "target"
     assert values["p"].unit == "Pa"
     assert values["p_in_bc"].array.ndim == 1
     assert values["p_in_bc"].support == "inlet boundary"
-    stored = frame.iloc[0]
+    stored = frame.rows.iloc[0]
     inlet = np.asarray(stored["y"]) == np.min(stored["y"])
     assert values["p_in_bc"].array.shape == (np.asarray(stored["x"]).shape[1],)
     np.testing.assert_array_equal(values["p_in_bc"].array, np.asarray(stored["p_in_bc"])[inlet])

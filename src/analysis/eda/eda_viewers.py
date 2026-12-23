@@ -6,6 +6,7 @@ Responsibilities:
   - Preserve channel selections and exact physical time across compatible changes
   - Keep active figures synchronized with explicit panel-local export state
   - Show a view that fails to load, resolve, or render in place and clear its export target
+  - Say in place why tensor inspection is unavailable for a case of one regular state, which holds no stored pair
 
 Design principles:
   - Registered factories expose explicit export signatures
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from src.analysis.presentation import analysis_display_grid as display_grid
     from src.analysis.presentation.analysis_visual_semantics import SeriesStyle
 
+    from . import eda_tables as tables
+
     type Action = Callable[[], None]
 
 _TransientCaseKind = Literal["snapshot", "trajectory"]
@@ -62,17 +65,22 @@ def _export(export_state: dict[str, Any] | None, export_plot_name: str | None, e
     return {"export_state": export_state, "export_plot_name": export_plot_name, "export_title": export_title}
 
 
-def _dataset_styles(catalog: selection.GeneratedOutputEDACatalog) -> dict[str, SeriesStyle]:
+def _dataset_styles(catalog: selection.GeneratedOutputEDACatalog, drawn: Sequence[selection.EDAView]) -> dict[str, SeriesStyle]:
     """
-    Resolve line color, style and hatch of every dataset of the catalog, so a dataset keeps its style whatever the selection.
+    Resolve line color, style and hatch of every catalog dataset of the tasks ``drawn`` belongs to, for one figure of ``drawn``.
 
     The color is the dataset's material, the line style and hatch its evaluation role; a source batch has no role and stays solid.
+    The shades that tell packages of one material and role apart count the catalog's packages of the drawn tasks: a figure of
+    one task never shades a lone package of a material for the other task's packages, and a figure that mixes both tasks still
+    tells every drawn package apart. A dataset so keeps its style whatever the selection within the tasks a figure draws; the
+    channels never change it, so a selected dataset that draws none of them still counts.
     """
+    tasks = {view.task_id for view in drawn}
+    views = [view for view in catalog.views if view.task_id in tasks]
     materials = {
-        view.label: view.batch.material_family if isinstance(view, selection.GeneratedOutputEDAView) else view.material_family
-        for view in catalog.views
+        view.label: view.batch.material_family if isinstance(view, selection.GeneratedOutputEDAView) else view.material_family for view in views
     }
-    roles = {view.label: None if isinstance(view, selection.GeneratedOutputEDAView) else view.role for view in catalog.views}
+    roles = {view.label: None if isinstance(view, selection.GeneratedOutputEDAView) else view.role for view in views}
     return plots.transient.batch_styles(materials, roles)
 
 
@@ -239,7 +247,7 @@ def _scope_group(selection_state: selection.GeneratedOutputSelectionState, capab
 
 
 def _scale_lock_is_meaningful(
-    frames: Mapping[str, pd.DataFrame],
+    frames: Mapping[str, tables.EDATable],
     fields: Sequence[str],
     *,
     view: capabilities.FieldView,
@@ -274,7 +282,7 @@ def _scale_lock(selection_state: selection.GeneratedOutputSelectionState, *, pre
 
 def _update_scale_lock(
     lock: widgets.Checkbox,
-    frames: Mapping[str, pd.DataFrame],
+    frames: Mapping[str, tables.EDATable],
     fields: Sequence[str],
     *,
     view: capabilities.FieldView,
@@ -308,7 +316,6 @@ def make_statistics_view(
     )
     export = _export(export_state, export_plot_name, export_title)
     view, guarded = _surface(local, (), export)
-    styles = _dataset_styles(catalog)
     nested: ui.panel.ViewPanel | None = None
 
     @guarded
@@ -320,6 +327,7 @@ def make_statistics_view(
             ui.viewers.clear_view(view, "Select at least one compatible dataset.", **export)
             return
         carried: dict[str, int] = {} if nested is None else {"resume_cases": _shown_count(nested)}
+        styles = _dataset_styles(catalog, local.selected_views())
         built: list[ui.panel.ViewPanel] = []
 
         def build() -> widgets.Widget:
@@ -359,7 +367,6 @@ def make_spectral_view(
     count = _CaseCount(local.selected_views()) if aggregate_plot_function is not None else None
     scope = _scope_group(selection_state, "spectral") if count is not None else None
     semantic = dict(semantic_controls or {})
-    styles = _dataset_styles(catalog)
     channels = _Channels("Spectral channels", selection_state, "spectral", local.status)
     selection_row = [case.widget] if count is None or scope is None else [scope, count.control.widget, case.widget]
     rows = [ui.panel.row(*selection_row), ui.panel.row(channels.checks.widget)]
@@ -395,7 +402,7 @@ def make_spectral_view(
             plot_function = single_plot_function
             plot_kwargs = {"datasets": frames, "case_number": case_number, "channels": selected_channels, **semantic_values}
         if "styles" in inspect.signature(plot_function).parameters:  # the evolution maps are color-mapped and draw no dataset lines
-            plot_kwargs["styles"] = styles
+            plot_kwargs["styles"] = _dataset_styles(catalog, local.selected_views())
         ui.viewers.render_view(view, plot_function, kwargs=plot_kwargs, **export)
 
     def update_scope_row() -> None:
@@ -441,7 +448,7 @@ def make_spectral_view(
 
 
 def _master_case_times(
-    frames: Mapping[str, pd.DataFrame],
+    frames: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
 ) -> tuple[float, ...]:
     """Return the sorted union reaching the longest selected transient case."""
@@ -572,7 +579,6 @@ def _make_transient_snapshot_view(
     )
     export = _export(export_state, export_plot_name, export_title)
     scale_lock = _scale_lock(selection_state, preference_key="transient_snapshot_maps")
-    styles = _dataset_styles(catalog)
     time_axis = _TimeAxis(selection_state, "transient_snapshot", local.status)
     channels = _Channels("State and conditioning fields", selection_state, "transient_snapshot_fields", local.status, default=("T", "phi", "w_gr"))
     rows = [
@@ -612,7 +618,7 @@ def _make_transient_snapshot_view(
                 "case_ids": case_ids,
                 "physical_time_hours": time_axis.physical_time,
                 "channels": selected_channels,
-                "styles": styles,
+                "styles": _dataset_styles(catalog, local.selected_views()),
                 "lock_scale": bool(scale_lock.value),
                 "case_number": local.selected_case_number,
             },
@@ -674,7 +680,6 @@ def _make_transient_trajectory_view(
     export = _export(export_state, export_plot_name, export_title)
     count = _CaseCount(local.selected_views())
     scope = _scope_group(selection_state, "transient_trajectories")
-    styles = _dataset_styles(catalog)
     channels = _Channels("Transient state channels", selection_state, "transient_trajectory_fields", local.status)
     clock = ui.controls.clock_group("phase")  # the aggregate state rows' clock
     rows = [ui.panel.row(scope, count.control.widget, local.case.widget, clock), ui.panel.row(channels.checks.widget)]
@@ -696,6 +701,7 @@ def _make_transient_trajectory_view(
         if not selected_channels:
             ui.viewers.clear_view(view, "Select at least one transient state channel.", **export)
             return
+        styles = _dataset_styles(catalog, local.selected_views())
         plot_function: Callable[..., Figure]
         if scope.value == "aggregate":
             plot_function = plots.transient.plot_state_trajectory_summary
@@ -799,7 +805,6 @@ def make_completion_target_view(
     )
     export = _export(export_state, export_plot_name, export_title)
     view, guarded = _surface(local, (), export)
-    styles = _dataset_styles(catalog)
 
     @guarded
     def render() -> None:
@@ -808,7 +813,12 @@ def make_completion_target_view(
         if not frames:
             ui.viewers.clear_view(view, "Select at least one compatible transient dataset.", **export)
             return
-        ui.viewers.render_view(view, plots.transient.plot_completion_target_analysis, kwargs={"datasets": frames, "styles": styles}, **export)
+        ui.viewers.render_view(
+            view,
+            plots.transient.plot_completion_target_analysis,
+            kwargs={"datasets": frames, "styles": _dataset_styles(catalog, local.selected_views())},
+            **export,
+        )
 
     local.set_callback(render)
     local.activate()
@@ -839,18 +849,28 @@ def make_published_tensor_view(
     rows = [ui.panel.row(local.case.widget), ui.panel.row(field, transition.widget)]
     view, guarded = _surface(local, rows, export)
 
-    def draw(package: selection.PublishedDatasetEDAView, case_id: str) -> Figure:
-        """Bind the tensor and transition controls to the admitted cached case and plot the selected tensor."""
+    def draw(package: selection.PublishedDatasetEDAView, case_id: str) -> Figure | str:
+        """Bind the tensor and transition controls to the admitted cached case and plot the selected tensor, or say why it has no pair."""
         nonlocal binding_controls
         frame = package.load()
-        row = frame.loc[case_id]
+        row = frame.rows.loc[case_id]
         is_transient = package.task_id == "transient_drying"
+        # Pairs at the stored interval (stride 1); any whole multiple of it is an admissible model step.
+        times = transient.stored_clock(cast("pd.Series", row)).times() if is_transient else np.empty(0)
+        if is_transient and times.size == 1:
+            ui.controls.set_visible(transition.widget, False)
+            local.status.clear()
+            return (
+                f"Pair inspection is unavailable: case {local.selected_case_number} stores one regular state before its exact stop, "
+                "so it holds no stored pair."
+            )
         binding_controls = True
         try:
             ui.controls.set_visible(transition.widget, is_transient)
             if is_transient:
-                transition.rebind(tuple(float(time) for time in row["time"]["transition_t_n_hours"]), notify=False)
-            values = dataframe.published_tensor_values(frame, case_id, transition=transition.selection.position if is_transient else 0)
+                transition.rebind(tuple(float(time) for time in times[:-1]), notify=False)
+            positions = (transition.selection.position, transition.selection.position + 1) if is_transient else None
+            values = dataframe.published_tensor_values(frame, case_id, positions=positions)
             options = tuple(
                 (
                     f"{value.group}: {value.name} [{moisture_display.field_display_unit(value.name, value.unit, control=True)}]",
@@ -869,11 +889,10 @@ def make_published_tensor_view(
         selected = next(value for value in values if (value.group, value.name) == field.value)
         coordinates = row["static_fields"] if is_transient else row
         stored: tuple[float, float] | None = None
-        context = f"Case {case_id}: {selected.purpose}; {selected.support}. {frame.attrs['normalization']}"
-        if is_transient:
-            index = transition.selection.position
-            stored = (float(row["time"]["transition_t_n_hours"][index]), float(row["time"]["transition_t_n_plus_1_hours"][index]))
-            context = f"Time {stored[0]:g} h. {context}"
+        context = f"Case {case_id}: {selected.purpose}; {selected.support}. {frame.metadata.normalization}"
+        if positions is not None:
+            stored = (float(times[positions[0]]), float(times[positions[1]]))
+            context = f"Time {stored[0]:g} h, pair step {stored[1] - stored[0]:g} h (the stored interval). {context}"
         local.status.set(context)
         return plots.case_statistics.plot_published_tensor(
             selected,

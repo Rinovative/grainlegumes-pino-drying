@@ -9,6 +9,7 @@ Responsibilities:
 Design principles:
   - The real snapshot, restore and verification tool runs; only Git answers are controlled
   - Tree-mode processes get a failing Git stub whose call log must stay empty
+  - A test that only needs an existing tree starts from a private copy of one session-frozen project; live freezing stays fresh
 
 This module does NOT:
   - Run Slurm, COMSOL or a real Git repository
@@ -120,9 +121,9 @@ def test_live_admission_freezes_a_dirty_checkout_and_reports_its_changes(frozen_
     assert [entry["path"] for entry in snapshot_manifest({"snapshot_path": admission.snapshot_path})["untracked"]] == ["notes.txt"]
 
 
-def test_tree_admission_verifies_the_tree_without_calling_git(frozen_project: FrozenProject) -> None:
+def test_tree_admission_verifies_the_tree_without_calling_git(frozen_baseline: tuple[FrozenProject, dict[str, str]]) -> None:
     """A process running from a tree takes commit and fingerprint from the snapshot and refuses drift."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     layout, git_log = _tree_layout(frozen_project, receipt)
 
     admission = host_service.admit_source(layout, freeze=True)
@@ -161,10 +162,10 @@ def test_tree_admission_reports_the_uncommitted_changes_its_snapshot_carries(fro
     ],
 )
 def test_tree_layout_needs_explicit_roots(
-    frozen_project: FrozenProject, variable: str, value: str | None, error: type[Exception], expected: str
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], variable: str, value: str | None, error: type[Exception], expected: str
 ) -> None:
     """A tree has no sibling defaults: every root and the native venv come from the environment."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     environment = frozen_project.tree_environment(receipt)
     if value is None:
         del environment[variable]
@@ -231,9 +232,11 @@ def test_host_commands_run_from_the_tree_not_the_live_checkout(
         host.config_file("configs/missing.yaml")
 
 
-def test_publication_guard_accepts_an_untouched_tree_and_refuses_every_drift(frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_publication_guard_accepts_an_untouched_tree_and_refuses_every_drift(
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The guard verifies tree bytes against the admitted snapshot, never through Git, and demands every admission variable."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     git_log = _use_tree(monkeypatch, frozen_project, receipt)
 
     source_service.validate_admitted_source_before_publication()
@@ -269,9 +272,11 @@ def test_publication_guard_accepts_an_untouched_tree_and_refuses_every_drift(fro
     assert not git_log.exists()
 
 
-def test_clean_commit_and_campaign_commit_come_from_the_verified_tree(frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clean_commit_and_campaign_commit_come_from_the_verified_tree(
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A clean tree yields its snapshot commit for direct and campaign provenance; a dirty tree refuses only clean provenance."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     git_log = _use_tree(monkeypatch, frozen_project, receipt)
 
     assert source_service.clean_repository_git_commit() == receipt["git_commit"]
@@ -288,9 +293,11 @@ def test_clean_commit_and_campaign_commit_come_from_the_verified_tree(frozen_pro
     assert not git_log.exists()
 
 
-def test_dataset_producer_evidence_reuses_the_admitted_snapshot_inside_a_tree(frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dataset_producer_evidence_reuses_the_admitted_snapshot_inside_a_tree(
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Inside a tree the Dataset binds the admitted snapshot instead of capturing again, and verifies the read-only tree against it."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     _use_tree(monkeypatch, frozen_project, receipt)
     before = sorted(path.name for path in frozen_project.snapshots.iterdir())
 
@@ -311,9 +318,11 @@ def test_dataset_producer_evidence_reuses_the_admitted_snapshot_inside_a_tree(fr
         reproduction.verify_current_producer(evidence)
 
 
-def test_case_workers_receive_the_tree_bindings_and_never_a_partial_admission(frozen_project: FrozenProject, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_case_workers_receive_the_tree_bindings_and_never_a_partial_admission(
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Submitted case jobs name tree, roots and snapshot explicitly; a tree without snapshot evidence cannot submit."""
-    receipt = frozen_project.materialize()
+    frozen_project, receipt = frozen_baseline
     _use_tree(monkeypatch, frozen_project, receipt)
 
     assert cluster_service.source_worker_environment() == [

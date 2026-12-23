@@ -17,12 +17,14 @@ from __future__ import annotations
 
 from functools import cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 import numpy as np
 import pandas as pd
 
-from src.analysis.eda import eda_dataframe
+from src import domain
+from src.analysis.eda import eda_dataframe, eda_tables
 from src.analysis.eda.plots import eda_plot_case_statistics, eda_plot_spectral_analysis, eda_plot_transient
 from src.analysis.generation_inputs import generation_input_diagnostics as diagnostics
 from src.analysis.generation_inputs import generation_input_labels as labels
@@ -37,13 +39,15 @@ from src.analysis.generation_inputs.plots import (
     generation_input_plot_template,
 )
 from src.generation.cases import generation_cases_admission as admission
+from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE
 from src.generation.contracts import generation_contracts_profiles as profiles
 
 from .analysis_catalog_entries import CatalogPlot
 
 _SHAPE: Final = (10, 16)  # grid rows (y) x columns (x)
 _EDA_CASES: Final = 6  # cases of the transient Dataset EDA frame
-_SCHEDULE_HOURS: Final = (0.0, 0.25, 0.5, 1.0, 1.5, 2.0)  # a startup rejoin row at 0.25 h, then a regular 0.5 h grid
+_KNOT_HOURS: Final = (0.0, 0.5, 1.0, 1.5, 2.0)  # a regular 0.5 h knot grid; the startup ramp adds its rejoin node at 0.25 h
+_RAMP_H: Final = 0.25
 _BUILDERS: Final = "src.analysis.generation_inputs.plots"
 _OVERVIEW: Final = f"{_BUILDERS}.generation_input_plot_overview"
 _SPECTRAL: Final = "src.analysis.eda.plots.eda_plot_spectral_analysis"
@@ -77,12 +81,19 @@ def _case_diagnostics(index: int, batch: str) -> diagnostics.GenerationInputDiag
             strict=True,
         )
     )
-    temperature = np.array((295.0, 300.0, 303.0, 305.0, 304.0, 302.0)) + 2.0 * index
-    humidity_ratio = np.array((0.006, 0.007, 0.008, 0.009, 0.0085, 0.008)) + 0.0005 * index
-    schedule = np.column_stack((_SCHEDULE_HOURS, temperature, humidity_ratio))
+    knots = np.column_stack(
+        (
+            _KNOT_HOURS,
+            np.array((295.0, 303.0, 305.0, 304.0, 302.0)) + 2.0 * index,
+            np.array((0.006, 0.008, 0.009, 0.0085, 0.008)) + 0.0005 * index,
+        )
+    )
+    # The ramp rejoins the knot schedule at its value at the ramp's end, as the Generation owner checks.
+    rejoin = np.concatenate(([_RAMP_H], domain.time_axis.PiecewiseLinearSchedule(knots[:, 0], knots[:, 1:]).at(_RAMP_H)))
+    schedule = np.vstack((knots[:1], rejoin, knots[1:]))
     handoff = {
         "canonical_regular_grid": {"start_h": 0.0, "stop_h": 2.0, "interval_h": 0.5, "node_count": 5},
-        "startup_ramp": {"enabled": True, "duration_h": 0.25},
+        "startup_ramp": {"enabled": True, "duration_h": _RAMP_H},
         "rejoin_row": schedule[1].tolist(),
         "canonical_start_row": schedule[0].tolist(),
         "regular_output_time_policy": "common.time.regular_times_unchanged",
@@ -168,6 +179,7 @@ def _candidate_rows() -> list[dict[str, Any]]:
                     "design_key": f"sobol_reference:{index}",
                     "case_id": f"case_{index:04d}",
                     "origin": "primary",
+                    "design_recipe": DESIGN_RECIPE,
                     "outcome": outcome,
                     "failure": {"reason_code": "stalled" if index % 2 else "timed_out"} if outcome == "failed" else None,
                     "duration_seconds": duration,
@@ -182,7 +194,7 @@ def _candidate_rows() -> list[dict[str, Any]]:
     return rows
 
 
-def _eda_frame() -> pd.DataFrame:
+def _eda_frame() -> eda_tables.EDATable:
     """Return a transient Dataset frame of ``_EDA_CASES`` cases with sampled parameters, two states and the static input fields."""
     ny, nx = _SHAPE
     x, y = np.meshgrid(np.linspace(0.0, 0.3, nx), np.linspace(0.0, 0.1, ny))
@@ -219,35 +231,35 @@ def _eda_frame() -> pd.DataFrame:
                 "time": {"regular_state_hours": np.array((0.0, 1.0, 2.0)), "valid_state_mask": np.array((True, True, True))},
             }
         )
-    frame = pd.DataFrame(rows, index=pd.Index([f"case_{case + 1:04d}" for case in range(_EDA_CASES)], name="sample_id"))
     static = ("x", "y", "u", "v", "p", "eps_bed", "X_0_db_field", "rho_bu_dry")
-    frame.attrs.update(
-        {
-            "task_id": "transient_drying",
-            "task_contract_digest": "synthetic-transient-contract",
-            "field_names": ("T", "phi"),
-            "field_categories": {"dynamic_state": ("T", "phi"), "static_spatial": static},
-            "field_units": {
-                "T": "K",
-                "phi": "1",
-                "x": "m",
-                "y": "m",
-                "u": "m/s",
-                "v": "m/s",
-                "p": "Pa",
-                "eps_bed": "1",
-                "X_0_db_field": "kg/kg",
-                "rho_bu_dry": "kg/m^3",
-            },
-            "field_representations": {"T": "absolute_physical_state", "phi": "absolute_physical_state"},
-            "source_manifest_sha256": "a" * 64,
-        }
+    units = {
+        "T": "K",
+        "phi": "1",
+        "x": "m",
+        "y": "m",
+        "u": "m/s",
+        "v": "m/s",
+        "p": "Pa",
+        "eps_bed": "1",
+        "X_0_db_field": "kg/kg",
+        "rho_bu_dry": "kg/m^3",
+    }
+    return eda_tables.EDATable(
+        pd.DataFrame(rows, index=pd.Index([f"case_{case + 1:04d}" for case in range(_EDA_CASES)], name="sample_id")),
+        eda_tables.EDAMetadata(
+            task_id="transient_drying",
+            task_contract_digest="synthetic-transient-contract",
+            field_names=("T", "phi"),
+            field_units=MappingProxyType(units),
+            field_representations=MappingProxyType(dict.fromkeys(("T", "phi"), "absolute_physical_state")),
+            field_categories=MappingProxyType({"dynamic_state": ("T", "phi"), "static_spatial": static}),
+            source_manifest_sha256="a" * 64,
+        ),
     )
-    return frame
 
 
 @cache
-def _eda_inputs() -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+def _eda_inputs() -> tuple[dict[str, eda_tables.EDATable], dict[str, Any]]:
     """Return one labelled Dataset frame and its series styles."""
     label = "Drying · Lentil · Synthetic"
     return {label: _eda_frame()}, eda_plot_transient.batch_styles({label: "lentil"}, {label: "id"})

@@ -3,6 +3,7 @@
 Responsibilities:
   - Check root precedence, task-qualified Dataset placement with fixed payload names, and layout-derived run and study placement
   - Check that source-tree mode demands explicit roots and never falls back to sibling defaults
+  - Check the byte limit of logical path components and its absence for logical labels
 
 Design principles:
   - Dataset identity is independent of its selected root
@@ -21,7 +22,7 @@ import pytest
 
 from src import common
 
-_PAIR = "b-a1__rollout-8__lr-1"
+_PAIR = "b-a1__rollout-8__lrs-1"
 _BUDGET = 40
 _SEED_GROUP = f"seed-9__ep-{_BUDGET}__k-16__sch-cosine"
 
@@ -202,7 +203,7 @@ def test_run_layout_shares_a0_group_and_separates_pairs(tmp_path: Path) -> None:
     output_root = tmp_path / "03_experiments"
     branch = "b" * 16
     group = output_root / f"transient_drying/lentil-train1/architecture_comparison/fno_m12x12_h8_l2/{_SEED_GROUP}"
-    other_pair = "b-a1__rollout-8__lr-0p5"
+    other_pair = "b-a1__rollout-8__lrs-0p5"
 
     def run_dir(stage: str, pair: str | None = None) -> Path:
         return common.paths.resolve_config_run_dir(_config(output_root, stage=stage, pair=pair, branch_id=None if pair is None else branch))
@@ -240,7 +241,7 @@ def test_a_steady_run_with_another_budget_k_or_schedule_is_another_run(tmp_path:
 
 def test_trial_layout_and_study_directory_follow_the_dataset_and_revision(tmp_path: Path) -> None:
     """Trials live in their study directory, named by the study's epoch budget and followed by its revision suffix."""
-    trial = "0007__fno_m12x12_h8_l2__lr-0p001"
+    trial = "0007__fno_m12x12_h8_l2__lr-1em3"
     config = _config(tmp_path, stage="single", family="optuna", config_name="fno_search", trial=trial, revision="long")
     study = tmp_path / f"transient_drying/lentil-train1/optuna/fno_search__ep-{_BUDGET}__rev-long"
 
@@ -334,6 +335,16 @@ def test_logical_names_are_bounded_in_utf8_bytes() -> None:
         common.paths.validate_logical_name("a" * 256, label="name")
     with pytest.raises(ValueError, match="255 UTF-8 bytes"):
         common.paths.validate_logical_name("\u00e4" * 128, label="name")
+
+
+@pytest.mark.parametrize(("value", "accepted"), [("a" * 300, True), ("a/b", False), ("", False)], ids=["long", "separator", "empty"])
+def test_a_logical_label_has_the_component_shape_without_its_byte_limit(value: str, accepted: bool) -> None:
+    """A label that never becomes a path component may exceed 255 bytes but still refuses separators and emptiness."""
+    if accepted:
+        assert common.paths.validate_logical_label(value, label="label") == value
+    else:
+        with pytest.raises(ValueError, match="single non-empty path component"):
+            common.paths.validate_logical_label(value, label="label")
 
 
 def test_run_layout_requires_resolved_output_root() -> None:

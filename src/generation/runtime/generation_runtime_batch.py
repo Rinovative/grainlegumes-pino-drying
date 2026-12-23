@@ -4,7 +4,8 @@ Responsibilities:
   - Execute safe one-node COMSOL commands and retain complete runtime evidence
   - Classify a solve the runtime stopped as stalled, timed_out, or solver_error, with a human detail of its progress
   - Collect explicit raw adapters and convert them to canonical case.h5
-  - Carry a typed conversion rejection (negative_water_state) with its numbers on the case failure
+  - Carry a typed conversion rejection (negative_water_state, transient_early_end, transient_final_status_out_of_range,
+    transient_target_disagreement) with its numbers on the case failure
   - Publish non-authoritative case phases without changing solver outcomes
   - Publish cases, recover hash-bound Full-Retention HDF5, and admit terminal batches
 
@@ -24,6 +25,8 @@ Notes:
       holds the artifact inventory used for admission.
     - `run_case` integrity-skips an already valid completion; otherwise it prepares, executes, publishes and re-admits the processed case before
       removing marked scratch. Failure evidence or an eligible license-wait receipt is recorded before scratch cleanup.
+    - Processed admission requires a transient success's exact per-case QA record in `status.json` at every depth and, from full depth on, its
+      equality with the `case.h5` record; a steady record is optional and validated when present.
 
 """
 
@@ -54,6 +57,7 @@ from src.generation.cases import generation_cases_admission as admission_service
 from src.generation.cases import generation_cases_case as case_service
 from src.generation.cases import generation_cases_config as config_contract
 from src.generation.cases import generation_cases_input as input_service
+from src.generation.cases import generation_cases_schedule as schedule_service
 from src.generation.contracts import generation_contracts_materials as materials
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
@@ -2016,7 +2020,13 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             solver_metrics=solver_metrics,
         )
     except Exception as error:
-        rejection = error if isinstance(error, storage_service.NegativeWaterStateError) else None
+        typed = (
+            storage_service.NegativeWaterStateError,
+            storage_service.TransientEarlyEndError,
+            storage_service.TransientFinalStatusOutOfRangeError,
+            storage_service.TransientTargetDisagreementError,
+        )
+        rejection = error if isinstance(error, typed) else None
         raise CaseExecutionError(
             str(error),
             work_directory=prepared.work_directory,
@@ -2884,8 +2894,9 @@ def _require_processed_success_evidence(
     case_id: str,
     simulation_case_id: str,
     directory: Path,
-) -> None:
-    """Require positive scientific and COMSOL success evidence."""
+    profile_id: str,
+) -> dict[str, Any] | None:
+    """Require positive scientific and COMSOL success evidence and return the admitted per-case QA record of the status."""
     stages = status.get("stages")
     result = execution.get("result")
     successful_stages = ("solver", "exports", "conversion", "publication")
@@ -2907,6 +2918,21 @@ def _require_processed_success_evidence(
     ):
         message = f"Processed scientific or COMSOL success evidence is invalid in {directory}."
         raise RuntimeError(message)
+    # A transient success needs its exact QA record; a steady one may lack it (published before the QA fields).
+    try:
+        return storage_service.admit_status_case_qa(status, profile=profile_id)
+    except ValueError as error:
+        message = f"Processed case status lacks a valid per-case QA record in {directory}."
+        raise RuntimeError(message) from error
+
+
+def _admit_processed_hdf5(directory: Path, *, profile_id: str, status_qa: Mapping[str, Any] | None) -> HDF5IdentityEvidence:
+    """Validate the processed case.h5 and require its transient per-case QA record to equal the admitted status record."""
+    admitted = storage_service.validate_case_hdf5(directory / common.paths.GENERATION_RESULT_HDF5_FILENAME, expected_profile=profile_id)
+    if profile_id == profiles.TRANSIENT_DRYING_PROFILE and admitted["case_qa"] != status_qa:
+        message = f"Processed case status QA disagrees with the canonical HDF5 QA record in {directory}."
+        raise RuntimeError(message)
+    return _hdf5_evidence(admitted)
 
 
 def _admit_publication_directory(
@@ -3078,12 +3104,13 @@ def _admit_publication_directory(
         evidence_directory / "processing_provenance.json",
         label="case processing provenance",
     )
-    _require_processed_success_evidence(
+    status_qa = _require_processed_success_evidence(
         status,
         execution,
         case_id=case_id,
         simulation_case_id=simulation_case_id,
         directory=directory,
+        profile_id=profile.id,
     )
     processing_keys = {
         "schema_kind",
@@ -3115,6 +3142,7 @@ def _admit_publication_directory(
     source_service.validate_git_commit(processing.get("processing_git_commit"))
     source_service.validate_git_commit(processing.get("solver_git_commit"))
     if validation_depth == "routine":
+        schedule_service.require_current_startup_record(case_payload)  # routine depth skips validate_case_hdf5
         hdf5_identity = HDF5IdentityEvidence(
             simulation_profile=profile.id,
             git_commit=None,
@@ -3129,12 +3157,7 @@ def _admit_publication_directory(
             retention_policy=str(retention_policy),
         )
     else:
-        hdf5_identity = _hdf5_evidence(
-            storage_service.validate_case_hdf5(
-                directory / common.paths.GENERATION_RESULT_HDF5_FILENAME,
-                expected_profile=profile.id,
-            )
-        )
+        hdf5_identity = _admit_processed_hdf5(directory, profile_id=profile.id, status_qa=status_qa)
     expected_hdf5 = HDF5IdentityEvidence(
         simulation_profile=profile.id,
         git_commit=(None if hdf5_identity.git_commit is None else git_commit),

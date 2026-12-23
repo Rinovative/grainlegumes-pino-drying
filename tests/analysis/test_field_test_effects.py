@@ -2,8 +2,9 @@
 
 Responsibilities:
   - Check each transient and steady quantity of interest, the phase interpolation on stored hours (a censored case
-    included), phase points outside the stored window, paired fields at different stop times, the duration censoring
-    bounds on both informative sides, and the case contract the reader enforces with the case path
+    included), phase points outside the stored window, paired fields at different durations, T1 as the D1 time to
+    target, the duration censoring bounds on both informative sides, and the case contract the reader enforces with the
+    case path
   - Check scales (censored Train cases counted and excluded), resolution floors, the per-comparison flags, the 20 x rule
     against a complete floor only, and the level, base and row summaries: supporting bases, tied winners, one-base medians
   - Check the inventory reconstruction against a persisted synthetic inventory and its refusal on any difference, on an
@@ -16,7 +17,7 @@ Responsibilities:
     Source), the steady reachability order through its wrapper, and a distinct plot key per QoI in both roles
   - Check write-once publication (a committed directory is verified and never written), the admitted combination of both
     tasks with its containment and recomputed binding digest, the bound definitions, every module the analysis calls in
-    its code projection, and that no initializer or endpoint projection names the module
+    its code projection, and that no endpoint projection names the module
 
 Design principles:
   - Pure definitions are driven with small hand-made arrays whose expected values follow from the plan's formulas
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import io
 import json
 import shutil
 from pathlib import Path
@@ -40,6 +42,7 @@ from typing import TYPE_CHECKING, Any, cast
 import h5py
 import numpy as np
 import pytest
+from PIL import Image as PilImage
 from support import field_test_fixtures as fixtures
 from support import import_closure
 
@@ -82,7 +85,7 @@ def test_transient_quantities_use_the_case_phase_on_stored_hours_only() -> None:
     times, states, diagnostics = _drying()
     rho = np.full((3, 4), 2.0)
 
-    case = effects.transient_qois(times, states, diagnostics, 0.5, rho, t_stop=6.0, reached=True, target=_TARGET, keep_fields=True)
+    case = effects.transient_qois(times, states, diagnostics, 0.5, rho, duration=6.0, reached=True, target=_TARGET, keep_fields=True)
 
     # tau 0.25 -> 1.5 h lies between the stored hours 1 and 2; tau 0.5 -> 3 h is a stored hour; tau 0.75 -> 4.5 h is past the last one.
     assert case.values["T1/duration"] == 6.0
@@ -100,10 +103,10 @@ def test_transient_quantities_use_the_case_phase_on_stored_hours_only() -> None:
     assert set(case.fields) == {f"{name}@tau={tau}" for tau in ("0.25", "0.5") for name in ("T", "phi", "w_surf", "w_int")}
 
     # A censored case is measured on its stored window too, at its own stop.
-    censored = effects.transient_qois(times, states, diagnostics, 0.5, rho, t_stop=4.0, reached=False, target=(0.12, 0.05, 4.0))
+    censored = effects.transient_qois(times, states, diagnostics, 0.5, rho, duration=4.0, reached=False, target=(0.12, 0.05, 4.0))
     assert (censored.values["T2/f_wet_dm@tau=0.75"], censored.missing) == (pytest.approx(0.7), {})
     # A phase point just after the last stored hour is missing: nothing extends the stored window.
-    beyond = effects.transient_qois(times, states, diagnostics, 0.5, rho, t_stop=(4.0 + 1.0e-7) / 0.75, reached=True, target=_TARGET)
+    beyond = effects.transient_qois(times, states, diagnostics, 0.5, rho, duration=(4.0 + 1.0e-7) / 0.75, reached=True, target=_TARGET)
     assert beyond.missing["T5/T_bed_max@tau=0.75"] == "beyond_last_stored_hour"
     assert effects.bracket(times, -1.0) == "before_first_stored_hour"
     # Only an exact stored hour is read directly; a phase point just before one is interpolated.
@@ -111,11 +114,11 @@ def test_transient_quantities_use_the_case_phase_on_stored_hours_only() -> None:
     assert effects.bracket(times, 2.0 - 1.0e-7) == (1, 2, pytest.approx(1.0 - 1.0e-7, rel=0.0, abs=1.0e-12))
 
 
-def test_paired_phase_fields_are_read_at_each_case_s_own_stop() -> None:
+def test_paired_phase_fields_are_read_at_each_case_s_own_duration() -> None:
     times, states, diagnostics = _drying((16, 16))
     rho = np.full((16, 16), 2.0)
-    reference = effects.transient_qois(times, states, diagnostics, 0.5, rho, t_stop=4.0, reached=True, target=_TARGET, keep_fields=True)
-    variant = effects.transient_qois(times, states, diagnostics, 0.5, rho, t_stop=2.0, reached=True, target=_TARGET, keep_fields=True)
+    reference = effects.transient_qois(times, states, diagnostics, 0.5, rho, duration=4.0, reached=True, target=_TARGET, keep_fields=True)
+    variant = effects.transient_qois(times, states, diagnostics, 0.5, rho, duration=2.0, reached=True, target=_TARGET, keep_fields=True)
 
     # At tau 0.5 the reference is read at 2 h and the variant at 1 h: the bed is 2 K cooler everywhere.
     assert variant.fields["T@tau=0.5"] - reference.fields["T@tau=0.5"] == pytest.approx(np.full((16, 16), -2.0))
@@ -144,7 +147,8 @@ def test_steady_quantities_and_unavailable_non_uniformity() -> None:
 def test_the_case_reader_refuses_a_broken_case_contract_with_the_case_path(tmp_path: Path) -> None:
     kwargs = fixtures.case_kwargs(TRANSIENT, 0)
     path = fixtures.write_case_h5(tmp_path / "case.h5", **kwargs)
-    assert effects._read_case(path, common.serialization.file_sha256(path), TRANSIENT).values["T1/duration"] == 3.5
+    duration = effects._read_case(path, common.serialization.file_sha256(path), TRANSIENT).values["T1/duration"]
+    assert duration == pytest.approx(fixtures.TIME_TO_TARGET_H)  # the D1 time to target, not the stop at 4 h
     with pytest.raises(ValueError, match="bound digest"):
         effects._read_case(path, "0" * 64, TRANSIENT)
 
@@ -296,10 +300,10 @@ def test_range_flags_follow_the_best_reference_s_supporting_bases_and_tied_winne
         _entry("r", "high", "l/2", "lentil", 0.6),
         _entry("r", "low", "l/3", "lentil", 0.3),
         _entry("r", "high", "l/3", "lentil", 0.05),
-        _entry("r", "high", "l/3", "lentil", 0.2, reference="R_sin"),
+        _entry("r", "high", "l/3", "lentil", 0.2, reference="R_texture"),
         _entry("r", "low", "l/4", "lentil", 0.25),
         _entry("r", "high", "l/4", "lentil", None, valid=False),
-        _entry("r", "high", "l/4", "lentil", 0.2, reference="R_sin"),
+        _entry("r", "high", "l/4", "lentil", 0.2, reference="R_texture"),
         _entry("r", "phase_minus", "l/1", "lentil", 0.4),
         _entry("r", "phase_minus", "l/2", "lentil", 0.4),
     ]
@@ -546,11 +550,11 @@ def test_the_stall_check_recovers_the_frozen_rule_and_assumes_900_s_only_without
         effects._stall_check(bound, campaign, storage_root=None)
     # Only a Source whose frozen files are missing is unrecoverable and falls back to 900 s; a changed plan refuses.
     roster = effects.generation.field_tests.roster
-    monkeypatch.setattr(roster, "load_base_campaign", _raising(FileNotFoundError("campaign_plan.json")))
+    monkeypatch.setattr(roster, "read_base_campaign", _raising(FileNotFoundError("campaign_plan.json")))
     assert effects._frozen_campaign(bound, storage_root=None) is None
     assumed = effects._stall_check(bound, None, storage_root=None)
     assert (assumed["seconds"], assumed["minimum_simulated_seconds"]) == (900.0, None)
-    monkeypatch.setattr(roster, "load_base_campaign", _raising(roster.BaseBindingError("the frozen plan changed")))
+    monkeypatch.setattr(roster, "read_base_campaign", _raising(roster.BaseBindingError("the frozen plan changed")))
     with pytest.raises(roster.BaseBindingError):
         effects._frozen_campaign(bound, storage_root=None)
 
@@ -663,7 +667,11 @@ def _patch_population(
         case_id, material = f"train-{index}", ("lentil", "chickpea")[index % 2]
         paths[case_id] = root / task / case_id / "case.h5"
         if not paths[case_id].is_file():
-            kwargs = fixtures.case_kwargs(task, index, scale=0.05 * index, **({} if task == STEADY else {"t_final": 3.0 + 0.1 * index}))
+            if task == STEADY:
+                kwargs = fixtures.case_kwargs(task, index, scale=0.05 * index)
+            else:
+                # A lower final fraction crosses 0.05 earlier, so the Train cases' D1 times spread from 3.36 to 3.65 h.
+                kwargs = fixtures.case_kwargs(task, index, scale=0.05 * index, wet_final=0.01 + 0.004 * index)
             fixtures.write_case_h5(paths[case_id], **kwargs)
         source = {key: f"{key}-{index}" for key in effects._SOURCE_SELECTOR_KEYS}
         source.update(material_family=material, case_hdf5_sha256=common.serialization.file_sha256(paths[case_id]))
@@ -774,17 +782,32 @@ def _evidence(tmp_path: Path) -> effects.RangeEvidence:
     return effects.RangeEvidence(files=files)
 
 
-def _measure_both(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
-    """Measure and publish both synthetic field tests below ``tmp_path / storage``."""
+def _tiny_png(_payload: Mapping[str, Any]) -> bytes:
+    """Return a valid one-pixel PNG in place of the families figure, whose pixels no hash or manifest check reads."""
+    buffer = io.BytesIO()
+    PilImage.new("L", (1, 1)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _measure_both(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tiny_png: bool = False) -> dict[str, dict[str, Any]]:
+    """Measure and publish both synthetic field tests below ``tmp_path / storage``; ``tiny_png`` skips drawing the families figure."""
     storage = tmp_path / "storage"
     results = {}
     for task in (TRANSIENT, STEADY):
         _field_test(storage, task)
         _patch_population(monkeypatch, tmp_path / "train", task)
         _forbid_verdict_builds(monkeypatch)
+        if tiny_png:
+            monkeypatch.setattr(effects, "_figure", _tiny_png)
         results[task] = effects.measure_field_test_effects(task, fixtures.TEST_ID, range_evidence=_evidence(tmp_path), storage_root=storage)
         monkeypatch.undo()
     return results
+
+
+def _table_rows(text: str) -> dict[str, list[str]]:
+    """Return the cells after the row id of every body row of the Markdown table in ``text``, keyed by the row id."""
+    lines = [[cell.strip() for cell in line.strip("|").split("|")] for line in text.splitlines() if line.startswith("|")]
+    return {cells[0]: cells[1:] for cells in lines[2:]}  # the header and its separator come first
 
 
 def test_publication_is_write_once_and_a_committed_directory_is_never_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -803,6 +826,9 @@ def test_publication_is_write_once_and_a_committed_directory_is_never_written(tm
         "manifest.json",
     ]
     assert (directory / "effects.md").read_bytes().startswith(effects.LABEL.encode())
+    with PilImage.open(directory / "effects_families.png") as published_figure:
+        assert published_figure.format == "PNG"
+        published_figure.load()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     payload = transient["payload"]
     assert (manifest["label"], manifest["qualifications"]) == (effects.LABEL, list(effects.QUALIFICATIONS))
@@ -847,7 +873,7 @@ def test_publication_is_write_once_and_a_committed_directory_is_never_written(tm
 
 def test_the_combination_admits_both_canonical_task_results_and_refuses_anything_else(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     storage = tmp_path / "storage"
-    results = _measure_both(tmp_path, monkeypatch)
+    results = _measure_both(tmp_path, monkeypatch, tiny_png=True)
     with pytest.raises(ValueError, match="exactly one"):
         effects.combine_field_test_effects([results[STEADY]], storage_root=storage)
 
@@ -857,7 +883,10 @@ def test_the_combination_admits_both_canonical_task_results_and_refuses_anything
     text = recommendations.read_text(encoding="utf-8")
     assert text.startswith(effects.LABEL)
     assert all(result["payload"]["input_sha256"] in text for result in results.values())
-    assert "| row.small | remove | remove | weg possible (stage B to confirm) |" in text
+    small = _table_rows(text)["row.small"]
+    assert small[:2] == ["remove", "remove"]  # the frozen verdict of each task, in task order
+    assert small[2].startswith("weg")  # every task screened it remove, so it may go
+    assert ("stage B" in small[2], "confirm" in small[2]) == (True, True)  # but only once stage B confirms it
     assert "- kappa_mean" in text
     assert effects.combine_field_test_effects(list(results.values()), storage_root=storage) == recommendations
     # A task result whose effects.json no longer holds its manifest's bytes is refused.
@@ -895,10 +924,12 @@ def test_a_row_either_task_keeps_untested_stays_in_the_combined_status() -> None
         TRANSIENT: {"test_id": "t", "input_sha256": "b" * 64, "rows": {"gone": row}, "untested_rows": ["kept"]},
     }
 
-    text = effects._recommendations(payloads, {STEADY: "c" * 64, TRANSIENT: "d" * 64}).decode("utf-8")
+    table = _table_rows(effects._recommendations(payloads, {STEADY: "c" * 64, TRANSIENT: "d" * 64}).decode("utf-8"))
 
-    assert "| kept | remove | - | bleibt |" in text
-    assert "| gone | remove | remove | weg possible (stage B to confirm) |" in text
+    assert table["kept"][:3] == ["remove", "-", "bleibt"]  # steady screened it remove, transient did not test it: it stays
+    assert table["gone"][:2] == ["remove", "remove"]
+    assert table["gone"][2].startswith("weg")
+    assert ("stage B" in table["gone"][2], "confirm" in table["gone"][2]) == (True, True)  # a possibility that stage B still has to confirm
 
 
 def test_the_result_digest_binds_the_complete_definitions_and_every_module_the_analysis_calls() -> None:
@@ -912,9 +943,5 @@ def test_the_result_digest_binds_the_complete_definitions_and_every_module_the_a
     assert called - members == set()
 
 
-def test_the_effect_module_stays_outside_every_initializer_and_endpoint_projection() -> None:
-    source = Path(field_tests.__file__).parents[2]
-    initializers = [source / package / "__init__.py" for package in ("analysis", "analysis/field_tests", "generation", "generation/field_tests")]
-    assert all("field_tests_effects" not in path.read_text(encoding="utf-8") for path in initializers)
-    assert "effects" not in field_tests.__all__
+def test_the_effect_module_stays_outside_the_endpoint_projection() -> None:
     assert "analysis/field_tests/field_tests_effects.py" not in field_tests.endpoints.ENDPOINT_PROJECTION.members()

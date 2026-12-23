@@ -1,12 +1,14 @@
-"""Share compact Generation-input diagnostics and Dataset catalogs across analysis tests.
+"""Share compact Generation-input diagnostics, Dataset catalogs and an unencoded figure slot across analysis tests.
 
 Responsibilities:
   - Generate and admit two cases per profile and three input Datasets once per session
   - Hand each test the shared frozen evidence under the session project root
+  - Offer the opt-in ``unencoded_figures`` fixture, which shows each plot figure as an empty image widget
 
 Design principles:
   - Input generation runs once; diagnostics and catalogs are frozen dataclasses with read-only
     mappings, so tests share them without copying
+  - PNG bytes are no contract of a wiring test; the real encoding keeps its own end-to-end test
 
 This module does NOT:
   - Run a solver, publish Sources, or touch production storage
@@ -16,15 +18,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import ipywidgets as widgets
 import pytest
 from support.generation_fixtures import lentil_generation_config, make_generation_config_factory
 
-from src import generation
+from src import analysis, generation
 from src.analysis import generation_inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from matplotlib.figure import Figure
 
 type ProfileRecords = dict[
     str, tuple[generation_inputs.diagnostics.GenerationInputDiagnostics, generation_inputs.diagnostics.GenerationInputDiagnostics]
@@ -90,3 +95,16 @@ def dataset_catalog(
     project_root, _records, catalog = _generation_input_template
     monkeypatch.setenv("PROJECT_ROOT", str(project_root))
     return catalog
+
+
+@pytest.fixture
+def unencoded_figures(monkeypatch: pytest.MonkeyPatch) -> list[Figure]:
+    """Show each figure of a view slot as a fresh empty image widget and return the figures in the order they were shown."""
+    shown: list[Figure] = []
+
+    def _image(figure: Figure) -> widgets.Image:
+        shown.append(figure)
+        return widgets.Image(layout=widgets.Layout(align_self="flex-start"))
+
+    monkeypatch.setattr(analysis.ui.panel, "figure_image", _image)
+    return shown

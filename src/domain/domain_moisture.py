@@ -3,32 +3,38 @@
 Responsibilities:
   - Convert dry-basis and wet-basis moisture without duplicating formulas
   - Evaluate and invert the maintained modified-Oswin equilibrium relation
+  - Derive the equilibrium water and its temperature and humidity derivatives at one state for the network inputs
   - Derive local moisture from dry-solid and water mass densities
   - Derive bulk wet-basis moisture from integrated dry and water mass
 
 Design principles:
   - Moisture basis is explicit in every public name
   - Forward and inverse sorption use one exact temperature convention
+  - One array-agnostic isotherm expression serves NumPy and torch callers; the checked entry points validate around it
   - Invalid mass and moisture domains fail before division
   - Bulk moisture is mass weighted, never an unqualified spatial mean
 
 This module does NOT:
   - Cache derived moisture fields or define dataset normalization
-  - Own material coefficients, humidity clipping policy, or spatial quadrature rules
+  - Own material coefficients, the clipping policy of the checked relation, or spatial quadrature rules
 
 Notes:
   Modified-Oswin convention:
     ``X_eq_db = 0.01 * (A_osw + B_osw * (T - 273.15 K)) * (phi_eff / (1 - phi_eff)) ** C_osw``.
     Temperature is kelvin; ``phi_eff`` uses caller-supplied ``clip_bounds``
     when present, and otherwise relative humidity must be below one.
+    ``equilibrium_water_fields`` always clips to ``PHI_CLIP_BOUNDS``.
 
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Final
 
 import numpy as np
+
+# The relative-humidity clip of the isotherm in the maintained template, ``phi_clip_min`` and ``phi_clip_max`` of common.yaml.
+PHI_CLIP_BOUNDS: Final = (1.0e-6, 0.999)
 
 
 def dry_basis_to_wet_basis(X_db: Any) -> np.ndarray:
@@ -49,6 +55,60 @@ def wet_basis_to_dry_basis(X_wb: Any) -> np.ndarray:
     return wet_basis / (1.0 - wet_basis)
 
 
+def modified_oswin(temperature_factor: Any, effective_humidity: Any, c_osw: Any) -> Any:
+    """
+    Return ``0.01 * factor * (phi_eff / (1 - phi_eff)) ** C_osw`` for NumPy arrays or torch tensors, unchecked.
+
+    The one isotherm expression: Generation, analysis, the physics loss and the network inputs all evaluate it. The
+    factor is :func:`oswin_temperature_factor`; with ``B_osw`` in its place this is the temperature derivative.
+    """
+    return 0.01 * temperature_factor * (effective_humidity / (1.0 - effective_humidity)) ** c_osw
+
+
+def oswin_temperature_factor(temperature: Any, a_osw: Any, b_osw: Any) -> Any:
+    """Return ``A_osw + B_osw * (T - 273.15 K)`` for NumPy arrays or torch tensors, unchecked."""
+    return a_osw + b_osw * (temperature - 273.15)
+
+
+def equilibrium_water_fields(
+    relative_humidity: Any,
+    temperature: Any,
+    rho_bu_dry: Any,
+    *,
+    a_osw: Any,
+    b_osw: Any,
+    c_osw: Any,
+) -> tuple[Any, Any, Any]:
+    """
+    Return the equilibrium water and its two state derivatives at one state, for NumPy arrays or torch tensors.
+
+    Parameters
+    ----------
+    relative_humidity, temperature : Any
+        Relative humidity and temperature in kelvin; model predictions may lie outside their physical domain.
+    rho_bu_dry : Any
+        Dry bulk density in kg/m^3.
+    a_osw, b_osw, c_osw : Any
+        Modified-Oswin coefficients, broadcast-compatible with the state.
+
+    Returns
+    -------
+    tuple[Any, Any, Any]
+        ``w_eq = rho_bu_dry * X_eq_db`` in kg/m^3, ``dw_eq/dT`` in kg/(m^3 K) and ``dw_eq/dphi`` in kg/m^3.
+
+    Notes
+    -----
+    Outside ``PHI_CLIP_BOUNDS`` all three take their values at the bound, so the third is the slope of the unclipped
+    relation there, not zero. ``w_eq`` and ``dw_eq/dphi`` turn non-positive where an extreme temperature makes
+    ``A_osw + B_osw * (T - 273.15 K)`` non-positive.
+
+    """
+    effective = relative_humidity.clip(*PHI_CLIP_BOUNDS)
+    water = rho_bu_dry * modified_oswin(oswin_temperature_factor(temperature, a_osw, b_osw), effective, c_osw)
+    temperature_slope = rho_bu_dry * modified_oswin(b_osw, effective, c_osw)
+    return water, temperature_slope, water * c_osw / (effective * (1.0 - effective))
+
+
 def _oswin_temperature_factor(
     temperature: Any,
     *,
@@ -62,7 +122,7 @@ def _oswin_temperature_factor(
     if not np.isfinite(values).all() or np.any(values <= 0.0) or not np.isfinite(coefficients).all() or c_osw <= 0.0:
         message = "Modified-Oswin inputs require positive finite temperature and C_osw, with finite A_osw and B_osw."
         raise ValueError(message)
-    factor = a_osw + b_osw * (values - 273.15)
+    factor = oswin_temperature_factor(values, a_osw, b_osw)
     if not np.isfinite(factor).all() or np.any(factor <= 0.0):
         message = "Modified-Oswin temperature factor A_osw+B_osw*(T-273.15 K) must remain positive and finite."
         raise ValueError(message)
@@ -131,7 +191,7 @@ def oswin_equilibrium_dry_basis_moisture(
         message = "Unclipped modified-Oswin evaluation requires relative humidity below 1."
         raise ValueError(message)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        result = 0.01 * factor * np.power(effective / (1.0 - effective), exponent)
+        result = modified_oswin(factor, effective, exponent)
     if not np.isfinite(result).all() or np.any(result < 0.0):
         message = "Modified-Oswin equilibrium evaluation produced invalid dry-basis moisture."
         raise ValueError(message)

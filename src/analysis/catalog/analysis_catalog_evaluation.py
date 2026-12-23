@@ -16,9 +16,9 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
 import json
 import os
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Final
 
@@ -27,21 +27,22 @@ import pandas as pd
 import torch
 
 from src import analysis, common, domain, learning
-from src.analysis.evaluation import evaluation_dataframe as dataframe
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 
 from .analysis_catalog_entries import CatalogPlot, scratch_directory
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
+
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
 
 _PLOTS: Final = "src.analysis.evaluation.evaluation_plot.evaluation_plot_"
 
 
-def _runtime_payload(frame: pd.DataFrame) -> dict[str, Any]:
-    """Build exact two-case steady runtime evidence for the fixture."""
-    provenance = frame.attrs["artifact_provenance"]
+def _runtime_payload(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    """Build exact two-case steady runtime evidence for the fixture's artifact provenance."""
     run = provenance["run"]
     solver_cases = {
         case_id: {"comsol_solver_s": solver, "comsol_process_s": process, "solver_hostname": "fixture-node", "solver_requested_cores": 4}
@@ -76,7 +77,7 @@ def _runtime_payload(frame: pd.DataFrame) -> dict[str, Any]:
     )
 
 
-def steady_frame(tmp_path: Path, *, pressure_drop: float = 1.0) -> tuple[pd.DataFrame, np.ndarray]:
+def steady_frame(tmp_path: Path, *, pressure_drop: float = 1.0) -> tuple[SteadyTable, np.ndarray]:
     """Write two small exact steady cases with analytically simple fields and a declared inlet-to-outlet pressure drop."""
     task = domain.tasks.steady_flow.STEADY_FLOW
     height, width = 5, 6
@@ -255,41 +256,41 @@ def steady_frame(tmp_path: Path, *, pressure_drop: float = 1.0) -> tuple[pd.Data
         "evaluation": {"prediction_validity": validity_contract.table_role_prediction_validity(frame)},
         "outputs": {"parquet": {"path": table_path.name, "sha256": common.serialization.cached_file_sha256(table_path)}, "npz": recorded_payloads},
     }
-    frame.attrs.update(
-        {
-            "provenance_complete": True,
-            "artifact_provenance": provenance,
-            "artifact_root": str(tmp_path),
-            "task_id": task.id,
-            "output_fields": task.output_names,
-            "output_units": learned_units,
-            "input_fields": task.input_names,
-            "input_units": tuple(field.unit for field in task.inputs),
-            "output_groups": tuple((group.id, group.fields) for group in task.output_groups),
-            "train_scales": scales,
-            "reference_floors": floors,
-            "dataset_role": "eval",
-            dataframe.PRIMARY_OBJECTIVE_ID: aggregate,
-            # The loader attaches the completed run's summary; this one records only the run.
-            dataframe.COMPLETED_RUN_SUMMARY_ATTR: {"task": task.id, "run_name": "steady-fixture", "ended_at": "2026-11-11T00:00:00+00:00"},
-        }
+    metadata = analysis.evaluation.tables.SteadyEvaluationMetadata(
+        task_id=task.id,
+        output_fields=task.output_names,
+        output_units=learned_units,
+        provenance_complete=True,
+        artifact_root=str(tmp_path),
+        # The timing report reads the provenance it is part of, so it is derived from the provenance without it.
+        artifact_provenance={**provenance, "timing": {"report": _runtime_payload(provenance)}},
+        input_fields=task.input_names,
+        input_units=tuple(field.unit for field in task.inputs),
+        output_groups=tuple((group.id, group.fields) for group in task.output_groups),
+        train_scales=scales,
+        reference_floors=floors,
+        dataset_role="eval",
+        normalized_group_macro_rmse=aggregate,
+        # The loader attaches the completed run's summary; this one records only the run.
+        completed_run_summary={"task": task.id, "run_name": "steady-fixture", "ended_at": "2026-11-11T00:00:00+00:00"},
     )
-    provenance["timing"] = {"report": _runtime_payload(frame)}
-    return frame, x_grid
+    return analysis.presentation.tables.AnalysisTable(frame, metadata), x_grid
 
 
 @cache
-def _models() -> dict[str, pd.DataFrame]:
-    """Return the fixture frame and a peer with a distinct persisted model identity, keyed ``Model A`` and ``Model B``."""
+def _models() -> dict[str, SteadyTable]:
+    """Return the fixture table and a peer with a distinct persisted model identity, keyed ``Model A`` and ``Model B``."""
     folder = scratch_directory() / "evaluation"
     folder.mkdir(exist_ok=True)
-    frame, _grid = steady_frame(folder)
-    peer = frame.copy(deep=True)
-    peer.attrs = copy.deepcopy(frame.attrs)
-    provenance = peer.attrs["artifact_provenance"]
-    provenance["run"].update({"name": "steady-peer", "effective_config_digest": "f" * 64, "best_checkpoint_sha256": "1" * 64})
-    provenance["model"].update({"parameter_counts": {"total": 16, "trainable": 16}, "architecture": {"modes": 8}, "kind": "uno"})
-    return {"Model A": frame, "Model B": peer}
+    table, _grid = steady_frame(folder)
+    source = table.metadata.artifact_provenance or {}
+    provenance = {
+        **source,
+        "run": {**source["run"], "name": "steady-peer", "effective_config_digest": "f" * 64, "best_checkpoint_sha256": "1" * 64},
+        "model": {**source["model"], "parameter_counts": {"total": 16, "trainable": 16}, "architecture": {"modes": 8}, "kind": "uno"},
+    }
+    peer = analysis.presentation.tables.AnalysisTable(table.rows.copy(deep=True), replace(table.metadata, artifact_provenance=provenance))
+    return {"Model A": table, "Model B": peer}
 
 
 # A forked child writes its own frame files: the cached frames point into the parent's scratch folder, which the parent removes.
@@ -301,10 +302,9 @@ def _shown() -> dataset_cuts.DisplayFrames:
     cells = {}
     for dataset, role in (("ID", "eval"), ("OOD", "material_ood")):
         for model, source in zip(("A", "B"), _models().values(), strict=True):
-            cut = source.copy(deep=True)
-            cut.attrs = copy.deepcopy(source.attrs)
-            cut.attrs["dataset_role"] = role
-            cut.attrs["artifact_provenance"]["split_role"] = role
+            provenance = {**(source.metadata.artifact_provenance or {}), "split_role": role}
+            metadata = replace(source.metadata, dataset_role=role, artifact_provenance=provenance)
+            cut = analysis.presentation.tables.AnalysisTable(source.rows.copy(deep=True), metadata)
             cells[f"{model} · {dataset}"] = (cut, (dataset, model))
     return dataset_cuts.DisplayFrames({key: cut for key, (cut, _label) in cells.items()}, {key: label for key, (_cut, label) in cells.items()})
 

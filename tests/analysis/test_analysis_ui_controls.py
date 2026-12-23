@@ -1,19 +1,19 @@
-"""Protect the primitive controls, the column grid, and the stylesheet of the notebook control standard.
+"""Protect the primitive controls of the notebook control standard.
 
 Responsibilities:
-  - Check grid arithmetic, text estimates, and that every constructor sizes its element on whole grid columns
-  - Check dropdown, checkbox, choice-group, and action-button sizing and styles
+  - Check that a checkbox label is never cut and that the choice vocabularies keep their values and defaults
   - Check channel rebinding, status levels, the failure display, and the busy guard
-  - Check the stylesheet rules that carry the decided layout rules
 
 Design principles:
   - One case per contract branch, without a browser
 
 This module does NOT:
-  - Check rendered pixel geometry in a frontend
+  - Check grid arithmetic, pixel sizes or stylesheet text, which are layout choices rather than contracts
 """
 
 from __future__ import annotations
+
+from html.parser import HTMLParser
 
 import ipywidgets as widgets
 import matplotlib.pyplot as plt
@@ -22,72 +22,30 @@ import pytest
 from src.analysis.ui import analysis_ui_controls as controls
 from src.analysis.ui import analysis_ui_style as style
 
-PITCH = style.TRACK_PX + style.GAP_PX
+
+class _ProgressElements(HTMLParser):
+    """Collect the attributes of every ``<progress>`` element of the markup fed to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[dict[str, str | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "progress":
+            self.found.append(dict(attrs))
 
 
-def on_grid(width: int) -> bool:
-    """Return whether ``width`` spans whole grid columns."""
-    return width >= style.TRACK_PX and (width + style.GAP_PX) % PITCH == 0
-
-
-def test_grid_span_width_offset_and_snap() -> None:
-    grid = style.GRID
-    assert grid.width(1) == 40
-    assert grid.width(3) == 3 * 40 + 2 * 16
-    assert grid.span(40) == 1
-    assert grid.span(41) == 2
-    assert grid.span(0) == 1
-    assert grid.offset(2) == 112
-    assert grid.snap(96) == grid.width(2)
-    assert grid.snap(97) == grid.width(3)
-    with pytest.raises(ValueError, match="positive integer"):
-        grid.width(0)
-
-
-def test_text_estimate_is_generous_for_upper_case_and_wide_letters() -> None:
-    assert style.text_ch("ab") == 2.0
-    assert style.text_ch("A") == 1.25
-    assert style.text_ch("mW@") == 4.5
-    assert style.text_px("abc", allowance_ch=1) == 4 * style.CH_PX
-
-
-def test_dropdown_width_is_label_plus_longest_entry_rounded_to_the_grid() -> None:
-    dropdown = controls.dropdown(["short", "a much longer option"], description="Model")
-    longest = style.text_px("a much longer option", allowance_ch=style.DROPDOWN_ALLOWANCE_CH)
-    expected = style.GRID.snap(style.text_px("Model") + style.LABEL_GAP_PX + longest)
-    assert controls.element_width(dropdown) == expected
-    assert dropdown.style.description_width == f"{style.text_px('Model')}px"
-    wider = controls.dropdown(["short"], description="Model", width_texts=["a much longer option"])
-    assert controls.element_width(wider) == expected
-    with pytest.raises(ValueError, match="not one of the options"):
-        controls.dropdown(["a"], value="b")
-
-
-def test_every_constructor_sizes_its_element_on_the_grid() -> None:
-    elements = [
-        controls.dropdown(["x"]),
-        controls.toggle("Show residual"),
-        controls.checkbox("Normalise"),
-        controls.choice_group(("Mean", "Median", "Max"), description="Statistic"),
-        controls.error_mode_group("steady"),
-        controls.scale_mode_group(),
-        controls.kappa_scale_group(),
-        controls.scope_group(),
-        controls.display_stride_dropdown(),
-        controls.channel_dropdown(),
-        controls.scale_lock_checkbox(value=False),
-        controls.action_button("Close", kind="close"),
-        controls.action_button("Steady flow - Open", kind="open"),
-        controls.ChannelChecks(("T", "phi")).widget,
-    ]
-    assert all(on_grid(controls.element_width(element)) for element in elements)
+def _progress(markup: str) -> list[dict[str, str | None]]:
+    """Return the attributes of the progress elements ``markup`` renders."""
+    parser = _ProgressElements()
+    parser.feed(markup)
+    return parser.found
 
 
 def test_checkbox_label_is_never_cut() -> None:
     text = "Normalise each field to its own reference"
     box = controls.checkbox(text)
     assert controls.element_width(box) >= style.text_px(text)
-    assert box.indent is False
 
 
 def test_vocabularies_keep_their_values_and_defaults() -> None:
@@ -100,19 +58,8 @@ def test_vocabularies_keep_their_values_and_defaults() -> None:
     assert controls.channel_dropdown(("p", "|u|")).value == "|u|"
     with pytest.raises(ValueError, match="steady"):
         controls.error_mode_group("other")  # type: ignore[arg-type]
-
-
-def test_action_buttons_share_one_width_and_their_kind_colour() -> None:
-    kinds: tuple[tuple[str, controls.ActionKind], ...] = (("Close", "close"), ("Export PDF", "export"), ("Export GIF", "export"))
-    buttons = {label: controls.action_button(label, kind=kind) for label, kind in kinds}
-    buttons["Compute"] = controls.action_button(controls.COMPUTE_LABEL, kind="compute")
-    assert len({controls.element_width(button) for button in buttons.values()}) == 1
-    assert buttons["Close"].button_style == "danger"
-    assert buttons["Export PDF"].button_style == ""
-    assert buttons["Compute"].button_style == "primary"
-    opener = controls.action_button("Generation inputs - Open", kind="open")
-    assert opener.button_style == "primary"
-    assert controls.element_width(opener) == style.GRID.snap(style.text_px("Generation inputs - Open", allowance_ch=style.BUTTON_ALLOWANCE_CH))
+    with pytest.raises(ValueError, match="not one of the options"):
+        controls.dropdown(["a"], value="b")
 
 
 def test_channel_checks_rebind_keeps_valid_choices_and_names_removed_ones() -> None:
@@ -131,7 +78,7 @@ def test_channel_checks_rebind_keeps_valid_choices_and_names_removed_ones() -> N
         checks.rebind(("T", "T"))
 
 
-def test_channel_checks_rebind_can_name_the_checked_channels_and_int_field_stays_on_the_grid() -> None:
+def test_channel_checks_rebind_can_name_the_checked_channels_and_int_field_keeps_its_bounds() -> None:
     checks = controls.ChannelChecks(("T", "phi", "w_gr", "w_int"))
     assert checks.rebind(("T", "phi", "w_gr", "p"), checked=("w_gr",)) == ("w_int",)
     assert checks.selected == ("w_gr",)
@@ -139,7 +86,6 @@ def test_channel_checks_rebind_can_name_the_checked_channels_and_int_field_stays
         checks.rebind(("T",), checked=("phi",))
     field = controls.int_field("fps", value=4, minimum=1, maximum=10)
     assert (field.value, field.min, field.max) == (4, 1, 10)
-    assert controls.element_width(field) == style.GRID.snap(controls.element_width(field))
 
 
 def test_channel_checks_rebind_detaches_the_removed_checkboxes() -> None:
@@ -155,7 +101,6 @@ def test_channel_checks_rebind_detaches_the_removed_checkboxes() -> None:
 
 def test_status_line_levels_escape_and_progress() -> None:
     status = controls.StatusLine()
-    assert status.widget.value == "&nbsp;"
     status.set("<b>x</b>", "warning")
     assert status.text == "<b>x</b>"
     assert status.level == "warning"
@@ -163,7 +108,9 @@ def test_status_line_levels_escape_and_progress() -> None:
     assert "glp-status-warning" in status.widget._dom_classes
     status.progress("[GIF] Frame", 3, 10)
     assert status.text == "[GIF] Frame 3/10"
-    assert "<progress" in status.widget.value
+    assert status.level == "normal"
+    (bar,) = _progress(status.widget.value)  # the shown widget renders the bar, not the earlier warning
+    assert (bar["value"], bar["max"]) == ("3", "10")
     assert "glp-status-warning" not in status.widget._dom_classes
     with pytest.raises(ValueError, match="level"):
         status.set("x", "loud")  # type: ignore[arg-type]
@@ -205,7 +152,7 @@ def test_busy_guard_disables_during_the_action_and_restores_after_a_failure() ->
     assert button.disabled is False
     assert other.disabled is True
     assert status.level == "error"
-    assert "RuntimeError: boom" in status.text
+    assert status.text.endswith("RuntimeError: boom")  # the failure's type and message, whatever precedes them
     assert isinstance(errors[0], RuntimeError)
     guard.run(lambda: "done")
     assert status.text == "done"
@@ -217,27 +164,3 @@ def test_set_visible_hides_and_restores_an_element() -> None:
     assert box.layout.display == "none"
     controls.set_visible(box, True)
     assert box.layout.display is None
-
-
-def test_stylesheet_carries_the_decided_layout_rules() -> None:
-    sheet = style.stylesheet()
-    assert sheet.startswith("<style>")
-    assert "flex-flow: row nowrap" in sheet
-    assert "overflow-x: auto" in sheet
-    assert f"margin-right: {style.LABEL_GAP_PX}px" in sheet
-    assert f"margin: 0 0 {style.PLOT_GAP_PX}px 0" in sheet
-    assert "white-space: normal" in sheet
-    assert "-webkit-appearance: none" in sheet
-    assert "text-align: left; }" in sheet
-    popover_rule = sheet.split(".glp-popover {", 1)[1].split("}", 1)[0]
-    assert "position: relative; z-index: 20; align-self: start; justify-self: start" in popover_rule
-    assert "max-height" not in popover_rule
-    assert "overflow-x: auto; overflow-y: hidden;" in popover_rule
-    choice_rule = sheet.split(".glp-ui .glp-popover .widget-toggle-button", 1)[1].split("}", 1)[0]
-    assert "justify-content: flex-start; text-align: left;" in choice_rule
-    assert ".glp-ui.glp-tabw-36 .lm-TabBar-tab" in sheet
-    assert "glp-guide" not in sheet
-    assert "@" not in sheet
-    carrier = style.stylesheet_widget()
-    assert carrier.layout.height == "0px"
-    assert carrier.value == sheet

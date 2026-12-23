@@ -4,14 +4,15 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/slurm_ml.sh [RESOURCES] train CONFIG [--epochs N] [--train-dataset ID] [--seed N] [--rollout-length N] [--lr-scale X] [--revision LABEL] [--train-stages a0,b,a1] [--continue-with-current-code]
+  scripts/slurm_ml.sh [RESOURCES] train CONFIG [--epochs N] [--train-dataset ID] [--seed N] [--rollout-length-h H] [--lr-scale X] [--revision LABEL] [--train-stages a0,b,a1] [--continue-with-current-code]
   scripts/slurm_ml.sh [RESOURCES] train --resume STAGE [--continue-with-current-code]
   scripts/slurm_ml.sh [RESOURCES] optuna CONFIG [--epochs N] [--train-dataset ID] [--revision LABEL] [Optuna CLI options] [--continue-with-current-code]
   scripts/slurm_ml.sh [RESOURCES] artifacts [artifact CLI options]
   scripts/slurm_ml.sh [RESOURCES] probe
 
 Training and Optuna never evaluate ID test or OOD and build no artifacts; the artifacts operation is
-their only, explicit evaluation, and it evaluates only the roles named by repeated --split id|material_ood|parameter_ood.
+their only, explicit evaluation, and it evaluates only the roles named by repeated --split id|material_ood|parameter_ood|validation
+(validation is not held out: build it first and alone, before any held-out role is released).
 
 RESOURCES are all optional: [--mode cpu|gpu] [--partition PARTITION] [--cpus-per-task N] [--mem SIZE] [--time HH:MM:SS] [--gres gpu:TYPE:1].
 Defaults: mode gpu (probe: cpu); 4 CPUs; cpu: partition standard, 16G; gpu: partition gpu,
@@ -24,6 +25,8 @@ run is never extended, and another --epochs trains a separate run beside it;
 train --resume STAGE continues one saved run from its own config.
 LABEL (--revision) names a deliberately separate run after its science changed
 (e.g. code or config content): [A-Za-z0-9][A-Za-z0-9._-]{0,63}.
+H (--rollout-length-h, matched plans) is B's rollout window in hours, for example 0.5;
+it must be a whole multiple of every model step in data.time_steps_h.
 Every job runs from a frozen, read-only copy of the code under runtime/sources/.
 A job that continues an existing run or study uses the copy the unit last ran in;
 --continue-with-current-code (train and optuna only) switches it to the current
@@ -275,13 +278,14 @@ elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
         train_dataset_seen=true
         shift 2
         ;;
-      --rollout-length)
-        [[ "${operation}" == train ]] || fail 2 "--rollout-length is training-only."
-        (( $# >= 2 )) || fail 2 "--rollout-length requires a positive integer."
-        [[ "$2" =~ ^[1-9][0-9]*$ ]] || fail 2 "--rollout-length requires a positive integer."
-        [[ "${rollout_length_seen}" == false ]] || fail 2 "Duplicate --rollout-length."
+      --rollout-length-h)
+        # The value goes unchanged to the preflight, which parses and validates it as the training CLI does: positive hours,
+        # a whole multiple of every model step.
+        [[ "${operation}" == train ]] || fail 2 "--rollout-length-h is training-only."
+        (( $# >= 2 )) || fail 2 "--rollout-length-h requires a number of hours."
+        [[ "${rollout_length_seen}" == false ]] || fail 2 "Duplicate --rollout-length-h."
         semantic_args+=("$1" "$2")
-        preflight_override_args+=("--rollout-length" "$2")
+        preflight_override_args+=("--rollout-length-h" "$2")
         rollout_length_seen=true
         shift 2
         ;;
@@ -330,7 +334,7 @@ else
         semantic_args+=("$1" "$2")
         shift 2
         ;;
-      --runs-root|--run-dir|--dataset-root|--output-root)
+      --runs-root|--run-dir|--dataset-root|--output-root|--airflow-run-dir)
         (( $# >= 2 )) || fail 2 "$1 requires a path."
         option="$1"
         value="$(translate_path "$2")"

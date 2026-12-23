@@ -425,10 +425,13 @@ def render_input_files(content: StoredCaseInputs, input_contract: Mapping[str, A
     """
     spatial = input_contract["spatial"]
     columns = list(spatial["columns"])
-    flattened = [content.fields[name].ravel(order="F") for name in columns]
-    rows = [columns]
-    rows.extend([_format_number(float(value)) for value in values] for values in zip(*flattened, strict=True))
-    rendered = {spatial["filename"]: _table_text(rows, delimiter=spatial["delimiter"])}
+    table = np.column_stack([content.fields[name].ravel(order="F") for name in columns]).astype(np.float64, copy=False)
+    if not np.isfinite(table).all():
+        _format_number(float(table[~np.isfinite(table)][0]))  # raises the scalar contract's refusal for the first non-finite value
+    # ".17g" output never contains the supported delimiters (",", ";", tab) or quotes, so csv quoting cannot apply to numbers.
+    pattern = spatial["delimiter"].join(["{:.17g}"] * len(columns)) + "\n"
+    body = "".join(pattern.format(*row) for row in table.tolist())
+    rendered = {spatial["filename"]: _table_text([columns], delimiter=spatial["delimiter"]) + body}
     if content.schedule is not None:
         scalar, schedule = input_contract["scalar"], input_contract["schedule"]
         scalar_rows = [list(scalar["columns"]), *([name, _format_number(value), unit] for name, value, unit in content.scalars)]
@@ -506,6 +509,11 @@ def read_case_inputs(directory: Path, case_payload: Mapping[str, Any], *, store_
     return content
 
 
+def read_verified_store(directory: Path, case_payload: Mapping[str, Any], *, store_identity: InputStoreIdentity) -> StoredCaseInputs:
+    """Read one case's stored inputs against their recorded storage integrity, without rendering the COMSOL CSVs."""
+    return _load_inputs(directory, case_payload["input_contract"], store_identity)
+
+
 def materialize_case_inputs(
     source_directory: Path,
     work_directory: Path,
@@ -571,13 +579,13 @@ def _require_empty_destination(
         raise FileExistsError(msg)
 
 
-def _subseeds(
+def case_subseeds(
     config: config_contract.GenerationConfig,
     case_index: int,
 ) -> dict[str, int]:
     """Return profile substreams, with recorded case seed domains."""
     case_seed = config.case_seed(case_index)
-    labels = ["bed", "pressure_bc", "packing_scatter"]
+    labels = ["bed", "packing_scatter"]
     if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
         labels.extend(
             (
@@ -640,19 +648,26 @@ def generate_case_input_bundle(
                 "runtime_source": "canonical_template",
             }
         )
-    subseeds = _subseeds(config, case_index)
+    subseeds = case_subseeds(config, case_index)
 
     schedule: schedule_service.Schedule | None = None
+    # Both clocks are resolved before sampling: the knots follow common.schedule_time when it is authored and the
+    # output clock otherwise; the output clock reaches the handoff only when it is a separate grid.
+    knot_clock: Mapping[str, Any] | None = None
+    output_time_contract: Mapping[str, Any] | None = None
     if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
+        knot_clock = config.scientific_values.get("schedule_time", config.scientific_values["time"])
+        output_time_contract = config.scientific_values["time"] if "schedule_time" in config.scientific_values else None
+    if knot_clock is not None:
         schedule = schedule_service.generate_schedule(
             values,
-            config.scientific_values.get("schedule_time", config.scientific_values["time"]),
+            knot_clock,
             fixed,
             seeds={name: subseeds[name] for name in ("schedule_shared", "schedule_independent")},
         )
 
     family_contract = config.scientific_values["material"]
-    spatial_seed_names: tuple[str, ...] = ("bed", "pressure_bc", "packing_scatter")
+    spatial_seed_names: tuple[str, ...] = ("bed", "packing_scatter")
     if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
         spatial_seed_names = (*spatial_seed_names, "initial_moisture")
     initial_moisture_bounds = None
@@ -673,11 +688,11 @@ def generate_case_input_bundle(
     )
     complete_case_retry = fields.metadata["complete_case_support_retry"]
     support_attempt = int(complete_case_retry["acceptance_attempt"])
-    if schedule is not None and support_attempt > 1:
+    if knot_clock is not None and support_attempt > 1:
         schedule_seed_names = ("schedule_shared", "schedule_independent")
         schedule = schedule_service.generate_schedule(
             values,
-            config.scientific_values.get("schedule_time", config.scientific_values["time"]),
+            knot_clock,
             fixed,
             seeds={
                 name: seeding.derive_seed(
@@ -697,9 +712,10 @@ def generate_case_input_bundle(
             initial_temperature=float(values["T_init"]),
             source_air_temperature=float(values["T_amb"]),
             initial_dry_basis_moisture=fields.columns["X_0_db_field"],
+            bed_y_coordinates=fields.columns["y"],
             oswin_parameters={name: values[name] for name in ("A_osw", "B_osw", "C_osw")},
             pressure=float(fixed["p_ref"]),
-            output_time_contract=config.scientific_values["time"] if "schedule_time" in config.scientific_values else None,
+            output_time_contract=output_time_contract,
         )
 
     input_contract = config.scientific_values["input_contract"]

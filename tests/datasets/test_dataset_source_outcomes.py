@@ -18,6 +18,7 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -46,6 +47,13 @@ _SELECTOR_KEYS = (
     "simulation_case_id",
     "case_hdf5_sha256",
 )
+
+
+def _groups(pattern: str, text: str) -> tuple[str, ...]:
+    """Return the groups of the one labelled field ``pattern`` must find in ``text``."""
+    match = re.search(pattern, text)
+    assert match is not None, text
+    return match.groups()
 
 
 @pytest.mark.usefixtures("_dataset_producer_evidence")
@@ -149,9 +157,22 @@ def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome
 
     summary = "\n".join(facade._source_outcome_lines(manifest["source_outcomes"]))
     assert f"Source outcomes of {campaign.source_name}" in summary
-    assert (
-        "lentil: original candidates failed 1/2 (50.0%); replacements used 1 (failed 0); successful 2; 2/3 decided successful against minimum 0.9"
-        in summary
+    (material_line,) = [line for line in summary.splitlines() if line.strip().startswith("lentil")]
+    # Each field of the material line carries its own counts from the persisted evidence: original failures with their rate in
+    # percent, replacements used and failed, successful cases, then the decided successes against the minimum rate.
+    counts = outcome["materials"]["lentil"]
+    rate = round(100 * counts["original_failed"] / counts["original_candidates"], 1)
+    original, replacements, successful, achieved = material_line.strip().split("; ")
+    failed, candidates, percent = _groups(r"original candidates failed (\d+)/(\d+) \((\d+(?:\.\d+)?)%\)$", original)
+    assert (int(failed), int(candidates), float(percent)) == (counts["original_failed"], counts["original_candidates"], rate)
+    used, used_failed = _groups(r"^replacements used (\d+) \(failed (\d+)\)$", replacements)
+    assert (int(used), int(used_failed)) == (counts["replacement_candidates"], counts["replacement_failed"])
+    assert int(_groups(r"^successful (\d+)$", successful)[0]) == counts["successful"]
+    decided = _groups(r"^(\d+)/(\d+) decided successful against minimum (\d+(?:\.\d+)?)(?: \(stopped\))?$", achieved)
+    assert (int(decided[0]), int(decided[1]), float(decided[2])) == (
+        policy["successful"],
+        policy["decided"],
+        policy["minimum_success_rate"],
     )
 
     payload = common.paths.resolve_dataset_path(

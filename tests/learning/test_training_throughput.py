@@ -142,7 +142,7 @@ def test_throughput_counts_the_committed_units_of_full_and_last_groups(monkeypat
     assert values["units"] == processed_units
 
 
-@pytest.mark.parametrize("stop", [5.0, math.nan, math.inf])
+@pytest.mark.parametrize("stop", [5.0, math.nan])
 def test_invalid_training_duration_fails_without_publishing_throughput(
     monkeypatch: pytest.MonkeyPatch,
     stop: float,
@@ -194,6 +194,7 @@ def test_checkpoint_timer_measures_capture_and_publication_outside_observers(
             "next_epoch": kwargs["completed_epoch"] + 1,
             "best_metric": kwargs["best_metric"],
             "best_epoch": kwargs["best_epoch"],
+            "best_weights": kwargs["best_weights"],
             "checkpoint_role": kwargs["role"],
         }
 

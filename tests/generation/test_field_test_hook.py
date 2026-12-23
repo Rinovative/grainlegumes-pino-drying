@@ -2,11 +2,13 @@
 
 Responsibilities:
   - Check an accepted override, an infeasible value, an unknown parameter, and a conditional support edge
-  - Check that the scope check refuses undeclared changes and that a merge confirmation member validates
+  - Check that the scope check refuses undeclared changes
   - Check the event-weight reference, the roster version chain with its mirrored replacements, and their seal backing
   - Check that field-test paths refuse symbolic links, that cancel marks every valid node job before reporting refused
     entries, the gate's input tolerance per kind, the gate's structural output divergences, and that only a typed
     infeasible intervention is infeasible
+  - Check that a case wet again after its first crossing is reached in its completion and against the gate's published
+    case, while a case that never crossed still diverges from it
   - Check the field-test mode of ./scripts/generation
 
 Design principles:
@@ -19,6 +21,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import ast
 import copy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -33,6 +36,7 @@ from src import common
 from src.generation.cases import generation_cases_sampling as sampling
 from src.generation.cli import cli_generation_controller as controller_cli
 from src.generation.field_tests import generation_field_tests_dispatch as dispatch
+from src.generation.field_tests import generation_field_tests_outputs as outputs
 from src.generation.field_tests import generation_field_tests_planning as planning
 from src.generation.field_tests import generation_field_tests_record as record
 from src.generation.field_tests import generation_field_tests_roster as roster_service
@@ -43,14 +47,18 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-_STRENGTH = "permeability.anisotropy.strength"
+_ANISOTROPY = "permeability.anisotropy.ratio_excess"
 _CHAINS = (
+    ("bed.structure.fine_len_x_rel", "bed.structure.fine_len_y_rel"),
+    ("initial_moisture.structure.fine_len_x_rel", "initial_moisture.structure.fine_len_y_rel"),
     ("T_in_base", "T_in_amp"),
     ("T_amb", "T_in_base"),
     ("initial_moisture.mean_db", "initial_moisture.amplitude_db"),
     ("schedule.event_duration_rel", "schedule.event_width_rel"),
 )
 _FAILED_GATE = "lentil-case_0001-gate"
+# f_wet_dm per stored hour of a case that crosses 0.05 between 1 h and 2 h and is wet again from 3 h on.
+_WET_AGAIN = np.array([0.26, 0.1, 0.04, 0.08, 0.1])
 _FRAME_A: dict[str, Any] = {
     "test_id": "t",
     "task": "steady_flow",
@@ -69,13 +77,13 @@ def test_an_accepted_override_changes_only_the_declared_primitive_and_its_depend
 ) -> None:
     config = lentil_generation_config(generation_config_factory, "steady_flow", natural_count=2)
     base = sampling.sample_case(config, 1)
-    lower, upper = sampling.feasible_range(config, 1, _STRENGTH)
+    lower, upper = sampling.feasible_range(config, 1, _ANISOTROPY)
     value = lower + 0.25 * (upper - lower)
-    assert value != base.values[_STRENGTH]
-    intervened = sampling.sample_case(config, 1, intervention={_STRENGTH: value})
-    assert intervened.values[_STRENGTH] == value
-    sampling.require_intervention_scope(_registry(config), base.values, intervened.values, declared=frozenset({_STRENGTH}))
-    assert {name for name in base.values if base.values[name] != intervened.values[name]} == {_STRENGTH}
+    assert value != base.values[_ANISOTROPY]
+    intervened = sampling.sample_case(config, 1, intervention={_ANISOTROPY: value})
+    assert intervened.values[_ANISOTROPY] == value
+    sampling.require_intervention_scope(_registry(config), base.values, intervened.values, declared=frozenset({_ANISOTROPY}))
+    assert {name for name in base.values if base.values[name] != intervened.values[name]} == {_ANISOTROPY}
     with pytest.raises(sampling.InterventionScopeError):
         sampling.require_intervention_scope(_registry(config), base.values, intervened.values, declared=frozenset())
 
@@ -89,10 +97,10 @@ def test_an_unknown_or_derived_parameter_is_refused(generation_config_factory: C
 
 def test_a_value_outside_the_registry_support_is_infeasible(generation_config_factory: Callable[..., tuple[Path, Path]]) -> None:
     config = lentil_generation_config(generation_config_factory, "steady_flow", natural_count=2)
-    entry = _registry(config)[_STRENGTH]
+    entry = _registry(config)[_ANISOTROPY]
     above = float(entry["upper"]) + 0.5 * (float(entry["upper"]) - float(entry["lower"]))
     with pytest.raises(sampling.InfeasibleInterventionError):
-        sampling.sample_case(config, 1, intervention={_STRENGTH: above})
+        sampling.sample_case(config, 1, intervention={_ANISOTROPY: above})
 
 
 def test_the_feasible_range_stops_at_a_conditional_edge_and_a_value_beyond_it_is_infeasible(
@@ -130,26 +138,6 @@ def _member(member_id: str, role: str, *, case_id: str = "case_0001", **fields: 
     }
     defaults: dict[str, Any] = {"gate_member_id": "g", "reference_member_id": None, "row": None, "level": "nominal", "intervention": {}}
     return {"member_id": member_id, "role": role, "base": base, **defaults, **fields}
-
-
-def test_a_merge_confirmation_validates_and_the_merge_level_belongs_to_a_merge_row() -> None:
-    merge_row = "merge:permeability.anisotropy.max_ratio+permeability.anisotropy.strength"
-    members = [
-        _member("g", "gate", gate_member_id=None),
-        _member("r0", "reference", reference_kind="R0", intervention={_STRENGTH: 0.5}),
-        _member("m1", "challenge", reference_member_id="r0", row=merge_row, level="merge", intervention={_STRENGTH: 0.4}),
-    ]
-    frame: dict[str, Any] = {
-        **_FRAME_A,
-        "stage": "B",
-        "derived_from": {"test_id": "a", "roster_sha256": "3" * 64, "verdicts_sha256": "4" * 64, "tolerances_sha256": "5" * 64},
-    }
-    roster = roster_service.build_roster(members=members, **frame)
-    assert roster_service.validate_roster(copy.deepcopy(roster))["roster_sha256"] == roster["roster_sha256"]
-    mismatched = copy.deepcopy(members)
-    mismatched[2]["row"] = _STRENGTH
-    with pytest.raises(ValueError, match="merge"):
-        roster_service.build_roster(members=mismatched, **frame)
 
 
 def test_event_shape_rows_pair_with_the_high_event_weight_reference(generation_config_factory: Callable[..., tuple[Path, Path]]) -> None:
@@ -210,7 +198,7 @@ def test_a_roster_version_must_extend_its_predecessor_by_mirrored_replacement_ba
         case_id="case_0002",
         gate_member_id="lentil-case_0002-gate",
         reference_kind="R0",
-        intervention={_STRENGTH: 0.5},
+        intervention={_ANISOTROPY: 0.5},
     )
     refused(roster_service.next_version(first, [second["members"][1], reference], second["replacements"], version=2), "does not mirror")
     stray = _member("lentil-case_0003-gate", "gate", case_id="case_0003", gate_member_id=None)
@@ -263,8 +251,15 @@ def test_cancel_marks_every_valid_node_job_and_then_reports_each_refused_entry(t
     # A node whose marker path is taken by a directory cannot be marked; the node jobs after it still are.
     (directory / "nodes" / "b-broken" / node_service.TICKETS_DIRECTORY).mkdir(parents=True)
     (directory / "nodes" / "b-broken" / node_service.CONTROL_DIRECTORY / node_service.CANCEL_MARKER).mkdir(parents=True)
-    with pytest.raises(ValueError, match=r"Cancelled node jobs \['a-real', 'z-real'\]; refused node entries: .*' padded'.*b-broken.*symbolic link"):
+    with pytest.raises(ValueError, match="refused node entries") as refusal:
         dispatch.cancel("steady_flow", "t", storage_root=storage)
+    cancelled, _, refused = str(refusal.value).partition("; refused node entries: ")
+    assert ast.literal_eval(cancelled.removeprefix("Cancelled node jobs ")) == ["a-real", "z-real"]
+    padded, broken, linked = refused.split("; ")  # one entry per refused node, in the sorted order of the node names
+    assert "' padded'" in padded
+    assert broken.startswith("b-broken: ")
+    assert "symbolic link" in linked
+    assert linked.endswith("/nodes/linked")
     assert not (tmp_path / "outside" / node_service.CONTROL_DIRECTORY).exists()
     for node in ("a-real", "z-real"):
         assert (directory / "nodes" / node / node_service.CONTROL_DIRECTORY / node_service.CANCEL_MARKER).is_file()
@@ -284,26 +279,36 @@ def test_the_input_tolerance_is_relative_per_map_scalar_and_schedule_column() ->
         assert runner._compare_inputs({**published, name: drifted}, published, names)[1] == [name]
 
 
+def test_a_case_wet_again_after_its_first_crossing_is_reached_in_its_completion(tmp_path: Path) -> None:
+    """f_wet_dm crosses 0.05 between 1 h and 2 h and ends at 0.1: reached, with the final fraction recorded as it is."""
+    kwargs = field_test_fixtures.case_kwargs("transient_drying", 0, wet_fractions=_WET_AGAIN)
+    with h5py.File(field_test_fixtures.write_case_h5(tmp_path / "case.h5", **kwargs), "r") as handle:
+        completion = outputs.completion(handle)
+    assert completion is not None
+    assert (completion.reached, completion.wet_fraction_final, completion.fraction_limit) == (True, 0.1, 0.05)
+
+
 def test_the_gate_output_comparison_flags_every_structural_divergence(tmp_path: Path) -> None:
     kwargs = field_test_fixtures.case_kwargs("transient_drying", 0)
     published = field_test_fixtures.write_case_h5(tmp_path / "published.h5", **kwargs)
     variants: dict[str, tuple[dict[str, Any], list[str]]] = {
         "same": ({}, []),
         "censored": ({"wet_final": 0.2}, ["reached"]),
+        # Reached at its first crossing like the published case, although it ends above the limit.
+        "wet_again": ({"wet_fractions": _WET_AGAIN}, []),
         "shifted": ({"times": kwargs["times"] + 0.5}, ["hour_axis"]),
         "short": ({"times": kwargs["times"][:3], "states": kwargs["states"][:3]}, ["shape:global/values", "shape:time", "shape:transient/fields"]),
     }
     for name, (change, expected) in variants.items():
         produced = field_test_fixtures.write_case_h5(tmp_path / f"{name}.h5", **{**kwargs, **change})
         assert runner._compare_outputs(produced, published)[1] == expected, name
-    # As published, the exact stop after the last stored hour adds its own datasets and a diagnostics row. The solver does not
-    # reproduce it bitwise; a drift that keeps that layout is measured, not structural.
+    # Both end above the limit, but only one ever crossed it: a real reached divergence.
+    assert runner._compare_outputs(tmp_path / "wet_again.h5", tmp_path / "censored.h5")[1] == ["reached"]
+    # As published, the exact stop after the last stored hour adds its own datasets and a diagnostics row (the fixture writes
+    # both). The solver does not reproduce it bitwise; a drift that keeps that layout is measured, not structural.
     stop = float(kwargs["times"][-1]) + 0.4
     for name, t_stop in (("base_stop", stop), ("drifted_stop", stop + 6.5e-5)):
-        path = field_test_fixtures.write_case_h5(tmp_path / f"{name}.h5", **{**kwargs, "t_final": t_stop})
-        with h5py.File(path, "r+") as handle:
-            handle.create_dataset("exact_stop/time", data=np.array([t_stop]))
-            handle.create_dataset("exact_stop/fields", data=kwargs["states"][-1].astype(np.float32))
+        field_test_fixtures.write_case_h5(tmp_path / f"{name}.h5", **{**kwargs, "t_final": t_stop})
     differences, divergences = runner._compare_outputs(tmp_path / "drifted_stop.h5", tmp_path / "base_stop.h5")
     assert divergences == []
     assert differences["exact_stop/time"] == pytest.approx(6.5e-5, rel=1.0e-6)
@@ -323,7 +328,7 @@ def test_only_a_typed_infeasible_intervention_is_infeasible(tmp_path: Path, monk
 
     monkeypatch.setattr(runner.case_service, "generate_case_input_bundle", refuse)
     with pytest.raises(runner._Stop) as stopped:
-        runner._generate_bundle(cast("Any", None), 1, {"role": "challenge", "intervention": {_STRENGTH: 0.5}}, tmp_path / "bundle")
+        runner._generate_bundle(cast("Any", None), 1, {"role": "challenge", "intervention": {_ANISOTROPY: 0.5}}, tmp_path / "bundle")
     assert (stopped.value.classification, stopped.value.reason_code) == ("binding_refused", "bundle_generation")
 
 

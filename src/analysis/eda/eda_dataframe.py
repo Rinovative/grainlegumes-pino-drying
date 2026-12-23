@@ -1,15 +1,16 @@
-"""Materialize bounded task-aware EDA frames from admitted Source cases.
+"""Materialize bounded task-aware EDA tables from admitted Source cases.
 
 Responsibilities:
   - Read an exact campaign case prefix through Source admission
   - Read a published package, or one material's cases of a mixed package, under that membership's case accounting
-  - Preserve task field physical units, stored representations, roles, and identities
+  - Pair the case rows with their typed EDA metadata record: field units, stored representations, roles, case accounting and identities
   - Derive speed magnitude when the task declares compatible velocity outputs
 
 Design principles:
   - EDA reads Source evidence without assigning training or Evaluation roles
   - Bounded prefixes preserve campaign candidate order and disclose available case counts
   - Task contracts remain authoritative for field names and scientific metadata
+  - A nested identity document (batch identity, Dataset manifest) is detached once into a read-only snapshot
 
 This module does NOT:
   - Build final training datasets or fit preprocessing state
@@ -19,13 +20,17 @@ This module does NOT:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import numpy as np
 import pandas as pd
 
 from src import domain
+from src.analysis.presentation import analysis_presentation_tables as presentation_tables
+
+from . import eda_tables as tables
 
 _SPATIAL_DIMENSIONS = 2
 _REQUIRED_SOURCE_KEYS: Final = (
@@ -55,13 +60,19 @@ def _require_source_keys(loaded: dict[str, Any], *, batch_name: str) -> None:
         raise ValueError(message)
 
 
+def _batch_identity(loaded: dict[str, Any]) -> Mapping[str, Any] | None:
+    """Return the read-only snapshot of the source's generated batch identity, or ``None`` for a source without one (a published package)."""
+    identity = loaded["generated_batch_identity"]
+    return None if identity is None else presentation_tables.snapshot_document(identity)
+
+
 def _transient_dataframe(
     loaded: dict[str, Any],
     *,
     batch_name: str,
     task: TaskSpec,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Build one nested completed-case frame without flattening trajectories."""
+) -> tuple[tables.EDATable, list[str]]:
+    """Build one nested completed-case table without flattening trajectories."""
     from . import eda_transient as transient  # noqa: PLC0415
 
     _require_source_keys(loaded, batch_name=batch_name)
@@ -101,31 +112,32 @@ def _transient_dataframe(
     field_roles = {name: category for category, names in categories.items() for name in names}
     state_names = categories["dynamic_state"]
     excluded = available - len(frame)
-    frame.attrs.update(
-        {
-            "task_id": task.id,
-            "task_contract_digest": task.contract_digest,
-            "field_names": state_names,
-            "field_units": field_units,
-            "field_representations": dict.fromkeys(state_names, "absolute_physical_state"),
-            "field_roles": field_roles,
-            "field_categories": categories,
-            "generated_batch_identity": loaded["generated_batch_identity"],
-            "source_manifest_sha256": loaded["manifest_sha256"],
-            "loaded_case_count": len(frame),
-            "available_case_count": available,
-            "total_discovered_case_count": int(loaded["total_discovered_case_count"]),
-            "failed_case_count": int(loaded["failed_case_count"]),
-            "incomplete_case_count": int(loaded["incomplete_case_count"]),
-            "invalid_case_count": int(loaded["invalid_case_count"]),
-            "exclusion_reasons": dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded}),
-            "case_accounting_scope": str(loaded["case_accounting_scope"]),
-            "spatial_shape": tuple(np.asarray(frame.iloc[0]["state_trajectories"][state_names[0]]).shape[1:]),
-            "analysis_representation": loaded["analysis_representation"],
-            "dataset_backend": loaded["dataset_backend"],
-        }
+    table = tables.EDATable(
+        frame,
+        tables.EDAMetadata(
+            task_id=task.id,
+            task_contract_digest=task.contract_digest,
+            field_names=state_names,
+            field_units=MappingProxyType(field_units),
+            field_representations=MappingProxyType(dict.fromkeys(state_names, "absolute_physical_state")),
+            field_roles=MappingProxyType(field_roles),
+            field_categories=MappingProxyType(categories),
+            generated_batch_identity=_batch_identity(loaded),
+            source_manifest_sha256=loaded["manifest_sha256"],
+            loaded_case_count=len(frame),
+            available_case_count=available,
+            total_discovered_case_count=int(loaded["total_discovered_case_count"]),
+            failed_case_count=int(loaded["failed_case_count"]),
+            incomplete_case_count=int(loaded["incomplete_case_count"]),
+            invalid_case_count=int(loaded["invalid_case_count"]),
+            exclusion_reasons=MappingProxyType(dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded})),
+            case_accounting_scope=str(loaded["case_accounting_scope"]),
+            spatial_shape=tuple(np.asarray(frame.iloc[0]["state_trajectories"][state_names[0]]).shape[1:]),
+            analysis_representation=loaded["analysis_representation"],
+            dataset_backend=loaded["dataset_backend"],
+        ),
     )
-    transient.validate_transient_frame(frame)
+    transient.validate_transient_frame(table)
     root = loaded["generation_root"]
     loading_scope = f"the first {len(sample_ids)} of {available}" if len(sample_ids) < available else f"all {available}"
     logs = [
@@ -135,7 +147,7 @@ def _transient_dataframe(
         f"[INFO] Semantic columns: {', '.join(frame.columns)}",
         f"[INFO] Dynamic states: {', '.join(state_names)}",
     ]
-    return frame, logs
+    return table, logs
 
 
 def _steady_dataframe(
@@ -143,8 +155,8 @@ def _steady_dataframe(
     *,
     batch_name: str,
     task: TaskSpec,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Build one steady-flow frame with shared derived-field and accounting semantics."""
+) -> tuple[tables.EDATable, list[str]]:
+    """Build one steady-flow table with shared derived-field and accounting semantics."""
     _require_source_keys(loaded, batch_name=batch_name)
     sample_ids = loaded["sample_ids"]
     rows = loaded["rows"]
@@ -163,28 +175,29 @@ def _steady_dataframe(
         field_representations["U"] = "derived_speed_magnitude"
         field_roles["U"] = "derived_speed"
     excluded = available - len(frame)
-    frame.attrs.update(
-        {
-            "task_id": task.id,
-            "task_contract_digest": task.contract_digest,
-            "field_names": field_names,
-            "field_units": field_units,
-            "field_representations": field_representations,
-            "field_roles": field_roles,
-            "generated_batch_identity": loaded["generated_batch_identity"],
-            "source_manifest_sha256": loaded["manifest_sha256"],
-            "loaded_case_count": len(frame),
-            "available_case_count": available,
-            "total_discovered_case_count": int(loaded["total_discovered_case_count"]),
-            "failed_case_count": int(loaded["failed_case_count"]),
-            "incomplete_case_count": int(loaded["incomplete_case_count"]),
-            "invalid_case_count": int(loaded["invalid_case_count"]),
-            "exclusion_reasons": dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded}),
-            "case_accounting_scope": str(loaded["case_accounting_scope"]),
-            "analysis_representation": str(loaded["analysis_representation"]),
-            "dataset_backend": str(loaded["dataset_backend"]),
-            "spatial_shape": None if frame.empty else tuple(frame.iloc[0][task.input_names[0]].shape),
-        }
+    table = tables.EDATable(
+        frame,
+        tables.EDAMetadata(
+            task_id=task.id,
+            task_contract_digest=task.contract_digest,
+            field_names=field_names,
+            field_units=MappingProxyType(field_units),
+            field_representations=MappingProxyType(field_representations),
+            field_roles=MappingProxyType(field_roles),
+            generated_batch_identity=_batch_identity(loaded),
+            source_manifest_sha256=loaded["manifest_sha256"],
+            loaded_case_count=len(frame),
+            available_case_count=available,
+            total_discovered_case_count=int(loaded["total_discovered_case_count"]),
+            failed_case_count=int(loaded["failed_case_count"]),
+            incomplete_case_count=int(loaded["incomplete_case_count"]),
+            invalid_case_count=int(loaded["invalid_case_count"]),
+            exclusion_reasons=MappingProxyType(dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded})),
+            case_accounting_scope=str(loaded["case_accounting_scope"]),
+            analysis_representation=str(loaded["analysis_representation"]),
+            dataset_backend=str(loaded["dataset_backend"]),
+            spatial_shape=None if frame.empty else tuple(frame.iloc[0][task.input_names[0]].shape),
+        ),
     )
     root = loaded["generation_root"]
     loading_scope = f"the first {len(sample_ids)} of {available}" if len(sample_ids) < available else f"all {available}"
@@ -197,7 +210,7 @@ def _steady_dataframe(
     if not frame.empty:
         shapes = {column: getattr(frame[column].iloc[0], "shape", None) for column in frame.columns}
         logs.append(f"[INFO] Example shapes: {shapes}")
-    return frame, logs
+    return table, logs
 
 
 def material_case_identities(manifest: Mapping[str, Any], material: str) -> list[dict[str, Any]]:
@@ -214,7 +227,7 @@ def load_published_dataset_frame(
     storage_root: Path,
     max_cases: int | None,
     material: str | None = None,
-) -> pd.DataFrame:
+) -> tables.EDATable:
     """
     Read actual model-facing package values with full-grid scientific support.
 
@@ -254,35 +267,19 @@ def load_published_dataset_frame(
     if isinstance(runtime, transient_runtime.TransientPhysicalDataset):
         try:
             cases = {case["package_case_id"]: case for case in runtime.payload["cases"]}
-            items = []
-            for package_id in package_ids:
-                case = cases[package_id]
-                arrays = runtime.read_case_arrays(package_id)
-                items.append(
-                    {
-                        "state": arrays.states[0],
-                        "next_state": arrays.states[1:],
-                        "static": arrays.static,
-                        "scalars": arrays.scalars,
-                        "boundary": arrays.boundary,
-                        "time": {"t_n": arrays.time[:-1], "t_n_plus_1": arrays.time[1:], "dt": np.diff(arrays.time)},
-                        "metadata": {
-                            **{
-                                key: case[key]
-                                for key in (
-                                    "simulation_case_id",
-                                    "case_input_id",
-                                    "source_batch_id",
-                                    "material_family",
-                                    "source_simulation_profile",
-                                )
-                            },
-                            "dataset_id": runtime.dataset_id,
-                            "configured_horizon_hours": runtime.configured_regular_horizon,
-                        },
-                    }
+            provenance = ("simulation_case_id", "case_input_id", "source_batch_id", "material_family", "source_simulation_profile")
+            stored_cases = [
+                (
+                    runtime.read_stored_case(package_id),
+                    {key: cases[package_id][key] for key in provenance} | {"dataset_id": runtime.dataset_id},
                 )
-            frame = transient.frame_from_transient_items(items, backend=runtime.storage_backend)
+                for package_id in package_ids
+            ]
+            table = transient.frame_from_stored_cases(
+                stored_cases,
+                backend=runtime.storage_backend,
+                configured_horizon_hours=runtime.configured_regular_horizon,
+            )
         finally:
             runtime.close()
     elif isinstance(runtime, steady_runtime.SteadyFlowDataset | steady_runtime.SteadyDatasetSelection):
@@ -313,18 +310,22 @@ def load_published_dataset_frame(
             "dataset_backend": "published_steady_pt",
             "case_accounting_scope": scope,
         }
-        frame, _logs = _steady_dataframe(loaded, batch_name=str(manifest["dataset_name"]), task=task)
-        frame.attrs["source_physical_field_units"] = dict(frame.attrs["field_units"])
-        frame.attrs["field_units"] = {
-            name: "1" if frame.attrs["field_representations"][name].startswith("dimensionless_") else unit
-            for name, unit in frame.attrs["field_units"].items()
+        table, _logs = _steady_dataframe(loaded, batch_name=str(manifest["dataset_name"]), task=task)
+        encoded_units = {
+            name: "1" if table.metadata.field_representations[name].startswith("dimensionless_") else unit
+            for name, unit in table.metadata.field_units.items()
         }
+        table = replace(
+            table,
+            metadata=replace(table.metadata, source_physical_field_units=table.metadata.field_units, field_units=MappingProxyType(encoded_units)),
+        )
     else:
         message = f"Unsupported published runtime type: {type(runtime).__name__}."
         raise TypeError(message)
-    frame.attrs.update(
+    published = replace(
+        table.metadata,
         dataset_id=manifest["dataset_id"],
-        dataset_manifest=manifest,
+        dataset_manifest=presentation_tables.snapshot_document(manifest),
         dataset_view=view.id,
         available_case_count=len(identities),
         total_discovered_case_count=len(identities),  # the membership, so a bounded transient load counts the rest as unselected
@@ -332,7 +333,7 @@ def load_published_dataset_frame(
         case_accounting_scope=scope,
         normalization="Published values before train-fitted normalization; no fitted scaler is loaded.",
     )
-    return frame
+    return replace(table, metadata=published)
 
 
 def generate_eda_dataframe_from_completed_cases(
@@ -341,7 +342,7 @@ def generate_eda_dataframe_from_completed_cases(
     task: TaskSpec,
     show_progress: bool = True,
     max_cases: int | None = None,
-) -> tuple[pd.DataFrame, list[str]]:
+) -> tuple[tables.EDATable, list[str]]:
     """Materialize exact successful Source cases from one current campaign view."""
     del show_progress  # Case-local EDA avoids notebook progress side effects.
     if task.id != batch.simulation_profile:
@@ -360,7 +361,10 @@ def generate_eda_dataframe_from_completed_cases(
     for case in selected:
         admitted = batch.admit_case(case)
         if task.id == "transient_drying":
-            rows.append(datasets.packages.generated_batch.interpret_admitted_transient_source_case(admitted, task=task))
+            row = datasets.packages.generated_batch.interpret_admitted_transient_source_case(admitted, task=task)
+            # The frame keeps only the inlet function of the stored case, so states are held once.
+            stored = row.pop("stored_case")
+            rows.append(row | {"inlet_conditioning": {"schedule": stored.schedule, "T_amb": float(stored.T_amb)}})
         elif task.id == "steady_flow":
             _shape, inputs, outputs, metadata, source, _fingerprint = datasets.packages.generated_batch.interpret_admitted_source_case(
                 admitted,
@@ -423,30 +427,55 @@ class PublishedTensorValue:
     array: np.ndarray
 
 
-def published_tensor_values(frame: pd.DataFrame, case_id: str, *, transition: int = 0) -> tuple[PublishedTensorValue, ...]:
-    """Inspect actual package inputs and targets without fitting or decoding them."""
+def published_tensor_values(
+    frame: tables.EDATable,
+    case_id: str,
+    *,
+    positions: tuple[int, int] | None = None,
+) -> tuple[PublishedTensorValue, ...]:
+    """
+    Inspect actual package inputs and targets without fitting or decoding them.
+
+    A transient case needs the stored positions ``(n, m)``, ``0 <= n < m``, of one model pair on
+    its stored clock: the pair's step is ``t_m - t_n`` and its boundary row derives from the
+    case's inlet schedule through the Dataset contract's ``boundary_rows``, as the runtime
+    derives it. A steady case takes no positions.
+    """
     from src import datasets  # noqa: PLC0415
 
-    view_id = frame.attrs.get("dataset_view")
-    if not isinstance(view_id, str) or case_id not in frame.index:
+    from . import eda_transient as transient_eda  # noqa: PLC0415
+
+    view_id = frame.metadata.dataset_view
+    if view_id is None or case_id not in frame.rows.index:
         message = "Published tensor inspection requires an admitted package and exact case."
         raise ValueError(message)
     inspection = datasets.contracts.views.inspect_contract(view_id)
-    row = frame.loc[case_id]
+    row = frame.rows.loc[case_id]
     transient = view_id == "transient_drying"
+    start = end = 0
+    boundary = np.empty(0)
     if transient:
-        transition_times = np.asarray(row["time"]["transition_t_n_hours"])
-        if isinstance(transition, bool) or not isinstance(transition, int) or not 0 <= transition < transition_times.size:
-            message = "Transient tensor inspection requires an exact stored transition index."
+        times = transient_eda.stored_clock(cast("pd.Series", row)).times()  # the frame's index is unique: one case is one row
+        if (
+            positions is None
+            or len(positions) != 2  # noqa: PLR2004 -- one pair has two endpoints
+            or any(isinstance(position, bool) or not isinstance(position, int) for position in positions)
+            or not 0 <= positions[0] < positions[1] < times.size
+        ):
+            message = f"Transient tensor inspection requires the stored positions (n, m) of one pair, 0 <= n < m < {times.size}, got {positions!r}."
             raise ValueError(message)
-    elif transition != 0:
-        message = "Steady tensor inspection has no transition dimension."
+        start, end = positions
+        inlet = row["inlet_conditioning"]
+        boundary = datasets.contracts.transient.boundary_rows(inlet["schedule"], times[start], times[end], T_amb=inlet["T_amb"])
+    elif positions is not None:
+        message = "Steady tensor inspection has no stored positions."
         raise ValueError(message)
     results = []
     for group in inspection.groups:
-        if group.purpose == "archive":
+        # The inlet schedule is the case's node table the boundary rows derive from, not a pair tensor.
+        if group.purpose == "archive" or group.name == "inlet_schedule":
             continue
-        for field in group.fields:
+        for index, field in enumerate(group.fields):
             if not transient:
                 values = np.asarray(row[field.name])
                 support = "domain"
@@ -455,17 +484,17 @@ def published_tensor_values(frame: pd.DataFrame, case_id: str, *, transition: in
                     values = values[y == np.min(y)]
                     support = "inlet boundary"
             elif group.name == "state":
-                values = np.asarray(row["state_trajectories"][field.name][transition])
+                values = np.asarray(row["state_trajectories"][field.name][start])
                 support = "domain at current state time"
             elif group.name == "next_state":
-                values = np.asarray(row["state_trajectories"][field.name][transition + 1])
-                support = "domain at next stored state time"
+                values = np.asarray(row["state_trajectories"][field.name][end])
+                support = "domain at next state time of the pair"
             elif group.name == "static":
                 values = np.asarray(row["static_fields"][field.name])
                 support = "static domain"
             elif group.name == "boundary":
-                values = np.asarray(row["boundary_intervals"][field.name][transition])
-                support = "transition boundary conditioning"
+                values = np.asarray(boundary[index])
+                support = "pair boundary conditioning from the inlet schedule"
             elif group.name == "scalars":
                 values = np.asarray(row["scalar_conditioning"][field.name])
                 support = "material scalar"

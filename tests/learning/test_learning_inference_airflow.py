@@ -9,7 +9,9 @@ Responsibilities:
   - Check the relative L2 per field against an independent formula, including a reference below its floor
   - Check that a transient case yields CPU float32 u, v, p arrays whose reference is the case's own COMSOL airflow
   - Check that another grid of the same shape, other stationary conditioning, a changed Train manifest and a
-    non-finite prediction are refused
+    non-finite prediction are refused, a run without u, v, p before any admission
+  - Check that a refused case leaves the other admitted cases predictable, that timed repeats change no prediction, and
+    that the loaded run's identity comes from its evidence, not its folder, with exactly the fields artifacts record
 
 Design principles:
   - Fake-solver Sources and a published steady Dataset exercise the real admission, conversion and manifest chain
@@ -175,7 +177,7 @@ class _ConstantModel(nn.Module):
 
 
 def _steady_context(
-    train_dataset: dict[str, str], *, stride: int = 1, model: nn.Module | None = None
+    train_dataset: dict[str, str], *, stride: int = 1, model: nn.Module | None = None, outputs: tuple[str, ...] | None = None
 ) -> learning.inference.context.SteadyModelContext:
     """Return a steady model whose Train scaling binds the published Train Dataset and was fitted at ``stride``."""
     effective = datasets.contracts.grid.resolve_spatial_view(_CANONICAL, stride)
@@ -193,7 +195,8 @@ def _steady_context(
         scaling=scaling,
         device=torch.device("cpu"),
         input_names=tuple(_STEADY.input_names),
-        output_names=tuple(_STEADY.output_names),
+        output_names=tuple(_STEADY.output_names) if outputs is None else outputs,
+        identity={"name": "airflow-fixture"},
     )
 
 
@@ -225,7 +228,17 @@ def _completed_run(model: nn.Module, *, task: str, model_sha256: str | None = No
         "config": {"task": task, "producer": {"training_sha256": "a" * 64, "model_sha256": digest}},
         "split_indices": {},
         "best_checkpoint": {"model_state_dict": model.state_dict()},
-        "normalizer_state": scaling_support.steady_scaling((2, 2), state_mean=1.5, state_std=3.0).state_dict(),
+        "normalizer_state": scaling_support._scaling(
+            "steady_flow",
+            view=scaling_support.spatial_view((2, 2)),
+            state_mean=1.5,
+            state_std=3.0,
+            membership_digest="a" * 64,
+            dataset_identity={"dataset_id": "train", "dataset_digest": "f" * 64},
+        ).state_dict(),
+        "effective_config_digest": "c" * 64,
+        "selected_checkpoint_sha256": "d" * 64,
+        "normalizer_sha256": "e" * 64,
     }
 
 
@@ -250,7 +263,23 @@ def test_steady_model_loads_without_split_or_dataset(tmp_path: Path, monkeypatch
     resolution = learning.device.resolve_device("cpu", path="device")
 
     loaded = context.load_steady_model(run_dir=tmp_path / "run", device_resolution=resolution)
+    renamed = context.load_steady_model(run_dir=tmp_path / "renamed-folder", device_resolution=resolution)
 
+    # The identity comes from the recorded evidence only, so a renamed run folder keeps it.
+    assert (
+        loaded.identity
+        == renamed.identity
+        == {
+            "name": "run",
+            "effective_config_digest": "c" * 64,
+            "best_checkpoint_sha256": "d" * 64,
+            "normalizer_sha256": "e" * 64,
+            "model_sha256": completed["config"]["producer"]["model_sha256"],
+            "train_dataset_id": "train",
+            "train_dataset_digest": "f" * 64,
+        }
+    )
+    assert set(loaded.identity) == context.STEADY_RUN_IDENTITY_FIELDS  # the shape a condition-C artifact must record
     assert loaded.model is model
     assert loaded.scaling.digest == datasets.preprocessing.normalization.TrainScaling.from_state_dict(completed["normalizer_state"]).digest
     assert (loaded.run_name, loaded.device, loaded.input_names, loaded.output_names) == (
@@ -449,3 +478,35 @@ def test_non_finite_prediction_is_refused(airflow_storage: dict[str, Any], monke
 
     with pytest.raises(ValueError, match="non-finite"):
         _predict(airflow_storage, _steady_context(airflow_storage["train_dataset"], model=_ConstantModel(value)))
+
+
+@pytest.mark.integration
+def test_admitted_cases_stay_predictable_after_a_refused_case_and_time_warmed_calls(
+    airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One admission serves every case: a refused prediction leaves the next admitted case predictable, and timing repeats change nothing."""
+    monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
+    steady = _steady_context(airflow_storage["train_dataset"])
+    case_ids = airflow_storage["train_case_ids"][:2]
+    picks = [{"source_name": airflow_storage["train_source"], "material_family": "lentil", "case_id": case_id} for case_id in case_ids]
+    admitted = _AIRFLOW.admit_cases_airflow(steady, task="steady_flow", picks=picks, storage_root=airflow_storage["storage"])
+    diverged = _steady_context(airflow_storage["train_dataset"], model=_ConstantModel(float("nan")))
+
+    with pytest.raises(ValueError, match="non-finite"):
+        _AIRFLOW.predict_admitted_airflow(diverged, admitted[0])
+    timed = _AIRFLOW.predict_admitted_airflow(steady, admitted[1], warmup_passes=1, repetitions=3)
+
+    single = _predict(airflow_storage, steady, case_id=case_ids[1])
+    assert timed.package_case_id == single.package_case_id
+    assert torch.equal(timed.prediction, single.prediction)
+    assert (len(single.warmed_model_seconds), len(timed.warmed_model_seconds)) == (0, 3)
+    assert all(seconds > 0.0 for seconds in (timed.cold_model_seconds, *timed.warmed_model_seconds))
+
+
+def test_run_without_airflow_outputs_is_refused_before_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A steady run that predicts no p is incompatible as a whole, refused before any case is admitted."""
+    monkeypatch.setattr(datasets.packages, "select_exact_cases", lambda *_args, **_kwargs: pytest.fail("admitted cases"))
+    steady = _steady_context({"dataset_id": "train", "dataset_digest": "0" * 64}, outputs=("u", "v"))
+
+    with pytest.raises(ValueError, match="predicts no airflow field"):
+        _AIRFLOW.admit_cases_airflow(steady, task="steady_flow", picks=[], storage_root=tmp_path)

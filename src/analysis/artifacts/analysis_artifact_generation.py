@@ -99,13 +99,16 @@ import torch
 
 from src import common, domain, learning
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
+from src.analysis.presentation import analysis_presentation_tables as tables
 
+from . import analysis_artifact_tables as artifact_tables
 from . import contracts, timing
 
 if TYPE_CHECKING:
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
 
     from .analysis_artifact_performance import ArtifactProgressReporter
+    from .analysis_artifact_tables import RawSteadyTable
 
 # ============================================================================
 # Global constants
@@ -799,7 +802,7 @@ def _generate_steady_flow_artifacts(  # noqa: PLR0915
     publication_root: str | Path | None = None,
     timing_cases: list[dict[str, Any]] | None = None,
     progress_reporter: ArtifactProgressReporter | None = None,
-) -> tuple[pd.DataFrame, Path]:
+) -> tuple[RawSteadyTable, Path]:
     """
     Generate steady-Brinkman evaluation artifacts from saved-membership batches.
 
@@ -836,8 +839,9 @@ def _generate_steady_flow_artifacts(  # noqa: PLR0915
 
     Returns
     -------
-    tuple[pandas.DataFrame, pathlib.Path]
-        Per-case table and atomically written Parquet payload path.
+    tuple[RawSteadyTable, pathlib.Path]
+        Per-case rows paired with the publication root and published provenance, and the atomically written Parquet
+        payload path.
 
     Raises
     ------
@@ -1115,10 +1119,9 @@ def _generate_steady_flow_artifacts(  # noqa: PLR0915
         train_scales=train_scales,
     )
     _provenance_path, published_provenance = write_artifact_provenance(save_root, complete_provenance)
-    df.attrs["artifact_provenance"] = published_provenance
-    df.attrs["artifact_root"] = str(published_root)
-
-    return df, parquet_path
+    # The pair is built only after the completion marker; its record never enters the Parquet or the sidecar.
+    metadata = artifact_tables.RawSteadyMetadata(artifact_root=str(published_root), artifact_provenance=published_provenance)
+    return tables.AnalysisTable(rows=df, metadata=metadata), parquet_path
 
 
 def generate_artifacts(
@@ -1134,7 +1137,7 @@ def generate_artifacts(
     publication_root: str | Path | None = None,
     timing_cases: list[dict[str, Any]] | None = None,
     progress_reporter: ArtifactProgressReporter | None = None,
-) -> tuple[pd.DataFrame, Path]:
+) -> tuple[RawSteadyTable, Path]:
     """
     Generate artifacts through the TaskSpec-driven storage contract.
 
@@ -1166,8 +1169,8 @@ def generate_artifacts(
 
     Returns
     -------
-    tuple[pandas.DataFrame, pathlib.Path]
-        Generated table and atomically written Parquet payload path.
+    tuple[RawSteadyTable, pathlib.Path]
+        Generated rows with their publication root and provenance, and the atomically written Parquet payload path.
 
     Raises
     ------

@@ -4,6 +4,13 @@ Responsibilities:
   - Resolve common, material-family, profile, dataset, and execution YAML owners
   - Validate authoritative grid, time, adapter, storage, split, and runtime contracts
   - Derive deterministic scientific and exact case-input identities
+  - Admit an authored point list (``campaign.sampling.kind: point_list``): its schema, canonical points over registry
+    nominals, its support batches and assignment, and every point's value-level checks, refusing by point index; refuse
+    a frozen point list whose authored list, support batches, seeds or assignments differ from that derivation
+  - Refuse a configuration file that repeats a mapping key, also inside a merge source or as an equal spelling, which YAML
+    would otherwise collapse to its last value, and name that file as the owner to edit; the run configuration loader
+    parses with the same refusal
+  - Refuse a transient COMSOL template whose named expressions or Global Equations differ from the recorded formula table
 
 Design principles:
   - Scientific and execution settings remain physically and cryptographically separate
@@ -20,11 +27,13 @@ Notes:
       site values that consumers read; the resolved cluster holds the derived fields concurrent_cases_per_node
       (site.cores_per_node // cores_per_case) and node_job_memory (<int>G, concurrent_cases_per_node
       * memory_per_case + node_memory_overhead), next to the copied cores_per_node and partition
-    - A node job above node_memory_limit, or one whose node_job_wall_time does not exceed
-      timeout_seconds plus 600 s, is rejected; the concurrency is never reduced silently
-    - The COMSOL batch licence arguments and the scheduler allocation options are pipeline-owned
+    - A node job above node_memory_limit, or one whose node_job_wall_time does not exceed case_start_node_seconds
+      (timeout_seconds rounded up + 600 s publication margin + the node worker's 120 s step start wait, the remaining
+      time its ticket requires), is rejected; the concurrency is never reduced silently
+    - The COMSOL batch licence arguments and the scheduler allocation options, the latter abbreviated or not, are pipeline-owned
     - A Dataset plan's campaign without an explicit max_admission_cases resolves submission.max_admission_cases to null
-      (derived from its rates); every other campaign keeps the validated positive integer
+      (derived from its rates); a point-list campaign, which takes no minimum_success_rate, records its roster size
+      without one and refuses one below that size; every other campaign keeps the validated positive integer
 
 """
 
@@ -33,7 +42,7 @@ from __future__ import annotations
 import copy
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
@@ -50,8 +59,8 @@ from src.generation.contracts import generation_contracts_templates as templates
 from src.generation.contracts.generation_contracts_vocabulary import (
     CAMPAIGN_PURPOSES,
     DESIGN_KINDS,
-    MATERIAL_ROLES,
 )
+from src.generation.runtime import generation_runtime_node as node_service
 
 from . import generation_cases_sampling as sampling_service
 from . import generation_cases_schedule as schedule_service
@@ -68,11 +77,12 @@ _WALL_TIME_PATTERN = re.compile(r"([0-9]+):([0-5][0-9]):([0-5][0-9])")
 _SLURM_MEMORY_PATTERN = re.compile(r"([1-9][0-9]*)([MGT])")
 _SLURM_MEMORY_UNIT_MIB = {"M": 1, "G": 1_024, "T": 1_024 * 1_024}
 # Per-user cap of node jobs (slots gen-seat-1 to gen-seat-4) on the five shared 32-core standard nodes, so one node always stays free for
-# others; a cluster-share limit, the COMSOL batch licence counts once per user. The single source of the slot range for submission and records.
+# others; a cluster-share limit, the COMSOL batch licence counts once per user and model. The single source of the slot range for submission and
+# records.
 MAXIMUM_NODE_JOBS: Final = 4
-# A fresh node job must fit one complete case timeout plus its publication.
-_NODE_PUBLICATION_MARGIN_SECONDS = 600
-_MAXIMUM_NODE_JOB_WALL_SECONDS = 24 * 3_600
+# A case step's Slurm time limit adds this to its timeout for publication; case_start_node_seconds owns the node-time rule.
+CASE_PUBLICATION_MARGIN_SECONDS: Final = 600
+_MAXIMUM_NODE_JOB_WALL_SECONDS = 72 * 3_600
 _FINAL_PHYSICAL_FORMULAS = {
     "w_surf_balance": "f_surf*d(w_surf)/dt = j_int - m_evap",
     "w_int_balance": "(1-f_surf)*d(w_int)/dt = -j_int",
@@ -81,26 +91,68 @@ _FINAL_PHYSICAL_FORMULAS = {
     "r_surf": "r_surf_0",
     "r_int": "r_int_surf*r_surf",
     "j_int": "(1-f_surf)*r_int*(w_int-w_surf)",
-    "m_evap": "f_surf*r_surf*max(w_surf-w_eq,0)",
+    "m_evap": "f_surf*r_surf*(w_surf-w_eq)",
     "X_db": "w_gr/rho_bu_dry",
-    "X_wb": "w_gr/(rho_bu_dry+w_gr)",
+    "X_wb": "X_db/(1+X_db)",
     "X_wb_from_X_db": "X_db/(1+X_db)",
     "X_db_from_X_wb": "X_wb/(1-X_wb)",
-    "X_wb_bulk": "integral(w_gr)/(integral(rho_bu_dry)+integral(w_gr))",
+    "X_wb_bulk": "m_w_gr/(Lz*intop_bed(rho_bu_dry)+m_w_gr)",
     "rho_bu_dry": "rho_bu_dry_ref*(1-eps_bed)/(1-eps_bed_ref)",
     "solid_phase_density": "rho_bu_dry/(1-eps_bed)",
     "cp_gr_eff": "cp_gr_dry + X_db*cp_w",
     "volumetric_heat_capacity": "rho_bu_dry*cp_gr_eff",
     "k_eff": "k_gr*(2*k_gr+k_air-2*eps_bed*(k_gr-k_air))/(2*k_gr+k_air+eps_bed*(k_gr-k_air))",
-    "phi_eff": "min(max(phi,1e-6),0.999)",
+    "phi_eff": "min(max(mt.phi,1e-6),0.999)",
     "X_eq_db": "0.01*(A_osw+B_osw*(T-273.15[K]))*(phi_eff/(1-phi_eff))^C_osw",
     "w_eq": "rho_bu_dry*X_eq_db",
     "osw_ratio_0": "(100*X_0_db_field/(A_osw+B_osw*(T_init-273.15[K])))^(1/C_osw)",
     "phi_init": "osw_ratio_0/(1+osw_ratio_0)",
     "Q_evap": "-h_fg*m_evap",
-    "f_wet_dm": "integral(rho_bu_dry*indicator(X_wb>X_target_wb))/integral(rho_bu_dry)",
+    "f_wet_dm": "intop_bed(rho_bu_dry*if(X_wb>X_target_wb,1,0))/intop_bed(rho_bu_dry)",
     "total_water_balance": "d/dt(m_w_gr+m_v_gas)=m_dot_v_in-m_dot_v_out",
+    "M_v_in": "d(M_v_in)/dt = m_dot_v_in; M_v_in(0) = 0",
+    "M_v_out": "d(M_v_out)/dt = m_dot_v_out; M_v_out(0) = 0",
 }
+# A transient template must define each of these table entries as exactly one named expression whose text equals the
+# table text, both without whitespace, so the recorded formulas are the ones the template computes.
+_TEMPLATE_CHECKED_FORMULAS: Final = frozenset(
+    {
+        "w_gr",
+        "r_surf",
+        "r_int",
+        "j_int",
+        "m_evap",
+        "X_db",
+        "X_wb",
+        "X_wb_bulk",
+        "rho_bu_dry",
+        "cp_gr_eff",
+        "k_eff",
+        "phi_eff",
+        "X_eq_db",
+        "w_eq",
+        "osw_ratio_0",
+        "phi_init",
+        "Q_evap",
+        "f_wet_dm",
+    }
+)
+# The template-syntax form of the table's M_v_in and M_v_out entries (COMSOL's <name>t is the time derivative); a
+# transient template's Global Equations define each exactly once with zero initial value and zero initial rate.
+_TEMPLATE_GLOBAL_EQUATIONS: Final = {"M_v_in": "M_v_int-m_dot_v_in", "M_v_out": "M_v_outt-m_dot_v_out"}
+# Table entries the template does not define as named expressions; they describe the model and are never checked.
+_DESCRIPTIVE_FORMULAS: Final = frozenset(
+    {
+        "w_surf_balance",
+        "w_int_balance",
+        "w_gr_0",
+        "X_wb_from_X_db",
+        "X_db_from_X_wb",
+        "solid_phase_density",
+        "volumetric_heat_capacity",
+        "total_water_balance",
+    }
+)
 # Contract blocks the loader owns instead of mirroring them in YAML: they enter every scientific record from here, with this provenance.
 _CODE_CONTRACT_PROVENANCE: Final = {"evidence": "project_baseline", "source_refs": ["transient_comsol_model_report"]}
 _FIXED_TIME_FIELDS: Final = {"internal_steps": "adaptive", "irregular_stop_state": "diagnostic_only"}
@@ -136,6 +188,13 @@ _MATERIAL_OWNED_PARAMETERS: Final = frozenset(
     }
 )
 _GLOBAL_PARAMETERS: Final = frozenset({"eps_min_global", "eps_max_global"})
+# Closed list of the OOD tails that may set hard_boundary (exempt from the registry width rule): (coordinate, outer edge) ->
+# (fixed value, coordinate whose natural lower bound is subtracted from it or None); the edge must equal that hard limit.
+_HARD_OOD_LIMITS: Final[dict[tuple[str, str], tuple[str, str | None]]] = {
+    ("omega_in_base", "upper"): ("omega_max", None),
+    ("T_in_amp", "upper"): ("T_in_max", "T_in_base"),  # the largest amplitude T_in_max admits above the lowest natural base
+}
+_HARD_LIMIT_RELATIVE_TOLERANCE: Final = 1e-12
 # The layered configuration files a campaign (and so a Dataset plan's generation block) references.
 _CAMPAIGN_REFERENCES: Final = (
     "sources_config",
@@ -147,6 +206,8 @@ _CAMPAIGN_REFERENCES: Final = (
     "execution_config",
 )
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+# The one authored campaign.sampling.kind; without it the sampling is the Sobol shape (seed_base plus designs).
+_POINT_LIST_KIND: Final = "point_list"
 _COMSOL_OWNED_ARGUMENTS = (
     "-autosave",
     "-recoverydir",
@@ -180,6 +241,8 @@ _SCHEDULER_OWNED_OPTIONS = (
     "--job-name",
     "--partition",
     "--time",
+    # Slurm may start a job with only --time-min left, below the validated node_job_wall_time.
+    "--time-min",
     "--output",
     "--error",
     "--exclusive",
@@ -195,6 +258,16 @@ _SCHEDULER_OWNED_OPTIONS = (
 )
 # Whole option families: memory (--mem, --mem-per-cpu, ...) is derived from the case steps, and a CPU-only pipeline takes no GPUs.
 _SCHEDULER_OWNED_OPTION_PREFIXES = ("--mem", "--gres", "--gpu")
+
+
+def is_owned_scheduler_option(name: str, owned_options: Iterable[str], owned_families: tuple[str, ...] = ()) -> bool:
+    """Return whether one long sbatch option name sets, or may be expanded to, a pipeline-owned option.
+
+    sbatch parses long options with ``getopt_long``, which accepts every unique abbreviation (``--time-m`` sets ``--time-min``). A name
+    is therefore owned when it equals an owned option, starts with an owned family prefix, or is a strict prefix of either; an
+    ambiguous abbreviation fails closed.
+    """
+    return name.startswith(owned_families) or any(owned.startswith(name) for owned in (*owned_options, *owned_families))
 
 
 def build_batch_name(
@@ -359,7 +432,7 @@ class CampaignConfig:
     evaluation_regimes: tuple[str, ...]
     profile: profiles.SimulationProfile
     template: templates.ResolvedTemplateIdentity
-    material_roles: dict[str, tuple[str, ...]]
+    material_inventory: tuple[str, ...]
     material_memberships: dict[str, tuple[str, ...]]
     membership: dict[str, Any]
     source_registry: dict[str, dict[str, Any]]
@@ -378,6 +451,13 @@ class CampaignConfig:
     execution_overrides: Mapping[str, Any] | None = None
     source_label: str | None = None
     authored_value: Mapping[str, Any] | None = None
+    # An authored point list: its digest, authored and canonical points and their support-batch assignment; None for Sobol.
+    point_list: Mapping[str, Any] | None = None
+
+    @property
+    def design_recipe(self) -> str:
+        """Return the design recipe its batches record: scrambled Sobol, its former recipe for an earlier Source, or an authored point list."""
+        return str(self.batches[0].scientific_values["sampling"]["recipe"])
 
     @property
     def execution_config_path(self) -> Path:
@@ -403,11 +483,6 @@ class CampaignConfig:
     def template_sha256(self) -> str:
         """Return the verified configured template byte digest."""
         return self.template.sha256
-
-    @property
-    def material_inventory(self) -> tuple[str, ...]:
-        """Return configured materials in canonical role and authored item order."""
-        return tuple(material_family for role in MATERIAL_ROLES for material_family in self.material_roles[role])
 
     def batch(self, batch_name: str) -> GenerationConfig:
         """Select one predeclared generation batch by its human-readable name."""
@@ -501,6 +576,62 @@ class GenerationConfigError(ValueError):
     """Report one invalid layered generation configuration."""
 
 
+class _RepeatedKeyError(GenerationConfigError):
+    """A configuration file that repeats a mapping key: ``path`` is that file and ``key`` the dotted first repeated key."""
+
+    def __init__(self, message: str, *, path: Path, key: str) -> None:
+        """Keep the file and the key that the validation diagnostic names as the owner to edit."""
+        super().__init__(message)
+        self.path, self.key = path, key
+
+
+def _refuse_repeated_keys(loader: yaml.SafeLoader, root: yaml.Node, *, path: Path) -> None:
+    """Refuse a mapping whose own keys construct equal values (``a`` twice, or ``yes`` and ``true``), which YAML collapses.
+
+    Every mapping of the composed document is checked once in its authored form, before merge keys expand anything, so
+    a repeated key inside an inline merge source counts and a key that overrides a merged one does not.
+    """
+    pending: list[tuple[yaml.Node, str]] = [(root, "")]
+    seen: set[yaml.Node] = set()
+    while pending:
+        node, prefix = pending.pop()
+        if node in seen or not isinstance(node, yaml.CollectionNode):
+            continue
+        seen.add(node)
+        if isinstance(node, yaml.SequenceNode):
+            pending.extend(reversed([(item, f"{prefix.removesuffix('.')}[{index}].") for index, item in enumerate(node.value)]))
+            continue
+        keys = [key for key, _value in node.value if isinstance(key, yaml.ScalarNode)]
+        identities = [loader.construct_object(key) if key.tag in loader.yaml_constructors else (key.tag, key.value) for key in keys]
+        repeated = sorted({key.value for key, identity in zip(keys, identities, strict=True) if identities.count(identity) > 1})
+        if repeated:
+            message = f"{path} repeats the mapping keys {repeated} at line {node.start_mark.line + 1}; YAML keeps only the last."
+            raise _RepeatedKeyError(message, path=path, key=prefix + repeated[0])
+        pending.extend(reversed([(value, f"{prefix}{key.value}.") for key, value in node.value]))
+
+
+def load_unique_key_yaml(data: str | bytes, *, path: Path) -> Any:
+    """Parse one YAML document as ``yaml.safe_load`` does, but refuse a repeated mapping key with ``path``, the keys and the line.
+
+    Raises
+    ------
+    GenerationConfigError
+        When a mapping of the document, a merge source included, names keys that construct equal values.
+    yaml.YAMLError
+        When the document is no valid YAML.
+
+    """
+    loader = yaml.SafeLoader(data)
+    try:
+        root = loader.get_single_node()
+        if root is None:
+            return None
+        _refuse_repeated_keys(loader, root, path=path)
+        return loader.construct_document(root)
+    finally:
+        loader.dispose()
+
+
 def _mapping(value: Any, *, label: str) -> dict[str, Any]:
     """Return one isolated mapping with string keys."""
     if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
@@ -545,12 +676,12 @@ def _delimiter(value: Any, *, label: str) -> str:
 
 
 def _load_yaml(path: Path, *, label: str) -> dict[str, Any]:
-    """Load one required YAML mapping."""
+    """Load one required YAML mapping, refusing a repeated mapping key."""
     if not path.is_file():
         message = f"Required {label} does not exist: {path}"
         raise FileNotFoundError(message)
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        loaded = load_unique_key_yaml(path.read_text(encoding="utf-8"), path=path)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
         message = f"Could not load {label}: {path}"
         raise GenerationConfigError(message) from error
@@ -625,7 +756,14 @@ def validation_error_details(path: Path | str, error: Exception) -> dict[str, An
         "profile": "profile_config",
         "execution": "execution_config",
     }
-    if layer == "campaign":
+    if isinstance(error, _RepeatedKeyError):
+        # The repeating file owns the fix, whichever layer it is; the actual value is the one YAML would keep.
+        owner_path, local_key = error.path, error.key
+        try:
+            owner_raw = yaml.safe_load(owner_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            owner_raw = None
+    elif layer == "campaign":
         local_key = key.removeprefix("campaign.")
     elif isinstance(campaign_raw, Mapping) and layer in references:
         reference = campaign_raw.get(references[layer])
@@ -700,6 +838,17 @@ def _validate_grid(value: Any) -> dict[str, Any]:
     return normalized
 
 
+def _whole_interval_count(span: float, interval: float) -> int | None:
+    """Return span / interval when it is a positive integer within 64 ulp of the ratio, otherwise None (also when it overflows)."""
+    ratio = span / interval
+    if not math.isfinite(ratio):
+        return None
+    count = round(ratio)
+    if count < 1 or not math.isclose(ratio, float(count), rel_tol=0.0, abs_tol=64.0 * math.ulp(max(abs(ratio), 1.0))):
+        return None
+    return count
+
+
 def _validate_time(value: Any) -> dict[str, Any]:
     """Validate a regular output-time contract, add the fixed adaptive-solver fields and derive its exact nodes."""
     time = _mapping(value, label="common.time")
@@ -716,15 +865,8 @@ def _validate_time(value: Any) -> dict[str, Any]:
     if normalized["interval"] <= 0.0:
         message = "common.time.interval must be strictly positive."
         raise GenerationConfigError(message)
-    step_count = (normalized["stop"] - normalized["start"]) / normalized["interval"]
-    regular_intervals = round(step_count)
-    tolerance = 64.0 * math.ulp(max(abs(step_count), 1.0))
-    if regular_intervals < 1 or not math.isclose(
-        step_count,
-        float(regular_intervals),
-        rel_tol=0.0,
-        abs_tol=tolerance,
-    ):
+    regular_intervals = _whole_interval_count(normalized["stop"] - normalized["start"], normalized["interval"])
+    if regular_intervals is None:
         message = "common.time interval must divide the configured start-to-stop span exactly."
         raise GenerationConfigError(message)
     normalized["regular_times"] = [float(normalized["start"] + index * normalized["interval"]) for index in range(regular_intervals + 1)]
@@ -759,6 +901,7 @@ def _validate_scientific_fixed(
         "h_ext": "W/(m^2*K)",
         "U_wall": "W/(m^2*K)",
         "f_wet_dm_max": "1",
+        "t_stop_grid": "h",
         "schedule_interpolation": "method",
     }
     _exact_keys(fixed, required=set(units), optional=set(), label="common.scientific_fixed_values")
@@ -770,33 +913,16 @@ def _validate_scientific_fixed(
             sources=sources,
             label=f"common.scientific_fixed_values.{name}",
         )
-        optional = {"boundary"} if name in {"omega_min", "omega_max"} else set()
         required = {"unit", "provenance"} if name == "U_wall" else {"value", "unit", "provenance"}
         _exact_keys(
             record,
             required=required,
-            optional=optional,
+            optional=set(),
             label=f"common.scientific_fixed_values.{name}",
         )
         if record["unit"] != expected_unit:
             message = f"common.scientific_fixed_values.{name}.unit must be {expected_unit!r}."
             raise GenerationConfigError(message)
-        if "boundary" in record:
-            boundary = _mapping(record["boundary"], label=f"common.scientific_fixed_values.{name}.boundary")
-            _exact_keys(
-                boundary,
-                required={"boundary_kind", "boundary_basis", "hard_boundary"},
-                optional=set(),
-                label=f"common.scientific_fixed_values.{name}.boundary",
-            )
-            if (
-                boundary["boundary_kind"] != "engineering_source_air_envelope"
-                or boundary["boundary_basis"] != "source_air_dew_point_range"
-                or boundary["hard_boundary"] is not True
-            ):
-                message = f"common.scientific_fixed_values.{name}.boundary violates the configured hard-envelope contract."
-                raise GenerationConfigError(message)
-            record["boundary"] = boundary
         if name == "U_wall":
             provenance = record["provenance"]
             if provenance["evidence"] != "derived" or provenance.get("verification") != "mathematically_reproduced":
@@ -823,6 +949,7 @@ def _validate_scientific_fixed(
         "d_wall",
         "k_wall",
         "h_ext",
+        "t_stop_grid",
     )
     if any(resolved_values[name] <= 0.0 for name in positive_names):
         message = f"Scientific fixed values must be strictly positive for {list(positive_names)}."
@@ -962,8 +1089,9 @@ def _validate_common(
     value: Any,
     *,
     sources: Mapping[str, Mapping[str, Any]],
+    transient: bool,
 ) -> dict[str, Any]:
-    """Validate the global material-independent scientific owner."""
+    """Validate the global material-independent scientific owner; only a transient campaign validates the clocks it reads."""
     common_config = _mapping(value, label="generation common configuration")
     expected = {
         "schema_kind",
@@ -1006,7 +1134,17 @@ def _validate_common(
         sources=sources,
         label="common.grid_provenance",
     )
+    common_config["validation"] = _validate_validation(common_config["validation"])
+    common_config["storage"] = _validate_storage(common_config["storage"])
+    if not transient:  # the loader and _build_batch read neither clock for a steady campaign
+        return common_config
     common_config["time"] = _validate_time(common_config["time"])
+    if _whole_interval_count(fixed_values["t_stop_grid"], common_config["time"]["interval"]) is None:
+        message = (
+            f"common.scientific_fixed_values.t_stop_grid ({fixed_values['t_stop_grid']} h) must be an integer multiple "
+            f"of common.time.interval ({common_config['time']['interval']} h)."
+        )
+        raise GenerationConfigError(message)
     common_config["time_provenance"] = _validate_provenance_owners(
         common_config["time_provenance"],
         expected_names={"start", "stop", "interval"},
@@ -1021,11 +1159,11 @@ def _validate_common(
         schedule_time = _validate_time(common_config["schedule_time"])
         output_time = common_config["time"]
         if (
-            schedule_time["start"] != output_time["start"]
-            or schedule_time["interval"] != output_time["interval"]
-            or schedule_time["stop"] < output_time["stop"]
+            schedule_time["start"] != 0.0
+            or output_time["start"] != 0.0
+            or bool(schedule_service.is_later(output_time["regular_times"][-1], schedule_time["regular_times"][-1]))
         ):
-            message = "common.schedule_time must share output start and interval and cover the complete output horizon."
+            message = "common.schedule_time and common.time must start at 0 h, and the schedule knots must cover the complete output horizon."
             raise GenerationConfigError(message)
         common_config["schedule_time"] = schedule_time
         common_config["schedule_time_provenance"] = _validate_provenance_owners(
@@ -1034,8 +1172,6 @@ def _validate_common(
             sources=sources,
             label="common.schedule_time_provenance",
         ) | copy.deepcopy(fixed_time_provenance)
-    common_config["validation"] = _validate_validation(common_config["validation"])
-    common_config["storage"] = _validate_storage(common_config["storage"])
     return common_config
 
 
@@ -1092,6 +1228,25 @@ def _validate_mapping_value(
     return value
 
 
+def _validate_transient_template_formulas(template: templates.ResolvedTemplateIdentity) -> None:
+    """Refuse a transient template whose named expressions or Global Equations differ from the recorded formula table."""
+    expressions, equations = templates.read_template_formulas(template)
+    problems = []
+    for name in sorted(_TEMPLATE_CHECKED_FORMULAS):
+        expected = re.sub(r"\s+", "", _FINAL_PHYSICAL_FORMULAS[name])
+        found = expressions.get(name, ())
+        if tuple(re.sub(r"\s+", "", text) for text in found) != (expected,):
+            problems.append(f"expression {name!r}: table {expected!r}, template {list(found) or 'absent'}")
+    for name, equation in _TEMPLATE_GLOBAL_EQUATIONS.items():
+        expected_definition = {"equation": equation, "initialValueU": "0", "initialValueUt": "0"}
+        definitions = equations.get(name, ())
+        if definitions != (expected_definition,):
+            problems.append(f"global equation {name!r}: table {expected_definition}, template {list(definitions) or 'absent'}")
+    if problems:
+        message = f"COMSOL template {template.relative_path!r} does not compute the recorded transient formulas: " + "; ".join(problems)
+        raise GenerationConfigError(message)
+
+
 def _validate_profile_config(
     value: Any,
     *,
@@ -1114,6 +1269,8 @@ def _validate_profile_config(
         message = "Generation profile configuration schema or profile identity is invalid."
         raise GenerationConfigError(message)
     template = templates.resolve_template_identity(config["template"])
+    if profile.id == profiles.TRANSIENT_DRYING_PROFILE:
+        _validate_transient_template_formulas(template)
     config["template"] = template.relative_path
     exports = config["exports"]
     if not isinstance(exports, list):
@@ -1221,9 +1378,14 @@ def _validate_operations(
     *,
     sources: Mapping[str, Mapping[str, Any]],
     definitions: Mapping[str, Mapping[str, Any]],
-    time_contract: Mapping[str, Any],
+    time_contract: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Validate the operating and inlet-schedule distributions and add the fixed operation identity and rules."""
+    """
+    Validate the operating and inlet-schedule distributions and add the fixed operation identity and rules.
+
+    ``time_contract`` is the knot clock of a transient campaign; a steady campaign passes ``None`` and skips the checks
+    of the ramp and the temporal supports against it.
+    """
     operations = _mapping(value, label="generation operations configuration")
     _exact_keys(
         operations,
@@ -1253,56 +1415,54 @@ def _validate_operations(
     )
     _exact_keys(
         startup_ramp,
-        required={"enabled", "duration_h", "initial_equilibrium_rh_dry_margin", "max_relative_humidity"},
+        required={"enabled", "duration_minutes"},
         optional=set(),
         label="operations.boundary_schedule.startup_ramp",
     )
     if not isinstance(startup_ramp["enabled"], bool):
         message = "operations.boundary_schedule.startup_ramp.enabled must be boolean."
         raise GenerationConfigError(message)
-    duration_h = _finite(
-        startup_ramp["duration_h"],
-        label="operations.boundary_schedule.startup_ramp.duration_h",
-    )
-    regular_interval = float(time_contract["interval"])
-    if not 0.0 < duration_h < regular_interval:
-        message = "operations.boundary_schedule.startup_ramp.duration_h must be strictly positive and shorter than common.time.interval."
+    # Authored in exact minutes and converted once here; the resolved policy and every consumer use hours.
+    duration_h = _finite(startup_ramp["duration_minutes"], label="operations.boundary_schedule.startup_ramp.duration_minutes") / 60.0
+    if duration_h <= 0.0 or (time_contract is not None and not bool(schedule_service.is_later(time_contract["regular_times"][-1], duration_h))):
+        message = (
+            "operations.boundary_schedule.startup_ramp.duration_minutes must be strictly positive and end before the last schedule "
+            "knot (common.schedule_time, or common.time without it)."
+        )
         raise GenerationConfigError(message)
-    dry_margin = _finite(
-        startup_ramp["initial_equilibrium_rh_dry_margin"],
-        label="operations.boundary_schedule.startup_ramp.initial_equilibrium_rh_dry_margin",
-    )
-    if not 0.0 < dry_margin < 1.0:
-        message = "operations.boundary_schedule.startup_ramp.initial_equilibrium_rh_dry_margin must lie strictly inside (0, 1)."
-        raise GenerationConfigError(message)
-    startup_relative_humidity_maximum = _finite(
-        startup_ramp["max_relative_humidity"],
-        label="operations.boundary_schedule.startup_ramp.max_relative_humidity",
-    )
-    if not 0.0 < startup_relative_humidity_maximum <= 1.0:
-        message = "operations.boundary_schedule.startup_ramp.max_relative_humidity must lie inside (0, 1]."
-        raise GenerationConfigError(message)
-    boundary_schedule["startup_ramp"] = {
-        "enabled": startup_ramp["enabled"],
-        "duration_h": duration_h,
-        "initial_equilibrium_rh_dry_margin": dry_margin,
-        "max_relative_humidity": startup_relative_humidity_maximum,
-    }
+    boundary_schedule["startup_ramp"] = {"enabled": startup_ramp["enabled"], "duration_h": duration_h}
     operations["boundary_schedule"] = boundary_schedule
 
     parameter_values = _validate_parameter_owner(
         operations["parameter_values"], definitions=definitions, operation_block=True, sources=sources, label="operations.parameter_values"
     )
     try:
-        schedule_service.validate_temporal_support_resolution(
-            parameter_values,
-            time_contract,
-        )
+        if time_contract is not None:
+            schedule_service.validate_temporal_support_resolution(parameter_values, time_contract)
     except ValueError as error:
         message = f"Temporal schedule support is incompatible with common.time: {error}"
         raise GenerationConfigError(message) from error
     operations["parameter_values"] = parameter_values
     return operations
+
+
+def _validate_hard_ood_limits(registry: Mapping[str, Mapping[str, Any]], fixed_values: Mapping[str, Any]) -> None:
+    """Admit ``hard_boundary: true`` on a validated registry only for a listed OOD tail whose outer edge equals its hard limit."""
+    for name, entry in registry.items():
+        for index, tail in enumerate(entry.get("ood", ())):
+            if not tail["hard_boundary"]:
+                continue
+            edge = "upper" if tail["lower"] > entry["upper"] else "lower"
+            fixed_name, natural_name = _HARD_OOD_LIMITS.get((name, edge), ("", None))
+            limit = float(fixed_values[fixed_name]) if fixed_name else math.nan
+            if natural_name is not None:
+                # A registry without the base coordinate has no limit for this edge, so the tail is refused below.
+                limit = limit - float(registry[natural_name]["lower"]) if natural_name in registry else math.nan
+            if not math.isclose(float(tail[edge]), limit, rel_tol=_HARD_LIMIT_RELATIVE_TOLERANCE, abs_tol=0.0):
+                limit_text = f"{fixed_name}{f' - {natural_name}.lower' if natural_name else ''} = {limit!r}" if fixed_name else "none for this edge"
+                label = f"parameter_registry.{name}.ood[{index}]"
+                message = f"{label}.hard_boundary requires the {edge} edge {tail[edge]!r} to equal its hard limit ({limit_text})."
+                raise GenerationConfigError(message)
 
 
 def _validate_parameter_owner(
@@ -1387,6 +1547,326 @@ def _validate_designs(value: Any, *, materials_in_order: tuple[str, ...]) -> dic
     return normalized
 
 
+def _authored_points(value: Any, *, materials_in_order: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Validate the structure of an authored point list: a non-empty ordered list of points over exactly the campaign materials."""
+    if not isinstance(value, list) or not value:
+        message = "campaign.sampling.points must be a non-empty ordered list."
+        raise GenerationConfigError(message)
+    points: list[dict[str, Any]] = []
+    for position, raw in enumerate(value):
+        label = f"campaign.sampling.points[{position}]"
+        try:
+            point = _mapping(raw, label=label)
+            _exact_keys(point, required={"material", "values"}, optional={"ood"}, label=label)
+            point["values"] = _mapping(point["values"], label=f"{label}.values")
+            if "ood" in point:
+                point["ood"] = _mapping(point["ood"], label=f"{label}.ood")
+        except TypeError as error:
+            raise GenerationConfigError(str(error)) from error
+        if point["material"] not in materials_in_order:
+            message = f"{label}.material {point['material']!r} is not a campaign material {list(materials_in_order)}."
+            raise GenerationConfigError(message)
+        points.append(point)
+    unused = sorted(set(materials_in_order).difference(point["material"] for point in points))
+    if unused:
+        message = f"campaign.materials {unused} have no point; the campaign materials must equal the point materials."
+        raise GenerationConfigError(message)
+    return points
+
+
+def _canonical_point(
+    position: int,
+    point: Mapping[str, Any],
+    *,
+    family_contract: Mapping[str, Any],
+    block_parameters: Mapping[str, tuple[str, ...]],
+    profile_id: str,
+) -> dict[str, Any]:
+    """Return authored point ``position`` in canonical form (named selector, authored values over registry nominals) for its material contract."""
+    try:
+        resolved = sampling_service.canonical_point(
+            point,
+            family_contract=family_contract,
+            block_parameters=block_parameters,
+            groups=materials.active_ood_groups(family_contract["parameter_registry"], profile_id),
+        )
+    except sampling_service.InterventionError as error:
+        message = f"campaign.sampling.points[{position}] ({point['material']}): {error}"
+        raise GenerationConfigError(message) from error
+    return {"material": point["material"], **resolved}
+
+
+def _support_regime(point: Mapping[str, Any]) -> str:
+    """Return the internal support batch of one canonical point: ``parameter_ood`` with an OOD selector, else ``test``."""
+    return "parameter_ood" if point["ood"] else "test"
+
+
+def _point_list_design_sizes(canonical: Sequence[Mapping[str, Any]], materials_in_order: Sequence[str]) -> dict[str, dict[str, int]]:
+    """Return the support-batch sizes of a canonical point list per material, in design-kind order."""
+    kinds = [(point["material"], _support_regime(point)) for point in canonical]
+    return {material: {kind: count for kind in DESIGN_KINDS if (count := kinds.count((material, kind)))} for material in materials_in_order}
+
+
+def _campaign_name(
+    designs: Mapping[str, Mapping[str, int]],
+    point_list: Mapping[str, Any] | None,
+    *,
+    ood_units: Sequence[str],
+    root_seed: int,
+    horizon_hours: float | None,
+) -> str:
+    """Return the canonical name of a Sobol design (with a short digest of its OOD units) or of an authored point list (with its digest)."""
+    try:
+        if point_list is None:
+            return campaign_identity.canonical_campaign_name(designs, ood_units=ood_units, root_seed=root_seed, horizon_hours=horizon_hours)
+        return campaign_identity.point_list_campaign_name(
+            designs, root_seed=root_seed, point_list_sha256=str(point_list["sha256"]), horizon_hours=horizon_hours
+        )
+    except ValueError as error:
+        raise GenerationConfigError(str(error)) from error
+
+
+def _resolved_sampling(
+    campaign: Mapping[str, Any],
+    *,
+    resolved_materials: Mapping[str, Mapping[str, Any]],
+    sampling_block_contract: Mapping[str, tuple[str, ...]],
+    profile_id: str,
+) -> tuple[int, dict[str, Any] | None, dict[str, dict[str, int]], tuple[str, ...] | None]:
+    """Return the campaign seed, the point list, the design sizes and the named OOD units of ``campaign.sampling``.
+
+    Without ``kind`` the sampling is the Sobol shape (``seed_base`` plus ``designs``, and ``parameter_ood_units`` exactly
+    when a material has a ``parameter_ood`` design), and the point list is ``None``; ``kind: point_list`` takes
+    ``seed_base`` and a non-empty ordered ``points`` list, whose points name their units themselves, so the unit names are
+    ``None``; every other kind is refused.
+    """
+    sampling = _mapping(campaign["sampling"], label="campaign.sampling")
+    if "kind" in sampling and sampling["kind"] != _POINT_LIST_KIND:
+        message = f"campaign.sampling.kind must be absent (the Sobol shape) or {_POINT_LIST_KIND!r}, got {sampling['kind']!r}."
+        raise GenerationConfigError(message)
+    required = {"kind", "seed_base", "points"} if "kind" in sampling else {"seed_base", "designs"}
+    _exact_keys(sampling, required=required, optional=set() if "kind" in sampling else {"parameter_ood_units"}, label="campaign.sampling")
+    campaign_seed = _uint32(sampling["seed_base"], label="campaign.sampling.seed_base")
+    if "kind" not in sampling:
+        designs = _validate_designs(sampling["designs"], materials_in_order=campaign["materials"])
+        label = "campaign.sampling.parameter_ood_units"
+        named = "parameter_ood_units" in sampling
+        if any("parameter_ood" in kinds for kinds in designs.values()) != named:
+            message = f"{label} must name the OOD units exactly when a material has a parameter_ood design."
+            raise GenerationConfigError(message)
+        return campaign_seed, None, designs, _name_list(sampling["parameter_ood_units"], label=label) if named else ()
+    point_list, designs = _point_list_designs(
+        sampling["points"],
+        materials_in_order=campaign["materials"],
+        resolved_materials=resolved_materials,
+        sampling_block_contract=sampling_block_contract,
+        profile_id=profile_id,
+    )
+    return campaign_seed, point_list, designs, None
+
+
+def _point_list_designs(
+    value: Any,
+    *,
+    materials_in_order: tuple[str, ...],
+    resolved_materials: Mapping[str, Mapping[str, Any]],
+    sampling_block_contract: Mapping[str, tuple[str, ...]],
+    profile_id: str,
+) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
+    """Return the authored and canonical point list with its digest, and its support-batch sizes per material.
+
+    A material's ID points form its internal ``test`` batch and its OOD points its ``parameter_ood`` batch, as execution
+    bookkeeping; list order within each batch is kept.
+    """
+    authored = _authored_points(value, materials_in_order=materials_in_order)
+    canonical = [
+        _canonical_point(
+            position,
+            point,
+            family_contract=resolved_materials[point["material"]],
+            block_parameters=_active_block_parameters(resolved_materials[point["material"]], sampling_block_contract),
+            profile_id=profile_id,
+        )
+        for position, point in enumerate(authored)
+    ]
+    point_list = {"sha256": common.serialization.canonical_json_sha256(canonical), "authored": authored, "canonical": canonical}
+    return point_list, _point_list_design_sizes(canonical, materials_in_order)
+
+
+def _support_batch_points(point_list: Mapping[str, Any] | None, material_family: str, sampling_regime: str) -> dict[str, Any]:
+    """Return the ``_build_batch`` point arguments of one support batch: its canonical points with list positions, in list order."""
+    if point_list is None:
+        return {}
+    points = [
+        {"list_position": position, **point}
+        for position, point in enumerate(point_list["canonical"])
+        if point["material"] == material_family and _support_regime(point) == sampling_regime
+    ]
+    return {"points": points, "point_list_sha256": point_list["sha256"]}
+
+
+def _point_list_support_batches(point_list: Mapping[str, Any], *, materials_in_order: Sequence[str], root_seed: int) -> list[dict[str, Any]]:
+    """Return the support batches of a canonical point list in the loader's batch order, as the frozen reader expects them.
+
+    Regimes follow ``DESIGN_KINDS`` and materials the campaign order, as ``load_campaign_config`` builds batches; each
+    batch holds its points (with list positions) in authored order, continues its material's one-based case indices and
+    takes the recipe-scoped seed of its material and regime.
+    """
+    batches: list[dict[str, Any]] = []
+    offsets = dict.fromkeys(materials_in_order, 0)
+    for regime in DESIGN_KINDS:
+        for material in materials_in_order:
+            points = _support_batch_points(point_list, material, regime)["points"]
+            if points:
+                batches.append(
+                    {
+                        "material_family": material,
+                        "sampling_regime": regime,
+                        "seed_base": seeding.design_seed(root_seed, material, regime, recipe=sampling_service.POINT_LIST_DESIGN_RECIPE),
+                        "case_indices": list(range(offsets[material] + 1, offsets[material] + 1 + len(points))),
+                        "points": points,
+                    }
+                )
+                offsets[material] += len(points)
+    return batches
+
+
+def require_frozen_point_list(
+    point_list: Mapping[str, Any],
+    batches: Sequence[Mapping[str, Any]],
+    *,
+    materials_in_order: Sequence[str],
+    designs: Mapping[str, Any],
+    root_seed: int,
+    profile_id: str,
+) -> None:
+    """
+    Refuse a frozen point list whose plan differs from what the loader derives from its canonical list in authored order.
+
+    Every authored point must resolve again, on the frozen contract of the batch that samples it, to its canonical point;
+    the design sizes, the support batches (order, points, one-based case indices and recipe-scoped seeds from the root
+    seed, material and regime), every case assignment and the point assignment must equal their derivation.
+
+    Parameters
+    ----------
+    point_list : Mapping[str, Any]
+        Frozen ``authored``, ``canonical``, ``sha256`` and ``assignment``; the caller has checked the digest.
+    batches : Sequence[Mapping[str, Any]]
+        Frozen plan batches in plan order.
+    materials_in_order, designs, root_seed, profile_id
+        Frozen campaign materials, design sizes, root seed and task.
+
+    Raises
+    ------
+    ValueError
+        Naming the part of the frozen plan that differs.
+
+    """
+    frozen = {(str(batch["material_family"]), str(batch["sampling_regime"])): batch["scientific_values"] for batch in batches}
+    resolved: list[dict[str, Any]] = []
+    try:
+        for position, point in enumerate(_authored_points(point_list["authored"], materials_in_order=tuple(materials_in_order))):
+            values = frozen.get((point["material"], "parameter_ood" if "ood" in point else "test"))
+            if values is None:
+                message = f"Frozen plan has no support batch for authored point {position}."
+                raise ValueError(message)
+            blocks = {block: tuple(plan["parameters"]) for block, plan in values["sampling"]["blocks"].items()}
+            resolved.append(_canonical_point(position, point, family_contract=values["material"], block_parameters=blocks, profile_id=profile_id))
+    except GenerationConfigError as error:
+        message = f"Frozen authored point list does not resolve: {error}"
+        raise ValueError(message) from error
+    canonical = point_list["canonical"]
+    if resolved != canonical or dict(designs) != _point_list_design_sizes(canonical, materials_in_order):
+        message = "Frozen authored point list does not resolve to its canonical list and design sizes."
+        raise ValueError(message)
+    expected = _point_list_support_batches(point_list, materials_in_order=materials_in_order, root_seed=root_seed)
+    frozen_order = [(batch["material_family"], batch["sampling_regime"]) for batch in batches]
+    if frozen_order != [(support["material_family"], support["sampling_regime"]) for support in expected]:
+        message = "Frozen batches disagree with the support batches of the point list."
+        raise ValueError(message)
+    for batch, support in zip(batches, expected, strict=True):
+        material, sampling = batch["scientific_values"]["material"], batch["scientific_values"]["sampling"]
+        groups = materials.active_ood_groups(material["parameter_registry"], profile_id)
+        eligible = sampling_service.eligible_ood_units(material, groups=groups) if support["sampling_regime"] == "parameter_ood" else ()
+        # Every batch of a Source campaign takes the material role ``source``, as the loader builds it.
+        assignments = _batch_assignments(
+            support["material_family"],
+            support["sampling_regime"],
+            material_role="source",
+            case_start=support["case_indices"][0],
+            case_count=len(support["points"]),
+            eligible_units=eligible,
+            points=support["points"],
+        )
+        if (
+            sampling["points"] != support["points"]
+            or sampling["point_list_sha256"] != point_list["sha256"]
+            or sampling["design_seed"] != support["seed_base"]
+            or batch["seed_base"] != support["seed_base"]
+            or list(batch["case_indices"]) != support["case_indices"]
+            or batch["assignments"] != {str(case): assignment for case, assignment in assignments.items()}
+        ):
+            message = f"Frozen batch {batch['batch_name']!r} disagrees with the support batch of the point list."
+            raise ValueError(message)
+    if point_list["assignment"] != point_list_assignment(batches):
+        message = "Frozen point assignment disagrees with its support batches."
+        raise ValueError(message)
+
+
+def _admit_point_list(batches: Iterable[GenerationConfig]) -> list[dict[str, Any]]:
+    """Sample every point once with its value-level checks, as an intervention is admitted, and return the list's assignment.
+
+    Raises
+    ------
+    GenerationConfigError
+        If a point fails its support, named selection, conditional support or generator value-level checks.
+
+    """
+    batches = tuple(batches)
+    for batch in batches:
+        for case_index, point in zip(batch.case_indices, batch.scientific_values["sampling"]["points"], strict=True):
+            try:
+                sampling_service.sample_case(batch, case_index)
+            except ValueError as error:
+                message = f"campaign.sampling.points[{point['list_position']}] ({batch.material_family}): {error}"
+                raise GenerationConfigError(message) from error
+    return point_list_assignment(
+        {
+            "material_family": batch.material_family,
+            "sampling_regime": batch.sampling_regime,
+            "case_indices": batch.case_indices,
+            "scientific_values": batch.scientific_values,
+        }
+        for batch in batches
+    )
+
+
+def point_list_assignment(batches: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return the support-batch assignment of every authored point in list order, from each batch's frozen canonical points.
+
+    Each batch is a mapping with ``material_family``, ``sampling_regime``, ``case_indices`` and ``scientific_values``, as a
+    frozen plan records it; its i-th point is design index i and its i-th case.
+    """
+    rows = [
+        {
+            "list_position": int(point["list_position"]),
+            "material_family": str(batch["material_family"]),
+            "sampling_regime": str(batch["sampling_regime"]),
+            "design_index": design_index,
+            "case_index": int(case_index),
+        }
+        for batch in batches
+        for design_index, (case_index, point) in enumerate(zip(batch["case_indices"], batch["scientific_values"]["sampling"]["points"], strict=True))
+    ]
+    return sorted(rows, key=lambda row: row["list_position"])
+
+
+def _active_block_parameters(material: Mapping[str, Any], sampling_block_contract: Mapping[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+    """Return the material's profile-active sampling blocks and their registry primitives, in contract order."""
+    registry = material["parameter_registry"]
+    return {block: tuple(name for name in sampling_block_contract[block] if name in registry) for block in material["active_sampling_blocks"]}
+
+
 def _validate_parameter_ood_policy(
     value: Any,
     *,
@@ -1407,8 +1887,8 @@ def _validate_parameter_ood_policy(
     if policy["units_per_case"] != 1:
         message = "Exactly one parameter-OOD scalar unit or complete atomic record must be active per case."
         raise GenerationConfigError(message)
-    if policy["allocation_strategy"] != "canonical_eligible_unit_round_robin":
-        message = "Parameter OOD must use canonical eligible-unit round-robin allocation."
+    if policy["allocation_strategy"] != "named_unit_round_robin":
+        message = "Parameter OOD must deal its cases in turn over the named units."
         raise GenerationConfigError(message)
     if policy["eligibility_source"] != "resolved_profile_projected_registry":
         message = "Parameter-OOD eligibility must come from the resolved profile-projected registry."
@@ -1424,14 +1904,21 @@ def design_point_assignment(
     case_index: int,
     design_index: int,
     eligible_units: tuple[Mapping[str, str], ...],
+    ood_unit: str | None = None,
 ) -> dict[str, Any]:
     """Return the assignment of design point ``design_index`` executed as material-local case ``case_index``.
 
-    A parameter-OOD point takes eligible unit ``design_index mod n``, so the point carries the same unit in every plan.
+    A parameter-OOD point takes unit ``design_index mod n`` of the ``n`` named units and is case ``design_index // n`` of that
+    unit (``ood_unit_case_index``, which selects its tail or record), so it carries both in every plan with the same list; an
+    authored point takes the eligible unit ``ood_unit`` it names, and names its tail or record too.
     """
-    allocated = (
-        sampling_service.allocate_ood_units(eligible_units, case_count=1, first_point=design_index)[0] if sampling_regime == "parameter_ood" else None
-    )
+    allocated: Mapping[str, str] | None = None
+    dealt: dict[str, int] = {}
+    if sampling_regime == "parameter_ood" and ood_unit is None:
+        allocated = sampling_service.allocate_ood_units(eligible_units, case_count=1, first_point=design_index)[0]
+        dealt = {"ood_unit_case_index": design_index // len(eligible_units)}
+    elif sampling_regime == "parameter_ood":
+        allocated = next(unit for unit in eligible_units if unit["unit_id"] == ood_unit)
     return {
         "case_index": case_index,
         "design_index": design_index,
@@ -1441,6 +1928,32 @@ def design_point_assignment(
         "ood_group": None if allocated is None else allocated["ood_group"],
         "ood_unit_id": None if allocated is None else allocated["unit_id"],
         "ood_units_per_case": 0 if allocated is None else 1,
+        **dealt,
+    }
+
+
+def _batch_assignments(
+    material_family: str,
+    sampling_regime: str,
+    *,
+    material_role: str,
+    case_start: int,
+    case_count: int,
+    eligible_units: tuple[Mapping[str, str], ...],
+    points: Sequence[Mapping[str, Any]] | None,
+) -> dict[int, dict[str, Any]]:
+    """Return the assignment of every case of one batch: design point i runs as case ``case_start + i``, an authored point with its named unit."""
+    return {
+        case_start + index: design_point_assignment(
+            material_family,
+            sampling_regime,
+            material_role=material_role,
+            case_index=case_start + index,
+            design_index=index,
+            eligible_units=eligible_units,
+            ood_unit=None if points is None else (points[index]["ood"] or {}).get("unit"),
+        )
+        for index in range(case_count)
     }
 
 
@@ -1478,8 +1991,13 @@ def parse_wall_time_seconds(value: Any, *, label: str) -> int:
     return hours * 3_600 + minutes * 60 + seconds
 
 
+def case_start_node_seconds(timeout_seconds: float) -> int:
+    """Return the remaining node-job seconds the node worker needs to start one case step (ceil timeout + margin + start wait)."""
+    return math.ceil(timeout_seconds) + CASE_PUBLICATION_MARGIN_SECONDS + node_service.STEP_START_WAIT_SECONDS
+
+
 def _validated_node_job_wall_time(value: Any, *, timeout_seconds: float) -> str:
-    """Return the HH:MM:SS node-job time that fits one complete case and stays within a day."""
+    """Return the HH:MM:SS node-job time in which the node worker can start one case and that stays within 72 hours."""
     label = "execution.node_job.node_job_wall_time"
     text = _safe_text_or_none(value, label=label)
     if text is None:
@@ -1487,13 +2005,14 @@ def _validated_node_job_wall_time(value: Any, *, timeout_seconds: float) -> str:
         raise GenerationConfigError(message)
     wall_seconds = parse_wall_time_seconds(text, label=label)
     if wall_seconds > _MAXIMUM_NODE_JOB_WALL_SECONDS:
-        message = f"{label} must not exceed 24:00:00."
+        message = f"{label} must not exceed 72:00:00."
         raise GenerationConfigError(message)
-    required_seconds = timeout_seconds + _NODE_PUBLICATION_MARGIN_SECONDS
+    required_seconds = case_start_node_seconds(timeout_seconds)
     if wall_seconds <= required_seconds:
         message = (
-            f"{label} ({text}) must exceed execution.run.timeout_seconds plus a {_NODE_PUBLICATION_MARGIN_SECONDS} s publication margin "
-            f"({required_seconds:g} s), so that one case fits into a fresh node job."
+            f"{label} ({text}) must exceed execution.run.timeout_seconds rounded up plus the {CASE_PUBLICATION_MARGIN_SECONDS} s "
+            f"publication margin and the {node_service.STEP_START_WAIT_SECONDS} s step start wait ({required_seconds} s), "
+            "so that the node worker can start one case in a fresh node job."
         )
         raise GenerationConfigError(message)
     return text
@@ -1676,7 +2195,7 @@ def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
         msg = "execution.node_job.scheduler_options must be long scheduler arguments."
         raise GenerationConfigError(msg)
     option_names = [re.split(r"[=\s]", option, maxsplit=1)[0] for option in options]
-    if any(name in _SCHEDULER_OWNED_OPTIONS or name.startswith(_SCHEDULER_OWNED_OPTION_PREFIXES) for name in option_names):
+    if any(is_owned_scheduler_option(name, _SCHEDULER_OWNED_OPTIONS, _SCHEDULER_OWNED_OPTION_PREFIXES) for name in option_names):
         msg = "execution.node_job.scheduler_options cannot override pipeline-owned allocation directives."
         raise GenerationConfigError(msg)
     cluster["scheduler_options"] = options
@@ -1715,16 +2234,19 @@ _MATERIAL_PARAMETER_SEMANTIC_KEYS: Final = frozenset(
         "alpha",
         "atomic_record",
         "block",
+        "choices",
         "classification",
         "components",
         "derivation",
         "distribution",
+        "factors",
         "kind",
         "lower",
         "maximum_each",
         "minimum_each",
         "nominal",
         "ood",
+        "ood_choices",
         "ood_group",
         "profile_applicability",
         "selection",
@@ -1849,19 +2371,19 @@ def _selected_mapping(
 
 
 def _boundary_schedule_identity(value: Any) -> dict[str, Any]:
-    """Return only active startup-ramp semantics for scientific identity."""
-    schedule = _mapping(value, label="resolved boundary schedule identity")
-    ramp = _mapping(
-        schedule.get("startup_ramp"),
-        label="resolved boundary schedule identity startup_ramp",
-    )
-    enabled = ramp.get("enabled")
-    if not isinstance(enabled, bool):
-        message = "Resolved boundary-schedule identity requires boolean startup-ramp enabled."
-        raise GenerationConfigError(message)
-    if not enabled:
-        return {"startup_ramp": {"enabled": False}}
-    return {"startup_ramp": copy.deepcopy(dict(ramp))}
+    """Return the identity of one resolved boundary schedule: its validated current ramp policy, a disabled ramp as enabled alone."""
+    ramp: Any = _mapping(value, label="resolved boundary schedule identity").get("startup_ramp")
+    try:
+        enabled, _duration_h = schedule_service.validate_startup_ramp_policy(ramp)
+    except ValueError as error:
+        message = f"Resolved startup ramp is not the current policy; regenerate a batch resolved under an earlier startup contract: {error}"
+        raise GenerationConfigError(message) from error
+    return {"startup_ramp": copy.deepcopy(dict(ramp)) if enabled else {"enabled": False}}
+
+
+def _projected_boundary_schedule_identity(value: Any) -> dict[str, Any]:
+    """Re-project one boundary-schedule identity of an identity payload, which records a disabled ramp as enabled alone."""
+    return {"startup_ramp": {"enabled": False}} if value == {"startup_ramp": {"enabled": False}} else _boundary_schedule_identity(value)
 
 
 def _operation_identity_config(value: Any) -> dict[str, Any]:
@@ -1972,6 +2494,7 @@ def _assignment_identity(value: Any, *, index: int) -> dict[str, Any]:
             "ood_group",
             "ood_unit_id",
             "ood_units_per_case",
+            "ood_unit_case_index",
         }
     )
     return _selected_mapping(
@@ -1983,7 +2506,13 @@ def _assignment_identity(value: Any, *, index: int) -> dict[str, Any]:
 
 
 def _scientific_identity_config(scientific: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the positive dependency payload for generated scientific content."""
+    """
+    Return the positive dependency payload for generated scientific content.
+
+    A resolved configuration always carries provenance records (``_SCIENTIFIC_PROVENANCE_KEYS``) that its identity payload
+    drops, so its startup ramp must be a complete resolved policy; a payload without them is an identity payload, such as a
+    case HDF5 persists, whose disabled ramp names only ``enabled`` and re-projects to itself.
+    """
     value = _mapping(scientific, label="resolved scientific batch")
     allowed = frozenset(_SCIENTIFIC_IDENTITY_KEYS)
     unknown = sorted(set(value).difference(allowed | _SCIENTIFIC_PROVENANCE_KEYS))
@@ -2015,7 +2544,8 @@ def _scientific_identity_config(scientific: Mapping[str, Any]) -> dict[str, Any]
     result: dict[str, Any] = {key: copy.deepcopy(value[key]) for key in _SCIENTIFIC_IDENTITY_KEYS if key in value}
     result["material"] = _material_identity_config(value["material"])
     if "boundary_schedule" in result:
-        result["boundary_schedule"] = _boundary_schedule_identity(value["boundary_schedule"])
+        resolved = not _SCIENTIFIC_PROVENANCE_KEYS.isdisjoint(value)
+        result["boundary_schedule"] = (_boundary_schedule_identity if resolved else _projected_boundary_schedule_identity)(value["boundary_schedule"])
     assignments = value["assignments"]
     if not isinstance(assignments, list):
         message = "Resolved scientific batch assignments must be a list."
@@ -2078,26 +2608,49 @@ def _build_batch(
     campaign_purpose: str,
     material_role: str,
     evaluation_regime: str,
+    ood_unit_names: tuple[str, ...] | None,
+    points: list[dict[str, Any]] | None = None,
+    point_list_sha256: str | None = None,
 ) -> GenerationConfig:
-    """Build one immutable profile-projected batch: the first ``case_count`` points of one fixed design (its ``sampling_regime`` kind)."""
+    """Build one immutable profile-projected batch: the first ``case_count`` points of one fixed design (its ``sampling_regime`` kind).
+
+    A parameter-OOD design deals its points in turn over ``ood_unit_names``. With ``points`` (and no unit names) the batch
+    is one support batch of an authored point list: point i is its i-th canonical point, which names its own unit.
+    """
     material_family = str(material["material_family"])
     batch_name = build_batch_name(profile.id, material_family, sampling_regime)
-    batch_seed = seeding.design_seed(campaign_seed, material_family, sampling_regime)
+    batch_seed = seeding.design_seed(
+        campaign_seed,
+        material_family,
+        sampling_regime,
+        recipe=sampling_service.DESIGN_RECIPE if points is None else sampling_service.POINT_LIST_DESIGN_RECIPE,
+        ood_units=(ood_unit_names or ()) if sampling_regime == "parameter_ood" else (),
+    )
     registry = material["parameter_registry"]
     groups = materials.active_ood_groups(registry, profile.id)
-    eligible_units = sampling_service.eligible_ood_units(material, groups=groups) if sampling_regime == "parameter_ood" else ()
-    assignments = {
-        case_start + index: design_point_assignment(
-            material_family,
-            sampling_regime,
-            material_role=material_role,
-            case_index=case_start + index,
-            design_index=index,
-            eligible_units=eligible_units,
-        )
-        for index in range(case_count)
-    }
-    ood_allocation = sampling_service.allocate_ood_units(eligible_units, case_count=case_count) if sampling_regime == "parameter_ood" else ()
+    eligible_units: tuple[dict[str, str], ...] = ()
+    if sampling_regime == "parameter_ood" and ood_unit_names is None:
+        eligible_units = sampling_service.eligible_ood_units(material, groups=groups)
+    elif sampling_regime == "parameter_ood":
+        try:
+            eligible_units = sampling_service.named_ood_units(material, groups=groups, names=ood_unit_names or ())
+        except ValueError as error:
+            message = f"campaign.sampling.parameter_ood_units ({material_family}): {error}"
+            raise GenerationConfigError(message) from error
+    assignments = _batch_assignments(
+        material_family,
+        sampling_regime,
+        material_role=material_role,
+        case_start=case_start,
+        case_count=case_count,
+        eligible_units=eligible_units,
+        points=points,
+    )
+    if sampling_regime == "parameter_ood" and points is not None:
+        by_unit = {unit["unit_id"]: unit for unit in eligible_units}
+        ood_allocation = tuple(copy.deepcopy(dict(by_unit[assignment["ood_unit_id"]])) for assignment in assignments.values())
+    else:
+        ood_allocation = sampling_service.allocate_ood_units(eligible_units, case_count=case_count) if sampling_regime == "parameter_ood" else ()
     resolved_parameter_ood = copy.deepcopy(dict(parameter_ood))
     resolved_parameter_ood["eligible_units"] = [copy.deepcopy(dict(unit)) for unit in eligible_units]
     resolved_parameter_ood["case_allocation"] = [
@@ -2109,15 +2662,23 @@ def _build_batch(
     resolved_parameter_ood["allocation_counts"] = allocation_counts
     case_indices = tuple(assignments)
     active_blocks = tuple(material["active_sampling_blocks"])
-    active_block_parameters = {block: tuple(name for name in sampling_block_contract[block] if name in registry) for block in active_blocks}
-
-    sampling_plan = sampling_service.build_sampling_plan(
-        registry=registry,
-        case_count=case_count,
-        design_seed=batch_seed,
-        blocks=active_blocks,
-        block_parameters=active_block_parameters,
-    )
+    active_block_parameters = _active_block_parameters(material, sampling_block_contract)
+    if points is None:
+        sampling_plan = sampling_service.build_sampling_plan(
+            registry=registry,
+            case_count=case_count,
+            design_seed=batch_seed,
+            blocks=active_blocks,
+            block_parameters=active_block_parameters,
+        )
+    else:
+        sampling_plan = sampling_service.build_point_list_plan(
+            design_seed=batch_seed,
+            blocks=active_blocks,
+            block_parameters=active_block_parameters,
+            points=points,
+            point_list_sha256=str(point_list_sha256),
+        )
     input_contract = copy.deepcopy(dict(common_config["input_contract"]))
     spatial_contract = input_contract["spatial"]
     spatial_contract["columns"] = spatial_contract.pop("columns_by_profile")[profile.id]
@@ -2234,6 +2795,9 @@ def _apply_design_overrides(campaign: dict[str, Any], overrides: Mapping[str, An
     if "revision" in overrides:
         campaign["revision"] = overrides["revision"]
     if "materials" in overrides:
+        if isinstance(sampling := campaign["sampling"], dict) and sampling.get("kind") == _POINT_LIST_KIND:
+            message = "run.materials is refused for a point-list campaign: it would change the authored point membership."
+            raise GenerationConfigError(message)
         selected = _name_list(overrides["materials"], label="run.materials", allow_empty=False)
         if not set(selected).issubset(campaign["materials"]):
             message = "Run materials must select configured campaign materials."
@@ -2241,6 +2805,8 @@ def _apply_design_overrides(campaign: dict[str, Any], overrides: Mapping[str, An
         campaign["materials"] = tuple(material for material in campaign["materials"] if material in selected)
         designs = _mapping(campaign["sampling"].get("designs"), label="campaign.sampling.designs")
         campaign["sampling"]["designs"] = {material: kinds for material, kinds in designs.items() if material in selected}
+        if not any(isinstance(kinds, dict) and "parameter_ood" in kinds for kinds in campaign["sampling"]["designs"].values()):
+            campaign["sampling"].pop("parameter_ood_units", None)  # the subset has no parameter-OOD design left to deal
 
 
 def validate_minimum_success_rate(value: Any, *, label: str) -> float:
@@ -2283,23 +2849,46 @@ def physical_horizon_hours(time: Mapping[str, Any]) -> float:
 
 
 def _apply_duration_override(common_config: dict[str, Any], overrides: Mapping[str, Any]) -> None:
-    """Change the physical horizon while retaining the sampled schedule horizon."""
+    """
+    Change the physical output horizon while retaining the sampled schedule knots.
+
+    Authored ``schedule_time`` knots keep their clock and provenance, whatever their interval, and refuse a horizon
+    past them. Without them the knots are the output clock: a shorter horizon records the original clock as
+    ``schedule_time``, and a horizon at or past it extends both together.
+    """
     if "duration_hours" in overrides:
         duration = _finite(overrides["duration_hours"], label="run.duration_hours")
         if duration <= 0:
             message = "Run duration_hours must be strictly positive."
             raise GenerationConfigError(message)
         original_time = copy.deepcopy(common_config["time"])
-        original_schedule = copy.deepcopy(common_config.get("schedule_time", original_time))
         shortened = {key: original_time[key] for key in ("start", "stop", "interval")}
         shortened["stop"] = shortened["start"] + duration
         common_config["time"] = _validate_time(shortened)
-        if common_config["time"]["stop"] < original_schedule["stop"]:
-            common_config["schedule_time"] = original_schedule
-            common_config["schedule_time_provenance"] = copy.deepcopy(common_config.get("schedule_time_provenance", common_config["time_provenance"]))
-        else:
-            common_config.pop("schedule_time", None)
-            common_config.pop("schedule_time_provenance", None)
+        output_stop = common_config["time"]["regular_times"][-1]
+        if "schedule_time" in common_config:
+            if bool(schedule_service.is_later(output_stop, common_config["schedule_time"]["regular_times"][-1])):
+                message = "run.duration_hours must stay inside the authored common.schedule_time knot support."
+                raise GenerationConfigError(message)
+        elif bool(schedule_service.is_later(original_time["regular_times"][-1], output_stop)):
+            common_config["schedule_time"] = original_time
+            common_config["schedule_time_provenance"] = copy.deepcopy(common_config["time_provenance"])
+
+
+def require_point_list_admission(point_list: Mapping[str, Any] | None, *, plan_rate: float | None, explicit_cap: int | None) -> None:
+    """Refuse a plan rate and an explicit admission cap below the roster size of a point list, a finite roster that admits every point.
+
+    The campaign loader and a submission's own cap override both call it, so no path records a smaller cap.
+    """
+    if point_list is not None and plan_rate is not None:
+        message = "A point list is a finite roster without a rate stop, so it takes no minimum_success_rate."
+        raise GenerationConfigError(message)
+    if point_list is not None and explicit_cap is not None and explicit_cap < len(point_list["canonical"]):
+        message = (
+            "A point list admits every point, so its explicit max_admission_cases must be at least its roster size "
+            f"{len(point_list['canonical'])}, got {explicit_cap}."
+        )
+        raise GenerationConfigError(message)
 
 
 def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
@@ -2336,30 +2925,6 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         label="generation scientific source registry",
     )
     sources = provenance_service.validate_source_registry(source_config)
-    common_config = _validate_common(
-        _load_yaml(
-            campaign["common_config"],
-            label="generation common configuration",
-        ),
-        sources=sources,
-    )
-    configured_horizon = physical_horizon_hours(common_config["time"])
-    _apply_duration_override(common_config, overrides)
-    operations = _validate_operations(
-        _load_yaml(
-            campaign["operations_config"],
-            label="generation operations configuration",
-        ),
-        sources=sources,
-        definitions=definitions,
-        time_contract=common_config.get("schedule_time", common_config["time"]),
-    )
-    bed_fields = _validate_bed_fields(
-        _load_yaml(campaign["bed_fields_config"], label="generation bed-field configuration"),
-        sources=sources,
-        definitions=definitions,
-    )
-    operations["parameter_values"] = {**bed_fields, **operations["parameter_values"]}
     profile_raw = _load_yaml(
         campaign["profile_config"],
         label="generation profile configuration",
@@ -2369,9 +2934,40 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         message = "generation profile simulation_profile must be text."
         raise TypeError(message)
     profile = profiles.resolve_profile(profile_id)
-    if ("schedule_time" in common_config or "duration_hours" in overrides) and profile.id != profiles.TRANSIENT_DRYING_PROFILE:
-        message = "common.schedule_time is supported only for transient_drying."
+    transient = profile.id == profiles.TRANSIENT_DRYING_PROFILE
+    # A steady campaign records neither common.time nor common.schedule_time (both clocks serve the transient profile only),
+    # so it skips every clock check and refuses only an explicit horizon request, before any time validation.
+    if "duration_hours" in overrides and not transient:
+        message = "run.duration_hours is supported only for transient_drying."
         raise GenerationConfigError(message)
+    common_config = _validate_common(
+        _load_yaml(
+            campaign["common_config"],
+            label="generation common configuration",
+        ),
+        sources=sources,
+        transient=transient,
+    )
+    name_horizon = None
+    if transient:
+        configured_horizon = physical_horizon_hours(common_config["time"])
+        _apply_duration_override(common_config, overrides)
+        name_horizon = campaign_identity.deviating_horizon_hours(physical_horizon_hours(common_config["time"]), configured_horizon)
+    operations = _validate_operations(
+        _load_yaml(
+            campaign["operations_config"],
+            label="generation operations configuration",
+        ),
+        sources=sources,
+        definitions=definitions,
+        time_contract=common_config.get("schedule_time", common_config["time"]) if transient else None,
+    )
+    bed_fields = _validate_bed_fields(
+        _load_yaml(campaign["bed_fields_config"], label="generation bed-field configuration"),
+        sources=sources,
+        definitions=definitions,
+    )
+    operations["parameter_values"] = {**bed_fields, **operations["parameter_values"]}
     profile_config, template = _validate_profile_config(
         profile_raw,
         profile=profile,
@@ -2383,9 +2979,6 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         campaign_purpose=campaign_purpose,
         execution_overrides=execution_overrides,
     )
-    if plan_rate is not None and "max_admission_cases" not in (execution_overrides or {}):
-        # Without an explicit cap a Dataset plan's campaign records none; it derives the cap from its batches' current rates.
-        execution["submission"]["max_admission_cases"] = None
     campaign_name = ""
 
     resolved_materials: dict[str, dict[str, Any]] = {}
@@ -2407,6 +3000,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
             material_raw,
             sources=sources,
         )
+        _validate_hard_ood_limits(full_material["parameter_registry"], common_config["scientific_fixed_values"])
         projected = materials.project_material_for_profile(
             full_material,
             profile.id,
@@ -2415,26 +3009,21 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         resolved_materials[material_family] = projected
         material_digests[material_family] = common.serialization.canonical_json_sha256(projected)
 
-    sampling = _mapping(campaign["sampling"], label="campaign.sampling")
-    _exact_keys(sampling, required={"seed_base", "designs"}, optional=set(), label="campaign.sampling")
-    campaign_seed = _uint32(
-        sampling["seed_base"],
-        label="campaign.sampling.seed_base",
+    campaign_seed, point_list, designs, ood_unit_names = _resolved_sampling(
+        campaign, resolved_materials=resolved_materials, sampling_block_contract=sampling_block_contract, profile_id=profile.id
     )
-    material_roles = {"seen": campaign["materials"], "near_family_ood": (), "far_family_ood": (), "extreme_family_ood": ()}
-    designs = _validate_designs(sampling["designs"], materials_in_order=campaign["materials"])
+    explicit_cap = "max_admission_cases" in (execution_overrides or {})
+    require_point_list_admission(
+        point_list, plan_rate=plan_rate, explicit_cap=execution["submission"]["max_admission_cases"] if explicit_cap else None
+    )
+    if not explicit_cap and (plan_rate is not None or point_list is not None):
+        # Without an explicit cap a Dataset plan's campaign records none (derived from its batches' current rates) and a
+        # point-list campaign its frozen roster size, so it admits every point.
+        execution["submission"]["max_admission_cases"] = None if point_list is None else len(point_list["canonical"])
     domain_profile = campaign_identity.domain_profile(designs)
     sampling_regimes = tuple(kind for kind in DESIGN_KINDS if any(kind in kinds for kinds in designs.values()))
     selected_targets = {material: sum(kinds.values()) for material, kinds in designs.items()}
-    name_horizon = (
-        campaign_identity.deviating_horizon_hours(physical_horizon_hours(common_config["time"]), configured_horizon)
-        if profile.id == profiles.TRANSIENT_DRYING_PROFILE
-        else None
-    )
-    try:
-        campaign_name = campaign_identity.canonical_campaign_name(designs, root_seed=campaign_seed, horizon_hours=name_horizon)
-    except ValueError as error:
-        raise GenerationConfigError(str(error)) from error
+    campaign_name = _campaign_name(designs, point_list, ood_units=ood_unit_names or (), root_seed=campaign_seed, horizon_hours=name_horizon)
     composition_sources: tuple[dict[str, Any], ...] = ()
     campaign_id = campaign_name
 
@@ -2445,11 +3034,13 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
             {
                 "groups": list(ood_groups),
                 "units_per_case": 1,
-                "allocation_strategy": "canonical_eligible_unit_round_robin",
+                "allocation_strategy": "named_unit_round_robin",
                 "eligibility_source": "resolved_profile_projected_registry",
             },
             groups=ood_groups,
         )
+        if point_list is not None:
+            parameter_ood["allocation_strategy"] = "authored_named_unit"
     else:
         parameter_ood = {
             "groups": [],
@@ -2512,9 +3103,13 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
                     campaign_purpose=campaign_purpose,
                     material_role=material_role,
                     evaluation_regime=evaluation_regime,
+                    ood_unit_names=ood_unit_names,
+                    **_support_batch_points(point_list, material_family, sampling_regime),
                 )
             )
             material_case_offsets[material_family] = material_case_offsets.get(material_family, 0) + count
+    if point_list is not None:
+        point_list["assignment"] = _admit_point_list(batches)
     batch_names = [batch.batch_name for batch in batches]
     if len(batch_names) != len(set(batch_names)):
         message = "Campaign planned duplicate batch names."
@@ -2536,7 +3131,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         "simulation_profile": profile.id,
         "materials": list(campaign["materials"]),
         "domain_profile": domain_profile,
-        "design_recipe": sampling_service.DESIGN_RECIPE,
+        "design_recipe": sampling_service.DESIGN_RECIPE if point_list is None else sampling_service.POINT_LIST_DESIGN_RECIPE,
         "designs": copy.deepcopy(designs),
         "sampling_regimes": list(sampling_regimes),
         "parameter_ood_policy": parameter_ood,
@@ -2548,6 +3143,8 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         "batch_ids": [batch.batch_id for batch in batches],
         "duplicate_case_input_policy": duplicate_case_input_policy,
     }
+    if point_list is not None:
+        campaign_scientific["point_list_sha256"] = point_list["sha256"]
     campaign_digest = common.serialization.canonical_json_sha256(campaign_scientific)
     source_label = None
     if campaign.get("revision") is not None:
@@ -2572,7 +3169,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         evaluation_regimes=evaluation_regimes,
         profile=profile,
         template=template,
-        material_roles=copy.deepcopy(material_roles),
+        material_inventory=campaign["materials"],
         material_memberships=material_memberships,
         membership=copy.deepcopy(membership),
         source_registry=copy.deepcopy(sources),
@@ -2595,6 +3192,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         execution_overrides=copy.deepcopy(dict(execution_overrides or {})),
         source_label=source_label,
         authored_value=None if authored_value is None else copy.deepcopy(dict(authored_value)),
+        point_list=point_list,
     )
 
 

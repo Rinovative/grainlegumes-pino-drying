@@ -3,6 +3,7 @@
 Responsibilities:
   - Check that only primary candidates of the same design pair, that unmatched designs, undecided and unverified pairs are counted, and
     that a shared key bound to other sampled values or another case id is a conflict
+  - Check that a campaign that is not a Sobol design pairs with no campaign and is never offered
   - Check the Newcombe hybrid-score interval and the exact McNemar test against hand-computed values and their degenerate cases
   - Check that quantities use pairs both campaigns completed successfully, and the parity figure, controls and view gating
   - Check that zero pairs give a status instead of empty frames, that a pair successful in both campaigns but without both
@@ -40,6 +41,7 @@ from src.analysis.generation_inputs import generation_input_template_comparison 
 from src.analysis.generation_inputs.plots import generation_input_plot_template as plot_template
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 from src.analysis.ui import analysis_ui_panel as ui_panel
+from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -67,6 +69,7 @@ def _row(
         "design_key": f"sobol_reference:{index}" if origin == "primary" else f"candidate_{index}",
         "case_id": f"case_{index:04d}",
         "origin": origin,
+        "design_recipe": DESIGN_RECIPE,
         "outcome": outcome,
         "duration_seconds": duration,
         "parameters": dict(reversed(sampled.items())) if campaign == _B else sampled,
@@ -196,6 +199,15 @@ def test_campaigns_that_share_keys_but_no_verified_design_are_not_offered() -> N
 
     assert template.comparable_campaigns(rows) == {}
     assert template.compare_templates(rows, (_TASK, "a"), (_TASK, "b"), quantities=_QUANTITIES).success.pairs == 0
+
+
+def test_a_point_list_campaign_pairs_with_no_campaign_and_is_never_offered() -> None:
+    """A design key of a point list is a label of its internal batch, not of a Sobol design: the comparison refuses it, and no campaign is offered."""
+    rows = [{**row, "design_recipe": "authored_point_list"} if row["source_name"] == _B[1] else row for row in _paired_rows()]
+
+    with pytest.raises(ValueError, match="not a Sobol design"):
+        template.compare_templates(rows, _A, _B, quantities=_QUANTITIES)
+    assert template.comparable_campaigns(rows) == {}
 
 
 # The expected intervals are the exact decimal evaluation of Newcombe's formula for (both, only A, only B, neither); the first proportion
@@ -390,6 +402,7 @@ def test_the_parity_figure_has_one_panel_per_quantity_with_one_point_per_pair_on
         plt.close(figure)
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_the_view_publishes_the_figure_with_the_success_and_quantity_tables() -> None:
     """The cached view renders the selected pair into one figure and two tables titled with the captions the campaign choice shows."""
     rows = [{**row, "sampling_regime": "train" if row["source_name"] == "campaign_a" else "test"} for row in _paired_rows()]

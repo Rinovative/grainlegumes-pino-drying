@@ -4,6 +4,9 @@ Responsibilities:
   - Read hash-admitted timing and status sidecars from completed-case evidence
   - Bind runtime values to the admitted case and batch identities
   - Preserve physical duration, target attainment, and censoring separately from runtime
+  - Refuse a status with an unreached target whose last stored state is not the horizon tick (transient_early_end), whatever
+    t_stop_exact reports, so only horizon ends count as censored
+  - Refuse an unreached status whose final wet fraction meets the limit; a reached one may end above it, wet again
   - Expose persisted solver timing, the solver host and requested cores, and explicit component availability without parsing logs
   - Expose when a case first reached the stall rule's minimum simulated time, with absence kept explicit
 
@@ -16,6 +19,8 @@ This module does NOT:
   - Parse COMSOL logs, scheduler output, or sacct text
   - Derive component solver or queue timing that Generation did not persist
   - Calculate target-criterion gaps or downstream speedup metrics
+  - Derive the time to target: the persisted stop is the physical duration, and the Dataset completion record takes the
+    time to target from the stored wet-fraction series
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from numbers import Real
 from typing import TYPE_CHECKING, Any, Protocol
 
 from src import common
+from src.generation.publication import generation_publication_storage as storage_service
 
 from . import generation_runtime_comsol_timing as comsol_timing
 
@@ -78,7 +84,6 @@ class CaseTimingEvidence:
     simulation_profile: str
     git_commit: str
     physical_duration_hours: float | None
-    time_to_target_hours: float | None
     target_reached: bool | None
     right_censored: bool | None
     final_wet_fraction: float | None
@@ -110,7 +115,6 @@ class CaseTimingEvidence:
             "simulation_profile": self.simulation_profile,
             "git_commit": self.git_commit,
             "physical_duration_hours": self.physical_duration_hours,
-            "time_to_target_hours": self.time_to_target_hours,
             "target_reached": self.target_reached,
             "right_censored": self.right_censored,
             "final_wet_fraction": self.final_wet_fraction,
@@ -191,9 +195,7 @@ def _validate_batch_binding(case: TerminalCaseEvidence, batch: _CompletedTimingB
         raise ValueError(msg)
 
 
-def _physical_status(
-    status: dict[str, Any], *, simulation_profile: str
-) -> tuple[float | None, float | None, bool | None, bool | None, float | None, str, float]:
+def _physical_status(status: dict[str, Any], *, simulation_profile: str) -> tuple[float | None, bool | None, bool | None, float | None, str, float]:
     """Validate physical-duration values while keeping non-transient evidence explicit."""
     if status.get("solver_success") is not True or status.get("case_state") != "successful":
         msg = "Completed case status does not represent a successful solver outcome."
@@ -212,7 +214,7 @@ def _physical_status(
         if any(status.get(field) is not None for field in ("t_stop_exact", "f_wet_dm_final", "target_reached")):
             msg = "Non-transient case status unexpectedly persists transient physical-duration values."
             raise ValueError(msg)
-        return None, None, None, None, None, _UNAVAILABLE_NOT_APPLICABLE, status_runtime
+        return None, None, None, None, _UNAVAILABLE_NOT_APPLICABLE, status_runtime
     _require_unit(units, field="t_stop_exact", expected="h")
     _require_unit(units, field="f_wet_dm_final", expected="1")
     duration = _finite_non_negative(status.get("t_stop_exact"), label="case status t_stop_exact")
@@ -221,7 +223,7 @@ def _physical_status(
     if not isinstance(target_reached, bool):
         msg = "Transient case status target_reached must be boolean."
         raise TypeError(msg)
-    return duration, duration if target_reached else None, target_reached, not target_reached, final_wet, "available", status_runtime
+    return duration, target_reached, not target_reached, final_wet, "available", status_runtime
 
 
 def _stall_progress(timing: dict[str, Any]) -> tuple[float | None, float | None, str]:
@@ -303,13 +305,32 @@ def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch
     if status.get("schema_kind") != _STATUS_SCHEMA_KIND:
         msg = "Case status does not use the current simulation_case_status schema."
         raise ValueError(msg)
-    physical_duration, time_to_target, target_reached, right_censored, final_wet, physical_availability, status_runtime = _physical_status(
+    physical_duration, target_reached, right_censored, final_wet, physical_availability, status_runtime = _physical_status(
         status, simulation_profile=batch.simulation_profile
     )
     target_limit, target_limit_availability = _target_limit(batch)
-    if target_limit is not None and final_wet is not None and target_reached is not None and target_reached != (final_wet <= target_limit):
+    # Reached is the first crossing of the stored series (decision 250 (9) a): a case may end above the limit after it.
+    if target_limit is not None and final_wet is not None and target_reached is False and final_wet <= target_limit:
         msg = "Case status target_reached disagrees with the admitted wet-fraction limit."
         raise ValueError(msg)
+    if physical_duration is not None and target_reached is not None:
+        _require_unit(status.get("units"), field="t_last_regular", expected="h")
+        _require_unit(status.get("units"), field="exact_stop_state_time", expected="h")
+        stored_exact = status.get("exact_stop_state_time")
+        if status.get("has_exact_stop_state") is not (stored_exact is not None):
+            msg = "Case status has_exact_stop_state disagrees with exact_stop_state_time."
+            raise ValueError(msg)
+        last_regular = _finite_non_negative(status.get("t_last_regular"), label="case status t_last_regular")
+        exact_stop = None if stored_exact is None else _finite_non_negative(stored_exact, label="case status exact_stop_state_time")
+        time_contract = batch.scientific_config_payload()["time"]
+        # As in the producer's status: only a reached case at or below the limit may end before the horizon.
+        stopped_at_target = target_reached and target_limit is not None and final_wet is not None and final_wet <= target_limit
+        hit_t_max = storage_service.require_transient_end_at_horizon(
+            last_regular, exact_stop, target_reached=stopped_at_target, time_contract=time_contract
+        )
+        if status.get("hit_t_max") is not hit_t_max:
+            msg = "Case status hit_t_max disagrees with its stored end and the configured horizon."
+            raise ValueError(msg)
     values = {
         "comsol_process_seconds": _finite_non_negative(timing.get("comsol_process_seconds"), label="case timing comsol_process_seconds"),
         "runtime_seconds": _finite_non_negative(timing.get("runtime_s"), label="case timing runtime_s"),
@@ -354,7 +375,6 @@ def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch
         simulation_profile=batch.simulation_profile,
         git_commit=batch.git_commit,
         physical_duration_hours=physical_duration,
-        time_to_target_hours=time_to_target,
         target_reached=target_reached,
         right_censored=right_censored,
         final_wet_fraction=final_wet,

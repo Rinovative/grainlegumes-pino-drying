@@ -1,4 +1,4 @@
-"""Build and compare evaluation DataFrames from the current artifact contract.
+"""Build and compare steady evaluation tables from the current artifact contract.
 
 Responsibilities:
   - Admit only exact current artifact tables and provenance metadata
@@ -10,7 +10,9 @@ Responsibilities:
   - Hold the material cuts of a pooled series to one exact grid, as the cases of one artifact are
 
 Design principles:
-  - DataFrames carry validated provenance in attrs
+  - An evaluation table pairs its rows with one immutable SteadyEvaluationMetadata record; nested documents are
+    read-only snapshots shared by reference
+  - An exact-grid proof is reused only through the session that binds the table, after its payload witnesses still match
   - Plot modules consume this module instead of recreating scientific identities
   - Per-case relative metrics remain secondary to the runtime primary objective
   - Architecture and physics enablement are comparison dimensions
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from numbers import Integral, Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,16 +39,21 @@ import pandas as pd
 from src.analysis.artifacts import contracts
 from src.analysis.presentation import analysis_display_grid as display_grid
 from src.analysis.presentation import analysis_display_labels as display_labels
+from src.analysis.presentation import analysis_presentation_tables as tables
 
 from . import evaluation_case as cases
 from . import evaluation_prediction_validity as validity_contract
+from . import evaluation_tables as table_records
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-COMPLETED_RUN_CONFIG_ATTR = "completed_run_config"
-COMPLETED_RUN_SUMMARY_ATTR = "completed_run_summary"
-_STORED_ROLES = frozenset({"eval", "material_ood", "parameter_ood"})  # the split roles a steady artifact saves
+    from src.analysis.artifacts.analysis_artifact_tables import RawSteadyTable
+
+    from .evaluation_session import EvaluationSession
+    from .evaluation_tables import SteadyTable
+
+_STORED_ROLES = frozenset({"eval", "material_ood", "parameter_ood", "validation"})  # the split roles a steady artifact saves
 PRIMARY_OBJECTIVE_ID = "normalized_group_macro_rmse"
 PRIMARY_OBJECTIVE_DEFINITION = {
     "id": PRIMARY_OBJECTIVE_ID,
@@ -80,7 +88,6 @@ _BASE_ARTIFACT_COLUMNS = frozenset(
     }
 )
 _MAX_FLATTENED_SEQUENCE_LENGTH = 4
-_EXACT_GRID_CACHE_ENTRY_LENGTH = 3
 _MINIMUM_DIRECT_MODEL_COMPARISON = 2
 _OUTPUT_GROUP_ENTRY_LENGTH = 2
 _STEADY_PHYSICS_COLUMNS = frozenset(
@@ -89,6 +96,15 @@ _STEADY_PHYSICS_COLUMNS = frozenset(
         *PRESSURE_BOUNDARY_METRICS,
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ExactGridCache:
+    """Exact grids admitted against a table's payload witnesses, held in the binding of the session that owns the table."""
+
+    witnesses: tuple[tuple[str, int, int], ...]
+    members: tuple[tuple[int, int, int], ...]
+    grids: tuple[display_grid.SpatialGridIdentity, ...]
 
 
 class ComparisonCompatibilityError(ValueError):
@@ -102,14 +118,14 @@ class ComparisonCompatibilityError(ValueError):
     """
 
 
-def output_group_fields(frame: pd.DataFrame, *, group_id: str) -> tuple[str, ...]:
+def output_group_fields(frame: SteadyTable, *, group_id: str) -> tuple[str, ...]:
     """
     Return one validated task-owned output group's declared fields.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Admitted evaluation frame carrying canonical output-group attributes.
+    frame : SteadyTable
+        Admitted evaluation table carrying canonical output groups.
     group_id : str
         Exact semantic group identifier declared by the authoritative TaskSpec.
 
@@ -129,7 +145,7 @@ def output_group_fields(frame: pd.DataFrame, *, group_id: str) -> tuple[str, ...
     if not isinstance(group_id, str) or not group_id:
         msg = "Output group identifier must be a non-empty string."
         raise TypeError(msg)
-    raw_groups = frame.attrs.get("output_groups")
+    raw_groups = frame.metadata.output_groups
     if not isinstance(raw_groups, tuple):
         msg = "Evaluation frame does not carry canonical task-owned output groups."
         raise ComparisonCompatibilityError(msg)
@@ -155,7 +171,7 @@ def output_group_fields(frame: pd.DataFrame, *, group_id: str) -> tuple[str, ...
     return matches[0]
 
 
-def single_output_group_field(frame: pd.DataFrame, *, group_id: str) -> str:
+def single_output_group_field(frame: SteadyTable, *, group_id: str) -> str:
     """Return the sole field of one task-owned scalar output group."""
     fields = output_group_fields(frame, group_id=group_id)
     if len(fields) != 1:
@@ -499,8 +515,8 @@ def _validated_provenance(
         raise ComparisonCompatibilityError(msg)
 
     split_role = payload.get("split_role")
-    if split_role not in {"eval", "material_ood", "parameter_ood"}:
-        msg = f"Artifact split_role must be explicit eval, material_ood or parameter_ood, got {split_role!r}."
+    if split_role not in _STORED_ROLES:
+        msg = f"Artifact split_role must be explicit eval, material_ood, parameter_ood or validation, got {split_role!r}."
         raise ComparisonCompatibilityError(msg)
     selection = _mapping(payload.get("selection"), label="provenance.selection")
     effective_count = selection.get("effective_case_count")
@@ -527,8 +543,7 @@ def _validated_provenance(
     return payload
 
 
-def _apply_contract_attrs(
-    frame: pd.DataFrame,
+def _build_steady_metadata(
     *,
     task_id: str,
     output_fields: tuple[str, ...],
@@ -536,26 +551,23 @@ def _apply_contract_attrs(
     aggregate: Mapping[str, Any] | None,
     provenance: Mapping[str, Any] | None,
     artifact_root: str | None,
-) -> None:
+) -> table_records.SteadyEvaluationMetadata:
     """
-    Attach the authoritative analysis contract to a DataFrame in place.
+    Return the authoritative analysis contract of one evaluation table.
 
-    Table-only frames receive task/field attrs and an explicit
-    ``provenance_complete=False`` marker. Complete provenance additionally binds
-    input fields/units, split role, and artifact root after validation. No row
-    values are changed here.
+    A table-only record carries task and field evidence and ``provenance_complete=False``. Complete provenance
+    additionally binds input fields and units, output groups, scales, floors and split role after validation; its nested
+    documents are read-only snapshots that derived tables share by reference.
     """
-    frame.attrs["task_id"] = task_id
-    frame.attrs["output_fields"] = output_fields
-    frame.attrs["output_units"] = output_units
-    if aggregate is not None:
-        frame.attrs[PRIMARY_OBJECTIVE_ID] = dict(aggregate)
-    if artifact_root is not None:
-        frame.attrs["artifact_root"] = artifact_root
     if provenance is None:
-        frame.attrs["provenance_complete"] = False
-        return
-
+        return table_records.SteadyEvaluationMetadata(
+            task_id=task_id,
+            output_fields=output_fields,
+            output_units=output_units,
+            provenance_complete=False,
+            artifact_root=artifact_root,
+            normalized_group_macro_rmse=aggregate,
+        )
     if aggregate is None:
         msg = "Complete artifact provenance requires a finalized group objective."
         raise RuntimeError(msg)
@@ -566,36 +578,43 @@ def _apply_contract_attrs(
         output_units=output_units,
         aggregate=aggregate,
     )
-    frame.attrs["provenance_complete"] = True
-    frame.attrs["artifact_provenance"] = validated
     evaluator = _mapping(validated["evaluator"], label="provenance.evaluator")
     input_fields = _string_sequence(evaluator["input_fields"], label="provenance.evaluator.input_fields", require_unique=True)
     input_units = _mapping(evaluator["input_units"], label="provenance.evaluator.input_units")
-    frame.attrs["input_fields"] = input_fields
-    frame.attrs["input_units"] = tuple(str(input_units[field]) for field in input_fields)
     output_groups, train_scales, reference_floors = _aggregate_contract(validated, output_fields=output_fields)
-    frame.attrs["output_groups"] = tuple((str(group["id"]), tuple(group["fields"])) for group in output_groups)
-    frame.attrs["train_scales"] = dict(train_scales)
-    frame.attrs["reference_floors"] = dict(reference_floors)
-    frame.attrs["dataset_role"] = validated["split_role"]
+    return table_records.SteadyEvaluationMetadata(
+        task_id=task_id,
+        output_fields=output_fields,
+        output_units=output_units,
+        provenance_complete=True,
+        artifact_root=artifact_root,
+        artifact_provenance=validated,
+        input_fields=input_fields,
+        input_units=tuple(str(input_units[field]) for field in input_fields),
+        output_groups=tuple((str(group["id"]), tuple(group["fields"])) for group in output_groups),
+        train_scales=train_scales,
+        reference_floors=reference_floors,
+        dataset_role=validated["split_role"],
+        normalized_group_macro_rmse=aggregate,
+    )
 
 
-def build_eval_df(frame_raw: pd.DataFrame) -> pd.DataFrame:
+def build_eval_df(frame_raw: pd.DataFrame | RawSteadyTable) -> SteadyTable:
     """
     Validate and expand one raw artifact table through the authoritative path.
 
     Parameters
     ----------
-    frame_raw : pandas.DataFrame
-        Non-empty current-schema Parquet table. Optional ``artifact_provenance``
-        and ``artifact_root`` attrs are retained only after validation.
+    frame_raw : pandas.DataFrame | RawSteadyTable
+        Non-empty current-schema Parquet rows, bare or paired with the writer's or reader's root and provenance, which
+        are retained only after validation. Incidental pandas attrs of the rows are ignored and never reach the table.
 
     Returns
     -------
-    pandas.DataFrame
-        A copy without the JSON ``meta`` column, augmented by stable flattened
-        scalar metadata and authoritative schema/task/field attrs. Complete
-        provenance additionally supplies the finalized objective.
+    SteadyTable
+        A copy of the rows without the JSON ``meta`` column, augmented by stable flattened scalar metadata, paired with
+        the authoritative schema, task and field record. Complete provenance additionally supplies the finalized
+        objective. Nested documents are read-only snapshots; change one by building a new record.
 
     Raises
     ------
@@ -611,10 +630,11 @@ def build_eval_df(frame_raw: pd.DataFrame) -> pd.DataFrame:
     run, timing, and role happens only in ``evaluation_artifact_loader``.
 
     """
-    provenance = frame_raw.attrs.get("artifact_provenance")
-    if provenance is not None and not isinstance(provenance, Mapping):
-        msg = "DataFrame artifact_provenance attr must be a mapping."
-        raise TypeError(msg)
+    if isinstance(frame_raw, tables.AnalysisTable):
+        frame_raw, provenance, artifact_root = frame_raw.rows, frame_raw.metadata.artifact_provenance, frame_raw.metadata.artifact_root
+    else:
+        provenance, artifact_root = None, None
+    frame_raw = tables.detached_rows(frame_raw)  # before the first column access, which would deep-copy incidental attrs
     task_id, output_fields, output_units = _validate_artifact_table(
         frame_raw,
         provenance=provenance,
@@ -631,8 +651,14 @@ def build_eval_df(frame_raw: pd.DataFrame) -> pd.DataFrame:
         if provenance.get("evaluation") != {"prediction_validity": validity_contract.table_role_prediction_validity(frame_raw)}:
             msg = "Artifact provenance prediction validity does not match the Parquet validity documents."
             raise ComparisonCompatibilityError(msg)
-    raw_root = frame_raw.attrs.get("artifact_root")
-    artifact_root = str(raw_root) if raw_root is not None else None
+    metadata = _build_steady_metadata(
+        task_id=task_id,
+        output_fields=output_fields,
+        output_units=output_units,
+        aggregate=aggregate,
+        provenance=provenance,
+        artifact_root=None if artifact_root is None else str(artifact_root),
+    )
 
     frame = frame_raw.copy()
     meta_features = frame["meta"].apply(lambda value: flatten_meta_scalars(_parse_meta(value)))
@@ -646,26 +672,17 @@ def build_eval_df(frame_raw: pd.DataFrame) -> pd.DataFrame:
         duplicates = sorted(set(frame.columns[frame.columns.duplicated()].tolist()))
         msg = f"Evaluation DataFrame contains duplicate columns: {duplicates}."
         raise ValueError(msg)
-    _apply_contract_attrs(
-        frame,
-        task_id=task_id,
-        output_fields=output_fields,
-        output_units=output_units,
-        aggregate=aggregate,
-        provenance=provenance,
-        artifact_root=artifact_root,
-    )
-    return frame
+    return tables.AnalysisTable(rows=frame, metadata=metadata)
 
 
-def require_complete_provenance(frame: pd.DataFrame) -> Mapping[str, Any]:
+def require_complete_provenance(frame: SteadyTable) -> Mapping[str, Any]:
     """
-    Return the complete provenance attached to an evaluation frame.
+    Return the complete provenance recorded for an evaluation table.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Frame produced by :func:`build_eval_df` with provenance attrs.
+    frame : SteadyTable
+        Table produced by :func:`build_eval_df` with complete provenance.
 
     Returns
     -------
@@ -675,7 +692,7 @@ def require_complete_provenance(frame: pd.DataFrame) -> Mapping[str, Any]:
     Raises
     ------
     ComparisonCompatibilityError
-        If provenance validation was bypassed or frame attrs were lost.
+        If provenance validation was bypassed or the record lacks its provenance.
 
     Notes
     -----
@@ -684,53 +701,53 @@ def require_complete_provenance(frame: pd.DataFrame) -> Mapping[str, Any]:
     in ``evaluation_artifact_loader``.
 
     """
-    if frame.attrs.get("provenance_complete") is not True:
-        msg = "This analysis requires a DataFrame loaded with complete artifact provenance."
+    if frame.metadata.provenance_complete is not True:
+        msg = "This analysis requires an evaluation table loaded with complete artifact provenance."
         raise ComparisonCompatibilityError(msg)
-    provenance = frame.attrs.get("artifact_provenance")
+    provenance = frame.metadata.artifact_provenance
     if not isinstance(provenance, Mapping):
-        msg = "Evaluation DataFrame lost its artifact provenance mapping."
+        msg = "Evaluation table lost its artifact provenance mapping."
         raise ComparisonCompatibilityError(msg)
     return provenance
 
 
-def field_units(frame: pd.DataFrame) -> dict[str, str]:
+def field_units(frame: SteadyTable) -> dict[str, str]:
     """
     Return TaskSpec output units in exact declared field order.
 
-    The mapping is reconstructed only from validated frame attributes. Missing
+    The mapping is reconstructed only from the validated record. Missing
     or misaligned field/unit sequences fail before plots can label mixed units.
     """
-    fields = tuple(frame.attrs.get("output_fields", ()))
-    units = tuple(frame.attrs.get("output_units", ()))
+    fields = frame.metadata.output_fields
+    units = frame.metadata.output_units
     if not fields or len(fields) != len(units):
-        msg = "Evaluation DataFrame has no valid output field/unit contract."
+        msg = "Evaluation table has no valid output field/unit contract."
         raise ValueError(msg)
     return dict(zip(fields, units, strict=True))
 
 
-def reference_floor(frame: pd.DataFrame, component_fields: tuple[str, ...]) -> float:
+def reference_floor(frame: SteadyTable, component_fields: tuple[str, ...]) -> float:
     """
     Return the reference-RMS floor of one learned field, or of a vector magnitude over its components.
 
     Below the floor a relative error is unavailable, never stabilised; a magnitude takes its
     largest component floor.
     """
-    floors = frame.attrs.get("reference_floors")
-    if not isinstance(floors, Mapping) or not component_fields or any(field not in floors for field in component_fields):
-        msg = f"Evaluation DataFrame has no reference floor for {component_fields}."
+    floors = frame.metadata.reference_floors
+    if floors is None or not component_fields or any(field not in floors for field in component_fields):
+        msg = f"Evaluation table has no reference floor for {component_fields}."
         raise ValueError(msg)
     return max(float(floors[field]) for field in component_fields)
 
 
-def dataset_role(frame: pd.DataFrame) -> str:
+def dataset_role(frame: SteadyTable) -> str:
     """
     Return the shared display label of the explicit saved split role (``ID``, ``Material OOD``, ``Parameter OOD``).
 
     Any other or missing role is disclosed as ``unspecified`` rather than inferred from a
     dataset or run name.
     """
-    role = frame.attrs.get("dataset_role")
+    role = frame.metadata.dataset_role
     return display_labels.evaluation_role_display_label(role) if isinstance(role, str) and role in _STORED_ROLES else "unspecified"
 
 
@@ -792,39 +809,35 @@ def _require_one_artifact_grid(members: tuple[tuple[int, int, int], ...], grids:
             raise ComparisonCompatibilityError(msg) from error
 
 
-def _exact_comparison_grids(frame: pd.DataFrame) -> tuple[tuple[tuple[int, int, int], ...], tuple[display_grid.SpatialGridIdentity, ...]]:
-    """Read each exact coordinate member once, caching against payload witnesses."""
-    paths = tuple(Path(value).resolve() for value in frame["npz_path"])
+def _exact_comparison_grids(
+    frame: SteadyTable, *, session: EvaluationSession | None
+) -> tuple[tuple[tuple[int, int, int], ...], tuple[display_grid.SpatialGridIdentity, ...]]:
+    """Read each exact coordinate member once, reusing a proof the binding session holds after checking payload witnesses."""
+    rows, metadata = frame.rows, frame.metadata
+    paths = tuple(Path(value).resolve() for value in rows["npz_path"])
     witnesses = tuple((str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in paths)
     members = tuple(
         (int(case), int(source), int(split))
-        for case, source, split in zip(frame["case_index"], frame["source_index"], frame["split_local_index"], strict=True)
+        for case, source, split in zip(rows["case_index"], rows["source_index"], rows["split_local_index"], strict=True)
     )
-    cached = frame.attrs.get("_exact_comparison_grid_cache")
+    cached = None if session is None else session.grid_proof(frame)
     if cached is not None:
-        if not isinstance(cached, tuple) or len(cached) != _EXACT_GRID_CACHE_ENTRY_LENGTH:
+        if not isinstance(cached, _ExactGridCache):
             msg = "Evaluation exact-grid cache is malformed; reload the artifact."
             raise ComparisonCompatibilityError(msg)
-        cached_witnesses, cached_members, cached_grids = cached
-        if (
-            cached_witnesses != witnesses
-            or cached_members != members
-            or not isinstance(cached_grids, tuple)
-            or len(cached_grids) != len(paths)
-            or not all(isinstance(grid, display_grid.SpatialGridIdentity) for grid in cached_grids)
-        ):
+        if cached.witnesses != witnesses or cached.members != members:
             msg = "Evaluation payloads or case membership changed after exact grid admission; reload the artifact."
             raise ComparisonCompatibilityError(msg)
-        _require_one_artifact_grid(cached_members, cached_grids)
-        return cached_members, cached_grids
+        _require_one_artifact_grid(cached.members, cached.grids)
+        return cached.members, cached.grids
     grids: list[display_grid.SpatialGridIdentity] = []
     coordinate_units = cases._coordinate_units(frame)  # noqa: SLF001
-    field_order = tuple(frame.attrs["output_fields"])
-    artifact_root = str(frame.attrs.get("artifact_root", ""))
+    field_order = metadata.output_fields
+    artifact_root = metadata.artifact_root or ""
     for path, witness in zip(paths, witnesses, strict=True):
         try:
             with (
-                contracts.open_verified_case_payload(artifact_root, frame.attrs.get("artifact_provenance") or {}, path) as handle,
+                contracts.open_verified_case_payload(artifact_root, metadata.artifact_provenance or {}, path) as handle,
                 np.load(handle, allow_pickle=False) as payload,
             ):
                 if "coordinates" not in payload.files:
@@ -845,29 +858,34 @@ def _exact_comparison_grids(frame: pd.DataFrame) -> tuple[tuple[tuple[int, int, 
             raise ComparisonCompatibilityError(msg) from error
     result = (members, tuple(grids))
     _require_one_artifact_grid(*result)
-    frame.attrs["_exact_comparison_grid_cache"] = (witnesses, *result)
+    if session is not None:
+        session.remember_grid_proof(frame, _ExactGridCache(witnesses, *result))
     return result
 
 
 def validate_comparison(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     *,
     require_physics: bool = False,
     verify_grid: bool = True,
+    session: EvaluationSession | None = None,
 ) -> None:
     """
     Reject incompatible artifact groups before plotting or aggregation.
 
     Parameters
     ----------
-    datasets : Mapping[str, pandas.DataFrame]
-        Non-empty labelled frames with complete admitted provenance.
+    datasets : Mapping[str, SteadyTable]
+        Non-empty labelled tables with complete admitted provenance.
     require_physics : bool, optional
         Also require the maintained steady-flow task and exact physics
         equation, derivative, crop, boundary, and array definitions.
     verify_grid : bool, optional
         Compare every matched steady case's exact coordinate member before a
         numerical comparison. Panel construction may defer this payload work.
+    session : EvaluationSession | None, optional
+        Session binding every table, whose exact-grid proofs are reused after their witnesses still match; without
+        one, the grids are proved anew.
 
     Raises
     ------
@@ -878,10 +896,10 @@ def validate_comparison(
 
     Notes
     -----
-    ID and OOD roles may coexist. Within each dataset (a split role and, for a
-    dataset cut, the materials it chose), dataset fingerprint and saved effective
-    membership must match; one role holds either whole frames or cuts, never
-    both. Across datasets, task/objective/schema/field/
+    ID and OOD roles may coexist, validation stands beside no other role. Within
+    each dataset (a split role and, for a dataset cut, the materials it chose),
+    dataset fingerprint and saved effective membership must match; one role holds
+    either whole frames or cuts, never both. Across datasets, task/objective/schema/field/
     unit semantics still agree. Architecture, hyperparameters, and physics
     enablement remain comparison dimensions, not blockers. All frames, within
     and across roles, must record one valid analysis producer; the recorded
@@ -893,15 +911,15 @@ def validate_comparison(
         raise ValueError(msg)
     # One dataset is one split role and, for a dataset cut, the materials it chose; exact membership is compared per dataset.
     grouped: dict[tuple[str, tuple[str, ...] | None], list[tuple[str, dict[str, Any]]]] = {}
-    frames_by_group: dict[tuple[str, tuple[str, ...] | None], list[tuple[str, pd.DataFrame]]] = {}
+    frames_by_group: dict[tuple[str, tuple[str, ...] | None], list[tuple[str, SteadyTable]]] = {}
     provenances: dict[str, Mapping[str, Any]] = {}
     for label, frame in datasets.items():
         if not isinstance(label, str) or not label:
             msg = "Evaluation dataset labels must be non-empty strings."
             raise TypeError(msg)
         provenance = provenances[label] = require_complete_provenance(frame)
-        if require_physics and frame.attrs.get("task_id") != "steady_flow":
-            msg = f"Physics plots are unavailable for task {frame.attrs.get('task_id')!r}."
+        if require_physics and frame.metadata.task_id != "steady_flow":
+            msg = f"Physics plots are unavailable for task {frame.metadata.task_id!r}."
             raise ComparisonCompatibilityError(msg)
         identity = _comparison_identity(provenance, physics=require_physics)
         materials = identity["material_families"]
@@ -909,6 +927,7 @@ def validate_comparison(
         grouped.setdefault(group, []).append((label, identity))
         frames_by_group.setdefault(group, []).append((label, frame))
     try:
+        contracts.refuse_validation_beside_held_out(role for role, _materials in grouped)
         contracts.require_common_analysis_producer(provenances)
     except ValueError as error:
         raise ComparisonCompatibilityError(str(error)) from error
@@ -946,9 +965,9 @@ def validate_comparison(
         elif shared_contract != reference_global:
             msg = "ID and OOD artifact groups use incompatible task/objective/schema/field/unit contracts."
             raise ComparisonCompatibilityError(msg)
-    if verify_grid and all(frame.attrs.get("artifact_kind") != "transient_sequence" for frame in datasets.values()):
+    if verify_grid:
         for group, group_frames in frames_by_group.items():
-            admitted = [(name, *_exact_comparison_grids(frame)) for name, frame in group_frames]
+            admitted = [(name, *_exact_comparison_grids(frame, session=session)) for name, frame in group_frames]
             if len(admitted) < _MINIMUM_DIRECT_MODEL_COMPARISON:
                 continue
             reference_name, reference_members, reference_grids = admitted[0]
@@ -965,13 +984,13 @@ def validate_comparison(
                         raise ComparisonCompatibilityError(msg) from error
 
 
-def validate_pooled_grids(datasets: Mapping[str, pd.DataFrame], pools: Iterable[Sequence[str]]) -> None:
+def validate_pooled_grids(datasets: Mapping[str, SteadyTable], pools: Iterable[Sequence[str]], *, session: EvaluationSession | None = None) -> None:
     """
     Reject a pooled series whose material cuts do not all lie on one exact grid.
 
     ``pools`` lists the keys of each pooled series: one cut per material of one model's role. Each cut passes
     ``validate_comparison`` alone, so the cases of all cuts of a series are held to one grid together, as the cases of one
-    artifact are.
+    artifact are. A supplied session that binds the cuts serves their exact-grid proofs, as in ``validate_comparison``.
 
     Raises
     ------
@@ -980,7 +999,7 @@ def validate_pooled_grids(datasets: Mapping[str, pd.DataFrame], pools: Iterable[
 
     """
     for keys in pools:
-        admitted = [_exact_comparison_grids(datasets[key]) for key in keys]
+        admitted = [_exact_comparison_grids(datasets[key], session=session) for key in keys]
         try:
             _require_one_artifact_grid(
                 tuple(member for members, _grids in admitted for member in members),
@@ -992,14 +1011,14 @@ def validate_pooled_grids(datasets: Mapping[str, pd.DataFrame], pools: Iterable[
             raise ComparisonCompatibilityError(msg) from error
 
 
-def numeric_metadata_columns(frame: pd.DataFrame) -> tuple[str, ...]:
+def numeric_metadata_columns(frame: SteadyTable) -> tuple[str, ...]:
     """
     Return source-metadata columns eligible for sensitivity controls.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Evaluation frame after metadata flattening and contract attrs attachment.
+    frame : SteadyTable
+        Evaluation table after metadata flattening.
 
     Returns
     -------
@@ -1016,7 +1035,7 @@ def numeric_metadata_columns(frame: pd.DataFrame) -> tuple[str, ...]:
     """
     reserved = set(_BASE_ARTIFACT_COLUMNS)
     reserved.discard("meta")
-    fields = tuple(frame.attrs.get("output_fields", ()))
+    fields = frame.metadata.output_fields
     reserved.update(
         {
             "physical_rmse_speed_magnitude",
@@ -1026,14 +1045,14 @@ def numeric_metadata_columns(frame: pd.DataFrame) -> tuple[str, ...]:
             *(column for field in fields for column in contracts.case_statistic_columns(field)),
         }
     )
-    provenance = frame.attrs.get("artifact_provenance")
-    if isinstance(provenance, Mapping):
+    provenance = frame.metadata.artifact_provenance
+    if provenance is not None:
         reserved.update(_declared_group_metric_columns(provenance))
     columns: list[str] = []
-    for column in frame.columns:
+    for column in frame.rows.columns:
         if column in reserved:
             continue
-        source = frame[column]
+        source = frame.rows[column]
         if not isinstance(source, pd.Series):
             msg = "Numeric metadata discovery requires unique scalar-valued columns."
             raise TypeError(msg)

@@ -14,8 +14,24 @@ This module does NOT:
   - Decide which settings appear in a name. Naming owners in their domains do
 """
 
+import decimal
 import math
 import re
+
+# Magnitudes below the floor or from the ceiling on read in exponent form, so a learning rate or a large weight keeps its digits short.
+_POSITIONAL_FLOOR = 0.01
+_POSITIONAL_CEILING = 1000
+
+
+def _exponent_text(text: str) -> str:
+    """Rewrite a shortest-digit number text as ``<mantissa>e<exponent>`` without zero padding or ``+``."""
+    # Construction and as_tuple() are exact, whereas Decimal arithmetic such as normalize() rounds under the caller's context.
+    parts = decimal.Decimal(text).as_tuple()
+    digits = "".join(map(str, parts.digits))
+    exponent = int(parts.exponent) + len(digits) - 1
+    significant = digits.rstrip("0")
+    mantissa = significant[0] + (f".{significant[1:]}" if len(significant) > 1 else "")
+    return f"{'-' if parts.sign else ''}{mantissa}e{exponent}"
 
 
 def number_token(value: object, *, precision: int | None = None) -> str:
@@ -32,7 +48,12 @@ def number_token(value: object, *, precision: int | None = None) -> str:
     -------
     str
         Token without trailing zeros where ``.`` becomes ``p`` and ``-`` becomes
-        ``minus``, for example ``0.495`` -> ``0p495``.
+        ``minus``, for example ``0.495`` -> ``0p495``. Without ``precision`` a
+        nonzero magnitude below 0.01 or of 1000 or more, or a value whose ``str`` is in
+        exponent form, reads as the shortest mantissa, ``e`` or ``em`` for a negative
+        exponent, and the exponent: ``3.88e-4`` -> ``3p88em4``, ``0.001`` -> ``1em3``,
+        ``1000`` -> ``1e3``, ``2500.0`` -> ``2p5e3``, ``-1e4`` -> ``minus1e4``; 0.01 to below
+        1000 stays positional (``999`` -> ``999``).
 
     Raises
     ------
@@ -44,9 +65,11 @@ def number_token(value: object, *, precision: int | None = None) -> str:
         message = f"Name numbers must be finite numbers, got {value!r}."
         raise ValueError(message)
     text = format(value, f".{precision}f") if precision is not None else str(value)
-    if "." in text:
+    if precision is None and ("e" in text or 0 < abs(value) < _POSITIONAL_FLOOR or abs(value) >= _POSITIONAL_CEILING):
+        text = _exponent_text(text)
+    elif "." in text:
         text = text.rstrip("0").rstrip(".")
-    return text.replace(".", "p").replace("-", "minus")
+    return text.replace(".", "p").replace("e-", "em").replace("-", "minus")
 
 
 def text_token(value: object) -> str:

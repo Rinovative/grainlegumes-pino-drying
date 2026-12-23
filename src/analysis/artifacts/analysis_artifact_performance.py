@@ -37,7 +37,13 @@ _KIBIBYTE: Final = 1024
 _GIBIBYTE: Final = 1024**3
 _MINIMUM_ETA_CASES: Final = 2
 _HEARTBEAT_SECONDS: Final = 60.0
-_SPLIT_LABELS: Final = {"id": "ID test set", "eval": "ID test set", "material_ood": "material-OOD set", "parameter_ood": "parameter-OOD set"}
+_SPLIT_LABELS: Final = {
+    "id": "ID test set",
+    "eval": "ID test set",
+    "material_ood": "material-OOD set",
+    "parameter_ood": "parameter-OOD set",
+    "validation": "validation set",
+}
 _PHASES: Final = frozenset(
     {
         "preflight",

@@ -44,6 +44,11 @@ POROSITY_GENERATOR_PARAMETERS: Final = (
     "porosity.smooth_len_rel",
     "porosity.texture_amp",
 )
+# The two fine lengths of a texture share their first factor; sampling draws the second one conditionally on the first one.
+FINE_LENGTH_PAIRS: Final = (
+    ("bed.structure.fine_len_x_rel", "bed.structure.fine_len_y_rel"),
+    ("initial_moisture.structure.fine_len_x_rel", "initial_moisture.structure.fine_len_y_rel"),
+)
 INITIAL_MOISTURE_LEVEL_PARAMETERS: Final = (
     "initial_moisture.mean_db",
     "initial_moisture.amplitude_db",
@@ -517,17 +522,10 @@ def _validate_density_record(
         if values["rho_bu_dry_ref"] <= 0 or not 0 < values["eps_bed_ref"] < 1:
             message = f"{item_label} has invalid density-calibration values."
             raise ValueError(message)
-        if lower <= values["rho_bu_dry_ref"] <= upper:
-            message = f"{item_label}.rho_bu_dry_ref must be disjoint from natural support."
-            raise ValueError(message)
-        expected_loose = index == 0
-        directional = (
-            values["rho_bu_dry_ref"] < lower and values["eps_bed_ref"] > float(packing_support["upper"])
-            if expected_loose
-            else values["rho_bu_dry_ref"] > upper and values["eps_bed_ref"] < float(packing_support["lower"])
-        )
-        if not directional:
-            message = f"{item_label} does not retain its required density/porosity OOD direction."
+        # A record is OOD in its porosity; the density follows from it and may stay inside its own support.
+        loose = index == 0
+        if not (values["eps_bed_ref"] > packing_support["upper"] if loose else values["eps_bed_ref"] < packing_support["lower"]):
+            message = f"{item_label}.eps_bed_ref must lie {'above' if loose else 'below'} the material packing support."
             raise ValueError(message)
         inferred_particle = values["rho_bu_dry_ref"] / (1.0 - values["eps_bed_ref"])
         if not math.isclose(inferred_particle, particle, rel_tol=0.0, abs_tol=2e-5):
@@ -814,6 +812,11 @@ def validate_vp2_registry(registry: Mapping[str, Mapping[str, Any]]) -> str:
     ):
         message = "schedule.component_weights must use the supported ordered smooth/event/trend truncated-Dirichlet protocol."
         raise ValueError(message)
+    for pair in FINE_LENGTH_PAIRS:
+        fine_x, fine_y = (registry.get(name, {}).get("factors") for name in pair)
+        if not fine_x or not fine_y or fine_x[0] != fine_y[0]:
+            message = f"{list(pair)} must declare factors with one common first factor."
+            raise ValueError(message)
     oswin = registry["oswin"]
     if oswin["kind"] != "parameter_set" or tuple(oswin["components"]) != ("A_osw", "B_osw", "C_osw"):
         message = "oswin must be one complete A_osw/B_osw/C_osw parameter set."

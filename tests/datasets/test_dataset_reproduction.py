@@ -5,6 +5,8 @@ Responsibilities:
   - Check that a live capture holds its snapshot's prune lock from the capture through the builder's publication, frees it
     after its scope on success, reuse or error, and fails closed on a changed source
   - Check package identity boundaries, producer evidence and atomic single-folder publication
+  - Check that a Dataset's fixed physical values are the one complete mapping of every batch of the Source plans its manifest bound,
+    admitted only where every batch records the evaporation law of the drying equations
 
 Design principles:
   - Tiny controlled Git responses retain real filesystem, patch and hash checks
@@ -21,6 +23,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import runpy
 import shlex
 import shutil
@@ -36,6 +39,7 @@ import pytest
 import torch
 from support.synthetic_task import build_synthetic_selection_provenance
 
+from src import common
 from src.datasets import dataset_packages as facade
 from src.datasets import packages as package_facade
 from src.datasets.contracts import dataset_contracts_identity as identity
@@ -45,6 +49,7 @@ from src.datasets.packages import dataset_packages_manifest as manifests
 from src.datasets.packages import dataset_packages_planning as planning
 from src.datasets.packages import dataset_packages_reproduction as reproduction
 from src.datasets.packages import dataset_packages_selection as selection
+from src.domain.physics import domain_physics_transient_drying as drying
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -321,7 +326,7 @@ def test_identical_content_cannot_be_published_under_a_second_name(tmp_path: Pat
     first_id, first_dir, _reused = _publish_fixture(tmp_path, provenance, builds)
     renamed = {**provenance, "dataset_name": f"{first_id}__rev-copy"}
 
-    with pytest.raises(FileExistsError, match=rf"Identical Dataset content already exists as steady_flow/{first_id}; use that name"):
+    with pytest.raises(FileExistsError, match=rf"steady_flow/{first_id}"):
         _publish_fixture(tmp_path, renamed, builds)
 
     assert builds == [first_id]  # refused before the payload was built
@@ -331,7 +336,7 @@ def test_identical_content_cannot_be_published_under_a_second_name(tmp_path: Pat
     shutil.rmtree(first_dir)  # The registry entry is stale now and is replaced by the next publication.
     second_id, second_dir, reused = _publish_fixture(tmp_path, renamed, builds)
     assert (second_id, second_dir.name, reused) == (f"{first_id}__rev-copy", f"{first_id}__rev-copy", False)
-    with pytest.raises(FileExistsError, match=rf"already exists as steady_flow/{second_id}"):
+    with pytest.raises(FileExistsError, match=rf"steady_flow/{second_id}"):
         _publish_fixture(tmp_path, provenance, builds)
 
 
@@ -343,7 +348,7 @@ def test_occupied_name_with_different_content_points_to_a_revision(tmp_path: Pat
     changed["grid"]["shape"] = [*changed["grid"]["shape"][:-1], changed["grid"]["shape"][-1] + 1]
     before = (first_dir / "dataset_manifest.json").read_bytes()
 
-    with pytest.raises(FileExistsError, match=r"already binds different immutable content; pass --revision <label>"):
+    with pytest.raises(FileExistsError, match=r"different immutable content"):
         _publish_fixture(tmp_path, changed)
 
     assert (first_dir / "dataset_manifest.json").read_bytes() == before
@@ -358,6 +363,12 @@ def test_producer_evidence_rejects_escape() -> None:
     value["source_snapshot"]["relative_path"] = "../elsewhere/snapshot.json"
     with pytest.raises(ValueError, match="unsafe"):
         reproduction.validate_producer_evidence(value)
+
+
+def _field(readable: str, label: str) -> str:
+    """Return the value of the one line of a readable inspection that is labelled ``label``."""
+    (value,) = [line.strip().removeprefix(f"{label}:").strip() for line in readable.splitlines() if line.strip().startswith(f"{label}:")]
+    return value
 
 
 def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
@@ -408,25 +419,25 @@ def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
     assert report["cases"][0]["hdf5"]["hash_verified_in_this_inspection"] is False
     assert report["producer"]["source_recovery"]["manifest_verified"] is True
     readable = facade.format_dataset_inspection(report)
-    assert "Dataset: fixture" in readable
-    assert "Selection: design_order; counts lentil=1" in readable
-    assert "Sources, in Dataset order:" in readable
     assert source["source_name"] in readable
-    assert "Generation root/candidate seeds:" in readable
-    assert "Inputs:" in readable
-    assert "Outputs:" in readable
-    assert "Grid shape:" in readable
+    assert report["grid"]["axes_sha256"] in readable
     assert report["source_outcomes"] == manifest["source_outcomes"]
-    assert "original candidates failed 0/1 (0.0%)" in readable
-    assert "Current interpreter admission:" in readable
-    assert "Base Git commit unavailable" in readable
-    assert "scalars: unavailable" in readable
-    assert "python -m src.datasets.dataset_packages inspect steady_flow fixture --storage-root" in readable
-    assert "--json" in readable
     assert report["relevant_compatibility"]["current_interpreter_admission"] in readable
     assert report["regeneration"]["restore_command"] in readable
     assert report["regeneration"]["dataset_rebuild_command"] in readable
-    assert "do not prove scientific equivalence" in readable
+    # The complete evidence is this Dataset's inspect command with --json under the storage root derived from its manifest.
+    complete = shlex.split(_field(readable, "Complete evidence"))
+    assert complete == [
+        "python",
+        "-m",
+        "src.datasets.dataset_packages",
+        "inspect",
+        "steady_flow",
+        "fixture",
+        "--storage-root",
+        str(storage.resolve()),
+        "--json",
+    ]
 
     transient_report = copy.deepcopy(report)
     transient_report["channel_contract"] = {
@@ -434,7 +445,7 @@ def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
         "static": [{"name": "x", "unit": "m"}],
         "boundary": [{"name": "T_in", "unit": "K"}],
         "scalars": [{"name": "k", "unit": "W/(m*K)"}],
-        "next_state": [{"name": "T", "unit": "K"}],
+        "next_state": [{"name": "T_next", "unit": "K"}],  # a sentinel distinct from the state, so neither line can stand in for the other
         "time": {"fields": [{"name": "dt", "unit": "h"}]},
         "storage": "absolute_physical_states",
         "tensor_dtype": "float32",
@@ -449,36 +460,41 @@ def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
         "execution_choices_not_recorded": ["requested_cores"],
     }
     transient_readable = facade.format_dataset_inspection(transient_report)
-    assert "State: T (K)" in transient_readable
-    assert "Static: x (m)" in transient_readable
-    assert "Boundary: T_in (K)" in transient_readable
-    assert "Scalars: k (W/(m*K))" in transient_readable
-    assert "Next state: T (K)" in transient_readable
-    assert "Solver environment: unavailable in inspection evidence" in transient_readable
-    assert "Generation code snapshot: unavailable in inspection evidence" in transient_readable
-    assert "Recorded Generation command: not recorded" in transient_readable
-    assert "Scientific Generation command: ./scripts/generation run campaign.yaml" in transient_readable
-    assert "Run through the recorded Slurm boundary." in transient_readable
-    assert "Execution choices not recorded: requested_cores" in transient_readable
-    assert "Missing or changed retained files: none listed" in transient_readable
+    # Every channel group, Generation command and absent piece of evidence is stated on its own line.
+    assert {label: _field(transient_readable, label) for label in ("State", "Static", "Boundary", "Scalars", "Next state")} == {
+        "State": "T (K)",
+        "Static": "x (m)",
+        "Boundary": "T_in (K)",
+        "Scalars": "k (W/(m*K))",
+        "Next state": "T_next (K)",
+    }
+    assert "unavailable" in _field(transient_readable, "Solver environment")
+    assert "unavailable" in _field(transient_readable, "Generation code snapshot")
+    assert "not recorded" in _field(transient_readable, "Recorded Generation command")
+    assert shlex.split(_field(transient_readable, "Scientific Generation command")) == ["./scripts/generation", "run", "campaign.yaml"]
+    assert "recorded Slurm boundary" in _field(transient_readable, "Generation execution boundary")
+    assert _field(transient_readable, "Execution choices not recorded") == "requested_cores"
     solver_report = copy.deepcopy(transient_report)
     solver_report["cases"][0]["solver_environment"] = {
         "python_version": "3.12.14",
         "loaded_modules": "COMSOL/6.3",
         "executable_path": "/usr/bin/python",
         "hostname": "node-1",
-        "allocated_node": "node-1",
+        "allocated_node": "node-2",  # distinct from the host, so neither field can stand in for the other
         "scheduler_job_id": "12345",
         "requested_cores": 8,
     }
     solver_readable = facade.format_dataset_inspection(solver_report)
-    assert "Python 3.12.14" in solver_readable
-    assert "modules COMSOL/6.3" in solver_readable
-    assert "executable /usr/bin/python" in solver_readable
-    assert "host node-1" in solver_readable
-    assert "allocated node node-1" in solver_readable
-    assert "scheduler job 12345" in solver_readable
-    assert "requested cores 8" in solver_readable
+    solver = dict(item.rsplit(" ", 1) for item in _field(solver_readable, "Solver environment").split("; "))
+    assert solver == {
+        "Python": "3.12.14",
+        "modules": "COMSOL/6.3",
+        "executable": "/usr/bin/python",
+        "host": "node-1",
+        "allocated node": "node-2",
+        "scheduler job": "12345",
+        "requested cores": "8",
+    }
     assert report["cases"][0]["effective_parameters"]["sampled_values"]["temperature"] == 300
 
     planned_report = copy.deepcopy(report)
@@ -492,13 +508,14 @@ def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
         "smoke",
     ]
     planned_readable = facade.format_dataset_inspection(planned_report)
-    hint = next(line for line in planned_readable.splitlines() if line.startswith("Re-run Dataset plan"))
-    # The plan runs from the login node: the hint says so and its command pastes from repo/ without the recorded absolute interpreter.
-    assert "login node" in hint
-    assert "Slurm allocation" not in hint
-    assert hint.endswith(": ../runtime/venvs/native/bin/python -m src.datasets.dataset_packages run configs/02_datasets/plan.yaml --revision smoke")
-    assert "/recorded/" not in hint
-    assert "Re-run Dataset plan" not in readable
+    hint = next(line for line in planned_readable.splitlines() if "--revision smoke" in line)
+    # The plan runs from the login node, never inside an allocation; its command pastes from repo/ with the documented native
+    # interpreter in place of the recorded absolute one and keeps every other argument.
+    guidance, _, command = hint.partition(": ")
+    assert "login node" in guidance
+    assert "Slurm allocation" not in guidance
+    assert shlex.split(command) == ["../runtime/venvs/native/bin/python", *planned_report["plan_invocation"][1:]]
+    assert "configs/02_datasets/plan.yaml" not in readable
 
     monkeypatch.setattr(facade, "inspect_dataset_package", lambda *_args, **_kwargs: report)
     monkeypatch.setattr(sys, "argv", ["dataset-packages", "inspect", "steady_flow", "fixture"])
@@ -512,9 +529,12 @@ def test_inspection_exposes_parameters_and_recovery_without_tensor_loading(
     monkeypatch.setattr(sys, "argv", ["dataset-packages", "inspect", "steady_flow", "fixture"])
     assert facade.main() == 0
     missing = capsys.readouterr().out
-    assert "manifest verified not checked" in missing
-    assert "full modes recoverable unknown" in missing
-    assert "Missing or changed retained files: unknown (inventory not checked)" in missing
+    # Without the snapshot every recovery status stays unchecked on its own field, and the retained-file inventory reads
+    # as unchecked, not as the checked empty list of the available snapshot.
+    statuses = dict(re.findall(r"(manifest verified|tracked diff verified|full modes recoverable) ([^;\n]+)", missing))
+    assert statuses == {"manifest verified": "not checked", "tracked diff verified": "not checked", "full modes recoverable": "unknown"}
+    assert _field(readable, "Missing or changed retained files") == "none listed"
+    assert "not checked" in _field(missing, "Missing or changed retained files")
     assert report["campaigns"][source["source_name"]]["plan_available"] is False
 
 
@@ -890,3 +910,70 @@ def test_declared_evaluation_assignments_are_metadata_only_and_ordered(monkeypat
         manifests.declared_evaluation_assignments("steady_flow", "train", ("external-b", "external-b"))
     with pytest.raises(ValueError, match="must be unique"):
         manifests.declared_evaluation_assignments("steady_flow", "train", ("train",))
+
+
+def test_dataset_fixed_values_come_from_the_source_plans_its_manifest_bound(transient_package: dict[str, Any]) -> None:
+    """The reader returns the batches' common fixed values; a consistently rewritten plan no longer matches its bound digest."""
+    root, dataset_id = transient_package["root"], transient_package["train_dataset"]
+    plan_path = common.paths.resolve_generation_campaign_plan_path(transient_package["source_root"])
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    recorded = plan["batches"][0]["scientific_values"]["scientific_fixed_values"]
+    assert reproduction.dataset_scientific_fixed_values("transient_drying", dataset_id, storage_root=root) == recorded
+    for batch in plan["batches"]:
+        batch["scientific_values"]["scientific_fixed_values"] = {**recorded, "h_fg": 1.0}
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the plan its Dataset manifest bound"):
+        reproduction.dataset_scientific_fixed_values("transient_drying", dataset_id, storage_root=root)
+    plan_path.unlink()
+    with pytest.raises(FileNotFoundError, match="has no campaign plan"):
+        reproduction.dataset_scientific_fixed_values("transient_drying", dataset_id, storage_root=root)
+
+
+def test_every_bound_source_records_batches_with_one_complete_mapping(transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Source contributes batches and every batch the same mapping with each value the equations need and their law, or the reader refuses."""
+    root, dataset_id = transient_package["root"], transient_package["train_dataset"]
+    manifest = manifests.load_package_manifest_evidence("transient_drying", dataset_id, storage_root=root)
+    template = manifest["source_case_identities"][0]
+    located = Path(template["source"]["case_hdf5_relative"]).parts
+    plan = json.loads(common.paths.resolve_generation_campaign_plan_path(transient_package["source_root"]).read_text(encoding="utf-8"))
+    recorded = plan["batches"][0]["scientific_values"]["scientific_fixed_values"]
+
+    def batches(*mappings: dict[str, Any], m_evap: object = drying.EVAPORATION_FORMULA) -> list[dict[str, Any]]:
+        """Return one plan batch per mapping, each recording the evaporation law ``m_evap`` (omitted when ``m_evap`` is ``...``)."""
+        batch = plan["batches"][0]
+        values = batch["scientific_values"]
+        formulas = {key: value for key, value in values["physical_formulas"].items() if key != "m_evap"}
+        if m_evap is not ...:
+            formulas["m_evap"] = m_evap
+        return [{**batch, "scientific_values": {**values, "scientific_fixed_values": mapping, "physical_formulas": formulas}} for mapping in mappings]
+
+    def read(*sources: list[dict[str, Any]]) -> dict[str, Any]:
+        """Read a Dataset whose manifest binds one Source campaign per batch list, each plan by its digest as at publication."""
+        entries = []
+        for index, source_batches in enumerate(sources):
+            campaign = f"bound-source-{index}"
+            plan_path = common.paths.resolve_generation_campaign_plan_path(
+                common.paths.resolve_generation_campaign_directory("transient_drying", campaign, storage_root=root)
+            )
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text(json.dumps({**plan, "batches": source_batches}), encoding="utf-8")
+            relative = Path(*located[:2], campaign, *located[3:]).as_posix()
+            source = {**template["source"], "case_hdf5_relative": relative, "source_plan_sha256": common.serialization.file_sha256(plan_path)}
+            entries.append({**template, "source": source})
+        monkeypatch.setattr(manifests, "load_package_manifest_evidence", lambda *_args, **_kwargs: {**manifest, "source_case_identities": entries})
+        return reproduction.dataset_scientific_fixed_values("transient_drying", dataset_id, storage_root=root)
+
+    assert read(batches(recorded), batches(recorded, recorded)) == recorded
+    incomplete = {key: value for key, value in recorded.items() if key != "h_fg"}
+    for sources, refusal in (
+        ((batches(recorded), batches()), "records no batches"),
+        ((batches(incomplete), batches(incomplete)), "complete valid drying fixed values"),
+        ((batches(recorded), batches(recorded, {**recorded, "h_fg": 1.0})), "one common scientific_fixed_values"),
+        # A one-way, missing or malformed law is refused in any batch, also behind a valid first batch of the same campaign:
+        # the equations evaluate two-way sorption only.
+        ((batches(recorded), batches(recorded) + batches(recorded, m_evap="f_surf*r_surf*max(w_surf-w_eq,0)")), "records the evaporation law"),
+        ((batches(recorded), batches(recorded) + batches(recorded, m_evap=...)), "records the evaporation law None"),
+        ((batches(recorded), batches(recorded) + batches(recorded, m_evap=1.0)), "records the evaporation law 1.0"),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            read(*sources)

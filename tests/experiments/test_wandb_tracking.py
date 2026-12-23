@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Check disabled/offline/online lifecycle, resume identity, redaction, and history
-  - Check project, group, job type, name, tags, summary datasets and logged key set of steady, transient and Optuna sessions
-  - Check that the terminal summary reports the run's committed training work
+  - Check project, group, job type, name, tags and logged key set of steady, transient and Optuna sessions
+  - Check that the terminal values, the committed training work included, reach the run config and no run summary
   - Check the silent SDK and where its local state lives, including the failed-finish preservation
 
 Design principles:
@@ -25,7 +25,6 @@ from support import configs, optuna_trials
 from support.synthetic_task import synthetic_split_payload
 
 from src import experiments
-from src.experiments import experiments_wandb_schema as schema
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,9 +35,24 @@ _GIB_BYTES = 1024**3
 _PROJECTED_GIB = 2.0
 
 
+class _FakeConfig(dict[str, Any]):
+    """The SDK's config: a changed entry needs ``allow_val_change`` and is replaced as a whole."""
+
+    fail_update = False
+
+    def update(self, values: Mapping[str, Any], *, allow_val_change: bool = False) -> None:  # type: ignore[override]
+        if self.fail_update:
+            msg = "synthetic config failure"
+            raise OSError(msg)
+        assert allow_val_change or not self.keys() & values.keys()
+        super().update(values)
+
+
 class _FakeRun:
+    """The SDK run without ``summary``: W&B draws a panel for every summary value, so the tracker writes none."""
+
     def __init__(self, *, tags: tuple[str, ...] = ()) -> None:
-        self.summary: dict[str, Any] = {}
+        self.config = _FakeConfig()
         self.tags = tags
         self.metric_definitions: list[tuple[str, dict[str, Any]]] = []
         self.logs: list[tuple[dict[str, Any], int]] = []
@@ -287,10 +301,10 @@ def test_resume_dedupes_training_by_step_and_validation_by_point(
     run = fake.runs[1]
 
     resumed.log_event(5, {**event, "validation/point": 2.0})  # a replayed point at a new step keeps only its training keys
-    assert run.logs[-1][0] == {"global_step": 5, "supervised_transitions": 2.0, "Overview/train-loss_total": 1.0}
+    assert run.logs[-1][0] == {"global_step": 5, "supervised_transitions": 2.0, "Training/11-loss-total": 1.0}
     assert "last_logged_point" not in state
     resumed.log_event(6, {**event, "validation/point": 3.0})  # a new point sends everything, persisted before the log
-    assert set(run.logs[-1][0]) == {"global_step", "supervised_transitions", "Overview/train-loss_total", "Overview/objective-id_validation"}
+    assert set(run.logs[-1][0]) == {"global_step", "supervised_transitions", "Training/11-loss-total", "Validation/11-objective"}
     assert run.events == ["log", "persist-point", "log"]
     assert (state["last_logged_step"], state["last_logged_point"]) == (6, 3)
     with pytest.raises(tracking.TrackingError, match="cannot rewrite"):
@@ -320,7 +334,7 @@ def test_resume_sends_a_new_point_below_the_restored_step_without_training_keys(
 
     resumed.log_event(5, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0})  # at or below the restored step: nothing
     resumed.log_event(6, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0, objective: 0.5, "validation/point": 3.0})
-    assert fake.runs[1].logs == [({"global_step": 6, "supervised_transitions": 2.0, "Overview/objective-id_validation": 0.5}, 6)]
+    assert fake.runs[1].logs == [({"global_step": 6, "supervised_transitions": 2.0, "Validation/11-objective": 0.5}, 6)]
     assert state["last_logged_point"] == 3
     assert "last_logged_step" not in state
 
@@ -514,7 +528,7 @@ def test_transient_tracking_definitions_and_semantic_payload_use_existing_keys()
     """Keep transient observer keys fixed while preserving local evidence ownership."""
     config = _current_transient_config(mode="disabled")
     config["evaluation"]["metrics"] = [
-        {"id": "normalized_drying_group_macro_rmse", "kind": "drying_group_macro_rmse", "fields": ["T", "phi", "w_surf", "w_int"]},
+        {"id": "normalized_drying_group_macro_rmse", "kind": "group_macro_rmse", "fields": ["T", "phi", "w_surf", "w_int"]},
         {"id": "physical_mae_T", "kind": "mae", "fields": ["T"]},
     ]
     config["evaluation"]["objective"] = {"id": "normalized_drying_group_macro_rmse", "direction": "minimize"}
@@ -547,8 +561,7 @@ def test_transient_tracking_definitions_and_semantic_payload_use_existing_keys()
         task_id="transient_drying",
     )
     destinations = {definition.wandb_key for definition in definitions}
-    expected = {"Loss/data-w_int", "Overview/objective-id_validation", "Fields/id_validation-temperature"}
-    assert expected | {"Moisture/id_validation-w_gr_physical"} <= destinations
+    assert {"Validation/11-objective", "Validation/13-normalized-temperature", "Validation/26-physical-w_gr"} <= destinations
     assert len(destinations) == len(definitions)
 
 
@@ -620,10 +633,6 @@ def test_current_transient_session_projects_curated_history_and_config_group(
     assert initialization["id"] != initialization["name"]
     assert initialization["resume"] == "never"
     assert config["data"]["train_dataset"] not in initialization["group"]
-    assert fake.runs[0].summary == {
-        "data/train_dataset": config["data"]["train_dataset"],
-        "data/ood_datasets": config["data"]["material_ood_datasets"],
-    }
     assert configured_identity["train_dataset"] == config["data"]["train_dataset"]
     assert configured_identity["material_ood_datasets"] == config["data"]["material_ood_datasets"]
     metrics = {definition.source_key: 1.0 for definition in definitions}
@@ -637,9 +646,7 @@ def test_current_transient_session_projects_curated_history_and_config_group(
     payload, step = fake.runs[0].logs[-1]
     assert step == 1
     assert set(payload) == {"global_step", "supervised_transitions", *destinations}
-    assert payload["Performance/memory-cuda_peak_gib"] == _PROJECTED_GIB
-    # Training evaluates no OOD part, so each comparison section keeps its validation page alone.
-    assert payload["Fields/id_validation-temperature"] == 1.0
+    assert payload["Training/25-cuda_peak_gib"] == _PROJECTED_GIB
     assert not any("ood" in key or "material" in key or "parameter" in key for key in payload)
     assert list(payload) == [
         "global_step",
@@ -692,39 +699,25 @@ def test_steady_session_is_grouped_by_config_and_logs_the_curated_history(
     assert initialization["project"] == experiments.config.defaults.WANDB_TASK_PROJECTS["steady_flow"]
     assert initialization["group"] == f"{layout['family']}/{layout['config_name']}"
     assert (initialization["job_type"], initialization["name"], initialization["tags"]) == ("train", config["run"]["name"], ["pi-fno"])
-    assert fake.runs[0].summary == {"data/train_dataset": "synthetic_train", "data/ood_datasets": ["synthetic_ood"]}
 
     session.log_event(1, _steady_loop_telemetry(config))
 
     payload, _step = fake.runs[0].logs[-1]
     keys = set(payload) - {"global_step", "supervised_transitions"}
-    assert {key.partition("/")[0] for key in keys} == {"Overview", "Training", "Loss", "Residuals", "Fields", "Physical", "Norms", "Performance"}
-    assert {key for key in keys if key.startswith(("Fields/", "Physical/", "Norms/"))} == {
-        f"{section}/id_validation-{name}"
-        for section, names in (("Fields", ("p", "u", "v", "velocity")), ("Physical", "puv"), ("Norms", ("relative_l2", "relative_h1")))
-        for name in names
-    }
-    terms = ("momentum", "continuity", "boundary")
-    assert {key for key in keys if key.startswith(("Overview/", "Training/", "Loss/", "Residuals/", "Performance/"))} == {
-        *(f"Overview/{name}" for name in ("objective-id_validation", "train-loss_total")),
-        *(f"Training/{name}" for name in ("budget-progress", "learning_rate", "optimisation_seconds", "optimizer_steps")),
-        *(f"Training/weight-{term}" for term in terms),
-        *(f"Loss/data-{part}" for part in ("p", "total", "u", "v", "velocity")),
-        *(f"Loss/physics-{term}" for term in terms),
-        *(f"Residuals/val-{term}" for term in terms),
-        *(f"Performance/{name}" for name in ("duration-event", "duration-train", "rate-units_per_second")),
-    }
+    silent = {"Training/24-validation_seconds", "Training/26-remaining_seconds"}  # this event carries no such telemetry
+    assert keys == {definition.wandb_key for definition in session.history_metric_definitions} - silent
+    assert {key.partition("/")[0] for key in keys} == {"Validation", "Training", "Physics"}
     # The local summary carries the counts in every terminal state, a pruned or failed run included.
     work = {"optimizer_steps": 3, "gradient_predictions": 6}
     session.finish(status="pruned", result=None, local_summary={"training_work": work})
-    assert fake.runs[0].summary["training_work"] == work
+    assert fake.runs[0].config["result"]["training_work"] == work
 
 
-def test_terminal_summary_copies_only_the_selected_metrics_the_history_projects(
+def test_terminal_values_copy_only_the_selected_metrics_the_history_projects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep the objective and the projected series in the W&B summary; summary.json keeps the complete selected metrics locally."""
+    """Keep the objective and the projected series in the W&B config; summary.json keeps the complete selected metrics locally."""
     fake = _FakeWandb()
     _patch_wandb(monkeypatch, fake)
     config = _resolved_config(physics_enabled=True)
@@ -733,55 +726,48 @@ def test_terminal_summary_copies_only_the_selected_metrics_the_history_projects(
     selected = {
         objective: 0.1,
         "selected/id/normalized_rmse_p": 0.2,
-        "selected/id/physical_velocity_vector_rmse": 0.3,
+        "selected/id/physical_relative_l2_u": 0.3,
         "selected/physics/flux_balance_mse": 0.4,
     }
 
     session.finish(status="completed", result={"selected_metrics": selected})
 
-    copied = {key: value for key, value in fake.runs[0].summary.items() if key.startswith("selected/")}
-    assert copied == {key: value for key, value in selected.items() if key != "selected/id/physical_velocity_vector_rmse"}
+    copied = {key: value for key, value in fake.runs[0].config["result"].items() if key.startswith("selected/")}
+    assert copied == {key: value for key, value in selected.items() if key != "selected/id/physical_relative_l2_u"}
 
 
-def test_every_summary_only_key_is_declared_hidden_before_it_is_written(
+def test_a_resumed_run_replaces_the_terminal_values_of_its_earlier_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End values reach W&B only through hidden metrics, so they make no panel and no section; history series stay visible."""
+    """Write the terminal values as one config entry, so an error of an earlier attempt does not outlive its resume."""
     fake = _FakeWandb()
     _patch_wandb(monkeypatch, fake)
-    config = _trial_config(tmp_path, trial_number=1, epochs=2)
-    semantic = {
-        "task": {"id": "steady_flow", "contract_digest": "a"},
-        "provenance": {"config_digest": "b"},
-        "model": {"variant": "fno", "parameter_counts": {"total": 3, "trainable": 2}},
-        "data": {"split": {"artifact_sha256": "c"}, "normalization": {"artifact_sha256": "d"}},
-        "tuning": {"study_name": "s", "trial_number": 1, "sampled_parameters": {"lr": 0.1}},
-    }
-    session = tracking.initialize_wandb(config, run_dir=tmp_path, semantic_config=semantic)
-    run = fake.runs[0]
-    hidden = [name for name, options in run.metric_definitions if options.get("hidden") and name not in {"global_step", "supervised_transitions"}]
-    assert hidden == list(schema.SUMMARY_ONLY_KEYS)
+    config = _resolved_config()
+    first = tracking.initialize_wandb(config, run_dir=tmp_path)
+    first.finish(status="interrupted", error=RuntimeError("synthetic"))
+    resumed = tracking.initialize_wandb(config, run_dir=tmp_path, resume=True, persisted_run_id=first.run_id)
+    assert fake.runs[0].config["result"]["run/error_class"] == "RuntimeError"
+    fake.runs[1].config.update(fake.runs[0].config)  # W&B restores the config of the run it resumes
 
-    objective = config["evaluation"]["objective"]["id"]
-    result = {
-        "completed_epoch": 2,
-        "global_step": 8,
-        "selected_epoch": 1,
-        "terminal_epoch": 2,
-        "selected_metrics": {f"selected/id/{objective}": 0.1},
-        "terminal_metrics": {"train/loss_total": 0.2},
-        "training_outcome": {"status": "completed"},
-    }
-    local = {"training_work": {"optimizer_steps": 3}, "elapsed_seconds": 4.0, "best_checkpoint_sha256": "e" * 64}
-    session.finish(status="completed", result=result, local_summary={**local, "runtime_sessions": [{"tracking": {"session_kind": "resume"}}]})
+    resumed.finish(status="completed", result={"training_outcome": {"status": "completed"}})
 
-    def covered(key: str) -> bool:
-        return any(key.startswith(name[:-1]) if name.endswith("*") else key == name for name in hidden)
+    terminal = fake.runs[1].config["result"]
+    assert (terminal["run/status"], terminal["run/outcome"]) == ("completed", "completed")
+    assert "run/error_class" not in terminal
 
-    assert run.summary["run/outcome"] == "completed"
-    assert {key for key in run.summary if not covered(key)} == set()
-    assert not covered("Optuna/best_objective")
+
+def test_a_failed_config_update_still_closes_the_sdk_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Close the SDK run before the tracking error, because the next Optuna trial of the process would get an open one back."""
+    fake = _FakeWandb()
+    _patch_wandb(monkeypatch, fake)
+    session = tracking.initialize_wandb(_resolved_config(), run_dir=tmp_path)
+    fake.runs[0].config.fail_update = True
+
+    with pytest.raises(tracking.TrackingIOError, match="synthetic config failure"):
+        session.finish(status="completed")
+
+    assert fake.runs[0].exit_codes == [0]
 
 
 class _TrialStub:
@@ -854,19 +840,20 @@ def test_optuna_trials_group_by_study_directory_and_log_the_report_and_best_valu
         1, {"id/normalized_group_macro_rmse": 0.5, "optuna/best_objective": 0.4, "validation/point": 1.0, "budget/supervised_transitions": 2.0}
     )
     payload, _step = fake.runs[0].logs[-1]
-    assert payload["Overview/objective-id_validation"] == 0.5
+    assert payload["Validation/11-objective"] == 0.5
     assert payload["Optuna/best_objective"] == 0.4
     summaries = {name: options["summary"] for name, options in fake.runs[0].metric_definitions if "summary" in options}
     assert summaries["Optuna/best_objective"] is None  # SDK default: the summary keeps the history's last value
-    assert summaries["Overview/objective-id_validation"] == "none"
+    assert summaries["Validation/11-objective"] == "none"
 
     sessions[0].finish(status="completed", result={"best_metric": 0.4, "training_outcome": {"status": "completed"}})
-    terminal = fake.runs[0].summary
+    terminal = fake.runs[0].config["result"]
     assert terminal["Optuna/trial_number"] == 3
     assert "Optuna/best_objective" not in terminal  # only the history aggregate defines it
     # A run that completed with a checkpoint selected before its divergence is a pruned trial of its study.
     sessions[1].finish(status="completed", result={"best_metric": 0.4, "training_outcome": {"status": "diverged"}})
-    assert [(run.summary["Optuna/state"], run.summary["Optuna/pruned"]) for run in fake.runs[:2]] == [("completed", False), ("diverged", True)]
+    terminals = [run.config["result"] for run in fake.runs[:2]]
+    assert [(values["Optuna/state"], values["Optuna/pruned"]) for values in terminals] == [("completed", False), ("diverged", True)]
 
 
 def test_model_parameter_counts_ignore_device_and_dtype() -> None:

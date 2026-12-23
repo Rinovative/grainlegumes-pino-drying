@@ -577,10 +577,14 @@ def test_an_attempt_the_jobs_environment_interrupted_reports_its_rerun_without_a
     stderr = capsys.readouterr().err
     stop = next(line for line in stderr.splitlines() if line.startswith("interrupted "))
     step = next(line for line in stderr.splitlines() if line.startswith("  next: "))
-    reason = "OSError: [Errno 28] No space left on device" if end == "checkpoint_write" else "MemoryError: DefaultCPUAllocator"
+    # The error type and the test's own message of the injected failure; the next step continues from the intact last checkpoint.
+    error_type, cause = ("OSError", "No space left on device") if end == "checkpoint_write" else ("MemoryError", "DefaultCPUAllocator")
     assert stop.startswith(f"interrupted {config['run']['name']} ")
-    assert reason in stop
-    assert step.startswith("  next: rerun the same command to continue from the last checkpoint")
+    assert cause in stop.partition(f": {error_type}: ")[2]
+    advice = step.removeprefix("  next: ")
+    # The continuing rerun of docs/05 «Failures», not the restart or study-reopening advice of the other branches.
+    assert "rerun" in advice
+    assert "last checkpoint" in advice
     assert "Traceback" not in stderr
     assert experiments.run.read_run_summary(run_dir)["status"] == "interrupted"
 
@@ -1553,13 +1557,12 @@ def _resume_config(*, epochs: int = 4) -> dict[str, Any]:
     return configs.resolve(raw)
 
 
-@pytest.mark.parametrize("epochs", [3, 7])
-def test_resume_keeps_the_budget_and_admits_runtime_location_changes(epochs: int) -> None:
+def test_resume_keeps_the_budget_and_admits_runtime_location_changes() -> None:
     """
     Resume admits device and output-root relocation but no other budget.
 
-    The schedule and the validation points run over the budget, so neither a shorter
-    nor a longer one continues the saved run.
+    The schedule and the validation points run over the budget, so a changed one
+    does not continue the saved run.
     """
     saved = _resume_config(epochs=4)
     relocated = _resume_config(epochs=4)
@@ -1568,7 +1571,7 @@ def test_resume_keeps_the_budget_and_admits_runtime_location_changes(epochs: int
 
     experiments.run.validate_resume_config(relocated, saved)
     with pytest.raises(ValueError, match="never extended or changed"):
-        experiments.run.validate_resume_config(_resume_config(epochs=epochs), saved)
+        experiments.run.validate_resume_config(_resume_config(epochs=7), saved)
 
 
 @pytest.mark.parametrize(

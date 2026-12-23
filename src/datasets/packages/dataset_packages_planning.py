@@ -93,6 +93,10 @@ def prepare_dataset_selection(
     package_ids: set[str] = set()
     first_grid: dict[str, Any] | None = None
     steady_conditioning_digest: str | None = None
+    designs = [(reference["campaign_name"], reference["campaign_digest"]) for reference in authored["source_cases"]]
+    # An ordered request's declared Source is checked with its references, so a request that came with them is refused before any read.
+    declared = authored["selection"]["source_names"] if authored["selection"]["kind"] == "design_order" else ()
+    selection.require_sobol_sources(source_task, source_names=declared, designs=designs, storage_root=storage_root)
     # One call reads each Source's campaign evidence once; every case keeps its own admission checks.
     admissions = catalog.resolve_raw_case_references(source_task, authored["source_cases"], storage_root=storage_root)
     for reference, admitted in zip(authored["source_cases"], admissions, strict=True):

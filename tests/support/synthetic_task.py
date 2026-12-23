@@ -321,7 +321,10 @@ def synthetic_split_payload(
         if task == "steady_flow"
         else {
             "tensorizer": TransientTensorizerSpec.from_mapping(
-                {"input_profile": "canonical_physics_complete", "temporal_conditioning": {"kind": "none"}}
+                {
+                    "model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"},
+                    "temporal_conditioning": {"kind": "none"},
+                }
             ).selection_dict(),
             "sampling": sampling,
             "evaluation_sampling": {"mode": "trajectory"},
@@ -341,7 +344,8 @@ def synthetic_split_payload(
 
 
 def admitted_manifest(task: str, dataset_id: str, **_roots: Path) -> dict[str, Any]:
-    """Return the manifest evidence the one manifest reader admits for an artificial Dataset of either task."""
+    """Return the manifest evidence the one manifest reader admits for an artificial Dataset; a transient one counts cases and states."""
+    counts = {"case_count": 2, "regular_state_count": 8} if task == "transient_drying" else {"sample_count": 4}
     return {
         "dataset_id": dataset_id,
         "dataset_view": task,
@@ -350,7 +354,7 @@ def admitted_manifest(task: str, dataset_id: str, **_roots: Path) -> dict[str, A
         "schema_kind": "dataset_selection_manifest",
         "payload_sha256": "a" * 64,
         "derived_payload_sha256": "c" * 64 if task == "transient_drying" else None,
-        "sample_count": 4,
+        **counts,
         "source_case_count": 2,
         "materials": ["lentil", "chickpea"],
         "source_case_identities": [{"case_id": "case_a"}, {"case_id": "case_b"}],

@@ -2,8 +2,10 @@
 
 Responsibilities:
   - Validate input-generation manifests, case evidence, COMSOL input identities, and input-store integrity
+  - Revalidate each stored transient table and bind its startup to the stored inputs, per raw case and at full batch depth
   - Load spatial, scalar, and schedule inputs from the stored HDF5 container on the declared Cartesian grid
-  - Expose immutable lazy discovery records to analysis consumers
+  - Expose immutable lazy discovery records to analysis consumers, each source with the design recipe its resolved
+    configuration records (read from the existing evidence, so no input identity changes)
 
 Design principles:
   - Metadata is the sole discovery boundary; arbitrary raw directories are ignored
@@ -34,6 +36,7 @@ from src.generation.contracts import generation_contracts_source as source_servi
 
 from . import generation_cases_case as case_service
 from . import generation_cases_config as config_service
+from . import generation_cases_sampling as sampling_service
 from . import generation_cases_schedule as schedule_service
 
 _SHA256_LENGTH = 64
@@ -230,6 +233,11 @@ class InputSource:
         """Return the immutable validated resolved configuration."""
         return self._resolved_config
 
+    @property
+    def design_recipe(self) -> str:
+        """Return the design recipe its resolved configuration records: scrambled Sobol or an authored point list."""
+        return str(self._resolved_config["sampling"]["recipe"])
+
     def resolved_config_matches(self, value: Mapping[str, Any]) -> bool:
         """Compare JSON semantics without materializing or reparsing evidence."""
         return _json_evidence_matches(self._resolved_config, value)
@@ -318,8 +326,11 @@ def _stationary_value(payload: Mapping[str, Any], name: str) -> float:
     return float(value)
 
 
-def _validate_schedule(payload: Mapping[str, Any], schedule: np.ndarray) -> None:
-    """Revalidate the final COMSOL table through the canonical schedule owner."""
+def _validate_schedule(payload: Mapping[str, Any], stored: case_service.StoredCaseInputs) -> np.ndarray:
+    """Return the stored COMSOL table after revalidating it through the schedule owner and binding an enabled startup to the inputs."""
+    if tuple(payload["input_contract"]["schedule"]["columns"]) != profiles.SCHEDULE_FIELDS or stored.schedule is None:
+        msg = "Schedule adapter header is invalid."
+        raise ValueError(msg)
     metadata = payload["schedule_diagnostics"]
     handoff = metadata["boundary_handoff"]
     grid = handoff["canonical_regular_grid"]
@@ -328,20 +339,29 @@ def _validate_schedule(payload: Mapping[str, Any], schedule: np.ndarray) -> None
         msg = "Canonical regular-grid metadata is inconsistent."
         raise ValueError(msg)
     ramp = handoff["startup_ramp"]
+    sampled = payload["sampled_values"]
+    initial_temperature, source_air_temperature = float(sampled["T_init"]), float(sampled["T_amb"])
+    pressure = _stationary_value(payload, "p_ref")
     schedule_service.validate_comsol_boundary_schedule(
-        schedule,
+        stored.schedule,
         regular_times=regular_times,
-        startup_ramp={
-            "enabled": ramp["enabled"],
-            "duration_h": ramp["duration_h"],
-            "initial_equilibrium_rh_dry_margin": ramp["initial_equilibrium_rh_dry_margin"],
-            "max_relative_humidity": ramp["startup_relative_humidity_max"],
-        },
-        initial_temperature=float(payload["sampled_values"]["T_init"]),
-        source_air_temperature=float(payload["sampled_values"]["T_amb"]),
-        pressure=_stationary_value(payload, "p_ref"),
+        startup_ramp={"enabled": ramp["enabled"], "duration_h": ramp["duration_h"]},
+        initial_temperature=initial_temperature,
+        source_air_temperature=source_air_temperature,
+        pressure=pressure,
         metadata=metadata,
     )
+    if ramp["enabled"] is True:  # the builder's own float64 inputs: the stored moisture field and y, and the sampled sorption record
+        startup = schedule_service.derive_initial_equilibrium_startup(
+            stored.fields["X_0_db_field"],
+            stored.fields["y"],
+            initial_temperature=initial_temperature,
+            source_air_temperature=source_air_temperature,
+            oswin_parameters={name: sampled[name] for name in ("A_osw", "B_osw", "C_osw")},
+            pressure=pressure,
+        )
+        schedule_service.validate_startup_binding(ramp, startup)
+    return stored.schedule
 
 
 def admit_input_case(
@@ -422,11 +442,7 @@ def admit_input_case(
             msg_1 = "Scalar adapter order, values, or units do not match canonical scalar handoff."
             raise ValueError(msg_1)
         scalars = MappingProxyType({entry.name: entry.value for entry in entries})
-        if tuple(payload["input_contract"]["schedule"]["columns"]) != profiles.SCHEDULE_FIELDS or stored.schedule is None:
-            msg_2 = "Schedule adapter header is invalid."
-            raise ValueError(msg_2)
-        schedule = stored.schedule
-        _validate_schedule(payload, schedule)
+        schedule = _validate_schedule(payload, stored)
     return AdmittedInputCase(
         source_id=source_id,
         source_kind=source_kind,
@@ -574,6 +590,8 @@ def _load_input_batch_envelope(
         or resolved.get("campaign_id") != manifest["campaign_id"]
         or resolved.get("campaign_purpose") != manifest["campaign_purpose"]
         or resolved.get("sampling_regime") != manifest["sampling_regime"]
+        or not isinstance(resolved.get("sampling"), Mapping)
+        or resolved["sampling"].get("recipe") not in {*sampling_service.SOBOL_DESIGN_RECIPES, sampling_service.POINT_LIST_DESIGN_RECIPE}
         or manifest.get("case_contract_digest") != case_service.CASE_CONTRACT_DIGEST
         or not isinstance(resolved.get("reference_template"), Mapping)
         or resolved["reference_template"].get("sha256") != manifest["template_sha256"]
@@ -701,6 +719,7 @@ def _validate_input_case_record(
         message = f"Canonical raw case payload digest disagrees with its manifest: {case_payload_path}"
         raise ValueError(message)
     case_service.validate_case_payload_schema(case_payload)
+    schedule_service.require_current_startup_record(case_payload)  # evidence depth never revalidates the schedule
     case_bindings = {
         "simulation_profile": manifest["simulation_profile"],
         "batch_id": manifest["batch_id"],
@@ -852,6 +871,10 @@ def _case_reference(
     ):
         message = f"Input source store hash or size disagrees with metadata: {store_path}"
         raise ValueError(message)
+    store_identity = case_service.InputStoreIdentity(sha256=store["sha256"], size_bytes=store["size_bytes"])
+    if validation_depth == "full" and source.profile_id == profiles.TRANSIENT_DRYING_PROFILE:
+        # Bind like raw-case admission; the store hash recorded in the metadata already binds its content, so no CSV render.
+        _validate_schedule(case_payload, case_service.read_verified_store(case_directory, case_payload, store_identity=store_identity))
     return InputCaseReference(
         source.source_id,
         source.source_kind,
@@ -868,7 +891,7 @@ def _case_reference(
         str(record["simulation_case_id"]),
         str(record["case_json_sha256"]),
         payload_path.stat().st_size,
-        case_service.InputStoreIdentity(sha256=store["sha256"], size_bytes=store["size_bytes"]),
+        store_identity,
         case_directory,
         parameter_metadata,
         json.dumps(case_payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True),

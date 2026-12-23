@@ -285,8 +285,8 @@ def _parent_record_payload(
     if Path(paths_b["output_root"]).expanduser() != output_root:
         msg = "Transient parent children must share one output root."
         raise ValueError(msg)
-    a_name = common.paths.validate_logical_name(run_a["name"], label="Stage A run name")
-    b_name = common.paths.validate_logical_name(run_b["name"], label="Stage B run name")
+    a_name = common.paths.validate_logical_label(run_a["name"], label="Stage A run name")
+    b_name = common.paths.validate_logical_label(run_b["name"], label="Stage B run name")
     a_digest = training_checkpoint.config_digest(stage_a)
     b_digest = training_checkpoint.config_digest(stage_b)
     return {
@@ -335,7 +335,7 @@ def build_transient_experiment_record(
     if config_naming.parent_label(stage_a1["run"]["layout"]) != parent:
         msg = "Matched A1 must share the exact A0/B parent label."
         raise ValueError(msg)
-    a1_name = common.paths.validate_logical_name(stage_a1["run"]["name"], label="Stage A1 run name")
+    a1_name = common.paths.validate_logical_label(stage_a1["run"]["name"], label="Stage A1 run name")
     output_root = Path(stage_a1["paths"]["output_root"])
     if output_root != Path(stage_a["paths"]["output_root"]):
         msg = "Matched A1 output root differs from A0/B."
@@ -377,7 +377,7 @@ def validate_transient_experiment_record(value: object) -> dict[str, Any]:
         if not isinstance(child, Mapping) or set(child) != {"run_name", "path", "semantic_config_sha256"}:
             msg_0 = "Parent child metadata keys are invalid."
             raise ValueError(msg_0)
-        common.paths.validate_logical_name(child["run_name"], label="parent child run_name")
+        common.paths.validate_logical_label(child["run_name"], label="parent child run_name")
         if not isinstance(child["semantic_config_sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", child["semantic_config_sha256"]) is None:
             msg_0 = "Parent child requires an exact saved scientific identity."
             raise ValueError(msg_0)
@@ -397,7 +397,8 @@ def validate_transient_experiment_record(value: object) -> dict[str, Any]:
         msg_0 = "Parent seed disagrees with its saved layout."
         raise ValueError(msg_0)
     common.paths.validate_logical_name(value["task"], label="task")
-    common.paths.validate_logical_name(value["parent_label"], label="parent_label")
+    # The parent label joins family, config and seed group for records and messages; it never becomes a path component.
+    common.paths.validate_logical_label(value["parent_label"], label="parent_label")
     return copy.deepcopy(value)
 
 

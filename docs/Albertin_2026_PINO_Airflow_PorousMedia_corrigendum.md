@@ -239,7 +239,7 @@ Porosity follows a fixed Kozeny–Carman trend of each material from the sampled
 <details>
 <summary>In VP2</summary>
 
-The sampled parameter `max_ratio` is the principal-permeability ratio itself: the generator sets κ₁ = κ√r and κ₂ = κ/√r, so κ₁/κ₂ = r, and its ranges rest on measured directional airflow resistance of grain beds, with the sources in the provenance. The register calls `kappa_mean` a nominal scale whose realised case mean differs ([Physical model and data generation](08_scientific_decisions.md#physical-model-and-data-generation)).
+The sampled parameter `ratio_excess` is the largest principal-permeability ratio minus one: the generator sets κ₁ = κ√r and κ₂ = κ/√r, so κ₁/κ₂ = r, and its ranges rest on measured directional airflow resistance of grain beds, with the sources in the provenance. The register calls `kappa_mean` a nominal scale whose realised case mean differs ([Physical model and data generation](08_scientific_decisions.md#physical-model-and-data-generation)).
 
 </details>
 

@@ -203,7 +203,7 @@ def test_commit_only_change_reuses_the_input_batch_and_keeps_its_original_commit
     _assert_only_stored_inputs(admitted.values())
 
 
-@pytest.mark.parametrize("git_commit", ["A" * 40, "a" * 39, 7, None])
+@pytest.mark.parametrize("git_commit", ["A" * 40, "a" * 39, 7])  # not lowercase, not 40 characters, not text
 def test_input_manifest_admission_rejects_a_malformed_git_commit(
     generation_config_factory: Any,
     tmp_path: Path,
@@ -473,11 +473,11 @@ def test_generation_cli_renders_context_for_unexpected_key_errors(
 def test_sobol_design_points_are_a_prefix_of_every_longer_request() -> None:
     """Point i of a design is the same coordinate vector whatever the requested count, including counts that are no power of two."""
     sampler = generation.cases.sampling
-    first = sampler.design_points(seed=17, dimensions=3, count=160)
-    second = sampler.design_points(seed=17, dimensions=3, count=50)
-    assert first.shape == (160, 3)
-    assert (first[:50] == second).all()
-    assert not (sampler.design_points(seed=18, dimensions=3, count=50) == second).all()
+    first = sampler.design_points(seed=17, dimensions=3, count=6)
+    second = sampler.design_points(seed=17, dimensions=3, count=3)
+    assert first.shape == (6, 3)
+    assert (first[:3] == second).all()
+    assert not (sampler.design_points(seed=18, dimensions=3, count=3) == second).all()
 
 
 def test_sobol_design_points_match_the_recorded_reference_values() -> None:

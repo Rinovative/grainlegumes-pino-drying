@@ -98,7 +98,7 @@ def test_list_built_datasets_names_only_published_datasets_of_the_task(
     assert support.list_built_datasets(path) == ("a-built", "b-built")
 
 
-@pytest.mark.parametrize("model_kind", ["fno", "uno", "rno"])
+@pytest.mark.parametrize("model_kind", ["fno", "uno", "rno", "urno"])
 def test_transient_plan_preview_preserves_roles_and_stage_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -122,7 +122,7 @@ def test_transient_plan_preview_preserves_roles_and_stage_dependencies(
     assert settings["Time conditioning"] == "kind=none"
     sampling = settings["Sampling"]
     assert isinstance(sampling, str)
-    assert sampling.startswith("mode=trajectory" if model_kind == "rno" else "mode=rollout_window")
+    assert sampling.startswith("mode=trajectory" if model_kind in {"rno", "urno"} else "mode=rollout_window")
     assert settings["Kind"] == model_kind
     assert settings["Primary objective"] == "normalized_drying_group_macro_rmse"
     assert "Physics enabled" not in settings
@@ -263,7 +263,7 @@ def test_metadata_preview_admits_manifest_without_reading_tensor_payload(
     context = support.prepare_notebook_context(path)
     preview = context.dataset_previews[0]
     assert preview.metadata_validated is True
-    assert preview.sample_count == 2
+    assert preview.case_count == 2
     assert preview.dataset_digest == digest
     assert preview.path == payload
     manifest["channel_contract_digest"] = "b" * 64

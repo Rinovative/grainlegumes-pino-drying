@@ -1,7 +1,7 @@
 """Resolve generated-output dataset capabilities and scientific display fields.
 
 Responsibilities:
-  - Read stored and derived field availability from authoritative frame metadata
+  - Read stored and derived field availability from the typed metadata record of an EDA table
   - Order the union of selected-dataset fields by shared scientific semantics
   - Identify the compatible dataset subset for each requested field
   - Resolve the label a figure writes for each plotted dataset (``plotted_labels``): its bare label, its key with the package
@@ -30,7 +30,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
@@ -44,7 +44,8 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
-DISPLAY_LABEL_ATTRIBUTE: Final = "display_label"  # a frame's dataset label without its package alias, set where the workspace binds a view
+    from . import eda_tables as tables
+
 _SPATIAL_DIMENSIONS = 2
 _LOG10_RATIO = "dimensionless_log10_ratio_to_1_m2"
 _CROSS_RATIO = "dimensionless_cross_component_ratio_to_geometric_mean"
@@ -95,24 +96,24 @@ class ResolvedFieldSelection:
         object.__setattr__(self, "omitted_by_field", MappingProxyType(omitted))
 
 
-def is_transient_frame(frame: pd.DataFrame) -> bool:
-    """Return whether one frame exposes the authoritative transient field schema."""
-    categories = frame.attrs.get("field_categories")
-    return isinstance(categories, Mapping) and "dynamic_state" in categories
+def is_transient_frame(frame: tables.EDATable) -> bool:
+    """Return whether one table exposes the authoritative transient field schema."""
+    categories = frame.metadata.field_categories
+    return categories is not None and "dynamic_state" in categories
 
 
 def available_fields(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     *,
     view: FieldView,
 ) -> tuple[str, ...]:
     """
-    Return one frame's fields available to a maintained plot family.
+    Return one table's fields available to a maintained plot family.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Non-empty task-native EDA frame with field metadata.
+    frame : EDATable
+        Non-empty task-native EDA rows with their field metadata.
     view : FieldView
         Scientific plot family whose stored/derived field roles are requested.
 
@@ -123,7 +124,7 @@ def available_fields(
 
     """
     _validate_view(view)
-    if frame.empty:
+    if frame.rows.empty:
         message = "EDA field discovery requires a non-empty frame."
         raise ValueError(message)
     fields = tuple(field for field in _view_fields(frame, view) if view not in _MAP_VIEWS or field not in _BOUNDARY_FIELDS)
@@ -134,7 +135,7 @@ def available_fields(
 
 
 def resolve_fields(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     *,
     view: FieldView,
     requested: Sequence[str] | None = None,
@@ -144,8 +145,8 @@ def resolve_fields(
 
     Parameters
     ----------
-    datasets : Mapping[str, pandas.DataFrame]
-        Labelled selected frames in deterministic presentation order.
+    datasets : Mapping[str, EDATable]
+        Labelled selected tables in deterministic presentation order.
     view : FieldView
         Scientific plot family used for field discovery.
     requested : Sequence[str] | None, optional
@@ -200,17 +201,17 @@ def resolve_fields(
     )
 
 
-def case_row(frame: pd.DataFrame, case_id: str) -> pd.Series:
+def case_row(frame: tables.EDATable, case_id: str) -> pd.Series:
     """Return one exact selected case row without positional reinterpretation."""
-    matches = np.flatnonzero(frame.index.astype(str).to_numpy() == str(case_id))
+    matches = np.flatnonzero(frame.rows.index.astype(str).to_numpy() == str(case_id))
     if matches.size != 1:
         message = f"EDA frame has no unique case {case_id!r}."
         raise KeyError(message)
-    return frame.iloc[int(matches[0])]
+    return frame.rows.iloc[int(matches[0])]
 
 
 def spatial_coordinates(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return authoritative direct or nested Cartesian coordinates."""
@@ -233,7 +234,7 @@ def spatial_coordinates(
 
 
 def inlet_pressure_boundary(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the authoritative one-dimensional inlet-pressure profile."""
@@ -253,17 +254,17 @@ def inlet_pressure_boundary(
     )
 
 
-def is_dynamic_field(frame: pd.DataFrame, field: str) -> bool:
+def is_dynamic_field(frame: tables.EDATable, field: str) -> bool:
     """Return whether one field is stored on the transient time dimension."""
-    if not is_transient_frame(frame):
+    categories = frame.metadata.field_categories
+    if categories is None or "dynamic_state" not in categories:
         return False
-    categories = cast("Mapping[str, object]", frame.attrs["field_categories"])
-    dynamic = _text_tuple(categories.get("dynamic_state"), label="dynamic_state")
+    dynamic = _text_tuple(categories["dynamic_state"], label="dynamic_state")
     return field in dynamic
 
 
 def field_values_at_physical_time(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
     physical_time_hours: float,
@@ -313,10 +314,10 @@ def field_values_at_physical_time(
 
 
 def compatible_frames(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     resolution: ResolvedFieldSelection,
     field: str,
-) -> dict[str, pd.DataFrame]:
+) -> dict[str, tables.EDATable]:
     """Return selected frames that authoritatively provide one resolved field."""
     if field not in resolution.fields:
         message = f"EDA field {field!r} is not part of the resolved selection."
@@ -325,20 +326,20 @@ def compatible_frames(
     return {label: frame for label, frame in datasets.items() if label in compatible}
 
 
-def contributing_frames(datasets: Mapping[str, pd.DataFrame], resolution: ResolvedFieldSelection) -> dict[str, pd.DataFrame]:
+def contributing_frames(datasets: Mapping[str, tables.EDATable], resolution: ResolvedFieldSelection) -> dict[str, tables.EDATable]:
     """Return the selected frames that provide at least one resolved field: the datasets a view draws and counts."""
     providing = {label for field in resolution.fields for label in resolution.datasets_by_field[field]}
     return {label: frame for label, frame in datasets.items() if label in providing}
 
 
-def plotted_labels(datasets: Mapping[str, pd.DataFrame]) -> dict[str, str]:
+def plotted_labels(datasets: Mapping[str, tables.EDATable]) -> dict[str, str]:
     """
-    Return the label a figure writes for each of the ``datasets`` it plots: its frame's bare label, else its key where bare labels meet.
+    Return the label a figure writes for each of the ``datasets`` it plots: its table's bare label, else its key where bare labels meet.
 
     The keys stay the only keys of frames, styles, case ids and subsets; the returned labels serve figure text alone (titles,
     legend entries, column headers, notes). Should two written labels still be equal, every dataset is written by its key.
     """
-    bare = {label: str(frame.attrs.get(DISPLAY_LABEL_ATTRIBUTE, label)) for label, frame in datasets.items()}
+    bare = {label: frame.metadata.display_label or label for label, frame in datasets.items()}
     counts = Counter(bare.values())
     shown = {label: base if counts[base] == 1 else label for label, base in bare.items()}
     return shown if len(set(shown.values())) == len(shown) else {label: label for label in datasets}
@@ -356,35 +357,30 @@ def availability_note(resolution: ResolvedFieldSelection, *, plotted: Mapping[st
     return " ".join(notes)
 
 
-def field_unit(frame: pd.DataFrame, field: str) -> str:
+def field_unit(frame: tables.EDATable, field: str) -> str:
     """Return one authoritative physical unit, deriving magnitude from velocity."""
-    units = frame.attrs.get("field_units")
-    if not isinstance(units, Mapping):
-        message = "EDA field-unit metadata must be a mapping."
-        raise TypeError(message)
     source = "u" if field == "U" else field
-    unit = units.get(source)
-    if not isinstance(unit, str) or not unit:
+    unit = frame.metadata.field_units.get(source)
+    if not unit:
         message = f"EDA field {field!r} has no authoritative unit metadata."
         raise ValueError(message)
     return unit
 
 
-def field_representation(frame: pd.DataFrame, field: str) -> str:
+def field_representation(frame: tables.EDATable, field: str) -> str:
     """Return one stored or explicit derived field representation."""
     if field == "U":
         return "derived_speed_magnitude"
-    representations = frame.attrs.get("field_representations")
-    value = representations.get(field) if isinstance(representations, Mapping) else None
+    value = frame.metadata.field_representations.get(field)
     if value is None and is_transient_frame(frame):
         return "identity"
-    if not isinstance(value, str) or not value:
+    if not value:
         message = f"EDA field {field!r} has no authoritative representation metadata."
         raise ValueError(message)
     return value
 
 
-def field_value_unit(frame: pd.DataFrame, field: str) -> str:
+def field_value_unit(frame: tables.EDATable, field: str) -> str:
     """Return the unit of one field's values before display conversion: its stored unit, or 1 for a dimensionless representation."""
     if field_representation(frame, field) in _DIMENSIONLESS_REPRESENTATIONS:
         return "1"
@@ -392,7 +388,7 @@ def field_value_unit(frame: pd.DataFrame, field: str) -> str:
 
 
 def field_display_unit(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     field: str,
     *,
     quantity_kind: field_labels.QuantityKind = "absolute",
@@ -406,13 +402,13 @@ def field_display_unit(
     return field_labels.display_unit(field_unit(frame, field), field=field, quantity_kind=quantity_kind, control=control)
 
 
-def _dry_bulk_density(frame: pd.DataFrame, row: pd.Series) -> np.ndarray:
+def _dry_bulk_density(frame: tables.EDATable, row: pd.Series) -> np.ndarray:
     """Return one case's retained dry bulk density, which converts its water densities to wet-basis moisture."""
     return field_values(frame, row, "rho_bu_dry")
 
 
 def field_display_values(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
     values: Sequence[float] | np.ndarray,
@@ -425,21 +421,20 @@ def field_display_values(
     return field_labels.display_values(values, field_unit(frame, field), field=field)
 
 
-def field_display_mean(frame: pd.DataFrame, row: pd.Series, field: str, values: Sequence[float] | np.ndarray) -> float:
+def field_display_mean(frame: tables.EDATable, row: pd.Series, field: str, values: Sequence[float] | np.ndarray) -> float:
     """
     Return the displayed mean of one case's field values over every given cell.
 
-    Water densities give the bulk wet-basis percent 100 Σw/(Σρ_bu,dry + Σw) over their cells with physical water,
+    Water densities give the bulk wet-basis percent 100 Σw/(Σρ_bu,dry + Σw) over their cells with finite water,
     never a mean of cell percentages; other fields average their finite displayed values.
     """
     raw = np.asarray(values, dtype=np.float64)
-    shown = field_display_values(frame, row, field, raw)
     if moisture_display.is_moisture_field(field):
-        return moisture_display.bulk_wet_basis_percent(raw, _dry_bulk_density(frame, row), np.isfinite(shown))
-    return float(np.nanmean(shown))
+        return moisture_display.bulk_wet_basis_percent(raw, _dry_bulk_density(frame, row), np.isfinite(raw))
+    return float(np.nanmean(field_display_values(frame, row, field, raw)))
 
 
-def field_display_trajectory(frame: pd.DataFrame, row: pd.Series, field: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def field_display_trajectory(frame: tables.EDATable, row: pd.Series, field: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return one case's stored state times [h] and the displayed spatial mean, minimum and maximum of a dynamic field at each."""
     if not is_dynamic_field(frame, field):
         message = f"EDA trajectories require a dynamic transient state, got {field!r}."
@@ -453,7 +448,7 @@ def field_display_trajectory(frame: pd.DataFrame, row: pd.Series, field: str) ->
 
 def representation_display_name(field: str, representation: str, *, mathtext: bool = False, control: bool = False) -> str:
     """
-    Return a field's displayed quantity: log₁₀(κₓₓ / 1 m²) or κₓᵧ / √(κₓₓ κᵧᵧ) name a stored ratio representation, else the plain name.
+    Return a field's displayed quantity: log₁₀(κxx / 1 m²) or κxy / √(κxx κyy) name a stored ratio representation, else the plain name.
 
     A mathtext ratio is one formula of the fields' symbols; a plot label style that shows names writes the name before it.
     """
@@ -469,7 +464,7 @@ def representation_display_name(field: str, representation: str, *, mathtext: bo
     return f"{field_labels.field_display_metadata(field).name} ${formula}$" if named else f"${formula}$"
 
 
-def field_display_name(frame: pd.DataFrame, field: str, *, mathtext: bool = False, control: bool = False) -> str:
+def field_display_name(frame: tables.EDATable, field: str, *, mathtext: bool = False, control: bool = False) -> str:
     """Return the displayed quantity name of one frame's field, naming its stored representation (see :func:`representation_display_name`)."""
     if moisture_display.is_moisture_field(field):
         return moisture_display.display_name(field, mathtext=mathtext, control=control)
@@ -477,7 +472,7 @@ def field_display_name(frame: pd.DataFrame, field: str, *, mathtext: bool = Fals
 
 
 def field_quantity_label(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     field: str,
     *,
     mathtext: bool = False,
@@ -488,7 +483,7 @@ def field_quantity_label(
 
 
 def resolved_field_labels(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     resolution: ResolvedFieldSelection,
     *,
     mathtext: bool = False,
@@ -508,7 +503,7 @@ def resolved_field_labels(
 
 
 def field_values(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
     *,
@@ -563,30 +558,30 @@ def _validate_view(view: str) -> None:
         raise ValueError(message)
 
 
-def _view_fields(frame: pd.DataFrame, view: FieldView) -> tuple[str, ...]:
+def _view_fields(frame: tables.EDATable, view: FieldView) -> tuple[str, ...]:
     """Return one frame's declared fields for a plot family, the inlet boundary inputs included."""
     if is_transient_frame(frame):
         return _transient_fields(frame, view=view)
     return () if view in {"state_snapshot", "state_trajectory"} else _direct_fields(frame)
 
 
-def _direct_fields(frame: pd.DataFrame) -> tuple[str, ...]:
+def _direct_fields(frame: tables.EDATable) -> tuple[str, ...]:
     """Return task-declared non-coordinate direct two-dimensional fields."""
-    declared = frame.attrs.get("field_names")
-    roles = frame.attrs.get("field_roles")
-    if not isinstance(declared, (list, tuple)) or not declared:
+    declared = frame.metadata.field_names
+    roles = frame.metadata.field_roles
+    if not declared:
         message = "Direct EDA frames require ordered field_names metadata."
         raise TypeError(message)
-    if not isinstance(roles, Mapping):
+    if roles is None:
         message = "Direct EDA frames require field_roles metadata."
         raise TypeError(message)
-    sample = frame.iloc[0]
+    sample = frame.rows.iloc[0]
     fields = []
     for raw_name in declared:
-        if not isinstance(raw_name, str) or not raw_name:
+        if not raw_name:
             message = "EDA field names must be non-empty text."
             raise ValueError(message)
-        if roles.get(raw_name) == "coordinate" or raw_name not in frame.columns:
+        if roles.get(raw_name) == "coordinate" or raw_name not in frame.rows.columns:
             continue
         if np.asarray(sample[raw_name]).ndim >= _SPATIAL_DIMENSIONS:
             fields.append(raw_name)
@@ -594,18 +589,18 @@ def _direct_fields(frame: pd.DataFrame) -> tuple[str, ...]:
 
 
 def _transient_fields(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     *,
     view: FieldView,
 ) -> tuple[str, ...]:
     """Return metadata-declared nested fields for one transient plot family."""
-    categories = frame.attrs.get("field_categories")
-    if not isinstance(categories, Mapping):
+    categories = frame.metadata.field_categories
+    if categories is None:
         message = "Transient EDA frames require field_categories metadata."
         raise TypeError(message)
     dynamic = _text_tuple(categories.get("dynamic_state"), label="dynamic_state")
     static_declared = _text_tuple(categories.get("static_spatial"), label="static_spatial")
-    row = frame.iloc[0]
+    row = frame.rows.iloc[0]
     states = row.get("state_trajectories")
     static = row.get("static_fields")
     if not isinstance(states, Mapping) or not isinstance(static, Mapping):
@@ -673,22 +668,22 @@ def _authoritative_field_metadata() -> dict[str, channel_semantics.ChannelPresen
 _FIELD_METADATA = _authoritative_field_metadata()
 
 
-def field_group(frame: pd.DataFrame, field: str) -> channel_semantics.ChannelCategory:
+def field_group(frame: tables.EDATable, field: str) -> channel_semantics.ChannelCategory:
     """Return one authoritative four-group presentation category."""
     return _field_presentation_metadata(frame, field).category
 
 
 def _field_presentation_metadata(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     field: str,
 ) -> channel_semantics.ChannelPresentationMetadata:
     """Translate task/schema declarations into shared four-group ordering."""
     declared = _FIELD_METADATA.get(field)
     if declared is not None:
         return declared
-    roles = frame.attrs.get("field_roles")
-    role = roles.get(field) if isinstance(roles, Mapping) else None
-    declared_order = tuple(roles) if isinstance(roles, Mapping) else ()
+    roles = frame.metadata.field_roles
+    role = None if roles is None else roles.get(field)
+    declared_order = () if roles is None else tuple(roles)
     order = declared_order.index(field) if field in declared_order else len(declared_order)
     if role == "coordinate":
         category: channel_semantics.ChannelCategory = "coordinate"

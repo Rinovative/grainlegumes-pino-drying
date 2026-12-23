@@ -14,7 +14,8 @@ Design principles:
   - Portable storage and runtime defaults are sibling directories beside the repository
   - A frozen source tree never infers storage or runtime from its own location
   - Generation, immutable datasets, and experiments remain separate lifecycle areas
-  - Logical names are validated as single bounded path components before composition
+  - Logical names are validated as single bounded path components before composition; logical labels that never
+    become a component (a composed run name) share the shape checks without the byte limit
   - Run and study directories are pure functions of the saved layout, never of what already exists
   - The current saved-run file contract is explicit and centralized
 
@@ -1150,14 +1151,34 @@ def resolve_dataset_build_lock_path(
     return get_dataset_build_locks_root(storage_root=storage_root) / f"dataset-{dataset_state_key(task, dataset_id)}.lock"
 
 
+def _root_relative_lock_digest(target: Path | str, *, storage_root: Path | str | None) -> str:
+    """Digest the resolved ``target`` by a key that a container and a native view of the same directory share.
+
+    The container binds the storage root at ``/workspace/storage`` and the runtime root at ``/workspace/runtime``, so a
+    path relative to one of these roots is the same in both views, while an absolute path is not. The key is
+    ``storage/<relative path>`` below the resolved storage root, otherwise ``runtime/<relative path>`` below the resolved
+    runtime root (also for a target that a symbolic link in storage leads into runtime), otherwise the resolved absolute
+    path, which only one view reaches (a native ``output_root`` elsewhere). The key never depends on how the target is
+    spelled, and an absolute key starts with ``/``, so the three key forms cannot collide.
+    """
+    canonical_target = Path(target).expanduser().resolve(strict=False)
+    storage = get_storage_root(storage_root=storage_root).resolve(strict=False)
+    if canonical_target.is_relative_to(storage):
+        key = f"storage/{canonical_target.relative_to(storage).as_posix()}"
+    elif canonical_target.is_relative_to(runtime := get_runtime_root().resolve(strict=False)):
+        key = f"runtime/{canonical_target.relative_to(runtime).as_posix()}"
+    else:
+        key = str(canonical_target)
+    return hashlib.sha256(os.fsencode(key)).hexdigest()
+
+
 def resolve_run_lock_path(
     run_dir: Path | str,
     *,
     storage_root: Path | str | None = None,
 ) -> Path:
-    """Resolve one path-qualified saved-run writer lock below experiment state."""
-    canonical_run = Path(run_dir).expanduser().resolve(strict=False)
-    digest = hashlib.sha256(os.fsencode(canonical_run)).hexdigest()
+    """Resolve one root-relative saved-run writer lock below experiment state."""
+    digest = _root_relative_lock_digest(run_dir, storage_root=storage_root)
     return get_run_locks_root(storage_root=storage_root) / f"run-{digest}.lock"
 
 
@@ -1166,10 +1187,31 @@ def resolve_artifact_lock_path(
     *,
     storage_root: Path | str | None = None,
 ) -> Path:
-    """Resolve one path-qualified analysis-artifact lock below experiment state."""
-    canonical_artifact = Path(artifact_dir).expanduser().resolve(strict=False)
-    digest = hashlib.sha256(os.fsencode(canonical_artifact)).hexdigest()
+    """Resolve one root-relative analysis-artifact lock below experiment state."""
+    digest = _root_relative_lock_digest(artifact_dir, storage_root=storage_root)
     return get_run_locks_root(storage_root=storage_root) / f"artifact-{digest}.lock"
+
+
+def validate_logical_label(value: object, *, label: str) -> str:
+    """
+    Validate one logical label that is shaped like a path component but never becomes one.
+
+    It passes every check of :func:`validate_logical_name` except the byte limit: a composed run name, for example,
+    names a W&B run and records while its directory is nested from separately validated components.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is not a non-empty, already-trimmed string free of separators, NUL, absolute paths, ``.`` and ``..``.
+
+    """
+    if not isinstance(value, str) or not value or value.strip() != value:
+        msg = f"{label} must be a single non-empty path component, got {value!r}."
+        raise ValueError(msg)
+    if value in {".", ".."} or Path(value).is_absolute() or "/" in value or "\\" in value or "\x00" in value:
+        msg = f"{label} must be a single non-empty path component, got {value!r}."
+        raise ValueError(msg)
+    return value
 
 
 def validate_logical_name(value: object, *, label: str) -> str:
@@ -1196,16 +1238,11 @@ def validate_logical_name(value: object, *, label: str) -> str:
         If ``value`` is not exactly one safe logical component.
 
     """
-    if not isinstance(value, str) or not value or value.strip() != value:
-        msg = f"{label} must be a single non-empty path component, got {value!r}."
+    name = validate_logical_label(value, label=label)
+    if len(name.encode("utf-8")) > _MAX_COMPONENT_BYTES:
+        msg = f"{label} must not exceed {_MAX_COMPONENT_BYTES} UTF-8 bytes as a path component, got {len(name.encode('utf-8'))} bytes."
         raise ValueError(msg)
-    if value in {".", ".."} or Path(value).is_absolute() or "/" in value or "\\" in value or "\x00" in value:
-        msg = f"{label} must be a single non-empty path component, got {value!r}."
-        raise ValueError(msg)
-    if len(value.encode("utf-8")) > _MAX_COMPONENT_BYTES:
-        msg = f"{label} must not exceed {_MAX_COMPONENT_BYTES} UTF-8 bytes as a path component, got {len(value.encode('utf-8'))} bytes."
-        raise ValueError(msg)
-    return value
+    return name
 
 
 def resolve_dataset_dir(task: str, dataset_id: str, *, dataset_root: Path | str | None = None) -> Path:
@@ -1735,6 +1772,16 @@ def resolve_id_analysis_dir(run_dir: Path | str) -> Path:
 
     """
     return resolve_analysis_root(run_dir) / "id"
+
+
+def resolve_validation_analysis_dir(run_dir: Path | str) -> Path:
+    """Resolve the artifact directory ``analysis/validation`` of a run's validation cases."""
+    return resolve_analysis_root(run_dir) / "validation"
+
+
+def resolve_rollout_variants_dir(run_dir: Path | str) -> Path:
+    """Resolve the directory ``analysis/rollout-variants`` of a run's rollout-variant table."""
+    return resolve_analysis_root(run_dir) / "rollout-variants"
 
 
 def resolve_ood_analysis_dir(run_dir: Path | str, role: str, dataset_name: str) -> Path:

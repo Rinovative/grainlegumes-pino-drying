@@ -223,7 +223,9 @@ def test_a_symlink_blocks_all_deletion(store: _Store, tmp_path: Path, link: str)
 
 def test_a_missing_lock_file_is_created_and_nothing_is_deleted(store: _Store) -> None:
     name = _snapshot(store.storage, "1")
-    assert store.prune(apply=True) == _outcome(skipped="lock files created; deletion in a later quiet run")
+    outcome = store.prune(apply=True)
+    assert "lock files created" in outcome["skipped"]  # the deferral; the other skip reasons name a recent change
+    assert {**outcome, "skipped": None} == _outcome()  # nothing deleted, blocked or refused
     assert (store.trees / ".locks" / f"{name}.lock").is_file()
     assert (store.snapshots / name / "snapshot.json").is_file()
 
@@ -284,7 +286,11 @@ def test_a_snapshot_changed_between_scan_and_deletion_is_refused(store: _Store, 
     _lock(store.trees, name)
     edit = (store.snapshots / name / "untracked/new.py").write_text
     _on_first_lock(store, monkeypatch, lambda: edit("VALUE = 2  # edited after the scan\n", encoding="utf-8"))
-    assert store.prune(apply=True) == _outcome(refused={name: "snapshot changed since the scan"})
+    outcome = store.prune(apply=True)
+    refused = outcome["refused"]
+    assert list(refused) == [name]
+    assert "changed since the scan" in refused[name]  # the other refusals name a held lock or an existing tree
+    assert {**outcome, "refused": {}} == _outcome()
     assert (store.snapshots / name / "snapshot.json").is_file()
 
 

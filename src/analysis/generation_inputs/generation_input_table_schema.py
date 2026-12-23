@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from src.analysis.presentation import analysis_field_labels as field_labels
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -42,6 +44,7 @@ class TableRowSpec:
 AIRFLOW_SECTION: Final = "Airflow"
 DRYING_SECTION: Final = "Drying"
 UNCATEGORIZED_SECTION: Final = "Other"
+COMPONENT_WEIGHTS: Final = "schedule.component_weights"  # the persisted mapping; its rows and columns are COMPONENT_WEIGHTS.<name>
 COMPONENT_WEIGHT_NAMES: Final = ("smooth", "event", "trend")
 # Display headers of the campaign candidate, rate and failure-reason tables; sampled parameters keep their exact names.
 CANDIDATE_COLUMN_LABELS: Final = MappingProxyType(
@@ -85,12 +88,11 @@ _PARAMETER_ROWS: Final = (
         "Bed structure",
         (
             ("bed.structure.coarse_len_rel", "Coarse corr. length"),
-            ("bed.structure.fine_len_rel", "Fine corr. length"),
+            ("bed.structure.fine_len_x_rel", "Fine corr. length x"),
+            ("bed.structure.fine_len_y_rel", "Fine corr. length y"),
             ("bed.structure.coarse_weight", "Coarse weight"),
             ("bed.structure.fine_weight", "Fine weight"),
             ("bed.structure.cross_scale_corr", "Cross-scale corr."),
-            ("bed.structure.fine_ani_x", "Fine anisotropy x"),
-            ("bed.structure.fine_ani_y", "Fine anisotropy y"),
         ),
     ),
     *_rows(
@@ -108,9 +110,8 @@ _PARAMETER_ROWS: Final = (
         (
             ("kappa_mean", "Scale"),
             ("kappa_cv", "Coefficient of variation"),
-            ("permeability.anisotropy.max_ratio", "Anisotropy ratio cap"),
+            ("permeability.anisotropy.ratio_excess", "Anisotropy ratio excess"),
             ("permeability.anisotropy.exponent", "Anisotropy exponent"),
-            ("permeability.anisotropy.strength", "Anisotropy strength"),
             ("permeability.orientation.jitter", "Orientation jitter"),
             ("permeability.orientation.smooth_len_rel", "Orientation smooth length"),
         ),
@@ -135,14 +136,16 @@ _PARAMETER_ROWS: Final = (
         AIRFLOW_SECTION,
         "Inlet pressure shape",
         (
-            ("pressure_bc.sin_amp", "Sine amplitude"),
-            ("pressure_bc.sin_freq", "Sine frequency"),
-            ("pressure_bc.sin_phase", "Sine phase"),
-            ("pressure_bc.gauss_count", "Gaussian count"),
-            ("pressure_bc.gauss_amp", "Gaussian amplitude"),
-            ("pressure_bc.gauss_width", "Gaussian width"),
-            ("pressure_bc.gauss_jitter", "Gaussian jitter"),
-            ("pressure_bc.linear_amp", "Linear amplitude"),
+            ("pressure_bc.steepness", "Steepness"),
+            ("pressure_bc.cos_share", "Cosine share"),
+            ("pressure_bc.cos_half_waves", "Cosine half waves"),
+            ("pressure_bc.feature_count", "Feature count"),
+            ("pressure_bc.feature_sigma", "Feature width"),
+            ("pressure_bc.feature_offset", "Feature offset"),
+            ("pressure_bc.feature_bump", "Bumps"),
+            ("pressure_bc.linear_amp", "Linear tilt"),
+            ("pressure_bc.plateau_width", "Plateau width"),
+            ("pressure_bc.plateau_flank_max", "Plateau flank cap"),
         ),
     ),
     *_rows(
@@ -152,12 +155,11 @@ _PARAMETER_ROWS: Final = (
             ("initial_moisture.mean_db", "Mean, dry basis"),
             ("initial_moisture.amplitude_db", "Amplitude, dry basis"),
             ("initial_moisture.structure.coarse_len_rel", "Coarse corr. length"),
-            ("initial_moisture.structure.fine_len_rel", "Fine corr. length"),
+            ("initial_moisture.structure.fine_len_x_rel", "Fine corr. length x"),
+            ("initial_moisture.structure.fine_len_y_rel", "Fine corr. length y"),
             ("initial_moisture.structure.coarse_weight", "Coarse weight"),
             ("initial_moisture.structure.fine_weight", "Fine weight"),
             ("initial_moisture.structure.cross_scale_corr", "Cross-scale corr."),
-            ("initial_moisture.structure.fine_ani_x", "Fine anisotropy x"),
-            ("initial_moisture.structure.fine_ani_y", "Fine anisotropy y"),
         ),
     ),
     *_rows(
@@ -224,11 +226,7 @@ _FIELD_ROWS: Final = (
     *_rows(
         AIRFLOW_SECTION,
         "Permeability tensor",
-        (
-            ("Kxx median", "κₓₓ — median"),
-            ("Kxy median", "κₓᵧ — median"),
-            ("Kyy median", "κᵧᵧ — median"),
-        ),
+        tuple((f"{key} median", f"{field_labels.field_display_metadata(key).plain_symbol} — median") for key in ("Kxx", "Kxy", "Kyy")),
     ),
     *_rows(
         AIRFLOW_SECTION,

@@ -12,10 +12,11 @@ Design principles:
   - Frequencies use inverse coordinate units; spectra are normalized per case, so channels of different power units share one
     dimensionless axis and no figure mixes units
   - TaskSpec vector magnitude is derived explicitly from declared components
-  - Channels remain separate: each later channel is drawn thinner and with its own sparse marker, in the plot and in its key glyph,
-    on points of its own wherever a trace has a point per channel, so one that coincides with another stays visible; a curve's
-    q10-q90 band is its two edges, thinner lines in its style and colour with the channel's marker open at its median's bins, and
-    no fill, so overlapping bands never mix into a colour the key lacks; the figure note names them
+  - Channels remain separate: they are drawn opaque in the key's order, each later channel thinner and with its own sparse marker, in
+    the plot and in its key glyph, on points of its own wherever a trace has a point per channel, so one that coincides with another
+    stays visible as the thicker line around it; a curve's q10-q90 band is its two edges, thinner lines in its style and colour
+    with the channel's marker open at its median's bins, each later channel's edges thinner again, and no fill or transparency, so
+    overlapping lines never mix into a colour the key lacks; the figure note names them
   - The colour is the channel in every panel and curve kind; the curve kind (reference, prediction, error) is the line style, and
     every legend swatch has the style of its curves
 
@@ -44,11 +45,12 @@ from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import pandas as pd
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
     from src.analysis.evaluation import evaluation_datasets as dataset_cuts
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
     from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 
     _Color = tuple[float, float, float, float]
@@ -63,8 +65,8 @@ _SUPPORT_NOTE = (
     "Support requires k > 0 and reference power above 10⁻¹² \N{MULTIPLICATION SIGN} its case maximum.\nZero predictions use that numerical floor."
 )
 _CURVE_STYLES: Mapping[str, visual_semantics.LineStyle] = {"Reference demand": "--", "Prediction": "-", "Error": "-."}  # the colour is the channel
-_BAND_EDGE_ALPHA = 0.7  # a q10-q90 band edge stays lighter than the medians
-_BAND_EDGE_WIDTH = 0.6  # and thinner than the thinnest channel
+_WIDEST_BAND_EDGE = 0.9  # the first channel's q10-q90 band edge, thinner than the thinnest channel; each later channel's is thinner
+_THINNEST_BAND_EDGE = 0.3  # the last channel's
 _BAND_NOTE = "Thin lines with open markers bound each curve's q10\N{EN DASH}q90 band over the cases, in its line style and colour"
 _WIDEST_CHANNEL = 2.8  # the first channel's line width; each later channel is thinner, so one drawn over another leaves it visible
 _CHANNEL_WIDTH_STEP = 0.6
@@ -162,20 +164,22 @@ def _band_edges(
 
     Each edge is a thin line in the curve's style and its channel's colour with the channel's marker open at the bins the median
     marks, so coinciding bands stay told apart by channel; no fill, whose overlapping colours the key would lack (``_BAND_NOTE``).
-    A finite edge value without a finite neighbour, which no line segment draws, takes the open marker as well.
+    Each later channel's edges are thinner, so one drawn over a coinciding edge of an earlier channel leaves that edge visible
+    around it. A finite edge value without a finite neighbour, which no line segment draws, takes the open marker as well.
     """
     keywords = _marker_keywords(marks, frequencies.size)
+    _marker, index, channels = marks
+    width = _WIDEST_BAND_EDGE - (_WIDEST_BAND_EDGE - _THINNEST_BAND_EDGE) * index / max(1, channels - 1)
     for edge in edges:
         finite = np.isfinite(edge)
         isolated = finite & ~(np.r_[False, finite[:-1]] | np.r_[finite[1:], False])
         style = {
             "color": color,
-            "alpha": _BAND_EDGE_ALPHA,
             "markerfacecolor": "none",
             "marker": keywords["marker"],
             "markersize": keywords["markersize"],
         }
-        axis.plot(frequencies, edge, linestyle=linestyle, linewidth=_BAND_EDGE_WIDTH, **style, markevery=keywords["markevery"])
+        axis.plot(frequencies, edge, linestyle=linestyle, linewidth=width, **style, markevery=keywords["markevery"])
         if isolated.any():
             axis.plot(frequencies[isolated], edge[isolated], linestyle="none", **style)
 
@@ -201,7 +205,6 @@ def _plot_band(
         color=color,
         linestyle=linestyle,
         linewidth=linewidth,
-        alpha=0.95,
         **_marker_keywords(marks, int(valid.sum())),
     )
     low, high = np.where(q10 > 0.0, (q10, q90), np.nan)[:, valid]  # a log axis has no band edge at or below zero
@@ -209,15 +212,16 @@ def _plot_band(
 
 
 def _summaries(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int,
+    session: EvaluationSession | None,
 ) -> dict[str, sessions.PrefixEvaluationSummary]:
     """Return one validated bounded-prefix summary per frame key."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     if isinstance(max_cases, bool) or not isinstance(max_cases, int) or max_cases <= 0:
         msg = "max_cases must be a positive integer."
         raise ValueError(msg)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         return {key: active_session.prefix_summary(frame, max_cases) for key, frame in datasets.items()}
 
 
@@ -276,13 +280,14 @@ def plot_spectral_demand_prediction_error(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """
     Render every channel's normalized demand/prediction and error spectra: a column per dataset, a spectrum and an error row per model.
 
     Every case spectrum is normalized to unit sum, so channels of different units (Pa², (m/s)²) share one dimensionless axis.
     """
-    summaries = _summaries(datasets, max_cases)
+    summaries = _summaries(datasets, max_cases, session)
     fields = presentation.shared_display_fields(tuple(datasets.values()))
     colors, widths, marks = layout.channel_colors(fields), _channel_widths(fields), _channel_marks(fields)
     groups = series.panel_groups(datasets.labels)
@@ -338,9 +343,10 @@ def plot_spectral_transfer_ratio(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot every channel's supported log spectral transfer: a column per dataset, a transfer and a support row per model."""
-    summaries = _summaries(datasets, max_cases)
+    summaries = _summaries(datasets, max_cases, session)
     fields = presentation.shared_display_fields(tuple(datasets.values()))
     colors, widths, marks = layout.channel_colors(fields), _channel_widths(fields), _channel_marks(fields)
     groups = series.panel_groups(datasets.labels)

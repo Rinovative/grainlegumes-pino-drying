@@ -166,15 +166,15 @@ density_calibration:
     transform: log
   ood_records:
   - record_id: loose_low_density
-    rho_bu_dry_ref: 500
-    eps_bed_ref: 0.51612903
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 573.706667
+    eps_bed_ref: 0.4448
+    basis: porosity 40 percent of the packing band above it; dry bulk density at the
+      inferred dry particle density of the reference
   - record_id: dense_high_density
-    rho_bu_dry_ref: 800
-    eps_bed_ref: 0.22580645
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 679.726667
+    eps_bed_ref: 0.3422
+    basis: porosity 40 percent of the packing band below it; dry bulk density at the
+      inferred dry particle density of the reference
   selection_rule: complete_record_atomic
   provenance:
     evidence: coupled_record
@@ -189,8 +189,10 @@ density_calibration:
   ood_provenance:
     evidence: synthetic_design
     source_refs: []
-    method: Complete loose and dense packing records derived at the fixed reference
-      inferred dry particle density.
+    method: Complete loose and dense packing records of the registry-wide gap and width
+      policy. Their porosities lie 40 percent of the width of packing_porosity_mean_support
+      (15 percent gap plus 25 percent width) above and below that band, and their dry
+      bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
 # Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
 oswin:
@@ -230,10 +232,10 @@ two_compartment_kinetics:
   record_id: rapeseed_two_compartment_kinetics_v1
   components:
     r_surf_0:
-      nominal: 2.0e-04
+      nominal: 4.45e-04
       support:
-        lower: 1.1e-04
-        upper: 3.3e-04
+        lower: 2.0e-04
+        upper: 1.1e-03
       transform: log
     r_int_surf:
       nominal: 0.22
@@ -252,11 +254,12 @@ two_compartment_kinetics:
     evidence: calibration_prior
     source_refs:
     - canola_drying
-    method: r_surf_0 and its support are the earlier design values multiplied by 10, so that the thin-layer drying time of rapeseed from 12 to 6 % wb is about 7.8 h at 40 degC, the literature time of Costa et al. (2020, Eq. 12); r_int_surf and f_surf are unchanged.
+    - rapeseed_drying_lee_2016
+    method: r_surf_0 is the geometric mean, 4.45e-04 1/s (4.4497e-04 unrounded), of the equivalent rates of two sources, found with the configured thin-layer model at nominal r_int_surf and f_surf. Costa et al. (2020, Eq. 12) give 12 to 6 % wb in 7.8 h at 40 degC, which is 2.0e-04 and the earlier nominal; the measured run ended at 0.080 db (10.83 h), so the 6 % wb (0.0638 db) endpoint is an extrapolation of Eq. 12. Eq. 12 is the Page fit RX = exp(-0.161556 t^1.058301) (t in h, air at 40 degC and relative humidity 0.3715) with RX = (X - Xe)/(Xi - Xe) and Xi 0.3653 db; Costa measured Xe but does not report it, so the 7.8 h take this record's Oswin Xe at those conditions, 0.044 db, along the measured curve from Xi (Xe 0 would give 3.95 h). Lee et al. (2016, Table 4, Page fits at 40 degC and relative humidity 0.30, 0.45 and 0.60, half-drying times 0.55, 0.61 and 0.80 h) give 11.0e-04, 9.9e-04 and 7.6e-04, and 9.9e-04 at relative humidity 0.45 is used. The two sources disagree by a factor of 3 to 6 (4.95 for the values used), for the 12 to 6 % wb step 7.8 h against 1.3 to 2.5 h. The support 2.0e-04 to 11e-04 spans both sources, from the Costa value to the fastest Lee value; the earlier support was 1.1e-04 to 3.3e-04. The loader derives the two OOD records from the nominal, 1.1e-04 and 15.6e-04. r_int_surf and f_surf are unchanged.
     applicability:
       evidence_scope: independent whole-particle X_db(t) or moisture-ratio curves
         at known T, RH/omega, airflow and product state; T(t) if available
-      limitation: The rate prior is calibrated to one literature drying time, not fitted to experiments of this bed, and the drying times were not validated as real predictions.
+      limitation: The two sources disagree and the nominal is their geometric middle, not a fit to either; Lee reports a Page fit whose time unit is inferred from the magnitudes and whose initial moisture is not readable, Costa gives one drying time, and the drying times are not validated as real predictions.
   ood_provenance:
     evidence: synthetic_design
     source_refs: []

@@ -256,8 +256,8 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         "config.yaml",
         "--epochs",
         "5",
-        "--rollout-length",
-        "8",
+        "--rollout-length-h",
+        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
@@ -278,8 +278,8 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         "/workspace/repo/config.yaml",
         "--epochs",
         "5",
-        "--rollout-length",
-        "8",
+        "--rollout-length-h",
+        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
@@ -299,8 +299,8 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         "/workspace/repo/config.yaml",
         "--epochs",
         "5",
-        "--rollout-length",
-        "8",
+        "--rollout-length-h",
+        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
@@ -521,6 +521,8 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         "--run-dir",
         str(harness.storage / "second"),
         "--rebuild",
+        "--airflow-run-dir",
+        str(harness.storage / "steady run"),
     )
     assert result.returncode == 0, result.stderr
     arguments = _args(harness.sbatch_capture)
@@ -540,6 +542,8 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         "--run-dir",
         "/workspace/storage/second",
         "--rebuild",
+        "--airflow-run-dir",
+        "/workspace/storage/steady run",
         "--device",
         "cpu" if mode == "cpu" else "cuda",
     ]
@@ -553,6 +557,8 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         ("artifacts", ["--task", "steady_flow", "--device", "cuda"]),
         ("artifacts", ["--run-dir", "/workspace/storage/../runtime/run"]),
         ("artifacts", ["--rebuild"]),
+        ("artifacts", ["--run-dir", "/workspace/storage/run", "--airflow-run-dir", "/workspace/runtime/steady"]),
+        ("artifacts", ["--airflow-run-dir", "/workspace/storage/steady"]),  # a run locator, not a selection
     ],
 )
 def test_invalid_shared_ml_arguments_fail_before_submission(
@@ -573,11 +579,12 @@ def test_invalid_shared_ml_arguments_fail_before_submission(
         [*_resources("gpu"), "--gres", "gpu:0:1", "train", "config.yaml"],
         [*_resources("gpu"), "--gres", "gpu:v100:1", "train", "config.yaml", "--device", "cpu"],
         [*_resources("cpu"), "train", "--resume"],
-        [*_resources("cpu"), "train", "config.yaml", "--rollout-length", "0"],
+        [*_resources("cpu"), "train", "config.yaml", "--rollout-length-h"],
+        [*_resources("cpu"), "train", "config.yaml", "--rollout-length-h", "1", "--rollout-length-h", "2"],
         *[[*_resources("cpu"), "train", "config.yaml", "--lr-scale", value] for value in ("0", "0.0", "-1", "nan", "x")],
         [*_resources("cpu"), "train", "config.yaml", "--lr-scale", "0.5", "--lr-scale", "0.25"],
         [*_resources("cpu"), "optuna", "config.yaml", "--lr-scale", "0.5"],
-        [*_resources("cpu"), "optuna", "config.yaml", "--rollout-length", "8"],
+        [*_resources("cpu"), "optuna", "config.yaml", "--rollout-length-h", "8"],
         *[[*_resources("cpu"), "train", "config.yaml", "--seed", value] for value in ("-1", "01", "x")],
         [*_resources("cpu"), "train", "config.yaml", "--seed", "1", "--seed", "2"],
         [*_resources("cpu"), "optuna", "config.yaml", "--seed", "1"],
@@ -589,6 +596,16 @@ def test_invalid_resource_or_training_arguments_fail_before_submission(harness: 
 
     assert result.returncode != 0
     assert not harness.sbatch_capture.exists()
+
+
+@pytest.mark.parametrize("hours", [".5", "5e-1"])
+def test_rollout_hours_reach_the_preflight_and_the_job_as_written(harness: _Harness, hours: str) -> None:
+    """The launcher leaves parsing and validating the hours to the preflight, the one validator the training CLI shares."""
+    result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--rollout-length-h", hours)
+
+    assert result.returncode == 0, result.stderr
+    assert _args(harness.preflight_capture)[-2:] == ["--rollout-length-h", hours]
+    assert _args(harness.sbatch_capture)[-4:] == ["--rollout-length-h", hours, "--device", "cpu"]
 
 
 def _allocation(harness: _Harness) -> list[str]:

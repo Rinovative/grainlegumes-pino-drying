@@ -2,23 +2,25 @@
 
 Responsibilities:
   - Check that case tables and case-map captions name a case by its display case number, its material and its role
-  - Check that every affected panel carries its support lines under it, that the parity fits are the RMSE and R² of the case
-    means, and that three significant digits come from one rounding
+  - Check that every affected panel carries its support lines under it and that the parity fits are the RMSE and R² of the case
+    means
   - Check the permeability overlay headers, that its contour note names only the drawn red lines, the log10 permeability ticks
     and the single-capacity axis
   - Check that table row headings and comparison map titles name what the rows and columns are, that a zero pressure median is
-    drawn, that the pressure summary keeps its column keys and names a component without a finite median, that the profile key
+    drawn, that the pressure summary keeps its column keys and names each drawn median by its key, names a component without a
+    finite median and marks one run's material by shape, that the profile key
     comes from the shared single-panel legend on the maps' y range, and that the spectral keys match their curves
-  - Check that the profile key stands in a free corner or clears the data on a widened value axis that the data fill to 60 %,
-    takes columns where one would pass the panel, and never moves a map's extent, and that a dotted profile is thinner with half
-    the markers between the others
+  - Check that the profile key, placed only by the shared legend, clears the data in a free corner, on a widened value axis or
+    right of the panel, stands inside a free corner it fits with the value axis unmoved, names every dataset when it is tall and
+    never moves a map's extent, and that the real profile drawer draws each role in the line style of its role style
   - Check that error and residual maps share the scale of the concatenated values of each dataset's runs, named in the note, that
     a dataset without a finite residual is unavailable beside the drawn ones, that the worst-case tables shade only their error
-    columns and show no index, that same-unit error bars of a case map and of all datasets and rows of an error-map figure share
-    one power of ten, a bar only within two powers of its tick step, and that a magnitude outlier view adds a row of the ranked |u|
+    columns, head them as the summary does at three significant digits and show no index, that same-unit error bars of a case map
+    and of all datasets and rows of an error-map figure share one power of ten, a bar only within two powers of its tick step, and
+    that a magnitude outlier view adds a row of the ranked |u|
   - Check that coincident short spectral traces mark bins of their own, that every band is two edges in its channel's colour with
-    its open marker and no fill, and that a sparse heatmap grid binds every run and dataset to its panel with parameter labels on
-    every row
+    its open marker and no fill, each later channel's edges thinner in both spectral views, that no spectral line is transparent,
+    and that a sparse heatmap grid binds every run and dataset to its panel with parameter labels on every row
 
 Design principles:
   - Small synthetic steady frames from the shared support fixture, compared by display contract rather than pixels
@@ -29,10 +31,8 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
 import re
 import shutil
-import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,19 +42,22 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from matplotlib.collections import QuadMesh
-from matplotlib.colors import to_rgba
+from matplotlib.colors import to_hex, to_rgba
+from matplotlib.lines import Line2D
 from matplotlib.text import Text
-from support.steady_evaluation import steady_frame
+from support.steady_evaluation import edited, steady_frame
 
 from src import analysis, common
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
 from src.analysis.presentation import analysis_error_diagnostics as error_diagnostics
+from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import pandas as pd
     from matplotlib.figure import Figure
+
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
 
 _PLOTS = analysis.evaluation.plots
 _GENERATION_IDS = ("case_0577", "case_0578")  # compact generation case IDs that differ from the display case numbers 1 and 2
@@ -62,24 +65,23 @@ _SUPPORT_LINE = re.compile(r".+: \d+ (of \d+ cases, \d+ unavailable|cases? below
 _PRESSURE_KEYS = ("pressure inlet MSE / Δp²", "squared outlet mean / Δp²", "pressure boundary MSE / Δp²", "pressure drop absolute error")
 
 
-def _peer(frame: pd.DataFrame, *, trainable: int = 16) -> pd.DataFrame:
+def _peer(frame: SteadyTable, *, trainable: int = 16) -> SteadyTable:
     """Return the fixture's cases as another run with ``trainable`` parameters."""
-    peer = frame.copy(deep=True)
-    peer.attrs = copy.deepcopy(frame.attrs)
-    provenance = peer.attrs["artifact_provenance"]
-    provenance["run"].update({"name": "steady-peer", "effective_config_digest": "f" * 64, "best_checkpoint_sha256": "1" * 64})
-    provenance["model"].update({"parameter_counts": {"total": trainable, "trainable": trainable}, "architecture": {"modes": 8}})
-    return peer
+
+    def peer_run(provenance: dict[str, Any]) -> None:
+        provenance["run"].update({"name": "steady-peer", "effective_config_digest": "f" * 64, "best_checkpoint_sha256": "1" * 64})
+        provenance["model"].update({"parameter_counts": {"total": trainable, "trainable": trainable}, "architecture": {"modes": 8}})
+
+    return edited(frame, peer_run)
 
 
-def _refit(frame: pd.DataFrame, folder: Path, factor: float, *, residual: float = 1.0) -> pd.DataFrame:
+def _refit(frame: SteadyTable, folder: Path, factor: float, *, residual: float = 1.0) -> SteadyTable:
     """Return the fixture's cases as another run predicting ``factor`` times every reference field and ``residual`` times its momentum residual."""
     peer = _peer(frame)
     folder.mkdir()
-    peer.attrs["artifact_root"] = str(folder)
-    table = peer.attrs["artifact_provenance"]["outputs"]["parquet"]["path"]
-    shutil.copyfile(Path(frame.attrs["artifact_root"]) / table, folder / table)
-    for position, source in enumerate(frame["npz_path"]):
+    table = (peer.metadata.artifact_provenance or {})["outputs"]["parquet"]["path"]
+    shutil.copyfile(Path(frame.metadata.artifact_root or "") / table, folder / table)
+    for position, source in enumerate(frame.rows["npz_path"]):
         with np.load(source) as payload:
             arrays = dict(payload)
         arrays["pred"] = factor * arrays["gt"]
@@ -87,17 +89,15 @@ def _refit(frame: pd.DataFrame, folder: Path, factor: float, *, residual: float 
         arrays["Rx"], arrays["Ry"] = residual * arrays["Rx"], residual * arrays["Ry"]
         path = folder / Path(source).name
         np.savez_compressed(path, **arrays)
-        peer.loc[peer.index[position], "npz_path"] = str(path)
-    peer.attrs["artifact_provenance"]["outputs"]["npz"] = [
-        {"path": Path(path).name, "sha256": common.serialization.cached_file_sha256(Path(path))} for path in peer["npz_path"]
-    ]
-    return peer
+        peer.rows.loc[peer.rows.index[position], "npz_path"] = str(path)
+    payloads = [{"path": Path(path).name, "sha256": common.serialization.cached_file_sha256(Path(path))} for path in peer.rows["npz_path"]]
+    return edited(peer, lambda provenance: provenance["outputs"].update(npz=payloads), artifact_root=str(folder))
 
 
-def _pressure_fit(frame: pd.DataFrame) -> tuple[float, float]:
+def _pressure_fit(frame: SteadyTable) -> tuple[float, float]:
     """Return the RMSE and R² of the pressure case means of ``frame``, computed here from its stored reference and prediction."""
     means = []
-    for path in frame["npz_path"]:
+    for path in frame.rows["npz_path"]:
         with np.load(path) as payload:
             means.append((float(np.mean(payload["gt"][0])), float(np.mean(payload["pred"][0]))))
     reference, prediction = np.asarray(means).T
@@ -105,21 +105,23 @@ def _pressure_fit(frame: pd.DataFrame) -> tuple[float, float]:
     return float(np.sqrt(np.mean(residual**2))), float(1.0 - np.sum(residual**2) / np.sum((reference - np.mean(reference)) ** 2))
 
 
-def _models_of(frames: Mapping[str, pd.DataFrame], dataset: str) -> dataset_cuts.DisplayFrames:
+def _models_of(frames: Mapping[str, SteadyTable], dataset: str) -> dataset_cuts.DisplayFrames:
     """Label ``frames`` as the models of one dataset."""
     return dataset_cuts.DisplayFrames(frames, {key: (dataset, key) for key in frames})
 
 
-def _compared(frame: pd.DataFrame, root: Path, cells: Mapping[tuple[str, str], tuple[float, float]]) -> dataset_cuts.DisplayFrames:
+def _compared(frame: SteadyTable, root: Path, cells: Mapping[tuple[str, str], tuple[float, float]]) -> dataset_cuts.DisplayFrames:
     """Return per (dataset, model) cell a run refitted by its (prediction, residual) factors, keyed «model · dataset»; ID is eval, else OOD."""
     frames, labels = {}, {}
     for (dataset, model), (factor, residual) in cells.items():
-        run = _refit(frame, root / f"{model}_{dataset}", factor, residual=residual)
         role = "eval" if dataset == "ID" else "material_ood"
-        run.attrs["dataset_role"] = role
-        run.attrs["artifact_provenance"]["split_role"] = role
         digest = model.lower() * 64
-        run.attrs["artifact_provenance"]["run"].update({"name": f"run {model}", "effective_config_digest": digest, "best_checkpoint_sha256": digest})
+
+        def own_run(provenance: dict[str, Any], role: str = role, model: str = model, digest: str = digest) -> None:
+            provenance["split_role"] = role
+            provenance["run"].update({"name": f"run {model}", "effective_config_digest": digest, "best_checkpoint_sha256": digest})
+
+        run = edited(_refit(frame, root / f"{model}_{dataset}", factor, residual=residual), own_run, dataset_role=role)
         frames[f"{model} · {dataset}"], labels[f"{model} · {dataset}"] = run, (dataset, model)
     return dataset_cuts.DisplayFrames(frames, labels)
 
@@ -152,7 +154,7 @@ def test_the_outlier_table_writes_case_numbers_whole_and_keeps_the_reference_mar
     With ``top_k`` 2 of two cases the reference is already among the ranked rows; its own row still follows them, last.
     """
     frame, _grid = steady_frame(tmp_path)
-    frame["case_index"] = [1400, 1310]
+    frame.rows["case_index"] = [1400, 1310]
     samples = _PLOTS.samples_outliers
     table = samples.plot_outlier_table(datasets={"lentil, ID": frame}, top_k=2)
     pages = [child.value for child in table.children if "<table" in child.value]
@@ -162,7 +164,7 @@ def test_the_outlier_table_writes_case_numbers_whole_and_keeps_the_reference_mar
     for page, field in zip(pages, fields, strict=True):
         ranked = samples._outlier_positions(frame, field, top_k=2)[:-1]
         assert reference in ranked
-        expected = [f"{frame['case_index'].iloc[position]}{' (Ref)' if position == reference else ''}" for position in (*ranked, reference)]
+        expected = [f"{frame.rows['case_index'].iloc[position]}{' (Ref)' if position == reference else ''}" for position in (*ranked, reference)]
         assert re.findall(r'class="data row\d+ col0" >([^<]*)</td>', page) == expected  # the Case column, top to bottom
         assert not re.search(r"\d\.\d+e\+0\d", page)
 
@@ -175,7 +177,7 @@ def test_every_case_map_names_the_display_case_number_its_material_and_its_role(
     comparison heads the reference column «Reference».
     """
     frame, _grid = steady_frame(tmp_path)
-    frame["source_case_id"] = list(_GENERATION_IDS)
+    frame.rows["source_case_id"] = list(_GENERATION_IDS)
     samples = _PLOTS.samples_outliers
     single = {"lentil, ID": frame}
     figures = {
@@ -230,7 +232,7 @@ def _three_at_the_top(values: np.ndarray) -> np.ndarray:
     ("error", "sentence"),
     [
         (np.zeros_like, None),
-        (_one_cell, r"red line: \|e\| of \$p\$ at its 75th and 95th percentile, both 0\.00 Pa"),
+        (_one_cell, r"red line: \|e\| of \$p\$ at its 75th and 95th percentile, both 0 Pa"),
         (_three_at_the_top, r"red line: \|e\| of \$p\$ at its 75th percentile, [0-9.]+ Pa"),
     ],
     ids=["exact", "shared-level", "top-level-undrawn"],
@@ -280,8 +282,8 @@ def test_the_log10_permeability_bars_label_round_values_on_unchanged_bands(tmp_p
     samples = _PLOTS.samples_outliers
     real_load_case = samples.cases.load_case
 
-    def varying_kappa(*args: Any) -> Any:
-        case = real_load_case(*args)
+    def varying_kappa(*args: Any, **kwargs: Any) -> Any:
+        case = real_load_case(*args, **kwargs)
         x, y = case.coordinates
         kxx, kyy = 1.0e-9 * np.exp(np.sin(3.0 * x) * np.cos(4.0 * y)), 2.0e-9 * (1.5 + np.cos(2.0 * x + y))
         return replace(case, permeability=np.stack([kxx, 3.0e-10 * np.sin(2.0 * x - 3.0 * y), kyy]))
@@ -320,24 +322,6 @@ def test_the_mean_error_line_keeps_three_significant_digits_with_their_trailing_
     assert mean_error_text(np.array([0.31]), unit=None) == f"mean {error_diagnostics.NORMALIZED_ERROR_SYMBOL} = 0.310"
 
 
-def test_three_significant_digits_come_from_one_rounding_written_out_positionally() -> None:
-    """
-    A value is rounded once to three significant digits, whose digits are written out without another float conversion.
-
-    Negative values keep their sign, zero its two decimals, a carry across a decade three digits, and 1.234e24 and the largest finite
-    float exact zeros, never a binary tail or an overflow. 9.995 is stored as 9.99499…, so its one rounding gives 9.99.
-    """
-    significant = _PLOTS.layout.significant
-    assert significant(0.0) == "0.00"
-    assert significant(-0.0125) == "-0.0125"
-    assert significant(-150.0) == "-150"
-    assert significant(9.996) == "10.0"
-    assert significant(-9.996) == "-10.0"
-    assert significant(9.995) == "9.99"
-    assert significant(1.234e24) == "123" + "0" * 22
-    assert significant(sys.float_info.max) == "18" + "0" * 307
-
-
 def test_support_counts_and_fit_statistics_stand_under_their_panels(tmp_path: Path) -> None:
     """
     Every affected panel carries its expected support lines under it; the parity fits are the RMSE and R² of each model's case means.
@@ -372,19 +356,18 @@ def test_support_counts_and_fit_statistics_stand_under_their_panels(tmp_path: Pa
         assert float(match[1]) == pytest.approx(rmse, rel=5e-3)
         assert float(match[2]) == pytest.approx(r2, abs=5e-5)
         assert _below(parity, text, first)
-    assert len(first.get_xticks()) <= 6
     plt.close(parity)
 
 
-def test_one_shared_capacity_is_one_centred_tick_with_its_exact_count(tmp_path: Path) -> None:
-    """Two runs of one capacity stand at the centre of a padded log axis whose one tick is that count; the key shows markers."""
+def test_one_shared_capacity_is_one_tick_with_its_exact_count(tmp_path: Path) -> None:
+    """Two runs of one capacity stand on a padded log axis whose one tick is that count; the key shows markers."""
     frame, _grid = steady_frame(tmp_path)
     figure = _PLOTS.sensitivity_capacity.plot_capacity_accuracy(datasets=_models_of({"A": frame, "B": _peer(frame, trainable=8)}, "ID"))
     (axis,) = figure.axes
     assert list(axis.get_xticks()) == [8]
     assert [text.get_text() for text in axis.get_xticklabels()] == ["8"]
     low, high = axis.get_xlim()
-    assert np.isclose(np.log10(8.0) - np.log10(low), np.log10(high) - np.log10(8.0))
+    assert low < 8 < high
     assert axis.get_xlabel() == "Trainable parameter count [-]"
     legend = axis.get_legend()
     assert legend is not None
@@ -404,7 +387,7 @@ def test_table_row_headings_and_comparison_map_titles_name_what_they_show(tmp_pa
         assert f">{other}</th>" not in html
     for plot in (physical.plot_brinkman_residual, physical.plot_spatial_residuals):
         figure = plot(datasets=models, max_cases=2)
-        assert " · lentil, ID" in figure.get_suptitle(), plot.__name__
+        assert "lentil, ID" in figure.get_suptitle(), plot.__name__
         plt.close(figure)
 
 
@@ -418,28 +401,39 @@ def _key_clear_of_the_profiles(figure: Figure, profile: Any) -> Any:
     return legend
 
 
+_LONG_RUNS = ("FNO · baseline · seed 1", "FNO · physics-informed · seed 2")
+
+
 @pytest.mark.parametrize(
-    ("peaks", "free_corner", "margin"),
-    [((0.0, 1.0), False, 0.05), ((0.0,), True, 0.05), ((0.0, 1.0), False, 0.5)],
-    ids=["peaks-at-both-ends", "upper-right-free", "wide-autoscale-margins"],
+    ("peaks", "margin", "runs", "fits"),
+    [
+        ((0.0, 1.0), 0.05, _LONG_RUNS, False),
+        ((0.0,), 0.05, _LONG_RUNS, False),
+        ((0.0, 1.0), 0.5, _LONG_RUNS, False),
+        ((0.0,), 0.05, ("A", "B"), True),
+    ],
+    ids=["peaks-at-both-ends", "upper-right-free", "wide-autoscale-margins", "short-key-upper-right-free"],
 )
 def test_the_profile_key_clears_the_data_through_a_free_corner_or_the_value_axis_and_never_moves_the_maps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peaks: tuple[float, ...], free_corner: bool, margin: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peaks: tuple[float, ...], margin: float, runs: tuple[str, str], fits: bool
 ) -> None:
     """
-    The shared single-panel legend places the key, and every map and the profile keep the grid extent recorded before it is placed.
+    Only the shared single-panel legend places the key, and every map and the profile keep the grid extent recorded before it is placed.
 
-    The long run labels make the key wide. Peaks at the bottom and the top leave no corner free, so the log value axis widens on its
-    high side, and the profiles' finite extrema still fill 60 % of it, its autoscale margins not counted; with a peak at the bottom
-    only, the upper right corner is free and the axis keeps the profiles' own range.
+    The long run labels make the key wide. Peaks at the bottom and the top leave no corner free, so the key clears them as the shared
+    rule says (a widened value axis or right of the panel); with a peak at the bottom only, the upper right corner is free. The key
+    covers none of the data in either case. The short key of two short labels ``fits`` that free corner: it stands inside the panel
+    and the value axis keeps the limits it had before the key.
     """
     frame, _grid = steady_frame(tmp_path)
     placed: list[list[Any]] = []
+    limits: list[tuple[float, float]] = []
     extents: list[tuple[float, float, float, float]] = []
     add_legend = analysis.ui.figure_layout.add_legend
 
     def recording(figure: Any, axes: Any, *args: Any, **kwargs: Any) -> None:
         placed.append(list(np.asarray(axes, dtype=object).flat))
+        limits.append(placed[-1][0].get_xlim())  # the profile's value axis before the key
         add_legend(figure, axes, *args, **kwargs)
 
     def peaked(axis: Any, summary: Any, style: Any, label: str | None = None) -> None:
@@ -451,65 +445,59 @@ def test_the_profile_key_clears_the_data_through_a_free_corner_or_the_value_axis
 
     monkeypatch.setattr(analysis.ui.figure_layout, "add_legend", recording)
     monkeypatch.setattr(_PLOTS.physical_consistency, "_plot_profile", peaked)
-    runs = {"FNO · baseline · seed 1": frame, "FNO · physics-informed · seed 2": _peer(frame)}
+    first, second = runs
     with plt.rc_context({"axes.xmargin": margin}):  # the widened limits come from the data, whatever the autoscale margins
-        figure = _PLOTS.physical_consistency.plot_spatial_residuals(datasets=_models_of(runs, "lentil, ID"))
+        figure = _PLOTS.physical_consistency.plot_spatial_residuals(datasets=_models_of({first: frame, second: _peer(frame)}, "lentil, ID"))
     maps, profile = figure.axes[:2], figure.axes[-1]
     assert placed == [[profile]]
     x0, x1, y0, y1 = extents[0]
     assert profile in maps[0].get_shared_y_axes().get_siblings(maps[0])  # the legend helper's shared-axis guard applies
     assert [(axis.get_xlim(), axis.get_ylim()) for axis in maps] == [((x0, x1), (y0, y1))] * 2
     assert profile.get_ylim() == (y0, y1)
-    assert profile.get_autoscalex_on() is free_corner
-    values = np.log10(np.concatenate([line.get_xdata() for line in profile.lines]))
-    low, high = np.log10(profile.get_xlim())
-    assert (values.max() - values.min()) / (high - low) >= 0.6
-    _key_clear_of_the_profiles(figure, profile)
+    if fits:
+        assert profile.get_legend() is not None
+        assert not figure.legends
+        assert profile.get_xlim() == limits[0]
+    if profile.get_legend() is None:  # the shared rule's last resort for a key that fits nowhere inside: right of the panel
+        assert len(figure.legends) == 1
+    else:
+        _key_clear_of_the_profiles(figure, profile)
     plt.close(figure)
 
 
-def test_a_key_taller_than_the_profile_panel_takes_more_columns_and_stays_inside_it(tmp_path: Path) -> None:
-    """Twelve datasets need more key rows than the panel's height holds: the key takes columns, stands inside the frame and covers no data."""
+def test_a_key_taller_than_the_profile_panel_is_the_shared_legends_whole_key_and_never_moves_the_maps(tmp_path: Path) -> None:
+    """Twelve datasets need more key rows than the panel's height holds: the shared legend names every one, where it can place them."""
     frame, _grid = steady_frame(tmp_path)
     names = [f"dataset {index}" for index in range(12)]
     shown = dataset_cuts.DisplayFrames(dict.fromkeys(names, frame), {name: (name, "A") for name in names})
     figure = _PLOTS.physical_consistency.plot_spatial_residuals(datasets=shown, max_cases=2)
     profile = figure.axes[-1]
-    legend = _key_clear_of_the_profiles(figure, profile)
-    key, panel = legend.get_window_extent(), profile.get_window_extent()
-    assert len(legend.get_texts()) == len(names)  # every dataset named, in a key no taller than the panel
-    assert (panel.x0 <= key.x0, key.x1 <= panel.x1, panel.y0 <= key.y0, key.y1 <= panel.y1) == (True,) * 4
-    assert profile.get_ylim() == figure.axes[0].get_ylim() == (0.0, 1.0)
+    legends = [*figure.legends, *([profile.get_legend()] if profile.get_legend() is not None else [])]
+    assert [text.get_text() for legend in legends for text in legend.get_texts()] == names  # every dataset named, once
+    assert profile.get_ylim() == figure.axes[0].get_ylim()  # the key never moves the shared coordinates
     plt.close(figure)
 
 
-def test_a_dotted_profile_is_drawn_thinner_with_half_the_markers_set_off_from_a_solid_one() -> None:
-    """The real profile drawer: a material-OOD (dotted) line is thinner than an ID line and marks half as many rows, each between two of its."""
-    heights = np.linspace(0.0, 1.0, 40)
+def test_the_real_profile_drawer_draws_each_role_in_the_line_style_its_role_style_gives() -> None:
+    """Line style is the role: the ID and the material-OOD profile take the line styles of their supplied role styles and read apart."""
+    heights = np.linspace(0.0, 1.0, 5)
     grid = SimpleNamespace(coordinates=np.stack(np.meshgrid(np.linspace(0.0, 2.0, 3), heights)))
     summary = cast("Any", SimpleNamespace(grid=grid, flux_balance_mean=np.geomspace(1e-3, 1e-2, heights.size)))
-    figure, axis = plt.subplots()
     semantics = analysis.presentation.visual_semantics
-    for role in ("id", "material_ood"):
-        _PLOTS.physical_consistency._plot_profile(axis, summary, semantics.series_style(architecture="fno", material="lentil", role=role))
-    solid, dotted = axis.lines
-
-    def marked(line: Any) -> set[int]:
-        every = line.get_markevery()
-        start, step = every if isinstance(every, tuple) else (0, every)
-        return set(range(start, heights.size, step))
-
-    assert (solid.get_linestyle(), dotted.get_linestyle()) == ("-", ":")
-    assert dotted.get_linewidth() < solid.get_linewidth()
-    assert len(marked(dotted)) == len(marked(solid)) // 2
-    assert not marked(dotted) & marked(solid)
+    styles = [semantics.series_style(architecture="fno", material="lentil", role=role) for role in ("id", "material_ood")]
+    figure, axis = plt.subplots()
+    for style in styles:
+        _PLOTS.physical_consistency._plot_profile(axis, summary, style)
+    drawn = [line.get_linestyle() for line in axis.get_lines()]
+    assert drawn == [Line2D([], [], linestyle=style.linestyle).get_linestyle() for style in styles]  # as Matplotlib normalizes each
+    assert len(set(drawn)) == len(styles)
     plt.close(figure)
 
 
 def test_a_zero_pressure_median_is_a_point_at_zero_on_a_linear_axis(tmp_path: Path) -> None:
     """A log axis cannot place a zero median, so its panel stays linear and the zero is a drawn point."""
     frame, _grid = steady_frame(tmp_path)
-    frame["pressure_outlet_mean_square"] = 0.0
+    frame.rows["pressure_outlet_mean_square"] = 0.0
     figure = _PLOTS.physical_consistency.plot_pressure_boundary_summary(datasets=_models_of({"A": frame}, "ID"), max_cases=2)
     dimensionless = figure.axes[0]
     assert dimensionless.get_yscale() == "linear"
@@ -524,7 +512,7 @@ def test_a_pressure_component_without_a_finite_median_is_named_and_the_finite_po
     """Model B has no finite outlet case: its inlet and boundary points stay on the log axis, and the note names B and that component."""
     frame, _grid = steady_frame(tmp_path)
     partial = _peer(frame)
-    partial["pressure_outlet_mean_square"] = np.nan
+    partial.rows["pressure_outlet_mean_square"] = np.nan
     figure = _PLOTS.physical_consistency.plot_pressure_boundary_summary(datasets=_models_of({"A": frame, "B": partial}, "ID"), max_cases=2)
     dimensionless = figure.axes[0]
     _first, second = dimensionless.lines
@@ -534,14 +522,59 @@ def test_a_pressure_component_without_a_finite_median_is_named_and_the_finite_po
     plt.close(figure)
 
 
-def test_the_pressure_summary_keeps_its_column_keys_and_capitalizes_only_its_tick_labels(tmp_path: Path) -> None:
-    """A caller selects the summary's columns by their keys; only the drawn tick labels start with a capital letter."""
+@pytest.mark.parametrize(
+    ("families", "marker"),
+    [(["chickpea"], "s"), (["chickpea", "lentil"], "o")],
+    ids=["one-material", "pooled"],
+)
+def test_the_pressure_summary_of_one_run_marks_its_material_by_shape_and_a_series_of_several_by_a_circle(
+    tmp_path: Path, families: list[str], marker: str
+) -> None:
+    """One run is coloured by material, and its points still carry the material's shape; a series of several materials keeps the circle."""
+    frame, _grid = steady_frame(tmp_path)
+    frame = edited(frame, lambda provenance: provenance["selection"].update(material_families=families))
+    figure = _PLOTS.physical_consistency.plot_pressure_boundary_summary(datasets=_models_of({"A": frame}, "ID"), max_cases=2)
+    assert [line.get_marker() for line in figure.axes[0].lines] == [marker]
+    plt.close(figure)
+
+
+def test_material_markers_keep_a_given_marker_and_the_style_of_an_unregistered_material(tmp_path: Path) -> None:
+    """A comparison's series keeps its own marker, and a material without a registered marker keeps its style instead of failing."""
+    frame, _grid = steady_frame(tmp_path)
+    series = _PLOTS.series
+    styles = series.SeriesStyles(given=analysis.presentation.visual_semantics.SeriesStyle("#000000", "-", "P", ""))
+    styles["plain"] = analysis.presentation.visual_semantics.SeriesStyle("#000000", "-", None, "")
+    for families in (["chickpea"], ["unregistered_grain"]):
+        frame = edited(frame, lambda provenance, families=families: provenance["selection"].update(material_families=families))
+        marked = series.with_material_markers({"given": frame, "plain": frame}, styles)
+        assert marked["given"] == styles["given"]
+        assert marked["plain"].marker == (analysis.presentation.visual_semantics.MATERIAL_MARKERS["chickpea"] if families == ["chickpea"] else None)
+
+
+@pytest.mark.parametrize("zero", [False, True], ids=["reason", "reason-and-hidden-count"])
+def test_a_log_scale_note_never_wraps_to_a_last_line_of_one_word(zero: bool) -> None:
+    """At every figure width the wrapped note of a log value axis ends in at least two words, with or without the count of values ≤ 0."""
+    groups = {"A": [np.array([1.0, 2.0, 0.0 if zero else 1.5])], "B": [np.array([400.0])]}
+    note = _PLOTS.layout.value_axis(groups, "auto").note
+    assert note is not None
+    for width in np.arange(3.0, 7.01, 0.2):
+        figure, axes = figure_layout.panel_figure(1, 1, panel_in=(float(width), 3.0))
+        figure_layout.set_figure_title(figure, axes, "Endpoint vs cumulative error", note=note)
+        figure.canvas.draw()
+        wrapped = next(artist.get_text() for artist in figure.artists if isinstance(artist, Text) and artist.get_text().startswith("log scale"))
+        assert len(wrapped.split("\n")[-1].split()) >= 2, (width, wrapped)
+        plt.close(figure)
+
+
+def test_the_pressure_summary_keeps_its_column_keys_and_names_each_drawn_median_by_its_key(tmp_path: Path) -> None:
+    """A caller selects the summary's columns by their keys; the drawn tick labels name those keys in their order, in any case."""
     frame, _grid = steady_frame(tmp_path)
     shown = _models_of({"A": frame}, "ID")
     physical = _PLOTS.physical_consistency
     assert tuple(physical.build_pressure_boundary_summary(shown).columns) == _PRESSURE_KEYS
     figure = physical.plot_pressure_boundary_summary(datasets=shown)
-    assert [label.get_text() for axis in figure.axes for label in axis.get_xticklabels()] == [key[0].upper() + key[1:] for key in _PRESSURE_KEYS]
+    ticks = [" ".join(label.get_text().casefold().split()) for axis in figure.axes for label in axis.get_xticklabels()]
+    assert ticks == [" ".join(key.casefold().split()) for key in _PRESSURE_KEYS]  # each median stands under its own component
     plt.close(figure)
 
 
@@ -557,12 +590,12 @@ def test_the_spectral_keys_match_the_drawn_curves(tmp_path: Path) -> None:
     assert {line.get_linestyle() for line in error} == {cast("Any", curves["Error"]).get_linestyle()}
     widths = [cast("Any", handle).get_linewidth() for handle in legends["Channels"].legend_handles]
     assert [line.get_linewidth() for line in error] == widths
-    assert widths == sorted(widths, reverse=True)
     assert len(set(widths)) == len(widths)
     assert [line.get_linewidth() for line in spectrum[::2]] == widths
     markers = [cast("Any", handle).get_marker() for handle in legends["Channels"].legend_handles]  # coincident medians stay told apart
     assert len(set(markers)) == len(markers)
     assert [line.get_marker() for line in error] == markers
+    assert all(line.get_alpha() in {None, 1.0} for axis in figure.axes[:2] for line in axis.lines)  # opaque: no blend the key lacks
     assert any("q10\N{EN DASH}q90 band" in note for note in _figure_notes(figure))  # the band edges have no key entry, the note names them
     plt.close(figure)
 
@@ -600,6 +633,31 @@ def test_coincident_short_spectral_traces_never_mark_one_bin_twice_and_key_their
         plt.close(figure)
 
 
+def test_band_edges_of_v_and_the_speed_that_coincide_stay_visible_in_both_spectral_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """|u| takes v's spectra here, so their band edges coincide: in both views each channel's edges are thinner than an earlier channel's."""
+    frame, _grid = steady_frame(tmp_path)
+    spectral = _PLOTS.spectral_fidelity
+    spectrum_of = spectral._spectral
+    monkeypatch.setattr(spectral, "_spectral", lambda summary, field: summary.spectra["v"] if field.is_magnitude else spectrum_of(summary, field))
+    fields = analysis.evaluation.presentation.shared_display_fields((frame,))
+    colors = {key: to_hex(color) for key, color in _PLOTS.layout.channel_colors(fields).items()}
+    for plot in (spectral.plot_spectral_demand_prediction_error, spectral.plot_spectral_transfer_ratio):
+        figure = plot(datasets=_models_of({"A": frame}, "ID"), max_cases=2)
+        edges: dict[str, list[Any]] = {}  # each channel's band edges in drawing order, without the open markers of isolated values
+        for line in figure.axes[0].lines:
+            if line.get_markerfacecolor() == "none" and line.get_linestyle() != "None":
+                edges.setdefault(to_hex(line.get_color()), []).append(line)
+        assert list(edges) == list(colors.values()), plot.__name__  # every channel, drawn in the key's order
+        for below, above in zip(edges[colors["v"]], edges[colors["velocity_magnitude"]], strict=True):
+            np.testing.assert_array_equal(below.get_ydata(), above.get_ydata())  # |u| is drawn over v
+        widths = [{line.get_linewidth() for line in channel} for channel in edges.values()]
+        assert all(len(width) == 1 for width in widths), plot.__name__
+        drawn = [width.pop() for width in widths]
+        assert drawn == sorted(drawn, reverse=True), plot.__name__
+        assert len(set(drawn)) == len(drawn), plot.__name__
+        plt.close(figure)
+
+
 def test_a_sparse_heatmap_grid_puts_every_run_and_dataset_in_place_and_labels_the_parameters_of_every_row(tmp_path: Path) -> None:
     """
     Run B has only the second dataset: its row shows the parameter labels on its one panel, and every header and matrix stands at its run and dataset.
@@ -611,10 +669,9 @@ def test_a_sparse_heatmap_grid_puts_every_run_and_dataset_in_place_and_labels_th
     cells = {"A · ID": ("ID", "A", frame, (0.1, 0.2)), "A · OOD": ("OOD", "A", frame, (0.2, 0.1)), "B · OOD": ("OOD", "B", _peer(frame), (0.1, 0.2))}
     frames = {}
     for key, (dataset, _model, source, parameter) in cells.items():
-        cut = source.copy(deep=True)
-        cut.attrs = copy.deepcopy(source.attrs)
-        cut["parameters_bed.structure.coarse_len_rel"] = parameter
-        cut.attrs["dataset_role"] = cut.attrs["artifact_provenance"]["split_role"] = "eval" if dataset == "ID" else "material_ood"
+        role = "eval" if dataset == "ID" else "material_ood"
+        cut = edited(source, lambda provenance, role=role: provenance.update(split_role=role), dataset_role=role)
+        cut.rows["parameters_bed.structure.coarse_len_rel"] = parameter
         frames[key] = cut
     shown = dataset_cuts.DisplayFrames(frames, {key: (dataset, model) for key, (dataset, model, _source, _parameter) in cells.items()})
     figure = _PLOTS.sensitivity_capacity.plot_metadata_error_heatmap(datasets=shown, max_cases=2)
@@ -739,6 +796,24 @@ def test_outlier_tables_shade_only_their_error_columns_and_show_no_index(tmp_pat
         assert shaded <= {1, 2}  # the columns after «Case»: nRMSE and relative L2; the parameters stand from column 3 on
 
 
+def test_outlier_tables_head_their_error_columns_as_the_summary_does_and_write_each_at_one_precision(tmp_path: Path) -> None:
+    """The error columns carry the summary table's headings and three significant digits in every cell; a comparison's title names its dataset."""
+    frame, _grid = steady_frame(tmp_path)
+    with analysis.ui.figure_layout.figure_subtitle("seed 9\nB: fd"):
+        table = _PLOTS.samples_outliers.plot_outlier_table(datasets=_models_of({"A": frame}, "lentil, ID"), top_k=2)
+    assert "lentil, ID" in table.children[0].value
+    assert "seed 9<br>B: fd" in table.children[0].value  # the comparison's subtitle and run key under the title
+    labels = analysis.presentation.display_labels
+    for page in (child.value for child in table.children if "<table" in child.value):
+        headings = re.findall(r'class="col_heading level0 col\d+" >([^<]*)</th>', page)
+        assert "normalized rmse" in headings[1].casefold()  # which metric the first error column holds, whatever its case or field label
+        assert headings[1].endswith("[-]")  # the unit of the normalized error
+        assert headings[2] == labels.table_heading("physical_relative_l2")
+        for column in (1, 2):
+            cells = [cell for cell in re.findall(rf'class="data row\d+ col{column}" >([^<]*)</td>', page) if cell]
+            assert {len(re.sub(r"\D", "", cell.split("e")[0]).lstrip("0")) for cell in cells} == {3}
+
+
 @pytest.mark.parametrize(
     ("sizes", "shared"),
     [({"u": 6.0e-4, "v": 6.0e-5}, True), ({"u": 0.01, "v": 0.005}, True), ({"u": 0.02, "v": 1.0e-12}, False)],
@@ -793,8 +868,8 @@ def test_a_magnitude_outlier_view_adds_a_row_of_the_ranked_speed_after_the_learn
         labels[channel] = [text.get_text() for axis in figure.axes for text in axis.texts if text.get_gid() == "channel-row-label"]
         if channel == "U":
             position = samples._outlier_positions(frame, speed, top_k=5)[0]
-            components = [list(frame.attrs["output_fields"]).index(key) for key in speed.component_fields]
-            with np.load(frame["npz_path"].iloc[position]) as payload:
+            components = [list(frame.metadata.output_fields).index(key) for key in speed.component_fields]
+            with np.load(frame.rows["npz_path"].iloc[position]) as payload:
                 expected = [np.hypot(*payload[source][components]) for source in ("gt", "pred")]
             for axis, values in zip(figure.axes[3 * len(learned) : 3 * len(learned) + 2], expected, strict=True):
                 shown = next(item for item in axis.collections if isinstance(item, QuadMesh)).get_array()

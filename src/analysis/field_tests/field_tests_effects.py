@@ -4,9 +4,9 @@ Responsibilities:
   - Bind the frozen stage-A results (roster version and digest, admitted tolerance table, verdict file and its header) and
     refuse unless the verdict module's own assembly reproduces the persisted inventory, its threshold sides and row verdicts
   - Admit the yardstick runs' identities and their saved Train membership against the Dataset manifest, and measure case
-    quantities of interest in physical units after checking each case's contract: transient duration, progress, moisture
-    spread, exhaust air and bed temperature at the case's own drying phase, steady pressure drop, outlet velocity,
-    non-uniformity and wall-core contrast
+    quantities of interest in physical units after checking each case's contract: transient duration (the D1 time to
+    target), progress, moisture spread, exhaust air and bed temperature at the case's own drying phase, steady pressure
+    drop, outlet velocity, non-uniformity and wall-core contrast
   - Reduce every persisted comparison to signed differences and effect sizes against the Train scale, with resolution
     flags from the gate replicates, a locality index per state field, phase support, and level, base and row summaries
   - Derive the exploratory disposition, merge and range flags (range claims checked against the frozen Source registry),
@@ -32,8 +32,9 @@ This module does NOT:
 Notes:
   The statistic is a tested-range response at the stage-A bases (plan v4 of item 230), not a global sensitivity index.
   Effect sizes are ``d = |delta| / scale``, the scale 1.4826 x MAD over the material's ID Train cases (the pooled ID
-  benchmark only for a base of a declared material-OOD material). Transient phase quantities are interpolated linearly
-  between stored hours at ``tau = t / t_stop``, a censored case included; a phase outside the stored window is missing.
+  benchmark only for a base of a declared material-OOD material). T1 is the D1 time to target of the case's admitted
+  completion record, its stop for a censored case (a lower bound). Transient phase quantities are interpolated linearly
+  between stored hours at ``tau = t / T1``, a censored case included; a phase outside the stored window is missing.
   ``DEFINITIONS`` holds every threshold, band, rule order and table; its digest is part of the result digest. Floats are
   persisted with 12 significant digits.
 
@@ -183,7 +184,7 @@ _TORCH_THREADS: Final = 1
 DEFINITIONS: Final = {
     "plan": "PLAN_EFFECTS v4 (items 223 and 230)",
     "qois": QOIS,
-    "phases": {"points": PHASES, "rule": "tau = t / t_stop of each case, censored too; linear between the bracketing stored hours only"},
+    "phases": {"points": PHASES, "rule": "tau = t / T1 (D1 time to target; censored: the stop); linear between the bracketing stored hours only"},
     "train_population": TRAIN_POPULATION,
     "scale": {
         "spread": f"{MAD_SCALE} x MAD over the material's ID Train cases; censored Train cases are counted and excluded",
@@ -228,6 +229,7 @@ EFFECTS_PROJECTION: Final = common.code_identity.CodeProjection(
         "datasets/packages/dataset_packages_manifest.py",
         "datasets/preprocessing/dataset_preprocessing_splits.py",
         "domain/domain_moisture.py",
+        "domain/domain_time_axis.py",
         "experiments/experiments_run.py",
         "generation/field_tests/generation_field_tests_planning.py",
         "generation/field_tests/generation_field_tests_record.py",
@@ -375,7 +377,7 @@ def transient_qois(
     f_surf: float,
     rho_bu_dry: np.ndarray,
     *,
-    t_stop: float,
+    duration: float,
     reached: bool,
     target: tuple[float, float, float],
     keep_fields: bool = False,
@@ -391,24 +393,25 @@ def transient_qois(
         ``f_wet_dm``, ``X_wb_bulk``, ``T_out_mean`` and ``phi_out_mean`` at the stored hours ``[N]``.
     f_surf, rho_bu_dry : float, numpy.ndarray
         Surface water fraction and local dry bulk density ``[Y, X]``.
-    t_stop, reached, target : float, bool, tuple
-        Exact stop time, target flag, and (target wet basis, fraction limit, horizon).
+    duration, reached, target : float, bool, tuple
+        D1 time to target (the exact stop of a censored case, a lower bound), target flag, and (target wet basis,
+        fraction limit, horizon).
     keep_fields : bool
         Keep the interpolated state fields for the locality index.
 
     Returns
     -------
     CaseQoIs
-        T1 duration, T2-T5 at each phase point of the case's own stop (also when censored), the run-level supplementary
-        values and the requested fields; a phase point outside the stored window is missing with its reason.
+        T1 duration, T2-T5 at each phase point of the case's own duration (also when censored), the run-level
+        supplementary values and the requested fields; a phase point outside the stored window is missing with its reason.
 
     """
-    values: dict[str, float] = {DURATION: float(t_stop)}
+    values: dict[str, float] = {DURATION: float(duration)}
     missing: dict[str, str] = {}
     fields: dict[str, np.ndarray] = {}
     for tau in PHASES:
         names = [f"{code}/{name}@tau={tau:g}" for code, name in _PHASE_QOIS]
-        found = bracket(times, tau * t_stop)
+        found = bracket(times, tau * duration)
         if isinstance(found, str):
             missing.update(dict.fromkeys(names, found))
             continue
@@ -834,8 +837,10 @@ def _bind_inventory(task: str, test_id: str, *, storage_root: Path | str | None)
     members = record.effective_members(directory, roster)
     seals = {member["member_id"]: record.read_seal(directory, member["member_id"]) for member in members}
     source_root = common.paths.resolve_generation_campaign_directory(task, roster["base_source"]["campaign_name"], storage_root=storage_root)
-    replicates, envelopes, base_ok = _REPLICATES(directory, members, seals, frozen.tolerances, source_root=source_root)
-    comparisons = _COMPARISONS(directory, members, seals, frozen.tolerances, base_ok=base_ok, envelopes=envelopes)
+    replicates, envelopes, base_ok = _REPLICATES(
+        directory, members, seals, frozen.tolerances, source_root=source_root, time_step_h=frozen.time_step_h
+    )
+    comparisons = _COMPARISONS(directory, members, seals, frozen.tolerances, base_ok=base_ok, envelopes=envelopes, time_step_h=frozen.time_step_h)
     _require_same("replicates", replicates, persisted["replicates"], frozen.tolerances)
     _require_same("comparisons", [item.record() for item in comparisons], persisted["comparisons"], frozen.tolerances)
     by_row: dict[str, list[verdicts._Comparison]] = defaultdict(list)
@@ -843,11 +848,8 @@ def _bind_inventory(task: str, test_id: str, *, storage_root: Path | str | None)
         if item.role != "joint":
             by_row[str(item.row)].append(item)
     joints = [item for item in comparisons if item.role == "joint"]
-    materials = {str(member["base"]["material_family"]) for member in members}
-    rows = [
-        _ROW_VERDICT(row, "A", items, merge_row=False, materials=materials, joint_cleared=bool(joints) and all(item.clears() for item in joints))
-        for row, items in by_row.items()
-    ]
+    joint_cleared = bool(joints) and all(item.clears() for item in joints)
+    rows = [_ROW_VERDICT(row, "A", items, joint_cleared=joint_cleared) for row, items in by_row.items()]
     _require_same("row verdicts", rows, persisted["rows"], frozen.tolerances)
     return _Bound(
         task=task,
@@ -901,14 +903,15 @@ def _case_quantities(path: Path, case: endpoints.CaseFields, *, keep_fields: boo
     if times is None or states is None or completion is None:
         msg = "it lacks its stored transient states"
         raise ValueError(msg)
+    duration = completion.final_time if completion.time_to_target is None else completion.time_to_target
     stored = {name: diagnostics[name][: times.size] for name in ("t", *_DIAGNOSTICS)}
-    finite = all(np.isfinite(array).all() for array in (states, rho_bu_dry, *stored.values())) and math.isfinite(f_surf + completion.t_stop)
+    finite = all(np.isfinite(array).all() for array in (states, rho_bu_dry, *stored.values())) and math.isfinite(f_surf + duration)
     _require_contract(
         {
             "finite, strictly increasing stored hours": times.size > 0 and _increasing(times),
             "states [N, 4, Y, X] on the stored hours and rho_bu_dry on their grid": states.shape[:2] == (times.size, len(endpoints.TRANSIENT_STATES))
             and rho_bu_dry.shape == states.shape[2:],
-            "finite states, diagnostics, f_surf, rho_bu_dry and stop time": finite,
+            "finite states, diagnostics, f_surf, rho_bu_dry and duration": finite,
             "non-negative water states": bool((states[:, 2:] >= 0.0).all()),
             "global diagnostics starting with the stored hours": np.allclose(stored["t"], times, rtol=0.0, atol=endpoints.HOUR_ATOL),
         }
@@ -919,8 +922,8 @@ def _case_quantities(path: Path, case: endpoints.CaseFields, *, keep_fields: boo
         {name: stored[name] for name in _DIAGNOSTICS},
         f_surf,
         rho_bu_dry,
-        t_stop=completion.t_stop,
-        reached=completion.reached,
+        duration=duration,
+        reached=completion.time_to_target is not None,
         target=(completion.target_wet_basis, completion.fraction_limit, completion.horizon),
         keep_fields=keep_fields,
     )
@@ -934,7 +937,7 @@ def _read_case(path: Path, expected_sha256: object, task: str, *, keep_fields: b
     ------
     ValueError
         Naming the case, if its digest or task differs, or it breaks the contract: shapes, finite values, strictly
-        increasing stored hours, diagnostics on those hours, or non-negative water states.
+        increasing stored hours, diagnostics on those hours, non-negative water states, or an admitted completion record.
 
     """
     try:
@@ -1060,7 +1063,7 @@ def _frozen_campaign(bound: _Bound, *, storage_root: Path | str | None) -> Any:
     A changed plan (``BaseBindingError``) or any other contract failure propagates: the analysis fails closed.
     """
     try:
-        return generation.field_tests.roster.load_base_campaign(bound.task, bound.roster["base_source"], storage_root=storage_root)
+        return generation.field_tests.roster.read_base_campaign(bound.task, bound.roster["base_source"], storage_root=storage_root)
     except FileNotFoundError:
         return None
 
@@ -1387,7 +1390,7 @@ def _stall_analysis(bound: _Bound, attempts: Mapping[str, Sequence[Attempt]], ch
         if persisted_rows[row]["verdict"] != "keep":
             continue
         kept = [item for item in bound.comparisons if item.row == row and item.member_id not in excluded]
-        rerun = _ROW_VERDICT(row, "A", kept, merge_row=False, materials=set(), joint_cleared=False)
+        rerun = _ROW_VERDICT(row, "A", kept, joint_cleared=False)
         # A failing challenge stays unmeasured, so only a surviving keep trigger keeps the row; anything else is unresolved.
         verdict = "keep" if rerun["verdict"] == "keep" else "unresolved"
         sensitivity.append({"row": row, "verdict_without_failures": verdict, "worst_ratio": rerun["worst_ratio"]})

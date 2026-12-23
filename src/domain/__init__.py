@@ -8,6 +8,7 @@ Provides:
 - permeability: permeability representations and validation
 - physics: boundary, derivative, and Brinkman operator services
 - tasks: registered scientific task specifications
+- time_axis: physical time axis, model-step counts, and piecewise-linear schedules
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from . import domain_fields as fields
     from . import domain_moisture as moisture
     from . import domain_permeability as permeability
+    from . import domain_time_axis as time_axis
     from . import physics, tasks
 
 _MODULES = {
@@ -29,8 +31,9 @@ _MODULES = {
     "permeability": "domain_permeability",
     "physics": "physics",
     "tasks": "tasks",
+    "time_axis": "domain_time_axis",
 }
-__all__ = ["field_sets", "fields", "moisture", "permeability", "physics", "tasks"]
+__all__ = ["field_sets", "fields", "moisture", "permeability", "physics", "tasks", "time_axis"]
 
 
 def __getattr__(name: str) -> object:

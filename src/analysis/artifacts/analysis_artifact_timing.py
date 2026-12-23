@@ -70,7 +70,7 @@ _COMPARISON_FIELDS = frozenset(
     }
 )
 _MEASUREMENT_FIELDS = frozenset({"clock", "batch_size", "case_duration_attribution", "warmup_passes", "cuda_synchronized"})
-_SPLIT_ROLES = ("eval", "material_ood", "parameter_ood")
+_SPLIT_ROLES = ("eval", "material_ood", "parameter_ood", "validation")
 
 
 def _duration(value: Any, *, label: str) -> float:

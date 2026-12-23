@@ -1,15 +1,16 @@
 """Resolve package requests and orchestrate generic Dataset runtime loading.
 
 Responsibilities:
-  - Validate package-view, exact-case, and DataLoader requests
+  - Validate package-view, exact-case, transient model-step, and DataLoader requests
   - Dispatch steady and transient packages to their responsible runtimes
   - Bind every runtime to its admitted manifest (digest, ordered cases, fixed partition) the same way for both tasks
-  - Open the canonical source HDF5 files of a transient package for whole-case physical reads
+  - Open the canonical source HDF5 files of a transient package for whole stored-case reads
   - Construct DataLoaders with safe worker and collation settings, from a sampler or fixed batches
 
 Design principles:
   - View runtimes own their data contracts and selection behavior
-  - Transient samples always come from the Dataset's PT shards; a missing shard payload is an error
+  - Transient Dataset views always read the Dataset's PT shards, model-facing at the requested model steps or
+    step-independent for stored cases; a missing shard payload is an error
   - Package identity and ordering remain independent of DataLoader behavior
   - Worker-only options are passed only when worker processes exist
 
@@ -46,7 +47,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class DatasetRequest:
-    """Select one immutable package view and optional exact case membership."""
+    """
+    Select one immutable package view and optional exact case membership.
+
+    A transient request always names its sampling; ``time_steps_h`` (model steps in hours,
+    ascending) makes it model-facing, without steps the view reads stored cases only, and
+    ``chain_view`` ``"zero_offset"`` keeps only the whole trajectory starting at ``t = 0`` of
+    every step (validation and evaluation).
+    """
 
     dataset_id: str
     dataset_view: views.DatasetViewId
@@ -54,6 +62,8 @@ class DatasetRequest:
     transient_sampling: transient_contract.TransientSamplingSpec | None = None
     storage_root: Path | str | None = None
     spatial_stride: int = 1
+    time_steps_h: tuple[float, ...] | None = None
+    chain_view: transient.ChainView = "every_offset"
 
     def __post_init__(self) -> None:
         """Reject malformed view, source-case, or runtime requests."""
@@ -61,11 +71,9 @@ class DatasetRequest:
         views.get_view(self.dataset_view)
         grid_contract.validate_spatial_stride(self.spatial_stride)
         if self.dataset_view == "transient_drying":
-            if not isinstance(self.transient_sampling, transient_contract.TransientSamplingSpec):
-                message = "Transient Dataset requests require one explicit transient_sampling specification."
-                raise TypeError(message)
-        elif self.transient_sampling is not None:
-            message = "Steady-flow Dataset requests cannot include transient_sampling."
+            transient.validate_view(self.transient_sampling, self.time_steps_h, self.chain_view)
+        elif self.transient_sampling is not None or self.time_steps_h is not None or self.chain_view != "every_offset":
+            message = "Steady-flow Dataset requests cannot include transient_sampling, time_steps_h, or a chain view."
             raise ValueError(message)
         if self.case_ids is not None and (
             not isinstance(self.case_ids, tuple)
@@ -116,33 +124,35 @@ def _open_transient(
     request: DatasetRequest,
     manifest: Mapping[str, Any],
 ) -> transient.TransientPhysicalDataset:
-    """Open one transient runtime of ``dataset_class``, bind it to its package manifest, and select the requested cases."""
+    """Open one transient runtime of ``dataset_class`` on the requested cases and bind it to its package manifest."""
     sampling = request.transient_sampling
     if request.dataset_view != "transient_drying" or sampling is None:
         message = "A transient runtime requires a transient_drying request with an explicit transient_sampling."
         raise ValueError(message)
-    payload_path = _payload_path(manifest, storage_root=request.storage_root)
     dataset = dataset_class(
-        payload_path,
+        _payload_path(manifest, storage_root=request.storage_root),
         sampling=sampling,
+        time_steps_h=request.time_steps_h,
+        chain_view=request.chain_view,
         source_root=request.storage_root,
         spatial_stride=request.spatial_stride,
+        case_ids=request.case_ids,
     )
-    package_manifest.validate_transient_payload_identity(manifest, dataset.payload)
-    dataset.manifest_binding = identity.manifest_binding(manifest)
-    if request.case_ids is None:
-        return dataset
     try:
-        return transient.select_transient_cases(dataset, request.case_ids)
+        package_manifest.validate_transient_payload_identity(manifest, dataset.payload)
     except BaseException:
-        dataset.close()  # a refused selection leaves the full runtime open; success closes it inside the selection
+        dataset.close()
         raise
+    dataset.manifest_binding = identity.manifest_binding(manifest)
+    return dataset
 
 
 def create_dataset(request: DatasetRequest) -> Dataset[steady.SteadyFlowItem] | transient.TransientPhysicalDataset:
     """Resolve, validate, and select one package-backed runtime dataset.
 
-    A transient Dataset is read from its PT shards only; missing shards raise ``FileNotFoundError``.
+    A transient Dataset is read from its PT shards only, and missing shards raise ``FileNotFoundError``:
+    with ``time_steps_h`` the view is model-facing; without steps it reads stored cases only (split,
+    grid, and scaling evidence) and refuses items.
     """
     manifest = package_manifest.load_package_manifest(request.dataset_view, request.dataset_id, storage_root=request.storage_root)
     if request.dataset_view == "steady_flow":
@@ -158,7 +168,7 @@ def create_dataset(request: DatasetRequest) -> Dataset[steady.SteadyFlowItem] | 
 
 
 def create_hdf5_source_dataset(request: DatasetRequest) -> transient.TransientPhysicalDataset:
-    """Open a transient package's canonical source HDF5 files for whole-case physical reads (EDA, physics diagnostics)."""
+    """Open a transient package's canonical source HDF5 files for stored-case reads (EDA, physics diagnostics); items need ``time_steps_h``."""
     manifest = package_manifest.load_package_manifest(request.dataset_view, request.dataset_id, storage_root=request.storage_root)
     return _open_transient(transient.TransientPhysicalDataset, request, manifest)
 

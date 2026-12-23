@@ -82,7 +82,8 @@ def passes_budget(budget_epochs: int, full_set_count: int) -> int:
     Return a budget of ``budget_epochs`` passes over the full Train set in that set's count.
 
     ``full_set_count`` is the full Train role's units (steady, A0) or supervised
-    transitions N (B: K x N). A Train subset (learning curve) passes the full set's
+    transitions N (B: K x N), counted by the runtime over every model step a transient
+    run trains on. A Train subset (learning curve) passes the full set's
     count, so it trains as long as a full run; the number never depends on ``units_per_update``.
     """
     return _positive_int(budget_epochs, label="budget_epochs") * _positive_int(full_set_count, label="full_set_count")

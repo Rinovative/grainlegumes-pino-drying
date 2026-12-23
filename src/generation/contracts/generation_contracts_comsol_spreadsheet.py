@@ -5,11 +5,15 @@ Responsibilities:
   - Preserve raw headers while applying declared-unit-aware canonicalization
   - Admit finite rectangular numeric rows without consuming the first data row
   - Validate COMSOL Nodes and Expressions metadata when semantically applicable
+  - Decide whether a numeric state time is the one its temporal header prints (printed decimals or significant-digit rendering)
+  - Assign the repeated descriptors of one printed state time to successive states by their occurrence
 
 Design principles:
   - Header identification follows table structure rather than fixed line numbers
   - Unit normalization removes only exact declared trailing unit decorations
   - Malformed or ambiguous tables fail closed without ordinary header inference
+  - Header names are unique unless a temporal caller admits repeated temporal descriptors, whose state identity is the
+    printed time plus the occurrence
 
 This module does NOT:
   - Infer source aliases, delimiters, scientific mappings, or export roles
@@ -43,6 +47,10 @@ _USEFUL_METADATA_KEYS: Final = frozenset(
 )
 _INTEGER_METADATA_KEYS: Final = frozenset({"Dimension", "Nodes", "Expressions"})
 _METADATA_FIELD_COUNT: Final = 2
+# Significant digits of the "@ t=" header time. No Python, COMSOL method or template setting in the repository sets the
+# Spreadsheet export precision, so the template keeps COMSOL's default; field test 223 printed the state at
+# 26.999911117221053 h as "t=27", where 6 digits would read "26.9999", which bounds the precision to at most 5.
+_HEADER_TIME_SIGNIFICANT_DIGITS: Final = 5
 _TEMPORAL_SUFFIX_PATTERN: Final = re.compile(r"^(?P<field_with_unit>.+) @ t=(?P<time>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)$")
 
 if TYPE_CHECKING:
@@ -81,7 +89,7 @@ class ComsolTemporalColumn:
 
 @dataclass(frozen=True, slots=True)
 class ComsolTemporalGroup:
-    """One complete logical field group owned by a single state time."""
+    """One complete logical field group owned by one printed state time, which a second group may share."""
 
     state_time: float
     columns: tuple[ComsolTemporalColumn, ...]
@@ -93,6 +101,19 @@ class ComsolTemporalGroup:
             message = f"Temporal state {self.state_time:g} does not own exactly one source {source!r}."
             raise ValueError(message)
         return matches[0]
+
+    def admits_numeric_time(self, numeric_time: float, *, atol: float) -> bool:
+        """
+        Return whether a numeric state time is the one this header time prints.
+
+        It is when it lies within ``atol`` or half a unit of the header's last printed decimal, or when its rendering
+        with the export's significant digits is the header time (26.999911117221053 h printed as ``t=27``); a header
+        printed more finely than that rendering keeps its decimal tolerance only.
+        """
+        text_atol = max(column.state_time_text_atol for column in self.columns)
+        if abs(numeric_time - self.state_time) <= max(atol, text_atol):
+            return True
+        return float(format(numeric_time, f".{_HEADER_TIME_SIGNIFICANT_DIGITS}g")) == self.state_time
 
 
 def _parse_record(record: str, *, delimiter: str, label: str) -> tuple[str, ...]:
@@ -122,6 +143,16 @@ def _numeric_row(record: str, *, delimiter: str, width: int, label: str) -> list
     return values
 
 
+def _repeats_a_name(names: Sequence[str], *, except_temporal: bool) -> bool:
+    """Return whether a header name repeats, ignoring repeated temporal descriptors when ``except_temporal`` holds."""
+    seen: set[str] = set()
+    for name in names:
+        if name in seen and not (except_temporal and _TEMPORAL_SUFFIX_PATTERN.fullmatch(name) is not None):
+            return True
+        seen.add(name)
+    return False
+
+
 def _all_numeric(fields: Sequence[str]) -> bool:
     """Return whether every field is finite numeric text."""
     if not fields:
@@ -137,13 +168,15 @@ def canonicalize_header(
     raw_header: Sequence[str],
     *,
     expected_units: Mapping[str, str],
+    repeated_temporal_descriptors: bool = False,
 ) -> tuple[str, ...]:
     """
     Canonicalize raw COMSOL headers against exact declared source units.
 
     Only the exact trailing declared unit decoration is removed from a header
     that otherwise matches one configured source expression. Parentheses inside
-    the source expression remain untouched.
+    the source expression remain untouched. Canonical names must be unique;
+    ``repeated_temporal_descriptors`` exempts repeated temporal descriptors.
     """
     normalized: list[str] = []
     for raw_name in raw_header:
@@ -156,7 +189,7 @@ def canonicalize_header(
                 canonical = source
                 break
         normalized.append(canonical)
-    if len(normalized) != len(set(normalized)):
+    if _repeats_a_name(normalized, except_temporal=repeated_temporal_descriptors):
         message = "COMSOL header canonicalization produced duplicate source fields."
         raise ValueError(message)
     return tuple(normalized)
@@ -218,38 +251,57 @@ def group_temporal_columns(
     Group native wide COMSOL descriptors into complete increasing states.
 
     Every state owns exactly one column for every configured logical source.
-    Group identity is derived from descriptors rather than raw column position.
+    Group identity is derived from descriptors rather than raw column position:
+    a state is its printed time plus its occurrence. The export's significant
+    digits can print a state just after a regular one with the same time (a stop
+    at 27.0003 h after the 27 h state, both ``t=27``), and every source lists its
+    states in time order, so the k-th descriptor of a source with one printed
+    time belongs to the k-th state printed with that time. States must first
+    appear in strictly increasing (printed time, occurrence); a source that
+    repeats a printed time must also list all its states in that order, since
+    its occurrences are trusted only then. The printed time cannot order states
+    that share it; the caller admits each state's numeric time against its
+    printed time and requires the numeric times to increase.
     """
     if not expected_units:
         message = "COMSOL temporal grouping requires at least one declared source and unit."
         raise ValueError(message)
     expected_sources = tuple(expected_units)
-    by_time: dict[float, dict[str, ComsolTemporalColumn]] = {}
-    ordered_times: list[float] = []
+    states: dict[tuple[float, int], dict[str, ComsolTemporalColumn]] = {}
+    ordered_states: list[tuple[float, int]] = []
+    occurrences: dict[tuple[float, str], int] = {}
+    states_by_source: dict[str, list[tuple[float, int]]] = {}
     for column_index, raw_name in enumerate(raw_header):
         descriptor = parse_temporal_column_descriptor(
             raw_name,
             expected_units=expected_units,
             column_index=column_index,
         )
-        if descriptor.state_time not in by_time:
-            by_time[descriptor.state_time] = {}
-            ordered_times.append(descriptor.state_time)
-        state = by_time[descriptor.state_time]
-        if descriptor.source in state:
-            message = f"COMSOL temporal state {descriptor.state_time:g} repeats logical source {descriptor.source!r}."
-            raise ValueError(message)
-        state[descriptor.source] = descriptor
-    if any(right <= left for left, right in pairwise(ordered_times)):
-        message = "COMSOL temporal state times must be unique and strictly increasing."
+        occurrence = occurrences.get((descriptor.state_time, descriptor.source), 0)
+        occurrences[descriptor.state_time, descriptor.source] = occurrence + 1
+        key = (descriptor.state_time, occurrence)
+        states_by_source.setdefault(descriptor.source, []).append(key)
+        if key not in states:
+            states[key] = {}
+            ordered_states.append(key)
+        states[key][descriptor.source] = descriptor
+    if any(right <= left for left, right in pairwise(ordered_states)):
+        message = "COMSOL temporal states must appear in strictly increasing printed time, a repeated time right after its earlier occurrence."
         raise ValueError(message)
+    for source, source_states in states_by_source.items():
+        if any(occurrence for _time, occurrence in source_states) and any(right <= left for left, right in pairwise(source_states)):
+            message = f"COMSOL temporal source {source!r} repeats a printed time, so it must list its states in strictly increasing printed time."
+            raise ValueError(message)
     groups: list[ComsolTemporalGroup] = []
-    for state_time in ordered_times:
-        state = by_time[state_time]
+    for state_time, occurrence in ordered_states:
+        state = states[state_time, occurrence]
         missing = [source for source in expected_sources if source not in state]
         unknown = sorted(set(state).difference(expected_sources))
         if missing or unknown:
-            message = f"COMSOL temporal state {state_time:g} is incomplete or ambiguous; missing={missing}, unknown={unknown}."
+            message = (
+                f"COMSOL temporal state {state_time:g} (printed occurrence {occurrence + 1}) is incomplete or ambiguous; "
+                f"missing={missing}, unknown={unknown}."
+            )
             raise ValueError(message)
         groups.append(
             ComsolTemporalGroup(
@@ -325,6 +377,7 @@ def read_comsol_spreadsheet(
     delimiter: str,
     expected_units: Mapping[str, str] | None = None,
     include_values: bool = True,
+    repeated_temporal_descriptors: bool = False,
 ) -> ComsolSpreadsheetTable:
     """
     Read one COMSOL Spreadsheet export or explicit-header delimited test table.
@@ -333,7 +386,9 @@ def read_comsol_spreadsheet(
     percent block is read, the first non-percent record determines data width,
     and the final compatible percent record immediately before data is the
     column header. Numeric records are streamed, so metadata-only admission does
-    not retain the complete raw file or numeric matrix.
+    not retain the complete raw file or numeric matrix. Header names must be
+    unique; ``repeated_temporal_descriptors`` admits repeated temporal
+    descriptors for a caller that groups them with ``group_temporal_columns``.
     """
     source = Path(path)
     if delimiter not in _SUPPORTED_DELIMITERS:
@@ -404,7 +459,7 @@ def read_comsol_spreadsheet(
                     raise ValueError(message)
                 data_records = chain((first_data_record,), records)
 
-            if not raw_header or len(raw_header) != len(set(raw_header)) or any(not name for name in raw_header):
+            if not raw_header or _repeats_a_name(raw_header, except_temporal=repeated_temporal_descriptors) or any(not name for name in raw_header):
                 message = f"COMSOL Spreadsheet header is empty or contains duplicate fields: {source}"
                 raise ValueError(message)
             values: list[list[float]] = []
@@ -427,7 +482,11 @@ def read_comsol_spreadsheet(
         raise ValueError(message) from error
 
     array = np.asarray(values, dtype=np.float64) if include_values else None
-    canonical_header = canonicalize_header(raw_header, expected_units={} if expected_units is None else expected_units)
+    canonical_header = canonicalize_header(
+        raw_header,
+        expected_units={} if expected_units is None else expected_units,
+        repeated_temporal_descriptors=repeated_temporal_descriptors,
+    )
     _validate_metadata(
         metadata,
         header=canonical_header,

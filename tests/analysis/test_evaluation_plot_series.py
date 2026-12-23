@@ -15,15 +15,15 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-from support.steady_evaluation import steady_frame
+from support.steady_evaluation import edited, steady_frame
 
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
+from src.learning.models import learning_models_factory as model_factory
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,6 +56,14 @@ def test_several_runs_take_the_architecture_hue_and_runs_of_one_architecture_one
     assert styles["A"].color != styles["C"].color
     assert styles["A"].marker is None
     assert styles["A"].color == series.resolve_styles(sorted(entities, key=lambda entity: entity.label))["A"].color  # not the order given
+
+
+@pytest.mark.parametrize("kind", sorted(model_factory.TRANSIENT_MODEL_KINDS))
+def test_every_transient_network_and_its_physics_informed_twin_take_their_own_architecture_colour(kind: str) -> None:
+    styles = series.resolve_styles([_entity("plain", family=kind, run="a"), _entity("twin", family=kind, physics=True, run="b")])
+
+    assert styles["plain"].color == visual_semantics.architecture_color(kind)
+    assert styles["twin"].color == visual_semantics.architecture_color(f"pi-{kind}")
 
 
 def test_a_run_keeps_its_colour_across_materials_and_its_materials_differ_by_marker() -> None:
@@ -121,11 +129,10 @@ def test_a_pooled_series_is_the_unweighted_mean_of_its_materials_and_unavailable
 
 def test_the_keys_of_a_pooled_series_take_the_series_style_not_the_style_of_their_material(tmp_path: Path) -> None:
     frame, _grid = steady_frame(tmp_path)
-    frames = {}
-    for material in ("lentil", "chickpea"):
-        frames[material] = frame.copy(deep=True)
-        frames[material].attrs = copy.deepcopy(frame.attrs)
-        frames[material].attrs["artifact_provenance"]["selection"]["material_families"] = [material]
+    frames = {
+        material: edited(frame, lambda provenance, material=material: provenance["selection"].update(material_families=[material]))
+        for material in ("lentil", "chickpea")
+    }
 
     separate = series.series_styles(frames)
     pooled = series.series_styles(frames, [("lentil", "chickpea")])
@@ -137,14 +144,16 @@ def test_the_keys_of_a_pooled_series_take_the_series_style_not_the_style_of_thei
 
 def test_series_styles_read_the_provenance_and_need_the_model_only_of_several_runs(tmp_path: Path) -> None:
     frame, _grid = steady_frame(tmp_path)
-    peer = frame.copy(deep=True)
-    peer.attrs = copy.deepcopy(frame.attrs)
-    peer.attrs["artifact_provenance"]["run"].update(name="zz-peer", effective_config_digest="f" * 64)
-    peer.attrs["artifact_provenance"]["model"].update(parameter_counts={"total": 16, "trainable": 16})
+
+    def peer_run(provenance: dict[str, Any]) -> None:
+        provenance["run"].update(name="zz-peer", effective_config_digest="f" * 64)
+        provenance["model"].update(parameter_counts={"total": 16, "trainable": 16})
+
+    peer = edited(frame, peer_run)
     assert series.series_styles({"ID": frame}) == {"ID": visual_semantics.series_style(role="id", pooled=True)}
-    frame.attrs["artifact_provenance"]["selection"]["material_families"] = ["lentil"]
+    frame = edited(frame, lambda provenance: provenance["selection"].update(material_families=["lentil"]))
     assert series.series_styles({"ID": frame}) == {"ID": visual_semantics.series_style(material="lentil", role="id")}
     styles = series.series_styles({"A": frame, "B": peer})
     assert styles["A"].color != styles["B"].color  # two runs of one architecture
-    del peer.attrs["artifact_provenance"]["model"]["parameter_counts"]
+    peer = edited(peer, lambda provenance: provenance["model"].pop("parameter_counts"))
     assert series.series_styles({"A": frame}) == {"A": visual_semantics.series_style(material="lentil", role="id")}

@@ -14,6 +14,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import torch
 from src.analysis.artifacts import analysis_artifact_performance as performance
 
 
-def _reporter(*, total_cases: int, device: str = "cpu") -> performance.ArtifactProgressReporter:
+def _reporter(*, total_cases: int, device: str = "cpu", split: str = "id") -> performance.ArtifactProgressReporter:
     return performance.ArtifactProgressReporter(
         task="transient_drying",
         run="uno_example",
@@ -32,7 +33,7 @@ def _reporter(*, total_cases: int, device: str = "cpu") -> performance.ArtifactP
         device=torch.device(device),
         dtype="float32",
         total_cases=total_cases,
-        split="id",
+        split=split,
         output_root=Path("/workspace/artifacts/example"),
     )
 
@@ -125,13 +126,17 @@ class _Clock:
         return self.now
 
 
-def test_startup_line_names_the_split_in_words(capsys: pytest.CaptureFixture[str]) -> None:
-    """Show the reader the evaluated set, not the internal split role."""
-    _reporter(total_cases=2).startup()
-
-    startup = capsys.readouterr().out
-    assert "ID test set" in startup
-    assert "split id" not in startup
+def test_startup_line_names_each_split_by_its_reader_facing_label(capsys: pytest.CaptureFixture[str]) -> None:
+    """Show the reader the evaluated set under its own label, never the internal split role."""
+    startups = {}
+    for split in ("id", "material_ood"):
+        _reporter(total_cases=2, split=split).startup()
+        startups[split] = [field.strip() for field in capsys.readouterr().out.split("|")]
+    labels = {split: performance.split_label(split) for split in startups}
+    assert labels["id"] != labels["material_ood"]
+    for split, fields in startups.items():
+        assert labels[split] in fields
+        assert split not in fields
 
 
 def test_finished_phases_print_one_line_each_and_fast_cases_print_no_progress(capsys: pytest.CaptureFixture[str]) -> None:
@@ -176,6 +181,15 @@ def test_running_phase_prints_a_heartbeat_at_most_once_per_minute(
     assert complete(2, advance=30.0) == []
     heartbeat = complete(3, advance=31.0)
     assert len(heartbeat) == 1
-    assert "3/5" in heartbeat[0]
-    assert "elapsed 2 min 02 s" in heartbeat[0]
+    line = heartbeat[0]
+    progress = re.search(r"progress (\d+)/(\d+) cases \((\d+)%\)", line)
+    assert progress is not None
+    assert tuple(int(value) for value in progress.groups()) == (3, 5, 60)  # completed, total, percent
+    assert "lentil" in [field.strip() for field in line.split("|")]
+    rate = re.search(r"(\d+\.\d+) cases/min", line)
+    assert rate is not None
+    assert float(rate.group(1)) == pytest.approx(3 / (122.0 / 60.0), abs=0.01)  # three cases in the 122 s the fake clock advanced
+    elapsed = re.search(r"elapsed (\d+) min (\d+) s", line)
+    assert elapsed is not None
+    assert 60 * int(elapsed.group(1)) + int(elapsed.group(2)) == 122
     assert complete(4, advance=1.0) == []

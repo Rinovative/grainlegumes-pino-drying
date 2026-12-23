@@ -62,7 +62,7 @@ def _b_history(run_dir: Path, validations: list[list[int]]) -> Path:
 
 def _matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     output_root = tmp_path / "outputs"
-    pair = "b-a1__rollout-1__lr-1"
+    pair = "b-a1__rollout-1__lrs-1"
     group = output_root / "transient_drying" / "dataset" / "matched" / "fno_m2x2_h4_l1" / "seed-9__ep-3__k-2__sch-cosine"
     branch = group / pair
     runs = {"a0": group / "a0", "b": branch / "b", "a1": branch / "a1"}
@@ -102,9 +102,10 @@ def _matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[d
             "data": {
                 "train_dataset": "dataset",
                 "spatial_stride": 1,
+                "time_steps_h": [1.0],
                 "material_ood_datasets": [],
             },
-            "input_profile": "profile",
+            "model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"},
             "temporal": {"temporal_conditioning": {"kind": "normalized_current_time"}},
             "model": {"kind": "fno", "params": {"n_modes": [2, 2], "hidden_channels": 4, "n_layers": 1}},
             "evaluation": {"objective": {"id": "objective"}},

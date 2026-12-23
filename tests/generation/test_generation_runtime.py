@@ -2,6 +2,12 @@
 
 Responsibilities:
   - Check conversion, attempt history, exact solver argv, publication, locks, and cancellation
+  - Check that an incomplete export after COMSOL exit 0 fails the case with a persisted failed attempt, and that a
+    published transient case carries its QA record in status.json and case.h5
+  - Check that a final wet fraction outside its physical range fails the case with the typed reason
+    transient_final_status_out_of_range and its evidence, a reason the campaign decides automatically
+  - Check that status admission requires a transient case's exact QA record at every depth and its equality with
+    case.h5 at full depth, while a steady record stays optional
 
 Design principles:
   - Scientific and operational provenance stay separate; failures retain evidence
@@ -18,13 +24,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import h5py
 import numpy as np
 import pytest
+import yaml
 
 from src import common, domain, generation
+from src.datasets.packages import dataset_packages_generated_batch as generated_batch
 from src.generation import generation_campaign_lifecycle as lifecycle
 from src.generation.contracts import generation_contracts_profiles as profile_contract
 from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
@@ -32,6 +41,9 @@ from src.generation.runtime import generation_runtime_batch as runtime_service
 from src.generation.runtime import generation_runtime_comsol as comsol_service
 from src.generation.runtime import generation_runtime_dispatch_identity as dispatch_identity
 from src.generation.runtime import generation_runtime_workspace as workspace
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_processed_publication_layout_rejects_extra_declared_artifact(
@@ -507,42 +519,53 @@ def test_resolved_batch_science_preserves_campaign_execution_provenance(
     assert generation.cases.config.compute_scientific_config_digest(scientific) == config.scientific_config_digest
 
 
-@pytest.mark.parametrize(
-    "argument",
-    [
-        "-job",
-        "-job=other",
-        "-nosave",
-        "-pname",
-        "-pname=T_amb",
-        "-plist",
-        "-plist=298.15[K]",
-        "-pindex",
-        "-pindex=1",
-        "-paramfile",
-        "-paramfile=parameters.txt",
-        "-batchlog",
-        "-batchlog=other.log",
-        "-batchlogout",
-        "-batchlogout=true",
-        "-BATCHLOG=other.log",
-        "-usebatchlic",
-        "-ckl",
-        "-keeplicenses",
-        "-USEBATCHLIC",
-    ],
+_RUNTIME_OWNED_COMSOL_FLAGS = (
+    "-job",
+    "-nosave",
+    "-pname",
+    "-plist",
+    "-pindex",
+    "-paramfile",
+    "-batchlog",
+    "-batchlogout",
+    "-usebatchlic",
+    "-ckl",
+    "-keeplicenses",
 )
+
+
+@pytest.mark.parametrize("argument", ["-job", "-plist=298.15[K]", "-BATCHLOG=other.log"])
 def test_extra_arguments_cannot_override_runtime_owned_comsol_flags(
     generation_config_factory: Any,
     argument: str,
 ) -> None:
-    """Keep every command, parameter, batch-log, and licence flag runtime-owned."""
+    """A complete campaign refuses a runtime-owned flag given bare, with a value, or in another letter case."""
     config_path, _template = generation_config_factory(extra_arguments=(argument,))
     with pytest.raises(generation.cases.config.GenerationConfigError, match="cannot override"):
         generation.cases.config.load_generation_config(
             config_path,
             only_batch=_natural_batch_name("transient_drying"),
         )
+
+
+def test_every_command_parameter_batch_log_and_licence_flag_is_runtime_owned(generation_config_factory: Any, tmp_path: Path) -> None:
+    """Each flag of the expected inventory is refused by the execution resolver, bare, with a value, and bare in upper case; another flag passes."""
+    config_path, _template = generation_config_factory()
+    authored = yaml.safe_load((config_path.parent / "execution.yaml").read_text(encoding="utf-8"))
+    path = tmp_path / "execution.yaml"
+
+    def resolve(argument: str) -> None:
+        path.write_text(yaml.safe_dump({**authored, "rules": {**authored["rules"], "extra_arguments": [argument]}}), encoding="utf-8")
+        generation.cases.config.resolve_execution_values(path)
+
+    resolve("-recover")
+    for flag in _RUNTIME_OWNED_COMSOL_FLAGS:
+        for argument in (flag, f"{flag}=1"):
+            with pytest.raises(generation.cases.config.GenerationConfigError, match="cannot override"):
+                resolve(argument)
+    # The bare form is case-folded like the =value form, which the complete-campaign case checks in upper case.
+    with pytest.raises(generation.cases.config.GenerationConfigError, match="cannot override"):
+        resolve("-USEBATCHLIC")
 
 
 def test_comsol_commands_use_the_exact_admitted_runtime_scalar_vector(
@@ -584,11 +607,24 @@ def test_comsol_commands_use_the_exact_admitted_runtime_scalar_vector(
     assert local[7] == "batch"
     parameter_start = local.index("-pname")
     assert local[parameter_start : parameter_start + 6 : 2] == ["-pname", "-plist", "-pindex"]
-    assert local[parameter_start + 1].split(",") == [*(entry.name for entry in entries), "Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max"]
+    names = local[parameter_start + 1].split(",")
+    values = local[parameter_start + 3].split(",")
+    assert names[:19] == [*(entry.name for entry in entries), "Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max"]
     expected_values = [scalar_handoff_contract.format_comsol_parameter(entry) for entry in entries]
-    assert local[parameter_start + 3].split(",") == [*expected_values, "17", "11", "1.2[m]", "0.75[m]", "0.80000000000000004[m]", "1[h]", "168[h]"]
+    assert values[:19] == [*expected_values, "17", "11", "1.2[m]", "0.75[m]", "0.80000000000000004[m]", "1[h]", "168[h]"]
+    # The template's own copies of the package-fixed values are overridden from scientific_fixed_values on every run.
+    fixed = config.scientific_values["scientific_fixed_values"]
+    units = {name: record["unit"] for name, record in config.scientific_values["scientific_fixed_records"].items()}
+    passed = dict(zip(names[19:], values[19:], strict=True))
+    assert list(passed) == list(comsol_service.TRANSIENT_FIXED_VALUE_PARAMETERS)
+    for name, encoded in passed.items():
+        number = scalar_handoff_contract.format_scalar_number(fixed[name])
+        assert encoded == (number if units[name] == "1" else f"{number}[{units[name]}]"), name
+    assert "[" not in passed["f_wet_dm_max"]
+    assert passed["cp_w"].endswith("[J/(kg*K)]")
+    assert passed["t_stop_grid"] == "1[h]"
     assert "[1]" not in local[parameter_start + 3]
-    assert local[parameter_start + 5] == ",".join(str(index) for index in range(1, 20))
+    assert local[parameter_start + 5] == ",".join(str(index) for index in range(1, 32))
     assert local[parameter_start + 6 :] == [
         "-np",
         "2",
@@ -602,6 +638,11 @@ def test_comsol_commands_use_the_exact_admitted_runtime_scalar_vector(
     assert local.count("-usebatchlic") == 1
     assert "srun" not in local
     assert "--exclusive" not in local
+
+    scientific = dict(config.scientific_values)
+    scientific["scientific_fixed_values"] = {key: value for key, value in fixed.items() if key != "h_ext"}
+    with pytest.raises(ValueError, match="h_ext"):
+        comsol_service.build_comsol_command(replace(config, scientific_values=scientific), cores_per_case=2, scalar_handoff=admission)
 
 
 def test_comsol_builder_owns_fixed_job_and_controlled_stop_output(
@@ -815,7 +856,7 @@ def test_transient_smoke_discretization_reaches_comsol_as_config_owned_parameter
     names = command[command.index("-pname") + 1].split(",")
     values = command[command.index("-plist") + 1].split(",")
     assert names[:12] == list(profile_contract.TRANSIENT_SCALAR_INPUT_FIELDS)
-    assert dict(zip(names[12:], values[12:], strict=True)) == {
+    assert dict(zip(names[12:19], values[12:19], strict=True)) == {
         "Nx": "33",
         "Ny": "21",
         "Lx": "1.2[m]",
@@ -1195,6 +1236,288 @@ def test_successful_transient_case_keeps_missing_timing_nonfatal(
     assert timing["comsol_scientific_solver_seconds"] is None
     assert timing["comsol_solver_timing"]["status"] == "missing"
     assert generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+
+
+@pytest.mark.integration
+def test_transient_case_records_its_qa_publishes_a_large_water_gap_and_matches_the_dataset_stop_offset(
+    generation_config_factory: Any,
+    fake_comsol: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A case whose vapour outflow removes twice the water it lost and that ends supersaturated still publishes without a quality flag for either.
+
+    The fake global series is rewritten as conversion reads it: m_v_gas constant, so the lost water is the fall of m_w_gr,
+    and M_v_out = M_v_in + 2 * lost. The exact-stop state gets phi 1.00000001 (float32 stores 1.0) and 1.04 in two
+    cells, so the field QA counts what case.h5 stores. The stop offset equals the Dataset completion record's for the
+    same stored series.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", executable=fake_comsol)
+    config = generation.cases.config.load_generation_config(config_path, only_batch=_natural_batch_name("transient_drying"))
+    storage = tmp_path / "qa storage"
+    _prepare_canonical_inputs(config, storage)
+    storage_service = generation.publication.storage
+    read_ordered = storage_service._ordered_values
+    read_fields = storage_service._transient_fields
+    phi = profile_contract.TRANSIENT_FIELD_NAMES.index("phi")
+
+    def widened_gap(*args: Any) -> np.ndarray:
+        values = read_ordered(*args)
+        if args[2] == profile_contract.GLOBAL_EXPORT_ROLE:
+            names = profile_contract.GLOBAL_FIELD_NAMES
+            grain = values[:, names.index("m_w_gr")]
+            values[:, names.index("m_v_gas")] = values[0, names.index("m_v_gas")]
+            values[:, names.index("M_v_out")] = values[:, names.index("M_v_in")] + 2.0 * (grain[0] - grain)
+        return values
+
+    def supersaturated(*args: Any, **kwargs: Any) -> Any:
+        states = read_fields(*args, **kwargs)
+        exact_stop_fields = states[3]
+        assert exact_stop_fields is not None  # the fake run ends with an exact stop at 1.5 h
+        exact_stop_fields[phi, 0, :2] = (1.00000001, 1.04)
+        return states
+
+    monkeypatch.setattr(storage_service, "_ordered_values", widened_gap)
+    monkeypatch.setattr(storage_service, "_transient_fields", supersaturated)
+    outcome = generation.runtime.run_case(config, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "qa work", scheduler_kind="local")
+
+    assert outcome.status == "completed"
+    assert generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+    status = json.loads((outcome.processed_directory / "evidence" / "status.json").read_text(encoding="utf-8"))
+    case_hdf5 = outcome.processed_directory / "case.h5"
+    with h5py.File(case_hdf5, "r") as handle:
+        assert storage_service._hdf5_json_dataset(handle, "qa/case_qa_json") == status["case_qa"]
+        stored_phi = np.asarray(storage_service._hdf5_dataset(handle, "exact_stop/fields")[phi])
+    qa = status["case_qa"]["values"]
+    assert qa["water_balance_gap_percent"] == pytest.approx(100.0)
+    assert (qa["phi_max"], qa["phi_above_one_cells_max"]) == (float(np.float32(1.04)), 1.0)  # 1.00000001 is stored as 1.0
+    assert (qa["phi_max"], qa["phi_above_one_cells_max"]) == (float(np.max(stored_phi)), float(np.count_nonzero(stored_phi > 1.0)))
+    codes = {"water_balance_tolerance_exceeded", "relative_humidity_excursion"}
+    assert not [flag["code"] for flag in status["quality_flags"] if flag["code"] in codes]
+    assert set(qa) == set(status["case_qa"]["units"]) >= {"energy_closure_percent", "phi_max", "inlet_g", "inlet_ratio_r"}
+    timing = {
+        "physical_duration_hours": status["t_stop_exact"],
+        "final_wet_fraction": status["f_wet_dm_final"],
+        "target_wet_fraction_limit": float(config.scientific_values["scientific_fixed_values"]["f_wet_dm_max"]),
+        "target_reached": status["target_reached"],
+        "physical_duration_availability": "available",
+        "target_wet_fraction_limit_availability": "available",
+    }
+    interpreted = generated_batch._interpret_transient_case(
+        cast("Any", SimpleNamespace(case_id="case_0001")),
+        task=domain.tasks.registry.get_task("transient_drying"),
+        hdf5_path=case_hdf5,
+        profile_name="transient_drying",
+        metadata={},
+        source={},
+        timing=timing,
+    )
+    assert qa["stop_offset_hours"] is not None
+    assert qa["stop_offset_hours"] == interpreted["completion"]["stop_offset_hours"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("variable", "value", "stage"),
+    [
+        ("FAKE_COMSOL_MAPPING_EXPORT_MODE", "missing", "exports"),
+        ("FAKE_COMSOL_EXPORT_DEFECT", "missing_node", "conversion"),
+        ("FAKE_COMSOL_EXPORT_DEFECT", "missing_state", "conversion"),
+        ("FAKE_COMSOL_EXPORT_DEFECT", "short_global", "conversion"),
+        ("FAKE_COMSOL_EXPORT_DEFECT", "offset_global", "conversion"),
+    ],
+    ids=["a_missing_export_file", "b_missing_grid_node", "b_missing_regular_state", "c_short_global_series", "c_offset_global_series"],
+)
+def test_incomplete_exports_after_comsol_exit_zero_fail_the_case_and_persist_the_failure(
+    generation_config_factory: Any,
+    fake_comsol: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+    stage: str,
+) -> None:
+    """
+    Branch (d): COMSOL exits 0 but an export is missing or incomplete; the attempt is recorded failed and no success exists.
+
+    The missing regular state leaves an exact stop at 1.5 h right after the 0 h state, so every export still agrees on
+    the stored times; only the skipped 1 h tick refuses it.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", executable=fake_comsol)
+    config = generation.cases.config.load_generation_config(config_path, only_batch=_natural_batch_name("transient_drying"))
+    storage = tmp_path / "storage"
+    _prepare_canonical_inputs(config, storage)
+    _bind_campaign_run(monkeypatch, _current_run_id(config))
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(generation.runtime.CaseExecutionError):
+        generation.runtime.run_case(config, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "work", scheduler_kind="local")
+
+    attempt = _latest_attempt(config, storage)
+    assert (attempt.payload["case_state"], attempt.payload["failure_stage"], attempt.payload["process_exit_code"]) == (f"{stage}_failed", stage, 0)
+    assert not generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("time_mode", "expected"),
+    [
+        ("exact_stop", (True, False, 1.5)),
+        ("configured_horizon", (False, True, 168.0)),
+        ("early_end", None),
+        ("near_horizon_exact_stop", None),
+    ],
+    ids=["target_reached", "censored_at_horizon", "early_end_refused", "exact_stop_reported_at_the_horizon_refused"],
+)
+def test_transient_case_is_admitted_only_when_it_reaches_the_target_or_the_horizon(
+    generation_config_factory: Any,
+    fake_comsol: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    time_mode: str,
+    expected: tuple[bool, bool, float] | None,
+) -> None:
+    """
+    COMSOL exit 0 with complete exports that miss the target fails the case with transient_early_end before case.h5 exists.
+
+    Only a last stored state at the horizon tick is censored: the near-horizon run stores an exact stop two time
+    classification tolerances before the horizon and reports its t_final one tolerance before it. The failed attempt
+    inventories the case output directory as the refusal left it, retained or omitted, so it shows that no case.h5 was written.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", executable=fake_comsol)
+    config = generation.cases.config.load_generation_config(config_path, only_batch=_natural_batch_name("transient_drying"))
+    storage = tmp_path / "storage"
+    _prepare_canonical_inputs(config, storage)
+    _bind_campaign_run(monkeypatch, _current_run_id(config))
+    horizon = float(config.scientific_values["time"]["stop"])
+    tolerance = float(generation.publication.storage.time_classification_tolerance(config.scientific_values["time"]))
+    monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", time_mode)
+    monkeypatch.setenv("FAKE_COMSOL_NEAR_HORIZON_STOP", f"{horizon - 2.0 * tolerance!r},{horizon - tolerance!r}")
+
+    def run() -> Any:
+        return generation.runtime.run_case(config, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "work", scheduler_kind="local")
+
+    if expected is None:
+        with pytest.raises(generation.runtime.CaseExecutionError, match="transient_early_end") as refusal:
+            run()
+        stored_end = horizon - 2.0 * tolerance if time_mode == "near_horizon_exact_stop" else 2.0
+        assert refusal.value.validation_evidence == {"t_final_h": stored_end, "horizon_h": horizon}
+        attempt = _latest_attempt(config, storage)
+        assert (attempt.payload["case_state"], attempt.payload["failure_stage"]) == ("conversion_failed", "conversion")
+        inventoried = {*attempt.payload["retained_inventory"], *attempt.payload["intentionally_omitted_artifacts"]}
+        assert {"runtime/case.h5", "payload/runtime/case.h5"}.isdisjoint(inventoried)
+        assert not list(storage.rglob("case.h5"))
+        assert not generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+        return
+    status = json.loads((run().processed_directory / "evidence" / "status.json").read_text(encoding="utf-8"))
+    assert (status["target_reached"], status["hit_t_max"], status["t_stop_exact"]) == expected
+
+
+@pytest.mark.integration
+def test_a_final_wet_fraction_outside_its_physical_range_fails_the_case_as_an_automatic_transient_final_status_out_of_range(
+    generation_config_factory: Any, fake_comsol: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A reached exact stop whose f_wet_dm series and final status both end at -1e-12 agree, but no Dataset admits it.
+
+    The conversion refuses it before case.h5 exists and carries the typed reason with its value and bounds on the case
+    failure; the campaign decides that reason as failed by itself.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", executable=fake_comsol)
+    config = generation.cases.config.load_generation_config(config_path, only_batch=_natural_batch_name("transient_drying"))
+    storage = tmp_path / "storage"
+    _prepare_canonical_inputs(config, storage)
+    _bind_campaign_run(monkeypatch, _current_run_id(config))
+    publication = generation.publication.storage
+    read_ordered = publication._ordered_values
+
+    def negative_final_wet_fraction(*args: Any) -> Any:
+        values = read_ordered(*args)
+        if args[2] == profile_contract.GLOBAL_EXPORT_ROLE:
+            values[-1, profile_contract.GLOBAL_FIELD_NAMES.index("f_wet_dm")] = -1e-12
+        elif args[2] == profile_contract.FINAL_STATUS_EXPORT_ROLE:
+            values[0, profile_contract.FINAL_STATUS_FIELDS.index("f_wet_dm_final")] = -1e-12
+        return values
+
+    monkeypatch.setattr(publication, "_ordered_values", negative_final_wet_fraction)
+    with pytest.raises(generation.runtime.CaseExecutionError, match="transient_final_status_out_of_range") as refusal:
+        generation.runtime.run_case(config, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "work", scheduler_kind="local")
+    assert refusal.value.validation_reason == "transient_final_status_out_of_range"
+    assert refusal.value.validation_evidence == {"f_wet_dm_final": -1e-12, "lower_bound": 0.0, "upper_bound": 1.0 + publication.FRACTION_ROUNDOFF}
+    assert ("validation", refusal.value.validation_reason) in lifecycle.AUTOMATIC_FAILURE_REASONS
+    assert not list(storage.rglob("case.h5"))
+
+
+def _published_case(generation_config_factory: Any, fake_comsol: Path, tmp_path: Path, profile: str) -> tuple[Any, Path, Path, dict[str, Any]]:
+    """Publish case 1 of one profile and return its config, storage root, processed directory and status."""
+    config_path, _template = generation_config_factory(simulation_profile=profile, executable=fake_comsol)
+    config = generation.cases.config.load_generation_config(config_path, only_batch=_natural_batch_name(profile))
+    storage = tmp_path / "storage"
+    _prepare_canonical_inputs(config, storage)
+    outcome = generation.runtime.run_case(config, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "work", scheduler_kind="local")
+    status = json.loads((outcome.processed_directory / "evidence" / "status.json").read_text(encoding="utf-8"))
+    return config, storage, outcome.processed_directory, status
+
+
+def _reseal_status(directory: Path, original: dict[str, Any], edit: Callable[[dict[str, Any]], object]) -> None:
+    """Publish an edited copy of the original status.json and bind its digest again in provenance.json and _SUCCESS."""
+    status = json.loads(json.dumps(original))
+    edit(status)
+    status_path = common.serialization.atomic_write_json(directory / "evidence" / "status.json", status)
+    provenance = json.loads((directory / "provenance.json").read_text(encoding="utf-8"))
+    provenance["artifacts"]["evidence/status.json"] = {
+        "sha256": common.serialization.file_sha256(status_path),
+        "size_bytes": status_path.stat().st_size,
+    }
+    provenance_path = common.serialization.atomic_write_json(directory / "provenance.json", provenance)
+    success = json.loads((directory / "_SUCCESS").read_text(encoding="utf-8"))
+    success["provenance_sha256"] = common.serialization.file_sha256(provenance_path)
+    common.serialization.atomic_write_json(directory / "_SUCCESS", success)
+
+
+@pytest.mark.integration
+def test_transient_status_admission_requires_its_exact_qa_record_and_full_depth_binds_it_to_case_h5(
+    generation_config_factory: Any,
+    fake_comsol: Path,
+    tmp_path: Path,
+) -> None:
+    """A transient success without its QA record, with a field missing or a wrong unit fails admission; one unlike case.h5 at full depth."""
+    config, storage, directory, original = _published_case(generation_config_factory, fake_comsol, tmp_path, "transient_drying")
+    defects: list[Callable[[dict[str, Any]], object]] = [
+        lambda status: status.pop("case_qa"),
+        lambda status: status["case_qa"]["values"].pop("phi_max"),
+        lambda status: status["case_qa"]["units"].update(phi_max="%"),
+    ]
+    for defect in defects:
+        _reseal_status(directory, original, defect)
+        with pytest.raises(RuntimeError, match="per-case QA record"):
+            generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+
+    _reseal_status(directory, original, lambda status: status["case_qa"]["values"].update(phi_max=2.0))
+    assert generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)  # routine depth reads no case.h5
+    with pytest.raises(RuntimeError, match="QA disagrees"):
+        generation.runtime.admit_completed_case(config, 1, storage_root=storage, validation_depth="full")
+
+
+@pytest.mark.integration
+def test_steady_status_qa_record_is_optional_but_validated_when_present(
+    generation_config_factory: Any,
+    fake_comsol: Path,
+    tmp_path: Path,
+) -> None:
+    """A steady Source published before the QA fields carries no case_qa and stays admissible; a record it carries must validate."""
+    config, storage, directory, original = _published_case(generation_config_factory, fake_comsol, tmp_path, "steady_flow")
+    _reseal_status(directory, original, lambda status: status.pop("case_qa"))
+    generation.runtime.admit_completed_case(config, 1, storage_root=storage, validation_depth="full")
+
+    _reseal_status(directory, original, lambda status: status["case_qa"]["units"].update(inlet_g="%"))
+    with pytest.raises(RuntimeError, match="per-case QA record"):
+        generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
+
+    _reseal_status(directory, original, lambda status: status.update(case_qa=None))
+    with pytest.raises(RuntimeError, match="per-case QA record"):
+        generation.runtime.completed_case_is_valid(config, 1, storage_root=storage)
 
 
 @pytest.mark.integration

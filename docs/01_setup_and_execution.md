@@ -9,7 +9,7 @@ The project runs on the OST ICE cluster. The login node is for editing, configur
 | Folder | Content |
 | --- | --- |
 | `repo/` | Git checkout: code, configuration, notebooks and docs. Commands in these guides run from here. |
-| `storage/` | Research data: `01_generation/` (physical Sources), `02_datasets/<task>/<dataset>/` (published Datasets), `03_experiments/` (runs, checkpoints, predictions), `source_snapshots/` (exact source bytes shared by all three). |
+| `storage/` | Research data: `01_generation/` (physical Sources), `02_datasets/<task>/<dataset>/` (published Datasets), `03_experiments/` (runs, checkpoints, predictions), `04_field_tests/<task>/<test_id>/` (Generation field-test records, never a Source: [Field tests](03_generation.md#field-tests)), `source_snapshots/` (exact source bytes shared by Generation, Datasets and ML). |
 | `runtime/` | Environments (`venvs/native`), the ML container (`containers/grainlegumes-pino-drying.sif`), frozen source trees (`sources/`), caches, temporary files and job logs (`logs/`). |
 
 `STORAGE_ROOT` and `RUNTIME_ROOT` override the default sibling locations; `PROJECT_ROOT` overrides the repository root. Open the project root in VS Code Remote SSH.
@@ -26,7 +26,7 @@ Hidden `.state/` folders hold locks, staging and identity registries only, one p
 ```text
 storage/
   01_generation/
-    <task>/<campaign>/                                 lentil-32-8-8+chickpea-32-8-8+kidney-bean-16__ref-range__sobol-seed-9200: design sizes per material, domain, sampling, seed; `__h-<hours>` only for a horizon that deviates from the configured one
+    <task>/<campaign>/                                 lentil-32-8-8+chickpea-32-8-8+kidney-bean-16__ref-range__sobol2-seed-9200: design sizes per material, domain, sampling, seed; `__h-<hours>` only for a horizon that deviates from the configured one
       cases.csv                                        derived one-row-per-candidate view, written when the campaign completes
       materials/<material>/case_NNNN/                  inputs/, result/ (+ evidence/); _record/ with reservation.json, decision.json, attempts/
       materials/<material>/_record/<regime>/           design manifests and resolved generation config
@@ -34,14 +34,16 @@ storage/
       _record/                                         campaign_plan.json, selected_pool.json, logs/ (hard links of the campaign's driver, node-job and helper logs), execution/ (scheduler ledger, epochs, Slurm progress, licence waits, reconciliation)
     .state/                                            locks/ (empty anchors named TASK~CAMPAIGN~...) and staging/TASK~CAMPAIGN/ of every campaign
   02_datasets/
-    <task>/<dataset>/                                  lentil-train32-val8-test8+chickpea-train32-val8-test8+kidney-bean-ood16__ref-range__sobol-seed-9200
+    <task>/<dataset>/                                  lentil-train32-val8-test8+chickpea-train32-val8-test8+kidney-bean-ood16__ref-range__sobol2-seed-9200
   03_experiments/
     <task>/<dataset>[__train-<N>]/<family>/<config_name>/seed-N__ep-E__k-k__sch-S[__rev-<label>]/   one experiment (train-N only with data.train_subset), mirroring configs/03_learning/<task>/experiments/<family>/<config_name>.yaml
-      a0/, b-a1__rollout-<L>__lr-<X>[__<token>-<value>...]/{b,a1}/                         transient stages (steady runs keep their files directly here)
+      a0/, b-a1__rollout-<L>__lrs-<X>[__<token>-<value>...]/{b,a1}/                        transient stages (steady runs keep their files directly here)
     <task>/<dataset>[__train-<N>]/optuna/<study>__ep-E[__rev-<label>]/trials/<NNNN>__<model label>__<values>/
+  04_field_tests/
+    <task>/<test_id>/                                  field-test record: roster, members, nodes, analysis ([Field tests](03_generation.md#field-tests))
   source_snapshots/<commit12>-<fp12>/                  exact source bytes (commit, diff, untracked files) shared by Generation, Datasets and ML
 runtime/
-  sources/<commit12>-<fp12>/                           frozen read-only execution copies; reconstructible cache, removed when no queued or running job uses them
+  sources/<commit12>-<fp12>/                           frozen read-only execution copies; reconstructible cache, removed only when no queued or running job uses them, nobody touched them for 24 hours and no launcher holds their lock
 ```
 
 | Level | Name from | Details |
@@ -63,7 +65,7 @@ Same name, changed science: add `--revision LABEL` ([Revision rule](07_reproduci
 | Native COMSOL 6.4 (`module load Comsol/v6.4`) | Steady-flow and transient solves as case steps inside node jobs | `simulation/<task>/<task>_template.mph` |
 | Apptainer image (`runtime/containers/grainlegumes-pino-drying.sif`) | Training, Optuna, evaluation artifacts | `container/Apptainer.def`, `uv.lock` |
 
-Provision the native environment inside a CPU allocation, then probe the environment and the ML container:
+The provisioner creates the native environment only. The ML image must already exist at `runtime/containers/grainlegumes-pino-drying.sif` (built or placed, see the image build below) before the probe: `scripts/slurm_ml.sh` refuses to submit without it. Provision the native environment inside a CPU allocation, then probe the environment and the ML container:
 
 ```bash
 srun --partition standard --cpus-per-task 2 --mem 8G --time 01:00:00 \
@@ -77,7 +79,7 @@ srun --partition standard --cpus-per-task 2 --mem 8G --time 01:00:00 \
 <details>
 <summary>Provisioner rules and image build</summary>
 
-The provisioner takes no argument and installs the locked dependencies with `uv` 0.11.7 only into an absent `runtime/venvs/native`; it refuses an existing environment (remove the old one to reprovision). The ML image is built from `container/Apptainer.def` and placed at `runtime/containers/grainlegumes-pino-drying.sif`.
+The provisioner takes no argument and installs the locked dependencies with `uv` 0.11.7 only into an absent `runtime/venvs/native`; it refuses an existing environment (remove the old one to reprovision). No script builds the ML image: build it with Apptainer from `container/Apptainer.def` (its `%files` paths `pyproject.toml` and `uv.lock` are relative to the repository root) and place it at `runtime/containers/grainlegumes-pino-drying.sif`, or place an existing image there.
 
 </details>
 
@@ -90,7 +92,7 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 | Training | `./scripts/slurm_ml.sh ... train CONFIG --train-dataset DATASET_ID` | `03`, `04` | [Training](05_training.md#matched-comparison-a0--b-a1) |
 | Evaluation | notebooks on a compute-node kernel | `05`, `06` | [Evaluation](06_evaluation.md) |
 
-`--dry-run` is off by default: without it `run` submits the driver job. Every `scripts/generation` command (`run`, `status`, `cancel`, `inputs`, `fail-case`, `amend-replacements`) with its options and defaults is in [Generation](03_generation.md#campaign-driver); resource defaults of `slurm_ml.sh` are in [ML jobs](#ml-jobs).
+`--dry-run` is off by default: without it `run` submits the driver job. Every `scripts/generation` command (`run`, `status`, `cancel`, `inputs`, `fail-case`, `amend-replacements`) with its options and defaults is in [Generation](03_generation.md#campaign-driver), and `field-test` (`plan`, `submit`, `resume`, `status`, `cancel`) in [Field tests](03_generation.md#field-tests); resource defaults of `slurm_ml.sh` are in [ML jobs](#ml-jobs).
 
 ## ML jobs
 
@@ -115,16 +117,16 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 | `train`, `optuna`, `artifacts`, `probe` | Operation and its CLI arguments | required, no default |
 | `--continue-with-current-code` | `train` and `optuna` only: continue an existing run or study with the current code instead of the code it last ran in; the code-identity checks still apply ([Training](05_training.md#continue-and-resume)) | off: the run or study continues in the code it last ran in |
 
-The wrapper runs the configuration preflight before submission. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
+For `train` and `optuna` the wrapper runs the configuration preflight before submission; `artifacts` and `probe` have their own argument validation and no configuration preflight. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
 
 To run a single command inside the image, for example a preflight, use `scripts/apptainer_exec.sh [--gpu] [--] COMMAND [ARGUMENT ...]`; `COMMAND` is required. `--gpu` is off by default (CPU run); with it the call needs a Slurm GPU allocation with `CUDA_VISIBLE_DEVICES`. `PROJECT_ROOT`, `STORAGE_ROOT` and `RUNTIME_ROOT` default to the repository root and its sibling `storage/` and `runtime/`.
 
 ```bash
 ./scripts/apptainer_exec.sh python -m src.experiments.cli.cli_config_preflight train \
-  configs/03_learning/transient_drying/experiments/architecture_comparison/fno_m64x80_h64_l3_p0p1__lr-0p000388__a0smp-one-step-transition.yaml --train-dataset DATASET_ID
+  configs/03_learning/transient_drying/experiments/architecture_comparison/fno_m64x80_h64_l3_p0p1__lr-3p9em4__a0smp-one-step-transition.yaml --train-dataset DATASET_ID
 ```
 
-`cli_config_preflight WORKFLOW CONFIG` (`WORKFLOW` is `train` or `optuna`, both required) takes the overrides `--epochs`, `--train-dataset`, `--rollout-length`, `--lr-scale`, `--revision`, `--seed`, `--resume` and `--train-stages`; none has a default, an omitted one leaves the configuration value in force.
+`cli_config_preflight WORKFLOW CONFIG` (`WORKFLOW` is `train` or `optuna`, both required) takes the overrides `--epochs`, `--train-dataset`, `--rollout-length-h`, `--lr-scale`, `--revision`, `--seed`, `--resume` and `--train-stages`; none has a default, an omitted one leaves the configuration value in force. Not every override applies everywhere: `optuna` refuses `--resume`, `--seed`, `--rollout-length-h`, `--lr-scale` and `--train-stages`; `--rollout-length-h`, `--lr-scale` and `--train-stages` apply only to matched plans (the first two to transient ones); and a `--resume` of a saved stage config refuses every other override except `--train-stages` naming that same stage.
 
 Online W&B tracking needs `WANDB_API_KEY` in the environment or a readable `~/wandb_key.txt`; the worker passes it into the container.
 

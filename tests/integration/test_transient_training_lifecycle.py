@@ -12,7 +12,14 @@ Responsibilities:
   - Exercise a pinned manifest that is malformed, has a grid digest its binding refuses or contradicts the saved split,
     which refuses an interrupted A1 alike in its recovery check and its rerun, and a Dataset area behind a symbolic link,
     which both read like the transient loaders
-  - Compare an interrupted B, resumed with another memory batch, group by group with an uninterrupted B
+  - Compare an interrupted B of an FNO and of a U-RNO, resumed with another memory batch, with an uninterrupted B: group by
+    group and in its final weights
+  - Exercise a physics-informed A0 -> {B, A1}: an interrupted A0 is refused to resume under other fixed values and resumes
+    under the Dataset's; an A0 whose predicted states are refused once its physics weights are positive diverges with its
+    committed loss state, and a fresh B under other fixed values than its handoff fails at the restore
+  - Exercise mirroring, start-state noise, the water bound and averaged weights together: B and A1 start from A0's averaged
+    winner with its saved optimizer state, and an interrupted A0 and B end in the state of uninterrupted ones
+  - Exercise the rollout variants of a finished U-RNO on its validation cases through the command
   - Exercise one real A0 Optuna trial whose study signature equals the dry run's and whose trial and history validate
 
 Design principles:
@@ -24,7 +31,9 @@ This module does NOT:
 
 from __future__ import annotations
 
+import copy
 import errno
+import functools
 import json
 import math
 from typing import TYPE_CHECKING, Any
@@ -34,22 +43,24 @@ import torch
 import yaml
 from support import configs, optuna_trials, run_state
 from support.generation_fixtures import successful_source_case
+from support.scaling import tensorizer_spec
+from support.transient_package import assert_same_stored_case
 from torch.optim.adamw import AdamW
 
 from src import analysis, common, datasets, domain, experiments, generation, learning
 from src.datasets.packages import dataset_packages_selection as selection
+from src.domain.physics import domain_physics_transient_drying as drying
 from src.experiments import experiments_matched_budget as matched_budget
 from src.experiments import experiments_wandb_schema as wandb_schema
-from src.experiments.cli import cli_train
+from src.experiments.cli import cli_rollout_variants, cli_train
 from src.learning.inference import learning_inference_transient as transient_inference
-from src.learning.learning_temporal import TemporalConditioningSpec
 from src.learning.transient import learning_transient_adapter as transient_adapter
 from src.learning.transient import learning_transient_handoff as handoff
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
+from src.learning.transient import learning_transient_start_noise as start_noise
 from src.learning.transient.learning_transient_curriculum import RolloutCurriculum, RolloutCurriculumState
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -57,6 +68,10 @@ _LR_SCALE = 0.5
 # K of the interrupted B: its K x N transitions outlast its first group (at most two windows of two transitions),
 # and the resumed B still finishes in seconds.
 _INTERRUPTED_K = 3
+# K and FNO width of the scaled-schedule lifecycle: two passes still leave B work after its first group, and four modes and
+# channels on the 16 x 16 grid keep real updates on both sides of its interruption.
+_SCALED_K = 2
+_SCALED_WIDTH = 4
 _CUDA_REQUIRED = pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="CUDA integration lifecycle requires an available CUDA device.",
@@ -178,23 +193,29 @@ def test_transient_package_pt_runtime_and_scaling_lifecycle(
     root = transient_package["root"]
     id_dataset_id = transient_package["train_dataset"]
     one_step = datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition")
-    rollout = datasets.contracts.transient.TransientSamplingSpec(mode="rollout_window", rollout_length=2, window_stride=1, window_offset=0)
+    rollout = datasets.contracts.transient.TransientSamplingSpec.from_mapping(
+        {"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 1.0, "window_offset_h": 0.0}
+    )
+    # The package stores a state every hour, so a 1 h model step reads every stored pair and the 2 h window as two calls.
+    hourly = (1.0,)
     index_path = common.paths.resolve_dataset_path("transient_drying", id_dataset_id, dataset_root=root / "02_datasets")
-    canonical = datasets.runtime.transient.TransientPhysicalDataset(index_path, sampling=one_step, source_root=root)
-    sharded = datasets.runtime.transient.TransientPTShardDataset(index_path, sampling=one_step, source_root=root)
+    canonical = datasets.runtime.transient.TransientPhysicalDataset(index_path, sampling=one_step, time_steps_h=hourly, source_root=root)
+    sharded = datasets.runtime.transient.TransientPTShardDataset(index_path, sampling=one_step, time_steps_h=hourly, source_root=root)
     sampled_canonical = datasets.runtime.transient.TransientPhysicalDataset(
         index_path,
         sampling=one_step,
+        time_steps_h=hourly,
         source_root=root,
         spatial_stride=3,
     )
     sampled_sharded = datasets.runtime.transient.TransientPTShardDataset(
         index_path,
         sampling=one_step,
+        time_steps_h=hourly,
         source_root=root,
         spatial_stride=3,
     )
-    window = datasets.runtime.transient.TransientPTShardDataset(index_path, sampling=rollout, source_root=root)
+    window = datasets.runtime.transient.TransientPTShardDataset(index_path, sampling=rollout, time_steps_h=hourly, source_root=root)
     try:
         _assert_item_equal(canonical[0], sharded[0])
         sampled_hdf5_item = sampled_canonical[0]
@@ -220,7 +241,7 @@ def test_transient_package_pt_runtime_and_scaling_lifecycle(
         validation_depth="evidence",
     )
     manifest = datasets.packages.load_package_manifest("transient_drying", id_dataset_id, storage_root=root)
-    assert receipt["schema_kind"] == "transient_dataset_pt_shard_receipt"
+    assert receipt["schema_kind"] == "transient_dataset_case_pt_shard_receipt"
     assert receipt["publication_identity"] == {
         "dataset_id": id_dataset_id,
         "dataset_digest": manifest["dataset_digest"],
@@ -228,13 +249,14 @@ def test_transient_package_pt_runtime_and_scaling_lifecycle(
     }
     receipt_path = datasets.packages.transient_shards.transient_shard_directory(id_dataset_id, storage_root=root) / "receipt.json"
     assert manifest["derived_payload_sha256"] == common.serialization.file_sha256(receipt_path)
-    assert receipt["transition_count"] >= 2
-    tensorizer = TransientTensorizerSpec(input_profile="canonical_physics_complete", temporal_conditioning=TemporalConditioningSpec("none"))
+    assert receipt["case_count"] >= 2
+    tensorizer = tensorizer_spec()
     loaders = datasets.runtime.transient_training.create_transient_training_loaders(
         train_dataset_id=id_dataset_id,
         material_ood_dataset_ids=[],
         tensorizer=tensorizer,
         train_sampling=one_step,
+        time_steps_h=hourly,
         loader_settings=datasets.runtime.factory.LoaderSettings(batch_size=1, num_workers=0),
         units_per_update=2,
         memory_batch=1,
@@ -250,13 +272,13 @@ def test_transient_package_pt_runtime_and_scaling_lifecycle(
     finally:
         for value in (loaders.train, loaders.evaluation):
             _close_loader_dataset(value)
-    curriculum = RolloutCurriculum(lengths=(2, 4), milestone_fractions=(0.0, 0.2))
+    curriculum = RolloutCurriculum(lengths_h=(2.0, 4.0), milestone_fractions=(0.0, 0.2))
     curriculum_state = RolloutCurriculumState.create(curriculum, seed=9)
-    draws = curriculum_state.draw(progress=0.2, available_lengths=(4, 4))
+    draws = curriculum_state.draw(progress=0.2, windows=((1.0, 4), (1.0, 4)))
     assert len(draws) == 2
     assert all(horizon in (2, 4) and 0 <= origin <= 4 - horizon for horizon, origin in draws)
     assert curriculum_state.active_stage == 1
-    assert curriculum_state.max_horizon == 4
+    assert curriculum_state.max_horizon_h == 4.0
     assert domain.tasks.registry.get_task("transient_drying").id == "transient_drying"
 
     campaign = transient_package["source_campaign"]
@@ -296,17 +318,34 @@ def test_transient_package_pt_runtime_and_scaling_lifecycle(
     assert reused_ranked["status"] == "reused"
 
 
-def _authored_fno_plan(
+def _authored_plan(
     *,
     train_dataset: str,
     destination: Path,
+    model_kind: str = "fno",
     device: str = "cuda",
     budget_epochs: int = 1,
     lr_scale: float = 1.0,
     scheduler: bool = False,
+    width: int = 8,
+    physics: dict[str, Any] | None = None,
+    horizons_h: Sequence[float] = (2.0,),
+    options: bool = False,
 ) -> Path:
-    """Write one compact test-owned authored FNO A0/B/A1 plan."""
-    raw = configs.transient_matched_config(model_kind="fno", seed=9)
+    """
+    Write one compact test-owned authored A0/B/A1 plan with ``width`` hidden channels; B adds ``horizons_h`` in equal budget shares.
+
+    The FNO keeps ``width`` Fourier modes per axis and trains on windows; the U-RNO keeps the 8 modes its schedule needs at
+    least and trains on whole trajectories. ``options`` turns on mirroring, start-state noise, the water bound and averaged
+    weights.
+    """
+    raw = configs.transient_matched_config(model_kind=model_kind, seed=9)
+    if options:
+        raw["data"]["mirror"] = raw["model"]["nonnegative_water"] = True
+        raw["training"]["weight_average"] = 0.5
+        raw["training"]["a0"]["start_state_noise"] = 0.5
+    if physics is not None:
+        raw["loss"]["physics"] = physics
     raw["run"].update({"device": device, "deterministic": False})
     raw["data"].update(
         {
@@ -315,16 +354,18 @@ def _authored_fno_plan(
         }
     )
     raw["training"]["units_per_update"] = 2
-    raw["model"]["params"].update({"n_modes": [8, 8], "hidden_channels": 8, "n_layers": 1, "lifting_channel_ratio": 1, "projection_channel_ratio": 1})
+    sizes = {"n_modes": [width, width], "n_layers": 1} if model_kind == "fno" else {"modes_x": 8, "modes_y": 8}
+    raw["model"]["params"].update({**sizes, "hidden_channels": width, "lifting_channel_ratio": 1, "projection_channel_ratio": 1})
     if not scheduler:
         raw["scheduler"] = None
     raw["tracking"]["wandb"]["mode"] = "disabled"
     raw["training"]["a0"]["budget_epochs"] = budget_epochs  # the one K: A0's passes and B's K x N transitions
+    windows = {"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 1.0, "window_offset_h": 0.0}
     raw["training"]["b"].update(
         {
             "lr_scale": lr_scale,
-            "sampling": {"mode": "rollout_window", "rollout_length": 2, "window_stride": 1, "window_offset": 0},
-            "curriculum": {"lengths": [2], "milestone_fractions": [0.0]},
+            "sampling": windows if model_kind == "fno" else {"mode": "trajectory", "rollout_length_h": 2.0},
+            "curriculum": {"lengths_h": list(horizons_h), "milestone_fractions": [index / len(horizons_h) for index in range(len(horizons_h))]},
         }
     )
     raw["training"]["a1"].update({"lr_scale": lr_scale})
@@ -338,11 +379,12 @@ def _assert_curated_series_are_produced(run_dir: Path, *, cuda: bool) -> None:
     definitions = experiments.tracking.automatic_history_metric_definitions(
         evaluation["metrics"],
         objective_id=str(evaluation["objective"]["id"]),
-        physics_training_enabled=False,
+        physics_training_enabled=config["loss"]["physics"]["enabled"],
         physics_monitor_enabled=False,
         cuda_enabled=cuda,
         task_id="transient_drying",
         rollout_curriculum="curriculum" in config["training"],  # only the self-fed Stage B fills the curriculum series
+        weight_average_enabled=config["training"]["weight_average"] is not None,
     )
     persisted = json.loads((run_dir / "history.json").read_text(encoding="utf-8"))
     produced = set().union(*persisted["epochs"], *persisted["validations"])
@@ -352,17 +394,19 @@ def _assert_curated_series_are_produced(run_dir: Path, *, cuda: bool) -> None:
     assert selected_keys <= set(selected)
 
 
-@_CUDA_REQUIRED
-def test_transient_a0_b_a1_lifecycle(transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run one public CUDA FNO A0/B/A1 lifecycle from persisted source cases."""
+@pytest.mark.parametrize(("model_kind", "device"), [pytest.param("fno", "cuda", marks=_CUDA_REQUIRED), ("urno", "cpu")])
+def test_transient_a0_b_a1_lifecycle(transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch, model_kind: str, device: str) -> None:
+    """Run one public A0/B/A1 lifecycle from persisted source cases: an FNO on CUDA, a U-RNO with its hidden states on CPU."""
     root = transient_package["root"]
     monkeypatch.setenv("STORAGE_ROOT", str(root))
-    plan_path = _authored_fno_plan(
+    plan_path = _authored_plan(
         train_dataset=transient_package["train_dataset"],
-        destination=root / "technical_fno.yaml",
+        destination=root / f"technical_{model_kind}.yaml",
+        model_kind=model_kind,
+        device=device,
     )
 
-    outcome = experiments.run.run_experiment(plan_path, device="cuda", output_root=root / "03_experiments")
+    outcome = experiments.run.run_experiment(plan_path, device=device, output_root=root / "03_experiments")
     a0_dir = outcome["stage_runs"]["a0"]
     b_dir = outcome["stage_runs"]["b"]
     a1_dir = outcome["stage_runs"]["a1"]
@@ -388,7 +432,7 @@ def test_transient_a0_b_a1_lifecycle(transient_package: dict[str, Any], monkeypa
         target_config=b["config"],
         expected_source_run_name=a0["config"]["run"]["name"],
     )
-    assert manifest["model_kind"] == "fno"
+    assert manifest["model_kind"] == model_kind
     assert b_summary["status"] == "completed"
     # Only B draws rollout horizons, so only B derives a curriculum seed and records a terminal curriculum.
     assert a_summary["seed_plan"] == a1_summary["seed_plan"] == {key: value for key, value in b_summary["seed_plan"].items() if key != "curriculum_b"}
@@ -413,22 +457,49 @@ def test_transient_a0_b_a1_lifecycle(transient_package: dict[str, Any], monkeypa
     assert b_summary["global_step"] == b_summary["terminal_controller"]["post_handoff_optimizer_steps"] >= 1
     assert a_summary["global_step"] >= 1
     assert b_summary["terminal_curriculum"]["draw_index"] > 0
-    assert b_summary["terminal_curriculum"]["max_horizon"] == 2
+    assert b_summary["terminal_curriculum"]["max_horizon_h"] == 2.0
+    assert receipt["time_steps_h"] == [1.0]
     assert len(json.loads((b_dir / "history.json").read_text(encoding="utf-8"))["epochs"]) == 1
     assert (b_dir / "teacher_handoff_manifest.json").is_file()
     assert (b_dir / "b_train_budget_receipt.json").is_file()
     assert a1_summary["status"] == "completed"
     assert a1_summary["terminal_controller"]["matched_receipt_sha256"] is not None
     for stage_dir in (a0_dir, b_dir, a1_dir):
-        _assert_curated_series_are_produced(stage_dir, cuda=True)
+        _assert_curated_series_are_produced(stage_dir, cuda=device == "cuda")
     assert a1["config"]["training"]["teacher_handoff"]["source_run_name"] == a0["config"]["run"]["name"]
     assert b["config"]["training"]["teacher_handoff"]["source_run_name"] == a0["config"]["run"]["name"]
+    if model_kind == "urno":
+        _assert_rollout_variants_of_the_validation_cases(a0_dir, a0)
     _assert_completed_inference_and_tracking_lifecycle(
         transient_package,
         monkeypatch,
         a0_dir=a0_dir,
         config=a0["config"],
     )
+
+
+def _assert_rollout_variants_of_the_validation_cases(run_dir: Path, completed: Mapping[str, Any]) -> None:
+    """Roll variants of a recurrent run through the CLI: its validation cases alone, and one file per choice of variants with the run's identity."""
+    command = ["--run-dir", str(run_dir), "--device", "cpu"]
+    with pytest.raises(SystemExit):
+        cli_rollout_variants.main([*command, "--variant", "1", "--split", "id"])  # no option names a held-out role
+    assert cli_rollout_variants.main([*command, "--variant", "2"]) == 1  # the run was trained at 1 h
+    assert not (run_dir / "analysis").exists()
+    texts = ["1", "1,memory=1"]
+    assert cli_rollout_variants.main([*command, "--variant", "1"]) == 0
+    assert cli_rollout_variants.main([*command, *(f"--variant={text}" for text in texts)]) == 0
+    folder = run_dir / "analysis" / "rollout-variants"
+    assert sorted(path.name for path in (run_dir / "analysis").rglob("*")) == ["1.json", "1__1_memory1.json", "rollout-variants"]
+    document = json.loads((folder / "1__1_memory1.json").read_text(encoding="utf-8"))
+    rows = document.pop("rows")
+    validation = datasets.preprocessing.splits.admit_split(completed["split_indices"]).validation.case_ids
+    assert [(row["case_id"], row["variant"]) for row in rows] == [(case_id, text) for case_id in validation for text in texts]
+    assert all(row["model_calls"] == row["common_hours"] == 2 and row["reference_drying_time_h"] is not None for row in rows)
+    assert document["dataset"]["role"] == "validation"
+    assert document["variants"] == texts
+    assert document["run_name"] == completed["scientific_run_name"]
+    assert document["selected_checkpoint_sha256"] == completed["selected_checkpoint_sha256"]
+    assert set(document) == {"run_name", "selected_checkpoint_sha256", "analysis_sha256", "rollout_variants_sha256", "dataset", "variants"}
 
 
 def test_a0_optuna_trial_records_the_dry_run_signature_and_validates_its_history(
@@ -518,6 +589,23 @@ def _failed_continuation(run_dir: Path, capsys: pytest.CaptureFixture[str], comm
     return capsys.readouterr().err
 
 
+def _ended_at_admission(run_dir: Path, capsys: pytest.CaptureFixture[str], command: Sequence[str]) -> str:
+    """Run ``command`` like :func:`_failed_continuation`, whose admission must end it before its attempt, and return its stderr."""
+    attempts: list[Any] = []
+
+    def attempt(*_args: Any, **kwargs: Any) -> Any:
+        # A stand-in that records and ends a reached attempt, so a continuation past its admission does no model work.
+        attempts.append(kwargs.get("run_dir"))
+        message = "synthetic attempt that a continuation ended at its admission never reaches"
+        raise RuntimeError(message)
+
+    with pytest.MonkeyPatch.context() as unreached:
+        unreached.setattr(experiments.run, "_execute_prepared_run_locked", attempt)
+        stderr = _failed_continuation(run_dir, capsys, command)
+    assert attempts == [], stderr
+    return stderr
+
+
 def _assert_refused_without_rerun(stderr: str, reason: str, *, refusal: str = "not eligible for checkpoint resume") -> None:
     """Require a refusal that names ``reason`` and ``refusal``, advises no rerun or retry, which is refused again, and prints no traceback."""
     assert reason in stderr
@@ -551,6 +639,19 @@ def _interrupting_the_second_group() -> Callable[..., Any]:
     return interrupt_the_second_group
 
 
+def _capture_recovery_checks(context: pytest.MonkeyPatch) -> list[Callable[[], tuple[str, str]]]:
+    """Return the list that receives each read-only recovery check the plan runs, bound to its leaf, request and prerequisites."""
+    recover = experiments.run._matched_failed_stage_recovery
+    checks: list[Callable[[], tuple[str, str]]] = []
+
+    def capturing(run_dir: Path, requested: Mapping[str, Any], *, prerequisites: Callable[..., Any]) -> tuple[str, str]:
+        checks.append(functools.partial(recover, run_dir, requested, prerequisites=prerequisites))
+        return recover(run_dir, requested, prerequisites=prerequisites)
+
+    context.setattr(experiments.run, "_matched_failed_stage_recovery", capturing)
+    return checks
+
+
 def _a1_trains_on_the_receipt_b_published(
     plan_path: Path, output_root: Path, b_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -572,7 +673,7 @@ def _a1_trains_on_the_receipt_b_published(
 
     def refused_without_bs_receipt(command: Sequence[str]) -> None:
         b_receipt.unlink()
-        stderr = _failed_continuation(b_dir.parent, capsys, command)  # B's leaf and A1's
+        stderr = _ended_at_admission(b_dir.parent, capsys, command)  # B's leaf and A1's
         _assert_refused_without_rerun(stderr, "--train-stages b", refusal="refused before its attempt started")
         republished_by_bs_step()
 
@@ -589,7 +690,7 @@ def _a1_trains_on_the_receipt_b_published(
     assert a1_copy.read_bytes() == published
     refused_without_bs_receipt(("--resume", str(a1_dir)))
     a1_copy.write_bytes(published[: len(published) // 2])
-    _assert_refused_without_rerun(_failed_continuation(a1_dir, capsys, plan_a1), "Immutable B budget receipt differs")
+    _assert_refused_without_rerun(_ended_at_admission(a1_dir, capsys, plan_a1), "Immutable B budget receipt differs")
     a1_copy.unlink()
     publish, writes = matched_budget.publish_b_receipt, []
 
@@ -601,13 +702,17 @@ def _a1_trains_on_the_receipt_b_published(
 
     with monkeypatch.context() as unwritable:
         unwritable.setattr(matched_budget, "publish_b_receipt", unwritable_a1)
+        a1_checks = _capture_recovery_checks(unwritable)
         with pytest.raises(experiments.run.MatchedStageExecutionError) as ended:
             experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("a1",))
     assert [a1_dir.samefile(path) for path in writes] == [True]
     assert (ended.value.recovery, experiments.run.read_run_summary(a1_dir)["status"]) == ("resumable", "interrupted")
-    # A pinned manifest A1's loaders refuse is A1's state: an interrupt in A1's admission gets the recovery check, which
-    # refuses A1 by that manifest as the rerun's admission does, and advises no rerun; the restored manifest admits A1
-    # again. That is a malformed manifest, a grid digest its binding refuses, and another grid, which contradicts A1's split.
+    # The plan's own read-only recovery check of the interrupted A1, rerun below without the plan around it.
+    recovery_check = a1_checks[-1]
+    # A pinned manifest A1's loaders refuse is A1's state: the recovery check refuses A1 by that manifest as the rerun's
+    # admission does, which ends the rerun before its attempt and advises no rerun; the restored manifest admits A1
+    # again. That is a malformed manifest, a grid digest its binding refuses, and another grid, which contradicts A1's
+    # split. For the last, an interrupt in A1's admission gets that recovery check as well.
     saved_a1 = experiments.config.loader.load_yaml(a1_dir / "config.yaml")
     manifest_path = common.paths.resolve_dataset_manifest_path(
         "transient_drying", saved_a1["data"]["train_dataset"], dataset_root=saved_a1["paths"]["dataset_root"]
@@ -637,17 +742,19 @@ def _a1_trains_on_the_receipt_b_published(
         (_regridded("0" * 64), "Saved split does not match the current Dataset"),
     ):
         common.serialization.atomic_write_json(manifest_path, damage(json.loads(pinned)))
-        recovery, recovery_reason = recovery_of_an_interrupted_admission()
+        recovery, recovery_reason = recovery_check()
         assert (recovery, reason in recovery_reason) == ("refused", True), recovery_reason
-        _assert_refused_without_rerun(_failed_continuation(a1_dir, capsys, plan_a1), reason)
-        common.serialization.atomic_write_bytes(manifest_path, pinned)
+        _assert_refused_without_rerun(_ended_at_admission(a1_dir, capsys, plan_a1), reason)
+    recovery, recovery_reason = recovery_of_an_interrupted_admission()
+    assert (recovery, reason in recovery_reason) == ("refused", True), recovery_reason
+    common.serialization.atomic_write_bytes(manifest_path, pinned)
     # Its loaders read the Datasets below the storage root, also through a Dataset area that is a symbolic link, and so
     # does its admission: the recovery check finds A1 resumable.
     datasets_root = common.paths.get_datasets_root(storage_root=saved_a1["paths"]["storage_root"])
     moved = datasets_root.with_name("datasets_behind_a_link")
     datasets_root.rename(moved)
     datasets_root.symlink_to(moved, target_is_directory=True)
-    assert recovery_of_an_interrupted_admission()[0] == "resumable"
+    assert recovery_check()[0] == "resumable"
     datasets_root.unlink()
     moved.rename(datasets_root)
     # Host memory exhausted while A1 decodes its best after its terminal last is the job's environment too: A1 ends
@@ -663,6 +770,219 @@ def _a1_trains_on_the_receipt_b_published(
     assert experiments.run.run_experiment(a1_dir / "config.yaml", resume=a1_dir)["result"]["status"] == "completed"
     assert a1_copy.read_bytes() == published
     assert {path: path.read_bytes() for path in sorted(b_dir.rglob("*")) if path.is_file()} == b_leaf
+
+
+def _physics_plan(transient_package: Mapping[str, Any], name: str, *, model_kind: str = "fno") -> tuple[Path, dict[str, Any]]:
+    """Write the compact physics-informed CPU plan ``name`` (two A0 passes, all of them warm-up); return it and the Dataset's fixed values."""
+    root = transient_package["root"]
+    plan_path = _authored_plan(
+        train_dataset=transient_package["train_dataset"],
+        destination=root / f"{name}.yaml",
+        model_kind=model_kind,
+        device="cpu",
+        budget_epochs=2,
+        width=4,
+        physics=configs.transient_physics(warmup_share=1.0),
+    )
+    fixed = datasets.packages.reproduction.dataset_scientific_fixed_values("transient_drying", transient_package["train_dataset"], storage_root=root)
+    return plan_path, fixed
+
+
+def _other_fixed_values(context: pytest.MonkeyPatch, fixed: Mapping[str, Any]) -> None:
+    """Let the training Dataset record another h_fg than the one its runs were trained with."""
+    other = {**fixed, "h_fg": 1.01 * fixed["h_fg"]}
+    context.setattr(datasets.packages.reproduction, "dataset_scientific_fixed_values", lambda *_args, **_kwargs: dict(other))
+
+
+@pytest.mark.parametrize("model_kind", ["fno", "urno"])
+def test_physics_informed_a0_b_a1_trains_the_drying_residuals_with_the_dataset_fixed_values(
+    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch, model_kind: str
+) -> None:
+    """
+    A PI plan trains every residual term on CPU: A0 ramps its weights, B and A1 apply the targets, the loss state holds the fixed values.
+
+    A0 is interrupted after its first committed group; its resume under other fixed values than its checkpoint holds is
+    refused and leaves it unchanged, and its resume under the Dataset's values completes it.
+    """
+    root = transient_package["root"]
+    monkeypatch.setenv("STORAGE_ROOT", str(root))
+    plan_path, fixed = _physics_plan(transient_package, f"physics_{model_kind}", model_kind=model_kind)
+    output_root = root / "03_experiments"
+    with monkeypatch.context() as interruption:
+        interruption.setattr(learning.training.loop, "train_update_groups", _interrupting_the_second_group())
+        with pytest.raises(experiments.run.MatchedStageInterrupted) as interrupted:
+            experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("a0",))
+    a0_dir = interrupted.value.run_dir
+    assert interrupted.value.recovery == "resumable"
+    before = {path: path.read_bytes() for path in sorted(a0_dir.rglob("*")) if path.is_file()}
+    with monkeypatch.context() as other_values:
+        _other_fixed_values(other_values, fixed)
+        with pytest.raises(experiments.run.ContinuationRefusedError, match="other fixed physical values"):
+            experiments.run.run_experiment(a0_dir / "config.yaml", resume=a0_dir)
+    assert {path: path.read_bytes() for path in sorted(a0_dir.rglob("*")) if path.is_file()} == before
+    assert experiments.run.run_experiment(a0_dir / "config.yaml", resume=a0_dir)["result"]["status"] == "completed"
+    outcome = experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("b", "a1"))
+    terms = learning.losses.factory.TRANSIENT_PHYSICS_TERMS
+    for stage in ("a0", "b", "a1"):
+        stage_dir = outcome["stage_runs"][stage]
+        assert experiments.run.read_run_summary(stage_dir)["status"] == "completed"
+        epochs = json.loads((stage_dir / "history.json").read_text(encoding="utf-8"))["epochs"]
+        # Every term has the target 0.5, so each epoch's last group applied one weight to all of them.
+        (first,), (final,) = ({epoch[f"physics/train/{term}_weight"] for term in terms} for epoch in (epochs[0], epochs[-1]))
+        if stage == "a0":
+            assert 0.0 <= first < final < 0.5
+            # Both trajectories form the U-RNO's one group per pass, so its first pass is the group at the ramp's zero.
+            assert (first == 0.0) is (model_kind == "urno")
+        else:
+            assert first == final == 0.5
+        assert all(epochs[-1][f"physics/train/loss_{term}"] > 0.0 for term in terms)
+        _assert_curated_series_are_produced(stage_dir, cuda=False)
+        best = torch.load(common.paths.resolve_best_checkpoint_file(stage_dir), map_location="cpu", weights_only=False)
+        saved = best["loss_state_dict"]["_extra_state"]["fixed_values"]
+        assert saved == {key: fixed[key] for key in saved}
+        assert set(saved) < set(fixed)
+
+
+def _averaged_weights_win(context: pytest.MonkeyPatch) -> None:
+    """Give every averaged model an objective below any real one that falls with its updates, so the average wins and the last point is the best."""
+    build, evaluate = learning.training.optim.build_weight_average, learning.training.loop.eval_one_epoch
+    averages: list[Any] = []
+
+    def building(*args: Any) -> Any:
+        averages.append(build(*args))
+        return averages[-1]
+
+    def evaluating(model: torch.nn.Module, *args: Any, **kwargs: Any) -> dict[str, float]:
+        metrics = evaluate(model, *args, **kwargs)
+        updates = [int(average.n_averaged) for average in averages if average.module is model]
+        return {**metrics, "normalized_drying_group_macro_rmse": 1.0e-6 / updates[0]} if updates else metrics
+
+    context.setattr(learning.training.optim, "build_weight_average", building)
+    context.setattr(learning.training.loop, "eval_one_epoch", evaluating)
+
+
+def test_with_every_option_b_and_a1_start_from_the_averaged_winner_and_a0_and_b_resume_exactly(
+    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    B and A1 start from the averaged weights A0's best holds, with the optimizer state saved beside them, and add no noise.
+
+    An A0 and a B interrupted after their first group end in the state of uninterrupted ones: weights, optimizer, average,
+    mirror decisions and noise stream. The noise is fitted on the Train cases.
+    """
+    root = transient_package["root"]
+    monkeypatch.setenv("STORAGE_ROOT", str(root))
+    plan_path = _authored_plan(
+        train_dataset=transient_package["train_dataset"],
+        destination=root / "options_fno.yaml",
+        device="cpu",
+        budget_epochs=2,
+        width=4,
+        options=True,
+    )
+    _averaged_weights_win(monkeypatch)
+    fit, train_groups = start_noise.fit_increment_std, learning.training.loop.train_update_groups
+    fitted: list[list[str]] = []
+    first_states: dict[str, dict[str, Any]] = {}
+
+    def fitting(cases: Iterable[Any], **kwargs: Any) -> Any:
+        seen = list(cases)
+        fitted.append([case.package_case_id for case in seen])
+        return fit(seen, **kwargs)
+
+    def recording(model: torch.nn.Module, loader: Any, optimizer: Any, *args: Any, **kwargs: Any) -> Any:
+        state = {"model": model.state_dict(), "optimizer": optimizer.state_dict()["state"]}
+        first_states.setdefault(kwargs["adapter"].spec.controller.arm, copy.deepcopy(state))
+        return train_groups(model, loader, optimizer, *args, **kwargs)
+
+    def saved(run_dir: Path, role: str) -> dict[str, Any]:
+        return torch.load(run_dir / f"{role}_checkpoint.pt", map_location="cpu", weights_only=False)
+
+    def resumed_after_its_first_group(stage: str) -> Path:
+        with monkeypatch.context() as interruption:
+            interruption.setattr(learning.training.loop, "train_update_groups", _interrupting_the_second_group())
+            with pytest.raises(experiments.run.MatchedStageInterrupted) as interrupted:
+                experiments.run.run_experiment(plan_path, device="cpu", output_root=root / "options_resumed", train_stages=(stage,))
+        run_dir = interrupted.value.run_dir
+        assert saved(run_dir, "last")["global_step"] == 1
+        assert experiments.run.run_experiment(run_dir / "config.yaml", resume=run_dir)["result"]["status"] == "completed"
+        return run_dir
+
+    with monkeypatch.context() as observed:
+        observed.setattr(start_noise, "fit_increment_std", fitting)
+        observed.setattr(learning.training.loop, "train_update_groups", recording)
+        stages = experiments.run.run_experiment(plan_path, device="cpu", output_root=root / "options_full")["stage_runs"]
+    assert fitted == [transient_package["case_partition"]["train"]]  # A0 alone fits the noise
+
+    winner, terminal = saved(stages["a0"], "best"), saved(stages["a0"], "last")
+    assert winner["best_weights"] == "averaged"
+    # The last point is the best, so the last checkpoint holds the current weights beside which the average won.
+    assert winner["global_step"] == terminal["global_step"]
+    weights = {name for name, value in winner["model_state_dict"].items() if torch.is_tensor(value)}
+    assert not any(torch.equal(winner["model_state_dict"][name], terminal["model_state_dict"][name]) for name in weights)
+    for arm in ("B", "A1"):
+        assert all(torch.equal(first_states[arm]["model"][name], winner["model_state_dict"][name]) for name in weights)
+        _assert_item_equal(first_states[arm]["optimizer"], winner["optimizer_state_dict"]["state"])
+
+    for stage in ("a0", "b"):
+        full, resumed = saved(stages[stage], "last"), saved(resumed_after_its_first_group(stage), "last")
+        for key in ("model", "optimizer", "weight_average", "train_sampler", "loss"):
+            _assert_item_equal(full[f"{key}_state_dict"], resumed[f"{key}_state_dict"])
+        for key in ("best_metric", "best_weights", "objective_history"):
+            assert full[key] == resumed[key]
+        if stage == "a0":
+            assert torch.equal(full["adapter_state_dict"]["start_state_noise"], resumed["adapter_state_dict"]["start_state_noise"])
+    assert "start_state_noise_a0" in experiments.run.read_run_summary(stages["a0"])["seed_plan"]
+    assert set(terminal["train_sampler_state_dict"]["mirrored"]) == {True, False}
+    for stage, stage_dir in stages.items():
+        last = saved(stage_dir, "last")
+        assert ("start_state_noise" in last["adapter_state_dict"]) is (stage == "a0")
+        assert last["train_sampler_state_dict"]["mirrored"]
+        assert saved(stage_dir, "best")["best_weights"] == last["best_weights"] == "averaged"
+        validations = json.loads((stage_dir / "history.json").read_text(encoding="utf-8"))["validations"]
+        recorded = {"weight_average/objective_current", "weight_average/objective_averaged", "id/bounds/w_surf/clamped_cells"}
+        assert all(recorded <= set(record) for record in validations)
+        _assert_curated_series_are_produced(stage_dir, cuda=False)
+
+
+def test_a_physics_informed_a0_diverging_in_its_second_group_keeps_its_loss_state_and_b_refuses_other_values(
+    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A refusal of the predicted states in A0's second group, the first with positive physics weights, ends A0 as a divergence.
+
+    The failed group never commits, so A0's terminal last checkpoint keeps the warm-up position of the first group, whose
+    weights were zero, and the fixed values; the diverged A0 still branches, and a fresh B under other fixed values than
+    its handoff holds fails at the restore of that handoff.
+    """
+    root = transient_package["root"]
+    monkeypatch.setenv("STORAGE_ROOT", str(root))
+    plan_path, fixed = _physics_plan(transient_package, "diverging_physics_fno")
+    output_root = root / "03_experiments"
+
+    def refused(*_args: Any, **_kwargs: Any) -> Any:
+        # No residual is evaluated while every warm-up weight is zero, so the first call comes in the second group.
+        message = "synthetic refusal of the predicted states"
+        raise drying.DryingDomainError(message)
+
+    with monkeypatch.context() as refusal:
+        refusal.setattr(drying, "boundary_residuals", refused)
+        a0_dir = experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("a0",))["run_dir"]
+    outcome = experiments.run.read_run_summary(a0_dir)["training_outcome"]
+    assert outcome["status"] == "diverged"
+    assert "refused the predicted states: synthetic refusal" in outcome["divergence"]
+    last = torch.load(a0_dir / "last_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert (last["global_step"], float(last["loss_state_dict"]["current_epoch"])) == (1, 0.0)
+    assert last["loss_state_dict"]["_extra_state"]["fixed_values"] == {
+        key: fixed[key] for key in last["loss_state_dict"]["_extra_state"]["fixed_values"]
+    }
+    with monkeypatch.context() as other_values:
+        _other_fixed_values(other_values, fixed)
+        with pytest.raises(experiments.run.MatchedStageExecutionError) as failed:
+            experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("b",))
+    b_summary = experiments.run.read_run_summary(failed.value.run_dir)
+    assert (failed.value.stage, b_summary["status"]) == ("b", "failed")
+    assert "other fixed physical values" in b_summary["error"]
 
 
 def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
@@ -688,13 +1008,14 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
     """
     root = transient_package["root"]
     monkeypatch.setenv("STORAGE_ROOT", str(root))
-    plan_path = _authored_fno_plan(
+    plan_path = _authored_plan(
         train_dataset=transient_package["train_dataset"],
         destination=root / "scaled_fno.yaml",
         device="cpu",
-        budget_epochs=_INTERRUPTED_K,
+        budget_epochs=_SCALED_K,
         lr_scale=_LR_SCALE,
         scheduler=True,
+        width=_SCALED_WIDTH,
     )
     output_root = root / "03_experiments"
     a0_dir = experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("a0",))["run_dir"]
@@ -706,6 +1027,7 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
 
     with monkeypatch.context() as interruption:
         interruption.setattr(learning.training.loop, "train_update_groups", _interrupting_the_second_group())
+        b_checks = _capture_recovery_checks(interruption)
         with pytest.raises(experiments.run.MatchedStageInterrupted) as interrupted:
             experiments.run.run_experiment(plan_path, device="cpu", output_root=output_root, train_stages=("b",))
     b_dir = interrupted.value.run_dir
@@ -727,16 +1049,24 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
 
     plan_b = (str(plan_path), "--train-stages", "b")
 
-    def continue_b(*command: str) -> str:
-        """Continue B by ``command``, its plan by default, which must fail and leave B unchanged, and return its stderr."""
-        return _failed_continuation(b_dir, capsys, command or plan_b)
+    def recovery_of_b(reason: str) -> str:
+        """Return the verdict of the plan's own read-only recovery check of B, which names ``reason`` and leaves B unchanged."""
+        before = {path: path.read_bytes() for path in sorted(b_dir.rglob("*")) if path.is_file()}
+        recovery, recovery_reason = b_checks[-1]()
+        assert reason in recovery_reason, recovery_reason
+        assert {path: path.read_bytes() for path in sorted(b_dir.rglob("*")) if path.is_file()} == before
+        return recovery
 
+    # Each policy case below continues B by a command that fails and leaves B unchanged. Every refusal and environment end
+    # is made in the admission (docs/05_training.md), so its command must end before B's attempt; only the loss state's
+    # unexpected key fails the attempt's full restore. The image, split and summary-schema cases also get the plan's own
+    # read-only recovery check of B, which runs B's admission apart from the continuation's.
     with monkeypatch.context() as drift:
         # An A0 trained by other training code is no longer a valid teacher for continuing B: its persisted state refuses B
         # before its attempt, whether its plan or its saved config continues it.
         run_state.drift_training_code(drift, "transient_drying")
         for command in (plan_b, ("--resume", str(b_dir))):
-            stderr = continue_b(*command)
+            stderr = _ended_at_admission(b_dir, capsys, command)
             _assert_refused_without_rerun(stderr, "training_transient_drying implementation changed", refusal="Run continuation refused")
 
     # Another GPU type than B's first attempt, or another image than the one its checkpoints come from, is the job's
@@ -746,34 +1076,41 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
     summary = json.loads(recorded)
     summary["runtime_sessions"][0].update(device_type="cuda", cuda_device_name="NVIDIA RTX 6000 Ada Generation")
     common.serialization.atomic_write_json(summary_path, summary)
-    _assert_rerun_offered(continue_b(), "Run it on that GPU type")
+    _assert_rerun_offered(_ended_at_admission(b_dir, capsys, plan_b), "Run it on that GPU type")
     # With a truncated last checkpoint as well, the recovery check finds B's own state refusing, which that rerun would
     # meet again: its reason only, no rerun.
     last_path = b_dir / "last_checkpoint.pt"
     restorable = last_path.read_bytes()
     last_path.write_bytes(restorable[: len(restorable) // 2])
-    _assert_refused_without_rerun(continue_b(), "Checkpoint is unreadable")
+    _assert_refused_without_rerun(_ended_at_admission(b_dir, capsys, plan_b), "Checkpoint is unreadable")
     last_path.write_bytes(restorable)
     summary_path.write_bytes(recorded)
     environment = learning.training.checkpoint.numerical_environment_identity()
     with monkeypatch.context() as image:
         image.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**environment, "sif_sha256": "0" * 64})
-        _assert_rerun_offered(continue_b(), "differs in sif_sha256")
+        assert recovery_of_b("differs in sif_sha256") == "environment"
+        _assert_rerun_offered(_ended_at_admission(b_dir, capsys, plan_b), "differs in sif_sha256")
     # So is another package version, which already B's teacher, A0, cannot be read in: the plan offers the rerun before B.
     with monkeypatch.context() as packages:
         packages.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**environment, "numpy": "0.0.0"})
-        _assert_rerun_offered(continue_b(), "differs in numpy", rerun="next: rerun the same command in a matching allocation, the run is unchanged")
+        _assert_rerun_offered(
+            _ended_at_admission(b_dir, capsys, plan_b),
+            "differs in numpy",
+            rerun="next: rerun the same command in a matching allocation, the run is unchanged",
+        )
     # A Dataset that changed since B started contradicts B's saved split: B's pinned input refuses the continuation.
     with monkeypatch.context() as changed:
         changed.setattr(datasets.preprocessing.splits, "resolve_split", _contradicted_split)
-        _assert_refused_without_rerun(continue_b(), "Saved split does not match the current Dataset")
+        assert recovery_of_b("Saved split does not match the current Dataset") == "refused"
+        _assert_refused_without_rerun(_ended_at_admission(b_dir, capsys, plan_b), "Saved split does not match the current Dataset")
     # A loss state with an unexpected key passes the read-only checks and fails only the attempt's full restore.
     common.serialization.atomic_torch_save({**b_last, "loss_state_dict": {**b_last["loss_state_dict"], "unexpected": torch.zeros(1)}}, last_path)
-    _assert_refused_without_rerun(continue_b(), "Unexpected key")
+    _assert_refused_without_rerun(_failed_continuation(b_dir, capsys, plan_b), "Unexpected key")
     last_path.write_bytes(restorable)
     # An attempt history of an earlier summary schema is refused by the read-only admission before the writer lease.
     common.serialization.atomic_write_json(summary_path, {key: value for key, value in json.loads(recorded).items() if key != "duration_contract"})
-    _assert_refused_without_rerun(continue_b(), "earlier summary schema")
+    assert recovery_of_b("earlier summary schema") == "refused"
+    _assert_refused_without_rerun(_ended_at_admission(b_dir, capsys, plan_b), "earlier summary schema")
     summary_path.write_bytes(recorded)
     with monkeypatch.context() as interruption:
         interruption.setattr(learning.training.loop, "train_loop", _interrupt_training)
@@ -787,7 +1124,7 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
     summary = experiments.run.read_run_summary(b_dir)
     assert summary["training_outcome"]["status"] == "completed"
     budget = summary["terminal_budget"]
-    assert budget["supervised_transitions"] >= budget["total"] == _INTERRUPTED_K * summary["training_units"]["full_set_transitions"]
+    assert budget["supervised_transitions"] >= budget["total"] == _SCALED_K * summary["training_units"]["full_set_transitions"]
     assert summary["training_work"]["optimizer_steps"] > first_work["optimizer_steps"]
     # The resume continues B's own cosine from its saved start rate and never rescales it.
     assert _saved_learning_rates(b_dir)[1] == pytest.approx(start_rate * _LR_SCALE)
@@ -808,23 +1145,27 @@ def test_matched_b_restarts_its_schedule_at_the_scaled_a0_start_rate(
         analysis.evaluation.run_discovery.stage_history(b_dir, expected_checkpoint_sha256=selected)
 
 
+@pytest.mark.parametrize("model_kind", ["fno", "urno"])
 def test_an_interrupted_b_resumed_with_another_memory_batch_trains_like_an_uninterrupted_b(
-    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch, model_kind: str
 ) -> None:
     """
     B interrupted after its first committed group and resumed with another memory batch trains like an uninterrupted B.
 
     One plan under two output roots gives two B leaves of one identity. Group by group both draw the same units at the
     same committed progress and the same curriculum horizons and origins, train at the same learning rates, and commit
-    the same supervised transitions; the memory batch only splits each group.
+    the same supervised transitions; the memory batch only splits each group, so both end with the same weights. The U-RNO
+    rebuilds its hidden states within every group, so nothing of them needs to survive the interruption.
     """
     root = transient_package["root"]
     monkeypatch.setenv("STORAGE_ROOT", str(root))
-    plan_path = _authored_fno_plan(
+    plan_path = _authored_plan(
         train_dataset=transient_package["train_dataset"],
-        destination=root / "parity_fno.yaml",
+        destination=root / f"parity_{model_kind}.yaml",
+        model_kind=model_kind,
         device="cpu",
         budget_epochs=_INTERRUPTED_K,
+        horizons_h=(1.0, 2.0),  # a 1 h horizon in a 2 h window also draws later origins, where the U-RNO starts from a warm state
         scheduler=True,
     )
     output_roots = {"whole": root / "parity_whole", "resumed": root / "parity_resumed"}
@@ -868,6 +1209,7 @@ def test_an_interrupted_b_resumed_with_another_memory_batch_trains_like_an_unint
         experiments.run.run_experiment(plan_path, device="cpu", output_root=output_roots["resumed"], train_stages=("b",))
 
     assert draws["resumed"] == draws["whole"]
+    assert any(origin for _, _, units in draws["whole"][1:] for windows in units for _, origin in windows)  # a warm start after the resume
     assert rates["resumed"] == pytest.approx(rates["whole"], rel=1e-12)
     b_dirs = {"whole": whole, "resumed": resumed}
     summaries = {name: experiments.run.read_run_summary(run_dir) for name, run_dir in b_dirs.items()}
@@ -878,6 +1220,9 @@ def test_an_interrupted_b_resumed_with_another_memory_batch_trains_like_an_unint
     assert summaries["resumed"]["terminal_curriculum"] == summaries["whole"]["terminal_curriculum"]
     last = {name: torch.load(run_dir / "last_checkpoint.pt", map_location="cpu", weights_only=False) for name, run_dir in b_dirs.items()}
     assert last["resumed"]["update_work"] == last["whole"]["update_work"]
+    # Another memory batch may change the weights by float32 rounding, far below the step of one group (about the learning rate, 1e-3).
+    states = {name: {key: value for key, value in last[name]["model_state_dict"].items() if isinstance(value, torch.Tensor)} for name in b_dirs}
+    torch.testing.assert_close(states["resumed"], states["whole"], rtol=0.0, atol=1e-6)
 
 
 def _resolved_direct_model_config(
@@ -912,7 +1257,7 @@ def _resolved_direct_model_config(
             }
         )
     elif model_kind == "rno":
-        resolved["temporal"]["sampling"] = {"mode": "trajectory", "rollout_length": 2}
+        resolved["temporal"]["sampling"] = {"mode": "trajectory", "rollout_length_h": 2.0}
         resolved["model"]["params"].update({"n_modes": [8, 8], "hidden_channels": 4, "n_layers": 1})
     else:
         msg = f"Unsupported direct lifecycle model kind {model_kind!r}."
@@ -928,10 +1273,7 @@ def _resolved_direct_model_config(
 
 
 def _run_direct_cuda_update(config: dict[str, Any], *, root: Path) -> torch.nn.Module:
-    tensorizer = TransientTensorizerSpec(
-        input_profile="canonical_physics_complete",
-        temporal_conditioning=TemporalConditioningSpec("none"),
-    )
+    tensorizer = tensorizer_spec()
     sampling = datasets.contracts.transient.TransientSamplingSpec.from_mapping(config["temporal"]["sampling"])
     loaders = datasets.runtime.transient_training.create_transient_training_loaders(
         train_dataset_id=str(config["data"]["train_dataset"]),
@@ -939,6 +1281,7 @@ def _run_direct_cuda_update(config: dict[str, Any], *, root: Path) -> torch.nn.M
         train_subset=None,
         tensorizer=tensorizer,
         train_sampling=sampling,
+        time_steps_h=tuple(config["data"]["time_steps_h"]),
         loader_settings=datasets.runtime.factory.LoaderSettings(batch_size=1, num_workers=0),
         units_per_update=config["training"]["units_per_update"],
         memory_batch=config["training"]["memory_batch"],
@@ -1004,10 +1347,16 @@ def _assert_completed_inference_and_tracking_lifecycle(
 ) -> None:
     """Check inference and observer mapping from the just-completed A0 run."""
     root = transient_package["root"]
-    context = transient_inference.load_transient_inference_context(run_dir=a0_dir, device=learning.device.resolve_device("cuda").device)
-    sampling = datasets.contracts.transient.TransientSamplingSpec(mode="rollout_window", rollout_length=2, window_stride=1, window_offset=0)
+    device = learning.device.resolve_device(config["run"]["device"]).device
+    context = transient_inference.load_transient_inference_context(run_dir=a0_dir, device=device)
+    sampling = datasets.contracts.transient.TransientSamplingSpec.from_mapping(
+        {"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 1.0, "window_offset_h": 0.0}
+    )
     index_path = common.paths.resolve_dataset_path("transient_drying", transient_package["train_dataset"], dataset_root=root / "02_datasets")
-    dataset = datasets.runtime.transient.TransientPTShardDataset(index_path, sampling=sampling, source_root=root)
+    # The inference window is read at the run's own model steps.
+    dataset = datasets.runtime.transient.TransientPTShardDataset(
+        index_path, sampling=sampling, time_steps_h=tuple(config["data"]["time_steps_h"]), source_root=root
+    )
     try:
         item = dataset[0]
     finally:
@@ -1021,10 +1370,10 @@ def _assert_completed_inference_and_tracking_lifecycle(
     t_next = time["t_n_plus_1"].unsqueeze(0).to(context.device)
     dt = time["dt"].unsqueeze(0).to(context.device)
     step = transient_inference.predict_transient_step(
-        context, state=state, static=static, boundary=boundary, scalars=scalars, t_n=t_n, t_next=t_next, dt=dt
+        context, state=state, static=static, boundary=boundary, scalars=scalars, t_n=t_n, t_next=t_next, dt=dt, step_h=context.trained_steps_h[0]
     )
     rollout = transient_inference.rollout_transient_autonomous(
-        context, state=state, static=static, boundary=boundary, scalars=scalars, t_n=t_n, t_next=t_next, dt=dt
+        context, state=state, static=static, boundary=boundary, scalars=scalars, t_n=t_n, t_next=t_next, dt=dt, step_h=context.trained_steps_h[0]
     )
     assert step.next_state.shape == state.shape
     assert rollout.states.shape == (1, 2, 4, 16, 16)
@@ -1070,7 +1419,7 @@ def _assert_completed_inference_and_tracking_lifecycle(
             "train/loss_total": 1.25,
             "budget/supervised_transitions": 6.0,
             "budget/train_seconds": 2.0,
-            "transient/curriculum_max_horizon": 4.0,
+            "transient/curriculum_max_horizon_h": 4.0,
             "ignored": 9.0,
         },
     )
@@ -1078,9 +1427,9 @@ def _assert_completed_inference_and_tracking_lifecycle(
     assert step == 1
     assert payload["global_step"] == 1
     assert payload["supervised_transitions"] == 6
-    assert payload["Training/optimisation_seconds"] == 2.0
-    assert payload["Overview/train-loss_total"] == 1.25
-    assert payload["Training/curriculum-horizon"] == 4.0
+    assert payload["Training/22-optimisation_seconds"] == 2.0
+    assert payload["Training/11-loss-total"] == 1.25
+    assert payload["Curriculum/11-horizon_h"] == 4.0
     assert "ignored" not in payload
 
 
@@ -1092,29 +1441,16 @@ def test_zz_transient_pt_survives_canonical_source_removal(transient_package: di
     assert sources
     for source in sources:
         source.unlink()
-    index_path = common.paths.resolve_dataset_path("transient_drying", dataset_id, dataset_root=root / "02_datasets")
-    reopened = datasets.runtime.transient.TransientPTShardDataset(
-        index_path,
-        sampling=datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition"),
-        source_root=root,
-    )
-    try:
-        _assert_item_equal(transient_package["expected_item"], reopened[0])
-    finally:
-        reopened.close()
     receipt = datasets.packages.transient_shards.load_transient_shard_receipt(
         dataset_id,
         storage_root=str(root),
         validation_depth="evidence",
     )
-    assert receipt["transition_count"] >= 2
+    expected = transient_package["expected_case"]
     shards = datasets.packages.transient_shards
-    receipt_path = shards.transient_shard_directory(dataset_id, storage_root=root) / shards.TRANSIENT_PT_RECEIPT_FILENAME
-    historical = {**receipt, "schema_kind": "transient_pt_shard_receipt"}
-    common.serialization.atomic_write_json(receipt_path, historical)
-    with pytest.raises(ValueError, match="identity is invalid"):
-        datasets.packages.transient_shards.load_transient_shard_receipt(
-            dataset_id,
-            storage_root=root,
-            validation_depth="evidence",
-        )
+    stored = {
+        case["case_record"]["package_case_id"]: case
+        for shard_index in range(receipt["shard_count"])
+        for case in shards.load_transient_shard_payload(dataset_id, shard_index, storage_root=root)["cases"]
+    }
+    assert_same_stored_case(shards.stored_case_from_shard(stored[expected.package_case_id]), expected)

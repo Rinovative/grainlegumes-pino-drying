@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Discover successful campaign cases through Generation catalog admission
-  - Group exact cases by campaign, material and domain for EDA selection
+  - Group exact cases by campaign, material and domain for EDA selection, a point-list Source's cases under their own regime label
   - Collect admitted Dataset manifest metadata and bounded candidate issues
 
 Design principles:
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from src import common, datasets, generation
+from src.analysis.presentation import analysis_display_labels as display_labels
 
 _MAXIMUM_DISCOVERY_ISSUES = 20
 _MAXIMUM_ISSUE_MESSAGE_CHARACTERS = 512
@@ -213,8 +214,11 @@ def discover_generated_output_eda_catalog(*, storage_root: Path) -> GeneratedOut
                 rows = generation.publication.catalog.list_campaign_cases(task_id, source_name, storage_root=root)
                 candidate_count += len(rows)
                 by_material_domain: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+                # A point list's support batches (``test``, ``parameter_ood``) are bookkeeping, not Sobol regimes: its cases carry one label.
+                sobol = campaign["design_recipe"] in generation.cases.sampling.SOBOL_DESIGN_RECIPES
                 for row in rows:
-                    group_key = (str(row["material_family"]), str(row["domain_profile"]), str(row["sampling_regime"]))
+                    regime = str(row["sampling_regime"]) if sobol else display_labels.POINT_LIST_REGIME
+                    group_key = (str(row["material_family"]), str(row["domain_profile"]), regime)
                     by_material_domain.setdefault(group_key, []).append(dict(row))
                 for (material, domain_profile, sampling_regime), candidates in sorted(by_material_domain.items()):
                     successful = tuple(row for row in candidates if row["outcome"] == "successful")

@@ -56,6 +56,8 @@ _SCIENTIFIC_METADATA_KEYS: Final = frozenset(
 _CLASSIFICATIONS: Final = ("sampled", "fixed", "derived", "coupled_record")
 _MINIMUM_OOD_GAP_FRACTION: Final = 0.15
 _MINIMUM_OOD_WIDTH_FRACTION: Final = 0.25
+# An interval with ``factors`` is the product of two independent factors, each uniform in the transform space of the entry.
+_PRODUCT_FACTOR_COUNT: Final = 2
 
 
 _KIND_KEYS: Final = MappingProxyType(
@@ -63,7 +65,7 @@ _KIND_KEYS: Final = MappingProxyType(
         "fixed": (frozenset({"kind", "unit", "value"}), frozenset()),
         "interval": (
             frozenset({"kind", "unit", "lower", "upper", "transform"}),
-            frozenset({"block", "ood_group", "ood"}),
+            frozenset({"block", "ood_group", "ood", "factors"}),
         ),
         "integer": (
             frozenset({"kind", "unit", "lower", "upper"}),
@@ -274,9 +276,36 @@ def _validate_interval_ood(entry: dict[str, Any], *, label: str, allow_unresolve
         if gap < _MINIMUM_OOD_GAP_FRACTION * id_width:
             message = f"{label}.ood[{index}] transformed gap must be at least {_MINIMUM_OOD_GAP_FRACTION:g} of ID width."
             raise ValueError(message)
+        # The generation config loader admits hard_boundary only on a listed tail that ends at its configured hard limit.
         if width < _MINIMUM_OOD_WIDTH_FRACTION * id_width and not interval["hard_boundary"]:
             message = f"{label}.ood[{index}] transformed width must be at least {_MINIMUM_OOD_WIDTH_FRACTION:g} of ID width."
             raise ValueError(message)
+
+
+def _validate_interval_factors(entry: dict[str, Any], *, label: str) -> None:
+    """Validate the two positive factors of a product coordinate; its support must be exactly the range of their product."""
+    if "factors" not in entry:
+        return
+    raw = entry["factors"]
+    if entry["transform"] not in {"linear", "log"} or not isinstance(raw, list) or len(raw) != _PRODUCT_FACTOR_COUNT:
+        message = f"{label}.factors must be two intervals of a linear or log coordinate."
+        raise ValueError(message)
+    factors: list[dict[str, float]] = []
+    for index, item in enumerate(raw):
+        item_label = f"{label}.factors[{index}]"
+        factor = _mapping(item, label=item_label)
+        _exact_keys(factor, required=frozenset({"lower", "upper"}), optional=frozenset(), label=item_label)
+        bounds = {edge: _required_finite(factor[edge], label=f"{item_label}.{edge}") for edge in ("lower", "upper")}
+        if not 0.0 < bounds["lower"] < bounds["upper"]:
+            message = f"{item_label} must be positive and strictly ordered."
+            raise ValueError(message)
+        factors.append(bounds)
+    for edge in ("lower", "upper"):
+        product = factors[0][edge] * factors[1][edge]
+        if not math.isclose(float(entry[edge]), product, rel_tol=1e-12, abs_tol=0.0):
+            message = f"{label}.{edge} must equal the product {product!r} of the {edge} factor bounds."
+            raise ValueError(message)
+    entry["factors"] = factors
 
 
 def _validate_nominal(value: Any, *, label: str) -> Any:
@@ -412,6 +441,7 @@ def _validate_entry(name: str, value: Any, *, allow_unresolved: bool) -> dict[st
         entry["upper"] = _finite(entry["upper"], label=f"{label}.upper", allow_unresolved=allow_unresolved)
         if entry["lower"] is not None and entry["upper"] is not None:
             _validate_interval_domain(float(entry["lower"]), float(entry["upper"]), transform, label=label)
+            _validate_interval_factors(entry, label=label)
         _validate_interval_ood(entry, label=label, allow_unresolved=allow_unresolved)
     elif kind == "integer":
         for bound in ("lower", "upper"):

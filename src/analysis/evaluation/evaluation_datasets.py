@@ -14,11 +14,11 @@ Design principles:
   - A pooled choice is never one cut of appended rows: it yields one cut per material under the choice's label, and the pooling views
     reduce them material-weighted (``evaluation_plot_series.material_mean``)
   - A comparison cut keeps exactly the cases every model shares, so the compared frames stay case-matched
-  - A cut takes its attrs from the session's one cut derivation: the run-level attributes of its source, the source provenance as
-    ``attrs["source_artifact_provenance"]``, and the membership, materials, aggregate and prediction validity of its own rows, so cuts
-    holding the same cases are comparable and cuts of different materials are separate datasets
-  - A cut of a frame bound to a live session is bound once in that session, so redraws reuse its caches; a cut of an unbound frame
-    stays unbound and binds only beside its source
+  - A cut takes its record from the session's one cut derivation (``cut_metadata``): the run-level fields of its source, the source
+    provenance as ``source_artifact_provenance``, and the membership, materials, aggregate and prediction validity of its own rows,
+    so cuts holding the same cases are comparable and cuts of different materials are separate datasets
+  - A cut drawn with the session that binds its source is bound once in that session, so redraws reuse its caches; a cut drawn
+    without one stays unbound and binds only beside its source
 
 This module does NOT:
   - Load artifacts, admit runs, or decide which role the workflow refuses
@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 
 from src.analysis.artifacts import contracts
+from src.analysis.presentation import analysis_presentation_tables as tables
 from src.analysis.presentation import dataset_selection, display_labels
 
 from . import evaluation_session
@@ -44,8 +45,8 @@ from . import evaluation_session
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Iterator, Sequence
 
-    import pandas as pd
-
+    from .evaluation_session import EvaluationSession
+    from .evaluation_tables import SteadyTable
     from .evaluation_transient_session import TransientCaseInventoryEntry, TransientEvaluationSession
 
 # Steady views that reduce one value per model from the objective of each material's cut and weight the materials equally
@@ -56,7 +57,7 @@ POOL_DISABLED_REASON: Final = "Only in the overview and capacity views, where ev
 EVALUATION_GROUP_LABELS: Final[Mapping[str, str]] = MappingProxyType(
     {role: display_labels.evaluation_role_display_label(role) for role in dataset_selection.EVALUATION_GROUP_ORDER}
 )
-_STEADY_ROLE_BY_SPLIT: Final = {"eval": "id", "material_ood": "material_ood", "parameter_ood": "parameter_ood"}
+_STEADY_ROLE_BY_SPLIT: Final = {"eval": "id", "material_ood": "material_ood", "parameter_ood": "parameter_ood", "validation": "validation"}
 _NO_REFUSED: Final[Mapping[str, str]] = MappingProxyType({})
 # A role refused as a whole has no known materials; its unavailable item carries this empty material.
 _WHOLE_ROLE: Final = ""
@@ -107,18 +108,18 @@ def _refused_items(refused: Mapping[str, str]) -> list[tuple[dataset_selection.D
     return [(dataset_selection.DatasetItem((_WHOLE_ROLE, role), _WHOLE_ROLE, role, _role_label(role)), reason) for role, reason in refused.items()]
 
 
-def _steady_role(frame: pd.DataFrame) -> str:
-    """Return the evaluation role of one steady frame from its explicit saved split role."""
-    role = _STEADY_ROLE_BY_SPLIT.get(str(frame.attrs.get("dataset_role")))
+def _steady_role(frame: SteadyTable) -> str:
+    """Return the evaluation role of one steady table from its explicit saved split role."""
+    role = _STEADY_ROLE_BY_SPLIT.get(str(frame.metadata.dataset_role))
     if role is None:
-        message = f"Steady frame has no explicit split role (dataset_role={frame.attrs.get('dataset_role')!r})."
+        message = f"Steady frame has no explicit split role (dataset_role={frame.metadata.dataset_role!r})."
         raise ValueError(message)
     return role
 
 
-def _frames_by_role(frames: Mapping[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
-    """Return the steady frames keyed by their evaluation role, refusing two frames of one role."""
-    by_role: dict[str, pd.DataFrame] = {}
+def _frames_by_role(frames: Mapping[str, SteadyTable]) -> dict[str, SteadyTable]:
+    """Return the steady tables keyed by their evaluation role, refusing two tables of one role."""
+    by_role: dict[str, SteadyTable] = {}
     holders: dict[str, str] = {}
     for name, frame in frames.items():
         role = _steady_role(frame)
@@ -130,37 +131,36 @@ def _frames_by_role(frames: Mapping[str, pd.DataFrame]) -> dict[str, pd.DataFram
     return by_role
 
 
-def _cases_by_material(frame: pd.DataFrame) -> dict[str, set[str]]:
-    """Return the exact case identities of every material of one frame."""
+def _cases_by_material(frame: SteadyTable) -> dict[str, set[str]]:
+    """Return the exact case identities of every material of one table."""
     cases: dict[str, set[str]] = {}
-    for case_id, material in contracts.artifact_case_membership(frame):
+    for case_id, material in contracts.artifact_case_membership(frame.rows):
         cases.setdefault(material, set()).add(case_id)
     return cases
 
 
-def _cut(frame: pd.DataFrame, keep: Sequence[bool]) -> pd.DataFrame:
+def _cut(frame: SteadyTable, keep: Sequence[bool], *, session: EvaluationSession | None) -> SteadyTable:
     """
-    Return the kept rows with the attrs of a cut, whose objective is recomputed on them.
+    Return the kept rows paired with the record of a cut, whose objective is recomputed on them.
 
-    A cut of a frame bound to a live session is bound once in that session, so every redraw returns the same frame and hits its caches.
+    With the session that binds ``frame``, the cut is bound once in that session, so every redraw returns the same table and hits its caches.
     """
-    subset = frame[np.asarray(keep, dtype=bool)].copy()
-    subset.attrs = evaluation_session.cut_attrs(frame, subset)
-    session = evaluation_session.bound_session(frame)
-    return subset if session is None else session.bind_cut(frame, subset)
+    rows = frame.rows[np.asarray(keep, dtype=bool)].copy()
+    cut = tables.AnalysisTable(rows=rows, metadata=evaluation_session.cut_metadata(frame, rows))
+    return cut if session is None else session.bind_cut(frame, cut)
 
 
-class DisplayFrames(Mapping[str, "pd.DataFrame"]):
+class DisplayFrames(Mapping[str, "SteadyTable"]):
     """
-    Frames by key with the panel and series label each one is drawn under (rule 17: datasets are panels, models are series).
+    Tables by key with the panel and series label each one is drawn under (rule 17: datasets are panels, models are series).
 
-    The frames are the (possibly session-bound) cuts themselves; the labels belong to this call's result, never to a shared frame.
+    The tables are the (possibly session-bound) cuts themselves; the labels belong to this call's result, never to a shared table.
     ``labels`` maps each key to ``(dataset label, model label)``; the frames of a pooled choice, one per material, share one pair
     (``evaluation_plot_series.panel_series`` groups them). ``unnamed`` holds the model labels that are no explicit short
     label (a run's storage alias): the legend shows them, a title names none (``title_labels``).
     """
 
-    def __init__(self, frames: Mapping[str, pd.DataFrame], labels: Mapping[str, tuple[str, str]], *, unnamed: Collection[str] = ()) -> None:
+    def __init__(self, frames: Mapping[str, SteadyTable], labels: Mapping[str, tuple[str, str]], *, unnamed: Collection[str] = ()) -> None:
         """Hold ``frames`` and the ``labels`` of the same keys, copied, and the ``unnamed`` model labels."""
         if frames.keys() != labels.keys():
             message = f"Display labels name keys {sorted(labels)} but the frames hold {sorted(frames)}."
@@ -169,8 +169,8 @@ class DisplayFrames(Mapping[str, "pd.DataFrame"]):
         self.labels: Mapping[str, tuple[str, str]] = MappingProxyType(dict(labels))
         self.unnamed = frozenset(unnamed)
 
-    def __getitem__(self, key: str) -> pd.DataFrame:
-        """Return the frame of ``key``."""
+    def __getitem__(self, key: str) -> SteadyTable:
+        """Return the table of ``key``."""
         return self._frames[key]
 
     def __iter__(self) -> Iterator[str]:
@@ -198,10 +198,10 @@ def _require_available(choice: dataset_selection.DatasetChoice) -> None:
         raise ValueError(message)
 
 
-def _role_frame(frame: pd.DataFrame, role: str) -> pd.DataFrame:
-    """Return the frame after requiring that its saved split role is the expected one."""
+def _role_frame(frame: SteadyTable, role: str) -> SteadyTable:
+    """Return the table after requiring that its saved split role is the expected one."""
     if _steady_role(frame) != role:
-        message = f"Frame with split role {frame.attrs.get('dataset_role')!r} was given for role {role!r}."
+        message = f"Frame with split role {frame.metadata.dataset_role!r} was given for role {role!r}."
         raise ValueError(message)
     return frame
 
@@ -213,7 +213,7 @@ def _entry_role(entry: TransientCaseInventoryEntry) -> str:
 
 
 def steady_inventory(
-    frames: Mapping[str, pd.DataFrame],
+    frames: Mapping[str, SteadyTable],
     *,
     unavailable: Iterable[tuple[dataset_selection.DatasetItem, str]] = (),
 ) -> dataset_selection.DatasetInventory:
@@ -222,8 +222,8 @@ def steady_inventory(
 
     Parameters
     ----------
-    frames : Mapping[str, pandas.DataFrame]
-        Loaded steady artifact frames, at most one per role; their ``attrs["dataset_role"]`` names the role.
+    frames : Mapping[str, SteadyTable]
+        Loaded steady artifact tables, at most one per role; their record's ``dataset_role`` names the role.
     unavailable : Iterable[tuple[DatasetItem, str]], optional
         Items the caller knows to be unavailable, each with its reason.
 
@@ -242,14 +242,21 @@ def steady_inventory(
     return _inventory(items, unavailable, poolable=True)
 
 
-def steady_frames(frames: Mapping[str, pd.DataFrame], choices: Iterable[dataset_selection.DatasetChoice], *, model: str = "") -> DisplayFrames:
+def steady_frames(
+    frames: Mapping[str, SteadyTable],
+    choices: Iterable[dataset_selection.DatasetChoice],
+    *,
+    model: str = "",
+    session: EvaluationSession | None = None,
+) -> DisplayFrames:
     """
     Cut the steady role frames to each material of each choice, keyed by the item label.
 
     The result labels every cut with its choice label and ``model``, the label of the one model the frames belong to. A pooled
-    choice gives one cut per material under its one label, never one cut of appended rows.
+    choice gives one cut per material under its one label, never one cut of appended rows. With ``session``, the session that
+    binds ``frames``, every cut is bound once in it.
 
-    Each cut keeps the run-level attributes and carries ``attrs["normalized_group_macro_rmse"]`` recomputed
+    Each cut keeps the run-level record fields and carries ``normalized_group_macro_rmse`` recomputed
     on its rows through the artifact contract: the mean over cases, the roots after it.
 
     Raises
@@ -259,7 +266,7 @@ def steady_frames(frames: Mapping[str, pd.DataFrame], choices: Iterable[dataset_
 
     """
     by_role = _frames_by_role(frames)
-    drawn: dict[str, pd.DataFrame] = {}
+    drawn: dict[str, SteadyTable] = {}
     labels: dict[str, tuple[str, str]] = {}
     for choice in choices:
         _require_available(choice)
@@ -267,7 +274,7 @@ def steady_frames(frames: Mapping[str, pd.DataFrame], choices: Iterable[dataset_
             message = f"No steady frame holds role {choice.group!r} for dataset choice {choice.label!r}."
             raise ValueError(message)
         frame = by_role[choice.group]
-        membership = contracts.artifact_case_membership(frame)
+        membership = contracts.artifact_case_membership(frame.rows)
         missing = {item.material for item in choice.items} - {material for _case_id, material in membership}
         if missing:
             message = f"Steady frame of role {choice.group!r} holds no cases of materials {sorted(missing)}."
@@ -276,13 +283,13 @@ def steady_frames(frames: Mapping[str, pd.DataFrame], choices: Iterable[dataset_
             if item.label in drawn:
                 message = f"Dataset item label {item.label!r} is not unique."
                 raise ValueError(message)
-            drawn[item.label] = _cut(frame, [material == item.material for _case_id, material in membership])
+            drawn[item.label] = _cut(frame, [material == item.material for _case_id, material in membership], session=session)
             labels[item.label] = (choice.label, model)
     return DisplayFrames(drawn, labels)
 
 
 def comparison_inventory(
-    frames_by_role: Mapping[str, Mapping[str, pd.DataFrame]],
+    frames_by_role: Mapping[str, Mapping[str, SteadyTable]],
     *,
     refused: Mapping[str, str],
 ) -> dataset_selection.DatasetInventory:
@@ -295,7 +302,7 @@ def comparison_inventory(
 
     Parameters
     ----------
-    frames_by_role : Mapping[str, Mapping[str, pandas.DataFrame]]
+    frames_by_role : Mapping[str, Mapping[str, SteadyTable]]
         Role to model label to the loaded frame of that model and role.
     refused : Mapping[str, str]
         Role to the workflow's reason for refusing it.
@@ -325,7 +332,12 @@ def comparison_inventory(
     return _inventory(items, unavailable, poolable=True)
 
 
-def comparison_frames(frames_by_model: Mapping[str, pd.DataFrame], choice: dataset_selection.DatasetChoice) -> DisplayFrames:
+def comparison_frames(
+    frames_by_model: Mapping[str, SteadyTable],
+    choice: dataset_selection.DatasetChoice,
+    *,
+    session: EvaluationSession | None = None,
+) -> DisplayFrames:
     """
     Cut the frames of every model of one role to each material of a choice, keyed by model label.
 
@@ -333,6 +345,7 @@ def comparison_frames(frames_by_model: Mapping[str, pd.DataFrame], choice: datas
     Per material of the choice, only the cases every model holds stay, so the cut frames are case-matched;
     each carries the objective recomputed on its rows. The result labels every frame with the choice label
     and its model label. ``frames_by_model`` holds the frames of the role ``choice.group``, as in :func:`comparison_inventory`.
+    With ``session``, the session that binds ``frames_by_model``, every cut is bound once in it.
 
     Raises
     ------
@@ -344,19 +357,20 @@ def comparison_frames(frames_by_model: Mapping[str, pd.DataFrame], choice: datas
     if not frames_by_model:
         message = "A comparison cut needs the frames of at least one model."
         raise ValueError(message)
-    memberships = {model: contracts.artifact_case_membership(_role_frame(frame, choice.group)) for model, frame in frames_by_model.items()}
+    memberships = {model: contracts.artifact_case_membership(_role_frame(frame, choice.group).rows) for model, frame in frames_by_model.items()}
     shared: dict[str, set[str]] = {}
     for material in {item.material for item in choice.items}:
         shared[material] = set.intersection(*({case_id for case_id, held in rows if held == material} for rows in memberships.values()))
         if not shared[material]:
             message = f"Material {material!r} has no case shared by all models of role {choice.group!r}."
             raise ValueError(message)
-    cuts: dict[str, pd.DataFrame] = {}
+    cuts: dict[str, SteadyTable] = {}
     labels: dict[str, tuple[str, str]] = {}
     for model, rows in memberships.items():
         for item in choice.items:
             key = model if len(choice.items) == 1 else f"{model} · {item.label}"
-            cuts[key] = _cut(frames_by_model[model], [held == item.material and case_id in shared[held] for case_id, held in rows])
+            keep = [held == item.material and case_id in shared[held] for case_id, held in rows]
+            cuts[key] = _cut(frames_by_model[model], keep, session=session)
             labels[key] = (choice.label, model)
     return DisplayFrames(cuts, labels)
 

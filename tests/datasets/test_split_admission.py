@@ -7,6 +7,7 @@ Responsibilities:
   - Check that persisted splits refuse malformed payload identities and repeated or altered training-Dataset parts
   - Check that a reopened part must match the current manifest's fixed partition
   - Check that admission refuses a partition with a case in two roles and a transient evaluation sampling other than whole trajectories
+  - Check that a Dataset of the transient contract before its completion semantics is refused with the instruction to republish
 
 Design principles:
   - Manifest bindings and splits are synthetic and test-owned; no package or tensor is read
@@ -27,6 +28,7 @@ from support.synthetic_task import synthetic_split_payload
 
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_partition as partition_contract
+from src.datasets.contracts import dataset_contracts_transient as transient_contract
 from src.datasets.preprocessing import dataset_preprocessing_splits as splits
 
 if TYPE_CHECKING:
@@ -231,4 +233,16 @@ def test_split_admission_refuses_a_transient_evaluation_sampling_other_than_whol
     payload = synthetic_split_payload("transient_drying")
     payload["extension"]["evaluation_sampling"] = {"mode": "one_step_transition"}
     with pytest.raises(ValueError, match="must be whole-trajectory evaluation"):
+        splits.admit_split(payload)
+
+
+def test_split_part_of_the_transient_contract_before_the_completion_semantics_names_republication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A split whose training Dataset records the channel contract digest without the completion semantics names republication."""
+    earlier = {name: value for name, value in transient_contract.transient_contract_payload().items() if name != "completion"}
+    with monkeypatch.context() as patch:
+        patch.setattr(transient_contract, "transient_contract_payload", lambda: earlier)
+        earlier_digest = transient_contract.transient_contract_digest()
+    payload = synthetic_split_payload("transient_drying", material_ood=())
+    payload["dataset_identity"]["train"]["channel_contract_digest"] = earlier_digest
+    with pytest.raises(ValueError, match="republish the Dataset from its admitted Sources"):
         splits.admit_split(payload)

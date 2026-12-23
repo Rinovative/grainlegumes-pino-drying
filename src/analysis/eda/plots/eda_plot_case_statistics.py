@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import matplotlib.pyplot as plt
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
+    from src.analysis.eda import eda_tables as tables
     from src.analysis.eda.eda_dataframe import PublishedTensorValue
     from src.analysis.presentation.analysis_visual_semantics import SeriesStyle
 
@@ -365,10 +367,19 @@ def _prefix_columns(cases: Sequence[Mapping[str, float]], max_cases: int) -> dic
     return columns
 
 
+def _rows_by_name(datasets: Mapping[str, tables.EDATable]) -> Mapping[Hashable, pd.DataFrame]:
+    """Return the rows of every table by dataset key, which the case-count viewer counts and hands back to the plot function."""
+    return cast("Mapping[Hashable, pd.DataFrame]", {name: table.rows for name, table in datasets.items()})
+
+
 def _contributing_frames(
-    datasets: Mapping[str, pd.DataFrame], cases: Mapping[str, Sequence[Mapping[str, Any]]], keys: Sequence[str]
-) -> dict[str, pd.DataFrame]:
-    """Return, for each dataset with one, the rows of its drawn ``cases`` that give a finite value of one of ``keys``, for the title count."""
+    datasets: Mapping[str, tables.EDATable], cases: Mapping[str, Sequence[Mapping[str, Any]]], keys: Sequence[str]
+) -> dict[str, tables.EDATable]:
+    """
+    Return, for each dataset with one, its drawn ``cases`` that give a finite value of one of ``keys``, for the title count.
+
+    A selection of rows keeps the metadata of its table, so the count reads the admission accounting of the whole table.
+    """
     rows = {
         name: [
             index
@@ -377,7 +388,7 @@ def _contributing_frames(
         ]
         for name in datasets
     }
-    return {name: datasets[name].iloc[indices] for name, indices in rows.items() if indices}
+    return {name: replace(datasets[name], rows=datasets[name].rows.iloc[indices]) for name, indices in rows.items() if indices}
 
 
 def _clip_for_plot(vals: np.ndarray, *, q_low: float = 1.0, q_high: float = 99.0) -> np.ndarray:
@@ -708,7 +719,7 @@ def _parameter_title(key: str) -> str:
 
 def plot_meta_statistics(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     resume_cases: int | None = None,
     host: analysis.ui.panel.ViewPanel | None = None,
@@ -721,9 +732,9 @@ def plot_meta_statistics(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Labelled EDA frames whose authoritative case metadata contains sampled
-        parameter leaves. Frame order defines dataset display order.
+    datasets : dict[str, EDATable]
+        Labelled EDA tables whose authoritative case metadata contains sampled
+        parameter leaves. Table order defines dataset display order.
     styles : Mapping[str, SeriesStyle]
         Color and line style of every dataset, resolved by the viewer over all loaded datasets.
     resume_cases : int | None, optional
@@ -755,6 +766,7 @@ def plot_meta_statistics(
     names = list(datasets.keys())
     plotted = capabilities.plotted_labels(datasets)
     cache: dict[str, _StatCache] = {name: {"loaded": 0, "cases": [], "units": {}} for name in names}
+    source_tables = datasets
 
     def _plot(max_cases: int, *, datasets: dict[str, pd.DataFrame]) -> Figure | str:
         """
@@ -765,7 +777,7 @@ def plot_meta_statistics(
         max_cases : int
             Maximum number of cases to consider.
         datasets : dict[str, pd.DataFrame]
-            Dictionary of dataset names to DataFrames.
+            Dictionary of dataset names to the rows of their ``source_tables``, as the viewer passes them.
 
         Returns
         -------
@@ -821,7 +833,7 @@ def plot_meta_statistics(
         }
 
         visible = _visible_metadata_statistic_keys(keys)
-        drawn = _contributing_frames(datasets, {name: cache[name]["cases"][:max_cases] for name in active}, visible)
+        drawn = _contributing_frames(source_tables, {name: cache[name]["cases"][:max_cases] for name in active}, visible)
         count, note = transient_plots.case_count_text(drawn, max_cases, plotted=plotted)
         return _hist_grid(
             data_by_dataset=data,
@@ -837,7 +849,7 @@ def plot_meta_statistics(
 
     return analysis.ui.viewers.case_count_view(
         _plot,
-        datasets=cast("Mapping[Hashable, pd.DataFrame]", datasets),
+        datasets=_rows_by_name(source_tables),
         start_cases=100,
         resume_cases=resume_cases,
         host=host,
@@ -855,7 +867,7 @@ def plot_meta_statistics(
 
 def plot_meta_parameters(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     resume_cases: int | None = None,
     host: analysis.ui.panel.ViewPanel | None = None,
@@ -868,8 +880,8 @@ def plot_meta_parameters(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Labelled transient EDA frames whose ``scalar_conditioning`` mappings
+    datasets : dict[str, EDATable]
+        Labelled transient EDA tables whose ``scalar_conditioning`` mappings
         contain schema-declared case-global material inputs.
     styles : Mapping[str, SeriesStyle]
         Color and line style of every dataset, resolved by the viewer over all loaded datasets.
@@ -902,6 +914,7 @@ def plot_meta_parameters(
     names = list(datasets.keys())
     plotted = capabilities.plotted_labels(datasets)
     cache: dict[str, _ParamCache] = {n: {"loaded": 0, "cases": []} for n in names}
+    source_tables = datasets
 
     def _plot(max_cases: int, *, datasets: dict[str, pd.DataFrame]) -> Figure | str:
         """
@@ -912,7 +925,7 @@ def plot_meta_parameters(
         max_cases : int
             Maximum number of cases to consider.
         datasets : dict[str, pd.DataFrame]
-            Dictionary of dataset names to DataFrames.
+            Dictionary of dataset names to the rows of their ``source_tables``, as the viewer passes them.
 
         Returns
         -------
@@ -953,7 +966,7 @@ def plot_meta_parameters(
         }
 
         scalars = _scalar_material_parameter_keys(keys)
-        drawn = _contributing_frames(datasets, {name: cache[name]["cases"][:max_cases] for name in active}, scalars)
+        drawn = _contributing_frames(source_tables, {name: cache[name]["cases"][:max_cases] for name in active}, scalars)
         count, note = transient_plots.case_count_text(drawn, max_cases, plotted=plotted)
         return _hist_grid(
             data_by_dataset=data,
@@ -969,7 +982,7 @@ def plot_meta_parameters(
 
     return analysis.ui.viewers.case_count_view(
         _plot,
-        datasets=cast("Mapping[Hashable, pd.DataFrame]", datasets),
+        datasets=_rows_by_name(source_tables),
         start_cases=100,
         resume_cases=resume_cases,
         host=host,
@@ -987,7 +1000,7 @@ def plot_meta_parameters(
 
 def plot_field_value_distributions(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     resume_cases: int | None = None,
     host: analysis.ui.panel.ViewPanel | None = None,
@@ -1000,9 +1013,9 @@ def plot_field_value_distributions(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Non-empty labelled EDA frames. Every column except ``meta``, ``x``, and
-        ``y`` in the first frame is treated as a comparable field array.
+    datasets : dict[str, EDATable]
+        Non-empty labelled EDA tables. Every column except ``meta``, ``x``, and
+        ``y`` in the first table's rows is treated as a comparable field array.
     styles : Mapping[str, SeriesStyle]
         Color and line style of every dataset, resolved by the viewer over all loaded datasets.
     resume_cases : int | None, optional
@@ -1047,6 +1060,7 @@ def plot_field_value_distributions(
     }
     plotted = capabilities.plotted_labels(datasets)
     availability = capabilities.availability_note(resolution, plotted=plotted)
+    source_tables = datasets
 
     def _plot(max_cases: int, *, datasets: dict[str, pd.DataFrame]) -> Figure:
         """
@@ -1057,7 +1071,7 @@ def plot_field_value_distributions(
         max_cases : int
             Maximum number of cases to consider.
         datasets : dict[str, pd.DataFrame]
-            Dictionary of dataset names to DataFrames.
+            Dictionary of dataset names to the rows of their ``source_tables``, as the viewer passes them.
 
         Returns
         -------
@@ -1070,13 +1084,14 @@ def plot_field_value_distributions(
             if max_cases <= entry["loaded"]:
                 continue
 
+            table = source_tables[name]
             for _, row in df.iloc[entry["loaded"] : max_cases].iterrows():
                 for field in entry["data"]:
-                    raw = capabilities.field_values(df, row, field)
-                    array = capabilities.field_display_values(df, row, field, raw)
+                    raw = capabilities.field_values(table, row, field)
+                    array = capabilities.field_display_values(table, row, field, raw)
                     empty = array.size == 0
                     entry["data"][field]["min"].append(np.nan if empty else float(np.nanmin(array)))
-                    entry["data"][field]["mean"].append(np.nan if empty else capabilities.field_display_mean(df, row, field, raw))
+                    entry["data"][field]["mean"].append(np.nan if empty else capabilities.field_display_mean(table, row, field, raw))
                     entry["data"][field]["max"].append(np.nan if empty else float(np.nanmax(array)))
 
             entry["loaded"] = max_cases
@@ -1085,7 +1100,7 @@ def plot_field_value_distributions(
 
         figure, axes = figure_layout.panel_figure(len(field_names), len(_FIELD_STATISTICS), panel_in=_FIELD_PANEL_IN)
         for i, f in enumerate(field_names):
-            unit = capabilities.field_display_unit(datasets[resolution.datasets_by_field[f][0]], f)
+            unit = capabilities.field_display_unit(source_tables[resolution.datasets_by_field[f][0]], f)
             for j, stat in enumerate(_FIELD_STATISTICS):
                 ax = axes[i, j]
                 prefixes = {name: np.asarray(cache[name]["data"][f][stat][:max_cases]) for name in active if f in cache[name]["data"]}
@@ -1099,9 +1114,9 @@ def plot_field_value_distributions(
         figure_layout.set_row_headers(
             figure,
             axes,
-            [capabilities.field_display_name(datasets[resolution.datasets_by_field[f][0]], f, mathtext=True) for f in field_names],
+            [capabilities.field_display_name(source_tables[resolution.datasets_by_field[f][0]], f, mathtext=True) for f in field_names],
         )
-        count, count_note = transient_plots.case_count_text(capabilities.contributing_frames(datasets, resolution), max_cases, plotted=plotted)
+        count, count_note = transient_plots.case_count_text(capabilities.contributing_frames(source_tables, resolution), max_cases, plotted=plotted)
         note = " ".join(part for part in (count_note, availability) if part)
         figure_layout.set_figure_title(figure, axes, f"Field value distributions per channel — {count}", note=note or None)
         _dataset_legend(figure, axes, active, styles, plotted)
@@ -1109,7 +1124,7 @@ def plot_field_value_distributions(
 
     return analysis.ui.viewers.case_count_view(
         _plot,
-        datasets=cast("Mapping[Hashable, pd.DataFrame]", datasets),
+        datasets=_rows_by_name(source_tables),
         start_cases=100,
         resume_cases=resume_cases,
         host=host,

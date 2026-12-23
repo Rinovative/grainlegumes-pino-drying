@@ -26,7 +26,7 @@ permeability:
     evidence: engineering_estimate
     source_refs:
     - airflow_friesen_huminicki_1986
-    method: Field measurements of Friesen and Huminicki (1986, Table II) give 6.7, 5.5 and 4.0e-09 m^2 at 0.05, 0.1 and 0.3 m/s; the lower bound is the field value, the upper bound the laboratory estimate of about five times the field value (1.6e-08 m^2, not rechecked), and the nominal value is their geometric mean. The earlier conversion from the Agriculture Canada handbook could not be reproduced and is not cited.
+    method: Field measurements of Friesen and Huminicki (1986, Table II) give 6.7, 5.5 and 4.0e-09 m^2 at 0.05, 0.1 and 0.3 m/s; the lower bound is the field value, the upper bound a laboratory estimate (1.6e-08 m^2, four times the lower bound, not rechecked), and the nominal value is their geometric mean. The earlier conversion from the Agriculture Canada handbook could not be reproduced and is not cited.
     applicability:
       packing: Only for packing bands in each complete density record; generated mean
         eps must pass the material band.
@@ -170,15 +170,15 @@ density_calibration:
     transform: log
   ood_records:
   - record_id: loose_low_density
-    rho_bu_dry_ref: 270
-    eps_bed_ref: 0.66418124
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 323.210055
+    eps_bed_ref: 0.598
+    basis: porosity 40 percent of the packing band above it; dry bulk density at the
+      inferred dry particle density of the reference
   - record_id: dense_high_density
-    rho_bu_dry_ref: 610
-    eps_bed_ref: 0.24129836
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 424.5147
+    eps_bed_ref: 0.472
+    basis: porosity 40 percent of the packing band below it; dry bulk density at the
+      inferred dry particle density of the reference
   selection_rule: complete_record_atomic
   provenance:
     evidence: coupled_record
@@ -194,8 +194,10 @@ density_calibration:
   ood_provenance:
     evidence: synthetic_design
     source_refs: []
-    method: Complete loose and dense packing records derived at the fixed reference
-      inferred dry particle density.
+    method: Complete loose and dense packing records of the registry-wide gap and width
+      policy. Their porosities lie 40 percent of the width of packing_porosity_mean_support
+      (15 percent gap plus 25 percent width) above and below that band, and their dry
+      bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
 # Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
 oswin:
@@ -215,13 +217,14 @@ oswin:
     evidence: literature_convention_conversion
     source_refs:
     - sunflower_sorption_drying_munder_2019
-    method: Exact equation-convention conversion into the binding A/B/C form; no new
-      fit and no coefficient mixing are claimed.
+    - sunflower_sorption_campos_2019
+    method: Exact equation-convention conversion into the binding A/B/C form; no new fit and no coefficient mixing are claimed. Munder et al. (2019) is kept because it measured the same high-oleic seed lot as the drying kinetics. Campos et al. (2019, Table 2 coefficients of the Oswin, modified Halsey and Smith fits, 10-55 degC, relative humidity 0.11-0.94, desorption of hull-on seeds with the cultivar not named) is a second, contradicting source and is not used in the record. At 35 degC its three fits give 0.044 to 0.051 kg/kg against 0.025 kg/kg of the configured record at relative humidity 0.3 (1.8 to 2.0 times), 0.061 to 0.065 against 0.043 at 0.5 (1.4 to 1.5 times), 14 to 19 % more at 0.7 and -1.6 to +4.7 % at 0.8. The 6 % wb target is in equilibrium with a relative humidity of 0.66 at 35 degC with the configured record and 0.49 to 0.53 with the Campos fits. Possible contributors to the difference are the material (high-oleic seeds against hull-on seeds of unknown oil content), the sample preparation (Munder ground the seeds to about 5 mm for adsorption) and the sorption direction; at 0.8 the Munder record is an extrapolation beyond its fitted range (seed observations above aw 0.72 excluded).
     applicability:
       moisture_basis: kg water/kg dry solids; source kg/kg dry-matter coefficient
         scale converted to the binding percent-db prefactor
-      evidence_scope: Whole high-oleic hull-intact sunflower seed; 25-50 degC and
-        aw 0.10-0.95.
+      evidence_scope: High-oleic sunflower seed ground to about 5 mm, adsorption, 25-50 degC; fitted to seed
+        observations up to aw 0.72.
+      limitation: Low-moisture equilibrium rests on one cultivar group; a hull-on source of another material lies 1.4 to 2.0 times higher at relative humidity 0.3 to 0.5.
 # Single operational drying target on a wet basis; it is a material target, not an initial-moisture support.
 target_moisture:
   target_moisture_wb: 0.06
@@ -238,10 +241,10 @@ two_compartment_kinetics:
   record_id: sunflower_seed_two_compartment_kinetics_v1
   components:
     r_surf_0:
-      nominal: 5.5e-05
+      nominal: 2.0e-04
       support:
-        lower: 2.75e-05
-        upper: 9.9e-05
+        lower: 1.0e-04
+        upper: 3.6e-04
       transform: log
     r_int_surf:
       nominal: 0.15
@@ -257,15 +260,14 @@ two_compartment_kinetics:
       transform: logit
   selection_rule: complete_record_atomic
   provenance:
-    evidence: hierarchical_engineering_prior
+    evidence: calibration_prior
     source_refs:
     - sunflower_sorption_drying_munder_2019
-    - lentil_drying_tahmasebi_2025
-    method: r_surf_0 and its support are the earlier design values multiplied by 5.5, the factor of lentil (Tahmasebi et al. 2025, calibrated at 35 degC and 20 % relative humidity), transferred as a placeholder because Munder et al. (2019) could not be read and no sunflower literature drying time is known; r_int_surf and f_surf are unchanged.
+    method: r_surf_0 is the equivalent rate of the Page fit of Munder et al. (2019, Eqs. 10 and 10a, high-oleic seeds, 30-90 degC, 0.6 m/s, 15 mm layer) at 35 degC and x = 0.010 kg/kg, found by running the configured thin-layer model at nominal r_int_surf and f_surf against the same moisture-ratio curve. The half-drying time (3.4 h) gives 2.35e-04 1/s and the time to the target moisture ratio at the pilot air (9.7 h) gives 1.64e-04 1/s; the nominal 2.0e-04 is the middle of this range. The support 1.0e-04 to 3.6e-04 keeps the relative rule of the earlier placeholder, the nominal value times 0.5 and 1.8, and contains both equivalents. The pressure-difference fit of the same paper (Eqs. 11 and 11a, same 63 runs) gives 12e-04, outside the support; the two forms differ by a factor of 2 in k at 35 degC, at the low edge of their range. The loader derives the two OOD records from the nominal, 0.5e-04 and 7.0e-04. r_int_surf and f_surf are unchanged.
     applicability:
-      evidence_scope: A desired nominal drying duration, or preferably independent
-        whole-seed X_db(t) curves at known T, RH/omega and airflow.
-      limitation: The rate prior is transferred from lentil, not fitted to experiments, and the drying times were not validated as real predictions; sunflower remains an engineering stress-test material.
+      evidence_scope: independent whole-seed X_db(t) curves at known T, RH/omega
+        and airflow
+      limitation: The only sunflower drying data found; the seeds were not rewetted (initial moisture 0.317 kg/kg against the model's mean 0.149) and a wetter start dries faster in moisture-ratio terms, the layer was 15 mm and not a single seed layer, and the drying times are not validated as real predictions.
   ood_provenance:
     evidence: synthetic_design
     source_refs: []

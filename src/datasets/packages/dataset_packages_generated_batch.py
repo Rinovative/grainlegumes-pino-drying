@@ -2,12 +2,16 @@
 
 Responsibilities:
   - Preserve the established steady-flow tensor and fingerprint representation
-  - Materialize canonical transient case trajectories without Dataset publication
+  - Materialize canonical transient cases as stored cases with their evidence, without Dataset publication
+  - Build each transient case's completion record with the shared builder on its stored axis: the time to target is the
+    first crossing of its stored ``f_wet_dm`` series through ``f_wet_dm_max``, with the solver stop and the stop offset
+    recorded beside it; a record the shared completion validator refuses, or whose reached state contradicts the
+    Generation status, fails the case by name before any consumer reads it
 
 Design principles:
   - Generation alone admits source cases, artifacts, and HDF5 identity
-  - Dataset trajectory contracts own transient field, time, and handoff semantics
-  - Complete trajectories remain nested case evidence rather than flattened samples
+  - The Dataset stored-case reader owns transient field, clock, and inlet-schedule semantics
+  - Complete stored cases remain nested case evidence; consumers derive pairs at the model step they choose
 
 This module does NOT:
   - Validate Generation publication schemas, membership, or artifact hashes
@@ -125,7 +129,7 @@ def _required_named_array(
     names = tuple(_string_list_attribute(dataset, "field_names"))
     units = tuple(_string_list_attribute(dataset, "units"))
     if names != expected_names or units != expected_units:
-        msg = f"Canonical HDF5 field or unit order is invalid for {name!r}."
+        msg = f"Canonical HDF5 member {name!r} has fields {names} with units {units}, expected {expected_names} with {expected_units}."
         raise ValueError(msg)
     values = np.asarray(dataset, dtype=dtype)
     if values.ndim == 0 or values.shape[field_axis] != len(expected_names):
@@ -138,7 +142,30 @@ def _required_named_array(
 
 
 def interpret_admitted_transient_source_case(admitted: Any, *, task: TaskSpec) -> dict[str, Any]:
-    """Interpret an exact successful Generation source without a composed batch."""
+    """
+    Interpret an exact successful Generation source without a composed batch.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``stored_case``: the step-independent ``StoredTransientCase`` at full resolution (every
+        regular state, ``state_time``, ``stored_interval_h``, the inlet schedule with its nodes,
+        ``T_amb``, and the exact stop), from which consumers derive pairs, chains, and boundary
+        rows themselves with ``domain.time_axis`` and ``boundary_rows``;
+        ``state_trajectories`` (state name to ``[S, Y, X]``), ``static_fields``, ``scalar_conditioning``
+        (every canonical scalar), ``schedule`` (canonical schedule column name to node values);
+        ``time``: ``regular_state_hours``, ``valid_state_mask``, ``trajectory_length``,
+        ``stored_interval_hours``, ``configured_horizon_hours``, ``classification_tolerance_hours``, ``unit``;
+        ``exact_stop`` (``time_hours``, ``state``, ``usage``) or ``None``; ``global_series``, ``final_status``,
+        ``completion``, ``runtime``, ``meta``, ``source``; and ``contracts`` with the ordered names and units
+        of every group, the seven step boundary fields included. ``completion`` is the record
+        ``dataset_contracts_transient.build_completion_record`` builds and admits on the stored axis (the stored
+        times, the exact stop last): the stop as ``physical_duration_hours``, ``time_to_target_hours`` and
+        ``target_reached`` from the first crossing of ``wet_fraction_series``, and ``stop_offset_hours`` (stop minus
+        time to target, ``None`` when not reached), plus its moisture context (``final_bulk_moisture_wb``,
+        ``target_moisture_wb``); a case whose record the validator refuses raises ``ValueError`` naming the case.
+
+    """
     case = admitted.case
     source_identity = admitted.source_identity
     case_payload = case.metadata_payload()
@@ -207,24 +234,13 @@ def _interpret_transient_case(
         raise ValueError(msg)
     state_names = tuple(field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
     state_units = tuple(field.unit for field in transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
-    boundary_names = tuple(field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
     with h5py.File(hdf5_path, "r") as handle:
-        layout = trajectory.resolve_transient_case_layout(
+        layout = trajectory.resolve_transient_case_layout(handle, hdf5_path)
+        stored = trajectory.read_stored_transient_case(
             handle,
             hdf5_path,
-            sample_id_prefix=case.case_id,
-        )
-        case_index = {
-            "sequence_length": layout.regular_state_count,
-            "irregular_stop_time": layout.exact_stop_time,
-        }
-        arrays = trajectory.read_transient_case_arrays(
-            handle,
-            hdf5_path,
-            case_index,
-            layout.samples,
+            {"package_case_id": case.case_id, **layout.case_evidence()},
             expected_regular_horizon=layout.configured_horizon,
-            complete_case=True,
         )
         static_names = tuple(field.name for field in profile.static_fields)
         static_units = tuple(field.unit for field in profile.static_fields)
@@ -284,23 +300,19 @@ def _interpret_transient_case(
         "y": np.ascontiguousarray(y_grid),
         **{name: np.ascontiguousarray(static_values[index]) for index, name in enumerate(static_names)},
     }
-    state_trajectories = {name: np.ascontiguousarray(arrays.states[:, index]) for index, name in enumerate(state_names)}
-    boundary_intervals = {name: np.ascontiguousarray(arrays.boundary[:, index]) for index, name in enumerate(boundary_names)}
+    state_trajectories = {name: np.ascontiguousarray(stored.states[:, index]) for index, name in enumerate(state_names)}
     scalar_conditioning = {name: float(scalar_values[index]) for index, name in enumerate(scalar_names)}
     schedule = {name: np.ascontiguousarray(schedule_values[:, index]) for index, name in enumerate(schedule_names)}
     global_series = {name: np.ascontiguousarray(global_values[:, index]) for index, name in enumerate(global_names)}
     final_status = {name: float(final_values[index]) for index, name in enumerate(final_names)}
     exact_stop = None
-    if arrays.exact_stop_time is not None:
-        if arrays.exact_stop_state is None:
-            msg = "Transient exact-stop time lacks its diagnostic state."
-            raise RuntimeError(msg)
+    if stored.exact_stop_time is not None and stored.exact_stop_state is not None:
         exact_stop = {
-            "time_hours": arrays.exact_stop_time,
-            "state": {name: np.ascontiguousarray(arrays.exact_stop_state[index]) for index, name in enumerate(state_names)},
-            "usage": "diagnostic_only_no_training_transition_or_rollout",
+            "time_hours": stored.exact_stop_time,
+            "state": {name: np.ascontiguousarray(stored.exact_stop_state[index]) for index, name in enumerate(state_names)},
+            "usage": transient_contract.TRANSIENT_STEP_CONTRACT.temporal.exact_stop_usage,
         }
-    expected_duration = float(arrays.time[-1]) if arrays.exact_stop_time is None else arrays.exact_stop_time
+    expected_duration = float(stored.state_time[-1]) if stored.exact_stop_time is None else stored.exact_stop_time
     if not np.isclose(
         timing["physical_duration_hours"],
         expected_duration,
@@ -317,27 +329,36 @@ def _interpret_transient_case(
     ):
         msg = "Transient status final wet fraction disagrees with canonical HDF5 evidence."
         raise ValueError(msg)
-    transition_t_n = np.asarray(
-        [arrays.time[int(sample["time_index_n"])] for sample in layout.samples],
-        dtype=np.float64,
-    )
-    transition_t_n_plus_1 = np.asarray(
-        [arrays.time[int(sample["time_index_n_plus_1"])] for sample in layout.samples],
-        dtype=np.float64,
-    )
+    limit = timing["target_wet_fraction_limit"]
+    if limit is None:
+        msg = f"Transient case {case.case_id!r} lacks the admitted f_wet_dm_max its time to target needs."
+        raise ValueError(msg)
+    try:
+        completion = transient_contract.build_completion_record(
+            stored.state_time,
+            stored.exact_stop_time,
+            global_series["f_wet_dm"],
+            limit=limit,
+            physical_duration_hours=timing["physical_duration_hours"],
+            final_wet_fraction=timing["final_wet_fraction"],
+        )
+    except (TypeError, ValueError) as error:
+        msg = f"Transient case {case.case_id!r} has a completion record the Dataset validator refuses: {error}"
+        raise ValueError(msg) from error
+    if completion["target_reached"] is not timing["target_reached"]:
+        msg = f"Generation target status of case {case.case_id!r} disagrees with the first crossing of its stored f_wet_dm series."
+        raise ValueError(msg)
     return {
+        "stored_case": stored,
         "state_trajectories": state_trajectories,
         "static_fields": static_fields,
-        "boundary_intervals": boundary_intervals,
         "scalar_conditioning": scalar_conditioning,
         "schedule": schedule,
         "time": {
-            "regular_state_hours": arrays.time.copy(),
-            "valid_state_mask": np.ones(arrays.time.shape, dtype=bool),
-            "trajectory_length": int(arrays.time.size),
-            "transition_t_n_hours": transition_t_n,
-            "transition_t_n_plus_1_hours": transition_t_n_plus_1,
-            "transition_dt_hours": transition_t_n_plus_1 - transition_t_n,
+            "regular_state_hours": stored.state_time.copy(),
+            "valid_state_mask": np.ones(stored.state_time.shape, dtype=bool),
+            "trajectory_length": int(stored.state_time.size),
+            "stored_interval_hours": stored.stored_interval_h,
             "configured_horizon_hours": layout.configured_horizon,
             "classification_tolerance_hours": layout.tolerance,
             "unit": transient_contract.TRANSIENT_STEP_CONTRACT.time_unit,
@@ -346,19 +367,7 @@ def _interpret_transient_case(
         "global_series": global_series,
         "final_status": final_status,
         "completion": {
-            **{
-                key: timing[key]
-                for key in (
-                    "physical_duration_hours",
-                    "time_to_target_hours",
-                    "target_reached",
-                    "right_censored",
-                    "final_wet_fraction",
-                    "target_wet_fraction_limit",
-                    "physical_duration_availability",
-                    "target_wet_fraction_limit_availability",
-                )
-            },
+            **completion,
             "final_bulk_moisture_wb": final_status["X_wb_bulk_final"],
             "target_moisture_wb": scalar_conditioning["X_target_wb"],
         },
@@ -370,7 +379,7 @@ def _interpret_transient_case(
             "state_units": state_units,
             "static_names": ("x", "y", *static_names),
             "static_units": ("m", "m", *static_units),
-            "boundary_names": boundary_names,
+            "boundary_names": tuple(field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning),
             "boundary_units": tuple(field.unit for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning),
             "scalar_names": scalar_names,
             "scalar_units": scalar_units,

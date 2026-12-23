@@ -8,7 +8,7 @@ model:
     n_layers: 3  # Number of Fourier layers; affects capacity and compute.
 
 optimizer:
-  lr: 3.883614530748613e-4  # Initial learning rate; placeholder until the fno_search study selects it.
+  lr: 3.9e-4  # Initial learning rate; placeholder until the fno_search study selects it.
 
 loss:
   physics:
@@ -18,15 +18,15 @@ loss:
     momentum_weight:
       target: 1.0e-1  # Target multiplier for the dimensionless Brinkman momentum residual; placeholder until the pi-fno_search study selects it.
       warmup:
-        epochs: 100  # Epochs over which the momentum weight ramps linearly to its target.
+        budget_share: 0.16666666666666666  # Share of the stage budget over which the momentum weight ramps linearly to its target, 100 of 600 passes.
     continuity_weight:
       target: 1.0e+1  # Target multiplier for the dimensionless cross-section flux balance; placeholder until the pi-fno_search study selects it.
       warmup:
-        epochs: 100  # Epochs over which the continuity weight ramps linearly to its target.
+        budget_share: 0.16666666666666666  # Share of the stage budget over which the continuity weight ramps linearly to its target, 100 of 600 passes.
     boundary_weight:
       target: 1.0e+1  # Target multiplier for the dimensionless pressure-boundary residual; placeholder until the pi-fno_search study selects it.
       warmup:
-        epochs: 100  # Epochs over which the boundary weight ramps linearly to its target.
+        budget_share: 0.16666666666666666  # Share of the stage budget over which the boundary weight ramps linearly to its target, 100 of 600 passes.
 
 task: steady_flow  # Selects the task contract and its compatible data, model and loss validation.
 base: ../../base.yaml  # Shared task settings; every value set in this file overrides them.

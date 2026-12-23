@@ -22,11 +22,13 @@ from typing import TYPE_CHECKING, Any, cast
 
 import ipywidgets as widgets
 import pandas as pd
+import pytest
 from matplotlib.figure import Figure
 
 from src.analysis.eda import eda_panel as panel
 from src.analysis.eda import eda_selection as selection
 from src.analysis.eda import eda_sources as sources
+from src.analysis.eda import eda_tables
 from src.analysis.eda import eda_viewers as viewers
 from src.analysis.presentation import analysis_presentation_registry as presentation
 from src.analysis.ui import analysis_ui_controls as ui_controls
@@ -36,17 +38,20 @@ from src.analysis.ui import analysis_ui_viewers as ui_viewers
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
-    import pytest
-
 
 _DEFAULT_VIEWS = (("steady_flow", "Airflow · Reference range"), ("transient_drying", "Drying · Lentil · Parameter extension"))
+
+
+def _never_loaded() -> eda_tables.EDATable:
+    """Stand in for the loader of a view whose label alone is under test."""
+    raise AssertionError
 
 
 def _catalog(unreadable: str | None = None, specs: tuple[tuple[str, str], ...] = _DEFAULT_VIEWS) -> selection.GeneratedOutputEDACatalog:
     """Return one profile-native view per ``(task, label)`` spec, by default one steady and one transient; the ``unreadable`` task fails to load."""
 
-    def loader(frame: pd.DataFrame, task_id: str) -> Callable[[], pd.DataFrame]:
-        def load() -> pd.DataFrame:
+    def loader(frame: eda_tables.EDATable, task_id: str) -> Callable[[], eda_tables.EDATable]:
+        def load() -> eda_tables.EDATable:
             if task_id == unreadable:
                 message = f"{task_id} dataset unreadable"
                 raise RuntimeError(message)
@@ -57,11 +62,10 @@ def _catalog(unreadable: str | None = None, specs: tuple[tuple[str, str], ...] =
     views = []
     batches = []
     for task_id, label in specs:
-        frame = pd.DataFrame(
-            {"value": [1.0]},
-            index=pd.Index(["case_0001"], name="sample_id"),
+        frame = eda_tables.EDATable(
+            pd.DataFrame({"value": [1.0]}, index=pd.Index(["case_0001"], name="sample_id")),
+            eda_tables.EDAMetadata(task_id=task_id, task_contract_digest="test", field_names=(), field_units={}, field_representations={}),
         )
-        frame.attrs["task_id"] = task_id
         row = {
             "campaign_name": f"{task_id}-campaign",
             "source_name": f"{task_id}-campaign__{'a' * 16}",
@@ -118,7 +122,12 @@ def _empty_view() -> ui_panel.ViewPanel:
 
 
 def _case_count_viewer(
-    *, datasets: dict[str, pd.DataFrame], styles: object = None, plot: Callable[..., Figure] | None = None, start_cases: int = 100, **options: Any
+    *,
+    datasets: dict[str, eda_tables.EDATable],
+    styles: object = None,
+    plot: Callable[..., Figure] | None = None,
+    start_cases: int = 100,
+    **options: Any,
 ) -> ui_panel.ViewPanel:
     """Return a real nested case-count viewer over datasets of 5 and 100 cases of its own, as the statistics plot functions return one."""
     del datasets, styles
@@ -271,7 +280,7 @@ def test_published_tensor_view_shows_load_failure_and_clears_export() -> None:
         "source_case_identities": [{"package_case_id": "c1", "source": {"simulation_case_id": "s1"}}],
     }
 
-    def failing_loader() -> pd.DataFrame:
+    def failing_loader() -> eda_tables.EDATable:
         message = "package unreadable"
         raise RuntimeError(message)
 
@@ -318,13 +327,14 @@ def test_a_selection_without_stored_times_leaves_no_time_on_the_status_line() ->
     assert not status.text
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_deactivated_view_ignores_shared_selection_until_reactivated() -> None:
     """A hidden view neither loads nor renders on shared changes and renders once on reactivation."""
     catalog = _catalog()
     state = selection.GeneratedOutputSelectionState(catalog)
     renders: list[tuple[str, ...]] = []
 
-    def plot(*, datasets: dict[str, pd.DataFrame], **kwargs: Any) -> ui_panel.ViewPanel:
+    def plot(*, datasets: dict[str, eda_tables.EDATable], **kwargs: Any) -> ui_panel.ViewPanel:
         renders.append(tuple(datasets))
         return _case_count_viewer(datasets=datasets, **kwargs)
 
@@ -428,6 +438,7 @@ def test_capability_change_replaces_the_tabs_after_the_selector_callback_returne
     assert tabs.children != before
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_deactivation_supersedes_a_render_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
     """A render that is still running when its view is hidden cannot publish into the shared export state."""
     catalog = _catalog()
@@ -464,7 +475,7 @@ def test_a_dataset_keeps_its_line_style_and_hatch_when_another_is_deselected(mon
     state = selection.GeneratedOutputSelectionState(catalog)
     drawn: list[tuple[tuple[str, ...], dict[str, Any]]] = []
 
-    def plot(*, datasets: dict[str, pd.DataFrame], styles: dict[str, Any]) -> Figure:
+    def plot(*, datasets: dict[str, eda_tables.EDATable], styles: dict[str, Any]) -> Figure:
         drawn.append((tuple(datasets), styles))
         return Figure()
 
@@ -493,10 +504,10 @@ def test_a_published_package_of_one_material_takes_that_materials_color_without_
             "materials": materials,
             "source_case_identities": [{"source": {"simulation_case_id": "1" * 64}}],
         }
-        return selection.PublishedDatasetEDAView(manifest=manifest, case_limit=None, loader=pd.DataFrame)
+        return selection.PublishedDatasetEDAView(manifest=manifest, case_limit=None, loader=_never_loaded)
 
     views = (package("single", ["lentil"]), package("mixed", ["lentil", "chickpea"]))
-    styles = viewers._dataset_styles(cast("Any", SimpleNamespace(views=views)))
+    styles = viewers._dataset_styles(cast("Any", SimpleNamespace(views=views)), views)
     assert styles[views[0].label].color == viewers.plots.transient.visual_semantics.material_color("lentil")
     assert styles[views[1].label].color != styles[views[0].label].color
     assert not views[0].is_loaded
@@ -509,12 +520,13 @@ def test_a_published_package_label_shows_its_identity_once_when_the_name_equals_
         identities = [{"package_case_id": "c1", "source": {"simulation_case_id": "s1"}}]
         manifest: dict[str, Any] = {"dataset_id": "pkg", "dataset_name": name, "dataset_view": "steady_flow", "source_case_identities": identities}
         manifest["materials"] = ["lentil", "chickpea"]
-        return selection.PublishedDatasetEDAView(manifest=manifest, case_limit=None, loader=pd.DataFrame).label
+        return selection.PublishedDatasetEDAView(manifest=manifest, case_limit=None, loader=_never_loaded).label
 
     assert label("pkg") == "pkg"
     assert label("Package") == "Package [pkg]"
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_statistics_view_keeps_its_case_count_across_activations() -> None:
     """The nested case-count viewer is rebuilt for the selected datasets but starts at the count the user had chosen."""
     catalog = _catalog()
@@ -589,6 +601,7 @@ def _statistics_view_with_nested_render_hook(on_render: Callable[[int], None]) -
     return view, state, catalog, export_state, nested
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_hiding_the_statistics_view_supersedes_a_nested_render_in_flight() -> None:
     """A figure that the nested viewer is still drawing when the statistics view is hidden is never exported."""
     holder: list[ui_panel.ViewPanel] = []
@@ -607,6 +620,7 @@ def test_hiding_the_statistics_view_supersedes_a_nested_render_in_flight() -> No
     assert export_state["fig"] is first
 
 
+@pytest.mark.usefixtures("unencoded_figures")
 def test_replacing_the_nested_viewer_supersedes_the_one_still_being_built() -> None:
     """A nested viewer whose first render runs while its statistics view is hidden publishes nothing."""
     holder: list[ui_panel.ViewPanel] = []

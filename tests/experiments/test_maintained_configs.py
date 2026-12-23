@@ -5,10 +5,11 @@ Responsibilities:
   - Validate each Optuna study against the study contract (shared cadence, pruner, search-space candidates)
   - Load each Dataset plan under configs/02_datasets and derive its Generation campaign
   - Resolve the documented matched A0/B/A1 command for every transient experiment
+  - Check that maintained transient experiments keep the hourly model step and its call counts (decision 246)
 
 Design principles:
   - Maintained configurations are mutable scientific inputs: only admission is checked,
-    never their current values
+    never their current values, except the documented hourly behaviour of decision 246
 
 This module does NOT:
   - Read or write scientific storage, resolve real Dataset IDs, or start training
@@ -21,13 +22,14 @@ from typing import TYPE_CHECKING
 
 from support import optuna_trials
 
-from src import common
+from src import common, datasets
 from src.datasets import dataset_plan
 from src.experiments.config import experiments_config_loader as loader
 from src.experiments.config import experiments_config_naming as naming
 from src.experiments.config import experiments_config_preflight as preflight
 from src.experiments.config import experiments_config_transient_plan as plan_service
 from src.experiments.tuning import experiments_tuning_optuna as optuna
+from src.learning.transient import learning_transient_curriculum as curriculum_contract
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -52,14 +54,26 @@ def _preflight_with_documented_overrides(path: Path) -> preflight.ConfigPrefligh
 
 
 def _admit_within_the_name_limit(path: Path) -> None:
-    """Preflight one YAML, then check that its file name and the longest run name of every stage fit one path component."""
+    """Preflight one YAML, then check that its file name and every path component of its planned directories fit one component.
+
+    The directories are resolved from the config itself (a study's directory; every stage of a matched plan, else the single
+    run), never taken from existing runs, so a clean workspace is covered. The composed run name is a label (W&B display
+    name, records), not a path component, so it has no byte limit.
+    """
     result = _preflight_with_documented_overrides(path)
-    names = [path.stem, result.run_label]
-    raw = loader.load_authored_config(path)
-    if plan_service.is_matched_a1_b_config(raw):
-        requested = loader.apply_training_overrides(raw, train_dataset="synthetic_dataset")
-        plan = plan_service.resolve_matched_a1_b_plan(requested, source=naming.config_source_from_path(path))
-        names += [stage["run"]["name"] for stage in plan.stages]
+    names = [path.stem]
+    if result.unit_study_dir is not None:
+        names += result.unit_study_dir.parts[1:]
+    else:
+        requested = loader.apply_training_overrides(loader.load_authored_config(path), train_dataset="synthetic_dataset")
+        source = naming.config_source_from_path(path)
+        if plan_service.is_matched_a1_b_config(requested):
+            stages = plan_service.resolve_matched_a1_b_plan(requested, source=source).stages
+        else:
+            stages = (loader.resolve_config(requested, source=source),)
+        for stage in stages:
+            root = Path(stage["paths"]["output_root"])
+            names += common.paths.resolve_config_run_dir(stage).relative_to(root).parts
     for name in names:
         common.paths.validate_logical_name(name, label=f"{path.name} name")
 
@@ -108,8 +122,28 @@ def test_documented_matched_command_resolves_for_every_transient_experiment() ->
                 path,
                 train_dataset="synthetic_dataset",
                 epochs=16,
-                rollout_length=4,
+                rollout_length_h=4.0,
             ),
         )
         == []
     )
+
+
+def test_maintained_transient_experiments_keep_the_hourly_call_counts_at_their_step() -> None:
+    """Decision 246 keeps the 1 h step outside time_step_comparison (0.25 h); every B keeps 32-call windows and a 2..32 call curriculum."""
+    paths = sorted((_REPOSITORY / "configs/03_learning/transient_drying/experiments").glob("*/*.yaml"))
+
+    assert paths
+    milestones = set()
+    for path in paths:
+        step = 0.25 if path.parent.name == "time_step_comparison" else 1.0
+        requested = loader.apply_training_overrides(loader.load_authored_config(path), train_dataset="synthetic_dataset")
+        b = plan_service.resolve_matched_a1_b_plan(requested, source=naming.config_source_from_path(path)).b
+        counts = datasets.contracts.transient.TransientSamplingSpec.from_mapping(b["temporal"]["sampling"]).counts(step)
+        curriculum = curriculum_contract.RolloutCurriculum(**b["training"]["curriculum"])
+        assert b["data"]["time_steps_h"] == [step], path.name
+        assert (counts.rollout_length, curriculum.calls(step)) == (32, (2, 4, 8, 16, 32)), path.name
+        assert counts.window_stride in (None, counts.rollout_length), path.name
+        assert counts.window_offset in (None, 0), path.name
+        milestones.add(tuple(curriculum.milestone_fractions))
+    assert len(milestones) == 1

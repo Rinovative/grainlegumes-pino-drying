@@ -4,6 +4,8 @@ Responsibilities:
   - Accumulate the physical field statistics of one case (learning.metrics.metrics.field_statistics) over its states
   - Accumulate per-case grain-water and bulk-moisture errors and reduce them over cases like every field metric
   - Derive target, plausibility, and rollout-stability diagnostics
+  - Reduce the drying objective of one case population through the shared group objective, for the session's
+    rankings and the artifact's pipeline conditions alike
 
 Design principles:
   - All reductions use float64 sufficient statistics over the full Evaluation grid
@@ -14,7 +16,7 @@ Design principles:
 This module does NOT:
   - Run inference, load artifacts, or select evaluation cases
   - Impose monotonicity on surface or internal moisture states
-  - Reduce field errors or the drying objective over cases; the session weighs cases and materials equally for them
+  - Reduce field metrics over cases; the session weighs cases and materials equally for them
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ NORMALIZED_AIRFLOW_GROUP_MACRO_RMSE = "normalized_airflow_group_macro_rmse"
 NORMALIZED_DRYING_GROUP_MACRO_RMSE = "normalized_drying_group_macro_rmse"
 TEMPERATURE_PLAUSIBILITY_RANGE_K: Final = (0.0, 2_000.0)
 BULK_MOISTURE_CELL_WEIGHTING: Final = "canonical_trapezoidal_boundary_weights_over_the_full_grid"
-BULK_MOISTURE_INVALID_POLICY: Final = "unavailable_without_imputation"
+BULK_MOISTURE_INVALID_POLICY: Final = "signed_water_sum_with_negative_states_counted"
 STABILITY_GROWTH_FACTOR: Final = 2.0
 
 
@@ -52,7 +54,8 @@ class CaseMoisture:
     Hold one case's grain-water and bulk-moisture error means for one scope.
 
     ``w_gr_*`` average over every grid value of every state; the bulk values average over
-    the states with a valid bulk moisture and are ``None`` without one.
+    the states with a valid bulk moisture and are ``None`` without one. ``bulk_negative_water_count``
+    counts the predicted states with negative grain water in any selected cell.
     """
 
     scope: str
@@ -68,6 +71,7 @@ class CaseMoisture:
     reference_bulk_wet: float | None
     bulk_valid_count: int
     bulk_unavailable_count: int
+    bulk_negative_water_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,7 @@ class TransientMetricSummary:
     reference_bulk_wet_basis_mean: float | None
     bulk_moisture_valid_count: int
     bulk_moisture_unavailable_count: int
+    bulk_moisture_negative_water_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,21 +229,21 @@ def _bulk_moisture_values(
     dry_density: np.ndarray,
     weights: np.ndarray,
 ) -> tuple[float, float] | None:
-    """Return canonical bulk dry/wet moisture or explicit physical unavailability."""
+    """Return the canonical bulk dry/wet moisture of the signed water sum, None without a cell or without positive dry and total mass."""
     selected = weights > 0.0
     if not bool(selected.any()):
         return None
     selected_water = water[selected]
     selected_density = dry_density[selected]
     selected_weights = weights[selected]
-    if np.any(selected_water < 0.0) or np.any(selected_density <= 0.0):
+    water_mass = float(np.sum(selected_water * selected_weights, dtype=np.float64))
+    dry_mass = float(np.sum(selected_density * selected_weights, dtype=np.float64))
+    if np.any(selected_density <= 0.0) or dry_mass + water_mass <= 0.0:
         return None
-    wet_basis = domain.moisture.bulk_wet_basis_moisture(
-        selected_water,
-        selected_density,
-        cell_weights=selected_weights,
-    )
-    dry_basis = float(domain.moisture.wet_basis_to_dry_basis(np.asarray(wet_basis)))
+    # The domain conversions admit physical water only; these are the same mass ratios of the signed sum.
+    wet_basis = water_mass / (dry_mass + water_mass)
+    # A diverging water mass can round X_wb to exactly 1, where only the mass ratio still gives X_db.
+    dry_basis = wet_basis / (1.0 - wet_basis) if wet_basis < 1.0 else water_mass / dry_mass
     return dry_basis, wet_basis
 
 
@@ -273,6 +278,7 @@ class TransientMetricAccumulator:
         self._reference_bulk_wet_sum = 0.0
         self._bulk_moisture_valid_count = 0
         self._bulk_moisture_unavailable_count = 0
+        self._bulk_moisture_negative_water_count = 0
         self._batch_index = 0
 
     def update(
@@ -320,6 +326,7 @@ class TransientMetricAccumulator:
             label="rho_bu_dry",
         )
         weights = trapezoidal_cell_weights(spatial_shape[-2:])
+        self._bulk_moisture_negative_water_count += int(np.any(predicted_water[:, weights > 0.0] < 0.0, axis=-1).sum())
         for index in range(predicted_water.shape[0]):
             predicted_bulk = _bulk_moisture_values(
                 predicted_water[index],
@@ -367,6 +374,7 @@ class TransientMetricAccumulator:
             "reference_bulk_wet_sum": self._reference_bulk_wet_sum,
             "bulk_moisture_valid_count": self._bulk_moisture_valid_count,
             "bulk_moisture_unavailable_count": self._bulk_moisture_unavailable_count,
+            "bulk_moisture_negative_water_count": self._bulk_moisture_negative_water_count,
         }
 
     @classmethod
@@ -391,6 +399,7 @@ class TransientMetricAccumulator:
             "w_gr_count",
             "bulk_moisture_valid_count",
             "bulk_moisture_unavailable_count",
+            "bulk_moisture_negative_water_count",
         )
         expected = {"scope", "field_statistics", *scalar_names, *count_names}
         if set(value) != expected:
@@ -411,7 +420,14 @@ class TransientMetricAccumulator:
         scalar_values: dict[str, float] = {}
         for name in scalar_names:
             raw_scalar = value[name]
-            if isinstance(raw_scalar, bool) or not isinstance(raw_scalar, Real) or not np.isfinite(float(raw_scalar)) or float(raw_scalar) < 0.0:
+            # A bulk moisture is negative where its water sum is; the reference of C against B is a prediction too.
+            signed = name.startswith(("predicted_bulk", "reference_bulk"))
+            if (
+                isinstance(raw_scalar, bool)
+                or not isinstance(raw_scalar, Real)
+                or not np.isfinite(float(raw_scalar))
+                or (float(raw_scalar) < 0.0 and not signed)
+            ):
                 msg = f"Transient metric statistics {name} is invalid."
                 raise ValueError(msg)
             scalar_values[name] = float(raw_scalar)
@@ -435,6 +451,7 @@ class TransientMetricAccumulator:
         result._w_gr_count = count_values["w_gr_count"]
         result._bulk_moisture_valid_count = count_values["bulk_moisture_valid_count"]
         result._bulk_moisture_unavailable_count = count_values["bulk_moisture_unavailable_count"]
+        result._bulk_moisture_negative_water_count = count_values["bulk_moisture_negative_water_count"]
         result._batch_index = 1
         return result
 
@@ -468,6 +485,7 @@ class TransientMetricAccumulator:
             "_reference_bulk_wet_sum",
             "_bulk_moisture_valid_count",
             "_bulk_moisture_unavailable_count",
+            "_bulk_moisture_negative_water_count",
         ):
             setattr(
                 result,
@@ -506,7 +524,14 @@ class TransientMetricAccumulator:
             reference_bulk_wet=bulk_mean(self._reference_bulk_wet_sum),
             bulk_valid_count=bulk_count,
             bulk_unavailable_count=self._bulk_moisture_unavailable_count,
+            bulk_negative_water_count=self._bulk_moisture_negative_water_count,
         )
+
+
+def drying_objective(cases: Iterable[learning.metrics.metrics.CaseStatistics], *, train_scales: Mapping[str, float]) -> float:
+    """Return the normalized drying group macro RMSE of one case population, cases equal within a material, materials equal."""
+    task = domain.tasks.registry.get_task("transient_drying")
+    return learning.metrics.metrics.group_objective((case.errors() for case in cases), terms=task.error_terms, train_scales=train_scales).value
 
 
 def summarize_moisture(cases: Iterable[tuple[str, CaseMoisture]]) -> TransientMetricSummary:
@@ -524,8 +549,8 @@ def summarize_moisture(cases: Iterable[tuple[str, CaseMoisture]]) -> TransientMe
         Each case's mean over its states (bulk moisture: over its valid states) averaged
         equally over the cases of a material and over the materials
         (:func:`learning.metrics.metrics.material_case_mean`); an RMSE takes its root after
-        that mean. A bulk value is ``None`` when a material has no valid bulk state; the
-        valid and unavailable bulk counts are state counts summed over the cases.
+        that mean. A bulk value is ``None`` when a material has no valid bulk state; the valid,
+        unavailable and negative-water bulk counts are state counts summed over the cases.
 
     Raises
     ------
@@ -558,6 +583,7 @@ def summarize_moisture(cases: Iterable[tuple[str, CaseMoisture]]) -> TransientMe
         reference_bulk_wet_basis_mean=reduced("reference_bulk_wet"),
         bulk_moisture_valid_count=sum(moisture.bulk_valid_count for _material, moisture in population),
         bulk_moisture_unavailable_count=sum(moisture.bulk_unavailable_count for _material, moisture in population),
+        bulk_moisture_negative_water_count=sum(moisture.bulk_negative_water_count for _material, moisture in population),
     )
 
 

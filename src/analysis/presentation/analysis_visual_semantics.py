@@ -4,7 +4,7 @@ Responsibilities:
   - Resolve a field's semantic colormap and centered-scale requirement
   - Keep plot normalization separate from semantic color selection
   - Fix one color per material and per architecture, one line style (``LineStyle``) and one bar hatch per evaluation role, and one
-    marker per material
+    marker per material; where several evaluated steps are compared, one line style per step and one marker per role instead
   - Step the color of several runs of one architecture into shades (``architecture_shade``): plain networks darker, physics-informed
     ones lighter, at most ``SHADE_LIMIT`` apart
   - Resolve the color, line style, hatch, and marker of one plotted series from its architecture, material, and role
@@ -79,8 +79,11 @@ ARCHITECTURES: Final = (
     ArchitectureSpec("fno", "FNO", "#0072B2"),
     ArchitectureSpec("uno", "U-NO", "#D55E00"),
     ArchitectureSpec("rno", "RNO", "#009E73"),
+    ArchitectureSpec("urno", "U-RNO", "#CC79A7"),
     ArchitectureSpec("pi-fno", "PI-FNO", "#56B4E9"),
     ArchitectureSpec("pi-uno", "PI-U-NO", "#E69F00"),
+    ArchitectureSpec("pi-rno", "PI-RNO", "#8CD17D"),
+    ArchitectureSpec("pi-urno", "PI-U-RNO", "#D8A0F0"),
 )
 # Okabe-Ito colors for the registered materials; the first three match the Generation demo.
 MATERIAL_COLORS: Final[Mapping[str, str]] = MappingProxyType(
@@ -94,11 +97,17 @@ MATERIAL_COLORS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 # Line style is the evaluation role in both color modes, so the material marker carries the material next to an architecture color.
-ROLE_LINESTYLES: Final[Mapping[str, LineStyle]] = MappingProxyType({"id": "-", "parameter_ood": "--", "material_ood": ":"})
+# Validation is a role of evaluation artifacts only and never shares a figure with a held-out role.
+ROLE_LINESTYLES: Final[Mapping[str, LineStyle]] = MappingProxyType({"id": "-", "parameter_ood": "--", "material_ood": ":", "validation": "-."})
+# A comparison of several evaluated steps gives the line style to the step, finest first, and the marker to the role.
+STEP_LINESTYLES: Final[tuple[LineStyle, ...]] = ("-", "--", ":", "-.")
+ROLE_MARKERS: Final[Mapping[str, str]] = MappingProxyType({"id": "o", "parameter_ood": "s", "material_ood": "^", "validation": "D"})
 # Pooled role colors keep a CIELAB distance of at least 39 to every material color and a chroma well above grey.
-ROLE_COLORS: Final[Mapping[str, str]] = MappingProxyType({"id": "#5E3C99", "parameter_ood": "#7A7A00", "material_ood": "#9E0142"})
+ROLE_COLORS: Final[Mapping[str, str]] = MappingProxyType(
+    {"id": "#5E3C99", "parameter_ood": "#7A7A00", "material_ood": "#9E0142", "validation": "#5C2E00"}
+)
 # The bar analogue of the line style: bars of one role share its hatch.
-ROLE_HATCHES: Final[Mapping[str, str]] = MappingProxyType({"id": "", "parameter_ood": "//", "material_ood": ".."})
+ROLE_HATCHES: Final[Mapping[str, str]] = MappingProxyType({"id": "", "parameter_ood": "//", "material_ood": "..", "validation": "\\\\"})
 MATERIAL_MARKERS: Final[Mapping[str, str]] = MappingProxyType(
     {"lentil": "o", "chickpea": "s", "kidney_bean": "^", "field_pea": "D", "rapeseed": "v", "sunflower_seed": "P"}
 )
@@ -167,7 +176,7 @@ def material_color(material: str) -> str:
 
 
 def architecture_color(family: str) -> str:
-    """Return the fixed color of one model family (``fno``, ``uno``, ``rno``, ``pi-fno``, ``pi-uno``)."""
+    """Return the fixed color of one model family of ``ARCHITECTURES``, for example ``urno`` or its physics-informed twin ``pi-urno``."""
     return _architecture(family).color
 
 
@@ -215,7 +224,7 @@ def series_style(
     material : str, optional
         Registered material; it owns the color without an architecture and the marker with one.
     role : str, optional
-        Evaluation role (``id``, ``parameter_ood``, ``material_ood``); it owns the line style.
+        Evaluation role (``id``, ``parameter_ood``, ``material_ood``, ``validation``); it owns the line style.
     pooled : bool, default False
         Series that pools the materials of ``role``; without an architecture it takes the role color.
 

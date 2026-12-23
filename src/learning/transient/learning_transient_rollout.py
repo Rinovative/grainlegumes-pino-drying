@@ -2,14 +2,17 @@
 
 Responsibilities:
   - Run every Stage-A transition from its stored physical current state and score its one-step state
-  - Continue official RNO hidden state from a caller-supplied state and capture it at chosen steps
+  - Continue the hidden state of recurrent models (RNO, U-RNO) from a caller-supplied state and capture it at chosen steps
   - Reconstruct self-fed Stage-B states without detaching model predictions
-  - Run the one gradient-free autonomous rollout of validation and inference, stopping each case before non-finite feedback
-  - Detach and per-sample assemble RNO states at truncation boundaries
+  - Run the one gradient-free autonomous rollout of validation and inference, stopping each case before non-finite feedback, and
+    return its last hidden state for a rollout that continues it
+  - Detach and per-sample assemble hidden states at truncation boundaries
   - Expose aligned normalized and physical rollout evidence
 
 Design principles:
-  - Tensorizer-owned channel assembly remains authoritative
+  - Tensorizer-owned channel assembly remains authoritative; every reassembled step passes its own ``t_n`` and ``dt``
+  - One batch row is one chain at one model step; positions are model calls along it, and the hidden
+    state is carried only along that row
   - Rollout windows never pad, wrap, or substitute unavailable transitions
   - Shape and finiteness checks fail before silent metric corruption; a non-finite training rollout raises
   - A non-finite autonomous state stops only its own case and stays stored as evidence
@@ -29,9 +32,11 @@ from typing import Literal, Protocol, cast
 import torch
 from torch import nn
 
+from src.learning.models import learning_models_factory as model_factory
+
 from .learning_transient_tensorizer import TransientBatch  # noqa: TC001 -- public annotations resolve through get_type_hints
 
-ModelKind = Literal["fno", "uno", "rno"]
+ModelKind = Literal["fno", "uno", "rno", "urno"]
 
 
 class _StateScaling(Protocol):
@@ -57,6 +62,7 @@ class _RolloutTensorizer(Protocol):
         boundary: torch.Tensor,
         scalars: torch.Tensor,
         t_n: torch.Tensor,
+        dt: torch.Tensor,
     ) -> torch.Tensor: ...
 
 
@@ -86,12 +92,15 @@ class AutonomousRollout:
     prefix that ends with the first step holding a non-finite value, kept as evidence.
     Uncomputed steps hold NaN in every array. One batched model call computes each step
     that any case holds, so the call count is ``prediction_available.any(0).sum()``.
+    ``final_hidden`` is the hidden state after the last call, from which a further
+    rollout of the same chains continues; ``None`` for a stateless model.
     """
 
     scaled_delta: torch.Tensor
     decoded_delta: torch.Tensor
     physical_prediction: torch.Tensor
     prediction_available: torch.Tensor
+    final_hidden: object | None
 
 
 _STEP_INPUT_RANK = 4
@@ -101,8 +110,8 @@ _RECURRENT_OUTPUT_COUNT = 2
 
 def _require_model_kind(model_kind: str) -> ModelKind:
     """Validate one transient-capable model kind."""
-    if model_kind not in {"fno", "uno", "rno"}:
-        msg = f"Transient rollout model kind must be 'fno', 'uno', or 'rno', got {model_kind!r}."
+    if model_kind not in model_factory.TRANSIENT_MODEL_KINDS:
+        msg = f"Transient rollout model kind must be one of {sorted(model_factory.TRANSIENT_MODEL_KINDS)}, got {model_kind!r}."
         raise ValueError(msg)
     return model_kind  # type: ignore[return-value]
 
@@ -149,10 +158,10 @@ def predict_step(
         Loaded transient neural operator.
     step_input : torch.Tensor
         Finite model-ready input with shape ``[B,C,Y,X]``.
-    model_kind : {"fno", "uno", "rno"}
+    model_kind : {"fno", "uno", "rno", "urno"}
         Persisted semantic model identifier.
     hidden : object or None
-        Official RNO hidden state from the preceding step in this request.
+        Hidden state of a recurrent model from the preceding step in this request.
     model_call : callable, optional
         Wrapper receiving one zero-argument model invocation. The wrapper may
         measure only that invocation; prediction validation remains outside it.
@@ -163,7 +172,7 @@ def predict_step(
     Returns
     -------
     tuple[torch.Tensor, object | None]
-        Finite scaled increment with shape ``[B,4,Y,X]`` and the next RNO
+        Finite scaled increment with shape ``[B,4,Y,X]`` and the next
         hidden state. Stateless models always return ``None``.
 
     """
@@ -187,15 +196,15 @@ def predict_step(
 
     def invoke_model() -> object:
         """Dispatch exactly one semantic model call without output validation."""
-        if kind == "rno":
+        if model_factory.carries_hidden_state(kind):
             # Padded states keep the padding region's recurrence; unpadding and re-zeroing it each step would break the carry.
             return model(step_input.unsqueeze(1), init_hidden_states=hidden, return_hidden_states=True, keep_states_padded=True)
         return model(step_input)
 
     result = invoke_model() if model_call is None else model_call(invoke_model)
-    if kind == "rno":
+    if model_factory.carries_hidden_state(kind):
         if not isinstance(result, tuple) or len(result) != _RECURRENT_OUTPUT_COUNT:
-            msg = "Official RNO must return (prediction, hidden_states) when return_hidden_states=True."
+            msg = "A recurrent model must return (prediction, hidden_states) when return_hidden_states=True."
             raise TypeError(msg)
         prediction, next_hidden = result
     else:
@@ -292,12 +301,12 @@ def _predict_steps(
     capture: frozenset[int],
     require_finite: bool,
 ) -> tuple[torch.Tensor, dict[int, object | None]]:
-    """Predict a contiguous teacher-forced sequence with RNO hidden carry and snapshots."""
+    """Predict a contiguous teacher-forced sequence with hidden-state carry and snapshots."""
     if inputs.ndim != _SEQUENCE_INPUT_RANK:
         msg = "Transient teacher-forced inputs must have shape [B,L,C,Y,X]."
         raise ValueError(msg)
     batch_size, length, _, height, width = inputs.shape
-    if model_kind != "rno":
+    if not model_factory.carries_hidden_state(model_kind):
         if initial_hidden is not None or capture:
             msg = "Stateless transient models neither accept nor expose a hidden state."
             raise ValueError(msg)
@@ -344,8 +353,9 @@ def _rollout_from_deltas(
     """
     Reconstruct aligned state views from predicted scaled increments.
 
-    Teacher-forced views add each increment to its stored current state, so
-    every entry is a one-step prediction. Self-fed views chain the increments
+    Teacher-forced views add each increment to the current state the model was fed,
+    the stored one or the batch's perturbed ``start_states``, so every entry is a
+    one-step prediction. Self-fed views chain the increments
     from the window's initial state, as the autonomous model does. The reference
     is always the stored next states. Without ``require_finite`` (teacher-forced
     diagnostics only) a non-finite increment stays in its own entry.
@@ -358,7 +368,9 @@ def _rollout_from_deltas(
     current = batch.state
     states: list[torch.Tensor] = []
     for index in range(length):
-        if teacher_forced and index > 0:
+        if batch.start_states is not None:
+            current = batch.start_states[:, index]
+        elif teacher_forced and index > 0:
             current = physical_target[:, index - 1]
         current = (
             tensorizer.reconstruct_next_state(current, scaled_delta[:, index])
@@ -396,8 +408,8 @@ def teacher_forced_rollout(
     """
     Predict every reference transition and reconstruct its one-step state view.
 
-    ``initial_hidden`` continues an RNO state from the preceding transitions of
-    the same trajectory. ``capture`` lists step counts after which the RNO state
+    ``initial_hidden`` continues a hidden state from the preceding transitions of
+    the same trajectory. ``capture`` lists step counts after which the state
     is returned in ``captured_hidden``; ``0`` is the initial state. Validation
     alone passes ``require_finite=False`` and keeps non-finite one-step values
     as evidence; every input stays a finite reference state.
@@ -424,7 +436,7 @@ def self_fed_rollout(
 ) -> TransientRollout:
     """Autoregressively reconstruct every admitted transition without detaching state."""
     kind = _require_model_kind(model_kind)
-    if kind != "rno" and initial_hidden is not None:
+    if initial_hidden is not None and not model_factory.carries_hidden_state(kind):
         msg = "Stateless transient models cannot start from a hidden state."
         raise ValueError(msg)
     batch_size, length, _, height, width = batch.next_state.shape
@@ -432,7 +444,7 @@ def self_fed_rollout(
     hidden = initial_hidden
     deltas: list[torch.Tensor] = []
     for index in range(length):
-        step_input = tensorizer.assemble_step(current, batch.static, batch.boundary[:, index], batch.scalars, batch.t_n[:, index])
+        step_input = tensorizer.assemble_step(current, batch.static, batch.boundary[:, index], batch.scalars, batch.t_n[:, index], batch.dt[:, index])
         delta, hidden = predict_step(model, step_input, model_kind=kind, hidden=hidden)
         if delta.shape != (batch_size, 4, height, width):
             msg = "Transient step prediction shape drifted from the admitted rollout."
@@ -451,6 +463,7 @@ def autonomous_rollout(
     boundary: torch.Tensor,
     scalars: torch.Tensor,
     t_n: torch.Tensor,
+    dt: torch.Tensor,
     model_kind: str,
     initial_hidden: object | None = None,
     model_call: Callable[[Callable[[], object]], object] | None = None,
@@ -463,11 +476,12 @@ def autonomous_rollout(
     step stays stored as evidence and the case's later steps are not computed (NaN). The
     other cases continue: a stopped case keeps its last finite state as model input, and
     its outputs are discarded, so every batched call stays finite at its input. Finite
-    values outside physical bounds are neither stopped nor clamped. The caller owns the
+    values outside physical bounds are not stopped; only the tensorizer's own water bound changes them. Each batch row is one
+    chain at one step: ``t_n`` and ``dt`` are ``[B, L]`` hours along it. The caller owns the
     gradient mode.
     """
     kind = _require_model_kind(model_kind)
-    if kind != "rno" and initial_hidden is not None:
+    if initial_hidden is not None and not model_factory.carries_hidden_state(kind):
         msg = "Stateless transient models cannot start from a hidden state."
         raise ValueError(msg)
     batch_size, length = boundary.shape[0], boundary.shape[1]
@@ -479,7 +493,7 @@ def autonomous_rollout(
     active = torch.ones(batch_size, dtype=torch.bool, device=state.device)
     current, hidden = state, initial_hidden
     for index in range(length):
-        step_input = tensorizer.assemble_step(current, static, boundary[:, index], scalars, t_n[:, index])
+        step_input = tensorizer.assemble_step(current, static, boundary[:, index], scalars, t_n[:, index], dt[:, index])
         delta, hidden = predict_step(model, step_input, model_kind=kind, hidden=hidden, model_call=model_call, require_finite_output=False)
         next_state, decoded_delta = tensorizer.reconstruct_next_state_diagnostic(current, delta)
         keep = active.view(-1, 1, 1, 1)
@@ -492,4 +506,4 @@ def autonomous_rollout(
         if not bool(active.any().item()):
             break
         current = torch.where(active.view(-1, 1, 1, 1), next_state, current)
-    return AutonomousRollout(scaled, decoded, states, available)
+    return AutonomousRollout(scaled, decoded, states, available, hidden)

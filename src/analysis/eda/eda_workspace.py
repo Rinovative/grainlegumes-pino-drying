@@ -6,8 +6,8 @@ Responsibilities:
   - Order the material views of a published package as the evaluation does (role, then material), make equal «material, role»
     labels unique by package name (by the exact package key where no token tells them apart), name each package alias once
     in the summary, and open the first view in manifest order
-  - Bind lazy dataframe loaders, which also record each dataset's label without its package alias for the figures, shared
-    selection, summary, and one outer panel
+  - Bind lazy table loaders, which also record each dataset's label without its package alias in the table's metadata for
+    the figures, shared selection, summary, and one outer panel
   - Report selected, failed, pending, and invalid source accounting
 
 Design principles:
@@ -23,7 +23,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -33,7 +33,6 @@ from src.analysis.presentation import analysis_dataset_selection as dataset_sele
 from src.analysis.presentation import analysis_display_grid as display_grid
 from src.analysis.presentation import analysis_display_labels as display_labels
 
-from . import eda_capabilities as capabilities
 from . import eda_dataframe as dataframe
 from . import eda_panel as panel
 from . import eda_selection as selection
@@ -43,7 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     import ipywidgets as widgets
-    import pandas as pd
+
+    from . import eda_tables as tables
 
 _MAXIMUM_DISPLAYED_ISSUES: Final = 5
 _ROLE_RANK: Final = {role: rank for rank, role in enumerate(dataset_selection.EVALUATION_GROUP_ORDER)}  # a view without one role last
@@ -133,14 +133,13 @@ def _stride_note(display_spatial_stride: display_grid.DisplayStride) -> str:
     return f"Map display stride: {display_spatial_stride}; statistics and scale limits use complete source grids."
 
 
-def _recording_bare_label(load: Callable[[], pd.DataFrame], bare: str) -> Callable[[], pd.DataFrame]:
-    """Return ``load`` whose frame also records the dataset's ``bare`` label, which a figure shows where no other plotted label equals it."""
+def _recording_bare_label(load: Callable[[], tables.EDATable], bare: str) -> Callable[[], tables.EDATable]:
+    """Return ``load`` whose table also records the dataset's ``bare`` label, which a figure shows where no other plotted label equals it."""
 
-    def load_labelled() -> pd.DataFrame:
-        """Load the frame and name its dataset without the alias that tells it from equal labels elsewhere in the catalog."""
+    def load_labelled() -> tables.EDATable:
+        """Load the table and name its dataset without the alias that tells it from equal labels elsewhere in the catalog."""
         frame = load()
-        frame.attrs[capabilities.DISPLAY_LABEL_ATTRIBUTE] = bare
-        return frame
+        return replace(frame, metadata=replace(frame.metadata, display_label=bare))
 
     return load_labelled
 
@@ -149,11 +148,11 @@ def _view_loader(
     batch: sources.GeneratedOutputEDABatch,
     *,
     max_cases: int | None,
-) -> Callable[[], pd.DataFrame]:
-    """Return one zero-argument profile-native authoritative lazy dataframe loader."""
+) -> Callable[[], tables.EDATable]:
+    """Return one zero-argument profile-native authoritative lazy table loader."""
     task = domain.tasks.registry.get_task(batch.simulation_profile)
 
-    def load() -> pd.DataFrame:
+    def load() -> tables.EDATable:
         """Materialize exactly one admitted batch projection on demand."""
         frame, _logs = dataframe.generate_eda_dataframe_from_completed_cases(
             batch,
@@ -170,7 +169,7 @@ def _published_view(
     manifest: dict[str, Any], material: str | None, *, storage_root: Path, max_cases: int | None, label: str | None = None, bare: str | None = None
 ) -> selection.PublishedDatasetEDAView:
     """Bind one package, or one material of a mixed package, to its bounded authoritative loader; ``bare`` is its label without alias."""
-    loader: Callable[[], pd.DataFrame] = partial(
+    loader: Callable[[], tables.EDATable] = partial(
         dataframe.load_published_dataset_frame, manifest, storage_root=storage_root, max_cases=max_cases, material=material
     )
     if bare is not None:

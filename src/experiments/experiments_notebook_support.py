@@ -44,7 +44,7 @@ class DatasetPreview:
     dataset_id: str
     path: Path
     exists: bool
-    sample_count: int | None
+    case_count: int | None  # a steady sample is one case; a transient Dataset stores whole cases
     dataset_digest: str | None
     metadata_validated: bool
 
@@ -112,7 +112,7 @@ def _dataset_preview(
             dataset_id=dataset_id,
             path=dataset_path,
             exists=dataset_path.is_file() and not dataset_path.is_symlink(),
-            sample_count=None,
+            case_count=None,
             dataset_digest=None,
             metadata_validated=False,
         )
@@ -131,7 +131,7 @@ def _dataset_preview(
         dataset_id=dataset_id,
         path=dataset_path,
         exists=True,
-        sample_count=manifest["sample_count"],
+        case_count=manifest["case_count" if task.id == "transient_drying" else "sample_count"],
         dataset_digest=manifest["dataset_digest"],
         metadata_validated=True,
     )
@@ -376,9 +376,10 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
                 ("ID dataset", data["train_dataset"], "Disjoint train, validation, and untouched ID-test cases"),
                 ("Case partition", "Dataset manifest", "Fixed case membership independent of training seed"),
                 ("Material-OOD datasets", data["material_ood_datasets"], "Optional explicitly assigned scientific roles"),
-                ("Input profile", config["input_profile"], "Resolved transient input semantics"),
+                ("Model inputs", config["model_inputs"], "Switches that select the network inputs from the task's candidate fields"),
                 ("Output fields", context.task.output_names, "Ordered predicted increment channels"),
                 ("Spatial stride", data["spatial_stride"], "Endpoint-preserving training grid stride; 1 is the full grid"),
+                ("Model steps (h)", data["time_steps_h"], "Physical steps the model is trained on; every duration below is in hours"),
             ),
         ),
         _settings_table(
@@ -394,14 +395,14 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
             (
                 ("Protocol", context.protocol, "Direct or matched A0/B/A1 request"),
                 ("Arm", training["comparison_arm"], "Selected child configuration"),
-                ("Sampling", config["temporal"]["sampling"], "Authoritative transition or rollout sampling"),
+                ("Sampling", config["temporal"]["sampling"], "Authoritative transition or rollout sampling; durations in hours"),
                 ("Time conditioning", config["temporal"]["temporal_conditioning"], "Configured temporal features"),
                 (
                     "Budget epochs",
                     training.get("budget_epochs"),
                     "A0 budget K in passes over the full Train set, counted in units; B trains K x N and A1 B's supervised transitions",
                 ),
-                ("Curriculum", training.get("curriculum"), "Stage-B rollout lengths and milestones; teacher-forced Stage A has none"),
+                ("Curriculum", training.get("curriculum"), "Stage-B rollout lengths in hours and milestones; teacher-forced Stage A has none"),
                 ("Teacher handoff", training["teacher_handoff"], "Common Stage-A checkpoint dependency"),
                 ("Matched protocol", training.get("matched_a1_b"), "A1 trains the supervised transitions of B's receipt"),
                 (
@@ -513,7 +514,7 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                     (f"{term.capitalize()} weight", weight["target"], f"Active target weight of the dimensionless {term} term"),
                     (
                         f"{term.capitalize()} warmup",
-                        f"{weight['warmup']['kind']} over {weight['warmup']['epochs']} epochs",
+                        f"{weight['warmup']['kind']} over {100 * weight['warmup']['budget_share']:.3g} % of the budget",
                         f"Active {term}-weight schedule",
                     ),
                 ]
@@ -640,13 +641,13 @@ def prepare_dataset_table(
                 storage_root=storage_root,
             ),
             _readable_value(preview.exists),
-            _readable_value(preview.sample_count) if preview.metadata_validated else "not available",
+            _readable_value(preview.case_count) if preview.metadata_validated else "not available",
             _short_digest(preview.dataset_digest),
         )
         for preview in context.dataset_previews
     )
     return _table(
-        columns=("Role", "Dataset ID", "Resolved path", "Exists", "Sample count", "Dataset digest"),
+        columns=("Role", "Dataset ID", "Resolved path", "Exists", "Cases", "Dataset digest"),
         rows=rows,
     )
 
@@ -724,7 +725,7 @@ _RUN_OUTPUT_ROWS = (
         "summary.json",
         "Lifecycle, objective, provenance, and selected-result summary",
         "yes",
-        "CLI and notebook inspection, W&B summary",
+        "CLI and notebook inspection, terminal values sent to W&B",
     ),
     (
         "split_indices.pt",

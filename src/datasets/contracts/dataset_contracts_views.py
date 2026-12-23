@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Register steady-flow and transient-drying Dataset-view identities
-  - Normalize authoritative learned and transition contracts for inspection
-  - Expose ordered fields, tensor groups, and runtime-resolved shape semantics
+  - Normalize authoritative learned and stored-clock transient contracts for inspection
+  - Expose ordered fields, tensor groups (the per-case inlet schedule included), and runtime-resolved shape semantics
   - Declare each view's parameter-OOD groups, both tasks alike, as static constants of the profile-active registry groups
 
 Design principles:
@@ -32,7 +32,7 @@ PackageRegime: TypeAlias = generation.contracts.EvaluationRegime  # noqa: UP040 
 IdMembership: TypeAlias = generation.contracts.IdMembership  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
 DatasetFieldPurpose = Literal["conditioning", "target", "archive"]
 SpatialShapeSemantics = Literal["runtime_dataset_identity", "runtime_source_hdf5"]
-TemporalSemantics = Literal["static_snapshot", "fixed_step_transition"]
+TemporalSemantics = Literal["static_snapshot", "stored_regular_clock"]
 TargetSemantics = Literal["direct_task_outputs", "stored_next_state"]
 DatasetContract = domain.tasks.spec.TaskSpec | transient_contract.TransientStepContract
 
@@ -44,6 +44,7 @@ _PROFILE_CONTRACTS: Final = tuple(
 )
 _SPATIAL_SAMPLE_LAYOUT: Final = ("channel", "y", "x")
 _CHANNEL_SAMPLE_LAYOUT: Final = ("channel",)
+_SCHEDULE_CASE_LAYOUT: Final = ("node", "channel")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,11 +84,12 @@ class DatasetGroupInspection:
 
 @dataclass(frozen=True, slots=True)
 class DatasetTemporalInspection:
-    """Describe authoritative temporal coordinates and supported sample modes."""
+    """Describe the stored clock, where model steps come from, temporal coordinates, and supported sample modes."""
 
     fields: tuple[DatasetFieldInspection, ...]
     tensor_dtype: str
-    regular_transition_step: float
+    stored_clock: str
+    model_step_source: str
     time_unit: str
     authoritative_source: str
     configured_horizon_source: str
@@ -121,11 +123,6 @@ class DatasetContractInspection:
     def fields(self) -> tuple[DatasetFieldInspection, ...]:
         """Return every inspected state, conditioning, target, and archive field."""
         return tuple(field for group in self.groups for field in group.fields)
-
-    @property
-    def time_step(self) -> float | None:
-        """Return the regular transition duration when this view is temporal."""
-        return None if self.temporal is None else self.temporal.regular_transition_step
 
     @property
     def time_unit(self) -> str | None:
@@ -250,6 +247,12 @@ def _transient_inspection(
             _CHANNEL_SAMPLE_LAYOUT,
         ),
         DatasetGroupInspection(
+            "inlet_schedule",
+            "conditioning",
+            _transient_fields(contract.inlet_schedule, role="inlet_schedule"),
+            _SCHEDULE_CASE_LAYOUT,
+        ),
+        DatasetGroupInspection(
             "next_state",
             "target",
             _transient_fields(contract.dynamic_state, role="next_state"),
@@ -267,11 +270,12 @@ def _transient_inspection(
         contract=contract,
         groups=groups,
         tensor_dtype=contract.tensor_dtype,
-        temporal_semantics="fixed_step_transition",
+        temporal_semantics="stored_regular_clock",
         temporal=DatasetTemporalInspection(
             fields=_transient_fields(contract.temporal.fields, role="temporal_coordinate"),
             tensor_dtype=contract.temporal.tensor_dtype,
-            regular_transition_step=contract.time_step,
+            stored_clock=contract.temporal.stored_clock,
+            model_step_source=contract.temporal.model_step_source,
             time_unit=contract.time_unit,
             authoritative_source=contract.temporal.authoritative_source,
             configured_horizon_source=contract.temporal.configured_horizon_source,

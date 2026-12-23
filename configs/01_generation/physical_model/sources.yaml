@@ -11,31 +11,27 @@ sources:
   alternate_locators: []
   source_type: project_report
 - source_key: matouk_thermal
-  citation: Matouk, A. M., El-Kholy, Tharwat & Shamala (2018). Thermal Properties
-    of Some Legume Seeds. Journal of Soil Sciences and Agricultural Engineering,
+  citation: Matouk, A., EL-Kholy, M., Tharwat, A. & Shamala, S. (2018). Thermal Properties
+    of some Legume Seeds. Journal of Soil Sciences and Agricultural Engineering,
     9(7), 261-267. Covers only faba bean and lentil.
   identifier: doi:10.21608/jssae.2018.35758
   canonical_locator: https://doi.org/10.21608/jssae.2018.35758
   alternate_locators: []
   source_type: journal_article
 - source_key: lentil_oswin_source
-  citation: Cenkowski, S., Paliwal, Arntfield & Gervais (2015). Sorption characteristics
+  citation: Cenkowski, S., Paliwal, J., Arntfield, S. & Gervais, M. (2015). Sorption characteristics
     of red lentils as affected by postharvest conditions. Canadian Biosystems Engineering,
     57, 3.1-3.7.
   identifier: doi:10.7451/CBE.2015.57.3.1
   canonical_locator: https://library.csbe-scgab.ca/docs/journal/57/C15220.pdf
   alternate_locators: []
   source_type: journal_article
-- source_key: lentil_sorption_menkov
-  citation: Menkov, N. D. (2000). Moisture sorption isotherms of lentil seeds at several
-    temperatures. Journal of Food Engineering, 44, 205-211.
-  identifier: doi:10.1016/S0260-8774(00)00028-5
-  canonical_locator: https://doi.org/10.1016/S0260-8774(00)00028-5
-  alternate_locators: []
-  source_type: journal_article
 - source_key: lentil_drying
-  citation: Mangueira, E. R. et al. (2021). Analysis of the thin layer drying kinetic
-    of brown lentil grains. Research, Society and Development, 10(10).
+  citation: Mangueira, E. R., Leite Filha, M. S., Silva Junior, J. J. da, Silva, C.
+    F. da, Sousa, W. B. de, Cavalcanti-Mata, M. E. R. M., Lima, A. G. B. de, Grilo,
+    M. B., Nascimento, J. J. S., Farias Neto, S. R. de & Rocha, A. P. T. (2021). Análise
+    da cinética de secagem em camada fina de grãos de lentilha - Lens Culinaris. Research,
+    Society and Development, 10(10), e581101019258.
   identifier: doi:10.33448/rsd-v10i10.19258
   canonical_locator: https://doi.org/10.33448/rsd-v10i10.19258
   alternate_locators:
@@ -66,7 +62,8 @@ sources:
   - https://www.ars.usda.gov/research/publications/publication/?seqNo115=341302
   source_type: journal_article
 - source_key: chickpea_drying
-  citation: Cavalcanti-Mata, M. E. R. M. et al. (2020). A new approach to traditional
+  citation: Cavalcanti-Mata, M. E. R. M., Duarte, M. E. M., Lira, V. V., de Oliveira,
+    R. F., Costa, N. L. & Oliveira, H. M. L. (2020). A new approach to the traditional
     drying models for the thin-layer drying kinetics of chickpeas. Journal of Food
     Process Engineering, 43(12), e13569.
   identifier: doi:10.1111/jfpe.13569
@@ -110,13 +107,6 @@ sources:
   canonical_locator: https://doi.org/10.1016/j.jfoodeng.2006.02.039
   alternate_locators: []
   source_type: journal_article
-- source_key: pea_sorption
-  citation: Garg, M. K. & Chandra, P. (2003). Sorption Characteristics of Pea Seeds.
-    Journal of Agricultural Engineering, 40(4).
-  identifier: ICAR journal record
-  canonical_locator: https://epubs.icar.org.in/index.php/JAE/article/view/14171
-  alternate_locators: []
-  source_type: journal_article
 - source_key: pea_drying
   citation: Ganesh, C. V. & Sokhansanj, S. (1997). High temperature mechanical drying
     of field peas (Pisum sativum L.). Workshop presentation, Saskatoon; measures
@@ -155,13 +145,6 @@ sources:
   alternate_locators:
   - https://www.cropj.com/costa_14_10_2020_1623_1629.pdf
   source_type: journal_article
-- source_key: canola_drying_gazor
-  citation: Gazor, H. R. et al. (2010). Modelling the drying kinetics of canola in
-    a fluidised bed dryer. Czech Journal of Food Sciences, 28(6), 531-537.
-  identifier: Czech J. Food Sci. 28(6):531-537
-  canonical_locator: https://www.agriculturejournals.cz/artkey/cjf-201006-0009_modelling-the-drying-kinetics-of-canola-in-fluidised-bed-dryer.php
-  alternate_locators: []
-  source_type: journal_article
 - source_key: swiss_oil
   citation: swiss granum (2026). Uebernahmebedingungen Oelsaaten, Ernte 2026.
   identifier: 2026-03-19 edition
@@ -184,13 +167,6 @@ sources:
   canonical_locator: https://scialert.net/fulltext/?doi=ijar.2007.677.686
   alternate_locators: []
   source_type: journal_article
-- source_key: sunflower_physical_gupta_das_1997
-  citation: Gupta, R. K. & Das, S. K. (1997). Physical Properties of Sunflower Seeds.
-    Journal of Agricultural Engineering Research, 66(1), 1-8.
-  identifier: doi:10.1006/jaer.1996.0111
-  canonical_locator: https://doi.org/10.1006/jaer.1996.0111
-  alternate_locators: []
-  source_type: journal_article
 - source_key: sunflower_thermal_ince_2008
   citation: Ince, R., Güzel, E. & Ince, A. (2008). Thermal Properties of Some Oily
     Seeds. Journal of Agricultural Machinery Science, 4(4), 399-405.
@@ -205,14 +181,6 @@ sources:
   canonical_locator: https://publications.gc.ca/collections/collection_2014/aac-aafc/agrhist/A15-1855-1990-eng.pdf
   alternate_locators: []
   source_type: book_or_manual
-- source_key: sunflower_class_munder_2017
-  citation: Munder, S., Argyropoulos, D. & Müller, J. (2017). Class-based physical
-    properties of air-classified sunflower seeds and kernels. Biosystems Engineering,
-    164, 124-134.
-  identifier: doi:10.1016/j.biosystemseng.2017.10.005
-  canonical_locator: https://doi.org/10.1016/j.biosystemseng.2017.10.005
-  alternate_locators: []
-  source_type: journal_article
 - source_key: pino_airflow_project
   citation: Albertin, R. M. (2026). PINO Airflow Porous Media. Vertiefungsprojekt,
     OST.
@@ -257,9 +225,31 @@ sources:
   canonical_locator: https://doi.org/10.1016/j.biosystemseng.2009.06.023
   alternate_locators: []
   source_type: journal_article
+- source_key: vapour_diffusivity_hellmann_harvey_2020
+  citation: Hellmann, R. & Harvey, A. H. (2020). First-principles diffusivity ratios for
+    kinetic isotope fractionation of water in air. Geophysical Research Letters, 47(18),
+    e2020GL089999; data file Diffusivity_H2O.dat gives 2.592e-05 m^2/s at 300.65 K and 1 atm.
+  identifier: doi:10.1029/2020GL089999
+  canonical_locator: https://doi.org/10.1029/2020GL089999
+  alternate_locators:
+  - https://data.nist.gov/od/id/mds2-2271
+  source_type: journal_article
+- source_key: harvest_climate_meteoswiss_swissmetnet
+  citation: MeteoSwiss (2026). SwissMetNet open government data, daily station records
+    1991-2020 (vapour pressure and station pressure) of Changins, Payerne and Taenikon;
+    humidity ratio computed at p_ref 101325 Pa for July-September days, percentiles 1 %
+    0.0052, median 0.0090, 99 % 0.0122 to 0.0125, maximum 0.0137 kg/kg.
+  identifier: STAC collection ch.meteoschweiz.ogd-smn, files ogd-smn_<station>_d_historical.csv
+    downloaded 2026-12-09
+  canonical_locator: https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-smn
+  alternate_locators: []
+  source_type: institutional_record
 - source_key: lentil_drying_tahmasebi_2025
-  citation: Tahmasebi et al. (2025). Heat Transfer, 54(6), 3576-3585. Lentil thin-layer
-    drying; Table 2 gives 20.67 to about 12 % wb in 380 min at 50 degC and 1 m/s.
+  citation: Tahmasebi, M., Gundoshmian, T. M., Roshanianfard, A., Akbari, R., Agdam,
+    B. R. & Nowacka, M. (2025). Modeling and Optimization of Quality Properties of
+    Lentils During the Hot Air Drying Process Utilizing the Response Surface Methodology
+    (RSM). Heat Transfer, 54(6), 3576-3585. Lentil thin-layer drying; Table 2 gives
+    20.67 to about 12 % wb in 380 min at 50 degC and 1 m/s.
   identifier: doi:10.1002/htj.23371
   canonical_locator: https://doi.org/10.1002/htj.23371
   alternate_locators: []
@@ -272,16 +262,19 @@ sources:
   alternate_locators: []
   source_type: government_guidance
 - source_key: chickpea_airflow_masoumi_tabil_2008
-  citation: Masoumi & Tabil (2008). International Journal of Food Properties, 11,
-    481-494. Chickpea airflow resistance, Table 2.
+  citation: Masoumi, A. A. & Tabil, L. (2008). Vertical Airflow Resistance of Chickpea
+    (C. Arietinum) Cultivars as Affected by Bulk Density and Moisture Content. International
+    Journal of Food Properties, 11(3), 481-494. Chickpea airflow resistance, Table 2.
   identifier: doi:10.1080/10942910701856171
   canonical_locator: https://doi.org/10.1080/10942910701856171
   alternate_locators: []
   source_type: journal_article
 - source_key: airflow_friesen_huminicki_1986
-  citation: Friesen & Huminicki (1986). Canadian Agricultural Engineering, 28, 107.
-    Airflow resistance of oilseed beds (rapeseed, sunflower), Table II.
-  identifier: Canadian Agricultural Engineering 28:107
+  citation: Friesen, O. H. & Huminicki, D. N. (1986). Evaluation of grain airflow
+    resistance characteristics and air delivery systems. Canadian Agricultural Engineering,
+    28(2), 107-116. Airflow resistance of oilseed beds (rapeseed, sunflower), Table
+    II.
+  identifier: Canadian Agricultural Engineering 28(2):107-116
   canonical_locator: https://library.csbe-scgab.ca/docs/journal/28/28_2_107_ocr.pdf
   alternate_locators: []
   source_type: journal_article
@@ -300,15 +293,17 @@ sources:
   alternate_locators: []
   source_type: institutional_record
 - source_key: lentil_thermal_gharibzahedi_2014
-  citation: Gharibzahedi et al. (2014). Journal of Food Processing and Preservation,
-    38(4), 1807-1811. Lentil thermal conductivity of the packed bed.
+  citation: Gharibzahedi, S. M. T., Ghahderijani, M. & Lajevardi, Z. S. (2014). Specific
+    Heat, Thermal Conductivity and Thermal Diffusivity of Red Lentil Seed as a Function
+    of Moisture Content. Journal of Food Processing and Preservation, 38(4), 1807-1811.
+    Lentil thermal conductivity of the packed bed.
   identifier: doi:10.1111/jfpp.12151
   canonical_locator: https://doi.org/10.1111/jfpp.12151
   alternate_locators: []
   source_type: journal_article
 - source_key: pulse_thermal_oke_baik_2022
-  citation: Oke & Baik (2022). Thermal properties of lentil and chickpea in relation
-    to radio frequency heat treatment. International Journal of Food Properties,
+  citation: Oke, A. B. & Baik, O.-D. (2022). Thermal properties of lentil and chickpea
+    in relation to radio frequency heat treatment. International Journal of Food Properties,
     25(1), 764-779. The abstract ranges are flour values; the packed seed values
     are in Oke (2021), Table 4.7 (oke_thesis_2021).
   identifier: doi:10.1080/10942912.2022.2058013
@@ -348,5 +343,43 @@ sources:
     coefficients of fresh black beans (Phaseolus vulgaris) at 35-50 degC.
   identifier: doi:10.1590/1807-1929/agriambi.v3n3p349-353
   canonical_locator: https://doi.org/10.1590/1807-1929/agriambi.v3n3p349-353
+  alternate_locators: []
+  source_type: journal_article
+- source_key: kidney_sorption_resende_2006
+  citation: Resende, O., Correa, P. C., Goneli, A. L. D. & Ribeiro, D. M. (2006). Isotermas
+    e calor isosterico de sorcao do feijao. Ciencia e Tecnologia de Alimentos, 26(3),
+    626-631. Table 2 gives the Oswin constants of red-group beans (desorption, 25-55
+    degC, aw 0.20-0.75).
+  identifier: doi:10.1590/S0101-20612006000300022
+  canonical_locator: https://doi.org/10.1590/S0101-20612006000300022
+  alternate_locators: []
+  source_type: journal_article
+- source_key: bean_drying_correa_2007
+  citation: Correa, P. C., Resende, O., Martinazzo, A. P., Goneli, A. L. D. & Botelho,
+    F. M. (2007). Modelagem matematica para a descricao do processo de secagem do feijao
+    (Phaseolus vulgaris L.) em camadas delgadas. Engenharia Agricola, 27(2), 501-510.
+    Red-group beans dried from 0.92 to 0.14 db at 35-55 degC and relative humidity
+    0.40; the equilibrium moisture at 35 degC is 0.108 db.
+  identifier: doi:10.1590/S0100-69162007000300020
+  canonical_locator: https://doi.org/10.1590/S0100-69162007000300020
+  alternate_locators: []
+  source_type: journal_article
+- source_key: rapeseed_drying_lee_2016
+  citation: Lee, H.-J., Lee, S.-K., Kim, H., Kim, W. & Han, J.-W. (2016). Thin-layer
+    drying characteristics of rapeseed. Journal of Biosystems Engineering, 41(3),
+    232-239. Table 4 gives Page fits at 40 degC and relative humidity 0.30, 0.45 and
+    0.60.
+  identifier: doi:10.5307/JBE.2016.41.3.232
+  canonical_locator: https://doi.org/10.5307/JBE.2016.41.3.232
+  alternate_locators: []
+  source_type: journal_article
+- source_key: sunflower_sorption_campos_2019
+  citation: Campos, Correa, Zaidan, Zaidan & Leite (2019). Moisture sorption isotherms
+    of sunflower seeds, thermodynamic analysis. Ciencia e Agrotecnologia, 43, e011619.
+    Seeds processed in bark (hull on), desorption, 10-55 degC, relative humidity 0.11-0.94;
+    Table 1 lists the model forms and Table 2 the fitted coefficients of the Oswin,
+    modified Halsey and Smith models.
+  identifier: doi:10.1590/1413-7054201943011619
+  canonical_locator: https://doi.org/10.1590/1413-7054201943011619
   alternate_locators: []
   source_type: journal_article

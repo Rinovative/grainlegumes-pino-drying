@@ -5,6 +5,10 @@ Responsibilities:
   - Bind current transient children through validated immutable parent records
   - Inspect checkpoint and analysis-artifact availability without mutation, taking the recorded best digest without opening checkpoints
   - Admit available artifacts through exact run, Dataset, and payload evidence
+  - List a transient run once per evaluated step: each trained step its saved config names and each untrained step one of its
+    published or exactly bound scoped artifacts records; a scoped artifact serves only the entry of its own step and mode
+  - Identify an entry's Evaluation protocol for cross-run compatibility by the digest of its persisted Evaluation config,
+    which runs evaluated at different steps share
   - Return deterministic catalog evidence and bounded per-candidate issues
   - Resolve each run's model family from its saved config, or record an issue and keep the run listed without one
   - Carry the run name of the A0 that a B or A1 run starts from, as its saved config records it
@@ -18,6 +22,7 @@ Design principles:
   - Persisted config, summary, saved split, and parent records remain authoritative; current Dataset manifests are never consulted
   - Discovery never contacts tracking services or infers scientific identity
   - One malformed candidate cannot prevent inspection of unrelated runs
+  - An entry's key is its run directory and its step folder, so one run at two steps is two distinct entries
   - A work quantity the summary does not record is ``None``, never zero
   - A history is read only from an admitted completed run, bound to the epochs and points its last checkpoint counts
 
@@ -41,19 +46,19 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 import yaml
 
-from src import common, datasets, experiments
+from src import common, datasets, domain, experiments
 from src.analysis.artifacts import analysis_artifact_contracts as artifact_contracts
+from src.analysis.artifacts import analysis_artifact_plan as artifact_plan
 from src.experiments import experiments_run_identity as run_identity
 from src.experiments.config import experiments_config_naming as config_naming
 from src.learning.models import naming
 from src.learning.training import learning_training_budget as stage_budget
 
 from . import evaluation_artifact_loader as artifact_loader
-from . import evaluation_dataframe as dataframe
 from . import evaluation_transient_artifact as transient_artifact
 
 if TYPE_CHECKING:
-    import pandas as pd
+    from .evaluation_tables import SteadyTable, TransientTable
 
 ArtifactState = Literal["ready", "generating", "scoped_partial", "missing", "invalid"]
 RunAvailability = Literal["available", "unavailable"]
@@ -133,6 +138,7 @@ class _ScopedArtifactCandidate:
     effective_config_digest: str
     checkpoint_sha256: str
     dataset_name: str
+    evaluation_step: artifact_plan.EvaluationStep | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,14 +152,14 @@ class EvaluationCheckpointInspection:
 
 @dataclass(frozen=True, slots=True)
 class EvaluationRunDiscovery:
-    """Describe one persisted run leaf selected only from saved metadata."""
+    """Describe one persisted run leaf at one evaluated step, selected only from saved metadata."""
 
     task: str
     run_name: str
     run_identity_sha256: str | None
     model_label: str
     model_kind: str | None
-    model_family: str | None  # Network and physics-loss family (fno, uno, rno, pi-fno, pi-uno); None when the saved config does not resolve it.
+    model_family: str | None  # Network and physics-loss family, for example urno or pi-urno; None when the saved config does not resolve it.
     architecture: tuple[tuple[str, str], ...]
     seed: int | None
     stage: str | None
@@ -183,10 +189,18 @@ class EvaluationRunDiscovery:
     config_label: str | None = None
     pair_label: str | None = None
     a0_run_name: str | None = None  # The run name of the A0 a B or A1 run starts from, as its saved teacher handoff names it.
+    # The step and mode its artifacts are inspected at: one entry per evaluated step of a transient run; None for steady flow.
+    evaluation_step: artifact_plan.EvaluationStep | None = None
+    validation_artifact: EvaluationArtifactInspection | None = None  # Listed only where one exists: no run needs it for full coverage.
+
+    @property
+    def key(self) -> str:
+        """Return the catalog key of this entry: its run directory, then the folder of its evaluated step when it has one."""
+        return str(self.run_dir) if self.evaluation_step is None else f"{self.run_dir}#{self.evaluation_step.folder_name}"
 
     def artifacts(self) -> tuple[EvaluationArtifactInspection, ...]:
-        """Return the ID artifact target and every OOD artifact target in canonical role order."""
-        return (self.id_artifact, *self.ood_artifacts.values())
+        """Return the ID artifact target, every OOD artifact target and an existing validation artifact in canonical role order."""
+        return (self.id_artifact, *self.ood_artifacts.values(), *(() if self.validation_artifact is None else (self.validation_artifact,)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,11 +303,13 @@ def _manifest_paths_are_present(outputs: object, *, root: Path) -> bool:
     return len(parquet_files) == 1 and len(npz_files) == len(npz)
 
 
-def _artifact_payload_is_current(payload: Mapping[str, Any], *, root: Path, task: str) -> bool:
-    """Return whether one marker has the recognized task and output paths."""
+def _artifact_payload_is_current(payload: Mapping[str, Any], *, root: Path, role: transient_artifact.DatasetRole, task: str) -> bool:
+    """Return whether one marker has the recognized task and output paths and records the Dataset role of the inspected folder."""
     run = payload.get("run")
     run_task = _text(run.get("task")) if isinstance(run, Mapping) else None
     if task not in {value for value in (_text(payload.get("task")), run_task) if value is not None}:
+        return False
+    if _optional_mapping(payload.get("dataset")).get("role") != role:
         return False
     return _manifest_paths_are_present(payload.get("outputs"), root=root)
 
@@ -351,7 +367,7 @@ def _artifact(root: Path, *, role: transient_artifact.DatasetRole, task: str) ->
         )
     try:
         payload = _read_json(marker)
-        if not _artifact_payload_is_current(payload, root=root, task=task):
+        if not _artifact_payload_is_current(payload, root=root, role=role, task=task):
             return EvaluationArtifactInspection(
                 role,
                 root,
@@ -368,7 +384,7 @@ def _artifact(root: Path, *, role: transient_artifact.DatasetRole, task: str) ->
             frozenset(),
         )
     capabilities = {"aggregate", "timing"}
-    if role == "id":
+    if role in {"id", "validation"}:
         capabilities.add("case_fields")
     if payload.get("artifact_kind") == "transient_sequence":
         capabilities.update({"trajectory", "rollout", "case_fields"})
@@ -444,7 +460,36 @@ def _scoped_artifact_candidate(marker: Path) -> _ScopedArtifactCandidate:
         effective_config_digest=effective,
         checkpoint_sha256=checkpoint,
         dataset_name=dataset_name,
+        evaluation_step=_recorded_step(evaluation),
     )
+
+
+def _recorded_step(evaluation: Mapping[str, Any]) -> artifact_plan.EvaluationStep | None:
+    """Return the evaluated step and mode an artifact marker's Evaluation block records, None where it records none."""
+    recorded = evaluation.get("evaluated_step")
+    return None if recorded is None else artifact_plan.EvaluationStep(**_mapping(recorded, label="artifact evaluated step"))
+
+
+def _untrained(step: artifact_plan.EvaluationStep, trained: tuple[float, ...]) -> bool:
+    """Return whether a recorded step is labelled untrained and lies off every trained step, as the run's plan would label it."""
+    tolerance = domain.time_axis.TIME_TOLERANCE_H
+    return step.step_mode == "untrained_step" and all(abs(step.time_step_h - value) > tolerance for value in trained)
+
+
+def _untrained_steps(roots: Iterable[Path], trained: tuple[float, ...]) -> set[artifact_plan.EvaluationStep]:
+    """Return every untrained step a published artifact marker records in that step's own folder below one of the role folders."""
+    found: set[artifact_plan.EvaluationStep] = set()
+    for folder in (child for root in roots if root.is_dir() and not root.is_symlink() for child in root.iterdir()):
+        marker = artifact_contracts.artifact_provenance_path(folder)
+        if not marker.is_file() or marker.is_symlink():
+            continue
+        try:
+            step = _recorded_step(_mapping(_read_json(marker).get("evaluation"), label="artifact Evaluation"))
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            continue  # an unreadable marker offers no step, so its artifact is not listed
+        if step is not None and _untrained(step, trained) and step.folder_name == folder.name:
+            found.add(step)
+    return found
 
 
 def _scoped_artifact_candidates(
@@ -511,21 +556,33 @@ def _independent_group_identity(record: EvaluationRunDiscovery) -> str:
     return common.serialization.canonical_json_sha256({"task": record.task, "run_name": record.run_name, "run_dir": str(record.run_dir)})
 
 
-def _evaluation_config_identity(task: str, evaluation: Mapping[str, Any]) -> str | None:
-    """Return the task-aware complete persisted Evaluation protocol identity."""
-    if not evaluation:
-        return None
-    if task == "transient_drying":
-        return transient_artifact.evaluation_protocol_identity(evaluation)
-    return common.serialization.canonical_json_sha256(evaluation)
+def _trained_steps(task: str, data: Mapping[str, Any]) -> tuple[artifact_plan.EvaluationStep, ...]:
+    """Return the trained steps a transient run's saved config names, ascending; none for steady flow or a config naming none."""
+    steps = data.get("time_steps_h")
+    if task != "transient_drying" or not isinstance(steps, list) or not steps:
+        return ()
+    try:
+        return tuple(artifact_plan.EvaluationStep(float(step), "trained_step") for step in sorted(steps))
+    except (TypeError, ValueError):
+        return ()
+
+
+def _evaluation_config_identity(evaluation: Mapping[str, Any]) -> str | None:
+    """Return the digest of the complete persisted Evaluation configuration; compared runs share it whatever step they are evaluated at."""
+    return common.serialization.canonical_json_sha256(evaluation) if evaluation else None
 
 
 def _run_from_leaf(
     run_dir: Path,
     *,
     scoped_candidates: tuple[_ScopedArtifactCandidate, ...] = (),
-) -> EvaluationRunDiscovery | None:
-    """Build one leaf record from its authoritative config and summary files; Optuna trials yield none."""
+) -> tuple[EvaluationRunDiscovery, ...]:
+    """
+    Build one entry per evaluated step of a leaf from its authoritative config and summary files; Optuna trials yield none.
+
+    A transient run's steps are its trained steps and every untrained step one of its published or scoped artifacts records; a
+    steady run, or a transient run whose config names no step, has one entry without a step.
+    """
     config = _read_yaml(run_dir / common.paths.RUN_CONFIG_FILENAME)
     summary = _read_json(run_dir / common.paths.RUN_SUMMARY_FILENAME)
     task = _text(config.get("task"))
@@ -533,7 +590,7 @@ def _run_from_leaf(
     common.paths.resolve_config_run_dir(config)  # Validate the complete current declared layout independently of physical placement.
     layout = _mapping(run.get("layout"), label="config.yaml run.layout")
     if artifact_contracts.is_optuna_trial_config(config):
-        return None  # The validated layout identifies an Optuna trial: search evidence whose checkpoints are not kept.
+        return ()  # The validated layout identifies an Optuna trial: search evidence whose checkpoints are not kept.
     try:
         common.paths.resolve_config_output_root(config, run_dir)
     except ValueError:
@@ -584,84 +641,98 @@ def _run_from_leaf(
     best = run_dir / common.paths.RUN_BEST_CHECKPOINT_FILENAME
     latest = run_dir / common.paths.RUN_LAST_CHECKPOINT_FILENAME
     best_digest = _recorded_checkpoint_digest(best, summary.get("best_checkpoint_sha256"))
-    id_artifact = _artifact(common.paths.resolve_id_analysis_dir(run_dir), role="id", task=task)
     run_digest = _text(summary.get("effective_config_digest"))
+    role_roots = {
+        "id": common.paths.resolve_id_analysis_dir(run_dir),
+        "validation": common.paths.resolve_validation_analysis_dir(run_dir),
+        **{role: common.paths.resolve_ood_analysis_dir(run_dir, role, name) for role, name in ood_names.items()},
+    }
+    # Scoped artifacts bound to this exact run and best checkpoint; each serves only the entry of its own step and mode.
+    bound = tuple(
+        candidate
+        for candidate in scoped_candidates
+        if (candidate.task, candidate.run_name, candidate.effective_config_digest, candidate.checkpoint_sha256)
+        == (task, run_name, run_digest, best_digest)
+        and best_digest is not None
+    )
+    trained = _trained_steps(task, data_mapping)
+    hours = tuple(step.time_step_h for step in trained)
+    untrained = _untrained_steps(role_roots.values(), hours) if trained else set()
+    scoped_steps = (candidate.evaluation_step for candidate in bound if trained)
+    untrained.update(step for step in scoped_steps if step is not None and _untrained(step, hours))
+    ordered_untrained = sorted(untrained, key=lambda step: step.time_step_h)
+    steps: tuple[artifact_plan.EvaluationStep | None, ...] = (*trained, *ordered_untrained) or (None,)
+    evaluable = status == "completed" and best_digest is not None
 
-    def scoped_for(
-        inspection: EvaluationArtifactInspection,
-        *,
-        role: transient_artifact.DatasetRole,
-        dataset_name: str | None,
+    def inspect(
+        role: transient_artifact.DatasetRole, dataset_name: str | None, step: artifact_plan.EvaluationStep | None
     ) -> EvaluationArtifactInspection:
-        """Use one unambiguous exact scoped artifact only when canonical is missing."""
-        if inspection.state != "missing" or dataset_name is None or best_digest is None or run_digest is None:
+        """Inspect one role at one step: its step folder, else one unambiguous exact scoped artifact of that step when canonical is missing."""
+        inspection = _artifact(role_roots[role] if step is None else role_roots[role] / step.folder_name, role=role, task=task)
+        if inspection.state != "missing" or dataset_name is None:
             return inspection
         matches = tuple(
             candidate
-            for candidate in scoped_candidates
-            if candidate.task == task
-            and candidate.run_name == run_name
-            and candidate.effective_config_digest == run_digest
-            and candidate.checkpoint_sha256 == best_digest
-            and candidate.dataset_name == dataset_name
-            and candidate.inspection.role == role
+            for candidate in bound
+            if candidate.dataset_name == dataset_name and candidate.inspection.role == role and candidate.evaluation_step == step
         )
         return matches[0].inspection if len(matches) == 1 else inspection
 
-    id_artifact = scoped_for(
-        id_artifact,
-        role="id",
-        dataset_name=_text(data_mapping.get("train_dataset")),
-    )
-    ood_artifacts: dict[str, EvaluationArtifactInspection] = {
-        role: scoped_for(_artifact(common.paths.resolve_ood_analysis_dir(run_dir, role, name), role=role, task=task), role=role, dataset_name=name)
-        for role, name in ood_names.items()
-    }
-    evaluable = status == "completed" and best_digest is not None
-    action_enabled = (
-        evaluable
-        and not metadata_issues
-        and any(artifact.state in {"ready", "scoped_partial"} for artifact in (id_artifact, *ood_artifacts.values()))
-    )
-    return EvaluationRunDiscovery(
-        task=task,
-        run_name=run_name,
-        run_identity_sha256=run_digest,
-        model_label=model_label,
-        model_kind=_text(model_mapping.get("kind")),
-        model_family=model_family,
-        architecture=tuple(sorted((str(key), str(value)) for key, value in parameter_mapping.items())),
-        seed=run.get("seed") if isinstance(run.get("seed"), int) and not isinstance(run.get("seed"), bool) else None,
-        stage=stage,
-        status=status,
-        created_at=_text(summary.get("created_at")),
-        updated_at=_text(summary.get("updated_at")),
-        run_dir=run_dir,
-        dataset_id=_text(data_mapping.get("train_dataset")),
-        evaluation_protocol=_text(objective_mapping.get("id")),
-        evaluation_config_identity=_evaluation_config_identity(task, evaluation_mapping),
-        spatial_stride=data_mapping.get("spatial_stride")
-        if isinstance(data_mapping.get("spatial_stride"), int) and not isinstance(data_mapping.get("spatial_stride"), bool)
-        else None,
-        parent_identity_sha256=None,
-        parent_label=None,
-        identity_format="independent",
-        label=model_label,
-        availability="available" if action_enabled else "unavailable",
-        evaluable=evaluable,
-        action_enabled=action_enabled,
-        checkpoints=EvaluationCheckpointInspection(best, best_digest, latest),
-        id_artifact=id_artifact,
-        ood_dataset_ids=ood_dataset_ids,
-        ood_artifacts=ood_artifacts,
-        evaluation_assignments=assignments,
-        metadata_issues=metadata_issues,
-        config_label=f"{layout['family']}/{layout['config_name']}",
-        pair_label=layout["pair"],
-        a0_run_name=_text(_optional_mapping(training_mapping.get("teacher_handoff")).get("source_run_name")),
-        # Full coverage names every planned held-out role; running it is their explicit release.
-        artifact_command=artifact_loader.artifact_command(run_dir=run_dir, roles=("id", *ood_names)),
-    )
+    def entry(step: artifact_plan.EvaluationStep | None) -> EvaluationRunDiscovery:
+        """Return the catalog entry of the run at one evaluated step."""
+        id_artifact = inspect("id", _text(data_mapping.get("train_dataset")), step)
+        ood_artifacts: dict[str, EvaluationArtifactInspection] = {role: inspect(role, name, step) for role, name in ood_names.items()}
+        validation = inspect("validation", _text(data_mapping.get("train_dataset")), step)
+        action_enabled = (
+            evaluable
+            and not metadata_issues
+            and any(artifact.state in {"ready", "scoped_partial"} for artifact in (id_artifact, *ood_artifacts.values(), validation))
+        )
+        return EvaluationRunDiscovery(
+            task=task,
+            run_name=run_name,
+            run_identity_sha256=run_digest,
+            model_label=model_label,
+            model_kind=_text(model_mapping.get("kind")),
+            model_family=model_family,
+            architecture=tuple(sorted((str(key), str(value)) for key, value in parameter_mapping.items())),
+            seed=run.get("seed") if isinstance(run.get("seed"), int) and not isinstance(run.get("seed"), bool) else None,
+            stage=stage,
+            status=status,
+            created_at=_text(summary.get("created_at")),
+            updated_at=_text(summary.get("updated_at")),
+            run_dir=run_dir,
+            dataset_id=_text(data_mapping.get("train_dataset")),
+            evaluation_protocol=_text(objective_mapping.get("id")),
+            evaluation_config_identity=_evaluation_config_identity(evaluation_mapping),
+            spatial_stride=data_mapping.get("spatial_stride")
+            if isinstance(data_mapping.get("spatial_stride"), int) and not isinstance(data_mapping.get("spatial_stride"), bool)
+            else None,
+            parent_identity_sha256=None,
+            parent_label=None,
+            identity_format="independent",
+            label=model_label,
+            availability="available" if action_enabled else "unavailable",
+            evaluable=evaluable,
+            action_enabled=action_enabled,
+            checkpoints=EvaluationCheckpointInspection(best, best_digest, latest),
+            id_artifact=id_artifact,
+            ood_dataset_ids=ood_dataset_ids,
+            ood_artifacts=ood_artifacts,
+            evaluation_assignments=assignments,
+            metadata_issues=metadata_issues,
+            config_label=f"{layout['family']}/{layout['config_name']}",
+            pair_label=layout["pair"],
+            a0_run_name=_text(_optional_mapping(training_mapping.get("teacher_handoff")).get("source_run_name")),
+            # Full coverage names every planned held-out role at this entry's step; running it is their explicit release.
+            artifact_command=artifact_loader.artifact_command(
+                run_dir=run_dir, roles=("id", *ood_names), time_step_h=None if step is None else step.time_step_h
+            ),
+            evaluation_step=step,
+            validation_artifact=None if validation.state == "missing" else validation,
+        )
+
+    return tuple(entry(step) for step in steps)
 
 
 def _reject_parent_record(message: str) -> None:
@@ -712,14 +783,14 @@ def _parent_records(experiments_root: Path) -> tuple[dict[Path, Mapping[str, Any
 
 
 def _ordered(runs: list[EvaluationRunDiscovery]) -> tuple[EvaluationRunDiscovery, ...]:
-    """Order newest useful records first with stable exact-path ties."""
+    """Order newest useful records first with stable exact-key ties."""
     return tuple(
         sorted(
             runs,
             key=lambda item: (
                 item.availability == "available",
                 item.updated_at or item.created_at or "",
-                str(item.run_dir),
+                item.key,
             ),
             reverse=True,
         )
@@ -747,21 +818,24 @@ def discover_evaluation_runs(experiments_root: Path | str) -> EvaluationRunCatal
         if not (run_dir / common.paths.RUN_SUMMARY_FILENAME).is_file():
             continue
         try:
-            record = _run_from_leaf(run_dir.resolve(), scoped_candidates=scoped_candidates)
-            if record is None:
+            entries = _run_from_leaf(run_dir.resolve(), scoped_candidates=scoped_candidates)
+            if not entries:
                 continue
-            parent = parent_by_child.get(record.run_dir)
-            _require_current_parent(record, parent)
+            parent = parent_by_child.get(entries[0].run_dir)
+            _require_current_parent(entries[0], parent)
             if parent is not None:
-                record = replace(
-                    record,
-                    parent_identity_sha256=str(parent["parent_identity_sha256"]),
-                    parent_label=str(parent["parent_label"]),
-                    identity_format="grouped",
-                    label=str(parent["parent_label"]),
+                entries = tuple(
+                    replace(
+                        record,
+                        parent_identity_sha256=str(parent["parent_identity_sha256"]),
+                        parent_label=str(parent["parent_label"]),
+                        identity_format="grouped",
+                        label=str(parent["parent_label"]),
+                    )
+                    for record in entries
                 )
-            records.append(record)
-            issues.extend(EvaluationDiscoveryIssue(record.run_dir, reason) for reason in record.metadata_issues)
+            records.extend(entries)
+            issues.extend(EvaluationDiscoveryIssue(entries[0].run_dir, reason) for reason in entries[0].metadata_issues)
         except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError, json.JSONDecodeError) as error:
             issues.append(EvaluationDiscoveryIssue(run_dir, f"invalid run candidate: {type(error).__name__}"))
     runs = _ordered(records)
@@ -878,11 +952,14 @@ def stage_work_row(summary: Mapping[str, Any], *, inference_seconds_per_case: fl
     }
 
 
-def distinct_runs(frames: Mapping[str, pd.DataFrame]) -> dict[str, Mapping[str, Any]]:
-    """Return the completed-run summary of each distinct run of the labelled frames (a run is its name and end time), keyed by its first frame."""
+def distinct_runs(frames: Mapping[str, SteadyTable | TransientTable]) -> dict[str, Mapping[str, Any]]:
+    """Return the completed-run summary of each distinct run of the labelled tables (a run is its name and end time), keyed by its first table."""
     runs: dict[tuple[object, object], tuple[str, Mapping[str, Any]]] = {}
     for label, frame in frames.items():
-        summary = frame.attrs[dataframe.COMPLETED_RUN_SUMMARY_ATTR]
+        summary = frame.metadata.completed_run_summary
+        if summary is None:
+            msg = f"Evaluation table {label!r} carries no completed-run summary."
+            raise ValueError(msg)
         runs.setdefault((summary.get("run_name"), summary.get("ended_at")), (label, summary))
     return dict(runs.values())
 

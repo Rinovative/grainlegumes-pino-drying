@@ -19,6 +19,8 @@ Design principles:
   - Case support and fit statistics (RMSE in the display unit, R² with four decimals) stand in a caption under their panel,
     never over its data
   - Percentile clipping changes display scales only, never numerical summaries
+  - The global error metrics take their rows' value axes from the shared rule (``layout.figure_value_axes``) under the view's
+    one mode, every row log under «auto» once one is wide, and their box outliers the shared flier marker that no material uses
 
 This module does NOT:
   - Parse NPZ payloads or reconstruct the authoritative primary aggregate
@@ -56,6 +58,9 @@ if TYPE_CHECKING:
 
     from matplotlib.figure import Figure
 
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
+
 _DEFAULT_CASE_LIMIT = 100
 _DISTRIBUTION_DEFAULT_CASE_LIMIT = 50
 _TARGET_MAGNITUDE_DEFAULT_CASE_LIMIT = 50
@@ -81,7 +86,7 @@ def _case_support_text(label: str, available: int, total: int) -> str:
     return f"{label}: {available} of {total} cases, {total - available} unavailable"
 
 
-def _display_fields(datasets: Mapping[str, pd.DataFrame]) -> tuple[presentation.DisplayField, ...]:
+def _display_fields(datasets: Mapping[str, SteadyTable]) -> tuple[presentation.DisplayField, ...]:
     """Return one shared current display-field order."""
     return presentation.shared_display_fields(tuple(datasets.values()))
 
@@ -134,22 +139,39 @@ def _prefix_field(
     return mapping[field.component_fields[0]]
 
 
-def plot_global_error_metrics(*, datasets: dataset_cuts.DisplayFrames) -> Figure:
-    """Compare current secondary relative L2/H1: per dataset and norm one row of box plot, density and CDF, the models as series."""
-    dataframe.validate_comparison(datasets)
+def plot_global_error_metrics(*, datasets: dataset_cuts.DisplayFrames, value_axis: str = "auto", session: EvaluationSession | None = None) -> Figure:
+    """
+    Compare current secondary relative L2/H1: per dataset and norm one row of box plot, density and CDF, the models as series.
+
+    Each row takes its value axis (box y, density and CDF x) over its models under ``value_axis`` from ``layout.figure_value_axes``,
+    so under «auto» every row is log once one row is wide and under «linear» each row keeps its own limit; a
+    box above a limited axis is an arrow at its edge with its largest value (``layout.mark_beyond``), the density and CDF each
+    count the cases beyond it under the panel, and the figure note names each distinct log reason once.
+    """
+    dataframe.validate_comparison(datasets, session=session)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    title, count_headings = layout.dataset_title_context("Global error metrics", datasets, {key: len(frame) for key, frame in datasets.items()})
+    title, count_headings = layout.dataset_title_context("Global error metrics", datasets, {key: len(frame.rows) for key, frame in datasets.items()})
     metrics = (("Relative L2", "physical_relative_l2"), ("Relative H1", "physical_relative_h1"))
     unit = f"[{field_labels.display_unit('1')}]"
     figure, axes = figure_layout.panel_figure(len(groups) * len(metrics), 3)
     headers: list[str] = []
+    log_notes: list[str] = []
+    rows = [{model: _finite(datasets[key].rows, column) for model, key in models.items()} for models in groups.values() for _name, column in metrics]
+    row_axes = layout.figure_value_axes([{model: [values] for model, values in row.items()} for row in rows], value_axis, boxes=True)
     for block, (dataset, models) in enumerate(groups.items()):
         heading = count_headings[dataset] or dataset
-        for offset, (name, column) in enumerate(metrics):
-            box_axis, density_axis, cdf_axis = axes[block * len(metrics) + offset]
+        for offset, (name, _column) in enumerate(metrics):
+            row = block * len(metrics) + offset
+            box_axis, density_axis, cdf_axis = axes[row]
             headers.append(f"{heading} · {name}")
-            populations = {model: _finite(datasets[key], column) for model, key in models.items()}
-            boxes = box_axis.boxplot(list(populations.values()), patch_artist=True, showfliers=True, medianprops={"color": "black", "linewidth": 2})
+            populations, shown = rows[row], row_axes[row]
+            boxes = box_axis.boxplot(
+                list(populations.values()),
+                patch_artist=True,
+                showfliers=True,
+                medianprops={"color": "black", "linewidth": 2},
+                flierprops=dict(layout.FLIER_PROPS),
+            )
             for patch, key in zip(boxes["boxes"], models.values(), strict=True):
                 patch.set_facecolor(styles[key].color)
                 patch.set_hatch(styles[key].hatch)
@@ -175,17 +197,31 @@ def plot_global_error_metrics(*, datasets: dataset_cuts.DisplayFrames) -> Figure
             cdf_axis.set_ylabel("Fraction of cases")
             # Every model names, per norm, the cases it shows and the unavailable ones; one without any is drawn nowhere.
             support = [
-                _case_support_text(model if len(models) > 1 else name, values.size, len(datasets[key]))
+                _case_support_text(model if len(models) > 1 else name, values.size, len(datasets[key].rows))
                 for (model, key), values in zip(models.items(), populations.values(), strict=True)
             ]
-            layout.add_caption(cdf_axis, support)
-            if all(np.all(values > 0.0) for values in populations.values()):
-                figure_layout.set_log_scale(box_axis, "y")
-                figure_layout.set_log_scale(density_axis, "x")
-                figure_layout.set_log_scale(cdf_axis, "x")
+            layout.apply_value_axis(box_axis, shown)
+            for axis in (density_axis, cdf_axis):
+                layout.apply_value_axis(axis, shown, sides=("x",))
+            hidden: list[str] = []
+            if (limit := shown.limit) is not None:  # an arrow per box above the limited axis; the density and CDF count the cases beyond
+                above = [int(np.count_nonzero(values > limit)) for values in populations.values()]
+                layout.mark_beyond(
+                    box_axis,
+                    [
+                        layout.Beyond("box", float(position), None, map_layout.significant(float(values.max())), count)
+                        for position, (values, count) in enumerate(zip(populations.values(), above, strict=True), start=1)
+                        if count
+                    ],
+                )
+                hidden = [f"{sum(above)} case{'s' if sum(above) != 1 else ''} beyond the axis, not shown"]
+                layout.add_caption(density_axis, hidden)
+            layout.add_caption(cdf_axis, [*support, *hidden])
+            if shown.note is not None and shown.note not in log_notes:
+                log_notes.append(shown.note)
     figure_layout.set_row_headers(figure, axes, headers)
     layout.add_series_legend(figure, axes, datasets, groups, styles)
-    figure_layout.set_figure_title(figure, axes, title, note=layout.series_note(styles, _UNAVAILABLE_CASE_NOTE))
+    figure_layout.set_figure_title(figure, axes, title, note=layout.series_note(styles, _UNAVAILABLE_CASE_NOTE, *log_notes))
     return figure
 
 
@@ -193,15 +229,16 @@ def plot_predictive_error_distributions(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DISTRIBUTION_DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot transparent casewise and local predictive-error distributions: a column per dataset, a row for the casewise norm and one per field."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _display_fields(datasets)
     if isinstance(max_cases, bool) or not isinstance(max_cases, int) or max_cases <= 0:
         msg = "max_cases must be a positive integer."
         raise ValueError(msg)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {key: active_session.prefix_summary(frame, max_cases) for key, frame in datasets.items()}
     title, count_headings = layout.dataset_title_context(
         "Predictive error distributions (lower is better)", datasets, layout.effective_case_counts(datasets, max_cases=max_cases)
@@ -216,8 +253,8 @@ def plot_predictive_error_distributions(
             if not summary.used_count:
                 layout.mark_empty_prefix(*axes[:, column], case_count=summary.case_count, model=model)
                 continue
-            count = min(max_cases, len(datasets[key]))
-            relative_l2 = _finite(datasets[key], "physical_relative_l2", limit=count)
+            count = min(max_cases, len(datasets[key].rows))
+            relative_l2 = _finite(datasets[key].rows, "physical_relative_l2", limit=count)
             if np.any(relative_l2 <= 0.0):
                 zero_relative_l2.add(column)
             if relative_l2.size:
@@ -260,12 +297,13 @@ def plot_mean_field_bias(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DISTRIBUTION_DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render a row per field and a column per dataset of reference versus prediction case means, the models as series with their RMSE and R2."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _display_fields(datasets)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {key: active_session.full_summary(frame, max_cases) for key, frame in datasets.items()}
     title, count_headings = layout.dataset_title_context(
         "Reference vs prediction mean", datasets, {key: summary.sample_count for key, summary in summaries.items()}
@@ -293,7 +331,7 @@ def plot_mean_field_bias(
                 denominator = float(np.sum((reference - np.mean(reference)) ** 2))
                 r2 = 1.0 - float(np.sum((prediction - reference) ** 2)) / denominator if denominator > 0.0 else float("nan")
                 axis.scatter(reference, prediction, s=18, alpha=0.45, color=styles[key].color, marker=styles[key].marker or "o")
-                fit = f"{field.metric_label('RMSE')} = {layout.significant(rmse)} {unit}, R² = {r2:.4f}"
+                fit = f"{field.metric_label('RMSE')} = {map_layout.significant(rmse)} {unit}, R² = {r2:.4f}"
                 fits.append(f"{model}: {fit}" if len(models) > 1 else fit)
             axis.set_xlabel(f"Reference mean [{field_labels.display_unit(field.unit, field=field.key)}]")
             axis.locator_params(nbins=_PARITY_TICKS)
@@ -309,7 +347,7 @@ def plot_mean_field_bias(
     return figure
 
 
-def _normalized_scale(datasets: Mapping[str, pd.DataFrame], field: presentation.DisplayField) -> error_diagnostics.ReferenceScale | str:
+def _normalized_scale(datasets: Mapping[str, SteadyTable], field: presentation.DisplayField) -> error_diagnostics.ReferenceScale | str:
     """Return the one train-only reference scale that every dataset shares for ``field``, else the reason there is none."""
     scales = [
         error_diagnostics.steady_reference_scale(dataframe.require_complete_provenance(frame), field=field.key, unit=field.unit)
@@ -324,7 +362,7 @@ def _normalized_scale(datasets: Mapping[str, pd.DataFrame], field: presentation.
         return str(error)
 
 
-def dataset_scale_groups(datasets: Mapping[str, pd.DataFrame]) -> list[list[str]]:
+def dataset_scale_groups(datasets: Mapping[str, SteadyTable]) -> list[list[str]]:
     """Return the keys of ``datasets`` grouped by dataset: the runs that share one colour scale per field; a bare mapping has a group per key."""
     if not isinstance(datasets, dataset_cuts.DisplayFrames):
         return [[key] for key in datasets]
@@ -363,7 +401,7 @@ def error_bar_exponents(bars: Sequence[tuple[str, field_maps.FieldMapDefinition 
 
 def _map_figure(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int,
     attribute: str,
     metric_label: str,
@@ -373,6 +411,7 @@ def _map_figure(
     normalized: bool = False,
     mean_line: bool = True,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None,
 ) -> Figure:
     """
     Render one spatial statistic family: a row per display field, a column per dataset, one colour bar per map.
@@ -384,15 +423,15 @@ def _map_figure(
     train-only reference scale the datasets share; a ``relative_percent`` one names the cases below the field's reference floor. With
     ``mean_line`` (the error maps, not the standard deviation) one line above each map gives its mean |e|, or "n/a" without a map.
     """
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _display_fields(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {id(frame): active_session.full_summary(frame, max_cases).require_spatial() for frame in datasets.values()}
     figure_title, count_headings = layout.aggregate_title_context(
         title + layout.dataset_suffix(datasets),
         {label: summaries[id(frame)].sample_count for label, frame in datasets.items()},
         models=datasets.title_labels.values() if isinstance(datasets, dataset_cuts.DisplayFrames) else (),
-        eligible={label: len(frame) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
+        eligible={label: len(frame.rows) for label, frame in datasets.items()},  # a bounded prefix reads «first n of N cases»
     )
     extents = {summary.grid.extent for summary in summaries.values()}
     if len(extents) != 1:
@@ -492,10 +531,11 @@ def _map_figure(
 
 def plot_mean_error_maps(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int = _DEFAULT_CASE_LIMIT,
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot one selected mean-error representation in the fixed layout; the signed one is the mean of prediction minus reference."""
     if error_mode == error_diagnostics.SIGNED_ERROR:
@@ -507,6 +547,7 @@ def plot_mean_error_maps(
             title="Mean signed error maps",
             signed=True,
             display_spatial_stride=display_spatial_stride,
+            session=session,
         )
     if error_mode == error_diagnostics.NORMALIZED_ABSOLUTE_ERROR:
         return _map_figure(
@@ -517,6 +558,7 @@ def plot_mean_error_maps(
             title="Mean normalized absolute error maps",
             normalized=True,
             display_spatial_stride=display_spatial_stride,
+            session=session,
         )
     if error_mode == "MAE":
         return _map_figure(
@@ -526,6 +568,7 @@ def plot_mean_error_maps(
             metric_label="MAE",
             title="Mean absolute error maps",
             display_spatial_stride=display_spatial_stride,
+            session=session,
         )
     if error_mode == "Relative [%]":
         return _map_figure(
@@ -536,6 +579,7 @@ def plot_mean_error_maps(
             title="Mean relative error maps",
             relative_percent=True,
             display_spatial_stride=display_spatial_stride,
+            session=session,
         )
     msg = f"error_mode must be one of {error_diagnostics.STEADY_ERROR_MODES}."
     raise ValueError(msg)
@@ -543,9 +587,10 @@ def plot_mean_error_maps(
 
 def plot_std_error_maps(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     max_cases: int = _DEFAULT_CASE_LIMIT,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot current signed-error standard deviation in the fixed layout."""
     return _map_figure(
@@ -556,6 +601,7 @@ def plot_std_error_maps(
         title="Error standard-deviation maps",
         mean_line=False,
         display_spatial_stride=display_spatial_stride,
+        session=session,
     )
 
 
@@ -563,12 +609,13 @@ def plot_error_vs_target_magnitude(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _TARGET_MAGNITUDE_DEFAULT_CASE_LIMIT,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render a row per field and a column per dataset of median error against reference magnitude, the models as series."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _display_fields(datasets)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {key: active_session.prefix_summary(frame, max_cases) for key, frame in datasets.items()}
     figure_title, count_headings = layout.dataset_title_context(
         "Error vs reference magnitude", datasets, {key: summary.case_count for key, summary in summaries.items()}
@@ -612,9 +659,10 @@ def plot_boundary_error_decomposition(
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = _DEFAULT_CASE_LIMIT,
     channels: Sequence[str] = ("p", "u", "v", "U"),
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render channel-checkbox left/right boundary ratios, a panel per dataset with the models as bar clusters shaded by distance band."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _display_fields(datasets)
     by_label = {field.label: field for field in fields}
     magnitude = next((field for field in fields if field.key == "velocity_magnitude"), None)
@@ -625,7 +673,7 @@ def plot_boundary_error_decomposition(
         msg = f"Select at least one channel from {tuple(by_label)}."  # noqa: S608
         raise ValueError(msg)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
-    with sessions.scoped_session(datasets) as active_session:
+    with sessions.scoped_session(datasets, session=session) as active_session:
         summaries = {key: active_session.prefix_summary(frame, max_cases) for key, frame in datasets.items()}
     figure_title, count_headings = layout.dataset_title_context(
         "Left/right boundary error ratio vs x-distance (interior reference: >40 %)",

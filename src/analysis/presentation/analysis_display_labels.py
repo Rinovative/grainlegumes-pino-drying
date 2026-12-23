@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from src.analysis import generation_inputs
 
@@ -48,6 +48,7 @@ _EVALUATION_ROLE_LABELS = {
     "ood": "OOD",
     "material_ood": "Material OOD",
     "parameter_ood": "Parameter OOD",
+    "validation": "Validation",
 }
 _EVALUATION_PROTOCOL_LABELS = {
     "normalized_drying_group_macro_rmse": "Drying group macro RMSE",
@@ -79,6 +80,7 @@ _DIMENSIONLESS_PREFIXES = ("normalized_", "physical_relative_")  # table keys of
 _ACRONYMS = frozenset({"comsol", "cuda", "cpu", "fno", "h1", "id", "l2", "mae", "mse", "ood", "rmse", "rno"})
 _TOKEN_SPELLINGS = {"adamw": "AdamW"}  # tokens whose name is neither lower case nor an acronym
 _CASE_ID = re.compile(r"case_(\d+)")
+POINT_LIST_REGIME: Final = "point_list"  # the label of a point-list Source's cases, which carry no Sobol design regime
 
 
 @dataclass(frozen=True, slots=True)

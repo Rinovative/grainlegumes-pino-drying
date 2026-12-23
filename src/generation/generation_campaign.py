@@ -11,6 +11,9 @@ Responsibilities:
     conversion found a negative water state, once its step ended
   - Record each attempt's typed runtime or conversion reason (a negative water state with its numbers); write the derived
     ``cases.csv`` view when the campaign settles complete
+  - Decide every point of a point-list run whose solve or validation ended terminally; settle the run ``blocked`` without
+    replacements once all its points are decided with a failure and its node jobs ended, and name its reason code and
+    failed points in the status
   - Validate terminal case evidence and publish exact campaign inventories
 
 Design principles:
@@ -30,19 +33,22 @@ Notes:
     - `resume_campaign` re-enters that feeder; `run_campaign_case_job` is the per-step case worker boundary.
     - `campaign_status` reconstructs current campaign, scheduler, batch, and case state for inspection; each case carries
       the physical start and horizon of its batch's persisted resolved configuration, its exact ``parent_failed_case_id``
-      and its typed failure reason.
+      and its typed failure reason; ``blocked_drain_job_ids`` names the node jobs a blocked campaign still drains.
   Feed cycle order:
     - Plan replacements for the failed slots of every batch its minimum success rate does not stop; a decision recorded
       meanwhile that closes a batch's deficit or stops it ends planning for that batch only. One later read of the
       candidates decides the stop set, the effective admission cap (a recorded null cap follows each batch's current
       rate) and blocking. When a stopped batch stays below its count, or the cap holds back a needed candidate after a
-      recorded failure, and every admitted candidate is decided, end ``blocked`` after the scheduler read, draining every
-      open node job as a completion does.
+      recorded failure, and every admitted candidate is decided, drain every open node job after the scheduler read and
+      keep the state until the scheduler shows them ended (a queue row outlasts the worker's exit record), then end
+      ``blocked``. An authored point list plans no replacement and has no rate stop: once every point is decided and
+      one failed, it settles ``blocked`` the same way and its status names ``point_list_point_failed``.
     - Resolve an interrupted node-job submission, read the scheduler, then observe ended node jobs and finish pending leases.
     - Finish interrupted drains and interrupted dispatches before any new work.
     - Reconcile every case, decide each validly published case whose step ended undecided, and check completion by candidate decisions.
     - Decide each runtime-stopped solve or negative water state whose latest dispatch has terminal step accounting and no active dispatch; a feed
-      that records one returns at once, so the next feed plans its replacement before any idle node job is drained.
+      that records one returns at once, so the next feed plans its replacement before any idle node job is drained. A failed
+      decision of the same candidate that a manual ``fail-case`` writes meanwhile counts as recorded and stays as written.
     - On completion seal the selected pool, write ``cases.csv`` atomically, and drain every node job.
     - Dispatch cases into node jobs with free ticket capacity, and submit a node job on a free seat when none has.
     - Drain a node job with a stop ticket once nothing more is dispatchable or the campaign is settled.
@@ -1654,6 +1660,7 @@ def _empty_successful_status_summary() -> dict[str, Any]:
         "simulated_end_time_unit": None,
         "final_bulk_moisture_wb": None,
         "target_moisture_wb": None,
+        "case_qa": None,
     }
 
 
@@ -1744,12 +1751,21 @@ def _successful_status_summary(
             # payload fails closed like a missing one, so admission and the cases view agree on every success.
             message = f"Successful transient case lacks readable canonical final bulk-moisture evidence: {canonical_case_path}"
             raise RuntimeError(message) from error
+    # The QA record passes the admission's validator again, so a defective one fails closed like the bulk moisture above
+    # instead of showing as missing values; the recorded COMSOL wall time stays presentation only.
+    try:
+        qa_record = storage_service.admit_status_case_qa(status, profile=batch.profile.id)
+    except ValueError as error:
+        message = f"Successful case {task.case_id} lacks a valid per-case QA record: {status_path}"
+        raise RuntimeError(message) from error
+    case_qa = {**({} if qa_record is None else qa_record["values"]), "runtime_s": _optional_presentation_float(status.get("runtime_s"))}
     return {
         "quality_flag_count": count,
         "simulated_end_time": (simulated_end_value if simulated_end_available else None),
         "simulated_end_time_unit": (simulated_end_unit if simulated_end_available else None),
         "final_bulk_moisture_wb": final_bulk_moisture_wb,
         "target_moisture_wb": target_moisture_wb,
+        "case_qa": case_qa,
     }
 
 
@@ -2445,6 +2461,7 @@ def _task_state(  # noqa: C901, PLR0912, PLR0915 -- centralized case evidence re
         "simulated_end_time_unit": None,
         "final_bulk_moisture_wb": None,
         "target_moisture_wb": None,
+        "case_qa": None,
     }
     canonical_raw_case: str | None = None
     license_retry_eligible = False
@@ -3152,6 +3169,8 @@ def _prepare_replacement_inputs(
     from src.generation import generation_campaign_lifecycle as lifecycle_service  # noqa: PLC0415 -- canonical feeder boundary
     from src.generation.cases import generation_cases_selection as selection_service  # noqa: PLC0415 -- replacement deficit owner
 
+    if campaign.point_list is not None:
+        return None  # A finite point list has no replacement to prepare.
     stopped = frozenset(
         str(item["batch_id"])
         for item in lifecycle_service.replacement_policy(campaign.profile.id, campaign.source_name, storage_root=storage_root)
@@ -3231,6 +3250,18 @@ def _candidate_key(campaign: config_service.CampaignConfig, reservation: Mapping
     return lifecycle_service.execution_batch(campaign, reservation).batch_id, int(str(reservation["case_id"]).removeprefix("case_"))
 
 
+def _point_list_decided(campaign: config_service.CampaignConfig, candidate_records: Sequence[Mapping[str, Any]]) -> bool:
+    """Return whether the campaign is a point list and every one of its frozen points holds a recorded decision."""
+    if campaign.point_list is None:
+        return False
+    decided = {
+        (row["reservation"]["material_family"], int(str(row["reservation"]["case_id"]).removeprefix("case_")))
+        for row in candidate_records
+        if row["decision"] is not None
+    }
+    return all((row["material_family"], row["case_index"]) in decided for row in campaign.point_list["assignment"])
+
+
 def _held_by_admission_cap(
     manifest: Mapping[str, Any],
     campaign: config_service.CampaignConfig,
@@ -3258,16 +3289,17 @@ def _campaign_blocked(
 
     A stopped batch admits no fresh candidate of its own, and no batch does once ``cap`` fresh candidates are admitted,
     so such never admitted candidates stay undecided without blocking; every admitted candidate, of any batch, must be
-    decided first. The cap blocks only after a recorded failure: a failure-free capped subset settles ``staged``.
+    decided first. The cap blocks only after a recorded failure: a failure-free capped subset settles ``staged``. A
+    point list, whose cap admits every point, blocks once every point is decided and one of them failed
+    (``point_list_point_failed``).
     """
     admitted = _fresh_admission_case_keys(manifest)
     capped = len(admitted) >= cap
     for row in (row for row in candidate_records if row["decision"] is None):
         if (row["reservation"]["batch_id"] not in stopped and not capped) or _candidate_key(campaign, row["reservation"]) in admitted:
             return False
-    if any(row["decision"] is not None and row["decision"]["outcome"] == "failed" for row in candidate_records) and _held_by_admission_cap(
-        manifest, campaign, candidate_records, stopped, cap
-    ):
+    failed = any(row["decision"] is not None and row["decision"]["outcome"] == "failed" for row in candidate_records)
+    if failed and (_point_list_decided(campaign, candidate_records) or _held_by_admission_cap(manifest, campaign, candidate_records, stopped, cap)):
         return True
     return any(
         sum(
@@ -3278,6 +3310,29 @@ def _campaign_blocked(
         for batch in campaign.batches
         if batch.batch_id in stopped
     )
+
+
+def _unended_node_job_ids(manifest: Mapping[str, Any], scheduler: Mapping[str, Any], *, storage_root: Path | str | None) -> list[str]:
+    """Return the ids of the submitted node jobs that the scheduler does not show ended, in submission order.
+
+    A live queue row keeps a job here even after its worker's exit record: the worker writes it before the batch shell
+    validates the source, so only the queue shows that the job ended. Dispatch keeps reading the worker's end.
+    """
+    open_ids = {str(job["job_id"]) for job in _open_node_jobs(manifest, scheduler, storage_root=storage_root)}
+    return [job_id for job_id in manifest["slurm_job_ids"] if job_id in open_ids or job_id in scheduler["allocations"]["active"]]
+
+
+def _settle_blocked(manifest: dict[str, Any], scheduler: Mapping[str, Any], *, storage_root: Path | str | None) -> dict[str, Any]:
+    """Drain the node jobs of a blocked campaign and settle it ``blocked`` once the scheduler shows them ended; return the run record.
+
+    Until then the run keeps its state, so its record never reads ``blocked`` while a node job can still write, the driver
+    keeps polling within its settle bound, and a point list names ``point_list_point_failed`` only for a run without allocations.
+    """
+    if not _unended_node_job_ids(manifest, scheduler, storage_root=storage_root):
+        return _settle_campaign(manifest, "blocked", scheduler, storage_root=storage_root)
+    open_jobs = _open_node_jobs(manifest, scheduler, storage_root=storage_root)
+    _drain_idle_node_jobs(manifest, open_jobs, {str(job["token"]): 0 for job in open_jobs}, settled=True, storage_root=storage_root)
+    return manifest
 
 
 def _reconcile_success_decisions(
@@ -3347,9 +3402,15 @@ def _reconcile_runtime_failure_decisions(
     """Record the failed decision of every undecided candidate whose failure is decided automatically; return whether any was recorded.
 
     Only a non-retryable attempt whose class and reason are in ``AUTOMATIC_FAILURE_REASONS`` qualifies (a solver attempt
-    the runtime stopped itself, or a validation attempt whose conversion found a negative water state), and only when
+    the runtime stopped itself, or a validation attempt whose conversion found a negative water state, an early end, a
+    final wet fraction outside its physical range or a final status that contradicts its stored series), and only when
     it belongs to the case's latest started dispatch, that dispatch has terminal step accounting, and no dispatch of the
-    case is active. Anything else, an unclassified solver failure included, waits for an explicit decision.
+    case is active. Anything else, an unclassified solver failure included, waits for an explicit decision. A point of
+    a point list, which no replacement or explicit retry follows, qualifies with every non-retryable solver or
+    validation attempt (a missing required export, an unclassified solver failure) under the same dispatch checks. A
+    failed decision of the same candidate that a manual ``fail-case`` writes meanwhile counts as recorded and stays
+    unchanged; only the publication conflict at the candidate's decision path yields to it, every other ``FileExistsError``
+    propagates.
     """
     from src.generation import generation_campaign_lifecycle as lifecycle_service  # noqa: PLC0415 -- terminal decision owner
 
@@ -3358,10 +3419,11 @@ def _reconcile_runtime_failure_decisions(
     recorded = False
     for row in candidate_records:
         attempt = row["attempts"][-1] if row["attempts"] else None
+        # A point's eligible attempt class is checked by _failure_decision_blocker below, as for an explicit decision.
         if (
             row["decision"] is not None
             or attempt is None
-            or (attempt["class"], attempt["reason_code"]) not in lifecycle_service.AUTOMATIC_FAILURE_REASONS
+            or (campaign.point_list is None and (attempt["class"], attempt["reason_code"]) not in lifecycle_service.AUTOMATIC_FAILURE_REASONS)
         ):
             continue
         dispatches = _case_dispatches(manifest, lifecycle_service.execution_batch(campaign, row["reservation"]), str(row["reservation"]["case_id"]))
@@ -3369,9 +3431,32 @@ def _reconcile_runtime_failure_decisions(
         if not dispatches or _record_dispatch_key(dispatches[-1]) != key or key not in scheduler["accounted"]:
             continue
         if _failure_decision_blocker(manifest, campaign, row, scheduler) is None:
-            _record_failure_decision(
+            arguments = _failure_decision_arguments(
                 manifest, campaign, row, reason_code=str(attempt["reason_code"]), detail=str(attempt["detail"]), storage_root=storage_root
             )
+            try:
+                lifecycle_service.decide_candidate(**arguments)
+            except lifecycle_service.ImmutableRecordConflictError as conflict:
+                # A manual fail-case runs outside the feeder lock: its failed decision of this candidate, published between this
+                # feed's read and its own write at the same path, wins unchanged. Any other conflict, or one whose re-read fails, stays fatal.
+                if conflict.path != common.paths.resolve_generation_case_decision_path(row["case_directory"]):
+                    raise
+                try:
+                    current = [
+                        item["decision"]
+                        for item in lifecycle_service.candidate_records(campaign.profile.id, campaign.source_name, storage_root=storage_root)
+                        if item["reservation"] == row["reservation"]
+                    ]
+                except Exception as error:
+                    raise conflict from error
+                decision = current[0] if len(current) == 1 and isinstance(current[0], dict) else {}
+                if not (
+                    decision.get("schema_kind") == "generation_candidate_decision"
+                    and decision.get("terminal") is True
+                    and decision.get("case_id") == row["reservation"]["case_id"]
+                    and decision.get("outcome") == "failed"
+                ):
+                    raise
             recorded = True
     return recorded
 
@@ -3446,8 +3531,8 @@ def feed_campaign(
                 record for record in manifest["submissions"] if record["status"] == "not_started" and int(record["submission_index"]) not in known
             )
         if blocked:
-            # Every admitted candidate is decided and a stopped batch or the cap keeps a count unreached: drain the node jobs as a completion does.
-            return _settle_campaign(manifest, "blocked", scheduler, storage_root=storage_root)
+            # Every admitted candidate is decided and a stopped batch or the cap keeps a count unreached: drain the node jobs, then settle.
+            return _settle_blocked(manifest, scheduler, storage_root=storage_root)
         submission_index = _submission_index(manifest)
         task_views, pending_jobs, running_jobs = _reconciled(
             manifest,
@@ -4016,11 +4101,13 @@ def submit_campaign(
         raise ValueError(message)
     from src.generation import generation_campaign_lifecycle as lifecycle_service  # noqa: PLC0415 -- campaign creation boundary
 
-    lifecycle_service.create_campaign(campaign, storage_root=storage_root)
     if max_admission_cases is not None:
-        if isinstance(max_admission_cases, bool) or max_admission_cases < 1:
+        if not isinstance(max_admission_cases, int) or isinstance(max_admission_cases, bool) or max_admission_cases < 1:
             msg = "max_admission_cases override must be a positive integer."
             raise ValueError(msg)
+        config_service.require_point_list_admission(campaign.point_list, plan_rate=None, explicit_cap=max_admission_cases)
+    lifecycle_service.create_campaign(campaign, storage_root=storage_root)
+    if max_admission_cases is not None:
         execution = copy.deepcopy(campaign.execution_values)
         execution["submission"]["max_admission_cases"] = max_admission_cases
         campaign = replace(campaign, execution_values=execution)
@@ -4205,7 +4292,9 @@ def declare_candidate_failure(
     blocker = _failure_decision_blocker(manifest, campaign, record, _dispatch_evidence(manifest, scheduler, storage_root=storage_root))
     if blocker is not None:
         raise RuntimeError(blocker)
-    return _record_failure_decision(manifest, campaign, record, reason_code=reason_code, detail=detail, storage_root=storage_root)
+    return lifecycle_service.decide_candidate(
+        **_failure_decision_arguments(manifest, campaign, record, reason_code=reason_code, detail=detail, storage_root=storage_root)
+    )
 
 
 def _case_dispatches(manifest: Mapping[str, Any], batch: config_service.GenerationConfig, case_id: str) -> list[Mapping[str, Any]]:
@@ -4233,7 +4322,7 @@ def _failure_decision_blocker(
     return None
 
 
-def _record_failure_decision(
+def _failure_decision_arguments(
     manifest: Mapping[str, Any],
     campaign: config_service.CampaignConfig,
     record: Mapping[str, Any],
@@ -4241,8 +4330,12 @@ def _record_failure_decision(
     reason_code: str,
     detail: str,
     storage_root: Path | str | None,
-) -> Path:
-    """Commit the failed terminal decision of one admitted candidate with its input, attempt, and provenance evidence."""
+) -> dict[str, Any]:
+    """Admit one candidate's inputs and return the ``decide_candidate`` arguments of its failed terminal decision.
+
+    The arguments carry its input, attempt, and provenance evidence. The decision is not written here: invalid or
+    conflicting input evidence raises before that write, so a caller can tell it from a conflicting decision.
+    """
     from src.generation import generation_campaign_lifecycle as lifecycle_service  # noqa: PLC0415 -- terminal decision owner
 
     material, case_id = str(record["reservation"]["material_family"]), str(record["reservation"]["case_id"])
@@ -4271,21 +4364,21 @@ def _record_failure_decision(
         }
         for number in range(1, len(attempts) + 1)
     ]
-    return lifecycle_service.decide_candidate(
-        campaign.profile.id,
-        campaign.source_name,
-        material,
-        case_id,
-        outcome="failed",
-        stage=str(attempts[-1]["stage"]),
-        failure_class=str(attempts[-1]["class"]),
-        reason_code=reason_code,
-        detail=detail,
-        case_input_id=reference.case_input_id,
-        simulation_case_id=reference.simulation_case_id,
-        case_hdf5_relative=None,
-        case_hdf5_sha256=None,
-        evidence={
+    return {
+        "task": campaign.profile.id,
+        "campaign_name": campaign.source_name,
+        "material": material,
+        "case_id": case_id,
+        "outcome": "failed",
+        "stage": str(attempts[-1]["stage"]),
+        "failure_class": str(attempts[-1]["class"]),
+        "reason_code": reason_code,
+        "detail": detail,
+        "case_input_id": reference.case_input_id,
+        "simulation_case_id": reference.simulation_case_id,
+        "case_hdf5_relative": None,
+        "case_hdf5_sha256": None,
+        "evidence": {
             "input_manifest_relative": input_manifest.relative_to(storage).as_posix(),
             "parameters": payload.get("sampled_values"),
             "fields": payload.get("spatial_diagnostics"),
@@ -4298,8 +4391,8 @@ def _record_failure_decision(
             },
             "resources": attempts[-1].get("evidence"),
         },
-        storage_root=storage_root,
-    )
+        "storage_root": storage_root,
+    }
 
 
 def amend_minimum_success_rate(
@@ -4669,6 +4762,29 @@ def _admission_cap_stop(
     )
 
 
+def _point_list_stop(manifest: Mapping[str, Any], campaign: config_service.CampaignConfig, records: Sequence[Mapping[str, Any]]) -> str | None:
+    """Name the reason code and every failed point of a blocked point-list run whose every point is decided; ``None`` otherwise."""
+    from src.generation import generation_campaign_lifecycle as lifecycle_service  # noqa: PLC0415 -- blocked-reason owner
+
+    if campaign.point_list is None or manifest["state"] != "blocked" or not _point_list_decided(campaign, records):
+        return None
+    positions = {(row["material_family"], row["case_index"]): row["list_position"] for row in campaign.point_list["assignment"]}
+    failed = [
+        f"{row['reservation']['material_family']} {row['reservation']['case_id']} (point "
+        f"{positions[(row['reservation']['material_family'], int(str(row['reservation']['case_id']).removeprefix('case_')))]}, "
+        f"{row['decision']['reason_code']})"
+        for row in records
+        if row["decision"] is not None and row["decision"]["outcome"] == "failed"
+    ]
+    if not failed:
+        return None
+    return (
+        f"{lifecycle_service.POINT_LIST_FAILURE_REASON}: the finite point list admits no replacement, and {len(failed)} point(s) keep "
+        f"their recorded failure: {'; '.join(failed)}. Successful case publications stay; "
+        "author a changed point list (a new Source) to rerun a point."
+    )
+
+
 def campaign_status(
     run_id: str,
     *,
@@ -4724,6 +4840,9 @@ def campaign_status(
     policy = lifecycle_service.replacement_policy(campaign.profile.id, campaign.source_name, storage_root=storage_root, records=records)
     binding = _execution_binding(manifest)
     cap = _admission_cap(binding["submission_config"], campaign, policy)
+    stopped = frozenset(str(item["batch_id"]) for item in policy if item["stopped"])
+    # A campaign that its decisions block drains its node jobs before the feeder settles it ``blocked``; the driver bounds that wait.
+    blocked = manifest["state"] not in _CANCEL_STATES and _campaign_blocked(manifest, campaign, records, stopped, cap=cap)
     return {
         "campaign_run_id": run_id,
         "campaign_state": manifest["state"],
@@ -4741,6 +4860,7 @@ def campaign_status(
         "replacement_policy": policy,
         "success_rate_stop": _success_rate_stop(run_id, originals, policy, by_batch),
         "admission_cap_stop": _admission_cap_stop(manifest, campaign, records, policy, cap),
+        "point_list_stop": _point_list_stop(manifest, campaign, records),
         "cases": [
             {
                 **_public_task_view(view, None),
@@ -4754,6 +4874,7 @@ def campaign_status(
         "slurm_job_ids": list(manifest["slurm_job_ids"]),
         "node_jobs": node_jobs,
         "open_node_jobs": sum(job["open"] for job in node_jobs),
+        "blocked_drain_job_ids": _unended_node_job_ids(manifest, scheduler, storage_root=storage_root) if blocked else [],
         "node_job_intent": manifest["node_job_intent"],
         "submission_unknown": manifest["submission_intent"] is not None
         or manifest["node_job_intent"] is not None

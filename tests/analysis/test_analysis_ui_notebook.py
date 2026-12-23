@@ -13,6 +13,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import io
 from typing import TYPE_CHECKING, Any
 
 import ipywidgets as widgets
@@ -20,6 +21,7 @@ import matplotlib.pyplot as plt
 import pytest
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
+from PIL import Image as PilImage
 
 from src.analysis.ui import analysis_ui_controls as controls
 from src.analysis.ui import analysis_ui_notebook as notebook_ui
@@ -59,29 +61,23 @@ def _open_panel(state: dict[str, Any]) -> notebook_ui.LazyPanel:
     return lazy
 
 
-def _png_size(image: widgets.Widget) -> tuple[int, int]:
-    """Return the pixel width and height of a PNG image widget."""
-    assert isinstance(image, widgets.Image)
-    assert image.format == "png"
-    value = bytes(image.value)
-    assert value[:8] == b"\x89PNG\r\n\x1a\n"
-    return int.from_bytes(value[16:20], "big"), int.from_bytes(value[20:24], "big")
-
-
 def test_rendered_figure_becomes_a_png_image_of_its_own_pixel_size() -> None:
-    """A figure is shown as one PNG at its own dpi, not at the savefig dpi, and keeps that size in the slot."""
+    """A figure is shown as one PNG at its own dpi, not at the savefig dpi."""
     figure = Figure(figsize=(4.0, 3.0), dpi=50)
     axes = figure.add_axes((0.0, 0.0, 1.0, 1.0))
     axes.set_axis_off()
     axes.add_patch(Rectangle((0.0, 0.0), 1.0, 1.0, transform=axes.transAxes))
     slot = panel_ui.PlotSlot()
-    with plt.rc_context({"savefig.dpi": 300}):
+    with plt.rc_context({"savefig.dpi": 300, "savefig.pad_inches": 0.0}):  # no padding: the tight box is the figure itself
         slot.show((figure,))
     (image,) = slot.widget.children
-    pad = round(2 * plt.rcParams["savefig.pad_inches"] * figure.dpi)
-    assert _png_size(image) == (200 + pad, 150 + pad)
-    assert image.layout.width is None
-    assert image.layout.max_width is None
+    assert isinstance(image, widgets.Image)
+    assert image.format == "png"
+    with PilImage.open(io.BytesIO(bytes(image.value))) as decoded:
+        assert decoded.format == "PNG"
+        decoded.load()  # the pixels decode, not only the header
+        size = decoded.size
+    assert size == tuple(round(inches * figure.dpi) for inches in figure.get_size_inches())  # 200 x 150 at 50 dpi, not 1200 x 900 at 300
 
 
 def test_panel_exports_without_directory_field() -> None:
@@ -193,7 +189,8 @@ def test_write_export_uses_suffix_and_removes_file_of_failed_writer(project_root
         raise OSError(message)
 
     notebook_ui.write_export(status, stem="bad", suffix=".gif", write=failing)
-    assert "OSError: encoder failed" in status.text
+    assert status.level == "error"
+    assert status.text.endswith("OSError: encoder failed")  # the failure's type and message, whatever precedes them
     assert [path.name for path in folder.iterdir()] == [written.name]
 
 
@@ -211,7 +208,8 @@ def test_write_export_open_failure_leaves_existing_file_untouched(project_root: 
     monkeypatch.setattr("pathlib.Path.open", refuse_open)
     called: list[object] = []
     notebook_ui.write_export(status, stem="x", suffix=".pdf", write=called.append)
-    assert "PermissionError: open refused" in status.text
+    assert status.level == "error"
+    assert status.text.endswith("PermissionError: open refused")  # the failure's type and message, whatever precedes them
     assert not called
     monkeypatch.undo()
     assert foreign.read_bytes() == b"keep"

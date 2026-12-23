@@ -4,6 +4,7 @@ Responsibilities:
   - Discover source collections with successful and failed case counts
   - Resolve exact or design-ordered case choices into immutable source references
   - Validate one role-neutral authored Dataset selection request
+  - Refuse every Source whose frozen design recipe is neither the current nor the former Sobol recipe
 
 Design principles:
   - Generation owns source admission and success or failure evidence
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from src import common
 from src.datasets.contracts import dataset_contracts_views as views
+from src.generation.cases.generation_cases_sampling import SOBOL_DESIGN_RECIPES
 from src.generation.contracts.generation_contracts_vocabulary import DESIGN_KINDS
 from src.generation.publication import generation_publication_catalog as catalog
 
@@ -71,6 +73,31 @@ def discover_source_collections(
     return tuple(choices)
 
 
+def require_sobol_sources(
+    task: str,
+    *,
+    source_names: Sequence[str] = (),
+    designs: Sequence[tuple[str, str]] = (),
+    storage_root: Path | str | None = None,
+) -> None:
+    """Refuse a Source whose frozen design recipe is no Sobol recipe, current or former, before any case file is read.
+
+    A Source is named by its folder (``source_names``) or by its frozen design name and digest (``designs``). A name no
+    Source answers to is left to the admission that locates it.
+    """
+    if not source_names and not designs:
+        return
+    for campaign in catalog.list_campaigns(task, storage_root=storage_root):
+        if campaign["source_name"] in source_names or (campaign["campaign_name"], campaign["campaign_digest"]) in designs:
+            recipe = campaign.get("design_recipe")
+            if recipe not in SOBOL_DESIGN_RECIPES:
+                msg = (
+                    f"Dataset plans admit only Sobol Sources: Source {campaign['source_name']!r} has design recipe {recipe!r}, "
+                    f"none of {sorted(SOBOL_DESIGN_RECIPES)}."
+                )
+                raise ValueError(msg)
+
+
 def _reference_from_row(row: Mapping[str, Any]) -> dict[str, str]:
     """Project one successful catalog row to its exact authored reference."""
     if row.get("outcome") != "successful":
@@ -89,13 +116,11 @@ def select_exact_cases(
     *,
     storage_root: Path | str | None = None,
 ) -> tuple[dict[str, str], ...]:
-    """Resolve ordered campaign/material/case picks without hiding failures; each campaign is listed once per call."""
+    """Resolve ordered campaign/material/case picks without hiding failures; each campaign is listed once per call, after the recipe check."""
     if not picks:
         msg = "Exact Dataset selection requires at least one source case."
         raise ValueError(msg)
-    selected: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str]] = set()
-    listings: dict[str, tuple[dict[str, Any], ...]] = {}
+    keys: dict[tuple[str, str, str], None] = {}
     for pick in picks:
         if not isinstance(pick, Mapping) or set(pick) != {"source_name", "material_family", "case_id"}:
             msg = "Exact source pick requires source_name, material_family, and case_id."
@@ -103,11 +128,15 @@ def select_exact_cases(
         campaign = common.paths.validate_logical_name(pick["source_name"], label="source name")
         material = common.paths.validate_logical_name(pick["material_family"], label="source material")
         case_id = common.paths.validate_logical_name(pick["case_id"], label="source case")
-        key = campaign, material, case_id
-        if key in seen:
+        if (campaign, material, case_id) in keys:
             msg = "Exact Dataset selection repeats one source case."
             raise ValueError(msg)
-        seen.add(key)
+        keys[campaign, material, case_id] = None
+    require_sobol_sources(task, source_names=[key[0] for key in keys], storage_root=storage_root)
+    selected: list[dict[str, str]] = []
+    listings: dict[str, tuple[dict[str, Any], ...]] = {}
+    for key in keys:
+        campaign, material, case_id = key
         if campaign not in listings:
             listings[campaign] = catalog.list_campaign_cases(task, campaign, storage_root=storage_root)
         matches = [row for row in listings[campaign] if row["material_family"] == material and row["case_id"] == case_id]
@@ -139,6 +168,7 @@ def select_ordered_cases(
     names = tuple(source_names)
     if len(names) != 1:
         raise ValueError(_SINGLE_SOURCE_MESSAGE)
+    require_sobol_sources(task, source_names=names, storage_root=storage_root)
     pools: dict[tuple[str, str], list[tuple[tuple[bool, int, str, str], dict[str, str]]]] = {
         (material, kind): [] for material, kinds in target_counts.items() for kind in kinds
     }

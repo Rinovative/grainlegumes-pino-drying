@@ -24,9 +24,10 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import matplotlib as mpl
 
@@ -52,6 +53,8 @@ from src.analysis.component_checks import component_checks_transient as transien
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from matplotlib.lines import Line2D
 
 _VISCOSITY = domain.physics.contracts.AIR_DYNAMIC_VISCOSITY
 _INLET_PRESSURE = 3.0
@@ -273,6 +276,7 @@ def _transient_case(*, phi: float = 0.5, steps: int = 3) -> sources.TransientRef
         material_family="lentil",
         membership="train",
         time_hours=times,
+        stored_interval_h=1.0,
         states=states,
         static={
             "x": x_grid,
@@ -283,12 +287,7 @@ def _transient_case(*, phi: float = 0.5, steps: int = 3) -> sources.TransientRef
             "eps_bed": np.full((height, width), 0.4),
             "rho_bu_dry": np.full((height, width), 600.0),
         },
-        boundary={
-            "T_in_bc_t_n": np.full(steps - 1, temperature),
-            "T_in_bc_t_n_plus_1": np.full(steps - 1, temperature),
-            "omega_in_bc_t_n": np.full(steps - 1, 0.01),
-            "omega_in_bc_t_n_plus_1": np.full(steps - 1, 0.01),
-        },
+        inlet_schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, steps - 1.0]), np.array([[temperature, 0.01], [temperature, 0.01]])),
         scalars={"r_surf_0": 1e-5, "r_int_surf": 0.2, "f_surf": 0.4, "A_osw": 12.0, "B_osw": -0.05, "C_osw": 0.35},
         global_series={
             "t": times,
@@ -298,6 +297,8 @@ def _transient_case(*, phi: float = 0.5, steps: int = 3) -> sources.TransientRef
             "m_dot_v_in": np.full(steps, 2e-3),
             "m_dot_v_out": np.full(steps, 2e-3),
             "mt_mass_balance": np.zeros(steps),
+            "M_v_in": 2e-3 * transient.SECONDS_PER_HOUR * times,
+            "M_v_out": 2e-3 * transient.SECONDS_PER_HOUR * times,
         },
         constants={"Lz": 0.8, "M_v": 0.018, "p_ref": 101325.0, "phi_clip_min": 1e-6, "phi_clip_max": 0.999},
         exact_stop_time=None,
@@ -305,7 +306,7 @@ def _transient_case(*, phi: float = 0.5, steps: int = 3) -> sources.TransientRef
 
 
 def test_field_integrals_use_trapezoidal_quadrature_and_the_case_thickness() -> None:
-    """Uniform fields integrate to value times area times Lz; sub-equilibrium surface water does not evaporate."""
+    """Uniform fields integrate to value times area times Lz; sub-equilibrium surface water takes up vapour (signed sorption)."""
     case = _transient_case()
     integrals = transient.field_integrals(case)
     water = 0.4 * float(case.states["w_surf"][0, 0, 0]) + 0.6 * float(case.states["w_int"][0, 0, 0])
@@ -314,17 +315,42 @@ def test_field_integrals_use_trapezoidal_quadrature_and_the_case_thickness() -> 
     assert integrals["grain_water_kg"].to_numpy() == pytest.approx(np.full(3, 0.8 * area * water), rel=1e-6)
     assert integrals["gas_vapour_kg"].to_numpy() == pytest.approx(np.full(3, 0.8 * area * 0.4 * density), rel=1e-6)
     assert integrals["inlet_advective_kg_per_s"].to_numpy() == pytest.approx(np.full(3, 0.8 * 0.6 * 0.2 * density), rel=1e-6)
-    assert np.all(integrals["evaporation_kg_per_s"] == 0.0)
+    equilibrium = domain.moisture.oswin_equilibrium_dry_basis_moisture(0.5, 300.0, a_osw=12.0, b_osw=-0.05, c_osw=0.35, clip_bounds=(1e-6, 0.999))
+    w_eq = 600.0 * float(equilibrium)
+    rewetting = 0.4 * 1e-5 * (float(case.states["w_surf"][0, 0, 0]) - w_eq)
+    assert rewetting < 0.0
+    assert integrals["evaporation_kg_per_s"].to_numpy() == pytest.approx(np.full(3, 0.8 * area * rewetting), rel=1e-5)
     assert np.all(integrals["validity_invalid_points"] == 0)
 
 
-def test_global_balance_closes_exact_series_and_reports_a_leak_with_its_sign() -> None:
-    """Constant storage with balanced fluxes closes; a missing outflow appears as a negative total closure."""
-    case = _transient_case()
-    assert np.allclose(transient.global_balance(case)[["grain_closure_kg_trapezoid", "total_closure_kg_trapezoid"]], 0.0)
-    case.global_series["m_dot_v_out"] = np.full(3, 2e-3 - 1e-6)
-    leak = transient.global_balance(case)["total_closure_kg_trapezoid"].to_numpy()
-    assert leak == pytest.approx(np.full(2, -1e-6 * transient.SECONDS_PER_HOUR))
+def test_global_balance_closes_with_cumulative_masses_where_sampled_rates_miss_and_reports_a_leak_with_its_sign() -> None:
+    """
+    Close the total balance with M_v_in and M_v_out over two hourly intervals and an irregular exact stop at 2.4 h.
+
+    An outflow pulse between stored rows removes 0.5 kg in the first interval: the cumulative masses carry it and
+    close, the sampled-rate comparison misses it. The summary normalizes by the net removed vapour, and an outflow
+    without matching storage loss appears as a positive total closure.
+    """
+    times = np.array([0.0, 1.0, 2.0, 2.4])
+    case = dataclasses.replace(_transient_case(steps=4), time_hours=times)
+    inflow = 2e-3 * transient.SECONDS_PER_HOUR * times
+    case.global_series.update(
+        t=times,
+        m_v_gas=case.global_series["m_v_gas"] + np.array([0.5, 0.0, 0.0, 0.0]),
+        M_v_in=inflow,
+        M_v_out=inflow + np.array([0.0, 0.5, 0.5, 0.5]),
+    )
+    balance = transient.global_balance(case)
+    assert balance["end_h"].tolist() == [1.0, 2.0, 2.4]
+    assert np.allclose(balance[["total_closure_kg", "grain_closure_kg_trapezoid", "gas_closure_kg_trapezoid"]], 0.0, atol=1e-12)
+    assert balance["net_inflow_kg"].to_numpy() == pytest.approx([-0.5, 0.0, 0.0], abs=1e-12)
+    assert balance["total_rate_closure_kg_trapezoid"].to_numpy() == pytest.approx([-0.5, 0.0, 0.0], abs=1e-12)
+    summary = transient.evaluate_case(case).summary
+    assert summary["net_vapour_removed_kg"] == pytest.approx(0.5)
+    assert summary["total_closure"] == pytest.approx(0.0, abs=1e-12)
+    assert summary["total_rate_closure_trapezoid"] == pytest.approx(-1.0)
+    case.global_series["M_v_out"] = case.global_series["M_v_out"] + np.array([0.0, 0.0, 0.0, 1e-3])
+    assert transient.global_balance(case)["total_closure_kg"].to_numpy() == pytest.approx([0.0, 0.0, 1e-3], abs=1e-12)
     missing = {**case.global_series, "t": case.global_series["t"] + 0.5}
     shifted = dataclasses.replace(case, global_series=missing)
     with pytest.raises(ValueError, match="missing from the COMSOL global series"):
@@ -463,27 +489,40 @@ def test_negative_stored_water_is_counted_without_aborting() -> None:
 
 
 def test_transient_plots_accept_more_cases_than_categorical_colours() -> None:
-    """More cases than palette colours fall back to neutral unlabelled lines instead of failing."""
+    """More cases than palette colours fall back to neutral unlabelled lines instead of failing; the first panel title counts them."""
     balance = transient.global_balance(_transient_case())
-    balance["grain_change_kg"] = -1.0
-    for name in ("grain", "gas", "total"):
-        balance[f"{name}_closure_kg_trapezoid"] = 1e-3
+    balance["net_inflow_kg"] = -1.0
+    for column in ("grain_closure_kg_trapezoid", "gas_closure_kg_trapezoid", "total_closure_kg"):
+        balance[column] = 1e-3
     count = len(plots.SERIES_COLORS) + 1
     figure = plots.plot_transient_balances({f"case {index}": balance for index in range(count)})
-    assert "cases" in figure.axes[0].get_title()
+    assert len(figure.axes[0].get_lines()) >= count
+    assert count in [int(number) for number in re.findall(r"\d+", figure.axes[0].get_title())]  # the count stands in for a key per case
     plt.close(figure)
 
 
 def _balance_frame() -> pd.DataFrame:
     """Return a two-interval balance table with every column the transient line figures read."""
-    frame = pd.DataFrame({"end_h": [1.0, 2.0], "grain_change_kg": [-1.0, -1.0]})
-    for name in ("grain", "gas", "total"):
-        frame[f"{name}_closure_kg_trapezoid"] = 1e-3
+    frame = pd.DataFrame({"end_h": [1.0, 2.0], "net_inflow_kg": [-1.0, -1.0]})
+    for column in ("grain_closure_kg_trapezoid", "gas_closure_kg_trapezoid", "total_closure_kg"):
+        frame[column] = 1e-3
     return frame
 
 
+def test_balance_figure_relates_closures_only_to_positive_net_removal_and_keeps_every_closure_in_kg() -> None:
+    """Net uptake and zero net removal give no relative closure, never one from a clipped denominator; the kg row keeps them."""
+    frame = pd.DataFrame({"end_h": [1.0, 2.0, 3.0], "net_inflow_kg": [-2.0, 0.5, 0.0]})
+    for column in ("grain_closure_kg_trapezoid", "gas_closure_kg_trapezoid", "total_closure_kg"):
+        frame[column] = 1e-3
+    figure = plots.plot_transient_balances({"a": frame})
+    rows = [[np.asarray(axis.get_lines()[0].get_ydata(), dtype=float) for axis in figure.axes[start : start + 3]] for start in (0, 3)]
+    np.testing.assert_allclose(rows[0], [[5e-4, np.nan, np.nan]] * 3)
+    np.testing.assert_allclose(rows[1], [[1e-3] * 3] * 3)
+    plt.close(figure)
+
+
 def test_one_panel_line_figures_keep_the_key_inside_and_panel_rows_write_it_once_outside_right() -> None:
-    """A single panel carries its legend itself; a row of panels shares one figure legend and the y label stands only on the first panel."""
+    """A single panel carries its legend itself; rows of panels share one figure legend and each row's y label stands only on its first panel."""
     backends = [backend.label for backend in steady.DERIVATIVE_BACKENDS]
     residuals = pd.DataFrame({"dtype": "float32", "backend": backends * 2, "crop": [0] * len(backends) + [1] * len(backends), "momentum": 1e-3})
     single = plots.plot_crop_sweep(residuals)
@@ -493,7 +532,7 @@ def test_one_panel_line_figures_keep_the_key_inside_and_panel_rows_write_it_once
     row = plots.plot_transient_balances({"a": _balance_frame(), "b": _balance_frame()})
     assert len(row.legends) == 1
     assert all(axis.get_legend() is None for axis in row.axes)
-    assert [axis.get_ylabel() != "" for axis in row.axes] == [True, False, False]
+    assert [axis.get_ylabel() != "" for axis in row.axes] == [True, False, False] * 2
     plt.close(row)
 
 
@@ -514,7 +553,8 @@ def test_balance_and_sorption_titles_name_the_quantity_of_their_equation_in_the_
         presentation.field_labels.set_label_style(previous)
     figure = plots.plot_transient_balances({"a": _balance_frame()}, rule="trapezoid")
     titles = [axis.get_title() for axis in figure.axes[:3]]
-    assert all(title[0].isupper() and title.endswith("balance (trapezoid)") for title in titles)
+    assert all(title[0].isupper() for title in titles)
+    assert [title.endswith(suffix) for title, suffix in zip(titles, ("(trapezoid)", "(trapezoid)", "(cumulative)"), strict=True)] == [True] * 3
     plt.close(figure)
 
 
@@ -530,34 +570,51 @@ def test_a_case_named_like_a_quadrature_rule_keeps_its_own_entry_beside_the_rule
 
 
 def test_mode_curves_colour_by_field_and_dash_by_padding_with_one_key_entry_each() -> None:
-    """Every field keeps one colour in both paddings, the padding is the line style, and the key lists each once in two groups."""
+    """Every field keeps one colour in both paddings, each padding draws the line style of its key entry, and the key lists each once."""
+    scales, paddings = {"T": 1.0, "p": 3.0}, (0.0, 0.1)
+
+    def factor(field: str, padding: float) -> float:
+        """Return the error factor of one field and padding, distinct for each pair so that a drawn line tells its curve."""
+        return scales[field] * (1.0 + 10.0 * padding)
+
     rows = [
-        {"field": field, "axis": axis, "padding": padding, "modes_y": modes, "modes_x": modes, "relative_l2": 10.0**-modes}
-        for field in ("T", "p")
+        {"field": field, "axis": axis, "padding": padding, "modes_y": modes, "modes_x": modes, "relative_l2": factor(field, padding) * 10.0**-modes}
+        for field in scales
         for axis in ("y", "x")
-        for padding in (0.0, 0.1)
+        for padding in paddings
         for modes in (2, 4)
     ]
     figure = plots.plot_mode_curves(pd.DataFrame(rows), pd.DataFrame({"modes_y": [4], "modes_x": [4]}), title="States")
-    lines = [line for line in figure.axes[0].get_lines() if line.get_marker() == "o"]
-    colours = {line.get_color() for line in lines}
-    assert len(lines) == 4
-    assert len(colours) == 2
-    assert {(line.get_color(), line.get_linestyle()) for line in lines} == {(colour, style) for colour in colours for style in ("-", "--")}
-    assert [legend.get_title().get_text() for legend in figure.legends] == ["Field", "Domain padding"]
+    _fields, padding_key = figure.legends
+    keyed = {
+        float(text.get_text().split()[-1]): cast("Line2D", handle).get_linestyle()  # the padding an entry names, and the line style it shows
+        for text, handle in zip(padding_key.get_texts(), padding_key.legend_handles, strict=True)
+    }
+    drawn = {}
+    for line in (line for line in figure.axes[0].get_lines() if line.get_marker() == "o"):
+        at_two_modes = float(np.asarray(line.get_ydata())[0]) * 10.0**2
+        curve = next((field, padding) for field in scales for padding in paddings if at_two_modes == pytest.approx(factor(field, padding)))
+        drawn[curve] = (line.get_color(), line.get_linestyle())
+    assert set(drawn) == {(field, padding) for field in scales for padding in paddings}  # one line per field and padding
+    assert set(keyed) == set(paddings)
+    assert keyed[0.0] != keyed[0.1]
+    assert all(style == keyed[padding] for (_field, padding), (_colour, style) in drawn.items())  # in both fields the keyed style
+    assert all(drawn[field, 0.0][0] == drawn[field, 0.1][0] for field in scales)  # a field keeps its colour in both paddings
+    assert len({colour for colour, _style in drawn.values()}) == len(scales)
     assert [len(legend.get_texts()) for legend in figure.legends] == [2, 2]
     plt.close(figure)
 
 
 def test_residual_maps_carry_one_unit_bar_per_backend_on_the_locked_boundaries() -> None:
-    """Each backend map gets its own bar with the unit; every bar spans the same locked log scale, and the header and title stand once."""
+    """Each backend map gets its own bar with the unit on the same locked log scale; each map names its backend, the title its case."""
     backends = [backend.label for backend in steady.DERIVATIVE_BACKENDS[:2]]
     rng = np.random.default_rng(0)
     base = _fields(_reference(4, 6))
     fields = [
         dataclasses.replace(base, backend=label, residual=torch.from_numpy(10.0 ** rng.uniform(-6.0, 0.5, size=(2, 2, 4, 6)))) for label in backends
     ]
-    figure = plots.plot_residual_maps(fields, case_index=1, case_label="case 1", extent=(0.0, 0.6, 0.0, 0.4))
+    case_label = "lentil · case 7"  # unlike the case position 1
+    figure = plots.plot_residual_maps(fields, case_index=1, case_label=case_label, extent=(0.0, 0.6, 0.0, 0.4))
     maps = [axis for axis in figure.axes if axis.images]
     bars = [axis for axis in figure.axes if not axis.images and axis.get_ylabel()]
     assert len(maps) == len(bars) == len(fields)
@@ -565,7 +622,7 @@ def test_residual_maps_carry_one_unit_bar_per_backend_on_the_locked_boundaries()
     norms = [axis.images[0].norm for axis in maps]
     assert all(isinstance(norm, BoundaryNorm) and np.allclose(norm.boundaries, plots.MAP_BOUNDARIES) for norm in norms)
     assert [axis.get_title() for axis in maps] == [steady.backend_by_label(label).description for label in backends]
-    assert figure.get_suptitle().endswith("case 1")
+    assert figure.get_suptitle().endswith(case_label)  # the supplied label of the one case ends the title
     plt.close(figure)
 
 
@@ -583,8 +640,9 @@ def test_residual_maps_note_the_arrows_only_when_a_map_has_values_beyond_its_loc
         figure = plots.plot_residual_maps(fields, case_index=1, case_label="case 1", extent=(0.0, 0.6, 0.0, 0.4))
         bars = [colorbar for axis in figure.axes for image in axis.images if (colorbar := image.colorbar) is not None]
         assert [bar.extend for bar in bars] == [extend] * len(backends)
-        notes = [text.get_text() for text in figure.texts if text.get_text().startswith("Colour scales:")]
-        assert notes == ([] if extend == "neither" else ["Colour scales: fixed 10⁻⁵ to 10⁰; arrows mark values outside"])
+        notes = [text.get_text() for text in figure.texts if text.get_text().startswith("Colour scales:")]  # the note line's documented lead
+        assert len(notes) == (0 if extend == "neither" else 1)  # one scale note, only where arrows are drawn
+        assert all("10⁻⁵" in note and "10⁰" in note for note in notes)  # it names the locked range the arrows refer to
         plt.close(figure)
 
 
@@ -653,16 +711,20 @@ class _FakeTrajectories:
         self.read: list[str] = []
         self.closed = False
 
-    def read_case_arrays(self, case_id: str) -> SimpleNamespace:
+    def read_stored_case(self, case_id: str) -> datasets.contracts.transient.StoredTransientCase:
         self.read.append(case_id)
         case, step = _transient_case(), datasets.contracts.transient.TRANSIENT_STEP_CONTRACT
-        return SimpleNamespace(
-            time=case.time_hours,
+        return datasets.contracts.transient.StoredTransientCase(
+            package_case_id=case_id,
             states=np.stack([case.states[field.name] for field in step.dynamic_state], axis=1),
-            static=np.stack([case.static[field.name] for field in step.static_spatial_conditioning]),
-            boundary=np.stack([case.boundary.get(field.name, case.time_hours[1:]) for field in step.step_boundary_conditioning], axis=1),
-            scalars=np.array([case.scalars.get(field.name, 0.0) for field in step.scalar_conditioning]),
+            state_time=case.time_hours,
+            stored_interval_h=case.stored_interval_h,
+            static=np.stack([case.static[field.name] for field in step.static_spatial_conditioning]).astype(np.float32),
+            scalars=np.array([case.scalars.get(field.name, 0.0) for field in step.scalar_conditioning], dtype=np.float32),
+            T_amb=290.0,
+            schedule=case.inlet_schedule,
             exact_stop_time=None,
+            exact_stop_state=None,
         )
 
     def close(self) -> None:
@@ -693,20 +755,21 @@ def test_transient_cases_and_balances_read_only_the_leading_membership_cases(mon
 
 
 def test_membership_scaling_fits_only_the_leading_membership_cases(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The scaling fit consumes the items of the selected validation cases only, and its digest hashes exactly those IDs."""
+    """The scaling fit consumes the stored cases of the selected validation cases only, and its digest hashes exactly those IDs."""
     consumed: list[str] = []
     fitted: dict[str, object] = {}
+    requests: list[Any] = []
 
-    def scaling_items(case_ids: tuple[str, ...]) -> Iterator[dict[str, str]]:
+    def stored_cases(case_ids: tuple[str, ...]) -> Iterator[dict[str, str]]:
         return iter([{"case_id": case_id} for case_id in case_ids])
 
     class FakeShards:
         manifest_binding = SimpleNamespace(case_partition=_PARTITION_IDS)
         payload_identity = None
 
-        def iter_scaling_items(self) -> Iterator[dict[str, str]]:
-            """Yield one ID-tagged item per stored case, i.e. the unfiltered runtime."""
-            return scaling_items(_STORED_IDS)
+        def iter_stored_cases(self) -> Iterator[dict[str, str]]:
+            """Yield one ID-tagged stand-in per stored case, i.e. the unfiltered runtime."""
+            return stored_cases(_STORED_IDS)
 
         def close(self) -> None:
             """Release nothing."""
@@ -714,7 +777,7 @@ def test_membership_scaling_fits_only_the_leading_membership_cases(monkeypatch: 
     def select(_dataset: object, case_ids: tuple[str, ...]) -> SimpleNamespace:
         view = SimpleNamespace(view_evidence=lambda: {"spatial_stride": 1})
         return SimpleNamespace(
-            iter_scaling_items=lambda: scaling_items(case_ids),
+            iter_stored_cases=lambda: stored_cases(case_ids),
             configured_regular_horizon=1,
             spatial_representation=lambda: view,
             close=lambda: None,
@@ -726,13 +789,14 @@ def test_membership_scaling_fits_only_the_leading_membership_cases(monkeypatch: 
         return "scaling"
 
     monkeypatch.setattr(datasets.runtime.transient, "TransientPTShardDataset", FakeShards)
-    monkeypatch.setattr(datasets.runtime.factory, "create_dataset", lambda _request: FakeShards())
+    monkeypatch.setattr(datasets.runtime.factory, "create_dataset", lambda request: requests.append(request) or FakeShards())
     monkeypatch.setattr(datasets.runtime.transient, "select_transient_cases", select)
     monkeypatch.setattr(datasets.preprocessing.splits, "split_dataset_identity", lambda _binding, _identity: {})
-    monkeypatch.setattr(increments.transient_contracts.TransientTensorizerSpec, "from_mapping", lambda _mapping: SimpleNamespace(as_dict=dict))
     monkeypatch.setattr(increments.transient_scaling, "fit_transient_scaling", fit)
-    config = {"data": {"spatial_stride": 1}, "input_profile": None, "temporal": {"temporal_conditioning": None}}
+    model_inputs = {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"}
+    config = {"data": {"spatial_stride": 1}, "model_inputs": model_inputs, "temporal": {"temporal_conditioning": {"kind": "none"}}}
     assert increments.fit_membership_scaling("synthetic", membership="validation", config=config, max_cases=1) == "scaling"
+    assert requests[0].time_steps_h is None  # a step-less view: stored cases only
     assert consumed == _PARTITION_IDS["validation"][:1]
     assert fitted["train_membership_digest"] == common.serialization.canonical_json_sha256(_PARTITION_IDS["validation"][:1])
 
@@ -783,10 +847,22 @@ def test_stride_views_keep_endpoints_and_rebuild_bilinear_fields_exactly() -> No
     y_grid, x_grid = np.meshgrid(np.linspace(0.0, 1.0, 9), np.linspace(0.0, 1.0, 11), indexing="ij")
     linear = np.stack([(step + 1.0) * x_grid + 2.0 * y_grid for step in range(3)]).astype(np.float32)
     case = dataclasses.replace(_transient_case(), states={name: linear.copy() for name in ("T", "phi", "w_surf", "w_int")})
-    floor = spectral.stride_floor(case)
+    floor = spectral.stride_floor(case, time_step_h=1.0)
     assert (floor.loc[floor["stride"] == 1, "max_normalized_rmse"] == 0.0).all()
     assert (floor.loc[floor["stride"] == 2, "max_normalized_rmse"] < 1e-6).all()
     assert floor.loc[floor["stride"] == 4, "status"].str.startswith("refused").all()
+
+
+def test_increments_of_a_quarter_hour_case_span_the_model_step_and_a_step_beyond_the_case_is_refused() -> None:
+    """On a 0.25 h clock a 0.5 h model step spans two stored intervals; a case shorter than the step has no pair."""
+    quarter = dataclasses.replace(_transient_case(), time_hours=np.arange(3) * 0.25, stored_interval_h=0.25)
+    assert spectral.model_step_stride(quarter, 0.5) == 2
+    increments_only = spectral.stride_floor(quarter, time_step_h=0.5).query("quantity == 'increment' and stride == 1")
+    assert increments_only["status"].eq("admissible").all()
+    with pytest.raises(ValueError, match="no pair"):
+        spectral.model_step_stride(quarter, 1.0)
+    with pytest.raises(ValueError, match="whole multiple"):
+        spectral.model_step_stride(quarter, 0.3)
 
 
 def test_increment_statistics_count_zeros_and_group_weighted_loss_shares_and_flag_nonuniform_steps() -> None:

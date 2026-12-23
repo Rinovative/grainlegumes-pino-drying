@@ -71,6 +71,7 @@ from src.common.common_random import derive_subseed
 from src.learning.transient import learning_transient_adapter as transient_adapter
 from src.learning.transient import learning_transient_curriculum as transient_curriculum
 from src.learning.transient import learning_transient_handoff as transient_handoff
+from src.learning.transient import learning_transient_start_noise as transient_start_noise
 from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
 
 from . import experiments_console as console
@@ -137,10 +138,12 @@ _TRANSITIONS: dict[str | None, frozenset[str]] = {
     "oom_pruned": frozenset(),
     "recoverable_failed": frozenset(),
 }
-# Every run's component seeds; only Stage B draws rollout horizons, so only B's plan adds the curriculum seed.
+# Every run's component seeds; only Stage B draws rollout horizons, so only B's plan adds the curriculum seed, and only an
+# A0 with start-state noise adds the noise seed.
 _SEED_LABELS = ("process", "model_init", "loader", "worker")
 _SELF_FED_STAGE = "b"
 _CURRICULUM_SEED_LABEL = "curriculum_b"
+_START_NOISE_SEED_LABEL = "start_state_noise_a0"
 # "explicit" marks a session that deliberately continues a unit with newer code than its bound source tree.
 _SOURCE_TRANSITIONS = frozenset({"explicit", "none"})
 _MISSING = object()
@@ -440,16 +443,20 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def build_seed_plan(seed: int, *, stage: str | None) -> dict[str, int]:
+def build_seed_plan(seed: int, *, stage: str | None, start_noise: bool = False) -> dict[str, int]:
     """
     Return the stable labeled seed plan of one run seed and its transient stage (``None`` for steady runs).
 
     Derivation is order-independent and covers process, model initialization,
     loader order and workers; Stage B, the only stage that draws rollout horizons,
-    adds its curriculum seed. A cryptographic-prefix collision among the labels
+    adds its curriculum seed, and a run with ``start_noise`` its noise seed. A cryptographic-prefix collision among the labels
     raises ``RuntimeError``.
     """
-    labels = (*_SEED_LABELS, *((_CURRICULUM_SEED_LABEL,) if stage == _SELF_FED_STAGE else ()))
+    labels = (
+        *_SEED_LABELS,
+        *((_CURRICULUM_SEED_LABEL,) if stage == _SELF_FED_STAGE else ()),
+        *((_START_NOISE_SEED_LABEL,) if start_noise else ()),
+    )
     plan = {label: derive_subseed(seed, label) for label in labels}
     if len(set(plan.values())) != len(plan):
         msg = "Stable labeled seed derivation produced a collision."
@@ -514,7 +521,7 @@ def configure_reproducibility(
     if not isinstance(run, Mapping):
         msg = "Resolved config must contain a run mapping."
         raise TypeError(msg)
-    seed_plan = build_seed_plan(int(run["seed"]), stage=_stage(config))
+    seed_plan = build_seed_plan(int(run["seed"]), stage=_stage(config), start_noise=_uses_start_noise(config))
     configure_numerics(bool(run["deterministic"]))
     seed_process(seed_plan["process"], device=device)
     return seed_plan
@@ -525,7 +532,8 @@ def _strict_deterministic_cuda_conflicts(config: Mapping[str, Any]) -> tuple[str
     conflicts: list[str] = []
     model = config.get("model")
     if isinstance(model, Mapping):
-        uno_uses_bicubic = model.get("kind") == "uno" and learning.models.factory.UNO_RESAMPLING_MODE == "bicubic"
+        factory = learning.models.factory
+        uno_uses_bicubic = model.get("kind") in factory.UNO_SCHEDULE_KINDS and factory.UNO_RESAMPLING_MODE == "bicubic"
         if uno_uses_bicubic:
             conflicts.append(
                 "the maintained UNO 2D resampling path uses bicubic interpolation, whose CUDA backward "
@@ -1143,7 +1151,7 @@ def _validate_saved_data_contract(
     try:
         if task.id == "transient_drying":
             tensorizer = TransientTensorizerSpec.from_mapping(
-                {"input_profile": config["input_profile"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
+                {"model_inputs": config["model_inputs"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
             )
             extension = cast("Mapping[str, Any]", split.extension)
             if (
@@ -1479,7 +1487,7 @@ _TERMINAL_CONTROLLER_KEYS: tuple[str, ...] = (
     "matched_receipt_sha256",
 )
 # Curriculum evidence that only a Stage B, the one stage that draws rollout horizons, records.
-_TERMINAL_CURRICULUM_KEYS = ("active_stage", "max_horizon", "draw_index")
+_TERMINAL_CURRICULUM_KEYS = ("active_stage", "max_horizon_h", "draw_index")
 _TRAINING_OUTCOME_KEYS = frozenset({"status", "budget_progress", "eligible_points", "divergence"})
 # A completed run has its best eligible checkpoint, at its budget end or up to its divergence; an unsuccessful one has none.
 _LIFECYCLE_TRAINING_OUTCOMES = {
@@ -1496,6 +1504,11 @@ def _terminal_adapter_evidence(adapter: transient_adapter.TransientTrainingAdapt
         "terminal_controller": {key: controller[key] for key in _TERMINAL_CONTROLLER_KEYS},
         **({} if curriculum is None else {"terminal_curriculum": {key: getattr(curriculum, key) for key in _TERMINAL_CURRICULUM_KEYS}}),
     }
+
+
+def _uses_start_noise(config: Mapping[str, Any]) -> bool:
+    """Return whether a resolved run perturbs its start states; only a transient A0 states ``training.start_state_noise``."""
+    return config["training"].get("start_state_noise", 0.0) > 0.0
 
 
 def _stage(config: Mapping[str, Any]) -> str | None:
@@ -1520,16 +1533,32 @@ def _stage_budget_target(
     ``training_units`` is the stage's unit evidence (:func:`learning.training.loop.unit_evidence`).
     Steady runs and A0 train ``budget_epochs`` passes of the full Train set, counted in seen
     units, so a Train subset gets the full set's number. B trains K x N supervised transitions,
-    K A0's budget epochs and N the full Train set's transitions, and A1 exactly the supervised
+    K A0's budget epochs and N the full Train set's transitions over every model step of
+    ``data.time_steps_h`` (the runtime's count), and A1 exactly the supervised
     transitions of B's receipt and replays its validations; no other stage replays any. Only that
     receipt can hold zero (a B that diverged in its first group), so a zero total is admitted for
-    its A1 and nowhere else.
+    its A1 and nowhere else. B's transitions count pairs of B's model steps, so A1 consumes only a
+    receipt of its own ``data.time_steps_h``, and as B's companion only one of its own ``model_inputs``.
     """
     protocol = config["training"].get("matched_a1_b")
     role = None if protocol is None else protocol["role"]
     if role == "a1":
         if matched_receipt is None:
             msg = "A matched A1 requires B's supervised-transition receipt."
+            raise RunLifecycleError(msg)
+        if list(matched_receipt["time_steps_h"]) != list(config["data"]["time_steps_h"]):
+            msg = (
+                f"B's receipt counts supervised transitions at the model steps {matched_receipt['time_steps_h']} h, "
+                f"but A1 trains data.time_steps_h {config['data']['time_steps_h']} h; an A1 replays only a B of its own steps."
+            )
+            raise RunLifecycleError(msg)
+        admit = domain.tasks.transient_drying.ModelInputs.from_mapping
+        b_inputs, a1_inputs = admit(matched_receipt["model_inputs"]), admit(config["model_inputs"])
+        if b_inputs != a1_inputs:
+            msg = (
+                f"B's receipt names the network inputs {b_inputs.as_dict()}, but A1 trains {a1_inputs.as_dict()}; "
+                "an A1 replays only a B of its own inputs."
+            )
             raise RunLifecycleError(msg)
         return "supervised_transitions", int(matched_receipt["supervised_transitions"]), [list(entry) for entry in matched_receipt["b_validations"]]
     unit: learning.training.budget.BudgetUnit = "supervised_transitions" if role == "b" else "units"
@@ -1787,7 +1816,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             common.paths.record_job_log_owner(run_dir)
         validate_deterministic_model_device_policy(config, device_resolution)
         device = _validated_runtime_device(config, device_resolution)
-        seed_plan = build_seed_plan(int(config["run"]["seed"]), stage=_stage(config))
+        seed_plan = build_seed_plan(int(config["run"]["seed"]), stage=_stage(config), start_noise=_uses_start_noise(config))
 
         def start_updates() -> dict[str, Any]:
             """Build the running status's updates with the attempt's start entry, whose runtime queries can still fail the attempt."""
@@ -1888,7 +1917,15 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         console_reporter.startup_phase("model_cuda_ready", {"device": str(device), "seconds": time.perf_counter() - model_started})
         # The relative H1 metrics of both tasks, the steady physics and the H1 data loss differentiate on the Train grid.
         grid_spacing = _grid_spacing(config, dataloaders["train"])
-        train_loss = learning.losses.factory.build_training_loss(config, device=device, grid_spacing=grid_spacing)
+        # The transient residuals use the fixed values the training Dataset's Sources were simulated with.
+        fixed_values = (
+            datasets.packages.reproduction.dataset_scientific_fixed_values(
+                config["task"], config["data"]["train_dataset"], storage_root=config_loader.dataset_storage_root(config)
+            )
+            if is_transient and config["loss"]["physics"]["enabled"]
+            else None
+        )
+        train_loss = learning.losses.factory.build_training_loss(config, device=device, grid_spacing=grid_spacing, fixed_values=fixed_values)
         device_scaling = train_scaling.to(device)
         # The data loss weights vector terms by the Train scales, and the steady physics loss rebuilds physical views with exactly them.
         train_loss.set_scaling(device_scaling)
@@ -1904,7 +1941,15 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                     task_contract_sha256=handoff_manifest["task_contract_digest"],
                     tensorizer_sha256=handoff_manifest["tensorizer_digest"],
                     model_kind=handoff_manifest["model_kind"],
-                    input_profile=handoff_manifest["input_profile"],
+                )
+            start_noise = None
+            if _uses_start_noise(config):
+                start_noise = transient_start_noise.StartStateNoise(
+                    strength=float(config["training"]["start_state_noise"]),
+                    increment_std=transient_start_noise.fit_increment_std(
+                        dataloaders["train"].dataset.iter_stored_cases(), time_steps_h=config["data"]["time_steps_h"]
+                    ),
+                    seed=seed_plan[_START_NOISE_SEED_LABEL],
                 )
             adapter = transient_adapter.build_transient_training_adapter(
                 config,
@@ -1913,6 +1958,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 curriculum_seed=seed_plan.get(_CURRICULUM_SEED_LABEL),
                 teacher_handoff=teacher_identity,
                 matched_receipt_sha256=(str(matched_receipt["receipt_sha256"]) if matched_receipt is not None else None),
+                start_noise=start_noise,
             )
         else:
             loop_scaling = device_scaling
@@ -1923,6 +1969,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             grid_spacing=grid_spacing,
         )
         optimizer = learning.training.optim.build_optimizer(model, config)
+        weight_average = learning.training.optim.build_weight_average(model, config)
         # B and A1 restart their own schedule at lr_scale times A0's start rate.
         continuation = config["training"].get("matched_a1_b") if is_transient else None
         lr_scale = 1.0 if continuation is None or continuation["role"] == "a0" else float(continuation["lr_scale"])
@@ -1967,6 +2014,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                     budget=budget,
                     adapter=adapter,
                     adapter_expected=adapter is not None,
+                    weight_average=weight_average,
                 )
             # The start entry, whose runtime queries (the CUDA driver version) can still fail the continuation, is built before
             # the identity binding of a start that continues an existing run, the last step before the attempt's first write.
@@ -2093,6 +2141,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             operational_timing=operational_timing,
             attempt_work=attempt_work,
             budget=budget,
+            weight_average=weight_average,
         )
         result["operational_timing"] = operational_timing
         if result["best_epoch"] is None:
@@ -2162,7 +2211,6 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 task_contract_digest=str(config["task_contract"]["digest"]),
                 tensorizer_digest=tensorizer_digest,
                 model_kind=str(config["model"]["kind"]),
-                input_profile=str(config["input_profile"]),
                 device=device_resolution.as_dict(),
                 config=config,
             )
@@ -4049,7 +4097,7 @@ def run_experiment(
     train_stages: tuple[str, ...] | None = None,
     epochs: int | None = None,
     train_dataset: str | None = None,
-    rollout_length: int | None = None,
+    rollout_length_h: float | None = None,
     lr_scale: float | None = None,
     revision: str | None = None,
     seed: int | None = None,
@@ -4073,8 +4121,8 @@ def run_experiment(
         Single-stage epoch budget, or A0's epoch budget K in a matched plan, which also sets B's K x N transitions.
     train_dataset : str | None, optional
         Exact Dataset ID bound before scientific configuration resolution.
-    rollout_length : int | None, optional
-        Matched Stage-B rollout window length and stride override.
+    rollout_length_h : float | None, optional
+        Matched Stage-B rollout window length and stride override in hours, a whole multiple of every model step.
     lr_scale : float | None, optional
         Continuation learning-rate factor applied to both B and A1 for a paired sweep.
     revision : str | None, optional
@@ -4105,7 +4153,7 @@ def run_experiment(
     ).resolve(strict=False):
         # An override contradicts the saved run, which refuses it like any other change of its saved science.
         with _refused_by_state():
-            if any(value is not None for value in (epochs, train_dataset, rollout_length, lr_scale, revision, seed)):
+            if any(value is not None for value in (epochs, train_dataset, rollout_length_h, lr_scale, revision, seed)):
                 msg = "Saved-effective resume cannot override scientific settings; it continues its saved config exactly."
                 raise ValueError(msg)
         return _run_saved_effective_resume(
@@ -4125,7 +4173,7 @@ def run_experiment(
         config_loader.load_authored_config(config_path),
         epochs=epochs,
         train_dataset=train_dataset,
-        rollout_length=rollout_length,
+        rollout_length_h=rollout_length_h,
         lr_scale=lr_scale,
         revision=revision,
         seed=seed,

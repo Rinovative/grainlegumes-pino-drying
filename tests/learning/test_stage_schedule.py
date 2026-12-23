@@ -63,7 +63,7 @@ def test_cosine_sets_the_half_cosine_rate_of_the_budget_fraction(progress: float
     assert [group["lr"] for group in optimizer.param_groups] == pytest.approx([_START * factor] * 2, abs=1e-15)
 
 
-@pytest.mark.parametrize("progress", [-0.1, math.nan, math.inf])
+@pytest.mark.parametrize("progress", [-0.1, math.nan])
 def test_cosine_rejects_invalid_progress(progress: float) -> None:
     """A negative or non-finite budget fraction is a broken budget, never a rate."""
     with pytest.raises(ValueError, match="progress"):

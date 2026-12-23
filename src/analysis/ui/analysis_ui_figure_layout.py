@@ -8,25 +8,32 @@ Responsibilities:
     corner, headroom, more key columns or a larger panel, else outside right of it, and the legend of several panels outside
     right, top aligned with the top plot frame
   - Write the y label once per row, row headers above their row's titles and scientific factors, and the figure title with
-    its note over the data axes
+    its note over the data axes, a comparison's subtitle (``figure_subtitle``) as the note's first line
+  - Own the mathtext-span pattern (``MATH_SPAN``) and the word pattern built from it (``TEXT_WORD``) that every figure module
+    splits text with, so one rule decides where a span, an escaped dollar included, ends
 
 Design principles:
   - The text sizes are the ones the map figures use (``analysis_ui_plot_layout`` imports them), so every figure type reads alike
   - Every bold heading writes its symbols bold and upright (``bold_label``), the row headers here and the map headers alike
   - A legend outside the panels grows the figure; it never shrinks or moves a panel, and no entry wraps
+  - A legend's entries stand left-aligned under its title, inside a panel and outside alike
   - A legend group owns its entries by identity, never by text or position, so equal texts of two groups keep their own handles
-  - Coverage is judged from what the panel draws in display coordinates; headroom is runtime state of the axis it extends, so
-    a key added again starts from the limits before it, and autoscaling stays as it was
+  - Coverage is judged from what the panel draws in display coordinates, a marker with its drawn extent; headroom is runtime
+    state of the axis it extends, so a key added again starts from the limits before it, and autoscaling stays as it was
   - Headroom keeps the scale truthful, inferred from the axes and their data: an axis without a negative limit never extends
     below zero, nor one of non-negative data past the margin autoscaling gave it below zero, whichever way it runs, a parity
-    plot (equal x and y limits) extends both axes together, an axis shared with other axes never changes (the other axis
-    does), y, the value axis, widens before x, and the data in view before keep 60 % of every widened axis over all passes;
+    plot (equal x and y limits) extends both axes together, an axis shared with other axes or held (``hold_limits``) never
+    changes (the other axis does), y, the value axis, widens before x, and the data in view before keep 60 % of every widened axis over all passes;
     a line marked ``REFERENCE_GID`` (a parity or target diagonal) stays clear of the key without counting as data for the 60 %
   - Beyond that the key is built again in more columns that fit the panel, a grouped key with whole groups per column, then
     the panel grows once, at most to twice its size each way, and else the key stands outside right as for several panels,
     so it never stays over data; a key being placed takes no part in the layout
-  - A long note wraps to the figure's width, again when a legend widens it, instead of widening the figure past its panels;
-    a legend first fills the strip a wide title or note reserved, so the order of the two calls never changes the size
+  - A long note wraps to the figure's width, again when a legend widens it, instead of widening the figure past its panels, at
+    word boundaries outside mathtext spans (an escaped dollar is a dollar sign, no delimiter), only its lines wider than that,
+    its continuation lines indented under a left-aligned block that shares the title's centre, a last line of one word avoided
+    where possible; a long title wraps at word boundaries to the panels' width, before the « vs » of a trailing «(A vs B)»
+    first, never inside mathtext; a legend first fills the strip a wide title or note reserved, so the order of the two calls
+    never changes the size
   - Title and note keep an inset from the figure edges and the place a tight export measured, so no export clips them; the
     strip above the panels holds the note at its rendered height, mathtext lines taller, with a clearance to the panel titles
   - Geometry is derived from the panel grid and the artists, never from the number of curves
@@ -40,14 +47,16 @@ This module does NOT:
 from __future__ import annotations
 
 import re
-import textwrap
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.collections import Collection, LineCollection
+from matplotlib.collections import Collection, LineCollection, PathCollection
 from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.lines import Line2D
+from matplotlib.markers import MarkerStyle
 from matplotlib.patches import Patch
 from matplotlib.path import Path
 from matplotlib.text import Text
@@ -55,7 +64,7 @@ from matplotlib.ticker import FuncFormatter, LogFormatterSciNotation
 from matplotlib.transforms import Bbox, ScaledTranslation, blended_transform_factory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from matplotlib.artist import Artist
     from matplotlib.axes import Axes
@@ -87,22 +96,36 @@ _ZERO_TOLERANCE = 1e-9  # share of an axis's span by which a zero value may read
 _GROWTH_SLACK = 1.02  # a grown panel exceeds the size its key needs by this factor, so tick labels the new layout changes keep it clear
 _MAX_GROWTH = 2.0  # a single panel grows for its key at most by this factor each way; beyond it the key stands outside right
 _HEADROOM = "_key_headroom"  # runtime attribute of an axes: per widened axis (0 x, 1 y) its limits before and after its panel's key
-type _Drawn = tuple[Axes, Path, bool, bool]  # an axis, a path it draws in display coordinates, whether connected, whether filled
+_HELD = "_held_limits"  # runtime attribute of an axes: the axes (0 x, 1 y) whose limits its panel's key never moves (``hold_limits``)
+_SUBTITLE: ContextVar[str | None] = ContextVar("figure_subtitle", default=None)  # the line ``set_figure_title`` writes first in its note
+# an axis, a path it draws in display coordinates, whether connected, whether filled, the pixels its markers reach beyond the vertices
+type _Drawn = tuple[Axes, Path, bool, bool, float]
 type _Span = tuple[float, float]  # an axis's data extent in view in scale units before the key, and the lowest limit the key may give it
 type _Widening = tuple[float, float, tuple[int, ...]]  # the panel growth, the span factor, the axes (0 x, 1 y) that move, the key's first
 _LINE_HEIGHT = 1.25  # text line height in font sizes
 _WRAP_SHRINK = 0.9  # columns kept per retry while a wrapped note is still wider than the figure
 _MINOR_LABEL_ORDER = (5.0, 2.0, 3.0, 4.0, 6.0, 7.0, 8.0, 9.0)  # mantissas a log axis may label, most preferred first
+_MANTISSA_RTOL, _MANTISSA_ATOL = 1e-5, 1e-8  # numpy.isclose's defaults, applied to scalars without its per-call array overhead
 _MINOR_LABEL_GAP = 0.3  # least distance of two labelled log ticks, as a share of the view's span in decades
 _MINIMUM_LOG_LABELS = 2  # labels a log view should keep; below it the gap halves once
 _MAX_LABEL_DIGITS = 17  # significant digits that tell any two distinct float64 values apart
 _POINTS_PER_INCH = 72.0
 _GRID_NDIM = 2  # rows x columns
-_MATH_SPAN = re.compile(r"\$([^$]+)\$")
+# a mathtext span, its dollars paired as Matplotlib pairs them: an escaped dollar is a dollar sign, never a delimiter
+MATH_SPAN = re.compile(r"(?<!\\)\$(?:\\.|[^\\$])*\$")
+_NO_MARKER = (None, "None", "none", "", " ")  # what ``Line2D.get_marker`` returns for a line without markers
+_NOTE_INDENT = "\N{NO-BREAK SPACE}" * 4  # starts every continuation line a wrapped note line creates, so it never reads as a key line of its own
+TEXT_WORD = re.compile(rf"(?:{MATH_SPAN.pattern}|\S)+")  # a word of a title or note, a mathtext span whole, as a break inside one fails to render
+_TRAILING_PARENTHETICAL = re.compile(r"\([^()]*\)\s*$")  # a title's closing «(…)», such as the «(A vs B)» of two compared runs
 
 
 class _CenteredText(Text):
-    """Text centred over the visible panels of its figure, recomputed at every draw so a later layout change never leaves it stale."""
+    """
+    Text centred over the visible panels of its figure, recomputed at every draw so a later layout change never leaves it stale.
+
+    The title and the note of one figure share one centre: the panels' centre, shifted inward just enough that the widest of
+    the two keeps the inset ``_TITLE_INSET_IN`` from both figure edges.
+    """
 
     def __init__(self, panels: Sequence[Axes], *args: Any, unwrapped: str | None = None, **kwargs: Any) -> None:
         """Keep the panels to centre over and, for a note, its text before wrapping (``_fit_note``)."""
@@ -113,14 +136,15 @@ class _CenteredText(Text):
     def draw(self, renderer: RendererBase) -> None:
         """Centre over the final positions, then draw."""
         positions = [axis.get_position() for axis in self._panels if axis.get_visible()]
-        figure = self.get_figure(root=True)
-        if positions and figure is not None:
+        figure, owner = self.get_figure(root=True), self.get_figure(root=False)
+        if positions and figure is not None and owner is not None:
             centre = (min(p.x0 for p in positions) + max(p.x1 for p in positions)) / 2.0
             # The figure's width in pixels from its fractions: a tight export crops ``figure.bbox`` for the final draw but keeps
             # that scale, so the text stays where the tight bounding box measured it.
             width = figure.transFigure.transform((1.0, 0.0))[0] - figure.transFigure.transform((0.0, 0.0))[0]
-            half = min(0.5, (self.get_window_extent(renderer).width / 2.0 + _TITLE_INSET_IN * figure.dpi) / width)
-            self.set_x(min(max(centre, half), 1.0 - half))  # shifted inward only where the text would pass the edge's inset
+            widest = max(text.get_window_extent(renderer).width for text in owner.artists if isinstance(text, _CenteredText))
+            half = min(0.5, (widest / 2.0 + _TITLE_INSET_IN * figure.dpi) / width)
+            self.set_x(min(max(centre, half), 1.0 - half))  # shifted inward only where the widest text would pass the edge's inset
         super().draw(renderer)
 
 
@@ -296,22 +320,50 @@ def _note_size_in(figure: Figure, note: str) -> tuple[float, float]:
         probe.remove()
 
 
+def _fill(words: Sequence[str], columns: int) -> str:
+    """
+    Return ``words`` filled greedily into lines of at most ``columns`` characters; each continuation line starts with ``_NOTE_INDENT``.
+
+    A word longer than ``columns`` takes a line of its own. The fill avoids a last line of one word where possible: that word
+    takes the last word of the line before it along, where that line keeps a word and the last line stays within ``columns``;
+    otherwise the widow stays.
+    """
+    lines: list[list[str]] = [[]]
+    for word in words:
+        indent = _NOTE_INDENT if len(lines) > 1 else ""
+        if lines[-1] and len(indent + " ".join([*lines[-1], word])) > columns:
+            lines.append([word])
+        else:
+            lines[-1].append(word)
+    if len(lines) > 1 and len(lines[-1]) == 1 and len(lines[-2]) > 1 and len(_NOTE_INDENT + " ".join([lines[-2][-1], *lines[-1]])) <= columns:
+        lines[-1].insert(0, lines[-2].pop())
+    return "\n".join((_NOTE_INDENT if index else "") + " ".join(line) for index, line in enumerate(lines))
+
+
 def _wrap_note(figure: Figure, note: str) -> str:
-    """Wrap every line of ``note`` wider than the figure inside its insets at word boundaries; mathtext or one longer word stays whole."""
+    """
+    Wrap every line of ``note`` wider than the figure inside its insets at word boundaries, never inside a mathtext span.
+
+    Every source line starts at the note's left edge and each continuation line is indented by ``_NOTE_INDENT``. A single
+    word or mathtext span wider than the room stays whole and sets the width every line may fill; a line within that width
+    stays as written.
+    """
     room_in = figure.get_figwidth() - 2.0 * _TITLE_INSET_IN
     width_in = _note_size_in(figure, note)[0]
     if width_in <= room_in:
         return note
     lines = note.split("\n")
-    # A mathtext line (``$`` keeps it unsplit, since a break inside it fails to render) or a single word cannot wrap; the
-    # widest of them widens the figure anyway, so the other lines may fill that width instead of shrinking to single words.
-    unbreakable = [line for line in lines if "$" in line] + [word for line in lines if "$" not in line for word in line.split()]
-    limit_in = max(room_in, _note_size_in(figure, "\n".join(unbreakable))[0])
+    words = [TEXT_WORD.findall(line) for line in lines]
+    # A single word or span cannot wrap; the widest of them, indented unless it starts its source line, widens the figure
+    # anyway, so the other lines may fill that width instead of shrinking to single words.
+    tokens = "\n".join((_NOTE_INDENT if index else "") + word for line in words for index, word in enumerate(line))
+    limit_in = max(room_in, _note_size_in(figure, tokens)[0])
+    wraps = [_note_size_in(figure, line)[0] > limit_in for line in lines]
     # The widest line gives a first mean character width; glyph widths differ, so the columns shrink until the rendered
     # note fits.
     columns = max(1, int(max(len(line) for line in lines) * limit_in / width_in))
     while True:
-        wrapped = "\n".join(line if "$" in line else textwrap.fill(line, columns, break_long_words=False, break_on_hyphens=False) for line in lines)
+        wrapped = "\n".join(_fill(line_words, columns) if wrap else line for line, line_words, wrap in zip(lines, words, wraps, strict=True))
         if columns == 1 or _note_size_in(figure, wrapped)[0] <= limit_in:
             return wrapped
         columns = max(1, int(columns * _WRAP_SHRINK))
@@ -399,7 +451,7 @@ def _labelled_minor_ticks(low: float, high: float, ticks: Iterable[float]) -> np
 
     def preference(tick: float) -> tuple[int, float]:
         mantissa = _mantissa_exponent(tick)[0]
-        ranks = [rank for rank, preferred in enumerate(_MINOR_LABEL_ORDER) if np.isclose(mantissa, preferred)]
+        ranks = [rank for rank, order in enumerate(_MINOR_LABEL_ORDER) if abs(mantissa - order) <= _MANTISSA_ATOL + _MANTISSA_RTOL * order]
         return (ranks[0] if ranks else len(_MINOR_LABEL_ORDER)), tick
 
     candidates = sorted((float(tick) for tick in ticks if low <= tick <= high), key=preference)
@@ -428,14 +480,21 @@ def set_log_scale(axis: Axes, which: Literal["x", "y"]) -> None:
     data_axis = axis.xaxis if which == "x" else axis.yaxis
     get_limits = axis.get_xlim if which == "x" else axis.get_ylim
     (axis.set_xscale if which == "x" else axis.set_yscale)("log")
+    # The view, its minor ticks, the labelled ones and their digits: a draw formats every minor tick of one view, so the choice is made once.
+    chosen: list[tuple[tuple[float, ...], frozenset[float], int]] = []
 
     def _minor_label(value: float, _pos: int | None = None) -> str:
         low, high = sorted(get_limits())
-        labelled = _labelled_minor_ticks(low, high, data_axis.get_minorticklocs())
-        if value not in set(labelled.tolist()):  # the axis formats exactly the locator's values, so a near tick never joins
+        ticks = data_axis.get_minorticklocs()
+        view = (low, high, *ticks.tolist())
+        if not chosen or chosen[0][0] != view:
+            labelled = _labelled_minor_ticks(low, high, ticks)
+            # Three significant digits, or as many more as keep the labels of a very narrow view distinct.
+            digits = next((n for n in range(3, _MAX_LABEL_DIGITS) if len({f"{tick:.{n}g}" for tick in labelled}) == len(labelled)), _MAX_LABEL_DIGITS)
+            chosen[:] = [(view, frozenset(labelled.tolist()), digits)]
+        _view, labels, digits = chosen[0]
+        if value not in labels:  # the axis formats exactly the locator's values, so a near tick never joins
             return ""
-        # Three significant digits, or as many more as keep the labels of a very narrow view distinct.
-        digits = next((n for n in range(3, _MAX_LABEL_DIGITS) if len({f"{tick:.{n}g}" for tick in labelled}) == len(labelled)), _MAX_LABEL_DIGITS)
         mantissa, exponent = _mantissa_exponent(value)
         return rf"$\mathdefault{{{mantissa:.{digits}g}\times10^{{{exponent}}}}}$"
 
@@ -443,10 +502,24 @@ def set_log_scale(axis: Axes, which: Literal["x", "y"]) -> None:
     data_axis.set_minor_formatter(FuncFormatter(_minor_label))
 
 
+def hold_limits(axis: Axes, which: Literal["x", "y"]) -> None:
+    """Keep the ``which`` limits of ``axis`` where they are when a key is placed inside its panel (``add_legend``), as a limited value axis needs."""
+    setattr(axis, _HELD, {*getattr(axis, _HELD, ()), 0 if which == "x" else 1})
+
+
 def set_panel_title(axis: Axes, text: str, **kwargs: Any) -> Text:
     """Set the title of one panel at ``PANEL_TITLE_PT`` (Matplotlib's ``set_title`` would reset it to its rc default)."""
     kwargs.setdefault("fontsize", PANEL_TITLE_PT)
     return axis.set_title(text, **kwargs)
+
+
+def _marker_reach(paths: Iterable[Path], size_pt: float, edge_pt: float) -> float:
+    """
+    Return the points a marker reaches from its vertex along x or y: its unit ``paths`` drawn ``size_pt`` large, its ``edge_pt`` edge half beyond.
+
+    A unit marker path reaches 0.5 for a circle, a square or a triangle, but about 0.71 for a diamond, a square turned by 45°.
+    """
+    return max((float(np.abs(path.get_extents().get_points()).max()) for path in paths), default=0.0) * size_pt + edge_pt / 2.0
 
 
 def _drawn_data(axes: Sequence[Axes], *, references: bool = True) -> list[_Drawn]:
@@ -456,49 +529,70 @@ def _drawn_data(axes: Sequence[Axes], *, references: bool = True) -> list[_Drawn
     Lines, bars, boxes, error bars and bands are connected paths (bars, boxes and bands filled); markers and scatter points
     are the unconnected vertices of a path. Artists placed partly in axes coordinates (``axhline``, ``axvspan``) and texts
     are not data a key must clear. A line marked ``REFERENCE_GID`` counts through its own transform, so an ``axline`` diagonal,
-    which spans the view, is cleared too; ``references`` False leaves the marked artists out.
+    which spans the view, is cleared too; ``references`` False leaves the marked artists out. The fifth item is the reach of a
+    line's or scatter's markers beyond their vertices in pixels, measured on the marker's own path (``_marker_reach``; 0
+    without markers), which a key clears as well, so no marker's edge touches its frame.
     """
     drawn: list[_Drawn] = []
     for owner in axes:
-        data = owner.transData
+        data, pixels_per_pt = owner.transData, owner.figure.dpi / _POINTS_PER_INCH
         for artist in owner.get_children():
             reference = artist.get_gid() == REFERENCE_GID
             if not artist.get_visible() or (not references and reference):
                 continue
             if isinstance(artist, Line2D) and (artist.get_transform() is data or reference):
-                drawn.append((owner, artist.get_transform().transform_path(artist.get_path()), artist.get_linestyle() != "None", False))
+                reach = 0.0
+                if artist.get_marker() not in _NO_MARKER:  # the marker's unit path as Matplotlib draws it, scaled by the marker size
+                    style = MarkerStyle(artist.get_marker())  # pyright: ignore[reportArgumentType]  # the stub omits the int and tuple markers it takes
+                    unit = style.get_path().transformed(style.get_transform())
+                    reach = _marker_reach([unit], artist.get_markersize(), artist.get_markeredgewidth()) * pixels_per_pt
+                drawn.append((owner, artist.get_transform().transform_path(artist.get_path()), artist.get_linestyle() != "None", False, reach))
             elif isinstance(artist, Patch) and artist.get_data_transform() is data:
-                drawn.append((owner, artist.get_transform().transform_path(artist.get_path()), True, artist.get_fill()))
+                drawn.append((owner, artist.get_transform().transform_path(artist.get_path()), True, artist.get_fill(), 0.0))
             elif isinstance(artist, Collection) and artist.get_offset_transform() is data:
-                drawn.append((owner, Path(data.transform(np.asarray(artist.get_offsets(), dtype=float).reshape(-1, 2))), False, False))
+                points = Path(data.transform(np.asarray(artist.get_offsets(), dtype=float).reshape(-1, 2)))
+                reach = 0.0
+                if isinstance(artist, PathCollection):  # unit marker paths, scaled by the root of the largest size in points squared
+                    size_pt, edge_pt = float(np.sqrt(np.max(artist.get_sizes(), initial=0.0))), float(np.max(artist.get_linewidth(), initial=0.0))
+                    reach = _marker_reach(artist.get_paths(), size_pt, edge_pt) * pixels_per_pt
+                drawn.append((owner, points, False, False, reach))
             elif isinstance(artist, Collection) and artist.get_transform() is data:
-                drawn.extend((owner, data.transform_path(path), True, not isinstance(artist, LineCollection)) for path in artist.get_paths())
+                drawn.extend((owner, data.transform_path(path), True, not isinstance(artist, LineCollection), 0.0) for path in artist.get_paths())
     return drawn
 
 
 def _covers(box: Bbox, drawn: Sequence[_Drawn]) -> bool:
-    """Return whether data lie under the display ``box``: a point inside it or a path crossing it; data on its edge keep the clearance."""
+    """Return whether data lie under the display ``box``: a point, marker edge or path inside or crossing it; data on its edge keep the clearance."""
     inner = box.padded(-_KEY_EDGE_PX)
-    return any(
-        path.intersects_bbox(inner, filled=filled) if connected else inner.count_contains(path.vertices) > 0 for _, path, connected, filled in drawn
-    )
+    for _, path, connected, filled, reach in drawn:
+        reached = inner.padded(reach)  # a marker covers what lies within its reach of its vertex
+        if path.intersects_bbox(reached, filled=filled) if connected else reached.count_contains(path.vertices) > 0:
+            return True
+    return False
 
 
 def _heights(box: Bbox, drawn: Sequence[_Drawn], owner: Axes, along: int = 1) -> np.ndarray:
-    """Return the display coordinates along ``along`` (0 x, 1 y) of what ``owner`` draws in ``box``'s other span: its vertices and crossings there."""
+    """
+    Return what ``owner`` draws in ``box``'s other span as rows of a display coordinate along ``along`` (0 x, 1 y) and a reach.
+
+    A vertex comes with the pixels its marker reaches beyond it, which stay fixed however the view widens; a crossing of that
+    span's sides with 0.
+    """
     across = 1 - along
     low, high = (box.intervalx, box.intervaly)[across]
-    parts = [np.empty(0)]
-    for _, path, connected, _filled in (item for item in drawn if item[0] is owner):
+    parts = [np.empty((0, 2))]
+    for _, path, connected, _filled, reach in (item for item in drawn if item[0] is owner):
         for polyline in path.to_polygons(closed_only=False) if connected else [path.vertices]:
             line = np.asarray(polyline, dtype=float).reshape(-1, 2)
-            parts.append(line[(line[:, across] >= low) & (line[:, across] <= high), along])
+            near = line[(line[:, across] >= low - reach) & (line[:, across] <= high + reach), along]
+            parts.append(np.column_stack([near, np.full(near.size, reach)]))
             if connected:  # the share of each segment at which it meets either side; outside 0 to 1 (or undefined) it misses that side
                 with np.errstate(divide="ignore", invalid="ignore"):
                     share = (np.array([[low], [high]]) - line[:-1, across]) / np.diff(line[:, across])
-                    parts.append((line[:-1, along] + share * np.diff(line[:, along]))[(share >= 0.0) & (share <= 1.0)])
+                    crossing = (line[:-1, along] + share * np.diff(line[:, along]))[(share >= 0.0) & (share <= 1.0)]
+                parts.append(np.column_stack([crossing, np.zeros(crossing.size)]))
     heights = np.concatenate(parts)
-    return heights[np.isfinite(heights)]
+    return heights[np.isfinite(heights[:, 0])]
 
 
 def _shown(frame: Bbox, path: Path, connected: bool) -> np.ndarray:
@@ -528,7 +622,7 @@ def _limits(owner: Axes, along: int) -> tuple[float, float]:
 
 def _extent(frame: Bbox, drawn: Sequence[_Drawn], owner: Axes, along: int) -> float:
     """Return the span in scale units along ``along`` (0 x, 1 y) of what ``owner`` draws inside the panel ``frame``; data out of view never count."""
-    points = np.concatenate([np.empty((0, 2)), *(_shown(frame, path, connected) for item, path, connected, _filled in drawn if item is owner)])
+    points = np.concatenate([np.empty((0, 2)), *(_shown(frame, path, connected) for item, path, connected, *_ in drawn if item is owner)])
     ends = (owner.xaxis, owner.yaxis)[along].get_transform().transform(np.asarray(_limits(owner, along), dtype=float))
     return float(np.ptp(points[:, along]) / (frame.width, frame.height)[along] * abs(ends[1] - ends[0])) if len(points) else 0.0
 
@@ -577,18 +671,29 @@ def _widening(box: Bbox, frame: Bbox, heights: np.ndarray, along: int, high: boo
 
     The factor is how much the span, in scale units, must grow on the key's ``high`` or low side of the panel ``frame``; 1 means
     the data clear it already, and data reaching far past the panel's edge there, as bars toward the bottom of a log axis, need
-    one beyond any ``cap``. The growth is 1 within ``cap``, else the factor by which the panel's length must grow until the needed
-    factor falls to ``cap``, the data keeping their axes fractions and the key its size; infinite where no length suffices.
+    one beyond any ``cap``. A marker's reach (``_heights``) stays fixed in pixels while the view scales its vertex, so it takes
+    its share of the room under the key instead of scaling with the data. A point at or past the opposite edge, which widening
+    only draws toward that edge, needs 1 where it clears the key unwidened, else no factor suffices; a factor large enough to
+    draw its marker under the key is left to the check of every move on the drawn layout (``_widen``). The growth is 1 within
+    ``cap``, else the factor by which the panel's length must grow until the needed factor falls to ``cap`` and every point past
+    the opposite edge clears unwidened, the data keeping their axes fractions and the key its size; infinite where no length
+    suffices.
     """
     if not heights.size:
         return 1.0, 1.0
     low, length = frame.p0[along], frame.p1[along] - frame.p0[along]
-    reach, room = (heights.max() - low, box.p0[along] - low) if high else (low + length - heights.min(), low + length - box.p1[along])
-    factor = max(1.0, float(reach / room)) if room > 0.0 else np.inf
-    if factor <= cap:
-        return 1.0, factor
-    key = length - room  # grown by g, the panel needs the factor g * reach / (g * length - key)
-    return (float(cap * key / (cap * length - reach)) if cap * length > reach else np.inf), factor
+    vertex, reach = heights.T
+    data, room = (vertex - low, box.p0[along] - low) if high else (low + length - vertex, low + length - box.p1[along])
+    behind = data <= 0.0  # at or past the opposite edge, toward which widening draws a point: it needs the factor 1 or none
+    with np.errstate(divide="ignore", invalid="ignore"):  # a point clears the key at data / factor + reach <= room
+        needed = np.where(behind, np.where(data + reach <= room, 1.0, np.inf), np.where(room > reach, data / (room - reach), np.inf))
+        factor = max(1.0, float(np.max(needed)))
+        if factor <= cap:
+            return 1.0, factor
+        # Grown by g, a point needs the factor g * data / (g * length - key - reach), one behind 1 once g * (length - data) >= key + reach.
+        key = length - room
+        growth = np.where(behind, (key + reach) / (length - data), np.where(cap * length > data, cap * (key + reach) / (cap * length - data), np.inf))
+        return float(np.max(growth)), factor
 
 
 def _key_needs(
@@ -597,10 +702,10 @@ def _key_needs(
     """
     Return per axes whose data lie under the key ``legend`` in its ``corner`` how its view must widen to clear them; empty where none do.
 
-    Of y and x, each where no other axes share it (``_shared``; a parity plot, with equal x and y limits, moves both together),
-    y, the value axis, wins within its caps (``_cap``, against the data's ``spans`` before the key), else the one that needs
-    the least panel growth (``_widening``), so x widens only where y is shared, capped or cannot clear. An axes that may widen
-    neither needs an infinite growth.
+    Of y and x, each where no other axes share it (``_shared``) and it is not held (``hold_limits``; a parity plot, with equal
+    x and y limits, moves both together), y, the value axis, wins within its caps (``_cap``, against the data's ``spans`` before
+    the key), else the one that needs the least panel growth (``_widening``), so x widens only where y is shared, held, capped
+    or cannot clear. An axes that may widen neither needs an infinite growth.
     """
     box = legend.get_window_extent().padded(_KEY_CLEARANCE_PT * figure.dpi / _POINTS_PER_INCH)
     frame, sides = axis.get_window_extent(), ("right" in corner, "upper" in corner)
@@ -612,7 +717,7 @@ def _key_needs(
         options: list[_Widening] = []
         for along in (1, 0):
             moved = (along, 1 - along) if owner.get_xlim() == owner.get_ylim() else (along,)
-            if not any(_shared(owner, other) for other in moved):
+            if not any(_shared(owner, other) or other in getattr(owner, _HELD, ()) for other in moved):
                 cap = min(_cap(owner, other, sides[along], spans[owner, other]) for other in moved)
                 options.append((*_widening(box, frame, _heights(box, own, owner, along), along, sides[along], cap), moved))
         needs[owner] = min(options, key=lambda option: option[0], default=(np.inf, np.inf, (1,)))  # the first, y, on a tie
@@ -831,7 +936,7 @@ def add_legend(
     hand-placed panel, the key stands outside right as ``outside`` places the
     legend of a single panel, for a figure the owner's spec names so. Of entries
     with a repeated label the first is kept. ``groups`` maps a group title to the entries it owns, each by its handle, and
-    stacks one titled legend per group below each other in the column (inside the
+    stacks one titled legend per group below each other in the column, its entries left-aligned under its heading (inside the
     single panel: one legend with the entries in group order under bold heading rows, whole groups per key column, ``_key_rows``);
     entries no group owns form a final untitled group. Membership is
     identity, never text or position (``_blocks``), so a model named like a material keeps its own marker beside the material's
@@ -856,7 +961,14 @@ def add_legend(
         def key(columns: int) -> Legend:
             entry_handles, entry_labels, headings = _key_rows(blocks, columns)
             legend = visible[0].legend(
-                entry_handles, entry_labels, loc="best", ncols=columns, title=legend_title, fontsize=TICK_PT, title_fontsize=TICK_PT
+                entry_handles,
+                entry_labels,
+                loc="best",
+                ncols=columns,
+                title=legend_title,
+                fontsize=TICK_PT,
+                title_fontsize=TICK_PT,
+                alignment="left",
             )
             for row in headings:
                 legend.get_texts()[row].set_fontweight("bold")
@@ -881,6 +993,7 @@ def add_legend(
             frameon=False,
             fontsize=TICK_PT,
             title_fontsize=TICK_PT,
+            alignment="left",  # entries stand left under their group heading, never centred under a longer one
         )
         for name, entries in blocks
     ]
@@ -916,7 +1029,7 @@ def label_rows_once(axes: np.ndarray, ylabel: str) -> None:
 
 def bold_label(text: str) -> str:
     """Return ``text`` with its mathtext spans set bold and upright, symbols included; ``fontweight`` alone never bolds mathtext."""
-    return _MATH_SPAN.sub(lambda match: "$\\mathbf{" + match.group(1).replace("\\mathrm{", "\\mathbf{") + "}$", text)
+    return MATH_SPAN.sub(lambda match: "$\\mathbf{" + match.group()[1:-1].replace("\\mathrm{", "\\mathbf{") + "}$", text)
 
 
 def set_row_headers(figure: Figure, axes: np.ndarray, headers: Sequence[str]) -> None:
@@ -947,18 +1060,81 @@ def set_row_headers(figure: Figure, axes: np.ndarray, headers: Sequence[str]) ->
             )
 
 
+@contextmanager
+def figure_subtitle(subtitle: str | None) -> Iterator[None]:
+    """
+    Write ``subtitle`` once under the title of every figure titled inside the block; ``None`` or "" writes none.
+
+    A comparison names here what all its runs share instead of in every run label. ``set_figure_title`` writes it as its note's
+    first line, a map grid at the head of its scale note (``evaluation_plot_layout.add_scale_note``, ``current_subtitle``).
+    """
+    token = _SUBTITLE.set(subtitle or None)
+    try:
+        yield
+    finally:
+        _SUBTITLE.reset(token)
+
+
+def current_subtitle() -> str | None:
+    """Return the subtitle of the figures titled now (``figure_subtitle``), else ``None``."""
+    return _SUBTITLE.get()
+
+
+def _title_width_in(figure: Figure, text: str) -> float:
+    """Return the rendered width of the widest line of ``text`` in inches at the bold title size."""
+    probe = figure.text(0.0, 0.0, text, fontsize=TITLE_PT, fontweight="bold")
+    try:
+        return probe.get_window_extent().width / figure.dpi
+    finally:
+        probe.remove()
+
+
+def _wrap_title(figure: Figure, title: str) -> str:
+    """
+    Return ``title`` broken at word boundaries into lines that fit the figure inside its insets; a title that fits stays whole.
+
+    A line ending in the « (A vs B)» of two runs (``evaluation_plot_layout.models_suffix``) breaks before that « vs » first; a « vs »
+    inside mathtext or in another parenthetical never forces a break. A mathtext span or a single word wider than the figure stays
+    whole and widens it, and every word is kept.
+    """
+    room_in = figure.get_figwidth() - 2.0 * _TITLE_INSET_IN
+    if _title_width_in(figure, title) <= room_in:
+        return title
+    lines: list[str] = []
+    for line in title.split("\n"):
+        plain = MATH_SPAN.sub(lambda span: "$" * len(span.group()), line)  # mathtext masked, its « vs » and brackets never read
+        suffix = _TRAILING_PARENTHETICAL.search(plain)
+        cut = -1 if suffix is None else plain.rfind(" vs ", suffix.start(), suffix.end())
+        for part in [line[:cut], line[cut + 1 :]] if cut >= 0 else [line]:
+            lines.append("")
+            for word in TEXT_WORD.findall(part):
+                joined = f"{lines[-1]} {word}".lstrip()
+                if lines[-1] and _title_width_in(figure, joined) > room_in:
+                    lines.append(word)
+                else:
+                    lines[-1] = joined
+    return "\n".join(lines)
+
+
 def set_figure_title(figure: Figure, axes: np.ndarray, title: str, *, note: str | None = None) -> None:
     """
     Write the bold figure title and, a small gap below it, its smaller note, both centred over the visible panels ``axes``.
 
     The figure grows by the strip of both texts, which stay anchored a fixed inset below its top edge in inches; the panels keep
-    their size. A text wider than the panels shifts inward, never closer than that inset to a figure edge, also in a tight
-    export. A note line wider than the figure wraps at word boundaries, again when a later legend widens the figure
-    (``add_legend``); a title, or a note line that cannot wrap, wider than the figure widens it. A second call raises ``ValueError``.
+    their size. Title and note share one centre, the panels' centre shifted inward just enough that the wider of the two keeps
+    that inset from both figure edges, also in a tight export. A title wider than the panels wraps at word boundaries
+    (``_wrap_title``, before the « vs » of two runs first), so the figure's width follows its panels and legend; a note line
+    wider than the figure wraps likewise, never inside a mathtext span, again when a later legend widens the figure
+    (``add_legend``). The note is one left-aligned block: every source line starts at its left edge and each continuation line
+    wrapping creates is indented (``_NOTE_INDENT``). A word or mathtext span that cannot wrap, wider than the figure, widens
+    it. Inside ``figure_subtitle`` the subtitle is the note's first line. A second call raises ``ValueError``.
     """
     if any(isinstance(artist, _CenteredText) for artist in figure.artists):
         message = "The figure title is already set."
         raise ValueError(message)
+    if (subtitle := _SUBTITLE.get()) is not None:
+        note = subtitle if note is None else f"{subtitle}\n{note}"
+    title = _wrap_title(figure, title)
     panels = tuple(_grid(axes).flat)
     title_in = TITLE_PT * _LINE_HEIGHT * (title.count("\n") + 1) / _POINTS_PER_INCH
     texts = [(_CenteredText(panels, 0.5, 1.0, title, fontsize=TITLE_PT, fontweight="bold", ha="center", va="top"), _TITLE_INSET_IN)]
@@ -966,7 +1142,9 @@ def set_figure_title(figure: Figure, axes: np.ndarray, title: str, *, note: str 
     if note is not None:  # the strip holds the unwrapped note as rendered, mathtext lines taller, until ``_fit_note`` wraps it
         note_in = (NOTE_GAP_PT + _NOTE_CLEARANCE_PT) / _POINTS_PER_INCH + _note_size_in(figure, note)[1]
         note_drop_in = _TITLE_INSET_IN + title_in + NOTE_GAP_PT / _POINTS_PER_INCH
-        texts.append((_CenteredText(panels, 0.5, 1.0, note, fontsize=NOTE_PT, ha="center", va="top", unwrapped=note), note_drop_in))
+        texts.append(
+            (_CenteredText(panels, 0.5, 1.0, note, fontsize=NOTE_PT, ha="center", va="top", multialignment="left", unwrapped=note), note_drop_in)
+        )
     for artist, drop_in in texts:
         figure.add_artist(artist)
         artist.set_transform(figure.transSubfigure + ScaledTranslation(0.0, -drop_in, figure.dpi_scale_trans))

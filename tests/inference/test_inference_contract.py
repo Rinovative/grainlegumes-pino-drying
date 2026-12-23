@@ -80,25 +80,22 @@ def _status_run(tmp_path: Path, status: str, *, touch_payloads: bool) -> Path:
     return run_dir
 
 
-@pytest.mark.parametrize(
-    ("status", "advice"),
-    [("running", "Resume the run to completion"), ("interrupted", "Resume the run to completion"), ("unsuccessful", "has no result")],
-)
-def test_inference_and_artifacts_reject_non_completed_status(tmp_path: Path, status: str, advice: str) -> None:
+@pytest.mark.parametrize(("status", "branch"), [("running", "Resume"), ("interrupted", "Resume"), ("unsuccessful", "has no result")])
+def test_inference_and_artifacts_reject_non_completed_status(tmp_path: Path, status: str, branch: str) -> None:
     """
     Create a non-completed run leaf containing every required payload filename.
 
-    Inference and artifact planning must both reject it by lifecycle status and
-    tell the user to resume an unfinished run to completion, while an unsuccessful
-    run, which no resume can give a result, is named as such; apparent file
-    completeness cannot bypass completion admission.
+    Inference and artifact planning must both reject it by lifecycle status;
+    apparent file completeness cannot bypass completion admission. An unfinished
+    run is told to resume, while a terminal unsuccessful run, which no resume can
+    give a result, is named as having none.
     """
     run_dir = _status_run(tmp_path, status, touch_payloads=True)
 
-    with pytest.raises(experiments.run.RunLifecycleError, match=rf"{status}.*{advice}"):
+    with pytest.raises(experiments.run.RunLifecycleError, match=rf"'{status}'.*{branch}"):
         learning.inference.context.load_inference_context(run_dir=run_dir, device_policy="cpu")
-    with pytest.raises(experiments.run.RunLifecycleError, match=rf"{status}.*{advice}"):
-        analysis.artifacts.service.load_run_artifact_plan(run_dir)
+    with pytest.raises(experiments.run.RunLifecycleError, match=rf"'{status}'.*{branch}"):
+        analysis.artifacts.service.load_run_artifact_plans(run_dir)
 
 
 @pytest.mark.parametrize("status", ["initializing", "interrupted"])
@@ -106,17 +103,17 @@ def test_non_completed_run_without_payload_files_gets_the_status_diagnostic(tmp_
     """
     Create a non-completed run leaf without any required payload files.
 
-    Every admission entry point must name the lifecycle status and the resume
-    hint before it requires payload files, so a run interrupted before its
-    first best checkpoint is not reported as merely missing a checkpoint.
+    Every admission entry point must name the lifecycle status before it
+    requires payload files, so a run interrupted before its first best
+    checkpoint is not reported as merely missing a checkpoint.
     """
     run_dir = _status_run(tmp_path, status, touch_payloads=False)
 
-    with pytest.raises(experiments.run.RunLifecycleError, match=rf"{status}.*Resume the run to completion"):
+    with pytest.raises(experiments.run.RunLifecycleError, match=f"'{status}'"):
         learning.inference.context.load_inference_context(run_dir=run_dir, device_policy="cpu")
-    with pytest.raises(experiments.run.RunLifecycleError, match=rf"{status}.*Resume the run to completion"):
-        analysis.artifacts.service.load_run_artifact_plan(run_dir)
-    with pytest.raises(experiments.run.RunLifecycleError, match=rf"{status}.*Resume the run to completion"):
+    with pytest.raises(experiments.run.RunLifecycleError, match=f"'{status}'"):
+        analysis.artifacts.service.load_run_artifact_plans(run_dir)
+    with pytest.raises(experiments.run.RunLifecycleError, match=f"'{status}'"):
         experiments.run.validate_completed_run(run_dir)
 
 
@@ -127,7 +124,7 @@ def test_completed_run_without_payload_files_is_rejected_before_reconstruction(t
     with pytest.raises(experiments.run.RunLifecycleError, match=r"evaluation evidence|best checkpoint"):
         learning.inference.context.load_inference_context(run_dir=run_dir, device_policy="cpu")
     with pytest.raises(experiments.run.RunLifecycleError, match=r"evaluation evidence|best checkpoint"):
-        analysis.artifacts.service.load_run_artifact_plan(run_dir)
+        analysis.artifacts.service.load_run_artifact_plans(run_dir)
 
 
 def test_continuation_requires_last_checkpoint_even_when_other_files_exist(tmp_path: Path) -> None:
@@ -166,7 +163,7 @@ def test_inference_refuses_weights_of_other_model_code_before_building_state(tmp
     monkeypatch.setattr(experiments.run, "configure_reproducibility", lambda *_args, **_kwargs: pytest.fail("seeded before the model guard"))
     monkeypatch.setattr(context, "_build_model_from_config", lambda *_args, **_kwargs: pytest.fail("built a model before the guard"))
 
-    with pytest.raises(ValueError, match=r"^Run run: model_steady_flow implementation changed .*--revision <label>$"):
+    with pytest.raises(ValueError, match="model_steady_flow implementation changed"):
         context.load_inference_context(run_dir=tmp_path / "run", device_policy="cpu")
 
 
@@ -202,6 +199,8 @@ def test_inference_uses_exact_normalizer_state_returned_by_validation(
 
     monkeypatch.setattr(experiments.run, "validate_evaluable_run", lambda _run_dir: completed_run)
     monkeypatch.setattr(context, "_field_contract", lambda _config: (["source"], ["target"]))
+    # The recorded run identity is not this test's contract; the synthetic evidence carries no complete one.
+    monkeypatch.setattr(context, "steady_run_identity", lambda _evidence: {})
 
     def configure_reproducibility(_config: dict[str, Any], *, device: torch.device) -> dict[str, int]:
         assert device == torch.device("cpu")

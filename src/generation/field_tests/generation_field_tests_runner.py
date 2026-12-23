@@ -427,7 +427,8 @@ def run_member(
     cores : int
         Cores of the case step.
     storage_root, work_root : Path | str | None, optional
-        Storage root and disposable scratch root (default: the Slurm job's TMPDIR).
+        Storage root and disposable scratch root; node steps pass a root below RUNTIME_ROOT/work, a direct call without one
+        uses the Slurm job's TMPDIR.
 
     Returns
     -------

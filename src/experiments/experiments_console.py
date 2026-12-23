@@ -119,9 +119,12 @@ def _loss_composition(config: Mapping[str, Any]) -> str:
     terms = [f"{data['weight']}*{data['kind']}[train_scaled_state]"]
     physics = loss["physics"]
     if bool(physics["enabled"]):
-        for term, residual in (("momentum", "momentum"), ("continuity", "flux_balance"), ("boundary", "pressure_boundary")):
+        steady = (("momentum", "momentum"), ("continuity", "flux_balance"), ("boundary", "pressure_boundary"))
+        transient = tuple((term, f"{term}_residual") for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS)
+        for term, residual in transient if config["task"] == "transient_drying" else steady:
             weight = physics[f"{term}_weight"]
-            terms.append(f"{term}_weight(epoch,target={weight['target']},warmup={weight['warmup']['epochs']})*{residual}")
+            epochs = learning.losses.factory.physics_warmup_epochs(config, f"{term}_weight")
+            terms.append(f"{term}_weight(epoch,target={weight['target']},warmup={epochs:g})*{residual}")
     return "+".join(terms)
 
 

@@ -29,7 +29,7 @@ from . import analysis_display_labels as display_labels
 if TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Mapping, Sequence
 
-EVALUATION_GROUP_ORDER: Final = ("id", "parameter_ood", "material_ood")
+EVALUATION_GROUP_ORDER: Final = ("id", "parameter_ood", "material_ood", "validation")
 
 
 @dataclass(frozen=True, slots=True)

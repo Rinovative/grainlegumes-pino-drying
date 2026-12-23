@@ -261,7 +261,7 @@ class RunOption:
 
 class RunSelector(ChoiceBlock):
     """
-    «Runs: k of n selected» (single choice: «Run: <name>») with one heading per architecture in the order FNO, U-NO, RNO, PI-FNO, PI-U-NO.
+    «Runs: k of n selected» (single choice: «Run: <name>») with one heading per architecture in the order of ``ARCHITECTURES``.
 
     Each run stands under the name its caller gives (the Evaluation workspace: its unique short label), one per line,
     left-aligned, in name order. A run with a listed ``parent`` stands indented directly below it; one whose parent is

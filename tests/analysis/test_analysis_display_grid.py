@@ -14,7 +14,6 @@ This module does NOT:
 from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from src.analysis.evaluation import evaluation_transient_session as transient_session
@@ -67,9 +66,8 @@ def test_same_coordinate_values_with_different_index_map_fail() -> None:
 def test_transient_model_comparison_checks_every_case_grid_identity() -> None:
     """Manifest identities guard all paired cases without opening tensor payloads."""
 
-    def frame(case_grid: str) -> pd.DataFrame:
-        result = pd.DataFrame()
-        records = tuple(
+    def records(case_grid: str) -> tuple[SimpleNamespace, ...]:
+        return tuple(
             SimpleNamespace(
                 dataset_role="id",
                 case_id=case,
@@ -77,32 +75,22 @@ def test_transient_model_comparison_checks_every_case_grid_identity() -> None:
             )
             for case, digest in (("case-1", "first"), ("case-2", case_grid))
         )
-        result.attrs["artifact_kind"] = "transient_sequence"
-        result.attrs["transient_scaling_state"] = {}
-        result.attrs["transient_unavailable_horizons"] = ()
-        result.attrs["transient_sequence_records"] = records
-        return result
 
     evaluation = object.__new__(transient_session.TransientEvaluationSession)
-    evaluation._frames = MappingProxyType({"A": (frame("same"), None), "B": (frame("different"), None)})
+    evaluation._sources = MappingProxyType({"A": records("same"), "B": records("different")})
     with pytest.raises(ValueError, match="case-2"):
         evaluation.require_common_comparison_grids()
-    evaluation._frames = MappingProxyType({"A": (frame("same"), None), "B": (frame("same"), None)})
+    evaluation._sources = MappingProxyType({"A": records("same"), "B": records("same")})
     evaluation.require_common_comparison_grids()
 
 
 def test_transient_model_comparison_pairs_only_the_frames_of_one_dataset_role() -> None:
     """A run's ID and material-OOD frames hold different cases by design; frames of one role must share cases."""
 
-    def frame(role: str, *cases: str) -> pd.DataFrame:
-        result = pd.DataFrame()
-        result.attrs["artifact_kind"] = "transient_sequence"
-        result.attrs["transient_scaling_state"] = {}
-        result.attrs["transient_unavailable_horizons"] = ()
-        result.attrs["transient_sequence_records"] = tuple(
+    def frame(role: str, *cases: str) -> tuple[SimpleNamespace, ...]:
+        return tuple(
             SimpleNamespace(dataset_role=role, case_id=case, identity={"spatial_representation": {"grid_identity_sha256": "grid"}}) for case in cases
         )
-        return result
 
     frames = {
         "A ID": frame("id", "case-1", "case-2"),
@@ -111,8 +99,8 @@ def test_transient_model_comparison_pairs_only_the_frames_of_one_dataset_role() 
         "B OOD": frame("material_ood", "case-9"),
     }
     evaluation = object.__new__(transient_session.TransientEvaluationSession)
-    evaluation._frames = MappingProxyType({name: (value, None) for name, value in frames.items()})
+    evaluation._sources = MappingProxyType(frames)
     evaluation.require_common_comparison_grids()
-    evaluation._frames = MappingProxyType({**evaluation._frames, "B ID": (frame("id", "case-1"), None)})
+    evaluation._sources = MappingProxyType({**frames, "B ID": frame("id", "case-1")})
     with pytest.raises(ValueError, match="'A ID' and 'B ID' have different exact case memberships"):
         evaluation.require_common_comparison_grids()

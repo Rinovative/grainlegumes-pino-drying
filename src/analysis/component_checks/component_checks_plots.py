@@ -421,25 +421,37 @@ def plot_mode_curves(errors: pd.DataFrame, settings: pd.DataFrame, *, title: str
 
 def plot_transient_balances(balances: Mapping[str, pd.DataFrame], *, rule: str = "trapezoid") -> Figure:
     """
-    Plot per-interval COMSOL balance closures relative to the grain water change.
+    Plot per-interval COMSOL balance closures relative to the net vapour removed in the interval and in kg.
 
     Returns
     -------
     matplotlib.figure.Figure
-        Panels for grain, gas, and total closure; one line per case.
+        Columns for grain and gas closure with the evaporation quadrature ``rule``
+        and total closure from the cumulative boundary masses; the upper row
+        relative to the net vapour removed, left out for intervals that remove
+        none (zero or net uptake), the lower row in kg for every interval with a
+        nonzero closure (both rows logarithmic); one line per case.
 
     """
-    figure, axes = figure_layout.panel_figure(1, 3, sharey="row")
-    for axis, (name, quantity) in zip(axes[0], (("grain", "grain water"), ("gas", "gas vapour"), ("total", "total water")), strict=True):
+    figure, axes = figure_layout.panel_figure(2, 3, sharex=True, sharey="row")
+    panels = (
+        (f"grain_closure_kg_{rule}", f"Grain water balance ({rule})"),
+        (f"gas_closure_kg_{rule}", f"Gas vapour balance ({rule})"),
+        ("total_closure_kg", "Total water balance (cumulative)"),
+    )
+    for (relative_axis, absolute_axis), (column, title) in zip(axes.T, panels, strict=True):
         for position, (label, frame) in enumerate(balances.items()):
-            scale = frame["grain_change_kg"].abs().clip(lower=np.finfo(float).tiny)
+            removed, closure = -frame["net_inflow_kg"], frame[column].abs()
             style = _case_style(position, len(balances), label)
-            axis.plot(frame["end_h"], (frame[f"{name}_closure_kg_{rule}"].abs() / scale), linewidth=1.5, **style)
-        figure_layout.set_log_scale(axis, "y")
-        figure_layout.set_panel_title(axis, f"{quantity.capitalize()} balance ({rule})")
-        axis.set_xlabel("Time [h]")
-        axis.grid(visible=True, which="major", color="0.9")
-    figure_layout.label_rows_once(axes, "|closure| / |grain water change|")
+            relative_axis.plot(frame["end_h"], closure / removed.where(removed > 0.0), linewidth=1.5, **style)
+            absolute_axis.plot(frame["end_h"], closure, linewidth=1.5, **style)
+        figure_layout.set_panel_title(relative_axis, title)
+        absolute_axis.set_xlabel("Time [h]")
+        for axis in (relative_axis, absolute_axis):
+            figure_layout.set_log_scale(axis, "y")
+            axis.grid(visible=True, which="major", color="0.9")
+    figure_layout.label_rows_once(axes[:1], "|closure| / net vapour removed")
+    figure_layout.label_rows_once(axes[1:], "|closure| [kg]")
     _case_legend(figure, axes, len(balances))
     return figure
 

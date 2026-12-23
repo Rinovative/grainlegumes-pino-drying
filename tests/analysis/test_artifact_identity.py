@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Check table schema, metadata identity, contained rebuilds, and run discovery admission
+  - Check that incidental pandas attrs of bare rows neither block admission nor reach the admitted table
   - Check that an explicitly named parent or incomplete run exits nonzero with its reason instead of a skip
   - Check that a recorded analysis producer is identity evidence, validated strictly and never compared with the running code
 
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 import copy
 import json
-import re
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -72,10 +73,22 @@ def test_dataframe_reader_admits_current_sufficient_statistics() -> None:
     """
     enriched = analysis.evaluation.dataframe.build_eval_df(_current_generic_frame(metadata='{"label": "valid"}'))
 
-    assert enriched.attrs["output_fields"] == ("target",)
-    assert enriched.attrs["provenance_complete"] is False
-    assert analysis.evaluation.dataframe.PRIMARY_OBJECTIVE_ID not in enriched.attrs
-    assert enriched.loc[0, "physical_rmse_target"] == 0.0
+    assert enriched.metadata.output_fields == ("target",)
+    assert enriched.metadata.provenance_complete is False
+    assert enriched.metadata.normalized_group_macro_rmse is None
+    assert enriched.rows.loc[0, "physical_rmse_target"] == 0.0
+
+
+def test_dataframe_reader_ignores_incidental_pandas_attrs_of_bare_rows() -> None:
+    """Bare rows whose attrs hold an object pandas cannot deep-copy are admitted; the caller keeps its attrs, the table's rows hold none."""
+    frame = _current_generic_frame(metadata='{"label": "valid"}')
+    lock = threading.Lock()
+    frame.attrs["lock"] = lock
+
+    enriched = analysis.evaluation.dataframe.build_eval_df(frame)
+
+    assert enriched.rows.attrs == {}
+    assert frame.attrs == {"lock": lock}
 
 
 def test_dataframe_reader_rejects_every_unexpected_column() -> None:
@@ -142,9 +155,9 @@ def test_metadata_expansion_preserves_noncontiguous_row_indices() -> None:
 
     enriched = analysis.evaluation.dataframe.build_eval_df(frame)
 
-    assert enriched.index.tolist() == [row_index]
-    assert enriched.loc[row_index, "case_index"] == case_index
-    assert enriched.loc[row_index, "label"] == "case-eight"
+    assert enriched.rows.index.tolist() == [row_index]
+    assert enriched.rows.loc[row_index, "case_index"] == case_index
+    assert enriched.rows.loc[row_index, "label"] == "case-eight"
 
 
 @pytest.mark.parametrize(
@@ -397,6 +410,12 @@ def test_requested_run_names_cannot_escape_discovery_root(tmp_path: Path) -> Non
         list(analysis.artifacts.service.iter_run_dirs(tmp_path, run_names=["../outside"]))
 
 
+def test_a_requested_run_name_is_a_label_without_the_component_byte_limit(tmp_path: Path) -> None:
+    """A composed run name above 255 bytes passes validation and reaches discovery, which reports it as not found below the root."""
+    with pytest.raises(FileNotFoundError, match="were not found below"):
+        list(analysis.artifacts.service.iter_run_dirs(tmp_path, run_names=["r" * 300]))
+
+
 @pytest.mark.parametrize("marker_name", common.paths.CURRENT_RUN_REQUIRED_FILES)
 def test_discovery_rejects_every_malformed_child_run_marker(
     tmp_path: Path,
@@ -445,18 +464,18 @@ def test_discovery_skips_unselected_non_completed_runs_and_refuses_a_selected_on
 
 
 @pytest.mark.parametrize(
-    ("selection", "reason"),
+    ("selection", "tokens"),
     [
-        ("run_dir_parent", r"holds no run; select the runs below it with --runs-root"),
-        ("run_dir_interrupted", r"interrupted.*Resume the run to completion"),
-        ("runs_root_interrupted", r"interrupted.*Resume the run to completion"),
+        ("run_dir_parent", ("holds no run", "--runs-root")),  # the refusal of a parent and the option that selects the runs below it
+        ("run_dir_interrupted", ("status 'interrupted'", "Resume the run")),  # the refused status and the remedy of any unfinished run
+        ("runs_root_interrupted", ("status 'interrupted'", "Resume the run")),
     ],
 )
 def test_an_explicitly_named_parent_or_incomplete_run_exits_nonzero_with_its_reason(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     selection: str,
-    reason: str,
+    tokens: tuple[str, ...],
 ) -> None:
     """--run-dir is one exact run and a run given as the root is named too: neither discovers leaves or skips with exit 0."""
     run = tmp_path / "runs" / "unfinished"
@@ -474,7 +493,8 @@ def test_an_explicitly_named_parent_or_incomplete_run_exits_nonzero_with_its_rea
     captured = capsys.readouterr()
     assert exit_code == 1
     assert "[SKIP]" not in captured.out
-    assert re.search(reason, captured.err)
+    assert str(path.resolve()) in captured.err  # the refusal names the directory it refused
+    assert all(token in captured.err for token in tokens)
 
 
 _TRIAL_LAYOUT = {

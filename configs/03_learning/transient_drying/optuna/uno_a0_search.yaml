@@ -43,7 +43,7 @@ experiment:
       n_layers: 7  # Search base value: number of U-NO layers; uno_scalings stays unset so each depth uses its default [y, x] scaling schedule.
       mode_ratio: 0.4951318201313778  # Search base value: fraction controlling the intermediate Fourier-mode allocation.
   optimizer:
-    lr: 5.319714363424885e-4  # Search base value: initial learning rate.
+    lr: 5.3e-4  # Search base value: initial learning rate.
   training:
     a0:
       memory_batch: 16  # The matched experiment's A0 memory batch; it changes only floating-point rounding.

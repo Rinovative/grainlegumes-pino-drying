@@ -44,6 +44,7 @@ BLOCKING_VALIDATION_CODES: Final = frozenset(
         "schema_mismatch",
         "symlink_escape",
         "time_ordering_invalid",
+        "transient_early_end",
         "unreadable_required_file",
     }
 )
@@ -61,6 +62,7 @@ ADVISORY_VALIDATION_CODES: Final = frozenset(
         "solver_nonlinear_failure_count_high",
         "solver_step_size_small",
         "solver_time_failure_count_high",
+        "water_balance_tolerance_exceeded",
     }
 )
 

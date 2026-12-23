@@ -6,7 +6,8 @@ Responsibilities:
 
 Design principles:
   - Exercise the emitted fixture in a separate process with test-owned paths.
-  - Select lifecycle boundaries explicitly rather than relying on timing.
+  - Select lifecycle boundaries through hooks on the persisted tracker write and the
+    signal mask, not through timing or the fixture's source text.
 
 This module does NOT:
   - Execute physical COMSOL solves or change production process control.
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _TERMINATION_PROBE = """
-import linecache
+import json
 import os
 import runpy
 import signal
@@ -36,31 +37,34 @@ import sys
 script, boundary = sys.argv[1:]
 sys.argv = [script, '-batchlog', 'batch.log', '-batchlogout']
 
-def terminate_at_boundary(frame, event, argument):
-    if frame.f_code.co_filename != script:
-        return terminate_at_boundary
-    delta = frame.f_locals.get('delta')
-    registration = (
-        boundary == 'registration' and frame.f_code.co_name == 'update_tracker'
-        and event == 'return' and delta == 1
-    )
-    cleanup = (
-        boundary == 'cleanup' and frame.f_code.co_name == 'update_tracker'
-        and event == 'line' and delta == -1
-        and linecache.getline(script, frame.f_lineno).strip() == 'state["active"] += delta'
-    )
-    finalization = boundary == 'finalization' and (
-        (event == 'call' and frame.f_code.co_name == 'unregister_delayed_checkout')
-        or (event == 'line' and frame.f_code.co_name == '<module>'
-            and linecache.getline(script, frame.f_lineno).strip()
-            == 'signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})')
-    )
-    if registration or finalization or cleanup:
-        sys.settrace(None)
-        os.kill(os.getpid(), signal.SIGTERM)
-    return terminate_at_boundary
+state = {'registered': False, 'fired': False}
+persist_tracker = json.dump
+set_signal_mask = signal.pthread_sigmask
 
-sys.settrace(terminate_at_boundary)
+def deliver_sigterm_once():
+    if not state['fired']:
+        state['fired'] = True
+        os.kill(os.getpid(), signal.SIGTERM)
+
+def persist_with_hook(tracker_state, stream, *args, **kwargs):
+    # Hook the persisted tracker write: a decrement about to be written (cleanup)
+    # and a registration just written (registration).
+    if boundary == 'cleanup' and tracker_state['active'] == 0:
+        deliver_sigterm_once()
+    persist_tracker(tracker_state, stream, *args, **kwargs)
+    if tracker_state['active'] == 1:
+        state['registered'] = True
+        if boundary == 'registration':
+            deliver_sigterm_once()
+
+def set_mask_with_hook(how, signals):
+    # Hook the first mask taken after registration: the finalizer entry.
+    if boundary == 'finalization' and state['registered'] and how == signal.SIG_BLOCK:
+        deliver_sigterm_once()
+    return set_signal_mask(how, signals)
+
+json.dump = persist_with_hook
+signal.pthread_sigmask = set_mask_with_hook
 runpy.run_path(script, run_name='__main__')
 """
 

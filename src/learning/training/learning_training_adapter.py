@@ -73,7 +73,11 @@ class AdapterEvaluationViews:
     stop. ``bound_violations`` maps every state channel to the batch's diagnostic
     of finite autonomous values outside the task's physical bounds: row-aligned
     with the batch, each case's physical time in hours of its first violation
-    (``None`` without one).
+    (``None`` without one). With a hard water bound it holds the states before that bound,
+    and ``clamped_cells`` counts per water channel the grid cells the bound set to zero over
+    the batch's cases and steps. ``time_steps_h`` gives each row's model step in hours
+    when the task has a time axis: the loop accumulates every step separately and
+    reports the mean over the steps of each step's case-equal value.
     """
 
     physical_prediction: torch.Tensor
@@ -85,6 +89,8 @@ class AdapterEvaluationViews:
     bound_violations: Mapping[str, tuple[float | None, ...]]
     valid_mask: torch.Tensor | None = None
     f_surf: torch.Tensor | None = None
+    time_steps_h: tuple[float, ...] | None = None
+    clamped_cells: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

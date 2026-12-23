@@ -11,6 +11,7 @@ Design principles:
     changes, replaces, or removes an earlier member
   - Interventions are canonical JSON, so the roster digest binds every declared value and every replacement record
   - Base files are addressed relative to the Source root and admitted only through their recorded sha256
+  - Reading a base Source admits the former Sobol recipe too; planning and running sample its cases again and need the current one
 
 This module does NOT:
   - Choose bases or interventions, run cases, or write member records
@@ -24,9 +25,7 @@ Notes:
   case_path (Source-relative result/case.h5), case_sha256, case_json_sha256 (its inputs/case.json)}, gate_member_id,
   reference_member_id, row, level, intervention, and for a reference its reference_kind. Planned member ids start with
   <material_family>-<case_id>-. A stage-B roster adds derived_from {test_id, roster_sha256, roster_version,
-  verdicts_sha256, tolerances_sha256} of stage A. A merge confirmation is a challenge with level merge, row
-  merge:<param_a>+<param_b> (names sorted), and the intervention of its reference with exactly both parameters moved along
-  their constant combination; level joint stays reserved for the joint removal test.
+  verdicts_sha256, tolerances_sha256} of stage A; level joint is reserved for the joint removal test.
   Version N >= 2 lives in roster.vN.json and adds supersedes {version, roster_sha256} and replacements [{material_family,
   failed_case_id, failed_gate_member_id, failed_disposition, replacement_case_id}]. The appended members of a version are
   exactly its new replacement bases, each mirroring its failed base's planned members (id suffixes, roles, links, rows,
@@ -44,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from src import common
 from src.generation import generation_campaign_lifecycle as lifecycle
+from src.generation.cases import generation_cases_sampling as sampling_service
 from src.generation.publication import generation_publication_campaign_evidence as campaign_evidence
 
 if TYPE_CHECKING:
@@ -57,10 +57,9 @@ ROSTER_FILENAME: Final = "roster.json"
 TASKS: Final = ("steady_flow", "transient_drying")
 STAGES: Final = ("A", "B")
 ROLES: Final = ("gate", "reference", "challenge", "joint")
-REFERENCE_KINDS: Final = ("R0", "R_sin", "R_gauss", "R_texture", "R_event", "R_jitter", "R_perturb")
+REFERENCE_KINDS: Final = ("R0", "R_texture", "R_event", "R_jitter", "R_perturb")
 DISPOSITIONS: Final = ("succeeded", "solver_failure", "infrastructure_stop", "gate_blocked", "binding_refused", "infeasible")
-_LEVEL = re.compile(r"nominal|low|high|phase_minus|phase_plus|phase_zero|joint|merge|simplex_[a-z]+")
-MERGE_ROW_PREFIX: Final = "merge:"
+_LEVEL = re.compile(r"nominal|low|high|phase_minus|phase_plus|phase_zero|joint|simplex_[a-z]+")
 _VERSION_FILE = re.compile(r"roster\.v(?P<version>[0-9]+)\.json")
 _MEMBER_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 _MEMBER_ID_MAX_LENGTH: Final = 128
@@ -140,9 +139,6 @@ def _validate_member(member: Any, *, members: Mapping[str, Mapping[str, Any]]) -
     )
     _require((role == "joint") == (level == "joint"), f"{label}: only a joint member has the joint level.")
     _require(role == "joint" or isinstance(member["row"], str), f"{label}: a challenge names its row.")
-    _require(
-        (level == "merge") == str(member["row"]).startswith(MERGE_ROW_PREFIX), f"{label}: only a merge confirmation has the merge level and row."
-    )
 
 
 def validate_roster(payload: Any) -> dict[str, Any]:
@@ -397,22 +393,47 @@ def plan_sha256(task: str, campaign_name: str, *, storage_root: Path | str | Non
     return common.serialization.file_sha256(common.paths.resolve_generation_campaign_plan_path(directory))
 
 
-def load_base_campaign(task: str, base_source: Mapping[str, Any], *, storage_root: Path | str | None) -> config_contract.CampaignConfig:
+def read_base_campaign(task: str, base_source: Mapping[str, Any], *, storage_root: Path | str | None) -> config_contract.CampaignConfig:
     """
     Reconstruct the base Source's campaign from its frozen plan and run record, after checking the plan digest.
 
     Raises
     ------
     BaseBindingError
-        If the frozen plan changed since the roster was planned.
+        If the frozen plan changed since the roster was planned, its reader refuses it (a plan without a supported design
+        recipe among others), or its design is no Sobol design.
 
     """
     if plan_sha256(task, str(base_source["campaign_name"]), storage_root=storage_root) != base_source["plan_sha256"]:
         message = f"Base Source plan of {base_source['campaign_name']!r} no longer matches the roster's plan_sha256."
         raise BaseBindingError(message)
+    try:
+        recipe = lifecycle.load_campaign_plan(task, str(base_source["campaign_name"]), storage_root=storage_root)["design_recipe"]
+    except ValueError as error:
+        raise BaseBindingError(str(error)) from error
+    if recipe not in sampling_service.SOBOL_DESIGN_RECIPES:
+        message = f"Base Source {base_source['campaign_name']!r} has design recipe {recipe!r}; field-test bases need a Sobol design."
+        raise BaseBindingError(message)
     run_id = f"source~{task}~{base_source['campaign_name']}"
     manifest = campaign_evidence.load_campaign_run(run_id, storage_root=storage_root)
     return lifecycle.campaign_from_frozen_run(manifest, storage_root=storage_root)
+
+
+def load_base_campaign(task: str, base_source: Mapping[str, Any], *, storage_root: Path | str | None) -> config_contract.CampaignConfig:
+    """
+    Return the base Source's campaign for planning or running members, which sample its cases again.
+
+    Raises
+    ------
+    BaseBindingError
+        If ``read_base_campaign`` refuses the Source, or its design recipe is the former one.
+
+    """
+    campaign = read_base_campaign(task, base_source, storage_root=storage_root)
+    if campaign.design_recipe != sampling_service.DESIGN_RECIPE:
+        message = f"Base Source {base_source['campaign_name']!r} has the former design recipe {campaign.design_recipe!r}, which is only read."
+        raise BaseBindingError(message)
+    return campaign
 
 
 def case_batch(campaign: config_contract.CampaignConfig, material_family: str, design_kind: str, case_index: int) -> config_contract.GenerationConfig:

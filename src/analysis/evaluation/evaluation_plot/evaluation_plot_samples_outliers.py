@@ -66,6 +66,9 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
     from pandas.io.formats.style import Styler
 
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
+
 _DEFAULT_TOP_K = 5
 _MINIMUM_TABLE_NUMERIC_ROWS = 2
 _MINIMUM_VELOCITY_COMPONENTS = 2
@@ -82,8 +85,6 @@ _MASKED_NOTE = "Non-finite cells masked"  # the transient state maps' wording
 _STREAMLINE_STYLE: dict[str, Any] = {"color": "white", "linewidth": 0.55}
 _STREAMLINE_ARROW_SIZE = 0.55
 _SIGNED_TENSOR_COMPONENTS = frozenset({"Kxy", "Kyx"})  # the shear components may be negative; Kxx and Kyy are positive
-_STANDARD_NUMBER_LOWER = 1e-4
-_STANDARD_NUMBER_UPPER = 1e4
 _MINIMUM_ROUND_TICKS = 2  # a log10 permeability bar labels round values only when at least two fall inside its bands
 _TICK_TOLERANCE = 1e-9  # a round tick at a band end, within rounding, stands inside the bar
 _CONTOUR_PERCENTILES = {"75th": 0.75, "95th": 0.95}  # the red lines of the permeability overlay: |error| at these quantiles
@@ -103,21 +104,6 @@ def _rank_positions(frame: pd.DataFrame, values: np.ndarray, *, descending: bool
             primary,
         )
     )
-
-
-def _fmt_number(value: Any) -> str:
-    """Format one table value with the compact numerical style."""
-    if value is None or pd.isna(value):
-        return ""
-    if isinstance(value, str):
-        return value
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if not np.isfinite(number):
-        return ""
-    return f"{number:.3g}" if _STANDARD_NUMBER_LOWER <= abs(number) < _STANDARD_NUMBER_UPPER else f"{number:.2e}"
 
 
 def _rank_style(table: pd.DataFrame, *, reference_row: int, columns: Sequence[str]) -> pd.DataFrame:
@@ -154,41 +140,43 @@ def _rank_style(table: pd.DataFrame, *, reference_row: int, columns: Sequence[st
     return styles
 
 
-def _channel_outlier_styler(frame: pd.DataFrame, field: presentation.DisplayField, *, top_k: int) -> Styler:
+def _channel_outlier_styler(frame: SteadyTable, field: presentation.DisplayField, *, top_k: int) -> Styler:
     """Build one worst-five-plus-reference channel table: only its error columns are shaded (from two rows on) and no row index shows."""
-    values = np.asarray(pd.to_numeric(frame[field.metric_column], errors="raise"), dtype=float)
-    positions = list(_rank_positions(frame, values, descending=True)[:top_k])
+    values = np.asarray(pd.to_numeric(frame.rows[field.metric_column], errors="raise"), dtype=float)
+    positions = list(_rank_positions(frame.rows, values, descending=True)[:top_k])
     reference_position = presentation.reference_case_position(frame)
     parameters = presentation.metadata_parameters((frame,))
-    rmse_column = f"normalized RMSE [{field.label}]"
+    rmse_column = f"Normalized RMSE {field.label} [{field_labels.display_unit('1')}]"  # the summary table's headings
+    l2_column = display_labels.table_heading("physical_relative_l2")
     rows: list[dict[str, Any]] = []
     for position in (*positions, reference_position):
-        source = frame.iloc[int(position)]
+        source = frame.rows.iloc[int(position)]
         is_reference = int(position) == reference_position
         row: dict[str, Any] = {
             # The case number is an identity, written whole, never rounded by the numeric formatter.
             "Case": f"{int(source['case_index'])}{' (Ref)' if is_reference else ''}",
             rmse_column: float(source[field.metric_column]),
-            "relative L2": float(source["physical_relative_l2"]),
+            l2_column: float(source["physical_relative_l2"]),
         }
         row.update({presentation.metadata_label(column): float(source[column]) for column in parameters})
         rows.append(row)
     table = pd.DataFrame(rows)
     reference_row = len(table) - 1
     styler = table.style.hide(axis="index")
-    styler.format(_fmt_number)
+    styler.format({column: tables.number_format(table[column]) for column in table.columns})  # one notation per column
     if len(table) >= _MINIMUM_TABLE_NUMERIC_ROWS:
-        styler.apply(_rank_style, axis=None, reference_row=reference_row, columns=[rmse_column, "relative L2"])
+        styler.apply(_rank_style, axis=None, reference_row=reference_row, columns=[rmse_column, l2_column])
     return styler
 
 
 def plot_outlier_table(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     top_k: int = _DEFAULT_TOP_K,
+    session: EvaluationSession | None = None,
 ) -> widgets.VBox:
     """Return automatically rendered colored channel outlier tables."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     if len(datasets) != 1:
         msg = "The outlier-table view displays one selected dataset."
         raise ValueError(msg)
@@ -196,17 +184,20 @@ def plot_outlier_table(
         msg = "top_k must be a positive integer."
         raise ValueError(msg)
     label, frame = next(iter(datasets.items()))
-    title = layout.case_title("Worst per-channel cases", case_count=len(frame))
-    children: list[widgets.Widget] = [widgets.HTML(f"<h2>{title}</h2>"), widgets.HTML(f"<h3>{escape(label)}</h3>")]
+    title = layout.case_title(
+        "Worst per-channel cases" + layout.dataset_suffix(datasets), case_count=len(frame.rows)
+    )  # a comparison names its dataset
+    # A comparison's subtitle and run key stand under the title, as under every table of the comparison.
+    children: list[widgets.Widget] = [widgets.HTML(f"<h2>{title}</h2>{tables.subtitle_html()}"), widgets.HTML(f"<h3>{escape(label)}</h3>")]
     for field in presentation.display_fields(frame):
         styler = _channel_outlier_styler(frame, field, top_k=top_k)
         children.append(widgets.HTML(f"<h4>Channel {escape(field.label)}</h4>{styler.to_html()}"))
     return widgets.VBox(children)
 
 
-def plot_input_extremes_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def plot_input_extremes_table(*, datasets: Mapping[str, SteadyTable], session: EvaluationSession | None = None) -> widgets.VBox:
     """Return side-by-side min/reference/max metadata tables."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     parameters = presentation.metadata_parameters(tuple(datasets.values()))
     if not parameters:
         msg = "No supported metadata parameters are available."
@@ -217,10 +208,10 @@ def plot_input_extremes_table(*, datasets: Mapping[str, pd.DataFrame]) -> widget
     )
     blocks: list[tuple[str, pd.DataFrame]] = []
     for label, frame in datasets.items():
-        reference = frame.iloc[presentation.reference_case_position(frame, parameters)]
+        reference = frame.rows.iloc[presentation.reference_case_position(frame, parameters)]
         rows = []
         for parameter in parameters:
-            values = np.asarray(pd.to_numeric(frame[parameter], errors="raise"), dtype=float)
+            values = np.asarray(pd.to_numeric(frame.rows[parameter], errors="raise"), dtype=float)
             reference_value = float(reference[parameter])
             minimum = float(np.min(values))
             maximum = float(np.max(values))
@@ -238,19 +229,19 @@ def plot_input_extremes_table(*, datasets: Mapping[str, pd.DataFrame]) -> widget
     return tables.grouped_styled_dataframes(blocks, title=title, columns=len(blocks))
 
 
-def _selected_position(frame: pd.DataFrame, row_position: int) -> int:
+def _selected_position(frame: SteadyTable, row_position: int) -> int:
     """Validate one zero-based saved-membership position."""
     if isinstance(row_position, bool) or not isinstance(row_position, Integral):
         msg = "row_position must be an integer."
         raise TypeError(msg)
     position = int(row_position)
-    if not 0 <= position < len(frame):
+    if not 0 <= position < len(frame.rows):
         msg = "row_position is outside the artifact membership."
         raise IndexError(msg)
     return position
 
 
-def _models_suffix(datasets: Mapping[str, pd.DataFrame], keys: Sequence[str]) -> str:
+def _models_suffix(datasets: Mapping[str, SteadyTable], keys: Sequence[str]) -> str:
     """
     Return the title suffix naming the compared models ``keys`` by the workspace short labels the panel's ``DisplayFrames`` carry.
 
@@ -259,9 +250,9 @@ def _models_suffix(datasets: Mapping[str, pd.DataFrame], keys: Sequence[str]) ->
     return layout.models_suffix([datasets.title_labels[key] for key in keys] if isinstance(datasets, dataset_cuts.DisplayFrames) else [])
 
 
-def _single_dataset(datasets: Mapping[str, pd.DataFrame]) -> tuple[str, pd.DataFrame]:
+def _single_dataset(datasets: Mapping[str, SteadyTable], *, session: EvaluationSession | None) -> tuple[str, SteadyTable]:
     """Return the model title suffix (``_models_suffix``) and the frame of the one dataset selected by a local dropdown."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     if len(datasets) != 1:
         msg = "This case view requires one selected dataset."
         raise ValueError(msg)
@@ -269,7 +260,7 @@ def _single_dataset(datasets: Mapping[str, pd.DataFrame]) -> tuple[str, pd.DataF
     return _models_suffix(datasets, (key,)), datasets[key]
 
 
-def _velocity_indices(frame: pd.DataFrame, case: cases.EvaluationCase) -> tuple[int, int]:
+def _velocity_indices(frame: SteadyTable, case: cases.EvaluationCase) -> tuple[int, int]:
     """Return the exact first two TaskSpec velocity-component indices."""
     fields = dataframe.output_group_fields(frame, group_id="velocity")
     if len(fields) < _MINIMUM_VELOCITY_COMPONENTS or any(field not in case.fields for field in fields[:_MINIMUM_VELOCITY_COMPONENTS]):
@@ -280,7 +271,7 @@ def _velocity_indices(frame: pd.DataFrame, case: cases.EvaluationCase) -> tuple[
 
 def _overlay_streamlines(
     axis: Axes,
-    frame: pd.DataFrame,
+    frame: SteadyTable,
     case: cases.EvaluationCase,
     values: np.ndarray,
     *,
@@ -329,7 +320,7 @@ def _require_scale_mode(scale_mode: str) -> str:
 
 
 def _error_values(
-    reference: np.ndarray, prediction: np.ndarray, *, error_mode: str, frame: pd.DataFrame, field: presentation.DisplayField
+    reference: np.ndarray, prediction: np.ndarray, *, error_mode: str, frame: SteadyTable, field: presentation.DisplayField
 ) -> error_diagnostics.SelectedErrorMap:
     """Compute only the selected existing-location field error."""
     mode = _require_error_mode(error_mode)
@@ -415,7 +406,7 @@ def _error_scale(result: error_diagnostics.SelectedErrorMap) -> tuple[field_maps
     )
 
 
-def _resolve_display_field(frame: pd.DataFrame, field: str | None) -> presentation.DisplayField:
+def _resolve_display_field(frame: SteadyTable, field: str | None) -> presentation.DisplayField:
     """Resolve one canonical key or concise display label."""
     available = presentation.display_fields(frame)
     if field is None:
@@ -430,7 +421,7 @@ def _resolve_display_field(frame: pd.DataFrame, field: str | None) -> presentati
     raise ValueError(msg)
 
 
-def _sample_title(frame: pd.DataFrame, position: int, suffix: str, view: str | None = None) -> str:
+def _sample_title(frame: SteadyTable, position: int, suffix: str, view: str | None = None) -> str:
     """
     Return «view · Material, role — Case N» of one saved row and the model ``suffix`` (``_models_suffix``), the caption of every case map.
 
@@ -439,14 +430,14 @@ def _sample_title(frame: pd.DataFrame, position: int, suffix: str, view: str | N
     its generation case ID, an identifier. Like the transient title, the model is named by the workspace short label
     (``FNO · B · seed 9``) for a single run and in a comparison alike, never by the run's full name.
     """
-    material = frame.iloc[position].get("material_family")
+    material = frame.rows.iloc[position].get("material_family")
     if not isinstance(material, str) or not material:
         msg = "A sample title requires the row's material_family metadata."
         raise dataframe.ComparisonCompatibilityError(msg)
-    role = str(frame.attrs.get("dataset_role") or "unspecified")
+    role = frame.metadata.dataset_role or "unspecified"
     parts = (view, display_labels.material_role_display_label(material, role))
     caption = " · ".join(part for part in parts if part is not None)
-    return layout.case_title(caption, case_number=presentation.case_number(frame, position)) + suffix
+    return layout.case_title(caption, case_number=presentation.case_number(frame.rows, position)) + suffix
 
 
 def _draw_map(
@@ -573,7 +564,7 @@ def _contour_note(
     named = [name for name, level in zip(_CONTOUR_PERCENTILES, percentiles, strict=True) if level in drawn]
     unit = "" if result.scale is not None else f" {field_labels.display_unit(result.unit, quantity_kind='difference')}"
     symbol = error_diagnostics.NORMALIZED_ERROR_SYMBOL if result.scale is not None else "|e|"
-    values = ("both " if len(drawn) < len(named) else "") + " and ".join(layout.significant(level) for level in drawn)
+    values = ("both " if len(drawn) < len(named) else "") + " and ".join(map_layout.significant(level) for level in drawn)
     lines = "lines" if len(drawn) > 1 else "line"
     return f"red {lines}: {symbol} of {field.matplotlib_label} at its {' and '.join(named)} percentile, {values}{unit}"
 
@@ -581,11 +572,12 @@ def _contour_note(
 def _plot_prediction_overview(
     *,
     suffix: str,
-    frame: pd.DataFrame,
+    frame: SteadyTable,
     row_position: int,
     error_mode: str,
     context: str | None,
     display_spatial_stride: display_grid.DisplayStride,
+    session: EvaluationSession | None,
     fields: Sequence[str] | None = None,
 ) -> Figure:
     """
@@ -601,7 +593,7 @@ def _plot_prediction_overview(
     scale rule.
     """
     position = _selected_position(frame, row_position)
-    case = cases.load_case(frame, position)
+    case = cases.load_case(frame, position, session=session)
     if fields is None:
         shown = tuple(field for field in presentation.display_fields(frame) if not field.is_magnitude)
     else:
@@ -651,14 +643,15 @@ def _plot_prediction_overview(
 
 def plot_sample_prediction_overview(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     row_position: int = 0,
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     display_spatial_stride: display_grid.DisplayStride = "auto",
     fields: Sequence[str] | None = None,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Plot reference, prediction, and the selected error of every learned field for one case, or of ``fields`` ("p", "U")."""
-    suffix, frame = _single_dataset(datasets)
+    suffix, frame = _single_dataset(datasets, session=session)
     return _plot_prediction_overview(
         suffix=suffix,
         frame=frame,
@@ -666,18 +659,20 @@ def plot_sample_prediction_overview(
         error_mode=error_mode,
         context=None,
         display_spatial_stride=display_spatial_stride,
+        session=session,
         fields=fields,
     )
 
 
 def plot_permeability_error_overlay(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     row_position: int = 0,
     channel: str = "U",
     kappa_scale: str = "log10(kappa)",
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """
     Plot the 2 x 3 permeability tensor, error, and reference view on the shared fixed map grid.
@@ -688,9 +683,9 @@ def plot_permeability_error_overlay(
     overview. Red lines mark the displayed error at its 75th and 95th percentile on every tensor and reference panel, and the note
     names those that draw a line with their values (``_contour_note``).
     """
-    suffix, frame = _single_dataset(datasets)
+    suffix, frame = _single_dataset(datasets, session=session)
     position = _selected_position(frame, row_position)
-    case = cases.load_case(frame, position)
+    case = cases.load_case(frame, position, session=session)
     if case.permeability is None:
         msg = "Permeability context is unavailable."
         raise dataframe.ComparisonCompatibilityError(msg)
@@ -755,11 +750,12 @@ def plot_permeability_error_overlay(
 
 def plot_pressure_velocity_comparison(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     row_position: int = 0,
     models: Sequence[str] | None = None,
     scale_mode: str = "Independent",
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """
     Plot pressure and speed of the reference and of each selected model: rows p and |u|, columns Reference, then the models in order.
@@ -768,14 +764,14 @@ def plot_pressure_velocity_comparison(
     map has discrete round levels over the 5th to the 95th percentile of its own values ("Independent") or of the reference
     ("Shared (GT)"), arrows marking the values beyond; the speed maps carry streamlines of their field pair.
     """
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     labels = tuple(datasets) if models is None else tuple(models)
     if not labels or len(set(labels)) != len(labels) or any(label not in datasets for label in labels):
         msg = "models must name distinct displayed models."
         raise ValueError(msg)
     frames = [datasets[label] for label in labels]
     position = _selected_position(frames[0], row_position)
-    model_cases = [cases.load_case(frame, position) for frame in frames]
+    model_cases = [cases.load_case(frame, position, session=session) for frame in frames]
     first_case = model_cases[0]
     first_grid = display_grid.spatial_grid_identity(
         first_case.coordinates, coordinate_units=first_case.coordinate_units, field_order=first_case.fields
@@ -822,24 +818,25 @@ def plot_pressure_velocity_comparison(
     return figure
 
 
-def _outlier_positions(frame: pd.DataFrame, field: presentation.DisplayField, *, top_k: int) -> tuple[int, ...]:
+def _outlier_positions(frame: SteadyTable, field: presentation.DisplayField, *, top_k: int) -> tuple[int, ...]:
     """Return worst channel positions followed by the parameter-centre reference."""
-    values = np.asarray(pd.to_numeric(frame[field.metric_column], errors="raise"), dtype=float)
-    worst = tuple(int(position) for position in _rank_positions(frame, values, descending=True)[:top_k])
+    values = np.asarray(pd.to_numeric(frame.rows[field.metric_column], errors="raise"), dtype=float)
+    worst = tuple(int(position) for position in _rank_positions(frame.rows, values, descending=True)[:top_k])
     return (*worst, presentation.reference_case_position(frame))
 
 
 def plot_linked_outlier_cases(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     channel: str = "U",
     selection_index: int = 0,
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     top_k: int = _DEFAULT_TOP_K,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render one of the worst-five-plus-reference cases for a selected channel."""
-    suffix, frame = _single_dataset(datasets)
+    suffix, frame = _single_dataset(datasets, session=session)
     field = _resolve_display_field(frame, channel)
     positions = _outlier_positions(frame, field, top_k=top_k)
     if isinstance(selection_index, bool) or not isinstance(selection_index, int) or not 0 <= selection_index < len(positions):
@@ -855,20 +852,22 @@ def plot_linked_outlier_cases(
         error_mode=error_mode,
         context=context,
         display_spatial_stride=display_spatial_stride,
+        session=session,
         fields=fields,
     )
 
 
 def plot_linked_input_extreme_cases(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     parameter: str,
     selection_index: int = 0,
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     display_spatial_stride: display_grid.DisplayStride = "auto",
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render the minimum or maximum case for one supported metadata parameter."""
-    suffix, frame = _single_dataset(datasets)
+    suffix, frame = _single_dataset(datasets, session=session)
     parameters = presentation.metadata_parameters((frame,))
     if parameter not in parameters:
         msg = f"Unsupported metadata parameter {parameter!r}."
@@ -876,8 +875,8 @@ def plot_linked_input_extreme_cases(
     if selection_index not in {0, 1}:
         msg = "selection_index must be 0 (minimum) or 1 (maximum)."
         raise IndexError(msg)
-    values = np.asarray(pd.to_numeric(frame[parameter], errors="raise"), dtype=float)
-    order = _rank_positions(frame, values, descending=selection_index == 1)
+    values = np.asarray(pd.to_numeric(frame.rows[parameter], errors="raise"), dtype=float)
+    order = _rank_positions(frame.rows, values, descending=selection_index == 1)
     context = f"Input extreme: {presentation.metadata_label(parameter)} {'minimum' if selection_index == 0 else 'maximum'}"
     return _plot_prediction_overview(
         suffix=suffix,
@@ -886,4 +885,5 @@ def plot_linked_input_extreme_cases(
         error_mode=error_mode,
         context=context,
         display_spatial_stride=display_spatial_stride,
+        session=session,
     )

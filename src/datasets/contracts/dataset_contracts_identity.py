@@ -60,9 +60,10 @@ _DATASET_CONVERSION_CONTRACTS: Final = {
     },
     "transient_drying": {
         "schema_kind": "dataset_conversion_contract",
-        "transition_selection": "consecutive_regular_states_excluding_irregular_stop",
+        "state_selection": "every_regular_state_on_the_stored_clock_with_the_exact_stop_kept_diagnostic",
+        "schedule_selection": "per_case_inlet_schedule_nodes_including_startup_ramp",
         "target_semantics": "stored_next_state",
-        "payload_semantics": "portable_source_hdf5_transition_index",
+        "payload_semantics": "portable_source_hdf5_case_index_and_stored_case_pt_shards",
     },
 }
 _REQUIRED_KEYS = frozenset(

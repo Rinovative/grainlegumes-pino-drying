@@ -10,9 +10,11 @@ Responsibilities:
   - Hash each file identity at most once per process
   - Recognize Optuna trial leaves from the validated layout recorded in a saved run config and refuse them with one wording
   - Build and validate the runtime provenance key set both tasks persist
+  - Read the condition-C airflow run identity a provenance document records, for stage reuse and rebuild guidance
   - Own the per-case NPZ file name, which is the Dataset package case ID
   - Declare the per-task analysis projection and the producer evidence every artifact of both tasks records
-  - Own the freshness guard for requested artifacts and stages and the producer check of every comparison
+  - Own the freshness guard for requested artifacts and stages, and for every comparison the producer check and the refusal
+    of validation beside a held-out role
 
 Design principles:
   - Persisted names and schema values have one authoritative owner
@@ -60,7 +62,8 @@ INFERENCE_PRECISION = "float32"
 _RUNTIME_REQUIRED_KEYS = frozenset(
     {"requested_policy", "resolved_device", "device_type", "pytorch_version", "precision", "inference_batch_size", "source_tree_id"}
 )
-_RUNTIME_OPTIONAL_KEYS = frozenset({"cuda_index", "cuda_device_name", "cuda_build_version"})
+# airflow_run_dir: where a transient build read its condition-C steady run, a locator for rebuild commands only.
+_RUNTIME_OPTIONAL_KEYS = frozenset({"cuda_index", "cuda_device_name", "cuda_build_version", "airflow_run_dir"})
 NORMALIZED_OBJECTIVE_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 EVAL_PAD = 2
 # Per-case group-weighted relative norms; NaN marks a reference below its floor, never an invalid prediction alone.
@@ -97,7 +100,9 @@ _ANALYSIS_FILES: Final = (
 )
 _ANALYSIS_EXEMPTIONS: Final = {
     "analysis/artifacts/analysis_artifact_performance.py": "operational progress and performance reporting, outside scientific identity",
+    "analysis/artifacts/analysis_artifact_tables.py": "in-memory return transport of the raw steady table after persistence, never written",
     "analysis/evaluation/evaluation_artifact_loader.py": "admission reads persisted artifacts and produces none",
+    "analysis/presentation/analysis_presentation_tables.py": "in-memory pair of rows and metadata after persistence, never written to an artifact",
     "experiments/config/experiments_config_loader.py": "admission of the saved resolved config, whose recorded identities bind the run",
     "experiments/experiments_run.py": "admission of the completed run and its checkpoints, bound by their recorded identities",
     "learning/losses/learning_losses_factory.py": "training H1 loss constructor of the metric module, never reached by artifact metrics",
@@ -116,7 +121,10 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "learning/inference/learning_inference.py",
         ),
         excluded_markers=("transient",),
-        exemptions=_ANALYSIS_EXEMPTIONS,
+        exemptions={
+            **_ANALYSIS_EXEMPTIONS,
+            "domain/domain_time_axis.py": "transient evaluated-step arithmetic of the shared plan; a steady plan names no step",
+        },
         includes=(learning.training.checkpoint.MODEL_PROJECTIONS["steady_flow"],),
     ),
     "transient_drying": common.code_identity.CodeProjection(
@@ -132,16 +140,20 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "analysis/evaluation/evaluation_transient_validity.py",
             "datasets/packages/dataset_packages_generated_batch.py",
             "domain/domain_moisture.py",
+            "domain/domain_time_axis.py",
             "experiments/experiments_matched_budget.py",
+            "learning/inference/learning_inference.py",
+            "learning/inference/learning_inference_airflow.py",
             "learning/inference/learning_inference_transient.py",
         ),
-        excluded_markers=("steady", "_pino"),
+        # Condition C runs a steady model, so steady prediction code is a member here, never cross-task code.
+        excluded_markers=("_pino",),
         exemptions={
             **_ANALYSIS_EXEMPTIONS,
             "analysis/artifacts/analysis_artifact_generation.py": "steady artifact writer, reached through the service's task dispatch",
-            "domain/physics/domain_physics_brinkman.py": "steady Brinkman residual contract, reached only by steady artifacts",
-            "domain/physics/domain_physics_contracts.py": "steady physics-kind vocabulary, reached only by the steady payload check",
-            "learning/inference/learning_inference.py": "steady inference reconstruction, reached through the service's task dispatch",
+            "datasets/packages/dataset_packages_planning.py": (
+                "Dataset planner admission of condition C's airflow cases; it selects and refuses cases, the conversion is a member"
+            ),
             "learning/training/learning_training_budget.py": (
                 "admission of a completed lineage from its recorded budget state, bound by the checkpoint and receipt digests"
             ),
@@ -152,7 +164,7 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
                 "training handoff publication; artifacts use only its directory name and bind the manifest bytes by digest"
             ),
         },
-        includes=(learning.training.checkpoint.MODEL_PROJECTIONS["transient_drying"],),
+        includes=(learning.training.checkpoint.MODEL_PROJECTIONS["transient_drying"], learning.training.checkpoint.MODEL_PROJECTIONS["steady_flow"]),
     ),
 }
 
@@ -406,7 +418,7 @@ def validate_runtime_provenance(value: object) -> int:
     if missing or unexpected:
         msg = f"Artifact runtime provenance schema mismatch: missing={missing}, unexpected={unexpected}."
         raise ValueError(msg)
-    texts = ("requested_policy", "resolved_device", "device_type", "pytorch_version", "cuda_device_name", "cuda_build_version")
+    texts = ("requested_policy", "resolved_device", "device_type", "pytorch_version", "cuda_device_name", "cuda_build_version", "airflow_run_dir")
     if any(key in value and (not isinstance(value[key], str) or not value[key]) for key in texts) or value["precision"] != INFERENCE_PRECISION:
         msg = f"Artifact runtime provenance needs non-empty device texts and precision {INFERENCE_PRECISION!r}."
         raise ValueError(msg)
@@ -419,6 +431,13 @@ def validate_runtime_provenance(value: object) -> int:
             msg = f"Artifact runtime {key} must be an integer of at least {minimum}."
             raise TypeError(msg)
     return int(value["inference_batch_size"])
+
+
+def recorded_airflow_run(provenance: object) -> object:
+    """Return the condition-C airflow run identity a provenance document's pipeline record names, None for a B-only or unreadable record."""
+    evaluation = provenance.get("evaluation") if isinstance(provenance, Mapping) else None
+    pipeline = evaluation.get("pipeline_analysis") if isinstance(evaluation, Mapping) else None
+    return pipeline.get("airflow_run") if isinstance(pipeline, Mapping) else None
 
 
 def analysis_producer(task_id: str) -> dict[str, str]:
@@ -445,6 +464,15 @@ def require_current_analysis(provenance: object, *, task_id: str, unit: str, rem
     producer = provenance.get("producer") if isinstance(provenance, Mapping) else None
     recorded = producer.get("analysis_sha256") if isinstance(producer, Mapping) else None
     common.code_identity.require_current_implementation(ANALYSIS_PROJECTIONS[task_id], recorded, unit=unit, remedy=remedy)
+
+
+def refuse_validation_beside_held_out(roles: Iterable[object]) -> None:
+    """Refuse ``validation`` beside any other role, so no read, session or figure mixes its cases with the held-out ones."""
+    named = dict.fromkeys(str(role) for role in roles)
+    if "validation" in named and len(named) > 1:
+        others = [role for role in named if role != "validation"]
+        msg = f"Validation cases are never read beside held-out cases; open 'validation' alone, not with {others}."
+        raise ValueError(msg)
 
 
 def require_common_analysis_producer(provenances: Mapping[str, object], *, scoped: Collection[str] = ()) -> None:

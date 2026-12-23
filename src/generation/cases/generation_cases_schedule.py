@@ -2,25 +2,53 @@
 
 Responsibilities:
   - Compose dedicated smooth, event, and trend processes on the regular time grid
-  - Realize exact temperature and humidity-ratio amplitude and correlation contracts
+  - Realize exact temperature and humidity-ratio amplitude and correlation contracts, refusing before any draw a positive
+    amplitude below the float64 resolution of its base
   - Derive relative humidity thermodynamically and report schedule-quality evidence
   - Build physical COMSOL startup and boundary interpolation tables
-  - Bind requested regular output support independently of sampled schedule support
+  - Refuse startup records without the exact current fields, and bind a recorded startup to the case inputs
+  - Declare the regular output grid independently of the schedule knot grid and the startup ramp
 
 Design principles:
   - One temporal process family serves natural, parameter-OOD, and stress supports
   - Simplex weights mean relative component contribution exactly once
   - Temporal generation remains independent of every spatial-field implementation
+  - Builder and validator derive the table's node order from the knot grid and the ramp alone, and one function
+    rebuilds the canonical knots behind a table for the validator and for Source publication admission
 
 This module does NOT:
   - Generate pressure or other spatial fields, define supports, or add learned channels
   - Infer values from an early solver stop
+  - Choose output times; the output grid only has to lie inside the knot support
+
+Notes:
+  COMSOL table nodes:
+    With the startup ramp enabled the nodes are ``0``, ``duration_h`` and every canonical knot later than
+    ``duration_h``; only a knot within float64 roundoff of ``duration_h`` is the rejoin itself. The rejoin
+    value is the canonical knot schedule at ``duration_h``; the canonical knots it replaces after ``t = 0``
+    are kept in the handoff as ``ramp_replaced_canonical_rows``, a key present only when the ramp replaces
+    such a knot. Hourly knots with a 10 min ramp give ``0, 1/6, 1, 2, ...`` whatever the output interval.
+  Startup state:
+    The ramp starts at the initial bed temperature and the humidity ratio of the mean initial equilibrium RH of
+    the inlet cell row (y = min), without margin or ceiling. Raw-case and full-depth batch input admission re-derive
+    it from the stored float64 inputs (validate_startup_binding); the float32 published fields cannot.
+  Time comparisons:
+    Knot grids are checked against ``start + k * interval``, and clock endpoints, knots and the ramp end are
+    compared, within 16 machine epsilons of their magnitude (at least 1 h), never within
+    ``domain.time_axis.TIME_TOLERANCE_H``, which would move schedule support.
+  Correlation contract:
+    The realized T-omega Pearson coefficient equals ``schedule.corr`` within ``CORRELATION_TOLERANCE`` plus the bound
+    on float64 rounding of the realized nodes, spacing(max|x|) / std(x) per signal: 1e-11 to 2e-11 at 0.01 K and
+    1e-6 kg/kg, of order one near the float64 resolution of a base. Only an exactly constant schedule makes it not
+    applicable.
+
 """
 
 from __future__ import annotations
 
 import copy
 import math
+import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -45,11 +73,47 @@ _MAGNUS_BASE_PRESSURE_PA = 610.94
 _MAGNUS_EXPONENT = 17.625
 _MAGNUS_TEMPERATURE_OFFSET_C = 243.04
 _RELATIVE_HUMIDITY_ROOT_TOLERANCE = 256.0 * np.finfo(np.float64).eps
+# The sampling chain derives humidity-ratio edges from the source-air saturation and the operating RH envelope, so the RH
+# recomputed at such an edge lands within rounding of its bound; the RH bound checks admit the chain's 1e-12 support slack.
+_RELATIVE_HUMIDITY_EDGE_TOLERANCE: Final = 1.0e-12
+_TIME_ROUNDOFF_EPSILONS = 16.0
+COINCIDENT_OUTPUT_TIME_POLICY: Final = "common.time.regular_times_unchanged"
 SEPARATE_OUTPUT_TIME_POLICY: Final = "common.time.regular_times_with_separate_schedule_time_support"
+_OUTPUT_GRID_KEYS: Final = frozenset({"start_h", "stop_h", "interval_h", "node_count"})
 STARTUP_RELATIVE_HUMIDITY_TOLERANCE: Final = 1.0e-12
-STARTUP_POLICY_ID: Final = "coupled_temperature_humidity_equilibrium_minimum_margin"
-_STARTUP_HUMIDITY_START_POLICY: Final = "select_strictest_startup_rh_upper_bound_from_minimum_equilibrium_margin"
-STARTUP_RELATIVE_HUMIDITY_MAX_BASIS: Final = "synthetic_startup_design_bound"
+STARTUP_POLICY_ID: Final = "coupled_temperature_humidity_equilibrium_inlet_row_mean"
+_STARTUP_HUMIDITY_START_POLICY: Final = "mean_initial_equilibrium_rh_of_inlet_cell_row"
+_STARTUP_RECORD_POLICY_KEYS: Final = frozenset(
+    {
+        "policy_id",
+        "enabled",
+        "duration_h",
+        "temperature_start_policy",
+        "humidity_start_policy",
+        "relative_humidity_policy",
+        "pressure_convention",
+        "rejoin_policy",
+    }
+)
+_DISABLED_STARTUP_RECORD_KEYS: Final = _STARTUP_RECORD_POLICY_KEYS | {"canonical_start_relative_humidity"}
+_ENABLED_STARTUP_RECORD_KEYS: Final = _STARTUP_RECORD_POLICY_KEYS | frozenset(
+    {
+        "initial_temperature_K",
+        "inlet_row_equilibrium_rh_minimum",
+        "inlet_row_equilibrium_rh_mean",
+        "inlet_row_equilibrium_rh_maximum",
+        "inlet_row_cell_count",
+        "startup_target_relative_humidity",
+        "startup_humidity_ratio_kg_per_kg",
+        "startup_source_relative_humidity",
+        "continuous_startup_relative_humidity_minimum",
+        "continuous_startup_relative_humidity_maximum",
+        "relative_humidity_tolerance",
+        "canonical_rejoin_time_h",
+        "canonical_rejoin_temperature_K",
+        "canonical_rejoin_humidity_ratio_kg_per_kg",
+    }
+)
 CORRELATION_TOLERANCE: Final = 2.0e-12
 MINIMUM_SMOOTH_SCALE_INTERVALS: Final = 4.0
 MINIMUM_EVENT_WIDTH_INTERVALS: Final = 2.0
@@ -137,20 +201,18 @@ class ComsolBoundarySchedule:
 @dataclass(frozen=True, slots=True)
 class InitialEquilibriumStartup:
     """
-    Validated initial equilibrium-RH state and derived inlet target.
+    Validated initial equilibrium-RH state of the inlet cell row and the derived inlet start state.
 
     Attributes
     ----------
     minimum, mean, maximum : float
-        Exact equilibrium-RH field statistics over all packed-bed cells.
-    dry_margin : float
-        Configured absolute RH reduction from the global minimum.
+        Initial equilibrium-RH statistics over the bottom (inlet) cell row.
+    cell_count : int
+        Number of cells in the inlet row.
     target_relative_humidity : float
-        Initial inlet RH target.
+        Initial inlet RH, the inlet-row mean.
     startup_humidity_ratio : float
         Initial primitive humidity ratio at the active reference pressure.
-    realized_minimum_margin : float
-        Smallest cell-to-inlet initial RH difference.
     source_relative_humidity : float
         Derived startup RH at the source-air temperature.
 
@@ -159,41 +221,69 @@ class InitialEquilibriumStartup:
     minimum: float
     mean: float
     maximum: float
-    dry_margin: float
+    cell_count: int
     target_relative_humidity: float
     startup_humidity_ratio: float
-    realized_minimum_margin: float
     source_relative_humidity: float
 
 
-def _startup_ramp_policy(value: Mapping[str, Any], *, regular_interval: float) -> tuple[bool, float, float, float]:
-    """Return one validated startup-ramp policy."""
+def _time_roundoff(magnitude_h: float) -> float:
+    """Return the float64 roundoff bound in hours for times of the given magnitude, at least that of 1 h."""
+    return _TIME_ROUNDOFF_EPSILONS * float(np.finfo(np.float64).eps) * max(1.0, abs(magnitude_h))
+
+
+def is_later(time_h: Any, reference_h: float) -> np.ndarray:
+    """
+    Return whether each time lies later than ``reference_h`` by more than float64 roundoff.
+
+    Parameters
+    ----------
+    time_h : array_like
+        Times in hours.
+    reference_h : float
+        Reference time in hours.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean array of the shape of ``time_h``; a time within roundoff of the reference is not later.
+
+    """
+    reference = float(reference_h)
+    return np.asarray(time_h, dtype=np.float64) > reference + _time_roundoff(reference)
+
+
+def _on_regular_grid(times: np.ndarray, interval: float) -> bool:
+    """Return whether ``times`` lie at ``times[0] + k * interval`` within the float64 roundoff of their magnitude."""
+    positions = times[0] + interval * np.arange(times.size, dtype=np.float64)
+    return bool(np.all(np.abs(times - positions) <= _time_roundoff(float(np.max(np.abs(positions))))))
+
+
+def validate_startup_ramp_policy(value: Any) -> tuple[bool, float]:
+    """Return ``(enabled, duration_h)`` of one resolved startup-ramp policy with exactly these fields and a finite positive duration."""
     if (
         not isinstance(value, Mapping)
-        or set(value) != {"enabled", "duration_h", "initial_equilibrium_rh_dry_margin", "max_relative_humidity"}
+        or set(value) != {"enabled", "duration_h"}
         or not isinstance(value["enabled"], bool)
         or isinstance(value["duration_h"], bool)
-        or isinstance(value["initial_equilibrium_rh_dry_margin"], bool)
-        or isinstance(value["max_relative_humidity"], bool)
+        or not isinstance(value["duration_h"], numbers.Real)
     ):
-        msg = (
-            "Startup-ramp policy must contain exact boolean enabled and numeric "
-            "duration_h, initial_equilibrium_rh_dry_margin, and max_relative_humidity values."
-        )
+        msg = "Startup-ramp policy must contain exactly a boolean enabled and a numeric duration_h value."
         raise ValueError(msg)
     duration_h = float(value["duration_h"])
-    if not math.isfinite(duration_h) or not 0.0 < duration_h < regular_interval:
-        msg = "Startup-ramp duration_h must be finite, positive, and shorter than the regular interval."
+    if not math.isfinite(duration_h) or duration_h <= 0.0:
+        msg = "Startup-ramp duration_h must be finite and positive."
         raise ValueError(msg)
-    dry_margin = float(value["initial_equilibrium_rh_dry_margin"])
-    if not math.isfinite(dry_margin) or not 0.0 < dry_margin < 1.0:
-        msg = "Startup initial-equilibrium RH dry margin must be finite and lie strictly inside (0, 1)."
+    return value["enabled"], duration_h
+
+
+def _startup_ramp_policy(value: Mapping[str, Any], *, schedule_stop: float) -> tuple[bool, float]:
+    """Return one validated startup-ramp policy whose rejoin precedes the last schedule knot."""
+    enabled, duration_h = validate_startup_ramp_policy(value)
+    if not bool(is_later(schedule_stop, duration_h)):
+        msg = "Startup-ramp duration_h must end before the schedule knot stop."
         raise ValueError(msg)
-    startup_relative_humidity_maximum = float(value["max_relative_humidity"])
-    if not math.isfinite(startup_relative_humidity_maximum) or not 0.0 < startup_relative_humidity_maximum <= 1.0:
-        msg = "Startup max_relative_humidity must be finite and lie inside (0, 1]."
-        raise ValueError(msg)
-    return value["enabled"], duration_h, dry_margin, startup_relative_humidity_maximum
+    return enabled, duration_h
 
 
 def _operational_bounds(metadata: Mapping[str, Any], name: str) -> tuple[float, float]:
@@ -211,13 +301,12 @@ def _operational_bounds(metadata: Mapping[str, Any], name: str) -> tuple[float, 
 
 def derive_initial_equilibrium_startup(
     dry_basis_moisture: np.ndarray,
+    y_coordinates: np.ndarray,
     *,
     initial_temperature: float,
     source_air_temperature: float,
     oswin_parameters: Mapping[str, Any],
-    dry_margin: float,
     pressure: float,
-    startup_relative_humidity_maximum: float,
 ) -> InitialEquilibriumStartup:
     """
     Derive the inlet startup state from the exact initial moisture field.
@@ -225,42 +314,42 @@ def derive_initial_equilibrium_startup(
     Parameters
     ----------
     dry_basis_moisture : numpy.ndarray
-        Exact generated dry-basis moisture field over valid packed-bed cells.
+        Exact generated dry-basis moisture field on the ``(ny, nx)`` packed-bed grid.
+    y_coordinates : numpy.ndarray
+        Cell-centre y coordinates of the same grid; row 0 must be the inlet row at ``y = min``.
     initial_temperature : float
         Initial packed-bed and inlet temperature in kelvin.
     source_air_temperature : float
         Source-air temperature used for heater-only feasibility in kelvin.
     oswin_parameters : Mapping[str, Any]
         Exact A_osw, B_osw, and C_osw material coefficients.
-    dry_margin : float
-        Minimum absolute RH reduction from the global equilibrium-field minimum.
     pressure : float
         Active absolute reference pressure in pascals.
-    startup_relative_humidity_maximum : float
-        Dedicated deterministic startup-handoff RH ceiling.
 
     Returns
     -------
     InitialEquilibriumStartup
-        Validated field statistics and thermodynamic startup state.
+        Validated inlet-row statistics and thermodynamic startup state.
 
     Raises
     ------
     ValueError
-        If the field, sorption state, margin, psychrometric conversion, or
-        thermodynamic feasibility contract is invalid.
+        If the field, its row orientation, the sorption state, the start RH, the psychrometric conversion, or
+        heater-only feasibility is invalid.
 
     Notes
     -----
-    The global minimum of the maintained inverse-Oswin field sets the
-    margin-derived upper bound. The deterministic target is the strictest
-    compatible applicable upper bound; no clipping or sampled approximation is
-    applied.
+    The start RH is the mean inverse-Oswin equilibrium RH of the inlet cell row at ``initial_temperature``,
+    without margin or ceiling; it must lie strictly inside (0, 1). No clipping or sampled approximation is applied.
 
     """
     moisture = np.asarray(dry_basis_moisture, dtype=np.float64)
-    if moisture.size == 0 or not np.isfinite(moisture).all() or np.any(moisture < 0.0):
-        msg = "Initial dry-basis moisture field must contain finite non-negative packed-bed cells."
+    y = np.asarray(y_coordinates, dtype=np.float64)
+    if moisture.ndim != _TABLE_RANK or moisture.size == 0 or not np.isfinite(moisture).all() or np.any(moisture < 0.0):
+        msg = "Initial dry-basis moisture field must be a non-empty (ny, nx) grid of finite non-negative packed-bed cells."
+        raise ValueError(msg)
+    if y.shape != moisture.shape or not np.isfinite(y).all() or not (np.all(y[0] == y.min()) and np.all(y[1:] > y.min())):
+        msg = "Startup inlet row must be grid row 0 at y = min, the inlet, with every other row above it."
         raise ValueError(msg)
     if set(oswin_parameters) != {"A_osw", "B_osw", "C_osw"} or any(
         isinstance(oswin_parameters[name], bool) or not isinstance(oswin_parameters[name], (int, float)) for name in oswin_parameters
@@ -272,10 +361,8 @@ def derive_initial_equilibrium_startup(
         or initial_temperature <= 0.0
         or not math.isfinite(source_air_temperature)
         or source_air_temperature <= 0.0
-        or not math.isfinite(dry_margin)
-        or not 0.0 < dry_margin < 1.0
     ):
-        msg = "Startup temperatures must be positive and the absolute dry margin must lie strictly inside (0, 1)."
+        msg = "Startup temperatures must be finite and positive."
         raise ValueError(msg)
     if initial_temperature < source_air_temperature:
         msg = "Startup inlet temperature cannot be below the source-air temperature under heater-only operation."
@@ -288,6 +375,11 @@ def derive_initial_equilibrium_startup(
         b_osw=float(oswin_parameters["B_osw"]),
         c_osw=float(oswin_parameters["C_osw"]),
     )
+    inlet_row = np.asarray(equilibrium, dtype=np.float64)[0]
+    target = float(np.mean(inlet_row))
+    if not 0.0 < target < 1.0:
+        msg = f"Startup RH, the mean initial equilibrium RH of the inlet cell row, must lie strictly inside (0, 1): got {target!r}."
+        raise ValueError(msg)
     reconstructed = domain.moisture.oswin_equilibrium_dry_basis_moisture(
         equilibrium,
         initial_temperature,
@@ -302,33 +394,6 @@ def derive_initial_equilibrium_startup(
         atol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE,
     ):
         msg = "Initial equilibrium RH field is inconsistent with the maintained modified-Oswin relation."
-        raise ValueError(msg)
-    minimum = float(np.min(equilibrium))
-    mean = float(np.mean(equilibrium))
-    maximum = float(np.max(equilibrium))
-    if (
-        not 0.0 <= minimum < 1.0
-        or not 0.0 <= maximum < 1.0
-        or mean < minimum - STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-        or mean > maximum + STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-    ):
-        msg = "Initial equilibrium RH statistics are non-finite or outside physical bounds."
-        raise ValueError(msg)
-
-    margin_upper_bound = minimum - dry_margin
-    if not math.isfinite(startup_relative_humidity_maximum) or not 0.0 < startup_relative_humidity_maximum <= 1.0:
-        msg = "Startup-handoff relative-humidity maximum must be finite and lie inside (0, 1]."
-        raise ValueError(msg)
-    physical_upper_bound = 1.0
-    target = min(margin_upper_bound, startup_relative_humidity_maximum, physical_upper_bound)
-    if not 0.0 < target < 1.0:
-        msg = (
-            "Initial equilibrium startup target has an empty feasible RH interval: "
-            f"equilibrium_minimum={minimum!r}, requested_margin={dry_margin!r}, "
-            f"margin_upper_bound={margin_upper_bound!r}, "
-            f"startup_relative_humidity_maximum={startup_relative_humidity_maximum!r}, "
-            f"physical_interval=(0, {physical_upper_bound!r}], resulting_interval=(0, {target!r}]."
-        )
         raise ValueError(msg)
 
     startup_humidity_ratio = float(
@@ -366,27 +431,46 @@ def derive_initial_equilibrium_startup(
             pressure=pressure,
         )[0]
     )
-    if not 0.0 < source_relative_humidity <= 1.0:
+    if not 0.0 < source_relative_humidity <= 1.0 + _RELATIVE_HUMIDITY_EDGE_TOLERANCE:
         msg = "Startup humidity ratio is infeasible for the maintained source-air temperature."
         raise ValueError(msg)
-    realized_minimum_margin = float(np.min(equilibrium - target))
-    if realized_minimum_margin < dry_margin - STARTUP_RELATIVE_HUMIDITY_TOLERANCE:
-        msg = (
-            "Startup inlet RH does not preserve the requested dry margin for every initial packed-bed cell: "
-            f"realized={realized_minimum_margin!r}, requested={dry_margin!r}, "
-            f"tolerance={STARTUP_RELATIVE_HUMIDITY_TOLERANCE!r}."
-        )
-        raise ValueError(msg)
     return InitialEquilibriumStartup(
-        minimum=minimum,
-        mean=mean,
-        maximum=maximum,
-        dry_margin=dry_margin,
+        minimum=float(np.min(inlet_row)),
+        mean=target,
+        maximum=float(np.max(inlet_row)),
+        cell_count=int(inlet_row.size),
         target_relative_humidity=target,
         startup_humidity_ratio=startup_humidity_ratio,
-        realized_minimum_margin=realized_minimum_margin,
         source_relative_humidity=source_relative_humidity,
     )
+
+
+def _startup_state_record(startup: InitialEquilibriumStartup) -> dict[str, Any]:
+    """Return the handoff fields that record one derived startup state, in handoff order."""
+    return {
+        "inlet_row_equilibrium_rh_minimum": startup.minimum,
+        "inlet_row_equilibrium_rh_mean": startup.mean,
+        "inlet_row_equilibrium_rh_maximum": startup.maximum,
+        "inlet_row_cell_count": startup.cell_count,
+        "startup_target_relative_humidity": startup.target_relative_humidity,
+        "startup_humidity_ratio_kg_per_kg": startup.startup_humidity_ratio,
+        "startup_source_relative_humidity": startup.source_relative_humidity,
+    }
+
+
+def _require_current_startup_record(record: Any, *, enabled: bool) -> Mapping[str, Any]:
+    """Return one startup-ramp record with exactly the current fields of its ramp state, or refuse it for regeneration."""
+    if (
+        not isinstance(record, Mapping)
+        or record.get("enabled") is not enabled
+        or set(record) != (_ENABLED_STARTUP_RECORD_KEYS if enabled else _DISABLED_STARTUP_RECORD_KEYS)
+    ):
+        msg = (
+            "Startup-ramp record does not have exactly the fields of the current inlet-row startup contract; "
+            "regenerate a case recorded under an earlier startup rule, such as the dry margin and RH ceiling."
+        )
+        raise ValueError(msg)
+    return record
 
 
 def _startup_ramp_metadata(
@@ -394,8 +478,6 @@ def _startup_ramp_metadata(
     *,
     enabled: bool,
     duration_h: float,
-    dry_margin: float,
-    startup_relative_humidity_maximum: float,
     initial_temperature: float,
     pressure: float,
     startup: InitialEquilibriumStartup | None,
@@ -421,9 +503,6 @@ def _startup_ramp_metadata(
             "policy_id": STARTUP_POLICY_ID,
             "enabled": False,
             "duration_h": duration_h,
-            "initial_equilibrium_rh_dry_margin": dry_margin,
-            "startup_relative_humidity_max": startup_relative_humidity_maximum,
-            "startup_relative_humidity_max_basis": STARTUP_RELATIVE_HUMIDITY_MAX_BASIS,
             "temperature_start_policy": "disabled_retain_canonical_schedule",
             "humidity_start_policy": "disabled_retain_canonical_schedule",
             "relative_humidity_policy": "derive_from_T_in_bc_and_omega_in_bc",
@@ -442,16 +521,7 @@ def _startup_ramp_metadata(
         "humidity_start_policy": _STARTUP_HUMIDITY_START_POLICY,
         "relative_humidity_policy": "derive_from_T_in_bc_and_omega_in_bc",
         "initial_temperature_K": initial_temperature,
-        "initial_equilibrium_rh_minimum": startup.minimum,
-        "initial_equilibrium_rh_mean": startup.mean,
-        "initial_equilibrium_rh_maximum": startup.maximum,
-        "initial_equilibrium_rh_dry_margin": startup.dry_margin,
-        "startup_relative_humidity_max": startup_relative_humidity_maximum,
-        "startup_relative_humidity_max_basis": STARTUP_RELATIVE_HUMIDITY_MAX_BASIS,
-        "startup_target_relative_humidity": startup.target_relative_humidity,
-        "startup_humidity_ratio_kg_per_kg": startup.startup_humidity_ratio,
-        "startup_source_relative_humidity": startup.source_relative_humidity,
-        "realized_minimum_initial_cell_to_inlet_rh_margin": startup.realized_minimum_margin,
+        **_startup_state_record(startup),
         "continuous_startup_relative_humidity_minimum": startup_extrema[0],
         "continuous_startup_relative_humidity_maximum": startup_extrema[1],
         "relative_humidity_tolerance": STARTUP_RELATIVE_HUMIDITY_TOLERANCE,
@@ -463,37 +533,165 @@ def _startup_ramp_metadata(
     }
 
 
-def regular_output_times(handoff: Mapping[str, Any], regular_times: np.ndarray) -> np.ndarray:
-    """Admit the requested output grid as an exact prefix of sampled support."""
+def regular_output_times(handoff: Mapping[str, Any], knot_times: np.ndarray) -> np.ndarray:
+    """
+    Return the regular output times a boundary handoff declares.
+
+    Parameters
+    ----------
+    handoff : Mapping[str, Any]
+        Persisted ``boundary_handoff`` metadata.
+    knot_times : numpy.ndarray
+        Canonical schedule knot times in hours, starting at zero.
+
+    Returns
+    -------
+    numpy.ndarray
+        The knot times for coincident clocks, otherwise the declared output grid ``k * interval_h``.
+
+    Raises
+    ------
+    ValueError
+        If the policy and grid evidence disagree, the grid is not a zero-based regular grid ending at its
+        last time, or it reaches beyond the knot support.
+
+    """
+    knots = np.asarray(knot_times, dtype=np.float64)
     policy = handoff.get("regular_output_time_policy")
-    if policy == "common.time.regular_times_unchanged" and "regular_output_grid" not in handoff:
-        return np.asarray(regular_times, dtype=np.float64)
+    if policy == COINCIDENT_OUTPUT_TIME_POLICY and "regular_output_grid" not in handoff:
+        return knots
     grid = handoff.get("regular_output_grid")
-    if policy != SEPARATE_OUTPUT_TIME_POLICY or not isinstance(grid, Mapping) or set(grid) != {"start_h", "stop_h", "interval_h", "node_count"}:
-        msg = "Separate sampled support requires an explicit regular output grid and policy."
+    if policy != SEPARATE_OUTPUT_TIME_POLICY or not isinstance(grid, Mapping) or set(grid) != _OUTPUT_GRID_KEYS:
+        msg = "Separate schedule knots require an explicit regular output grid and policy."
         raise ValueError(msg)
-    count = grid["node_count"]
-    if isinstance(count, bool) or not isinstance(count, int) or not _MINIMUM_SCHEDULE_NODES <= count <= len(regular_times):
-        msg = "Requested regular output grid must fit the sampled schedule support."
+    count, interval = grid["node_count"], grid["interval_h"]
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or count < _MINIMUM_SCHEDULE_NODES
+        or any(isinstance(grid[name], bool) or not isinstance(grid[name], (int, float)) for name in ("start_h", "stop_h", "interval_h"))
+        or not math.isfinite(float(interval))
+        or float(interval) <= 0.0
+    ):
+        msg = "Regular output grid needs an integer node count of at least two and a positive finite interval."
         raise ValueError(msg)
-    expected = {
-        "start_h": float(regular_times[0]),
-        "stop_h": float(regular_times[count - 1]),
-        "interval_h": float(regular_times[1] - regular_times[0]),
-        "node_count": count,
-    }
-    if any(isinstance(grid[name], bool) for name in ("start_h", "stop_h", "interval_h")) or dict(grid) != expected:
-        msg = "Requested regular output grid must be an exact prefix of sampled support."
+    times = np.arange(count, dtype=np.float64) * float(interval)
+    if float(grid["start_h"]) != 0.0 or float(grid["stop_h"]) != float(times[-1]):
+        msg = "Regular output grid must start at 0 h and stop at its last regular time."
         raise ValueError(msg)
-    return np.asarray(regular_times[:count], dtype=np.float64)
+    if knots.ndim != 1 or knots.size < _MINIMUM_SCHEDULE_NODES or knots[0] != 0.0 or bool(is_later(times[-1], float(knots[-1]))):
+        msg = "Regular output grid must lie inside the schedule knot support."
+        raise ValueError(msg)
+    return times
+
+
+def boundary_node_times(knot_times: np.ndarray, *, ramp_duration_h: float | None) -> np.ndarray:
+    """
+    Return the COMSOL table node times of one knot grid and startup ramp.
+
+    Parameters
+    ----------
+    knot_times : numpy.ndarray
+        Canonical schedule knot times in hours, starting at zero.
+    ramp_duration_h : float or None
+        Duration of the enabled startup ramp, or ``None`` when the ramp is disabled.
+
+    Returns
+    -------
+    numpy.ndarray
+        The knots unchanged without a ramp, otherwise ``0``, ``ramp_duration_h`` and every knot later than it
+        by more than float64 roundoff (:func:`is_later`).
+
+    """
+    knots = np.asarray(knot_times, dtype=np.float64)
+    if ramp_duration_h is None:
+        return knots.copy()
+    duration_h = float(ramp_duration_h)
+    return np.concatenate((knots[:1], [duration_h], knots[is_later(knots, duration_h)]))
+
+
+def _canonical_rejoin_row(canonical_rows: np.ndarray, duration_h: float) -> np.ndarray:
+    """Return the canonical knot schedule at the end of the ramp as one ``(t, T_in_bc, omega_in_bc)`` row."""
+    values = domain.time_axis.PiecewiseLinearSchedule(canonical_rows[:, 0], canonical_rows[:, 1:]).at(duration_h)
+    return np.concatenate(([duration_h], values))
+
+
+def canonical_knot_rows(
+    schedule_values: np.ndarray,
+    handoff: Mapping[str, Any],
+    *,
+    knot_times: np.ndarray,
+    ramp_duration_h: float | None,
+) -> np.ndarray:
+    """
+    Reconstruct the canonical knot rows behind one COMSOL table and check its rejoin evidence.
+
+    Parameters
+    ----------
+    schedule_values : numpy.ndarray
+        Final COMSOL table with columns ``t``, ``T_in_bc`` and ``omega_in_bc``.
+    handoff : Mapping[str, Any]
+        Persisted ``boundary_handoff`` metadata of the table.
+    knot_times : numpy.ndarray
+        Canonical schedule knot times in hours, starting at zero.
+    ramp_duration_h : float or None
+        Duration of the enabled startup ramp, or ``None`` when the ramp is disabled.
+
+    Returns
+    -------
+    numpy.ndarray
+        The table itself without a ramp; otherwise the canonical start row, the knots the ramp replaces, and
+        the table rows after the rejoin.
+
+    Raises
+    ------
+    ValueError
+        If the table times differ from :func:`boundary_node_times`, the start row or the replaced knots do not
+        rebuild the knot grid, or the rejoin row or node is not the canonical knot schedule at the ramp's end.
+
+    """
+    values = np.asarray(schedule_values, dtype=np.float64)
+    knots = np.asarray(knot_times, dtype=np.float64)
+    width = len(profiles.SCHEDULE_FIELDS)
+    node_times = boundary_node_times(knots, ramp_duration_h=ramp_duration_h)
+    if values.shape != (node_times.size, width) or not np.array_equal(values[:, 0], node_times):
+        msg = "COMSOL boundary table times disagree with the schedule knots and the startup ramp."
+        raise ValueError(msg)
+    start = np.asarray(handoff.get("canonical_start_row"), dtype=np.float64)
+    if ramp_duration_h is None:
+        if "ramp_replaced_canonical_rows" in handoff or handoff.get("rejoin_row") is not None or not np.array_equal(start, values[0]):
+            msg = "Disabled COMSOL startup ramp must retain the canonical schedule exactly."
+            raise ValueError(msg)
+        return values
+    replaced_count = knots.size + 1 - node_times.size
+    replaced = np.asarray(handoff.get("ramp_replaced_canonical_rows", np.empty((0, width))), dtype=np.float64)
+    if (
+        ("ramp_replaced_canonical_rows" in handoff) != (replaced_count > 0)
+        or replaced.shape != (replaced_count, width)
+        or start.shape != (width,)
+        or not np.isfinite(replaced).all()
+        or not np.isfinite(start).all()
+    ):
+        msg = "COMSOL startup handoff must record the canonical start row and exactly the canonical knots the ramp replaces."
+        raise ValueError(msg)
+    canonical_rows = np.concatenate((start[np.newaxis, :], replaced, values[2:]), axis=0)
+    if not np.array_equal(canonical_rows[:, 0], knots):
+        msg = "COMSOL startup handoff does not reconstruct the canonical knot grid."
+        raise ValueError(msg)
+    rejoin = _canonical_rejoin_row(canonical_rows, float(ramp_duration_h))
+    if not np.array_equal(values[1], rejoin) or not np.array_equal(np.asarray(handoff.get("rejoin_row"), dtype=np.float64), rejoin):
+        msg = "COMSOL startup rejoin node is invalid: it differs from the canonical knot schedule at the end of the ramp."
+        raise ValueError(msg)
+    return canonical_rows
 
 
 def _boundary_handoff_metadata(
     canonical: Schedule,
     *,
     startup_metadata: Mapping[str, Any],
-    regular_interval: float,
+    knot_interval: float,
     rejoin_row: np.ndarray | None,
+    replaced_rows: np.ndarray,
     output_time_contract: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Describe how the canonical schedule becomes the COMSOL interpolation table."""
@@ -504,13 +702,15 @@ def _boundary_handoff_metadata(
         "canonical_regular_grid": {
             "start_h": float(canonical_values[0, 0]),
             "stop_h": float(canonical_values[-1, 0]),
-            "interval_h": regular_interval,
+            "interval_h": knot_interval,
             "node_count": int(canonical_values.shape[0]),
         },
         "canonical_start_row": [float(value) for value in canonical_values[0]],
         "rejoin_row": None if rejoin_row is None else [float(value) for value in rejoin_row],
-        "regular_output_time_policy": "common.time.regular_times_unchanged",
+        "regular_output_time_policy": COINCIDENT_OUTPUT_TIME_POLICY,
     }
+    if replaced_rows.size:
+        result["ramp_replaced_canonical_rows"] = [[float(value) for value in row] for row in replaced_rows]
     if output_time_contract is not None:
         output_times = np.asarray(output_time_contract["regular_times"], dtype=np.float64)
         result["regular_output_time_policy"] = SEPARATE_OUTPUT_TIME_POLICY
@@ -521,12 +721,12 @@ def _boundary_handoff_metadata(
             "node_count": int(output_times.size),
         }
         if not np.array_equal(regular_output_times(result, canonical_values[:, 0]), output_times):
-            msg = "Requested regular output times must retain the exact sampled support prefix."
+            msg = "Requested regular output times must form a zero-based regular grid inside the schedule knot support."
             raise ValueError(msg)
     return result
 
 
-def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centralized primitive and derived-RH validation
+def validate_comsol_boundary_schedule(
     schedule_values: np.ndarray,
     *,
     regular_times: np.ndarray,
@@ -536,7 +736,31 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
     pressure: float,
     metadata: Mapping[str, Any],
 ) -> None:
-    """Validate the primitive COMSOL boundary and continuous derived-RH contract."""
+    """
+    Validate the primitive COMSOL boundary and continuous derived-RH contract.
+
+    Parameters
+    ----------
+    schedule_values : numpy.ndarray
+        Final COMSOL table with columns ``t``, ``T_in_bc`` and ``omega_in_bc``.
+    regular_times : numpy.ndarray
+        Canonical schedule knot times in hours; the output grid is read from ``metadata`` instead.
+    startup_ramp : Mapping[str, Any]
+        Resolved startup-ramp policy.
+    initial_temperature, source_air_temperature, pressure : float
+        Initial bed temperature and source-air temperature in kelvin, reference pressure in pascals.
+    metadata : Mapping[str, Any]
+        Realized schedule diagnostics including ``boundary_handoff``.
+
+    Raises
+    ------
+    TypeError
+        If metadata or its handoff provenance is not a mapping.
+    ValueError
+        If node times, rejoin, startup evidence, output grid, or thermodynamic and operational bounds
+        violate the contract.
+
+    """
     if not isinstance(metadata, Mapping):
         msg = "COMSOL boundary schedule metadata must be a mapping."
         raise TypeError(msg)
@@ -545,30 +769,13 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
     if regular.ndim != 1 or regular.size < _MINIMUM_SCHEDULE_NODES or not np.isfinite(regular).all():
         msg = "COMSOL boundary handoff requires finite canonical regular times."
         raise ValueError(msg)
-    differences = np.diff(regular)
-    regular_interval = float(differences[0])
-    tolerance = np.finfo(np.float64).eps * max(1.0, abs(regular_interval)) * 16
-    if (
-        not math.isfinite(regular_interval)
-        or regular_interval <= 0.0
-        or not np.allclose(differences, regular_interval, rtol=0.0, atol=tolerance)
-        or regular[0] != 0.0
-    ):
+    regular_interval = float(regular[1] - regular[0])
+    if not math.isfinite(regular_interval) or regular_interval <= 0.0 or regular[0] != 0.0 or not _on_regular_grid(regular, regular_interval):
         msg = "COMSOL boundary handoff requires a regular canonical grid beginning at t=0."
         raise ValueError(msg)
-    enabled, duration_h, dry_margin, startup_relative_humidity_maximum = _startup_ramp_policy(
-        startup_ramp,
-        regular_interval=regular_interval,
-    )
-    expected_times = np.concatenate((regular[:1], [duration_h], regular[1:])) if enabled else regular
-    if (
-        values.ndim != _TABLE_RANK
-        or values.shape != (expected_times.size, len(profiles.SCHEDULE_FIELDS))
-        or not np.isfinite(values).all()
-        or not np.array_equal(values[:, 0], expected_times)
-        or np.any(np.diff(values[:, 0]) <= 0.0)
-    ):
-        msg = "COMSOL boundary schedule has invalid shape, times, ordering, or finite values."
+    enabled, duration_h = _startup_ramp_policy(startup_ramp, schedule_stop=float(regular[-1]))
+    if values.ndim != _TABLE_RANK or values.shape[1] != len(profiles.SCHEDULE_FIELDS) or not np.isfinite(values).all():
+        msg = "COMSOL boundary schedule has invalid shape or non-finite values."
         raise ValueError(msg)
     if (
         not math.isfinite(initial_temperature)
@@ -608,6 +815,8 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
     }
     if handoff.get("regular_output_time_policy") == SEPARATE_OUTPUT_TIME_POLICY:
         expected_handoff_keys.add("regular_output_grid")
+    if "ramp_replaced_canonical_rows" in handoff:  # canonical_knot_rows decides whether the ramp replaces knots
+        expected_handoff_keys.add("ramp_replaced_canonical_rows")
     regular_output_times(handoff, regular)
     if set(handoff) != expected_handoff_keys:
         msg = "COMSOL boundary handoff provenance has invalid fields."
@@ -618,16 +827,10 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
         "interval_h": regular_interval,
         "node_count": int(regular.size),
     }
-    canonical_start = np.asarray(handoff["canonical_start_row"], dtype=np.float64)
-    if (
-        handoff["representation"] != "comsol_linear_interpolation_table"
-        or handoff["canonical_regular_grid"] != expected_grid_metadata
-        or canonical_start.shape != (len(profiles.SCHEDULE_FIELDS),)
-        or not np.isfinite(canonical_start).all()
-        or canonical_start[0] != regular[0]
-    ):
+    if handoff["representation"] != "comsol_linear_interpolation_table" or handoff["canonical_regular_grid"] != expected_grid_metadata:
         msg = "COMSOL boundary handoff provenance disagrees with the active schedule contract."
         raise ValueError(msg)
+    canonical_rows = canonical_knot_rows(values, handoff, knot_times=regular, ramp_duration_h=duration_h if enabled else None)
 
     source_phi = humidity_ratio_to_relative_humidity(
         values[:, 2],
@@ -640,73 +843,28 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
         pressure=pressure,
     )
     if (
-        np.any((source_phi <= 0.0) | (source_phi > 1.0))
+        np.any((source_phi <= 0.0) | (source_phi > 1.0 + _RELATIVE_HUMIDITY_EDGE_TOLERANCE))
         or np.any(values[:, 1] < source_air_temperature)
         or physical_phi_minimum <= 0.0
-        or physical_phi_maximum > 1.0
+        or physical_phi_maximum > 1.0 + _RELATIVE_HUMIDITY_EDGE_TOLERANCE
     ):
         msg = "COMSOL boundary schedule violates heater-only or physical humidity constraints."
         raise ValueError(msg)
 
-    startup_metadata = handoff["startup_ramp"]
-    if not isinstance(startup_metadata, Mapping):
-        msg = "COMSOL startup-ramp provenance must be a mapping."
-        raise TypeError(msg)
+    startup_metadata = _require_current_startup_record(handoff["startup_ramp"], enabled=enabled)
     if enabled:
-        expected_startup_keys = {
-            "policy_id",
-            "enabled",
-            "duration_h",
-            "temperature_start_policy",
-            "humidity_start_policy",
-            "relative_humidity_policy",
-            "initial_temperature_K",
-            "initial_equilibrium_rh_minimum",
-            "initial_equilibrium_rh_mean",
-            "initial_equilibrium_rh_maximum",
-            "initial_equilibrium_rh_dry_margin",
-            "startup_relative_humidity_max",
-            "startup_relative_humidity_max_basis",
-            "startup_target_relative_humidity",
-            "startup_humidity_ratio_kg_per_kg",
-            "startup_source_relative_humidity",
-            "realized_minimum_initial_cell_to_inlet_rh_margin",
-            "continuous_startup_relative_humidity_minimum",
-            "continuous_startup_relative_humidity_maximum",
-            "relative_humidity_tolerance",
-            "canonical_rejoin_time_h",
-            "canonical_rejoin_temperature_K",
-            "canonical_rejoin_humidity_ratio_kg_per_kg",
-            "pressure_convention",
-            "rejoin_policy",
-        }
-        if set(startup_metadata) != expected_startup_keys:
-            msg = "Enabled coupled startup-ramp provenance has invalid fields."
-            raise ValueError(msg)
-        fraction = duration_h / regular_interval
-        expected_rejoin = canonical_start + fraction * (values[2] - canonical_start)
-        expected_rejoin[0] = duration_h
-        rejoin_row = np.asarray(handoff["rejoin_row"], dtype=np.float64)
-        if (
-            values[0, 1] != initial_temperature
-            or rejoin_row.shape != (len(profiles.SCHEDULE_FIELDS),)
-            or not np.array_equal(values[1], expected_rejoin)
-            or not np.array_equal(rejoin_row, expected_rejoin)
-            or not np.array_equal(values[2:, 0], regular[1:])
-        ):
-            msg = "COMSOL startup node, canonical rejoin node, or retained regular nodes are invalid."
+        rejoin_row = np.asarray(handoff["rejoin_row"], dtype=np.float64)  # equal to the table's rejoin node (canonical_knot_rows)
+        if values[0, 1] != initial_temperature:
+            msg = "COMSOL startup node must start at the initial bed temperature exactly."
             raise ValueError(msg)
 
         numeric_names = (
-            "initial_equilibrium_rh_minimum",
-            "initial_equilibrium_rh_mean",
-            "initial_equilibrium_rh_maximum",
-            "initial_equilibrium_rh_dry_margin",
-            "startup_relative_humidity_max",
+            "inlet_row_equilibrium_rh_minimum",
+            "inlet_row_equilibrium_rh_mean",
+            "inlet_row_equilibrium_rh_maximum",
             "startup_target_relative_humidity",
             "startup_humidity_ratio_kg_per_kg",
             "startup_source_relative_humidity",
-            "realized_minimum_initial_cell_to_inlet_rh_margin",
             "continuous_startup_relative_humidity_minimum",
             "continuous_startup_relative_humidity_maximum",
             "relative_humidity_tolerance",
@@ -719,15 +877,14 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
             or not isinstance(startup_metadata[name], (int, float))
             or not math.isfinite(float(startup_metadata[name]))
             for name in numeric_names
-        ):
+        ) or (isinstance(startup_metadata["inlet_row_cell_count"], bool) or not isinstance(startup_metadata["inlet_row_cell_count"], int)):
             msg = "Enabled coupled startup-ramp provenance contains invalid numeric evidence."
             raise ValueError(msg)
-        initial_minimum = float(startup_metadata["initial_equilibrium_rh_minimum"])
-        initial_mean = float(startup_metadata["initial_equilibrium_rh_mean"])
-        initial_maximum = float(startup_metadata["initial_equilibrium_rh_maximum"])
+        row_minimum = float(startup_metadata["inlet_row_equilibrium_rh_minimum"])
+        row_mean = float(startup_metadata["inlet_row_equilibrium_rh_mean"])
+        row_maximum = float(startup_metadata["inlet_row_equilibrium_rh_maximum"])
         target = float(startup_metadata["startup_target_relative_humidity"])
         startup_humidity_ratio = float(startup_metadata["startup_humidity_ratio_kg_per_kg"])
-        realized_margin = float(startup_metadata["realized_minimum_initial_cell_to_inlet_rh_margin"])
         startup_extrema = derived_relative_humidity_extrema(
             values[:2, 1],
             values[:2, 2],
@@ -754,9 +911,6 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
             and startup_metadata["humidity_start_policy"] == _STARTUP_HUMIDITY_START_POLICY
             and startup_metadata["relative_humidity_policy"] == "derive_from_T_in_bc_and_omega_in_bc"
             and float(startup_metadata["initial_temperature_K"]) == initial_temperature
-            and float(startup_metadata["initial_equilibrium_rh_dry_margin"]) == dry_margin
-            and float(startup_metadata["startup_relative_humidity_max"]) == startup_relative_humidity_maximum
-            and startup_metadata["startup_relative_humidity_max_basis"] == STARTUP_RELATIVE_HUMIDITY_MAX_BASIS
             and float(startup_metadata["relative_humidity_tolerance"]) == STARTUP_RELATIVE_HUMIDITY_TOLERANCE
             and startup_metadata["pressure_convention"] == expected_pressure
             and startup_metadata["rejoin_policy"] == "linearly_interpolate_both_primitives_to_unchanged_canonical_state"
@@ -786,85 +940,31 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
         if not evidence_matches:
             msg = "Coupled startup-ramp provenance disagrees with the primitive boundary schedule."
             raise ValueError(msg)
+        # The continuous ramp RH bound (0, 1] is the whole-table physical check above.
         if (
-            not 0.0 <= initial_minimum < 1.0
-            or not 0.0 <= initial_maximum < 1.0
-            or initial_mean < initial_minimum - STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-            or initial_mean > initial_maximum + STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-            or not math.isclose(
-                target,
-                min(
-                    initial_minimum - dry_margin,
-                    startup_relative_humidity_maximum,
-                    1.0,
-                ),
-                rel_tol=0.0,
-                abs_tol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE,
-            )
-            or target > initial_minimum - dry_margin + STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-            or not math.isclose(
-                realized_margin,
-                initial_minimum - target,
-                rel_tol=0.0,
-                abs_tol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE,
-            )
-            or realized_margin < dry_margin - STARTUP_RELATIVE_HUMIDITY_TOLERANCE
-            or not math.isclose(
-                round_trip,
-                target,
-                rel_tol=0.0,
-                abs_tol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE,
-            )
-            or not 0.0 < target <= startup_relative_humidity_maximum
-            or startup_humidity_ratio <= 0.0
+            not 0.0 <= row_minimum <= row_maximum <= 1.0
+            or not row_minimum - STARTUP_RELATIVE_HUMIDITY_TOLERANCE <= row_mean <= row_maximum + STARTUP_RELATIVE_HUMIDITY_TOLERANCE
+            or startup_metadata["inlet_row_cell_count"] < 1
+            or target != row_mean
+            or not 0.0 < target < 1.0
+            or not math.isclose(round_trip, target, rel_tol=0.0, abs_tol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE)
         ):
-            msg = "Coupled startup target violates its equilibrium-margin, round-trip, or startup RH contract."
+            msg = "Coupled startup target violates its inlet-row equilibrium-mean, round-trip, or physical RH contract."
             raise ValueError(msg)
-        if startup_extrema[0] <= 0.0 or startup_extrema[1] > startup_relative_humidity_maximum + STARTUP_RELATIVE_HUMIDITY_TOLERANCE:
-            msg = (
-                "Continuous startup relative humidity violates the dedicated startup-handoff envelope: "
-                f"minimum={startup_extrema[0]!r}, maximum={startup_extrema[1]!r}, "
-                f"allowed_interval=(0, {startup_relative_humidity_maximum!r}], "
-                f"tolerance={STARTUP_RELATIVE_HUMIDITY_TOLERANCE!r}."
-            )
-            raise ValueError(msg)
-        if startup_extrema[1] > target + STARTUP_RELATIVE_HUMIDITY_TOLERANCE:
-            rejoin_phi = float(
-                humidity_ratio_to_relative_humidity(
-                    values[1:2, 2],
-                    values[1:2, 1],
-                    pressure=pressure,
-                )[0]
-            )
-            msg = (
-                "Canonical startup rejoin violates the fixed dry-margin contract: "
-                f"rejoin_time_h={rejoin_row[0]!r}, rejoin_temperature_K={rejoin_row[1]!r}, "
-                f"rejoin_humidity_ratio={rejoin_row[2]!r}, rejoin_relative_humidity={rejoin_phi!r}, "
-                f"continuous_maximum={startup_extrema[1]!r}, allowed_maximum={target!r}, "
-                f"tolerance={STARTUP_RELATIVE_HUMIDITY_TOLERANCE!r}."
-            )
-            raise ValueError(msg)
-        canonical_rows = np.concatenate(
-            (canonical_start[np.newaxis, :], values[2:]),
-            axis=0,
-        )
     else:
         expected_startup_metadata = _startup_ramp_metadata(
-            canonical_start,
+            canonical_rows[0],
             enabled=False,
             duration_h=duration_h,
-            dry_margin=dry_margin,
-            startup_relative_humidity_maximum=startup_relative_humidity_maximum,
             initial_temperature=initial_temperature,
             pressure=pressure,
             startup=None,
             rejoin_row=None,
             startup_extrema=None,
         )
-        if dict(startup_metadata) != expected_startup_metadata or handoff["rejoin_row"] is not None or not np.array_equal(values[0], canonical_start):
-            msg = "Disabled COMSOL startup ramp must retain the canonical schedule exactly."
+        if dict(startup_metadata) != expected_startup_metadata:
+            msg = "Disabled COMSOL startup-ramp provenance disagrees with the canonical start row and the disabled policy."
             raise ValueError(msg)
-        canonical_rows = values
 
     operating_phi_minimum, operating_phi_maximum = derived_relative_humidity_extrema(
         canonical_rows[:, 1],
@@ -874,10 +974,47 @@ def validate_comsol_boundary_schedule(  # noqa: C901, PLR0912, PLR0915 -- centra
     if (
         np.any((canonical_rows[:, 1] < temperature_minimum) | (canonical_rows[:, 1] > temperature_maximum))
         or np.any((canonical_rows[:, 2] < humidity_minimum) | (canonical_rows[:, 2] > humidity_maximum))
-        or operating_phi_minimum < phi_minimum
-        or operating_phi_maximum > phi_maximum
+        or operating_phi_minimum < phi_minimum - _RELATIVE_HUMIDITY_EDGE_TOLERANCE
+        or operating_phi_maximum > phi_maximum + _RELATIVE_HUMIDITY_EDGE_TOLERANCE
     ):
         msg = "COMSOL canonical schedule or its continuous derived relative humidity violates persisted operational bounds."
+        raise ValueError(msg)
+
+
+def require_current_startup_record(case_payload: Mapping[str, Any]) -> None:
+    """Refuse a case payload whose startup-ramp record lacks the exact current fields, for depths without full validation."""
+    if "schedule_diagnostics" in case_payload:
+        diagnostics = case_payload["schedule_diagnostics"]
+        handoff = diagnostics.get("boundary_handoff") if isinstance(diagnostics, Mapping) else None
+        record = handoff.get("startup_ramp") if isinstance(handoff, Mapping) else None
+        _require_current_startup_record(record, enabled=isinstance(record, Mapping) and record.get("enabled") is True)
+
+
+def validate_startup_binding(startup_record: Mapping[str, Any], startup: InitialEquilibriumStartup) -> None:
+    """
+    Require a validated enabled startup record to record ``startup``, which the caller re-derived from the builder's inputs.
+
+    Raises
+    ------
+    ValueError
+        If a recorded startup value differs from ``startup``.
+
+    Notes
+    -----
+    The schedule validator already binds the table's start row exactly to this record. The cell count compares exactly,
+    derived values within ``STARTUP_RELATIVE_HUMIDITY_TOLERANCE`` (absolute for RH, relative for the humidity ratio):
+    numpy's ``exp`` and ``log`` differ in the last digit between CPU types.
+
+    """
+    derived = _startup_state_record(startup)
+    cell_count, humidity_ratio = derived.pop("inlet_row_cell_count"), derived.pop("startup_humidity_ratio_kg_per_kg")
+    recorded_ratio = float(startup_record["startup_humidity_ratio_kg_per_kg"])
+    if (
+        startup_record["inlet_row_cell_count"] != cell_count
+        or any(abs(float(startup_record[name]) - value) > STARTUP_RELATIVE_HUMIDITY_TOLERANCE for name, value in derived.items())
+        or not math.isclose(recorded_ratio, humidity_ratio, rel_tol=STARTUP_RELATIVE_HUMIDITY_TOLERANCE, abs_tol=0.0)
+    ):
+        msg = "Recorded startup evidence is not the startup of the stored initial moisture field and its inputs."
         raise ValueError(msg)
 
 
@@ -888,11 +1025,19 @@ def build_comsol_boundary_schedule(
     initial_temperature: float,
     source_air_temperature: float,
     initial_dry_basis_moisture: np.ndarray | None,
+    bed_y_coordinates: np.ndarray | None,
     oswin_parameters: Mapping[str, Any] | None,
     pressure: float,
     output_time_contract: Mapping[str, Any] | None = None,
 ) -> ComsolBoundarySchedule:
-    """Apply the configured startup handoff to both primitive schedule values."""
+    """
+    Apply the configured startup handoff to both primitive schedule values.
+
+    The table nodes follow :func:`boundary_node_times` on the canonical knots. ``output_time_contract`` is the
+    validated output clock when ``common.schedule_time`` owns the knots and ``None`` when both clocks coincide;
+    it only has to lie inside the knot support. An enabled ramp starts from :func:`derive_initial_equilibrium_startup`
+    on the ``(ny, nx)`` moisture field and its ``bed_y_coordinates``.
+    """
     canonical_values = np.asarray(canonical.values, dtype=np.float64)
     if (
         canonical_values.ndim != _TABLE_RANK
@@ -903,11 +1048,7 @@ def build_comsol_boundary_schedule(
         msg = "Canonical schedule has invalid shape or values for COMSOL handoff."
         raise ValueError(msg)
     regular_times = canonical_values[:, 0]
-    regular_interval = float(regular_times[1] - regular_times[0])
-    enabled, duration_h, dry_margin, startup_relative_humidity_maximum = _startup_ramp_policy(
-        startup_ramp,
-        regular_interval=regular_interval,
-    )
+    enabled, duration_h = _startup_ramp_policy(startup_ramp, schedule_stop=float(regular_times[-1]))
     if (
         not math.isfinite(initial_temperature)
         or initial_temperature <= 0.0
@@ -918,31 +1059,30 @@ def build_comsol_boundary_schedule(
         raise ValueError(msg)
 
     rejoin_row: np.ndarray | None = None
+    replaced_rows = np.empty((0, len(profiles.SCHEDULE_FIELDS)), dtype=np.float64)
     startup_metadata: dict[str, Any]
     if enabled:
-        if initial_dry_basis_moisture is None or oswin_parameters is None:
-            msg = "Enabled coupled startup requires the exact initial moisture field and modified-Oswin parameters."
+        if initial_dry_basis_moisture is None or bed_y_coordinates is None or oswin_parameters is None:
+            msg = "Enabled coupled startup requires the exact initial moisture field, its y coordinates, and modified-Oswin parameters."
             raise ValueError(msg)
         startup = derive_initial_equilibrium_startup(
             initial_dry_basis_moisture,
+            bed_y_coordinates,
             initial_temperature=initial_temperature,
             source_air_temperature=source_air_temperature,
             oswin_parameters=oswin_parameters,
-            dry_margin=dry_margin,
             pressure=pressure,
-            startup_relative_humidity_maximum=startup_relative_humidity_maximum,
         )
-        fraction = duration_h / regular_interval
-        constructed_rejoin = canonical_values[0] + fraction * (canonical_values[1] - canonical_values[0])
-        constructed_rejoin[0] = duration_h
+        later = is_later(regular_times, duration_h)
+        rejoin_row = _canonical_rejoin_row(canonical_values, duration_h)
+        replaced_rows = canonical_values[1:][~later[1:]]
         start_row = canonical_values[0].copy()
         start_row[1] = initial_temperature
         start_row[2] = startup.startup_humidity_ratio
         handoff_values = np.concatenate(
-            (start_row[np.newaxis, :], constructed_rejoin[np.newaxis, :], canonical_values[1:]),
+            (start_row[np.newaxis, :], rejoin_row[np.newaxis, :], canonical_values[later]),
             axis=0,
         )
-        rejoin_row = constructed_rejoin
         startup_extrema = derived_relative_humidity_extrema(
             handoff_values[:2, 1],
             handoff_values[:2, 2],
@@ -952,25 +1092,18 @@ def build_comsol_boundary_schedule(
             canonical_values[0],
             enabled=True,
             duration_h=duration_h,
-            dry_margin=dry_margin,
-            startup_relative_humidity_maximum=startup_relative_humidity_maximum,
             initial_temperature=initial_temperature,
             pressure=pressure,
             startup=startup,
             rejoin_row=rejoin_row,
             startup_extrema=startup_extrema,
         )
-        if not np.array_equal(handoff_values[2:], canonical_values[1:]):
-            msg = "COMSOL startup transformation changed retained canonical regular nodes."
-            raise RuntimeError(msg)
     else:
         handoff_values = canonical_values.copy()
         startup_metadata = _startup_ramp_metadata(
             canonical_values[0],
             enabled=False,
             duration_h=duration_h,
-            dry_margin=dry_margin,
-            startup_relative_humidity_maximum=startup_relative_humidity_maximum,
             initial_temperature=initial_temperature,
             pressure=pressure,
             startup=None,
@@ -981,8 +1114,9 @@ def build_comsol_boundary_schedule(
     metadata["boundary_handoff"] = _boundary_handoff_metadata(
         canonical,
         startup_metadata=startup_metadata,
-        regular_interval=regular_interval,
+        knot_interval=float(regular_times[1] - regular_times[0]),
         rejoin_row=rejoin_row,
+        replaced_rows=replaced_rows,
         output_time_contract=output_time_contract,
     )
     validate_comsol_boundary_schedule(
@@ -1174,14 +1308,13 @@ def _regular_time(
     """Return and validate the configured regular schedule grid."""
     time = np.asarray(time_contract["regular_times"], dtype=np.float64)
     interval = float(time_contract["interval"])
-    tolerance = np.finfo(np.float64).eps * max(1.0, abs(interval)) * 16
     if (
         time.ndim != 1
         or time.size < _MINIMUM_SCHEDULE_NODES
         or not math.isfinite(interval)
         or interval <= 0.0
         or not np.isfinite(time).all()
-        or not np.allclose(np.diff(time), interval, rtol=0.0, atol=tolerance)
+        or not _on_regular_grid(time, interval)
     ):
         msg = "Schedule time contract must contain at least two finite, regularly spaced configured nodes."
         raise ValueError(msg)
@@ -1264,6 +1397,36 @@ def validate_temporal_support_resolution(
     if maximum_duration + 2.0 * maximum_width >= 1.0:
         msg = "Authored event duration and edge-width supports do not fit within the planned horizon."
         raise ValueError(msg)
+
+
+def validate_component_weights(weights: Any) -> dict[str, float]:
+    """Return the ordered smooth/event/trend schedule simplex as floats, refusing weights not finite, non-negative and of unit sum."""
+    if not isinstance(weights, Mapping) or tuple(weights) != ("smooth", "event", "trend"):
+        msg = "Schedule component weights must be the ordered smooth/event/trend simplex."
+        raise ValueError(msg)
+    resolved = {name: float(weights[name]) for name in weights}
+    if any(not math.isfinite(weight) or weight < 0.0 for weight in resolved.values()) or not math.isclose(
+        sum(resolved.values()),
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1.0e-12,
+    ):
+        msg = "Schedule component weights must be finite, non-negative, and sum to one."
+        raise ValueError(msg)
+    return resolved
+
+
+def validate_amplitude_resolution(values: Mapping[str, Any]) -> None:
+    """Refuse a positive inlet amplitude that leaves its base unchanged in float64 in either direction.
+
+    A deviation of that size rounds to the base on that side, so the exact amplitude contract cannot hold for every draw;
+    the refusal comes before any shape is drawn, in ``generate_schedule`` and in the intervention replay alike.
+    """
+    for amplitude_name, base_name in (("T_in_amp", "T_in_base"), ("omega_in_amp", "omega_in_base")):
+        amplitude, base = float(values[amplitude_name]), float(values[base_name])
+        if amplitude > 0.0 and base in {base + amplitude, base - amplitude}:
+            msg = f"{amplitude_name}={amplitude!r} lies below the float64 resolution of {base_name}={base!r}; base +/- it rounds to the base."
+            raise ValueError(msg)
 
 
 def _zero_centered(value: np.ndarray) -> np.ndarray:
@@ -1589,13 +1752,27 @@ def _discrete_pearson(
     left: np.ndarray,
     right: np.ndarray,
 ) -> float | None:
-    """Return discrete-node Pearson correlation or explicit not-applicable."""
+    """Return discrete-node Pearson correlation, or explicit not-applicable when a series is exactly constant."""
     left_centered = _zero_centered(left)
     right_centered = _zero_centered(right)
     denominator = float(np.linalg.norm(left_centered) * np.linalg.norm(right_centered))
-    if denominator <= np.finfo(np.float64).eps:
+    # An exactly constant series centers to exact zeros; any other series, however small its variance, has a coefficient.
+    if denominator == 0.0:
         return None
     return float(np.dot(left_centered, right_centered) / denominator)
+
+
+def _correlation_tolerance(temperature: np.ndarray, humidity_ratio: np.ndarray) -> float:
+    """Return CORRELATION_TOLERANCE plus the bound on what float64 rounding of the realized nodes does to their correlation."""
+    # Adding the scaled shape to its base rounds each realized node x_i once on the float64 grid of the signal, which
+    # moves it by at most u = spacing(max|x|) / 2; every other rounding is relative to the deviation and lies within
+    # CORRELATION_TOLERANCE. Centering keeps that perturbation e within |e| <= u * sqrt(n), and normalizing a centered
+    # vector v perturbed by e moves its unit vector by at most 2 |e| / |v + e|. The Pearson coefficient is the dot product
+    # of the two centered unit vectors, so this rounding moves it by at most the sum of spacing(max|x|) / std(x).
+    return CORRELATION_TOLERANCE + sum(
+        float(np.spacing(np.max(np.abs(signal)))) * math.sqrt(signal.size) / float(np.linalg.norm(_zero_centered(signal)))
+        for signal in (temperature, humidity_ratio)
+    )
 
 
 def _numeric_tolerance(*values: float) -> float:
@@ -1653,7 +1830,7 @@ def _numerical_contract_reason(
     if temperature_amplitude == 0.0 or humidity_amplitude == 0.0:
         if realized is not None:
             return "zero-variance schedule correlation must be not applicable"
-    elif realized is None or abs(realized - configured_correlation) > CORRELATION_TOLERANCE:
+    elif realized is None or abs(realized - configured_correlation) > _correlation_tolerance(temperature, humidity_ratio):
         return "realized T-omega correlation does not equal schedule.corr"
     return None
 
@@ -1680,11 +1857,11 @@ def _feasibility_reason(
         return "T_in_bc is below T_amb in a heater-only apparatus"
     if np.any(humidity_ratio <= 0.0):
         return "omega_in_bc is not strictly positive"
-    if np.any((phi_source <= 0.0) | (phi_source > 1.0)):
+    if np.any((phi_source <= 0.0) | (phi_source > 1.0 + _RELATIVE_HUMIDITY_EDGE_TOLERANCE)):
         return "phi_source_air lies outside (0, 1]"
     phi_minimum = float(fixed["phi_operational_min"])
     phi_maximum = float(fixed["phi_operational_max"])
-    if phi_extrema[0] < phi_minimum or phi_extrema[1] > phi_maximum:
+    if phi_extrema[0] < phi_minimum - _RELATIVE_HUMIDITY_EDGE_TOLERANCE or phi_extrema[1] > phi_maximum + _RELATIVE_HUMIDITY_EDGE_TOLERANCE:
         return f"derived phi_in_bc violates the configured continuous operating envelope [{phi_minimum}, {phi_maximum}]"
     return None
 
@@ -1746,19 +1923,7 @@ def generate_schedule(
         raise ValueError(msg)
     time, interval = _regular_time(time_contract)
     resolution = validate_temporal_resolution(values, time_contract)
-    weights_raw = values["schedule.component_weights"]
-    if not isinstance(weights_raw, Mapping) or tuple(weights_raw) != ("smooth", "event", "trend"):
-        msg = "Schedule component weights must be the ordered smooth/event/trend simplex."
-        raise ValueError(msg)
-    weights = {name: float(weights_raw[name]) for name in weights_raw}
-    if any(not math.isfinite(weight) or weight < 0.0 for weight in weights.values()) or not math.isclose(
-        sum(weights.values()),
-        1.0,
-        rel_tol=0.0,
-        abs_tol=1.0e-12,
-    ):
-        msg = "Schedule component weights must be finite, non-negative, and sum to one."
-        raise ValueError(msg)
+    weights = validate_component_weights(values["schedule.component_weights"])
     temperature_amplitude = float(values["T_in_amp"])
     humidity_amplitude = float(values["omega_in_amp"])
     correlation = float(values["schedule.corr"])
@@ -1772,6 +1937,7 @@ def generate_schedule(
     ):
         msg = "Schedule amplitudes and event count must be non-negative, and schedule.corr must lie in [-1, 1]."
         raise ValueError(msg)
+    validate_amplitude_resolution(values)
     ambient_temperature = float(values["T_amb"])
     temperature_base = float(values["T_in_base"])
     humidity_base = float(values["omega_in_base"])

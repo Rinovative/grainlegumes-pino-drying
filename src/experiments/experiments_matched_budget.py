@@ -1,8 +1,8 @@
 """Publish immutable B budget receipts for matched A0/B/A1 comparisons.
 
 Responsibilities:
-  - Bind finished B work, counted in the supervised transitions of its admitted terminal budget, to the exact parent identity
-    and A0 handoff
+  - Bind finished B work, counted in the supervised transitions of its admitted terminal budget over its model steps, to
+    the exact parent identity, A0 handoff and model steps
   - Record B's actual supervised transitions, budget total, progress, eligible points and end status (completed, diverged,
     no eligible checkpoint), the comparison's one source of B's end, so A1 always gets them
   - Record B's validation schedule from its admitted history, bound to its last checkpoint's work, which A1 replays
@@ -29,10 +29,11 @@ import os
 import stat
 import tempfile
 from collections.abc import Mapping
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from src import common
+from src import common, domain
 from src.learning.training import learning_training_budget as stage_budget
 from src.learning.training import learning_training_history as training_history
 from src.learning.transient import learning_transient_handoff as transient_handoff
@@ -62,9 +63,10 @@ _RECEIPT_KEYS = frozenset(
         "a0_run_name",
         "b_run_name",
         "dataset_identity",
-        "input_profile",
+        "model_inputs",
         "temporal_conditioning",
         "spatial_stride",
+        "time_steps_h",
         "model",
         "objective",
         "initialization",
@@ -101,13 +103,22 @@ def _name(value: object) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _model_steps(value: object) -> bool:
+    """Return whether ``value`` is a resolved ``data.time_steps_h``: a non-empty ascending list of distinct positive float hours."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(step, float) and math.isfinite(step) and step > 0 for step in value)
+        and all(earlier < later for earlier, later in pairwise(value))
+    )
+
+
 def _validate_field_types(value: Mapping[str, Any]) -> None:
     """Require each identity and work field of a receipt to have the type build_b_receipt writes."""
     dataset = value["dataset_identity"]
     valid = {
         "a0_run_name": _name(value["a0_run_name"]),
         "b_run_name": _name(value["b_run_name"]),
-        "input_profile": _name(value["input_profile"]),
         "initialization": _name(value["initialization"]),
         "dataset_identity": isinstance(dataset, Mapping)
         and set(dataset) == {"train_dataset", "material_ood_datasets"}
@@ -118,6 +129,7 @@ def _validate_field_types(value: Mapping[str, Any]) -> None:
         "model": isinstance(value["model"], Mapping),
         "objective": isinstance(value["objective"], Mapping),
         "spatial_stride": _count(value["spatial_stride"], minimum=1),
+        "time_steps_h": _model_steps(value["time_steps_h"]),
         "b_budget_total": _count(value["b_budget_total"], minimum=1),
         "optimizer_steps": _count(value["optimizer_steps"]),
         "terminal_epoch": _count(value["terminal_epoch"]),
@@ -127,6 +139,11 @@ def _validate_field_types(value: Mapping[str, Any]) -> None:
     if invalid:
         msg = f"B train budget receipt fields {invalid} have an invalid type."
         raise ValueError(msg)
+    try:
+        domain.tasks.transient_drying.ModelInputs.from_mapping(value["model_inputs"])
+    except (TypeError, ValueError) as error:
+        msg = f"B train budget receipt names no complete input selection: {error}"
+        raise ValueError(msg) from error
 
 
 def _validation_schedule(finished_b: Mapping[str, Any], *, transitions: int) -> list[list[int]]:
@@ -238,9 +255,11 @@ def build_b_receipt(
         "a0_run_name": b_config["training"]["teacher_handoff"]["source_run_name"],
         "b_run_name": b_config["run"]["name"],
         "dataset_identity": run_identity.dataset_identity_evidence(b_config),
-        "input_profile": b_config["input_profile"],
+        "model_inputs": b_config["model_inputs"],
         "temporal_conditioning": b_config["temporal"]["temporal_conditioning"],
         "spatial_stride": b_config["data"]["spatial_stride"],
+        # B's model steps: its supervised transitions count pairs of every one of them.
+        "time_steps_h": b_config["data"]["time_steps_h"],
         "model": b_config["model"],
         "objective": b_config["evaluation"]["objective"],
         "initialization": protocol["initialization"],

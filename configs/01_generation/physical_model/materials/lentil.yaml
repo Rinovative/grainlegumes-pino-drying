@@ -65,17 +65,17 @@ thermal_properties:
         gap and width policy.
       verification: mathematically_reproduced
   cp_gr_dry:
-    nominal: 2100.0
+    nominal: 1800.0
     support:
-      lower: 1800.0
+      lower: 1450.0
       upper: 2300.0
     transform: log
     distribution: uniform_in_log_space
     ood_supports:
-    - lower: 1300.0
-      upper: 1600.0
-    - lower: 2600.0
-      upper: 3000.0
+    - lower: 1200.0
+      upper: 1350.0
+    - lower: 2500.0
+      upper: 2900.0
     provenance:
       evidence: engineering_estimate
       source_refs:
@@ -83,7 +83,7 @@ thermal_properties:
       - ba
       - lentil_thermal_gharibzahedi_2014
       - oke_thesis_2021
-      method: Value 2100 J/(kg*K) kept as an engineering estimate; no fit behind it could be identified. The dry-solid evidence spreads from 0.76 to 2.45 kJ/(kg*K) (Gharibzahedi et al. 2014 0.76-1.46; the Choi-Okos prediction of Oke 2021, Table 4.6, 1.78-1.80; the thesis value 2800 J/(kg*K) at 20 % wb, quoted from Matouk et al. 2018, gives (2800 - 0.2*4180)/0.8 = 2.45 kJ/(kg*K) on a dry basis), and the nominal lies at the high end of this evidence. The drying time depends only weakly on it (about 2 % for a change of 15 %).
+      method: The nominal is the Choi-Okos prediction from the composition (Oke 2021, Table 4.6, 1.78-1.80 kJ/(kg*K)), the only derivation from the composition of the dry mass. Measured values hold for whole moist seeds and are converted with the mixing rule cp_dry = (cp_seed - X_wb*4180)/(1 - X_wb). Gharibzahedi et al. (2014) measure 1.08-2.03 kJ/(kg*K) at 9.5-21.1 % moisture, read as wet basis (tables; the text says dry basis), which gives 0.76-1.46; the thesis value 2800 J/(kg*K) at 20 % wb, quoted from Matouk et al. (2018), gives 2.45. The support covers the upper Gharibzahedi value and stays below the Matouk value; values far below 1200 J/(kg*K) do not fit a dry mass of carbohydrate (about 1550) and protein (about 2000). The drying time depends only weakly on it (about 2 % for a change of 15 %).
     ood_provenance:
       evidence: synthetic_design
       source_refs: []
@@ -174,15 +174,15 @@ density_calibration:
     transform: log
   ood_records:
   - record_id: loose_low_density
-    rho_bu_dry_ref: 522.0
-    eps_bed_ref: 0.54325
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 619.428571
+    eps_bed_ref: 0.458
+    basis: porosity 40 percent of the packing band above it; dry bulk density at the
+      inferred dry particle density of the reference
   - record_id: dense_high_density
-    rho_bu_dry_ref: 870.0
-    eps_bed_ref: 0.23875
-    basis: same inferred dry particle density as reference; alternate complete packing
-      record
+    rho_bu_dry_ref: 763.428571
+    eps_bed_ref: 0.332
+    basis: porosity 40 percent of the packing band below it; dry bulk density at the
+      inferred dry particle density of the reference
   selection_rule: complete_record_atomic
   provenance:
     evidence: coupled_record
@@ -196,8 +196,10 @@ density_calibration:
   ood_provenance:
     evidence: synthetic_design
     source_refs: []
-    method: Complete loose and dense packing records derived at the fixed reference
-      inferred dry particle density.
+    method: Complete loose and dense packing records of the registry-wide gap and width
+      policy. Their porosities lie 40 percent of the width of packing_porosity_mean_support
+      (15 percent gap plus 25 percent width) above and below that band, and their dry
+      bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
 # Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
 oswin:
@@ -239,10 +241,10 @@ two_compartment_kinetics:
   record_id: lentil_two_compartment_kinetics_v1
   components:
     r_surf_0:
-      nominal: 1.0e-04
+      nominal: 8.5e-05
       support:
-        lower: 5.5e-05
-        upper: 1.6e-04
+        lower: 4.7e-05
+        upper: 1.36e-04
       transform: log
     r_int_surf:
       nominal: 0.2
@@ -263,11 +265,11 @@ two_compartment_kinetics:
     - lentil_drying
     - lentil_drying_tahmasebi_2025
     - lentil_drying_tang_sokhansanj_1993
-    method: r_surf_0 is the geometric mean of the two fresh-seed anchors, Tang and Sokhansanj (1993, Table 3, fresh Laird lentils at 66-70 degC, 1.17e-04 at 35 degC) and Tahmasebi et al. (2025, Table 2, 380 min at 50 degC and 1 m/s, 0.84e-04 at 35 degC), each matched at the moisture ratio of the target at the pilot air (35 degC, relative humidity 0.215) and converted to 35 degC with an assumed activation energy of 25 kJ/mol. The support 5.5e-05 to 1.6e-04 is the nominal value times 0.55 and 1.6. The thin-layer time to the target at pilot air is 5.2 h. The rewetted-seed lot of Mangueira et al. (2021), 0.63e-04, is not used for the centre and lies inside the support. r_int_surf and f_surf are unchanged.
+    method: r_surf_0 is the geometric mean of the equivalent rates of three sources at 35 degC, 0.852e-04 1/s unrounded and 0.85e-04 rounded to two digits (nominal 8.5e-05). Each rate is matched at the moisture ratio of the target at the pilot air (35 degC, relative humidity 0.215) with the configured model at nominal r_int_surf and f_surf. Tang and Sokhansanj (1993, Table 3, fresh Laird lentils at 66-70 degC) give 1.17e-04 and Tahmasebi et al. (2025, Table 2, 380 min at 50 degC and 1 m/s; the publisher's abstract states 380 s, but Table 2, checked on 2026-11-14, gives 380 min at 50 degC and 120 min at 70 degC, and seconds would put this anchor 60 times above the other two) give 0.84e-04, both converted to 35 degC with an assumed activation energy of 25 kJ/mol. Mangueira et al. (2021, Table 2, brown lentils dried at 35 degC and 0.8 m/s, Page fit) gives 0.63e-04 at 35 degC without conversion; its lot was commercial lentils at 25 % wb, probably rewetted (the paper describes no rewetting procedure), and the unit of its Page constant is inferred. The support 4.7e-05 to 1.36e-04 is the nominal value times 0.55 and 1.6 (4.675e-05 rounded to 4.7e-05). The loader derives the two OOD records from the nominal, 2.1e-05 and 3.0e-04. r_int_surf and f_surf are unchanged.
     applicability:
       evidence_scope: independent whole-particle X_db(t) or moisture-ratio curves
         at known T, RH/omega, airflow and product state; T(t) if available
-      limitation: Only two fresh-seed anchors, neither at 35 degC; the activation energy of the temperature conversion is assumed (18 or 32 kJ/mol would move the nominal to 1.21e-04 or 0.84e-04), the kernel size of the anchors differs from the Beluga lentil of the BA, and the drying times are not validated as real predictions.
+      limitation: Two of the three sources are converted to 35 degC with an assumed activation energy, which is not measured; 18 or 32 kJ/mol would move the nominal to about 0.97e-04 or 0.75e-04. The only 35 degC source (Mangueira) is a commercial lot at 25 % wb, probably rewetted, with unreported relative humidity, and its half-drying time grows from 35 to 45 degC, a fit artefact that lowers confidence in it; the geometric mean still weights it equally. The kernel size of the fresh-seed anchors differs from the Beluga lentil of the BA, and the drying times are not validated as real predictions.
   ood_provenance:
     evidence: synthetic_design
     source_refs: []

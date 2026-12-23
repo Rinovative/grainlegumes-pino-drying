@@ -5,12 +5,16 @@ Responsibilities:
     material whose pooled value is the equal-weight mean of the materials' objectives
   - Check role and material admission: unavailable materials, refused roles, and case-matched comparison cuts
   - Check that transient inventories take the declared case role and resolve choices to frames and cases
-  - Check that a session binds frames and cuts once, admits a cut only as an exact ordered subset of its source, guards their
-    identity on every rebinding and draw, and releases them and its scratch on every failure
+  - Check that a session binds frames and cuts once, admits a cut only as an exact ordered subset of its source, refuses rows
+    another live session owns and a modified replacement pair, guards their identity on every rebinding and draw, and releases
+    them and its scratch on every failure, so a fresh session binds them again
+  - Check that a cut's record shares its source's provenance and summary, is detached from the plain documents its source was
+    admitted from, and refuses in-place changes
 
 Design principles:
   - The expected objective is computed by hand from per-case errors, so a row-weighted pooled value fails
   - Frames are small synthetic steady tables built from the real case statistics and metric columns
+  - A negative case changes a fresh pair, so no fixture or earlier admission evidence sees the change
 
 This module does NOT:
   - Load artifacts from disk or draw any view
@@ -18,22 +22,22 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
 import itertools
 import json
 import math
 import mmap
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from types import MappingProxyType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
-from support.steady_evaluation import steady_frame
+from support.steady_evaluation import edited, mutable, steady_frame
 
 from src import analysis, domain, learning
 from src.analysis.evaluation import evaluation_dataframe as dataframe
@@ -45,8 +49,10 @@ from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as se
 from src.analysis.presentation import dataset_selection as selection
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from typing import BinaryIO
+
+    from src.analysis.evaluation.evaluation_tables import SteadyEvaluationMetadata, SteadyTable
 
 _TASK = domain.tasks.steady_flow.STEADY_FLOW
 _SCALES = dict.fromkeys(_TASK.output_names, 1.0)
@@ -54,6 +60,7 @@ _FLOORS = {field: _TASK.reference_floor(field) for field in _TASK.output_names}
 _SPACING = (0.25, 0.5)
 _REFERENCE = np.linspace(1.0, 2.0, len(_TASK.output_names) * 6 * 7).reshape(len(_TASK.output_names), 6, 7)
 _PRESSURE_WEIGHT = 0.5  # Two output groups weigh equally; the velocity group has no error here.
+_tables = analysis.presentation.tables
 
 
 def _source_index(case_id: str) -> int:
@@ -61,8 +68,8 @@ def _source_index(case_id: str) -> int:
     return int.from_bytes(case_id.encode(), "big")
 
 
-def _frame(cases: Sequence[tuple[str, str, float]], *, split_role: str = "eval") -> pd.DataFrame:
-    """Build one steady role frame; every case has a constant pressure error and an exact velocity."""
+def _frame(cases: Sequence[tuple[str, str, float]], *, split_role: str = "eval") -> SteadyTable:
+    """Build one steady role table; every case has a constant pressure error and an exact velocity."""
     contracts = analysis.artifacts.contracts
     rows: list[dict[str, object]] = []
     for case_id, material, error in cases:
@@ -91,30 +98,39 @@ def _frame(cases: Sequence[tuple[str, str, float]], *, split_role: str = "eval")
     frame = pd.DataFrame(rows)
     groups = contracts.output_group_payload(_TASK.output_groups)
     aggregate = contracts.aggregate_normalized_group_macro_rmse(frame, output_groups=groups, train_scales=_SCALES, reference_floors=_FLOORS)
-    selection = {
+    cut_selection = {
         "effective_ordered_source_indices_sha256": contracts.ordered_indices_sha256(frame["source_index"].tolist()),
         "effective_case_count": len(frame),
     }
-    frame.attrs.update(
-        {
-            "provenance_complete": True,
-            "artifact_provenance": {
-                "evaluator": {"output_groups": groups},
-                "split_role": split_role,
-                "selection": selection,
-                "producer": {"analysis_sha256": "0" * 64},
-            },
-            "train_scales": dict(_SCALES),
-            "reference_floors": dict(_FLOORS),
-            "dataset_role": split_role,
-            dataframe.PRIMARY_OBJECTIVE_ID: aggregate,
-        }
+    provenance = {
+        "evaluator": {"output_groups": groups},
+        "split_role": split_role,
+        "selection": cut_selection,
+        "producer": {"analysis_sha256": "0" * 64},
+    }
+    metadata = analysis.evaluation.tables.SteadyEvaluationMetadata(
+        task_id=_TASK.id,
+        output_fields=_TASK.output_names,
+        output_units=tuple(field.unit for field in _TASK.outputs),
+        provenance_complete=True,
+        artifact_provenance=_tables.snapshot_document(provenance),
+        train_scales=MappingProxyType(dict(_SCALES)),
+        reference_floors=MappingProxyType(dict(_FLOORS)),
+        dataset_role=split_role,
+        normalized_group_macro_rmse=_tables.snapshot_document(aggregate),
     )
-    return frame
+    return _tables.AnalysisTable(frame, metadata)
 
 
-def _objective(frame: pd.DataFrame) -> float:
-    return frame.attrs[dataframe.PRIMARY_OBJECTIVE_ID]["value"]
+def _objective(frame: SteadyTable) -> float:
+    return (frame.metadata.normalized_group_macro_rmse or {})["value"]
+
+
+def _changed(document: Mapping[str, Any] | None, edit: Callable[[dict[str, Any]], object]) -> Mapping[str, Any]:
+    """Return a snapshot of ``document`` after ``edit`` changed a plain copy of it."""
+    plain = mutable(document)
+    edit(plain)
+    return _tables.snapshot_document(plain)
 
 
 def test_steady_inventory_reads_the_role_from_the_split_and_the_materials_from_the_rows() -> None:
@@ -130,8 +146,11 @@ def test_steady_inventory_reads_the_role_from_the_split_and_the_materials_from_t
     ]
     with pytest.raises(ValueError, match="one frame per role"):
         datasets.steady_inventory({"first": frames["id"], "second": frames["id"]})
+    bare = _tables.AnalysisTable(
+        pd.DataFrame({"simulation_case_id": ["a"], "material_family": ["lentil"]}), replace(frames["id"].metadata, dataset_role=None)
+    )
     with pytest.raises(ValueError, match="explicit split role"):
-        datasets.steady_inventory({"bare": pd.DataFrame({"simulation_case_id": ["a"], "material_family": ["lentil"]})})
+        datasets.steady_inventory({"bare": bare})
 
 
 def test_steady_cuts_union_to_the_rows_keep_run_attributes_and_leave_the_source_untouched() -> None:
@@ -144,11 +163,11 @@ def test_steady_cuts_union_to_the_rows_keep_run_attributes_and_leave_the_source_
     cuts = datasets.steady_frames({"id": frame}, choices)
 
     assert list(cuts) == ["Chickpea, ID", "Kidney bean, ID", "Lentil, ID"]
-    assert sum(len(cut) for cut in cuts.values()) == len(frame)
-    assert set(pd.concat(cuts.values())["simulation_case_id"]) == set(frame["simulation_case_id"])
+    assert sum(len(cut.rows) for cut in cuts.values()) == len(frame.rows)
+    assert set(pd.concat(cut.rows for cut in cuts.values())["simulation_case_id"]) == set(frame.rows["simulation_case_id"])
     for cut in cuts.values():
-        assert cut.attrs["source_artifact_provenance"] == frame.attrs["artifact_provenance"]
-        assert cut.attrs["train_scales"] == frame.attrs["train_scales"]
+        assert cut.metadata.source_artifact_provenance == frame.metadata.artifact_provenance
+        assert cut.metadata.train_scales == frame.metadata.train_scales
     assert _objective(frame) == objective_before
 
 
@@ -161,7 +180,7 @@ def test_a_pooled_choice_is_one_cut_per_material_and_its_value_the_mean_of_their
     pooled = datasets.steady_frames({"id": frame}, selection.resolve_choices(inventory, [item.key for item in inventory.items], pooled=True))
 
     assert list(pooled) == ["Chickpea, ID", "Lentil, ID"]  # no cut holds the rows of both materials
-    assert [set(cut["material_family"]) for cut in pooled.values()] == [{"chickpea"}, {"lentil"}]
+    assert [set(cut.rows["material_family"]) for cut in pooled.values()] == [{"chickpea"}, {"lentil"}]
     assert set(pooled.labels.values()) == {("ID, all materials", "")}  # one series of one dataset panel and one model
     pooled_value, per_material = series.material_mean(list(pooled), lambda key: [_objective(pooled[key])])
     np.testing.assert_allclose(per_material[:, 0], [_PRESSURE_WEIGHT * 3.0, _PRESSURE_WEIGHT * 1.0])
@@ -215,7 +234,7 @@ def test_comparison_cut_keeps_the_shared_cases_per_material_and_recomputes_each_
     assert list(cuts) == [f"{model} · {material}, ID" for model in ("run a", "run b") for material in ("Chickpea", "Lentil")]
     assert dict(cuts.labels) == {key: (pooled[0].label, key.split(" · ")[0]) for key in cuts}
     for key, cut in cuts.items():
-        assert list(cut["simulation_case_id"]) == (["c1"] if "Chickpea" in key else ["l2"])
+        assert list(cut.rows["simulation_case_id"]) == (["c1"] if "Chickpea" in key else ["l2"])
         assert _objective(cut) == pytest.approx(_PRESSURE_WEIGHT * (5.0 if "Chickpea" in key else 3.0))
     with pytest.raises(ValueError, match="at least one model"):
         datasets.comparison_frames({}, pooled[0])
@@ -232,7 +251,6 @@ def test_cuts_name_their_dataset_panel_and_model_series() -> None:
 
     assert dict(compared.labels) == {"run a": (choice.label, "run a"), "run b": (choice.label, "run b")}
     assert dict(single.labels) == {choice.label: (choice.label, "run a")}
-    assert all("display_model" not in cut.attrs for cut in compared.values())
 
 
 def test_cuts_carry_their_effective_membership_to_the_comparison_admission_and_keep_the_source_provenance() -> None:
@@ -249,38 +267,41 @@ def test_cuts_carry_their_effective_membership_to_the_comparison_admission_and_k
     dataframe.validate_comparison(cuts, verify_grid=False)
     for key, cut in cuts.items():
         material = "chickpea" if "Chickpea" in key else "lentil"
-        assert cut.attrs["source_artifact_provenance"] == frames_by_model[cuts.labels[key][1]].attrs["artifact_provenance"]
-        assert cut.attrs["artifact_provenance"]["selection"]["effective_case_count"] == len(cut) == 1
-        assert cut.attrs["artifact_provenance"]["selection"]["material_families"] == [material]
+        provenance = cut.metadata.artifact_provenance or {}
+        assert cut.metadata.source_artifact_provenance == frames_by_model[cuts.labels[key][1]].metadata.artifact_provenance
+        assert provenance["selection"]["effective_case_count"] == len(cut.rows) == 1
+        assert provenance["selection"]["material_families"] == [material]
 
 
-def _two_material_frame(tmp_path: Path) -> pd.DataFrame:
-    """Return the steady fixture frame with its second case moved to a second material."""
+def _two_material_frame(tmp_path: Path) -> SteadyTable:
+    """Return the steady fixture table with its second case moved to a second material."""
     frame, _grid = steady_frame(tmp_path)
-    frame.loc[1, "material_family"] = "chickpea"
+    frame.rows.loc[1, "material_family"] = "chickpea"
     return frame
 
 
-def _whole_cut(frame: pd.DataFrame) -> pd.DataFrame:
+def _whole_cut(frame: SteadyTable, *, session: evaluation_session.EvaluationSession | None = None) -> SteadyTable:
     """Return the cut holding every row of ``frame``: the membership of its source, as a session must still bind it apart."""
-    return datasets._cut(frame, [True] * len(frame))
+    return datasets._cut(frame, [True] * len(frame.rows), session=session)
 
 
-def _separate_choices(frame: pd.DataFrame) -> tuple[selection.DatasetChoice, ...]:
+def _separate_choices(frame: SteadyTable) -> tuple[selection.DatasetChoice, ...]:
     inventory = datasets.steady_inventory({"id": frame})
     return selection.resolve_choices(inventory, [item.key for item in inventory.items], pooled=False)
+
+
+def _lentil(frame: SteadyTable) -> list[selection.DatasetChoice]:
+    return [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
 
 
 def test_separate_material_cuts_of_one_live_run_are_comparable_and_draw_from_the_live_session(tmp_path: Path) -> None:
     frame = _two_material_frame(tmp_path)
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        cuts = datasets.steady_frames({"id": frame}, _separate_choices(frame))
+        cuts = datasets.steady_frames({"id": frame}, _separate_choices(frame), session=live)
 
-        dataframe.validate_comparison(cuts)
+        dataframe.validate_comparison(cuts, session=live)
         for cut in cuts.values():
-            with evaluation_session.scoped_session({"cut": cut}) as scoped:
-                assert scoped is live
-                assert scoped.full_summary(cut).sample_count == len(cut) == 1
+            assert live.full_summary(cut).sample_count == len(cut.rows) == 1
     run_a = _frame([("l1", "lentil", 1.0), ("c1", "chickpea", 1.0)])
     run_b = _frame([("l2", "lentil", 1.0), ("c1", "chickpea", 1.0)])
     lentil = {}
@@ -301,52 +322,66 @@ def test_a_whole_frame_and_a_cut_of_one_role_are_refused_together() -> None:
         dataframe.validate_comparison({"run a": run_a, "run b": cut_b}, verify_grid=False)
 
 
+def test_a_comparison_refuses_validation_beside_a_held_out_role() -> None:
+    validation, held_out = (_frame([("l1", "lentil", 1.0)], split_role=role) for role in ("validation", "eval"))
+
+    with pytest.raises(dataframe.ComparisonCompatibilityError, match=r"[Vv]alidation cases are never .* beside held-out cases.*eval"):
+        dataframe.validate_comparison({"Validation": validation, "ID": held_out}, verify_grid=False)
+    dataframe.validate_comparison({"run a": validation, "run b": validation}, verify_grid=False)
+
+
 def test_a_direct_call_binds_cuts_only_beside_their_source(tmp_path: Path) -> None:
     """Without its source a cut is refused; beside it, several cuts of one run-role bind once each next to the one canonical frame."""
     frame = _two_material_frame(tmp_path)
-    cuts = datasets.steady_frames({"id": frame}, _separate_choices(frame))  # cut while no session owns the frame
+    cuts = datasets.steady_frames({"id": frame}, _separate_choices(frame))  # cut without a session, so unbound
 
     with pytest.raises(ValueError, match="source"), evaluation_session.scoped_session(cuts):
         pass
-    assert all(evaluation_session.bound_session(cut) is None for cut in cuts.values())
-    with evaluation_session.EvaluationSession({"id": frame, **cuts}) as live:
+    with evaluation_session.EvaluationSession({"id": frame, **cuts}) as live:  # the failed ephemeral owner released every row
         assert [live.full_summary(cut).sample_count for cut in cuts.values()] == [1, 1]
         assert len(live.canonical_frames) == 1
         with pytest.raises(ValueError, match="binds once"):
-            live.bind_frame(cuts["Lentil, ID"].copy())
+            live.bind_frame(_tables.AnalysisTable(cuts["Lentil, ID"].rows.copy(), cuts["Lentil, ID"].metadata))
 
 
-def test_both_entry_points_bind_a_cut_only_as_an_exact_ordered_subset_of_its_bound_source_with_derived_attrs(tmp_path: Path) -> None:
-    """bind_cut and bind_frame refuse tampering that keeps the membership columns, and a cut whose source is not bound."""
+def test_both_entry_points_bind_a_cut_only_as_an_exact_ordered_subset_of_its_bound_source_with_its_derived_record(tmp_path: Path) -> None:
+    """bind_cut and bind_frame refuse a changed record that keeps the membership columns, and a cut whose source is not bound."""
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
 
-    def lentil_cut() -> pd.DataFrame:
-        return datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+    def lentil_cut() -> SteadyTable:
+        return datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
 
-    tampers = (
-        lambda attrs: attrs["artifact_provenance"]["run"].update(name="steady-other"),
-        lambda attrs: attrs["artifact_provenance"].update(producer={"analysis_sha256": "0" * 64}),
-        lambda attrs: attrs[evaluation_session.SOURCE_PROVENANCE_ATTR]["run"].update(name="steady-other"),
-        lambda attrs: attrs["artifact_provenance"]["selection"].update(effective_case_count=7),
-        lambda attrs: attrs.update(reference_floors={**attrs["reference_floors"], "p": 1.0e9}),
-        lambda attrs: attrs.update(output_groups=list(attrs["output_groups"])),
-        lambda attrs: attrs.update(train_scales={field: 2.0 * scale for field, scale in attrs["train_scales"].items()}),
-        lambda attrs: attrs[dataframe.PRIMARY_OBJECTIVE_ID].update(value=7.0),
-        lambda attrs: attrs.update(dataset_role="material_ood"),
-        lambda attrs: attrs["artifact_provenance"]["evaluation"]["prediction_validity"].update(case_count=7),
-        lambda attrs: attrs["artifact_provenance"]["selection"].update(material_families=["chickpea", "lentil"]),
-        lambda attrs: attrs["artifact_provenance"]["selection"].update(effective_ordered_source_indices_sha256="0" * 64),
+    def provenance(edit: Callable[[dict[str, Any]], object]) -> Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata]:
+        return lambda record: replace(record, artifact_provenance=_changed(record.artifact_provenance, edit))
+
+    tampers: tuple[Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata], ...] = (
+        provenance(lambda document: document["run"].update(name="steady-other")),
+        provenance(lambda document: document.update(producer={"analysis_sha256": "0" * 64})),
+        lambda record: replace(
+            record,
+            source_artifact_provenance=_changed(record.source_artifact_provenance, lambda document: document["run"].update(name="steady-other")),
+        ),
+        provenance(lambda document: document["selection"].update(effective_case_count=7)),
+        lambda record: replace(record, reference_floors=MappingProxyType({**(record.reference_floors or {}), "p": 1.0e9})),
+        lambda record: replace(record, output_groups=cast("Any", list(record.output_groups or ()))),
+        lambda record: replace(record, train_scales=MappingProxyType({field: 2.0 * scale for field, scale in (record.train_scales or {}).items()})),
+        lambda record: replace(
+            record, normalized_group_macro_rmse=_changed(record.normalized_group_macro_rmse, lambda document: document.update(value=7.0))
+        ),
+        lambda record: replace(record, dataset_role="material_ood"),
+        provenance(lambda document: document["evaluation"]["prediction_validity"].update(case_count=7)),
+        provenance(lambda document: document["selection"].update(material_families=["chickpea", "lentil"])),
+        provenance(lambda document: document["selection"].update(effective_ordered_source_indices_sha256="0" * 64)),
     )
-    tampered = []  # cut while no session owns the frame, so each cut stays unbound
+    tampered = []  # each a fresh unbound cut with one changed record field
     for tamper in tampers:
-        tampered.append(lentil_cut())
-        tamper(tampered[-1].attrs)
+        cut = lentil_cut()
+        tampered.append(_tables.AnalysisTable(cut.rows, tamper(cut.metadata)))
     stray_row, single = lentil_cut(), lentil_cut()
-    stray_row["split_local_index"] = 7
+    stray_row.rows["split_local_index"] = 7
     both = _whole_cut(frame)
-    repeated, reordered = single.iloc[[0, 0]].copy(), both.iloc[::-1].copy()
-    repeated.attrs, reordered.attrs = copy.deepcopy(single.attrs), copy.deepcopy(both.attrs)
+    repeated = _tables.AnalysisTable(single.rows.iloc[[0, 0]].copy(), single.metadata)
+    reordered = _tables.AnalysisTable(both.rows.iloc[::-1].copy(), both.metadata)
 
     with pytest.raises(ValueError, match="source"):
         evaluation_session.EvaluationSession({"lentil": single})
@@ -355,40 +390,38 @@ def test_both_entry_points_bind_a_cut_only_as_an_exact_ordered_subset_of_its_bou
         for cut, bind in itertools.product((*tampered, stray_row, repeated, reordered), entry_points):
             with pytest.raises(ValueError, match="source"):
                 bind(cut)
-            assert evaluation_session.bound_session(cut) is None
+            with pytest.raises(ValueError, match="not bound"):  # a refused pair holds no binding
+                live.grid_proof(cut)
         live.bind_frame(single)
-        assert lentil_cut() is single  # a redraw returns the cut bound directly
+        assert datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"] is single  # a redraw returns the bound cut
 
 
 def test_a_cut_of_a_bound_cut_binds_apart_from_an_equal_rows_cut_of_the_canonical_frame(tmp_path: Path) -> None:
     """The recorded source is part of a cut's identity, so the nested cut neither displaces nor invalidates the direct one."""
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        direct = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
-        nested = datasets.steady_frames({"id": _whole_cut(frame)}, lentil)["Lentil, ID"]
+        direct = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
+        nested = datasets.steady_frames({"id": _whole_cut(frame, session=live)}, _lentil(frame), session=live)["Lentil, ID"]
 
         assert nested is not direct
-        assert evaluation_session.bound_session(nested) is live
         assert [live.full_summary(cut).sample_count for cut in (direct, nested)] == [1, 1]
 
 
 def test_a_cut_binds_although_its_run_summary_records_a_non_finite_metric(tmp_path: Path) -> None:
-    """A persisted run summary may hold NaN; the cut admission compares such attrs instead of failing to encode them."""
-    frame = _two_material_frame(tmp_path)
-    frame.attrs[dataframe.COMPLETED_RUN_SUMMARY_ATTR] = {"metrics": {"val_rel_l2_p": math.nan}}
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
+    """A persisted run summary may hold NaN; the cut admission compares such records instead of failing to encode them."""
+    frame = edited(_two_material_frame(tmp_path), completed_run_summary=_tables.snapshot_document({"metrics": {"val_rel_l2_p": math.nan}}))
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        cut = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+        cut = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
 
-        assert evaluation_session.bound_session(cut) is live
+        assert live.full_summary(cut).sample_count == 1
 
 
 def test_rebinding_a_held_canonical_frame_returns_its_key_and_refuses_an_invalid_binding(tmp_path: Path) -> None:
     frame, _grid = steady_frame(tmp_path)
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        assert live.bind_frame(frame).token == frame.attrs[evaluation_session.SESSION_KEY_ATTR]
-        path = Path(str(frame.iloc[0]["npz_path"]))
+        key = live.bind_frame(frame)
+        assert live.canonical_frames[(key.run_name, key.split_role)] is frame
+        path = Path(str(frame.rows.iloc[0]["npz_path"]))
         witness = path.stat()
         os.utime(path, ns=(witness.st_atime_ns, witness.st_mtime_ns + 1_000_000_000))
         with pytest.raises(evaluation_session.EvaluationArtifactChangedError):  # the draw invalidates the binding
@@ -398,15 +431,23 @@ def test_rebinding_a_held_canonical_frame_returns_its_key_and_refuses_an_invalid
             live.bind_frame(frame)
 
 
-def test_a_bound_cut_changed_after_binding_is_refused_on_the_next_draw_and_invalidated(tmp_path: Path) -> None:
+def test_a_bound_cut_whose_rows_change_after_binding_is_refused_on_the_next_draw_and_invalidated(tmp_path: Path) -> None:
+    """Rows changed in place fail the next draw; a replacement pair with a changed record is refused, and the record refuses in-place changes."""
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        cut = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
-        cut.attrs[dataframe.PRIMARY_OBJECTIVE_ID] = {**cut.attrs[dataframe.PRIMARY_OBJECTIVE_ID], "value": 0.0}
+        cut = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
+        aggregate = cut.metadata.normalized_group_macro_rmse or {}
+        with pytest.raises(TypeError, match="read-only snapshot"):
+            cast("dict[str, Any]", aggregate)["value"] = 0.0
+        changed = _tables.AnalysisTable(
+            cut.rows, replace(cut.metadata, normalized_group_macro_rmse=_tables.snapshot_document({**aggregate, "value": 0.0}))
+        )
+        with pytest.raises(ValueError, match="source"):
+            live.bind_frame(changed)
+        cut.rows.loc[cut.rows.index[0], "physical_relative_l2"] = 0.0
 
         with pytest.raises(evaluation_session.EvaluationArtifactChangedError, match="cut changed"):
-            datasets.steady_frames({"id": frame}, lentil)
+            datasets.steady_frames({"id": frame}, _lentil(frame), session=live)
         with pytest.raises(evaluation_session.EvaluationArtifactChangedError):  # its binding is invalidated, not left in use
             live.full_summary(cut)
 
@@ -414,11 +455,10 @@ def test_a_bound_cut_changed_after_binding_is_refused_on_the_next_draw_and_inval
 def test_rebinding_a_cut_whose_payload_changed_after_a_cached_summary_is_refused(tmp_path: Path) -> None:
     """A rebinding revalidates the bound cut, so fresh payload witnesses never cover a summary cached under the old ones."""
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
-    cut = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+    cut = datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
     with evaluation_session.EvaluationSession({"id": frame, "lentil": cut}) as live:
         live.full_summary(cut)
-        path = Path(str(cut.iloc[0]["npz_path"]))
+        path = Path(str(cut.rows.iloc[0]["npz_path"]))
         witness = path.stat()
         os.utime(path, ns=(witness.st_atime_ns, witness.st_mtime_ns + 1_000_000_000))
 
@@ -428,23 +468,26 @@ def test_rebinding_a_cut_whose_payload_changed_after_a_cached_summary_is_refused
             live.full_summary(cut)
 
 
-def test_reduction_metadata_changed_after_binding_refuses_cached_and_fresh_summaries(tmp_path: Path) -> None:
+def test_a_replacement_pair_with_changed_reduction_metadata_reaches_neither_cached_nor_fresh_summaries(tmp_path: Path) -> None:
     """Reference floors and the canonical output-group tuple are identity; an equal list in place of the tuple is a change too."""
-    changes = {
-        "floor": lambda attrs: attrs.update(reference_floors={**attrs["reference_floors"], "p": 1.0e9}),
-        "groups-as-list": lambda attrs: attrs.update(output_groups=list(attrs["output_groups"])),
+    changes: dict[str, Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata]] = {
+        "floor": lambda record: replace(record, reference_floors=MappingProxyType({**(record.reference_floors or {}), "p": 1.0e9})),
+        "groups-as-list": lambda record: replace(record, output_groups=cast("Any", list(record.output_groups or ()))),
     }
     for (name, change), cached in itertools.product(changes.items(), (True, False)):
         root = tmp_path / f"{name}-{cached}"
         root.mkdir()
         frame, _grid = steady_frame(root)
+        changed = _tables.AnalysisTable(frame.rows, change(frame.metadata))
+        assert evaluation_session._artifact_key(changed).frame_digest != evaluation_session._artifact_key(frame).frame_digest
         with evaluation_session.EvaluationSession({"id": frame}) as live:
             if cached:
                 live.full_summary(frame)
-            change(frame.attrs)
 
-            with pytest.raises(evaluation_session.EvaluationArtifactChangedError, match="identity changed"):
-                live.full_summary(frame)
+            with pytest.raises(ValueError, match="not bound"):
+                live.full_summary(changed)
+            with pytest.raises(ValueError, match="already bound"):
+                live.bind_frame(changed)
 
 
 def _hole_punch_probe() -> tuple[bool, bool]:
@@ -478,7 +521,7 @@ def test_a_failed_full_summary_frees_its_scratch_blocks_under_a_kept_traceback_o
     written: list[tuple[BinaryIO, os.stat_result]] = []
     raised: list[BaseException] = []
 
-    def lose_later_cases(session: evaluation_session.EvaluationSession, source: pd.DataFrame, position: int) -> object:
+    def lose_later_cases(session: evaluation_session.EvaluationSession, source: SteadyTable, position: int) -> object:
         if position:  # the first case's errors are in the projection by now
             written.extend((path.open("rb"), path.stat()) for path in Path(session._temporary.name).iterdir())
             raise raised[0]
@@ -516,7 +559,7 @@ def test_a_missing_hole_punch_keeps_the_result_and_the_charge_which_a_later_budg
     assert "hole punch" not in str(plain.value)
     monkeypatch.delattr(evaluation_session.mmap, "MADV_REMOVE")
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        assert live.full_summary(frame).sample_count == len(frame)
+        assert live.full_summary(frame).sample_count == len(frame.rows)
         assert live.counters["spill_bytes_current"] > 0
         assert not any(Path(live._temporary.name).iterdir())
         live.max_spill_bytes = live.counters["spill_bytes_current"]
@@ -525,12 +568,19 @@ def test_a_missing_hole_punch_keeps_the_result_and_the_charge_which_a_later_budg
             live.full_summary(frame, max_cases=1)
 
 
-def test_a_session_whose_second_frame_fails_to_bind_releases_the_first(tmp_path: Path) -> None:
+def test_a_live_owner_refuses_a_second_session_and_a_failed_or_closed_owner_releases_the_rows(tmp_path: Path) -> None:
+    """Rows bound to a live session refuse another; a session whose second table fails to bind, or that closed, frees them for a fresh one."""
     frame, _grid = steady_frame(tmp_path)
 
     with pytest.raises(ValueError, match="already bound"):
-        evaluation_session.EvaluationSession({"first": frame, "same run and cases": frame.copy()})
-    assert evaluation_session.bound_session(frame) is None
+        evaluation_session.EvaluationSession({"first": frame, "same run and cases": _tables.AnalysisTable(frame.rows.copy(), frame.metadata)})
+    with evaluation_session.EvaluationSession({"id": frame}) as owner:
+        with pytest.raises(ValueError, match="another live session"):
+            evaluation_session.EvaluationSession({"id": frame})
+        assert owner.counters["artifact_invalidations"] == 0  # the refusal leaves the owner's binding in use
+        assert owner.full_summary(frame).sample_count == len(frame.rows)
+    with evaluation_session.EvaluationSession({"id": frame}) as fresh:
+        assert len(fresh.canonical_frames) == 1
 
 
 def test_an_interrupted_binding_detaches_every_frame_it_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -550,77 +600,116 @@ def test_an_interrupted_binding_detaches_every_frame_it_bound(tmp_path: Path, mo
     ):
         with pytest.raises(KeyboardInterrupt):
             build()
-        assert evaluation_session.bound_session(frame) is None
+        with evaluation_session.EvaluationSession() as fresh:  # the interrupted owner released the rows
+            fresh.bind_frame(frame)
 
 
 def test_a_cut_records_the_aggregate_and_the_prediction_validity_of_its_own_rows(tmp_path: Path) -> None:
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
 
-    cut = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+    cut = datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
 
-    provenance = cut.attrs["artifact_provenance"]
-    assert provenance["aggregate"] == cut.attrs[dataframe.PRIMARY_OBJECTIVE_ID] != frame.attrs[dataframe.PRIMARY_OBJECTIVE_ID]
-    assert provenance["evaluation"] == {"prediction_validity": validity_contract.table_role_prediction_validity(cut)}
-    assert provenance["evaluation"]["prediction_validity"]["case_count"] == len(cut) == 1
+    provenance = cut.metadata.artifact_provenance or {}
+    assert provenance["aggregate"] == cut.metadata.normalized_group_macro_rmse != frame.metadata.normalized_group_macro_rmse
+    assert provenance["evaluation"] == {"prediction_validity": validity_contract.table_role_prediction_validity(cut.rows)}
+    assert provenance["evaluation"]["prediction_validity"]["case_count"] == len(cut.rows) == 1
 
 
-def test_a_cut_shares_no_nested_attribute_object_with_the_source_frame() -> None:
+def test_a_cut_is_detached_from_the_plain_documents_its_source_was_admitted_from() -> None:
+    """A source admitted from plain documents holds snapshots of them: a later change of the plain copy reaches neither it nor its cut."""
     frame = _frame([("a", "lentil", 1.0), ("b", "chickpea", 3.0)])
-    frame.attrs["_exact_comparison_grid_cache"] = ("witnesses of the whole frame",)
-    frame.attrs["artifact_provenance"]["selection"]["nested"] = {"note": ["kept"]}
-    snapshot = copy.deepcopy(frame.attrs)
-    choices = selection.resolve_choices(datasets.steady_inventory({"id": frame}), [("lentil", "id")], pooled=False)
+    plain = mutable(frame.metadata.artifact_provenance)
+    plain["selection"]["nested"] = {"note": ["kept"]}
+    source = _tables.AnalysisTable(frame.rows, replace(frame.metadata, artifact_provenance=_tables.snapshot_document(plain)))
+    choices = selection.resolve_choices(datasets.steady_inventory({"id": source}), [("lentil", "id")], pooled=False)
 
-    cut = datasets.steady_frames({"id": frame}, choices)["Lentil, ID"]
-    cut.attrs["train_scales"].clear()
-    cut.attrs["artifact_provenance"]["evaluator"]["output_groups"].clear()
-    cut.attrs["artifact_provenance"]["selection"]["nested"]["note"].clear()
+    cut = datasets.steady_frames({"id": source}, choices)["Lentil, ID"]
+    provenance, source_provenance = cut.metadata.artifact_provenance or {}, cut.metadata.source_artifact_provenance or {}
+    for nested in (
+        provenance["evaluator"]["output_groups"],
+        provenance["selection"]["nested"]["note"],
+        source_provenance["evaluator"]["output_groups"],
+    ):
+        with pytest.raises(TypeError, match="read-only snapshot"):
+            nested.clear()
+    with pytest.raises(TypeError):
+        cast("dict[str, float]", cut.metadata.train_scales)["p"] = 2.0
 
-    assert frame.attrs == snapshot
-    cut.attrs["source_artifact_provenance"]["evaluator"]["output_groups"].clear()
-    assert frame.attrs == snapshot
-    assert "_exact_comparison_grid_cache" not in cut.attrs  # it describes the rows of the whole frame, not the cut
+    plain["selection"]["nested"]["note"].append("source only")
+    assert provenance["selection"]["nested"]["note"] == ["kept"]
+    assert source_provenance["selection"]["nested"]["note"] == ["kept"]
+
+
+def test_a_cut_rebuilt_from_plain_containers_binds_while_a_tuple_in_place_of_a_list_is_refused(tmp_path: Path) -> None:
+    """A cut whose provenance is rebuilt from plain copies binds, its record holding them as a snapshot; a tuple in place of a list is refused."""
+    frame = _two_material_frame(tmp_path)
+    plain, tupled = (datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"] for _ in range(2))  # unbound cuts
+    plain = _tables.AnalysisTable(plain.rows, replace(plain.metadata, artifact_provenance=mutable(plain.metadata.artifact_provenance)))
+    tupled = _tables.AnalysisTable(
+        tupled.rows,
+        replace(
+            tupled.metadata,
+            artifact_provenance=_changed(
+                tupled.metadata.artifact_provenance,
+                lambda document: document["selection"].update(material_families=tuple(document["selection"]["material_families"])),
+            ),
+        ),
+    )
+
+    with evaluation_session.EvaluationSession({"id": frame}) as live:
+        assert live.bind_cut(frame, plain) is plain
+        with pytest.raises(ValueError, match="source"):
+            live.bind_cut(frame, tupled)
+
+
+def test_a_cut_shares_its_sources_provenance_and_summary_and_neither_record_changes_in_place(tmp_path: Path) -> None:
+    """A cut's record holds the source's provenance and run summary themselves; no nested value of either record changes in place."""
+    frame = _two_material_frame(tmp_path)
+    cut = datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
+
+    assert cut.metadata.source_artifact_provenance is frame.metadata.artifact_provenance
+    assert cut.metadata.completed_run_summary is frame.metadata.completed_run_summary
+    for record in (frame.metadata, cut.metadata):
+        provenance, aggregate = record.artifact_provenance or {}, record.normalized_group_macro_rmse or {}
+        with pytest.raises(TypeError, match="read-only snapshot"):
+            provenance["run"]["name"] = "changed"
+        with pytest.raises(TypeError, match="read-only snapshot"):
+            aggregate["group_statistics"].clear()
+    assert (frame.metadata.artifact_provenance or {})["run"]["name"] == "steady-fixture"
 
 
 def test_display_labels_live_per_call_and_leave_the_bound_frame_untouched(tmp_path: Path) -> None:
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
-    with evaluation_session.EvaluationSession({"id": frame}):
-        first = datasets.steady_frames({"id": frame}, lentil, model="run a")
-        attrs = copy.deepcopy(first["Lentil, ID"].attrs)
-        attrs.pop(evaluation_session.SESSION_ATTR)
+    lentil = _lentil(frame)
+    with evaluation_session.EvaluationSession({"id": frame}) as live:
+        first = datasets.steady_frames({"id": frame}, lentil, model="run a", session=live)
+        record = first["Lentil, ID"].metadata
 
-        again = datasets.steady_frames({"id": frame}, lentil, model="run b")
-        unnamed = datasets.steady_frames({"id": frame}, lentil)
+        again = datasets.steady_frames({"id": frame}, lentil, model="run b", session=live)
+        unnamed = datasets.steady_frames({"id": frame}, lentil, session=live)
 
         assert again["Lentil, ID"] is first["Lentil, ID"] is unnamed["Lentil, ID"]
         assert [r.labels["Lentil, ID"] for r in (first, again, unnamed)] == [("Lentil, ID", m) for m in ("run a", "run b", "")]
-        remaining = copy.deepcopy(first["Lentil, ID"].attrs)
-        remaining.pop(evaluation_session.SESSION_ATTR)
-        assert remaining == attrs
+        assert first["Lentil, ID"].metadata is record
 
 
 def test_a_live_session_binds_each_cut_once_and_redraws_hit_its_caches(tmp_path: Path) -> None:
     frame = _two_material_frame(tmp_path)
-    lentil = [choice for choice in _separate_choices(frame) if choice.label == "Lentil, ID"]
+    lentil = _lentil(frame)
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        first = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+        first = datasets.steady_frames({"id": frame}, lentil, session=live)["Lentil, ID"]
         assert live.full_summary(first).sample_count == 1
         hits = live.counters["aggregate_hits"]
 
-        second = datasets.steady_frames({"id": frame}, lentil)["Lentil, ID"]
+        second = datasets.steady_frames({"id": frame}, lentil, session=live)["Lentil, ID"]
 
         assert second is first
-        with evaluation_session.scoped_session({"cut": second}) as scoped:
-            assert scoped is live
-            assert scoped.full_summary(second).sample_count == 1
+        assert live.full_summary(second).sample_count == 1
         assert live.counters["aggregate_hits"] == hits + 1
-        every_material = _whole_cut(frame)  # same membership as its source, no collision
-        assert evaluation_session.bound_session(every_material) is live
+        every_material = _whole_cut(frame, session=live)  # same membership as its source, no collision
         assert every_material is not frame
-        assert live.full_summary(every_material).sample_count == len(frame)
-        assert evaluation_session.bound_session(frame) is live
+        assert live.full_summary(every_material).sample_count == len(frame.rows)
+        assert any(held is frame for held in live.canonical_frames.values())
         # every normal exit returned its scratch charge, unless the file system refused the hole punch
         accepted, _frees = _hole_punch_probe()
         assert (live.counters["spill_bytes_current"] == 0) if accepted else (live.counters["spill_bytes_current"] > 0)

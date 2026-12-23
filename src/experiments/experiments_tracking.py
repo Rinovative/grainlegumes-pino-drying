@@ -3,7 +3,7 @@
 Responsibilities:
   - Keep disabled tracking free of SDK imports and tracking side effects
   - Persist opaque fresh identities and exact-resume identities locally first
-  - Publish bounded semantic config, training-event history over the committed supervised transitions, and terminal summaries
+  - Publish bounded semantic config, training-event history over the committed supervised transitions, and terminal values
   - Mirror authoritative validation and physics event values without recomputation
   - Fail closed on requested online or offline observer failures
   - Keep the SDK console silent and the online SDK directory node-local, preserved in the run folder after an observer failure
@@ -12,7 +12,8 @@ Responsibilities:
 Design principles:
   - Local config, split, normalizer, checkpoints, summaries and artifacts win
   - W&B observes training but never chooses or reconstructs local state
-  - Normal histories contain genuine training events (validation points, epoch and budget ends) only. Final results are summaries
+  - Normal histories contain genuine training events (validation points, epoch and budget ends) only. Final results go
+    to the run config under ``result``: they stay columns of the run table, while W&B draws a panel for every summary value
   - Fresh and exact-resume sessions have strict fail-closed identity semantics
   - Secrets, arbitrary environment state and incidental absolute paths are absent
 
@@ -34,7 +35,7 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -66,6 +67,7 @@ def automatic_history_metric_definitions(
     optuna_trial: bool = False,
     task_id: str | None = None,
     rollout_curriculum: bool = False,
+    weight_average_enabled: bool = False,
 ) -> tuple[wandb_schema.MetricProjection, ...]:
     """Return the ordered curated history contract; the schema module owns sections and key names."""
     return wandb_schema.curated_metric_projections(
@@ -77,6 +79,7 @@ def automatic_history_metric_definitions(
         cuda_enabled=cuda_enabled,
         optuna_trial=optuna_trial,
         rollout_curriculum=rollout_curriculum,
+        weight_average_enabled=weight_average_enabled,
     )
 
 
@@ -102,10 +105,17 @@ class TrackingIOError(TrackingError):
     """Represent loss of records in an explicitly requested tracking mode."""
 
 
+class _WandbConfig(Protocol):
+    """Describe the SDK config surface that receives the terminal values."""
+
+    def update(self, values: Mapping[str, Any], /, allow_val_change: bool | None = None) -> None:
+        """Replace whole top-level config entries."""
+
+
 class _WandbRun(Protocol):
     """Describe the SDK run surface used by the lifecycle adapter."""
 
-    summary: MutableMapping[str, Any]
+    config: _WandbConfig
     tags: Sequence[str] | None
     url: str | None
 
@@ -281,10 +291,11 @@ def _build_transient_semantic_config(
             "configured_identity": {
                 "train_dataset": data_config["train_dataset"],
                 "material_ood_datasets": copy.deepcopy(data_config["material_ood_datasets"]),
+                "time_steps_h": copy.deepcopy(data_config["time_steps_h"]),
             },
             "loader": {
                 key: copy.deepcopy(data_config.get(key))
-                for key in ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "spatial_stride")
+                for key in ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "spatial_stride", "mirror")
             },
             "split": split_payload,
             "normalization": scaling_payload,
@@ -349,7 +360,7 @@ def build_semantic_config(
         raise TypeError(msg)
     dataset_payload, split_payload = _split_semantics(split_indices, split_indices_sha256=split_indices_sha256)
     data_config = cast("Mapping[str, Any]", config["data"])
-    loader_keys = ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers")
+    loader_keys = ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "mirror")
     preprocessing = task_contract.get("preprocessing")
     physics_contract = task_contract.get("physics")
     if not isinstance(preprocessing, Mapping) or not isinstance(physics_contract, Mapping):
@@ -769,7 +780,7 @@ class WandbSession:
                 if source in local_summary:
                     summary[target] = local_summary[source]
             if isinstance(local_summary.get("training_work"), Mapping):
-                # The local summary holds the counts in every terminal state; W&B shows them as training_work.<count>.
+                # The local summary holds the counts in every terminal state.
                 summary["training_work"] = dict(local_summary["training_work"])
             if isinstance(tuning, Mapping) and "elapsed_seconds" in local_summary:
                 summary["Optuna/trial_duration_seconds"] = local_summary["elapsed_seconds"]
@@ -805,15 +816,18 @@ class WandbSession:
             return
         exit_code = 0 if status == "completed" else 1
         try:
-            terminal = self._terminal_summary(
-                status=status,
-                result=result,
-                local_summary=local_summary,
-                error=error,
-            )
-            for key, value in terminal.items():
-                self._run.summary[key] = value
-            self._run.finish(exit_code=exit_code)
+            try:
+                terminal = self._terminal_summary(
+                    status=status,
+                    result=result,
+                    local_summary=local_summary,
+                    error=error,
+                )
+                # One entry, replaced as a whole, so a resumed run keeps no value of its earlier end.
+                self._run.config.update({"result": terminal}, allow_val_change=True)
+            finally:
+                # The SDK hands a run left open to the next init of the process, here the next Optuna trial.
+                self._run.finish(exit_code=exit_code)
         except Exception as failure:
             self._finished = True
             tracking_error = self._operation_failure(failure, operation="finish")
@@ -921,8 +935,6 @@ def initialize_wandb(
         "Mapping[str, Any]",
         cast("Mapping[str, Any]", config["loss"])["physics"],
     )
-    data_config = cast("Mapping[str, Any]", config["data"])
-    ood_datasets = list(data_config["material_ood_datasets"])
     runtime_config = semantic_config.get("runtime") if isinstance(semantic_config, Mapping) else None
     runtime_device = runtime_config.get("device") if isinstance(runtime_config, Mapping) else None
     resolved_device = runtime_device.get("resolved_device") if isinstance(runtime_device, Mapping) else None
@@ -940,6 +952,7 @@ def initialize_wandb(
         task_id=task_id,
         # The resolved training section carries a curriculum only for the stage that draws rollout horizons (Stage B).
         rollout_curriculum="curriculum" in cast("Mapping[str, Any]", config["training"]),
+        weight_average_enabled=cast("Mapping[str, Any]", config["training"]).get("weight_average") is not None,
     )
 
     # Online SDK state lives on the process TMPDIR (node-local, removed at container exit) and is copied into the run folder
@@ -978,8 +991,6 @@ def initialize_wandb(
 
         sdk_run.define_metric("global_step", hidden=True, summary="none")
         sdk_run.define_metric("supervised_transitions", hidden=True, summary="none")
-        for name in wandb_schema.SUMMARY_ONLY_KEYS:
-            sdk_run.define_metric(name, hidden=True)
         for definition in history_definitions:
             # summary=None keeps the SDK default, the last value under the history key; "none" keeps a series out of the summary.
             sdk_run.define_metric(
@@ -988,7 +999,6 @@ def initialize_wandb(
                 step_sync=False,
                 summary=None if definition.in_summary else "none",
             )
-        sdk_run.summary.update({"data/train_dataset": data_config["train_dataset"], "data/ood_datasets": ood_datasets})
     except Exception as error:
         if sdk_run is not None:
             with suppress(Exception):

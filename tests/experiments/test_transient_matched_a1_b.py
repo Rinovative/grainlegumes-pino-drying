@@ -49,6 +49,7 @@ import errno
 import hashlib
 import json
 import re
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -139,6 +140,9 @@ class _FailingAdapter(_Adapter):
 class _LoopAdapter(_Adapter):
     """Persist enough fake adapter state to exercise the real matched loop; the loop owns the stage budget."""
 
+    # The model step in hours of every validation row, the hourly step of _matched_loop_config.
+    step_h = 1.0
+
     def prepare_batch(self, raw: tuple[torch.Tensor], *, device: torch.device, training: bool) -> torch.Tensor:
         del training
         return raw[0].to(device)
@@ -174,6 +178,7 @@ class _LoopAdapter(_Adapter):
             processed_target_transitions=len(batch),
             case_complete=torch.ones(len(batch), dtype=torch.bool),
             bound_violations={},
+            time_steps_h=(self.step_h,) * len(batch),
         )
 
 
@@ -459,6 +464,8 @@ def _redigested(receipt: dict[str, Any], **changes: Any) -> dict[str, Any]:
         (lambda receipt: _redigested(receipt, b_status=None), "end status"),
         (lambda receipt: _redigested({key: value for key, value in receipt.items() if key != "optimizer_steps"}), "keys"),
         (lambda receipt: _redigested(receipt, dataset_identity={"train_dataset": "d13"}), "dataset_identity"),
+        (lambda receipt: _redigested(receipt, time_steps_h=[1.0, 0.25]), "time_steps_h"),
+        (lambda receipt: _redigested(receipt, model_inputs={}), "model_inputs"),
         (lambda receipt: _redigested(receipt, b_budget_progress=0.0), "progress"),
         (lambda receipt: _redigested(receipt, b_budget_total=22), "progress"),
         (lambda receipt: _redigested(receipt, b_eligible_points=2), "validation schedule"),
@@ -507,6 +514,8 @@ def _redigested(receipt: dict[str, Any], **changes: Any) -> dict[str, Any]:
         "no-b-status",
         "missing-field",
         "malformed-field",
+        "unordered-model-steps",
+        "empty-input-selection",
         "completed-without-progress",
         "completed-below-b-budget",
         "eligible-beyond-schedule",
@@ -1264,10 +1273,9 @@ def _no_group_evidence(stage: str) -> dict[str, Any]:
             task_contract_sha256="d" * 64,
             tensorizer_sha256="f" * 64,
             model_kind="fno",
-            input_profile="canonical_physics_complete",
         )
         controller = curriculum.MatchedComputeController(arm="B", stage="stage_b_self_fed", config_digest="a" * 64, teacher_handoff=handoff)
-        rollout = curriculum.RolloutCurriculum(lengths=(2,), milestone_fractions=(0.0,))
+        rollout = curriculum.RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,))
         adapter.curriculum_state = curriculum.RolloutCurriculumState.create(rollout, seed=0)
     else:
         controller = curriculum.MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest="a" * 64)
@@ -1477,7 +1485,16 @@ def test_each_stage_starts_its_own_budget_a0_in_full_set_units_b_in_k_times_n_a1
     units = {"full_set_units": 7, "full_set_transitions": 23}
     a0 = run_service._stage_budget(plan.a0, training_units=units, matched_receipt=None)
     b = run_service._stage_budget(plan.b, training_units=units, matched_receipt=None)
-    a1 = run_service._stage_budget(plan.a1, training_units=units, matched_receipt={"supervised_transitions": 31, "b_validations": [[20, 31]]})
+    a1 = run_service._stage_budget(
+        plan.a1,
+        training_units=units,
+        matched_receipt={
+            "supervised_transitions": 31,
+            "b_validations": [[20, 31]],
+            "time_steps_h": [1.0],
+            "model_inputs": plan.b["model_inputs"],
+        },
+    )
 
     assert (a0.unit, a0.total) == ("units", k * 7)
     assert (b.unit, b.total) == ("supervised_transitions", k * 23)
@@ -1486,6 +1503,31 @@ def test_each_stage_starts_its_own_budget_a0_in_full_set_units_b_in_k_times_n_a1
         run_service._stage_budget(plan.a1, training_units=units, matched_receipt=None)
     with pytest.raises(run_service.RunLifecycleError, match="full Train set count"):
         run_service._stage_budget(plan.b, training_units={"full_set_units": 7}, matched_receipt=None)
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"time_steps_h": [0.5, 1.0]}, r"model steps \[0\.5, 1\.0\] h"),
+        ({"model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "rates"}}, "network inputs .*rates"),
+    ],
+    ids=["model-steps", "network-inputs"],
+)
+def test_a1_refuses_a_receipt_of_other_model_steps_or_inputs_at_its_start_and_its_finished_admission(
+    tmp_path: Path, change: dict[str, Any], match: str
+) -> None:
+    """B's transitions count pairs of B's steps and B is matched to A1's network inputs, so another receipt budgets no A1, starting or finished."""
+    receipt = _redigested(_receipt(_completed_b_summary(total=20, spent=6, outcome="diverged"), tmp_path / "b"), **change)
+    plan = configs.resolve_plan(configs.transient_matched_config())
+    a1_dir = tmp_path / "a1"
+    a1_dir.mkdir()
+    budget.publish_b_receipt(a1_dir, receipt)
+    summary = {"terminal_controller": {"matched_receipt_sha256": receipt["receipt_sha256"]}, "training_units": {}}
+
+    with pytest.raises(run_service.RunLifecycleError, match=match):
+        run_service._stage_budget(plan.a1, training_units={}, matched_receipt=receipt)
+    with pytest.raises(run_service.RunLifecycleError, match=match):
+        run_service._finished_stage_target(a1_dir, plan.a1, summary)
 
 
 @pytest.mark.parametrize(("a1_status", "a1_best", "expected_exit"), [("no_eligible_checkpoint", None, 2), ("diverged", 1, 0)])
@@ -1606,8 +1648,11 @@ def test_an_a0_without_an_eligible_checkpoint_stops_the_plan_with_its_own_outcom
     assert (tuple(outcomes[0]["stage_outcomes"]), outcomes[0]["training_status"], outcomes[0]["unrun_stages"]) == (("a0",), a0_status, ("b", "a1"))
 
 
-@pytest.mark.parametrize("recovery", ["resumable", "environment", "refused"])
-@pytest.mark.parametrize("end", ["failure", "interrupt", "environment"])
+# The end decides the reported status and exit, the recovery classification the advice; an ordinary failure meets both a
+# refusing and a resumable leaf, so neither advice can be lost after a failure.
+@pytest.mark.parametrize(
+    ("end", "recovery"), [("failure", "refused"), ("failure", "resumable"), ("interrupt", "resumable"), ("environment", "environment")]
+)
 def test_a1_failure_or_interrupt_reports_exact_leaf_and_only_verified_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1674,25 +1719,32 @@ def test_a1_failure_or_interrupt_reports_exact_leaf_and_only_verified_resume(
     expected_leaf = run_service._stage_destination(stages["a1"])
     assert inspected == [expected_leaf]
     stderr = capsys.readouterr().err
-    status = "failed" if end == "failure" else "interrupted"
-    assert f"Matched stage a1 {status}. Run directory: {expected_leaf}" in stderr
-    if end == "interrupt":
-        assert "Training interrupted." in stderr
-    elif end == "failure":
-        assert "A1 synthetic worker failure" in stderr
-    else:
+    lines = stderr.splitlines()
+    # One header line, parsed whole: the stage, its status and the leaf path up to the end of the line.
+    headers = [match.groups() for line in lines if (match := re.fullmatch(r"Matched stage (\S+) (\S+)\. Run directory: (.+)", line))]
+    assert headers == [("a1", "failed" if end == "failure" else "interrupted", str(expected_leaf))], stderr
+    assert ("A1 synthetic worker failure" in stderr) is (end == "failure")
+    if end == "environment":
         assert "Traceback" not in stderr
-    expected_command = f"python -m src.experiments.cli.cli_train {config_path} --train-stages a1"
+    # The classification's reason, and the same command offered, as its full argv after advice that names the allocation and
+    # the classification's documented step, exactly when the leaf's own state does not refuse it (docs/05_training.md,
+    # Continue and resume).
     assert f"synthetic {recovery} leaf" in stderr
+    offered = [line.rpartition(": ") for line in lines if "src.experiments.cli.cli_train" in line]
+    step = {"refused": None, "resumable": "it continues this stage", "environment": "the run is unchanged"}[recovery]
+    if step is None:
+        assert offered == [], stderr
+    else:
+        ((advice, _, command),) = offered
+        argv = ["python", "-m", "src.experiments.cli.cli_train", str(config_path), "--train-stages", "a1"]
+        assert ("allocation" in advice, step in advice, shlex.split(command)) == (True, True, argv), stderr
     for advice in ("--resume", "Inspect or repair", "Retry"):
         assert advice not in stderr
-    if recovery == "resumable":
-        assert f"it continues this stage: {expected_command}" in stderr
-    elif recovery == "environment":
-        assert f"Rerun the same command inside a matching Slurm allocation; the run is unchanged: {expected_command}" in stderr
-    else:
-        assert "not eligible for checkpoint resume" in stderr
-        assert "Rerun" not in stderr
+    assert ("it continues this stage" in stderr, "the run is unchanged" in stderr, "not eligible for checkpoint resume" in stderr) == (
+        recovery == "resumable",
+        recovery == "environment",
+        recovery == "refused",
+    )
 
 
 def test_failed_stage_recovery_checks_saved_checkpoint_and_rejects_missing_state(
@@ -1881,10 +1933,11 @@ def _record_history(events: list[tuple[str, int]]) -> Callable[[int, dict[str, f
     return record
 
 
-def _matched_loop_config(arm: str) -> dict[str, Any]:
+def _matched_loop_config(arm: str, *, time_steps_h: tuple[float, ...] = (1.0,)) -> dict[str, Any]:
     """Return the resolved-config slice the matched training loop reads for one B or A1 stage."""
     return {
         "task": "transient_drying",
+        "data": {"time_steps_h": list(time_steps_h)},
         "training": {"comparison_arm": arm, "matched_a1_b": {"role": arm}},
         "evaluation": {"objective": _loop_identity()["objective"]},
         "tracking": {"wandb": {"monitor": {"enabled": False, "max_cases": 1}}},
@@ -2086,6 +2139,7 @@ def test_only_the_matched_a0_best_keeps_its_training_state_for_handoff(tmp_path:
     values = TensorDataset(torch.tensor([[1.0], [2.0], [3.0]]))
     config = {
         "task": "transient_drying",
+        "data": {"time_steps_h": [1.0]},
         "training": {"budget_epochs": 1, "comparison_arm": "a0", "stage_schedule": {"mode": mode}},
         "evaluation": {"objective": _loop_identity()["objective"]},
         "tracking": {"wandb": {"monitor": {"enabled": False, "max_cases": 1}}},
@@ -2329,12 +2383,13 @@ def _windowed_terminal_loop(
     events: list[tuple[str, int]],
     adapter: _LoopAdapter | None = None,
     budget_transitions: int = 2,
+    time_steps_h: tuple[float, ...] = (1.0,),
 ) -> tuple[dict[str, Any], torch.nn.Module]:
     """Run the real matched B loop; by default its budget ends with the first update group, whose two windows supervise two transitions."""
     values = TensorDataset(torch.tensor([[1.0], [2.0], [3.0]]))
     model = torch.nn.Linear(1, 1)
     result = loop.train_loop(
-        config=_matched_loop_config("b"),
+        config=_matched_loop_config("b", time_steps_h=time_steps_h),
         device=torch.device("cpu"),
         model=model,
         optimizer=SGD(model.parameters(), lr=0.001),
@@ -2351,6 +2406,23 @@ def _windowed_terminal_loop(
         budget=stage_budget.StageBudget(unit="supervised_transitions", total=budget_transitions),
     )
     return result, model
+
+
+@pytest.mark.parametrize(
+    ("configured", "reported", "message"),
+    [((0.5, 1.0), 1.0, r"no item at the configured model step\(s\) \[0\.5\]"), ((1.0,), 0.5, r"model step 0\.5 h, which is not one of")],
+    ids=("configured-step-without-item", "unconfigured-step"),
+)
+def test_a_validation_is_refused_unless_it_holds_exactly_the_configured_model_steps(
+    tmp_path: Path, configured: tuple[float, ...], reported: float, message: str
+) -> None:
+    """The selection objective is the mean over exactly data.time_steps_h: a validation that misses one of them or holds another refuses."""
+    adapter = _WindowedLoopAdapter()
+    adapter.step_h = reported
+
+    with pytest.raises(ValueError, match=message):
+        _windowed_terminal_loop(tmp_path, resume=False, events=[], adapter=adapter, time_steps_h=configured)
+    assert not (tmp_path / "best_checkpoint.pt").exists()
 
 
 def test_a1_matched_to_a_b_that_diverged_in_its_first_group_runs_no_update(tmp_path: Path) -> None:
@@ -2787,13 +2859,12 @@ def test_completed_transient_terminal_values_are_admitted_against_their_final_hi
         task_contract_sha256="d" * 64,
         tensorizer_sha256="f" * 64,
         model_kind="fno",
-        input_profile="canonical_physics_complete",
     )
     controller = curriculum.MatchedComputeController(arm="B", stage="stage_b_self_fed", config_digest="a" * 64, teacher_handoff=handoff)
     controller.record_completed_work(microbatches=1, processed_target_transitions=4, forward_transitions=4)
     controller.record_validation_work(0.25)
     controller.record_within_budget_evaluation(0.5, epoch_index=0)
-    rollout = curriculum.RolloutCurriculumState.create(curriculum.RolloutCurriculum(lengths=(2,), milestone_fractions=(0.0,)), seed=0)
+    rollout = curriculum.RolloutCurriculumState.create(curriculum.RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,)), seed=0)
     # The adapter's own telemetry names the values that the training loop writes into each epoch record.
     stand_in = SimpleNamespace(spec=SimpleNamespace(controller=controller, stage=controller.stage), curriculum_state=rollout)
     telemetry = transient_adapter.TransientTrainingAdapter.telemetry_state(cast("transient_adapter.TransientTrainingAdapter", stand_in))
@@ -2830,7 +2901,7 @@ def test_a_stage_a_summary_that_records_a_curriculum_is_refused() -> None:
         )
 
 
-_TERMINAL = {"active_stage": 1, "max_horizon": 4, "draw_index": 7}
+_TERMINAL = {"active_stage": 1, "max_horizon_h": 4.0, "draw_index": 7}
 
 
 @pytest.mark.parametrize(
@@ -2839,7 +2910,7 @@ _TERMINAL = {"active_stage": 1, "max_horizon": 4, "draw_index": 7}
         pytest.param("a", None, None, True, id="stage-a-without-curriculum"),
         pytest.param("a", None, {"curriculum": None}, False, id="stage-a-checkpoint-null-curriculum"),
         pytest.param("a", {"terminal_curriculum": None}, None, False, id="stage-a-summary-null-curriculum"),
-        pytest.param("b", {"terminal_curriculum": _TERMINAL}, {"curriculum": {**_TERMINAL, "lengths": [2, 4]}}, True, id="stage-b-equal"),
+        pytest.param("b", {"terminal_curriculum": _TERMINAL}, {"curriculum": {**_TERMINAL, "lengths_h": [2.0, 4.0]}}, True, id="stage-b-equal"),
         pytest.param("b", {"terminal_curriculum": _TERMINAL}, None, False, id="stage-b-checkpoint-without-curriculum"),
         pytest.param("b", {"terminal_curriculum": _TERMINAL}, {"curriculum": {**_TERMINAL, "draw_index": 8}}, False, id="stage-b-mismatch"),
     ],

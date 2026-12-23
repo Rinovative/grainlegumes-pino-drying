@@ -4,15 +4,23 @@ Responsibilities:
   - Admit one explicit current run directory independently of its storage alias
   - Derive exact ID and OOD roots from authoritative saved split identity
   - Validate artifact schemas, payload digests, provenance, membership, and the required timing block
-  - Read artifact roots only inside the admitting path, since DataFrame provenance does not prove run, timing, or role
+  - Read artifact roots only inside the admitting path, since table provenance does not prove run, timing, or role
   - Serve as the one role validator for private stages, cache hits, and reads of both tasks
-  - Return comparison-ready DataFrames with the same role attrs and stable canonical identity digests
+  - Return a comparison-ready steady table with its admitted role record, or a transient table beside its sequence index,
+    with stable canonical identity digests
+  - Close the sequence indexes it admitted when a multi-role read fails
   - Report actionable host commands for missing or incompatible artifacts, each naming exactly the held-out roles it builds
+    and, for a rebuild of condition-C artifacts, the requested or recorded airflow run directory; recorded runs are
+    compared by identity, so roles that recorded different runs, or one run in different directories, are named with
+    them and rebuilt together with one explicitly chosen run
   - Refuse a run whose canonical roles, read together, record different analysis producers
+  - Read a transient role at one evaluated model step and refuse a step-less artifact from before that binding; commands
+    name the step round-trippably, so they build exactly its folder
 
 Design principles:
   - Scientific run and saved-split evidence remain the source of artifact identity
-  - ID and OOD roles are explicit and cannot substitute for one another
+  - ID, OOD and validation roles are explicit and cannot substitute for one another; validation is read alone, so no
+    consumer draws its cases beside held-out ones
   - Artifact admission is read-only, exact, and fail-closed
   - Presentation labels and operational runtime facts remain outside scientific identity
 
@@ -47,12 +55,18 @@ import pandas as pd
 from src import common, datasets, domain, experiments
 from src.analysis.artifacts import contracts
 from src.analysis.artifacts import plan as artifact_plan
+from src.analysis.artifacts import tables as artifact_tables
 from src.analysis.artifacts import timing as artifact_timing
+from src.analysis.presentation import analysis_presentation_tables as tables
 
 from . import evaluation_dataframe as dataframe
+from . import evaluation_tables as table_records
 
 if TYPE_CHECKING:
+    from src.analysis.artifacts.analysis_artifact_tables import RawSteadyTable
     from src.domain.tasks.domain_task_spec import TaskSpec
+
+    from .evaluation_tables import SteadyTable, TransientEvaluationInput, TransientTable
 
 ArtifactRole = artifact_plan.ArtifactSplit
 ArtifactSelectionRole = artifact_plan.ArtifactDatasetRole
@@ -68,6 +82,7 @@ __all__ = [
     "MissingEvaluationArtifactsError",
     "admit_role_artifact",
     "load_run_artifacts",
+    "refuse_step_less_artifact",
 ]
 
 
@@ -136,8 +151,8 @@ class LoadedEvaluationArtifact:
         Canonical saved dataset identity for the role.
     root : pathlib.Path
         Exact resolved run-owned artifact root.
-    frame : pandas.DataFrame
-        Comparison-ready table with complete validated provenance attributes.
+    data : SteadyTable | TransientEvaluationInput
+        Comparison-ready steady table with its admitted record, or the transient table beside its sequence index.
     identity_sha256 : str
         Canonical SHA-256 digest of the complete validated provenance document.
 
@@ -146,8 +161,18 @@ class LoadedEvaluationArtifact:
     split_role: ArtifactRole
     dataset_name: str
     root: Path
-    frame: pd.DataFrame
+    data: SteadyTable | TransientEvaluationInput
     identity_sha256: str
+
+    @property
+    def table(self) -> SteadyTable | TransientTable:
+        """Return the presentation table of the role: the steady table itself, or the transient envelope's table."""
+        return self.data.table if isinstance(self.data, table_records.TransientEvaluationInput) else self.data
+
+    def close(self) -> None:
+        """Close the admitted sequence index of a transient role, for a role nobody hands on; a steady role holds none."""
+        if isinstance(self.data, table_records.TransientEvaluationInput) and not isinstance(self.data.source, tuple):
+            self.data.source.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +192,8 @@ class LoadedRunArtifacts:
         Artifact bound to saved ID-test membership and ``analysis/id``.
     material_ood_artifact, parameter_ood_artifact : LoadedEvaluationArtifact
         Artifacts bound to saved material-OOD and parameter-OOD membership and their named roots.
+    validation_artifact : LoadedEvaluationArtifact
+        Artifact bound to the recorded validation membership and ``analysis/validation``, never beside a held-out one.
 
     """
 
@@ -176,6 +203,7 @@ class LoadedRunArtifacts:
     id_artifact: LoadedEvaluationArtifact | None
     material_ood_artifact: LoadedEvaluationArtifact | None = None
     parameter_ood_artifact: LoadedEvaluationArtifact | None = None
+    validation_artifact: LoadedEvaluationArtifact | None = None
     selected_checkpoint_role: str = "best"
     selected_checkpoint_epoch: int | None = None
     selected_checkpoint_sha256: str = ""
@@ -317,21 +345,105 @@ def _nonempty_string(value: Any, *, label: str) -> str:
     return value
 
 
-def artifact_command(*, run_dir: Path, roles: Sequence[artifact_plan.ArtifactDatasetRole], rebuild: bool = False) -> str:
-    """Return the host wrapper command that builds exactly ``roles`` of one current run; every held-out role is released by name."""
+def artifact_command(
+    *,
+    run_dir: Path,
+    roles: Sequence[artifact_plan.ArtifactDatasetRole],
+    rebuild: bool = False,
+    airflow_run_dir: Path | None = None,
+    time_step_h: float | None = None,
+) -> str:
+    """Return the host wrapper command that builds exactly ``roles`` of one current run, at one evaluated step when given."""
     if not roles:
         msg = "An artifact command must name at least one held-out role."
         raise ValueError(msg)
     selection = "".join(f" --split {role}" for role in roles)
+    # repr round-trips the float, so the command builds exactly this step's folder (0.2500004 never becomes 0.25).
+    step = "" if time_step_h is None else f" --time-step-h {float(time_step_h)!r}"
     suffix = " --rebuild" if rebuild else ""
+    airflow = "" if airflow_run_dir is None else f" --airflow-run-dir {shlex.quote(str(airflow_run_dir))}"
     return (
         "./scripts/slurm_ml.sh --mode cpu --partition standard --cpus-per-task 4 "
         "--mem 16G --time 02:00:00 artifacts --run-dir "
-        f"{shlex.quote(str(run_dir))}{selection}{suffix}"
+        f"{shlex.quote(str(run_dir))}{selection}{step}{suffix}{airflow}"
     )
 
 
-def _missing(*, task: str, run_name: str, run_dir: Path, role: ArtifactRole, root: Path) -> MissingEvaluationArtifactsError:
+def refuse_step_less_artifact(role: artifact_plan.ArtifactRolePlan, *, run_dir: Path, airflow_run_dir: Path | None = None) -> None:
+    """
+    Refuse a transient role whose folder still holds an artifact from before artifacts were bound to an evaluated step.
+
+    Such an artifact names no step and cannot be read or resumed at any; it is never removed automatically, so the
+    refusal names the folder to delete and the build of the requested step.
+
+    Raises
+    ------
+    IncompatibleEvaluationArtifactsError
+        If the role folder above the step folder holds a completion marker or a build stage.
+
+    """
+    if role.evaluation_step is None:
+        return
+    legacy = role.root(run_dir).parent
+    if contracts.artifact_provenance_path(legacy).is_file() or contracts.artifact_stage_path(legacy).exists():
+        command = artifact_command(
+            run_dir=run_dir, roles=(role.dataset_role,), airflow_run_dir=airflow_run_dir, time_step_h=role.evaluation_step.time_step_h
+        )
+        msg = (
+            f"The transient {role.split} artifact at {legacy} (or its stage) predates artifacts bound to an evaluated model step "
+            f"and is refused at every step; delete it and its stage by hand, then build the step:\n  {command}"
+        )
+        raise IncompatibleEvaluationArtifactsError(msg, role=role.split, run_dir=run_dir)
+
+
+def rebuild_command(
+    *,
+    run_dir: Path,
+    roots: Mapping[artifact_plan.ArtifactDatasetRole, Path],
+    airflow_run_dir: Path | None = None,
+    time_step_h: float | None = None,
+) -> str:
+    """
+    Return the guidance that rebuilds the roles of ``roots`` together, with their condition-C airflow run.
+
+    A requested run (``airflow_run_dir``) wins over the runs the artifacts recorded. Recorded runs are compared by their
+    identity (``evaluation.pipeline_analysis.airflow_run``); the recorded directory (``runtime.airflow_run_dir``, never
+    part of an artifact's identity) only locates the run for the command. Roles that recorded different runs, even in
+    one reused directory, or one run in different directories (which of them still holds it is unknown here) cannot
+    share one recorded locator, and rebuilding them apart can be refused while another stays stale: the guidance names
+    each role's run and directory and asks for one explicitly chosen ``--airflow-run-dir`` for all of them, or none for B only.
+    """
+    roles = tuple(roots)
+    recorded = {role: run for role, root in roots.items() if (run := _recorded_airflow_run(root)) is not None}
+    if airflow_run_dir is None and any(run != next(iter(recorded.values())) for run in recorded.values()):
+        runs = ", ".join(
+            f"{role}: {identity.get('name')!r} (checkpoint {str(identity.get('best_checkpoint_sha256'))[:12]}) in {locator}"
+            for role, (identity, locator) in recorded.items()
+        )
+        return (
+            f"{artifact_command(run_dir=run_dir, roles=roles, rebuild=True, time_step_h=time_step_h)}\n"
+            f"The roles record different condition-C airflow runs or run directories ({runs}); rebuild all of them together with one "
+            "explicitly chosen --airflow-run-dir added to this command, or without it for B only."
+        )
+    chosen = airflow_run_dir if airflow_run_dir is not None else next((locator for _identity, locator in recorded.values()), None)
+    return artifact_command(run_dir=run_dir, roles=roles, rebuild=True, airflow_run_dir=chosen, time_step_h=time_step_h)
+
+
+def _recorded_airflow_run(root: Path) -> tuple[Mapping[str, Any], Path] | None:
+    """Return the airflow run identity the artifact at ``root`` recorded and its directory, None without a readable marker or condition C."""
+    try:
+        document = json.loads(contracts.artifact_provenance_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    identity = contracts.recorded_airflow_run(document)
+    runtime = document.get("runtime") if isinstance(document, dict) else None
+    locator = runtime.get("airflow_run_dir") if isinstance(runtime, dict) else None
+    return (identity, Path(locator)) if isinstance(identity, Mapping) and isinstance(locator, str) and locator else None
+
+
+def _missing(
+    *, task: str, run_name: str, run_dir: Path, role: ArtifactRole, root: Path, time_step_h: float | None = None
+) -> MissingEvaluationArtifactsError:
     """
     Build an actionable missing-artifact failure.
 
@@ -345,6 +457,8 @@ def _missing(*, task: str, run_name: str, run_dir: Path, role: ArtifactRole, roo
         Missing saved split role.
     root : pathlib.Path
         Exact expected artifact root.
+    time_step_h : float | None, optional
+        Evaluated model step of a transient role, named in the command.
 
     Returns
     -------
@@ -352,7 +466,7 @@ def _missing(*, task: str, run_name: str, run_dir: Path, role: ArtifactRole, roo
         Failure carrying the generic host-side build command.
 
     """
-    command = artifact_command(run_dir=run_dir, roles=(artifact_plan.dataset_role_of(role),))
+    command = artifact_command(run_dir=run_dir, roles=(artifact_plan.dataset_role_of(role),), time_step_h=time_step_h)
     return MissingEvaluationArtifactsError(
         f"Evaluation artifacts are missing for run {task}/{run_name} ({role} expected at {root}).\nBuild them locally:\n  {command}",
         role=role,
@@ -369,6 +483,7 @@ def _incompatible(
     root: Path,
     reason: str,
     scoped: bool = False,
+    time_step_h: float | None = None,
 ) -> IncompatibleEvaluationArtifactsError:
     """
     Build an actionable incompatible-artifact failure.
@@ -387,6 +502,8 @@ def _incompatible(
         Path-qualified admission failure.
     scoped : bool, optional
         Whether ``root`` is a scoped (bounded) output, which no ``--rebuild`` replaces.
+    time_step_h : float | None, optional
+        Evaluated model step of a transient role, named in the command.
 
     Returns
     -------
@@ -401,7 +518,7 @@ def _incompatible(
             role=role,
             run_dir=run_dir,
         )
-    command = artifact_command(run_dir=run_dir, roles=(artifact_plan.dataset_role_of(role),), rebuild=True)
+    command = rebuild_command(run_dir=run_dir, roots={artifact_plan.dataset_role_of(role): root}, time_step_h=time_step_h)
     return IncompatibleEvaluationArtifactsError(
         f"Evaluation artifacts are incompatible with run {task}/{run_name} "
         f"({role} at {root}): {reason}\n"
@@ -418,7 +535,7 @@ def _saved_roles(
     task: str,
     task_spec: TaskSpec,
 ) -> dict[ArtifactSelectionRole, _SavedRole]:
-    """Resolve the admitted ID-test role and every planned OOD role, keyed by Dataset role, from the shared artifact plan."""
+    """Resolve every role of the shared artifact plan (ID test, planned OOD roles, validation), keyed by Dataset role."""
     plan = artifact_plan.artifact_plan_from_completed(completed, run_dir=run_dir)
     if plan.task != task or task_spec.id != task:
         msg = "Saved split task identity contradicts the evaluable run task contract."
@@ -696,7 +813,7 @@ def _validate_payload_membership(
 
 def _bind_artifact_to_run(
     *,
-    frame: pd.DataFrame,
+    frame: SteadyTable,
     role: _SavedRole,
     config: Mapping[str, Any],
     summary: Mapping[str, Any],
@@ -710,7 +827,7 @@ def _bind_artifact_to_run(
 
     Parameters
     ----------
-    frame : pandas.DataFrame
+    frame : SteadyTable
         Evaluation table with complete admitted provenance.
     role : _SavedRole
         Authoritative saved role and artifact root.
@@ -823,11 +940,11 @@ def _bind_artifact_to_run(
         provenance,
         evaluation_batch_size=evaluation_batch_size,
     )
-    if len(frame) != effective_count:
+    if len(frame.rows) != effective_count:
         msg = "Artifact Parquet row count contradicts the complete saved membership."
         raise ValueError(msg)
     _validate_payload_membership(
-        frame=frame,
+        frame=frame.rows,
         provenance=provenance,
         role=role,
         effective_indices=effective_indices,
@@ -843,7 +960,7 @@ def _bind_artifact_to_run(
 def _validate_runtime_comparison_binding(
     value: Any,
     *,
-    frame: pd.DataFrame,
+    frame: SteadyTable,
     role: _SavedRole,
 ) -> dict[str, Any]:
     """Bind the required timing report to exact run, Dataset, role, and cases."""
@@ -864,7 +981,7 @@ def _validate_runtime_comparison_binding(
     if payload["split_role"] != role.split_role or payload["measurement"]["batch_size"] != runtime.get("inference_batch_size"):
         msg = "Runtime comparison disagrees with the artifact role or evaluation batch size."
         raise ValueError(msg)
-    if tuple(case["source_index"] for case in cases) != tuple(int(value) for value in frame["source_index"]):
+    if tuple(case["source_index"] for case in cases) != tuple(int(value) for value in frame.rows["source_index"]):
         msg = "Runtime comparison source membership disagrees with the artifact."
         raise ValueError(msg)
     if tuple(case["case_id"] for case in cases) != role.plan.case_ids:
@@ -873,11 +990,11 @@ def _validate_runtime_comparison_binding(
     return payload
 
 
-def _read_artifact_root(artifact_root: str | Path) -> pd.DataFrame:
+def _read_artifact_root(artifact_root: str | Path) -> SteadyTable:
     """
     Read one explicit artifact root and its manifest-declared Parquet payload.
 
-    The frame carries complete provenance (table and provenance agree) but is not
+    The table carries complete provenance (table and provenance agree) but is not
     admitted against a run, timing, or role; callers bind it with
     ``_bind_artifact_to_run``. Never scans for alternate tables or sidecars.
 
@@ -909,42 +1026,24 @@ def _read_artifact_root(artifact_root: str | Path) -> pd.DataFrame:
         msg = "Declared artifact Parquet payload is missing or escapes its root."
         raise ValueError(msg)
     contracts.require_output_structure(root, outputs)
-    frame_raw = pd.read_parquet(parquet_path)
-    frame_raw.attrs["artifact_root"] = str(root)
-    frame_raw.attrs["artifact_provenance"] = dict(provenance)
-    frame = dataframe.build_eval_df(frame_raw)
+    raw: RawSteadyTable = tables.AnalysisTable(
+        rows=tables.detached_rows(pd.read_parquet(parquet_path)),  # Parquet may restore attrs a writer once stored
+        metadata=artifact_tables.RawSteadyMetadata(artifact_root=str(root), artifact_provenance=provenance),
+    )
+    frame = dataframe.build_eval_df(raw)
     resolved_paths = [
         contracts.resolve_case_payload_path(
             root,
             stored_path,
             expected_filename=contracts.case_payload_filename(Path(str(stored_path)).stem),
         )
-        for stored_path in frame["npz_path"].tolist()
+        for stored_path in frame.rows["npz_path"].tolist()
     ]
     if len(set(resolved_paths)) != len(resolved_paths):
         msg = "Artifact Parquet rows share one NPZ payload."
         raise ValueError(msg)
-    frame.loc[:, "npz_path"] = [str(path) for path in resolved_paths]
+    frame.rows.loc[:, "npz_path"] = [str(path) for path in resolved_paths]
     return frame
-
-
-def _apply_role_attrs(
-    frame: pd.DataFrame,
-    *,
-    root: Path,
-    provenance: Mapping[str, Any],
-    kind: str,
-    scope: str,
-    config: Mapping[str, Any],
-    summary: Mapping[str, Any],
-) -> None:
-    """Attach the role attrs both tasks share, among them the run's config and summary; task-specific attrs stay with their admission path."""
-    frame.attrs["artifact_root"] = str(root.resolve())
-    frame.attrs["artifact_provenance"] = deepcopy(dict(provenance))
-    frame.attrs["artifact_kind"] = kind
-    frame.attrs["artifact_scope"] = scope
-    frame.attrs[dataframe.COMPLETED_RUN_CONFIG_ATTR] = deepcopy(dict(config))
-    frame.attrs[dataframe.COMPLETED_RUN_SUMMARY_ATTR] = deepcopy(dict(summary))
 
 
 def _load_role(
@@ -1072,20 +1171,19 @@ def _load_role(
             root=root,
             reason=f"{type(error).__name__}: {error}",
         ) from error
-    _apply_role_attrs(
-        frame,
-        root=root,
-        provenance=dataframe.require_complete_provenance(frame),
-        kind=contracts.STEADY_ARTIFACT_KIND,
-        scope="canonical",
-        config=config,
-        summary=summary,
+    admitted = replace(
+        frame.metadata,
+        artifact_root=str(root.resolve()),
+        artifact_kind="steady_field",
+        artifact_scope="canonical",
+        completed_run_config=config,
+        completed_run_summary=summary,
     )
     return LoadedEvaluationArtifact(
         split_role=role.split_role,
         dataset_name=role.dataset_name,
         root=root,
-        frame=frame,
+        data=tables.AnalysisTable(rows=frame.rows, metadata=admitted),
         identity_sha256=identity_sha256,
     )
 
@@ -1109,7 +1207,7 @@ def _transient_role_artifact(
     from src.analysis.artifacts import transient  # noqa: PLC0415
 
     split_role = artifact_plan.split_of(selection_role)
-    if split_role != "eval" and split_role not in plan.ood_roles:
+    if split_role not in {"eval", "validation"} and split_role not in plan.ood_roles:
         raise _missing(
             task="transient_drying",
             run_name=plan.run_name,
@@ -1118,21 +1216,31 @@ def _transient_role_artifact(
             root=common.paths.resolve_analysis_root(run_dir) / split_role,
         )
     role_plan = plan.role(split_role)
+    step_h = None if role_plan.evaluation_step is None else role_plan.evaluation_step.time_step_h
     canonical_root = role_plan.root(run_dir).absolute()
     target = canonical_root if root is None else Path(root).expanduser().resolve(strict=False)
+    if root is None:
+        refuse_step_less_artifact(role_plan, run_dir=run_dir)
     if not target.exists():
-        raise _missing(task="transient_drying", run_name=plan.run_name, run_dir=run_dir, role=split_role, root=target)
+        raise _missing(task="transient_drying", run_name=plan.run_name, run_dir=run_dir, role=split_role, root=target, time_step_h=step_h)
     marker = contracts.artifact_provenance_path(target)
     reason = None
     if not target.is_dir() or target.resolve(strict=True) != target:
         reason = "artifact root is not one exact regular run-owned directory"
     elif not marker.is_file():
         if not any(target.iterdir()):
-            raise _missing(task="transient_drying", run_name=plan.run_name, run_dir=run_dir, role=split_role, root=target)
+            raise _missing(task="transient_drying", run_name=plan.run_name, run_dir=run_dir, role=split_role, root=target, time_step_h=step_h)
         reason = f"partial sequence artifact has no completion marker {marker.name}"
     if reason is not None:
         raise _incompatible(
-            task="transient_drying", run_name=plan.run_name, run_dir=run_dir, role=split_role, root=target, reason=reason, scoped=scoped
+            task="transient_drying",
+            run_name=plan.run_name,
+            run_dir=run_dir,
+            role=split_role,
+            root=target,
+            reason=reason,
+            scoped=scoped,
+            time_step_h=step_h,
         )
     try:
         loaded = (
@@ -1149,38 +1257,45 @@ def _transient_role_artifact(
             root=target,
             reason=f"{type(error).__name__}: {error}",
             scoped=scoped,
+            time_step_h=step_h,
         ) from error
-    frame = loaded.frame
-    _apply_role_attrs(
-        frame,
-        root=target,
-        provenance=loaded.provenance,
-        kind="transient_sequence",
-        scope="scoped_partial" if scoped else "canonical",
-        config=cast("Mapping[str, Any]", admitted["config"]),
-        summary=_mapping(admitted.get("summary"), label="completed transient summary"),
-    )
-    frame.attrs["transient_sequence_index"] = loaded
-    frame.attrs["transient_unavailable_horizons"] = loaded.unavailable_horizons
-    frame.attrs["transient_scaling_state"] = deepcopy(cast("Mapping[str, Any]", admitted["normalizer_state"]))
-    frame.attrs["transient_physical_split"] = _physical_split(_mapping(admitted.get("split_indices"), label="admitted transient split"))
+    try:
+        metadata = table_records.TransientEvaluationMetadata(
+            artifact_provenance=loaded.provenance,
+            unavailable_horizons=tuple(loaded.unavailable_horizons),
+            scaling_state=admitted["normalizer_state"],
+            artifact_root=str(target.resolve()),
+            artifact_scope="scoped_partial" if scoped else "canonical",
+            completed_run_config=cast("Mapping[str, Any]", admitted["config"]),
+            completed_run_summary=_mapping(admitted.get("summary"), label="completed transient summary"),
+            physical_split=_physical_split(_mapping(admitted.get("split_indices"), label="admitted transient split")),
+        )
+    except BaseException:
+        loaded.close()  # the index was admitted here and nobody else holds it yet
+        raise
+    # The sequence index is a runtime object of the digest-owned transient artifact module; the envelope keeps it beside the table.
     return LoadedEvaluationArtifact(
         split_role=split_role,
         dataset_name=role_plan.dataset_name,
         root=target,
-        frame=frame,
+        data=table_records.TransientEvaluationInput(
+            table=tables.AnalysisTable(rows=tables.detached_rows(loaded.frame), metadata=metadata), source=loaded
+        ),
         identity_sha256=loaded.identity_sha256,
     )
 
 
 def _require_role_selection(artifact_roles: tuple[ArtifactSelectionRole, ...]) -> None:
-    """Refuse an empty, repeated or unknown artifact role selection."""
+    """Refuse an empty, repeated or unknown artifact role selection, and validation beside a held-out role, so no figure mixes the two."""
     if not artifact_roles or len(set(artifact_roles)) != len(artifact_roles) or set(artifact_roles).difference(artifact_plan.ARTIFACT_DATASET_ROLES):
         msg = f"artifact_roles must contain unique values from {list(artifact_plan.ARTIFACT_DATASET_ROLES)}."
         raise ValueError(msg)
+    contracts.refuse_validation_beside_held_out(artifact_roles)
 
 
-def _require_one_producer(run_dir: Path, loaded: Mapping[ArtifactSelectionRole, LoadedEvaluationArtifact]) -> None:
+def _require_one_producer(
+    run_dir: Path, loaded: Mapping[ArtifactSelectionRole, LoadedEvaluationArtifact], *, time_step_h: float | None = None
+) -> None:
     """
     Refuse a run whose canonical roles, read together, record different analysis producers.
 
@@ -1192,10 +1307,10 @@ def _require_one_producer(run_dir: Path, loaded: Mapping[ArtifactSelectionRole, 
     if len(loaded) < _COMPARED_ROLES:
         return
     try:
-        contracts.require_common_analysis_producer({role: artifact.frame.attrs.get("artifact_provenance") for role, artifact in loaded.items()})
+        contracts.require_common_analysis_producer({role: artifact.table.metadata.artifact_provenance for role, artifact in loaded.items()})
     except ValueError as error:
-        roles: tuple[ArtifactSelectionRole, ...] = tuple(role for role in artifact_plan.ARTIFACT_DATASET_ROLES if role in loaded)
-        command = artifact_command(run_dir=run_dir, roles=roles, rebuild=True)
+        roots: dict[ArtifactSelectionRole, Path] = {role: loaded[role].root for role in artifact_plan.ARTIFACT_DATASET_ROLES if role in loaded}
+        command = rebuild_command(run_dir=run_dir, roots=roots, time_step_h=time_step_h)
         msg = f"The artifacts of {run_dir.name} carry two analysis producers: {error}\nRebuild every role together:\n  {command}"
         raise IncompatibleEvaluationArtifactsError(msg, run_dir=run_dir) from error
 
@@ -1206,29 +1321,36 @@ def _load_admitted_transient_run_artifacts(
     *,
     artifact_roles: tuple[ArtifactSelectionRole, ...],
     artifact_root_overrides: Mapping[ArtifactSelectionRole, Path | str] | None = None,
+    time_step_h: float | None = None,
 ) -> LoadedRunArtifacts:
-    """Load completed transient sequence roles without static artifact assumptions."""
-    plan = artifact_plan.artifact_plan_from_completed(admitted, run_dir=run_dir)
+    """Load completed transient sequence roles at one evaluated step without static artifact assumptions."""
+    plan = artifact_plan.artifact_plan_from_completed(admitted, run_dir=run_dir, time_step_h=time_step_h)
     _require_role_selection(artifact_roles)
     overrides = {} if artifact_root_overrides is None else dict(artifact_root_overrides)
     if set(overrides).difference(artifact_roles):
         msg = "Artifact root overrides must belong to selected transient roles."
         raise ValueError(msg)
-    loaded: dict[ArtifactSelectionRole, LoadedEvaluationArtifact] = {
-        selection_role: _transient_role_artifact(
-            run_dir,
-            admitted,
-            plan,
-            selection_role=selection_role,
-            root=overrides.get(selection_role),
-            scoped=selection_role in overrides,
-        )
-        for selection_role in artifact_plan.ARTIFACT_DATASET_ROLES
-        if selection_role in artifact_roles
-    }
-    # A scoped debug root is not canonical and cannot be rebuilt by the run, so only canonical roles must agree.
-    canonical: dict[ArtifactSelectionRole, LoadedEvaluationArtifact] = {role: artifact for role, artifact in loaded.items() if role not in overrides}
-    _require_one_producer(run_dir, canonical)
+    loaded: dict[ArtifactSelectionRole, LoadedEvaluationArtifact] = {}
+    try:
+        for selection_role in artifact_plan.ARTIFACT_DATASET_ROLES:
+            if selection_role in artifact_roles:
+                loaded[selection_role] = _transient_role_artifact(
+                    run_dir,
+                    admitted,
+                    plan,
+                    selection_role=selection_role,
+                    root=overrides.get(selection_role),
+                    scoped=selection_role in overrides,
+                )
+        # A scoped debug root is not canonical and cannot be rebuilt by the run, so only canonical roles must agree.
+        canonical: dict[ArtifactSelectionRole, LoadedEvaluationArtifact] = {
+            role: artifact for role, artifact in loaded.items() if role not in overrides
+        }
+        _require_one_producer(run_dir, canonical, time_step_h=None if plan.evaluation_step is None else plan.evaluation_step.time_step_h)
+    except BaseException:
+        for artifact in loaded.values():  # nobody holds the indexes admitted before the failure
+            artifact.close()
+        raise
     summary = _mapping(admitted.get("summary"), label="completed transient summary")
     return LoadedRunArtifacts(
         task="transient_drying",
@@ -1237,6 +1359,7 @@ def _load_admitted_transient_run_artifacts(
         id_artifact=loaded.get("id"),
         material_ood_artifact=loaded.get("material_ood"),
         parameter_ood_artifact=loaded.get("parameter_ood"),
+        validation_artifact=loaded.get("validation"),
         selected_checkpoint_role=str(admitted["selected_checkpoint_role"]),
         selected_checkpoint_epoch=int(admitted["selected_checkpoint_epoch"]),
         selected_checkpoint_sha256=str(admitted["selected_checkpoint_sha256"]),
@@ -1250,15 +1373,16 @@ def _load_admitted_run_artifacts(
     *,
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
     artifact_root_overrides: Mapping[ArtifactSelectionRole, Path | str] | None = None,
+    time_step_h: float | None = None,
 ) -> LoadedRunArtifacts:
-    """Load both artifact roles from one already admitted current run path."""
+    """Load the named roles, by default every held-out one, of one already admitted run path, a transient run's at one evaluated step."""
     run_dir = run_dir.expanduser().resolve()
     summary = _mapping(admitted.get("summary"), label="evaluable summary")
     task_spec = experiments.config.loader.validate_resolved_task_contract(_mapping(admitted.get("config"), label="evaluable config"))
     if task_spec.id == "transient_drying":
         selected_roles: tuple[ArtifactSelectionRole, ...]
         if artifact_roles is None:
-            selected_roles = artifact_plan.artifact_plan_from_completed(admitted, run_dir=run_dir).dataset_roles
+            selected_roles = artifact_plan.artifact_plan_from_completed(admitted, run_dir=run_dir, time_step_h=time_step_h).held_out_roles
         else:
             selected_roles = artifact_roles
         return _load_admitted_transient_run_artifacts(
@@ -1266,13 +1390,14 @@ def _load_admitted_run_artifacts(
             admitted,
             artifact_roles=selected_roles,
             artifact_root_overrides=artifact_root_overrides,
+            time_step_h=time_step_h,
         )
-    if artifact_root_overrides:
-        msg = "Explicit artifact root overrides are supported only for transient scoped artifacts."
+    if artifact_root_overrides or time_step_h is not None:
+        msg = "Explicit artifact root overrides and evaluated steps are supported only for transient artifacts."
         raise ValueError(msg)
     context, saved_roles = _steady_role_context(run_dir, admitted, task_spec)
     if artifact_roles is None:
-        artifact_roles = tuple(saved_roles)
+        artifact_roles = tuple(role for role in artifact_plan.HELD_OUT_DATASET_ROLES if role in saved_roles)
     _require_role_selection(artifact_roles)
     unplanned = [role for role in artifact_roles if role not in saved_roles]
     if unplanned:
@@ -1288,6 +1413,7 @@ def _load_admitted_run_artifacts(
         id_artifact=loaded.get("id"),
         material_ood_artifact=loaded.get("material_ood"),
         parameter_ood_artifact=loaded.get("parameter_ood"),
+        validation_artifact=loaded.get("validation"),
         selected_checkpoint_role=str(evaluation["selected_checkpoint_role"]),
         selected_checkpoint_epoch=(int(evaluation["selected_checkpoint_epoch"]) if evaluation["selected_checkpoint_epoch"] is not None else None),
         selected_checkpoint_sha256=str(evaluation["selected_checkpoint_sha256"] or ""),
@@ -1301,9 +1427,10 @@ def admit_role_artifact(
     *,
     selection_role: ArtifactSelectionRole,
     root: Path | str | None = None,
+    time_step_h: float | None = None,
 ) -> LoadedEvaluationArtifact:
     """
-    Admit one role artifact through the authoritative validator of its task.
+    Admit one role artifact through the authoritative validator of its task, a transient role at one evaluated step.
 
     Parameters
     ----------
@@ -1316,11 +1443,13 @@ def admit_role_artifact(
     root : pathlib.Path | str | None, optional
         Private build stage to admit instead of the canonical role root; the saved
         membership still applies unchanged.
+    time_step_h : float | None, optional
+        Evaluated model step of a transient role in hours; None selects the run's only trained step.
 
     Returns
     -------
     LoadedEvaluationArtifact
-        The role with the same frame attrs the read path returns.
+        The role with the same table record (or transient envelope) the read path returns.
 
     Raises
     ------
@@ -1337,7 +1466,7 @@ def admit_role_artifact(
     path = Path(run_dir).expanduser().resolve()
     task_spec = experiments.config.loader.validate_resolved_task_contract(_mapping(admitted.get("config"), label="evaluable config"))
     if task_spec.id == "transient_drying":
-        plan = artifact_plan.artifact_plan_from_completed(admitted, run_dir=path)
+        plan = artifact_plan.artifact_plan_from_completed(admitted, run_dir=path, time_step_h=time_step_h)
         return _transient_role_artifact(path, admitted, plan, selection_role=selection_role, root=root, scoped=False)
     context, saved_roles = _steady_role_context(path, admitted, task_spec)
     role = saved_roles.get(selection_role)
@@ -1406,13 +1535,15 @@ def load_run_artifacts(
     *,
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
     artifact_root_overrides: Mapping[ArtifactSelectionRole, Path | str] | None = None,
+    time_step_h: float | None = None,
 ) -> LoadedRunArtifacts:
     """
-    Load strict ID and OOD artifacts from one explicit current run directory.
+    Load strict artifacts from one explicit current run directory: by default its held-out roles, the validation role only named alone.
 
     The directory may be a direct run or Optuna trial at any current location.
     Its leaf is a storage alias; immutable scientific identity comes only from
-    validated ``config.yaml`` and ``summary.json`` evidence.
+    validated ``config.yaml`` and ``summary.json`` evidence. A transient run is read at ``time_step_h``, by default at
+    its only trained step.
     """
     path = Path(run_dir).expanduser().resolve()
     with experiments.run.saved_artifact_run_lease(path) as admitted:
@@ -1421,4 +1552,5 @@ def load_run_artifacts(
             admitted,
             artifact_roles=artifact_roles,
             artifact_root_overrides=artifact_root_overrides,
+            time_step_h=time_step_h,
         )

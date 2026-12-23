@@ -536,22 +536,22 @@ def test_successful_transient_status_uses_validated_final_bulk_moisture(
     evidence = common.paths.resolve_generation_result_evidence_directory(processed)
     evidence.mkdir(parents=True)
     status_path = evidence / "status.json"
-    status_path.write_text(
-        json.dumps(
-            {
-                "quality_flag_count": 0,
-                "t_stop_exact": 60.3223,
-                "target_reached": target_reached,
-                "hit_t_max": hit_t_max,
-                "f_wet_dm_final": 0.0129802,
-                "units": {
-                    "t_stop_exact": "h",
-                    "f_wet_dm_final": "1",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    qa_units = generation.publication.storage._TRANSIENT_QA_UNITS
+    qa_values = {**dict.fromkeys(qa_units), "phi_max": 1.042}
+    status: dict[str, Any] = {
+        "quality_flag_count": 0,
+        "t_stop_exact": 60.3223,
+        "target_reached": target_reached,
+        "hit_t_max": hit_t_max,
+        "f_wet_dm_final": 0.0129802,
+        "runtime_s": 812.5,
+        "case_qa": {"values": qa_values, "units": qa_units},
+        "units": {
+            "t_stop_exact": "h",
+            "f_wet_dm_final": "1",
+        },
+    }
+    status_path.write_text(json.dumps(status), encoding="utf-8")
     monkeypatch.setattr(
         generation.campaign.batch_runtime,
         "processed_case_directory",
@@ -579,12 +579,18 @@ def test_successful_transient_status_uses_validated_final_bulk_moisture(
     assert summary["simulated_end_time"] == pytest.approx(60.3223)
     assert summary["final_bulk_moisture_wb"] == pytest.approx(final_bulk_moisture)
     assert summary["target_moisture_wb"] == pytest.approx(target)
+    assert summary["case_qa"] == {**qa_values, "runtime_s": 812.5}
     assert canonical_reads == [processed / "case.h5"]
     assert "final_moisture_value" not in summary
     persisted = json.loads(status_path.read_text(encoding="utf-8"))
     assert persisted["f_wet_dm_final"] == pytest.approx(0.0129802)
     assert persisted["target_reached"] is target_reached
     assert persisted["hit_t_max"] is hit_t_max
+    # A QA record that no longer holds every field is refused like a missing payload, never shown as absent values.
+    del status["case_qa"]["values"]["stop_offset_hours"]
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="per-case QA record"):
+        generation.campaign._successful_status_summary(batch, task, storage_root=tmp_path)
 
 
 def test_successful_transient_status_fails_without_final_bulk_moisture(
@@ -617,7 +623,7 @@ def test_successful_transient_status_fails_without_final_bulk_moisture(
         lambda *_args, **_kwargs: processed,
     )
 
-    with pytest.raises(RuntimeError, match="lacks readable canonical final bulk-moisture evidence"):
+    with pytest.raises(RuntimeError, match="bulk-moisture"):
         generation.campaign._successful_status_summary(
             batch,
             task,
@@ -625,7 +631,7 @@ def test_successful_transient_status_fails_without_final_bulk_moisture(
         )
     # An existing but unreadable payload fails closed the same way instead of becoming a presentation reconciliation.
     (processed / common.paths.GENERATION_RESULT_HDF5_FILENAME).write_bytes(b"not an HDF5 file")
-    with pytest.raises(RuntimeError, match="lacks readable canonical final bulk-moisture evidence"):
+    with pytest.raises(RuntimeError, match="bulk-moisture"):
         generation.campaign._successful_status_summary(
             batch,
             task,
@@ -650,8 +656,10 @@ def test_successful_case_without_processed_status_fails_closed_for_both_tasks(
     evidence.mkdir(parents=True)
     monkeypatch.setattr(generation.campaign.batch_runtime, "processed_case_directory", lambda *_args, **_kwargs: processed)
 
-    with pytest.raises(RuntimeError, match=rf"{task.case_id} lacks required processed status evidence: {re.escape(str(evidence / 'status.json'))}"):
+    with pytest.raises(RuntimeError, match="lacks required") as refusal:  # the sibling refusal of an unsafe status path says "unsafe"
         generation.campaign._successful_status_summary(batch, task, storage_root=tmp_path)
+    assert task.case_id in str(refusal.value)
+    assert str(evidence / "status.json") in str(refusal.value)
 
 
 def test_successful_completion_uses_admitted_processing_provenance(
@@ -984,6 +992,36 @@ def _board_running(case_id: str, simulated_hours: float, elapsed_seconds: float,
     return _board_case("lentil", case_id, "running", runtime_progress=runtime, physical_start_hours=0.0, physical_horizon_hours=horizon_hours)
 
 
+_BOARD_ROW = re.compile(r"(?P<material>[a-z]+)\s+(?P<case_id>case_\d{4})\s+(?P<group>[a-z]+)\s+(?P<fields>.*)")
+
+
+def _board_rows(text: str) -> dict[tuple[str, str], tuple[str, str]]:
+    """Parse the case rows of a board into ``(material, case_id) -> (group, fields)``, independent of the column padding."""
+    matches = (_BOARD_ROW.fullmatch(line) for line in text.splitlines())
+    return {(row["material"], row["case_id"]): (row["group"], row["fields"]) for row in matches if row is not None}
+
+
+def _board_counts(text: str) -> dict[str, int]:
+    """Parse the header of a board into its group counts and the total after ``of``: whole-token integers, each name once."""
+    header = text.splitlines()[0].split()
+    assert header[0] == "Board", header
+    pairs = header[1 : header.index("elapsed")]
+    names, numbers = pairs[0::2], pairs[1::2]
+    assert len(names) == len(numbers) == len(set(names)), pairs  # every count once, each with its own number
+    assert all(re.fullmatch(r"\d+", number) for number in numbers), pairs  # a whole integer, not the head of 1.5
+    return dict(zip(names, map(int, numbers), strict=True))
+
+
+_TRANSITION = re.compile(r"case (?P<material>[a-z]+)/(?P<case_id>case_\d{4}): (?P<change>\w+(?: -> \w+)?) \((?P<details>.*)\)")
+
+
+def _transition(line: str) -> tuple[str, str, str, list[str]]:
+    """Parse one transition line without its timestamp into material, case ID, change and the ``; ``-separated details."""
+    match = _TRANSITION.fullmatch(line)
+    assert match is not None, line
+    return match["material"], match["case_id"], match["change"], match["details"].split("; ")
+
+
 def test_board_shows_a_running_transient_case_without_percentage_or_estimate_and_a_finished_one_with_moisture_and_target() -> None:
     """A running line reads simulated time, step, failures and age; a finished case keeps its moisture and target."""
     done = _board_case(
@@ -993,10 +1031,14 @@ def test_board_shows_a_running_transient_case_without_percentage_or_estimate_and
     board = status_service.CampaignBoard(started=0.0, verify_seconds=120.0)
     text = board.observe({"campaign_run_id": "run", "campaign_state": "active", "cases": cases}, now=300.0)
     assert text is not None
-    header, *lines = text.splitlines()
-    assert header == "Board  done 1  running 1  waiting 1  failed 0  of 3  elapsed 5 min 00 s"
-    assert "lentil    case_0002  running  simulated 56.8 h  step 40 s  Tfail 3  NLfail 0  updated 12 s ago" in lines
-    assert any("case_0001  done" in line and "bulk_moisture=11.7% wb" in line and "target=12.0% wb" in line for line in lines)
+    assert _board_counts(text) == {"done": 1, "running": 1, "waiting": 1, "failed": 0, "of": 3}
+    assert text.splitlines()[0].endswith(f"elapsed {common.console.format_duration(300.0)}")
+    rows = _board_rows(text)
+    assert rows["lentil", "case_0002"] == ("running", "simulated 56.8 h  step 40 s  Tfail 3  NLfail 0  updated 12 s ago")
+    group, fields = rows["chickpea", "case_0001"]
+    assert group == "done"
+    assert fields.split("  ") == ["bulk_moisture=11.7% wb", "target=12.0% wb", f"took {common.console.format_duration(1200.0)}"]
+    assert rows["lentil", "case_0003"] == ("waiting", "not started yet")  # its own reason, not the one of a case queued in Slurm
     assert "ETA" not in text
     assert "168 h" not in text
     assert " %" not in text.replace("% wb", "")
@@ -1005,7 +1047,7 @@ def test_board_shows_a_running_transient_case_without_percentage_or_estimate_and
 def test_campaign_status_carries_each_case_window_from_the_persisted_resolved_config_and_the_board_counts_past_its_start(
     generation_config_factory: Any, world: Any, tmp_path: Path
 ) -> None:
-    """The status takes each case's window from its batch's persisted resolved config; a window from 24 h shows 42 h simulated at 66 h.
+    """The status takes each case's window from its batch's persisted resolved config; a window from 24 h shows 4 h simulated at 28 h.
 
     Input generation admits only windows that start at zero, so the non-zero start is read from a test-written resolved config.
     """
@@ -1013,18 +1055,22 @@ def test_campaign_status_carries_each_case_window_from_the_persisted_resolved_co
     campaign = generation.cases.config.load_campaign_config(config_path)
     run_id = submit(campaign, world)["campaign_run_id"]
     (case,) = generation.campaign.campaign_status(run_id, storage_root=world.storage)["cases"]
-    assert (case["physical_start_hours"], case["physical_horizon_hours"]) == (0.0, 168.0)
+    meta = generation.campaign.batch_runtime.batch_meta_directory(campaign.batches[0], storage_root=world.storage)
+    persisted = json.loads((meta / "resolved_generation_config.json").read_text(encoding="utf-8"))["time"]
+    assert (case["physical_start_hours"], case["physical_horizon_hours"]) == (persisted["start"], persisted["stop"] - persisted["start"])
     resolved = generation.campaign.batch_runtime.batch_meta_directory(campaign.batches[0], storage_root=tmp_path) / "resolved_generation_config.json"
     resolved.parent.mkdir(parents=True)
-    resolved.write_text(json.dumps({"time": {"start": 24.0, "stop": 192.0}}), encoding="utf-8")
+    resolved.write_text(json.dumps({"time": {"start": 24.0, "stop": 30.0}}), encoding="utf-8")
     window = generation.campaign._persisted_time_window(campaign.batches[0], storage_root=tmp_path)
-    assert window == {"physical_start_hours": 24.0, "physical_horizon_hours": 168.0}
-    running = {**case, **window, "state": "running", "runtime_progress": _board_running("case_0001", 66.0, 600.0)["runtime_progress"]}
+    assert window == {"physical_start_hours": 24.0, "physical_horizon_hours": 6.0}
+    running = {**case, **window, "state": "running", "runtime_progress": _board_running("case_0001", 28.0, 600.0)["runtime_progress"]}
     text = status_service.CampaignBoard(started=0.0, verify_seconds=120.0).observe(
         {"campaign_run_id": run_id, "campaign_state": "active", "cases": [running]}, now=0.0
     )
     assert text is not None
-    assert "simulated 42 h" in text
+    ((group, fields),) = _board_rows(text).values()
+    assert group == "running"
+    assert fields.split("  ")[0] == "simulated 4 h"
 
 
 def test_board_prints_one_timestamped_line_per_case_that_changes_its_group() -> None:
@@ -1044,7 +1090,12 @@ def test_board_prints_one_timestamped_line_per_case_that_changes_its_group() -> 
     (change,) = done.split("\n\n")[1:]
     stamp, _, text = change.partition("  ")
     assert datetime.fromisoformat(stamp).utcoffset() is not None
-    assert text == "case lentil/case_0001: failed -> done (took 1 min 00 s; was solver_error; decision recorded)"
+    assert _transition(text) == (
+        "lentil",
+        "case_0001",
+        "failed -> done",
+        [f"took {common.console.format_duration(60.0)}", "was solver_error", "decision recorded"],
+    )
 
 
 def test_board_prints_one_line_when_a_failed_case_gets_its_decision_after_the_first_failed_sighting() -> None:
@@ -1060,7 +1111,12 @@ def test_board_prints_one_line_when_a_failed_case_gets_its_decision_after_the_fi
     reprinted = observe(decided, 130.0)
     assert reprinted is not None
     (change,) = [block for block in reprinted.split("\n\n") if "case lentil/case_0001:" in block]
-    assert change.partition("  ")[2] == "case lentil/case_0001: failed (stalled; decision recorded; was stalled; no decision recorded)"
+    assert _transition(change.partition("  ")[2]) == (
+        "lentil",
+        "case_0001",
+        "failed",
+        ["stalled", "decision recorded", "was stalled", "no decision recorded"],
+    )
     assert observe(decided, 140.0) is None
 
 
@@ -1073,7 +1129,12 @@ def test_board_prints_one_line_when_the_replacement_of_a_decided_failed_case_is_
     text = board.observe({"campaign_run_id": "run", "campaign_state": "active", "cases": [decided, replacement]}, now=10.0)
     assert text is not None
     (change,) = [block for block in text.split("\n\n") if "case lentil/case_0001:" in block]
-    assert change.partition("  ")[2] == "case lentil/case_0001: failed (stalled; replaced by case_0002; was stalled; decision recorded)"
+    assert _transition(change.partition("  ")[2]) == (
+        "lentil",
+        "case_0001",
+        "failed",
+        ["stalled", "replaced by case_0002", "was stalled", "decision recorded"],
+    )
 
 
 def test_board_prints_no_transition_line_while_a_running_case_only_advances() -> None:
@@ -1095,8 +1156,9 @@ def test_board_names_the_typed_reason_and_the_exact_replacement_of_each_failed_s
         {"campaign_run_id": "run", "campaign_state": "active", "cases": [decided, undecided, unrelated, replacement]}, now=0.0
     )
     assert text is not None
-    assert f"lentil    case_0001  failed   {stalled}  replaced by case_0004" in text
-    assert "chickpea  case_0001  failed   solver_error: COMSOL exited with status 7  no decision recorded" in text
+    rows = _board_rows(text)
+    assert rows["lentil", "case_0001"] == ("failed", f"{stalled}  replaced by case_0004")
+    assert rows["chickpea", "case_0001"] == ("failed", "solver_error: COMSOL exited with status 7  no decision recorded")
     # A failed replacement passes the same slot on to the next replacement that names its failed primary.
     failed_replacement = {
         **replacement,
@@ -1110,8 +1172,9 @@ def test_board_names_the_typed_reason_and_the_exact_replacement_of_each_failed_s
         {"campaign_run_id": "run", "campaign_state": "active", "cases": [decided, failed_replacement, successor]}, now=0.0
     )
     assert after is not None
-    assert "case_0001  failed   " + stalled + "  replaced by case_0004" in after
-    assert "case_0004  failed   timed_out  replaced by case_0005" in after
+    chain = _board_rows(after)
+    assert chain["lentil", "case_0001"] == ("failed", f"{stalled}  replaced by case_0004")
+    assert chain["lentil", "case_0004"] == ("failed", "timed_out  replaced by case_0005")
 
 
 @pytest.mark.parametrize(
@@ -1146,31 +1209,44 @@ def test_a_case_without_a_state_and_a_status_without_node_jobs_read_as_unknown_n
 
 def test_board_prints_a_compact_line_per_running_case_every_minute_and_the_whole_board_only_on_a_change() -> None:
     """Between state changes the board is silent for 60 s, then one timestamped line per running case; stale evidence is marked."""
-    status = {
-        "campaign_run_id": "run",
-        "campaign_state": "active",
-        "cases": [_board_running("case_0001", 1.0, 100.0), _board_case("lentil", "case_0002", "never_started")],
-    }
+    waiting = _board_case("lentil", "case_0002", "never_started")
+    status = {"campaign_run_id": "run", "campaign_state": "active", "cases": [_board_running("case_0001", 1.0, 100.0), waiting]}
     board = status_service.CampaignBoard(started=0.0, verify_seconds=120.0)
     first = board.observe(status, now=0.0)
     assert first is not None
-    assert first.startswith("Board  ")
+    assert first.startswith("Board")
     assert board.observe(status, now=59.0) is None
     compact = board.observe(status, now=60.0)
     assert compact is not None
     (line,) = compact.splitlines()
     assert not line.startswith("Board")
-    assert datetime.fromisoformat(line.split("  ", 1)[0]).utcoffset() is not None
-    assert line.split("  ", 1)[1] == "lentil/case_0001  simulated 1 h  step 40 s  Tfail 3  NLfail 0  updated 12 s ago"
+    stamp, *fields = line.split("  ")
+    assert datetime.fromisoformat(stamp).utcoffset() is not None
+    assert fields == ["lentil/case_0001", "simulated 1 h", "step 40 s", "Tfail 3", "NLfail 0", "updated 12 s ago"]
     assert board.observe(status, now=119.0) is None
     assert board.observe(status, now=120.0) is not None
     marked = board.observe(status, now=601.0)
     assert marked is not None
     assert marked.endswith("no progress for 10 min")
+    # Documented: the mark needs over 10 minutes of unchanged solver evidence, so a board that saw it change at 0 s has none at 600 s.
+    threshold = status_service.CampaignBoard(started=0.0, verify_seconds=120.0)
+    assert threshold.observe(status, now=0.0) is not None
+    at_threshold = threshold.observe(status, now=600.0)
+    assert at_threshold is not None
+    assert "no progress" not in at_threshold
+    # The mark counts from the last change of solver evidence, not from the receipt's own heartbeat (age and elapsed time).
+    heartbeat = {**status, "cases": [_board_running("case_0001", 1.0, 700.0), waiting]}
+    beating = board.observe(heartbeat, now=661.0)
+    assert beating is not None
+    assert beating.endswith("no progress for 11 min")
+    advanced = {**status, "cases": [_board_running("case_0001", 1.5, 760.0), waiting]}
+    moving = board.observe(advanced, now=721.0)
+    assert moving is not None
+    assert "no progress" not in moving
     changed = {**status, "cases": [_board_running("case_0001", 2.0, 200.0), _board_case("lentil", "case_0002", "scheduler_pending")]}
-    full = board.observe(changed, now=602.0)
+    full = board.observe(changed, now=722.0)
     assert full is not None
-    assert full.startswith("Board  ")
+    assert full.startswith("Board")
     waiting_only = {**status, "cases": [_board_case("lentil", "case_0002", "never_started")]}
     quiet = status_service.CampaignBoard(started=0.0, verify_seconds=120.0)
     assert quiet.observe(waiting_only, now=0.0) is not None
@@ -1187,16 +1263,21 @@ def test_an_unverified_failure_reads_verifying_then_failed_and_the_board_reprint
     board = status_service.CampaignBoard(started=0.0, verify_seconds=120.0)
     first = board.observe(status, now=0.0)
     assert first is not None
-    assert "failed 0  verifying 1  of 1" in first.splitlines()[0]
-    assert "lentil  case_0001  verifying  step ended, result not yet visible" in first
+    assert _board_counts(first) == {"done": 0, "running": 0, "waiting": 0, "failed": 0, "verifying": 1, "of": 1}
+    assert _board_rows(first)["lentil", "case_0001"] == ("verifying", "step ended, result not yet visible")
     assert board.observe(status, now=119.0) is None
     expired = board.observe(status, now=120.0)
     assert expired is not None
-    assert "failed 1  of 1" in expired.splitlines()[0]
+    assert _board_counts(expired) == {"done": 0, "running": 0, "waiting": 0, "failed": 1, "of": 1}
     board, change = expired.split("\n\n")
     assert "verifying" not in board
-    assert "case lentil/case_0001: verifying -> failed (" in change
-    assert "lentil  case_0001  failed   completed_without_valid_case_evidence  decision recorded" in expired
+    assert _board_rows(expired)["lentil", "case_0001"] == ("failed", "completed_without_valid_case_evidence  decision recorded")
+    assert _transition(change.partition("  ")[2]) == (
+        "lentil",
+        "case_0001",
+        "verifying -> failed",
+        ["completed_without_valid_case_evidence", "decision recorded", "was step ended, result not yet visible"],
+    )
 
 
 def test_another_failure_reason_or_a_recorded_failure_reads_failed_at_once() -> None:
@@ -1207,10 +1288,11 @@ def test_another_failure_reason_or_a_recorded_failure_reads_failed_at_once() -> 
         {"campaign_run_id": "run", "campaign_state": "active", "cases": [stalled, decided]}, now=0.0
     )
     assert text is not None
-    assert "failed 2  of 2" in text.splitlines()[0]
+    assert _board_counts(text) == {"done": 0, "running": 0, "waiting": 0, "failed": 2, "of": 2}
     assert "verifying" not in text
-    assert "lentil  case_0001  failed   stalled  decision recorded" in text
-    assert "lentil  case_0002  failed   completed_without_valid_case_evidence  decision recorded" in text
+    rows = _board_rows(text)
+    assert rows["lentil", "case_0001"] == ("failed", "stalled  decision recorded")
+    assert rows["lentil", "case_0002"] == ("failed", "completed_without_valid_case_evidence  decision recorded")
 
 
 def test_a_verifying_case_that_gets_its_result_reads_done_and_a_new_failure_starts_a_new_window() -> None:
@@ -1221,9 +1303,9 @@ def test_a_verifying_case_that_gets_its_result_reads_done_and_a_new_failure_star
     successful = _board_case("lentil", "case_0001", "successful", elapsed="00:01:00")
     done = board.observe({"campaign_run_id": "run", "campaign_state": "active", "cases": [successful]}, now=10.0)
     assert done is not None
-    assert "done 1  running 0  waiting 0  failed 0  of 1" in done.splitlines()[0]
-    assert "lentil  case_0001  done" in done
+    assert _board_counts(done) == {"done": 1, "running": 0, "waiting": 0, "failed": 0, "of": 1}
+    assert _board_rows(done)["lentil", "case_0001"] == ("done", f"took {common.console.format_duration(60.0)}")
     assert "verifying" not in done.split("\n\n")[0]
     again = board.observe({"campaign_run_id": "run", "campaign_state": "active", "cases": [unverified]}, now=20.0)
     assert again is not None
-    assert "lentil  case_0001  verifying  step ended, result not yet visible" in again
+    assert _board_rows(again)["lentil", "case_0001"] == ("verifying", "step ended, result not yet visible")

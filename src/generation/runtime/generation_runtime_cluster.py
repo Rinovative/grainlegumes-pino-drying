@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     from src.generation.cases import generation_cases_config as config_contract
 
 _TERMINATION_SIGNAL_LEAD_SECONDS: Final = 120
-CASE_PUBLICATION_MARGIN_SECONDS: Final = 600
 _MAXIMUM_STEP_LIMIT_SECONDS: Final = 100 * 3600
 _GIT_COMMIT_LENGTH: Final = 40
 _SOURCE_SHA256_LENGTH: Final = 64
@@ -63,7 +62,7 @@ STEP_ACCOUNTING_FORMAT: Final = "JobIDRaw,JobName,State,ExitCode,Submit,Start,En
 _STEP_ACCOUNTING_KEYS: Final = ("state", "exit_code", "submit", "start", "end", "elapsed", "node", "cpus", "partition", "max_rss")
 _JOB_NUMBER = re.compile(r"[0-9]+")
 _STEP_JOB_ID = re.compile(r"(?P<allocation>[0-9]+)\.(?P<step>[0-9]+)")
-# Options the node job submission sets itself; scheduler_options may add nothing that overrides or duplicates them.
+# Options the node job submission sets itself; scheduler_options may add nothing that overrides, duplicates or abbreviates them.
 _NODE_OWNED_OPTIONS: Final = frozenset(
     {
         "--parsable",
@@ -73,6 +72,7 @@ _NODE_OWNED_OPTIONS: Final = frozenset(
         "--mem",
         "--mem-per-cpu",
         "--time",
+        "--time-min",  # a shorter start limit would undercut the validated wall time
         "--partition",
         "--exclude",
         "--nodelist",
@@ -264,7 +264,8 @@ def case_step_limits(timeout_seconds: float) -> tuple[str, int]:
     Return the Slurm time limit and the required node time of one case step.
 
     A case step may use its runtime timeout plus the publication margin; the node worker starts it only when that
-    time and the step launch wait are still left in the node job.
+    time and the step launch wait are still left in the node job, the rule the configuration loader applies to the
+    node-job wall time (``case_start_node_seconds``).
 
     Returns
     -------
@@ -280,11 +281,11 @@ def case_step_limits(timeout_seconds: float) -> tuple[str, int]:
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds < float("inf"):
         message = f"Case timeout must be a positive finite number of seconds, got {timeout_seconds!r}."
         raise ValueError(message)
-    limit = math.ceil(timeout_seconds) + CASE_PUBLICATION_MARGIN_SECONDS
+    limit = math.ceil(timeout_seconds) + config_service.CASE_PUBLICATION_MARGIN_SECONDS
     if limit >= _MAXIMUM_STEP_LIMIT_SECONDS:
         message = f"Case step limit {limit} s exceeds the node ticket time format."
         raise ValueError(message)
-    return f"{limit // 3600:02d}:{limit % 3600 // 60:02d}:{limit % 60:02d}", limit + node_service.STEP_START_WAIT_SECONDS
+    return f"{limit // 3600:02d}:{limit % 3600 // 60:02d}:{limit % 60:02d}", config_service.case_start_node_seconds(timeout_seconds)
 
 
 def source_worker_environment() -> list[str]:
@@ -364,11 +365,11 @@ def _node_worker_environment(*, storage: Path, comsol_module: str, python_execut
 
 
 def _validated_scheduler_options(options: Sequence[str]) -> list[str]:
-    """Return extra sbatch options after rejecting every option the node job submission owns."""
+    """Return extra sbatch options after rejecting every option the node job submission owns, abbreviated or not."""
     checked: list[str] = []
     for option in options:
         name = option.partition("=")[0] if isinstance(option, str) else ""
-        if not name.startswith("--") or "\n" in option or "\0" in option or name in _NODE_OWNED_OPTIONS:
+        if not name.startswith("--") or "\n" in option or "\0" in option or config_service.is_owned_scheduler_option(name, _NODE_OWNED_OPTIONS):
             message = f"Node job scheduler option is not an allowed long option: {option!r}."
             raise ValueError(message)
         checked.append(option)

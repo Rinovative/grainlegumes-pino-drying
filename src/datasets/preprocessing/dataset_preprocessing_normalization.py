@@ -4,7 +4,8 @@ Responsibilities:
   - Accumulate case-equal population moments without retaining Train tensors
   - Fit the steady scaling from Train cases, one case at a time
   - Hold, validate, serialize and digest the one persisted scaling state of both tasks
-  - Encode and decode states, increments, static fields, scalars, boundary values and steady model inputs with the Train scale
+  - Encode and decode states, increments, static fields, scalars, equilibrium-water inputs, boundary values and steady
+    model inputs with the Train scale
   - Nondimensionalize the steady representation by each case's mean prescribed inlet pressure P
   - State the preprocessing specification that the shared scaling identity binds, and admit a saved state under that identity
 
@@ -12,7 +13,11 @@ Design principles:
   - Every Train case has weight one in the fit; the values within one case weigh equally
   - The scale of a channel is max(sigma, 1e-7) of its population standard deviation sigma; the state persists sigma itself
   - A boundary value of a state uses that state's mean and scale: steady ``p_in_bc`` the scale of ``p``, the transient
-    inlet and ambient temperatures the scale of ``T``
+    inlet temperatures (endpoints and step mean) and the ambient temperature the scale of ``T``; the inlet humidity
+    ratios (endpoints and step mean) share the fitted ``omega_boundary`` scale
+  - A transient scalar or state-derived input is fitted and standardized in the transform its task field names (identity,
+    log or logit); the task contract digest binds the transforms, so statistics of other transforms are refused
+  - The transient preprocessing names its fit policy, so a scaling fitted under another policy is refused
   - The steady network sees p_in_bc/P and learns p/P, u/P, v/P; P is never a model input, every steady encode and decode
     takes it explicitly, and the physical state statistics stay available for metrics and selection
   - Increments use the state scale without centering, so exact zeros stay zero
@@ -21,7 +26,7 @@ Design principles:
 
 This module does NOT:
   - Choose split membership, load Datasets or construct DataLoaders
-  - Validate the ordered transient Train chain; the transient fit owns that and builds this state
+  - Read the stored transient Train cases; the transient fit owns that and builds this state
   - Cache, envelope or persist scaling artifacts; the shared scaling service owns that
 
 Notes:
@@ -32,8 +37,11 @@ Notes:
   Channel groups:
     - steady_flow: ``state`` (the dimensionless outputs p/P, u/P, v/P that the encoding standardizes), ``static``
       (every input except ``p_in_bc``) and ``physical_state`` (the physical outputs, for metrics and selection)
-    - transient_drying: ``state``, ``static``, ``scalar``, ``omega_boundary`` (inlet humidity ratio) and
-      ``grain_moisture`` (the derived w_gr, used only by diagnostics)
+    - transient_drying: ``state``, ``static`` (all stored fields, ``p`` also when it is no input), ``scalar`` (the
+      selected material scalars or rates, never the isotherm coefficients), ``equilibrium`` (the equilibrium water of a
+      state, its two derivatives and, when selected, the distance of the surface water to it), ``omega_boundary``
+      (inlet humidity ratio of the schedule at the regular state times) and ``grain_moisture`` (the derived w_gr, used
+      only by diagnostics)
 
 """
 
@@ -55,6 +63,10 @@ from src.datasets.contracts import dataset_contracts_transient as transient_cont
 SCALING_SCHEMA_KIND: Final = "train_channel_scaling"
 PREPROCESSING_KIND: Final = domain.tasks.spec.TRAIN_SCALING_KIND
 SCALE_FLOOR: Final = 1.0e-7
+# Smallest state-derived value in kg/m^3 whose logarithm is taken; dw_eq/dphi of the six materials stays four decades above it.
+STATE_DERIVED_LOG_FLOOR: Final = 1.0e-3
+# Largest magnitude of an encoded state-derived input, in Train scales; physical states stay decades below it, diverged ones saturate.
+STATE_DERIVED_ENCODED_LIMIT: Final = 1.0e6
 STEADY_TASK: Final = "steady_flow"
 TRANSIENT_TASK: Final = "transient_drying"
 STEADY_BOUNDARY_STATES: Final = MappingProxyType({"p_in_bc": "p"})
@@ -83,11 +95,29 @@ _SPATIAL_BATCH_RANK: Final = 4
 _VECTOR_BATCH_RANK: Final = 2
 _UNBATCHED_SPATIAL_RANK: Final = 3
 _SPATIAL_AXES: Final = 2
-_BOUNDARY_CHANNELS: Final = 9
+# The transient fit policy the preprocessing names: every regular state and the schedule at the regular times, case-equal.
+TRANSIENT_FIT_POLICY: Final = "case_equal_regular_states_schedule_at_regular_times"
 
 
-def expected_groups(task: str) -> dict[str, tuple[str, ...]]:
-    """Return the ordered channel names of every scaling group of one task."""
+def _boundary_sources() -> tuple[str, ...]:
+    """Return the statistics source of each transient boundary field: the ``T`` state or the inlet humidity ratio."""
+    sources = []
+    for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning:
+        if field.name == "T_amb" or field.name.startswith("T_in_bc_"):
+            sources.append("T")
+        elif field.name.startswith("omega_in_bc_"):
+            sources.append("omega_in_bc")
+        else:
+            message = f"Transient boundary field {field.name!r} has no Train scaling source."
+            raise RuntimeError(message)
+    return tuple(sources)
+
+
+_BOUNDARY_SOURCES: Final = _boundary_sources()
+
+
+def expected_groups(task: str, tensorizer: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
+    """Return the ordered channel names of every scaling group of one task; the transient ones follow the tensorizer's ``model_inputs``."""
     if task == STEADY_TASK:
         spec = domain.tasks.registry.get_task(STEADY_TASK)
         return {
@@ -97,15 +127,53 @@ def expected_groups(task: str) -> dict[str, tuple[str, ...]]:
         }
     if task == TRANSIENT_TASK:
         contract = transient_contract.TRANSIENT_STEP_CONTRACT
+        spec = domain.tasks.registry.get_task(TRANSIENT_TASK)
+        selection = domain.tasks.transient_drying.ModelInputs.from_mapping((tensorizer or {}).get("model_inputs"))
+        selected = [spec.field(name) for name in selection.field_names]
+        static = tuple(field.name for field in contract.static_spatial_conditioning)
         return {
             "state": tuple(field.name for field in contract.dynamic_state),
-            "static": tuple(field.name for field in contract.static_spatial_conditioning),
-            "scalar": tuple(field.name for field in contract.scalar_conditioning),
+            "static": static,
+            "scalar": tuple(field.name for field in selected if field.role == "material" and field.name not in static),
+            "equilibrium": tuple(field.name for field in selected if field.role == "state_derived"),
             "omega_boundary": ("omega_in_bc",),
             "grain_moisture": ("w_gr",),
         }
     message = f"Train scaling is defined for {STEADY_TASK!r} and {TRANSIENT_TASK!r}, not {task!r}."
     raise ValueError(message)
+
+
+def transform_channels(value: torch.Tensor, names: tuple[str, ...], *, dim: int) -> torch.Tensor:
+    """
+    Return transient input channels in the space in which the Train scaling fits and standardizes them.
+
+    Parameters
+    ----------
+    value : torch.Tensor
+        Physical values with one channel per name on axis ``dim``.
+    names : tuple[str, ...]
+        Transient task input names, whose representations name their transforms.
+    dim : int
+        Channel axis.
+
+    Returns
+    -------
+    torch.Tensor
+        Natural logarithm, logit or unchanged value per channel. The logarithm of a state-derived channel takes
+        ``STATE_DERIVED_LOG_FLOOR`` for smaller values, which only an extreme predicted temperature reaches; a material
+        input outside the domain of its transform turns non-finite, which the fit and the encoder refuse.
+
+    """
+    task = domain.tasks.registry.get_task(TRANSIENT_TASK)
+    channels = []
+    for name, channel in zip(names, value.unbind(dim), strict=True):
+        field = task.field(name)
+        transform = domain.tasks.spec.TRAIN_TRANSFORMS[field.representation]
+        if transform == "log":
+            channels.append((channel.clamp_min(STATE_DERIVED_LOG_FLOOR) if field.role == "state_derived" else channel).log())
+        else:
+            channels.append(channel.logit() if transform == "logit" else channel)
+    return torch.stack(channels, dim=dim)
 
 
 def _require_sha256(value: Any, *, label: str) -> str:
@@ -305,7 +373,7 @@ def _channel_view(parameter: torch.Tensor, value: torch.Tensor, *, channels: int
 
 
 def _runtime_value(value: Any, *, label: str, device: torch.device, dtype: torch.dtype, require_finite: bool = True) -> torch.Tensor:
-    """Require one real runtime tensor on the scaling's device and dtype, finite unless diagnostics keep IEEE values."""
+    """Require one real runtime tensor on the scaling's device and dtype, finite unless the caller admits IEEE values."""
     if not isinstance(value, torch.Tensor) or not value.is_floating_point() or value.is_complex():
         message = f"{label} must be one real floating-point tensor."
         raise TypeError(message)
@@ -372,6 +440,14 @@ class TrainScaling:
                 "mean inlet pressure are not read. Start a new run."
             )
             raise ValueError(message)
+        fit_policy = TRANSIENT_FIT_POLICY if self.task == TRANSIENT_TASK else None
+        if preprocessing.get("fit_policy") != fit_policy:
+            message = (
+                f"Scaling preprocessing of {self.task} must name the fit policy {fit_policy!r}, got "
+                f"{preprocessing.get('fit_policy')!r}; transient scalings fitted from one-step transitions are not read. "
+                "Start a new run."
+            )
+            raise ValueError(message)
         object.__setattr__(self, "preprocessing", MappingProxyType(preprocessing))
         object.__setattr__(self, "dataset_identity", MappingProxyType(_canonical_mapping(self.dataset_identity, label="dataset_identity")))
         _require_sha256(self.train_membership_digest, label="train_membership_digest")
@@ -408,7 +484,7 @@ class TrainScaling:
         if not isinstance(self.groups, Mapping) or any(not isinstance(value, ChannelStatistics) for value in self.groups.values()):
             message = "Scaling groups must map names to ChannelStatistics."
             raise TypeError(message)
-        expected = expected_groups(self.task)
+        expected = expected_groups(self.task, self.preprocessing.get("tensorizer"))
         observed = {name: statistics.names for name, statistics in self.groups.items()}
         if observed != expected:
             message = f"Scaling groups {observed} do not match the {self.task} channel groups {expected}."
@@ -643,47 +719,48 @@ class TrainScaling:
         return (tensor - _channel_view(static.mean, tensor, channels=channels)) / _channel_view(static.scale, tensor, channels=channels)
 
     def encode_scalars(self, value: torch.Tensor) -> torch.Tensor:
-        """Standardize scalar material-conditioning channels of shape ``[B, C]``."""
+        """Standardize the physical material inputs ``[B, G]`` of the ``scalar`` group, each in its transform."""
         tensor = self._value(value, label="scalar conditioning")
         scalar = self.group("scalar")
-        if tensor.ndim != _VECTOR_BATCH_RANK or tensor.shape[1] != len(scalar.names):
-            message = f"Scalar conditioning must have shape [B,{len(scalar.names)}]."
+        channels = len(scalar.names)
+        if tensor.ndim != _VECTOR_BATCH_RANK or tensor.shape[1] != channels:
+            message = f"Scalar conditioning must have shape [B,{channels}]."
             raise ValueError(message)
-        return (tensor - scalar.mean.view(1, -1)) / scalar.scale.view(1, -1)
+        transformed = self._value(transform_channels(tensor, scalar.names, dim=-1), label="transformed scalar conditioning")
+        return (transformed - scalar.mean.view(1, -1)) / scalar.scale.view(1, -1)
+
+    def encode_equilibrium(self, value: torch.Tensor) -> torch.Tensor:
+        """
+        Standardize the equilibrium-water inputs ``[B, C, Y, X]`` of the current state, each in its transform.
+
+        The result saturates at ``STATE_DERIVED_ENCODED_LIMIT``, so it is finite for every finite state: also where the
+        physical value of a diverged one overflowed to infinity and where a Train scale is at its floor.
+        """
+        tensor = self._value(value, label="equilibrium-water inputs", require_finite=False)
+        group = self.group("equilibrium")
+        channels = len(group.names)
+        transformed = transform_channels(tensor, group.names, dim=-3)
+        encoded = (transformed - _channel_view(group.mean, tensor, channels=channels)) / _channel_view(group.scale, tensor, channels=channels)
+        return encoded.clamp(-STATE_DERIVED_ENCODED_LIMIT, STATE_DERIVED_ENCODED_LIMIT)
 
     def encode_boundary(self, value: torch.Tensor) -> torch.Tensor:
         """
-        Scale transient interval conditioning and neutralize absent startup evidence.
+        Standardize transient step boundary rows ``[B, 7]`` in contract order.
 
-        Regular, ambient and startup temperatures share the Train state scale of ``T``.
-        Regular and present startup humidity-ratio values share the fitted
-        ``omega_boundary`` scale. The startup flag remains exactly binary.
+        Inlet temperatures (both endpoints and the step mean) and the ambient temperature share the Train
+        state mean and scale of ``T``; inlet humidity ratios (both endpoints and the step mean) share the
+        fitted ``omega_boundary`` mean and scale.
         """
         tensor = self._value(value, label="boundary conditioning")
-        omega = self.group("omega_boundary")
-        horizon = self.regular_horizon
-        if tensor.ndim != _VECTOR_BATCH_RANK or tensor.shape[1] != _BOUNDARY_CHANNELS:
-            message = "Boundary conditioning must have shape [B,9]."
+        if tensor.ndim != _VECTOR_BATCH_RANK or tensor.shape[1] != len(_BOUNDARY_SOURCES):
+            message = f"Boundary conditioning must have shape [B,{len(_BOUNDARY_SOURCES)}]."
             raise ValueError(message)
-        flag = tensor[:, 8]
-        if not bool(((flag == 0) | (flag == 1)).all().item()):
-            message = "startup_support_present must contain exact binary values."
-            raise ValueError(message)
-        state = self.groups["state"]
+        state, omega = self.groups["state"], self.group("omega_boundary")
         temperature = state.names.index("T")
-        temperature_mean, temperature_scale = state.mean[temperature], state.scale[temperature]
-        omega_mean, omega_scale = omega.mean[0], omega.scale[0]
-        encoded = tensor.clone()
-        encoded[:, 0:2] = (encoded[:, 0:2] - temperature_mean) / temperature_scale
-        encoded[:, 2:4] = (encoded[:, 2:4] - omega_mean) / omega_scale
-        encoded[:, 4] = (encoded[:, 4] - temperature_mean) / temperature_scale
-        encoded[:, 5] = encoded[:, 5] / horizon
-        encoded[:, 6] = (encoded[:, 6] - temperature_mean) / temperature_scale
-        encoded[:, 7] = (encoded[:, 7] - omega_mean) / omega_scale
-        present = flag == 1
-        encoded[:, 5:8] = torch.where(present[:, None], encoded[:, 5:8], torch.zeros_like(encoded[:, 5:8]))
-        encoded[:, 8] = flag
-        return encoded
+        sources = {"T": (state.mean[temperature], state.scale[temperature]), "omega_in_bc": (omega.mean[0], omega.scale[0])}
+        mean = torch.stack([sources[source][0] for source in _BOUNDARY_SOURCES])
+        scale = torch.stack([sources[source][1] for source in _BOUNDARY_SOURCES])
+        return (tensor - mean.view(1, -1)) / scale.view(1, -1)
 
     def input_affine(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the per-input mean and scale of the steady model inputs, boundary inputs (divided by P) taking their state's."""
@@ -736,15 +813,16 @@ def preprocessing_spec(task: str, *, spatial_view: Mapping[str, int], tensorizer
         The transient tensorizer identity; required for the transient task and refused for steady flow.
 
     """
-    expected_groups(task)
     if (task == TRANSIENT_TASK) != (tensorizer is not None):
         message = "A tensorizer identity belongs to the transient preprocessing specification only."
         raise ValueError(message)
+    expected_groups(task, tensorizer)
     spec: dict[str, Any] = {"kind": PREPROCESSING_KIND, "spatial_view": dict(spatial_view)}
     if task == STEADY_TASK:
         spec["state_reference"] = STEADY_STATE_REFERENCE
     if tensorizer is not None:
         spec["tensorizer"] = dict(tensorizer)
+        spec["fit_policy"] = TRANSIENT_FIT_POLICY
     return spec
 
 
@@ -804,7 +882,7 @@ def build_scaling(
     horizon: float | None = None,
 ) -> TrainScaling:
     """Assemble one scaling from the finished case-weighted moments of every group of the task."""
-    names = expected_groups(task)
+    names = expected_groups(task, preprocessing.get("tensorizer"))
     counts = {moment.case_count for moment in moments.values()}
     if set(moments) != set(names) or len(counts) != 1:
         message = f"Scaling fit must close the same cases in every group of {task}: {sorted(names)}."

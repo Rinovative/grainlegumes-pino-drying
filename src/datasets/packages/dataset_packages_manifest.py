@@ -5,7 +5,9 @@ Responsibilities:
   - Bind each contributing Source's replacement policy and candidate outcomes to the selected cases
   - Bind Dataset semantic identity and optional payload-byte hashes
   - Read full or metadata-only package evidence through one reader of the task-qualified Dataset directory
-  - Bind the identity a loaded payload states about itself (steady tensor payload, transient index) to its manifest
+  - Bind the identity a loaded payload states about itself (steady tensor payload, transient case index) to its manifest,
+    including each transient case's Source provenance and storage-relative HDF5 locator
+  - Admit the view's count fields: steady samples and transitions, transient cases and stored regular states
   - Project declared OOD Dataset membership for downstream evaluation planning
 
 Design principles:
@@ -28,11 +30,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from src import common
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_partition as partition_contract
+from src.datasets.contracts import dataset_contracts_transient as transient_contract
 from src.datasets.contracts import dataset_contracts_views as views
 from src.datasets.contracts.dataset_contracts_identity import DATASET_PACKAGE_SCHEMA_KIND
 
@@ -60,16 +64,33 @@ PACKAGE_PROVENANCE_KEYS: Final = frozenset(
         "producer_evidence",
     }
 )
-PACKAGE_MANIFEST_KEYS: Final = PACKAGE_PROVENANCE_KEYS | {
+_MANIFEST_IDENTITY_KEYS: Final = PACKAGE_PROVENANCE_KEYS | {
     "dataset_id",
     "dataset_digest",
     "payload_filename",
-    "sample_count",
     "source_case_count",
-    "transition_count",
     "payload_sha256",
     "derived_payload_sha256",
 }
+# The count fields each Dataset view states about its payload: steady samples, transient cases and stored regular states.
+MANIFEST_COUNT_KEYS: Final = MappingProxyType(
+    {
+        "steady_flow": ("sample_count", "transition_count"),
+        "transient_drying": ("case_count", "regular_state_count"),
+    }
+)
+# Source provenance a transient case index entry shares with its manifest Source identity: index key -> Source key.
+# Both HDF5 locators are relative to the storage root (the index's source_locator_root), so they compare directly.
+_INDEX_SOURCE_KEYS: Final = MappingProxyType(
+    {
+        "source_relative_path": "case_hdf5_relative",
+        "source_hdf5_sha256": "case_hdf5_sha256",
+        "case_input_id": "case_input_id",
+        "simulation_case_id": "simulation_case_id",
+        "source_batch_id": "source_batch_id",
+        "material_family": "material_family",
+    }
+)
 
 
 def _positive_int(value: Any, *, label: str, zero: bool = False) -> int:
@@ -141,8 +162,10 @@ def validate_manifest_content(
     ``task`` is the task directory the manifest was read from; it must be the manifest's own view.
     """
     provenance_keys = PACKAGE_PROVENANCE_KEYS
-    if not isinstance(manifest, dict) or set(manifest) != PACKAGE_MANIFEST_KEYS:
-        msg = f"Dataset manifest keys do not match current contract for {dataset_id!r}."
+    view_id = manifest.get("dataset_view") if isinstance(manifest, dict) else None
+    count_keys = MANIFEST_COUNT_KEYS.get(view_id) if isinstance(view_id, str) else None
+    if count_keys is None or set(manifest) != _MANIFEST_IDENTITY_KEYS | set(count_keys):
+        msg = f"Dataset manifest keys do not match the current contract for {dataset_id!r}; {transient_contract.REPUBLISH_GUIDANCE}"
         raise ValueError(msg)
     if manifest["schema_kind"] != DATASET_PACKAGE_SCHEMA_KIND:
         msg = "Dataset manifest schema_kind does not match the current contract."
@@ -161,14 +184,14 @@ def validate_manifest_content(
         msg = f"Dataset {dataset_id!r} belongs to task {manifest['dataset_view']!r} but was read as task {task!r}."
         raise ValueError(msg)
     if manifest["channel_contract_digest"] != view.contract_digest:
-        msg = "Dataset channel contract digest disagrees with its view."
+        msg = f"Dataset {dataset_id!r} channel contract digest disagrees with its view {view.id!r}; {transient_contract.REPUBLISH_GUIDANCE}"
         raise ValueError(msg)
     from . import dataset_packages_reproduction as reproduction  # noqa: PLC0415 -- schema-bound producer evidence
 
     reproduction.validate_producer_evidence(manifest["producer_evidence"])
-    _positive_int(manifest["sample_count"], label="sample_count")
     _positive_int(manifest["source_case_count"], label="source_case_count")
-    _positive_int(manifest["transition_count"], label="transition_count", zero=True)
+    for key in count_keys:
+        _positive_int(manifest[key], label=key, zero=key == "transition_count")
     if not isinstance(manifest["source_case_identities"], list) or manifest["source_case_count"] != len(manifest["source_case_identities"]):
         msg = "Dataset source count disagrees with ordered identities."
         raise ValueError(msg)
@@ -180,8 +203,10 @@ def validate_manifest_content(
     if manifest["dataset_view"] == "steady_flow" and (manifest["sample_count"] != manifest["source_case_count"] or manifest["transition_count"] != 0):
         msg = "Steady Dataset case and sample counts disagree."
         raise ValueError(msg)
-    if manifest["dataset_view"] == "transient_drying" and manifest["transition_count"] != manifest["sample_count"]:
-        msg = "Transient Dataset transition and sample counts disagree."
+    if manifest["dataset_view"] == "transient_drying" and (
+        manifest["case_count"] != manifest["source_case_count"] or manifest["regular_state_count"] < manifest["case_count"]
+    ):
+        msg = "Transient Dataset case and regular-state counts disagree with its Source cases."
         raise ValueError(msg)
     if not isinstance(manifest["materials"], list) or not manifest["materials"] or len(manifest["materials"]) != len(set(manifest["materials"])):
         msg = "Dataset materials must be a non-empty unique list."
@@ -210,10 +235,11 @@ def validate_manifest_content(
     if validate_payload_hash:
         from . import dataset_packages_transient_shards as shards  # noqa: PLC0415 -- the shard module imports this validator
 
-        # A missing payload or receipt raises FileNotFoundError naming its path; only differing bytes are refused here.
+        # A missing payload raises FileNotFoundError naming its path, and so does a receipt that is missing or no regular
+        # file, before anything opens it; only differing bytes are refused here.
         receipt = payload_path.parent / shards.TRANSIENT_PT_SHARD_DIRECTORY / shards.TRANSIENT_PT_RECEIPT_FILENAME
         if common.serialization.file_sha256(payload_path) != manifest["payload_sha256"] or (
-            derived is not None and common.serialization.file_sha256(receipt) != derived
+            derived is not None and common.serialization.file_sha256(shards.require_receipt_file(receipt)) != derived
         ):
             msg = f"Dataset payload bytes disagree with manifest for {dataset_id!r}."
             raise ValueError(msg)
@@ -257,19 +283,19 @@ def _validate_payload_identity(
     dataset_id: str,
     task: str,
     contract_digest: str,
-    sample_count: int,
+    counts: Mapping[str, int],
     case_ids: Sequence[str],
 ) -> None:
     """Require the identity a loaded payload states about itself to equal its admitted manifest, for every Dataset view.
 
-    The steady tensor payload and the transient trajectory index both state their Dataset ID, task, channel contract digest,
-    sample count and ordered package case IDs.
+    The steady tensor payload and the transient case index both state their Dataset ID, task, channel contract digest,
+    the count fields of their view and ordered package case IDs.
     """
     if (
         manifest["dataset_id"] != dataset_id
         or manifest["registered_task_id"] != task
         or manifest["channel_contract_digest"] != contract_digest
-        or manifest["sample_count"] != sample_count
+        or {key: manifest.get(key) for key in counts} != dict(counts)
         or [entry["package_case_id"] for entry in manifest["source_case_identities"]] != list(case_ids)
     ):
         msg = f"Dataset {manifest['dataset_id']!r} payload identity disagrees with its manifest."
@@ -283,7 +309,7 @@ def validate_steady_payload_identity(manifest: Mapping[str, Any], dataset_identi
         dataset_id=dataset_identity.dataset_id,
         task=dataset_identity.task,
         contract_digest=dataset_identity.data_contract_digest,
-        sample_count=dataset_identity.sample_count,
+        counts={"sample_count": dataset_identity.sample_count},
         case_ids=dataset_identity.sample_ids,
     )
     selection = dataset_identity.source_selection_identity
@@ -298,15 +324,25 @@ def validate_steady_payload_identity(manifest: Mapping[str, Any], dataset_identi
 
 
 def validate_transient_payload_identity(manifest: Mapping[str, Any], index: Mapping[str, Any]) -> None:
-    """Bind an admitted transient trajectory index, and through it the PT shards built from it, to its manifest."""
+    """Bind an admitted transient case index, and through it the PT shards built from it, to its manifest.
+
+    Beyond the ordered case IDs, every case's Source provenance (storage-relative HDF5 locator, HDF5 digest, input,
+    simulation, batch, material) must equal the manifest's Source identity of that case, so no other Source, and no
+    other file than the one the manifest locates, can stand under a selected case ID.
+    """
     _validate_payload_identity(
         manifest,
         dataset_id=index["dataset_id"],
         task=index["dataset_view"],
         contract_digest=index["contract_digest"],
-        sample_count=index["sample_count"],
+        counts={key: index[key] for key in MANIFEST_COUNT_KEYS["transient_drying"]},
         case_ids=[case["package_case_id"] for case in index["cases"]],
     )
+    if [{key: case.get(key) for key in _INDEX_SOURCE_KEYS} for case in index["cases"]] != [
+        {key: entry["source"][source_key] for key, source_key in _INDEX_SOURCE_KEYS.items()} for entry in manifest["source_case_identities"]
+    ]:
+        msg = f"Transient Dataset {manifest['dataset_id']!r} case index Source provenance disagrees with its manifest."
+        raise ValueError(msg)
 
 
 def _load(task: str, dataset_id: str, *, storage_root: Path | str | None, validate_payload_hash: bool) -> dict[str, Any]:

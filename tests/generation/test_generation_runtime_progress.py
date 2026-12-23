@@ -127,6 +127,28 @@ def test_step_history_keeps_every_complete_transient_row_and_skips_other_tables(
     assert progress.transient_step_history(lines[:2]) == []
 
 
+def test_output_step_rows_with_the_out_marker_are_parsed_and_a_misplaced_marker_is_not() -> None:
+    """COMSOL marks output steps with ``out`` after the step size; such rows count, a misplaced or other marker makes the row unsupported."""
+    lines = [
+        "Step        Time    Stepsize      Res  Jac  Sol Order Tfail NLfail   LinErr   LinRes",
+        "  26        3150         450       83   29   83     1     0      0  1.5e-15  2.3e-15",
+        "  27        3600         450 out   86   30   86     1     0      0  1.2e-15  2.2e-15",
+        "  28        4500         900 out   91   31   91     1     0      0  1.5e-15  2.7e-15",
+        "  29        5400         900   96 out   32   96     1     0      0  1.2e-15  2.5e-15",
+        "  30        6300         900 evt   99   33   99     1     0      0  1.2e-15  2.2e-15",
+    ]
+
+    rows = progress.transient_step_history(lines)
+    live = progress.ComsolProgressParser().consume(lines)
+
+    assert rows == [
+        (26, 3150.0, 450.0, 83, 29, 83, 1, 0, 0, 1.5e-15, 2.3e-15),
+        (27, 3600.0, 450.0, 86, 30, 86, 1, 0, 0, 1.2e-15, 2.2e-15),
+        (28, 4500.0, 900.0, 91, 31, 91, 1, 0, 0, 1.5e-15, 2.7e-15),
+    ]
+    assert (live["step_index"], live["simulated_time_seconds"], live["step_size_seconds"]) == (28, 4500.0, 900.0)
+
+
 def test_stationary_parser_reports_iteration_and_raw_comsol_stage() -> None:
     """Recognize the retained stationary heading and nonlinear table."""
     parser = progress.ComsolProgressParser()

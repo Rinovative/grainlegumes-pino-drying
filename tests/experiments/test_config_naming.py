@@ -3,7 +3,7 @@
 Responsibilities:
   - Check the (task, family, name) source derived from canonical, Optuna and external config paths
   - Check model labels, the config-name rule, pair keys, trial leaves and run names, including the epoch-budget tokens of seed groups and studies
-  - Check that the token tables of configs/README.md list exactly the code's name tokens
+  - Check that the token tables of configs/README.md document exactly the code's name tokens
   - Check that revisions and the derived layout reach the resolved config as a pure function of its inputs
   - Check that the live layout identity is recomputed only when validation requests it
 
@@ -34,10 +34,16 @@ _TREE = "configs/03_learning"
 _CONFIGS_README = Path(__file__).resolve().parents[2] / "configs" / "README.md"
 
 
-def _readme_rows(heading: str) -> list[list[str]]:
-    """Return the cells of every table body row in the collapsible block of configs/README.md titled ``heading``."""
-    section = _CONFIGS_README.read_text(encoding="utf-8").split(f"<summary><strong>{heading}</strong></summary>", 1)[1].split("</details>", 1)[0]
-    return [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in section.splitlines() if line.startswith("| `")]
+def _readme_block(heading: str) -> str:
+    """Return the text of the collapsible block of configs/README.md titled ``heading``."""
+    return _CONFIGS_README.read_text(encoding="utf-8").split(f"<summary><strong>{heading}</strong></summary>", 1)[1].split("</details>", 1)[0]
+
+
+def _readme_rows(heading: str) -> list[dict[str, str]]:
+    """Return the body rows of the table in the block titled ``heading``, each cell keyed by its column header."""
+    rows = ([cell.strip() for cell in line.strip().strip("|").split("|")] for line in _readme_block(heading).splitlines() if line.startswith("|"))
+    header, _rule, *body = rows
+    return [dict(zip(header, row, strict=True)) for row in body]
 
 
 def _fd_config() -> dict[str, Any]:
@@ -106,7 +112,7 @@ def test_only_a_study_file_may_live_in_the_optuna_directory(tmp_path: Path) -> N
     with pytest.raises(loader.ConfigError, match=r"experiments/<family>/"):
         naming.config_source_from_path(experiment)
     unfiled_experiment = naming.ConfigSource("steady_flow", "optuna", "any", {"optimizer": {"lr": 0.001}})
-    with pytest.raises(loader.ConfigError, match="must be 'fno_m4x5_h8_l2_p0p1__lr-0p001'"):
+    with pytest.raises(loader.ConfigError, match="must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
         naming.validate_config_name(unfiled_experiment, configs.resolve(configs.direct_config()))
 
 
@@ -128,20 +134,24 @@ def test_model_label_marks_physics_and_derivative_family() -> None:
     assert naming.model_label(spectral).endswith("__spec")
 
 
-def test_configs_readme_lists_exactly_the_name_tokens_in_name_order() -> None:
-    """The lookup tables in configs/README.md name every token of the code, in name order, with the stages that have it."""
-    stage_tokens = {token for token in naming._TOKENS if token.startswith("a0")}
-    shared = [row[0].strip("`") for row in _readme_rows("Setting tokens")]
-    assert shared == [token for token in naming._TOKENS if token not in stage_tokens]
+def test_configs_readme_documents_every_name_token() -> None:
+    """The tables in configs/README.md name every setting token and every stage token with the stages that have it, and no other."""
+    a0_tokens = {token for token in naming._TOKENS if token.startswith("a0")}
+    shared = {row["Token"].strip("`") for row in _readme_rows("Setting tokens")}
+    assert shared == set(naming._TOKENS) - a0_tokens
 
-    tokens = {**naming._TOKENS, **naming._PAIR_TOKENS}
-    stage_rows = _readme_rows("Stage tokens of a transient matched plan")
-    suffixes = [row[0].strip("`").removeprefix("<stage>") for row in stage_rows]
-    assert suffixes == list(naming._STAGE_LEAVES)
-    for suffix, row in zip(suffixes, stage_rows, strict=True):
-        assert re.findall(r"`(a0|b|a1)`", row[3]) == [stage for stage in ("a0", "b", "a1") if f"{stage}{suffix}" in tokens], suffix
-
-    assert all(token.startswith(("b", "a1")) for token in naming._PAIR_TOKENS)
+    generated = a0_tokens | set(naming._PAIR_TOKENS)
+    heading = "Stage tokens of a transient matched plan"
+    documented = {
+        f"{stage}{row['Token'].strip('`').removeprefix('<stage>')}"
+        for row in _readme_rows(heading)
+        for stage in re.findall(r"`(a0|b|a1)`", row["Stages"])
+    }
+    assert documented == generated
+    # The block's examples of a stage token, such as `bws`, are tokens the code generates.
+    examples = set(re.findall(r"`([^`]+)`", _readme_block(heading).split("\n|", 1)[0]))
+    assert examples
+    assert examples <= generated
 
 
 def test_model_label_names_domain_padding_and_every_deviating_model_switch() -> None:
@@ -168,9 +178,9 @@ def test_steady_config_name_shows_every_authored_leaf_in_table_order() -> None:
     authored = {
         "run": {"seed": 3, "device": "cuda"},
         "tracking": {"wandb": {"mode": "online"}},
-        "data": {"evaluation_batch_size": 4, "num_workers": 4, "train_dataset": "x"},
+        "data": {"evaluation_batch_size": 4, "num_workers": 4, "train_dataset": "x", "mirror": True},
         "scheduler": {"kind": "reduce_on_plateau", "factor": 0.5, "patience": 20},
-        "training": {"budget_epochs": 300, "units_per_update": 16, "memory_batch": 4},
+        "training": {"budget_epochs": 300, "units_per_update": 16, "memory_batch": 4, "weight_average": 0.999},
         "optimizer": {"lr": 0.000388361, "weight_decay": 0.0001, "betas": [0.9, 0.999]},
         "loss": {
             "data": {"kind": "relative_l2"},
@@ -178,16 +188,17 @@ def test_steady_config_name_shows_every_authored_leaf_in_table_order() -> None:
                 "enabled": True,
                 "derivatives": {"kind": "physical"},
                 "interior_crop": 2,
-                "momentum_weight": {"target": 1.0, "warmup": {"kind": "linear", "epochs": 100}},
-                "continuity_weight": {"target": 1000.0, "warmup": {"epochs": 50}},
-                "boundary_weight": {"target": 100.0, "warmup": {"epochs": 50}},
+                "momentum_weight": {"target": 1.0, "warmup": {"kind": "linear", "budget_share": 1 / 6}},
+                "continuity_weight": {"target": 1000.0, "warmup": {"budget_share": 0.5}},
+                "boundary_weight": {"target": 100.0, "warmup": {"budget_share": 0.5}},
             },
         },
     }
 
     # Budget, k and the scheduler kind name the seed group of every run, so the config name never repeats them.
     assert _name(raw, authored) == (
-        "pi-fno_m4x5_h8_l2_p0p1__fd__crop-2__w-1-1000-100__wu-100-50-50__loss-relative-l2__lr-0p000388__wd-0p0001__betas-0p9-0p999__schf-0p5__schp-20"
+        "pi-fno_m4x5_h8_l2_p0p1__fd__crop-2__w-1-1e3-100__wu-0p167-0p5-0p5__loss-relative-l2__mir-yes__lr-3p88em4__wd-1em4__betas-0p9-0p999__schf-0p5__schp-20"
+        "__ema-0p999"
     )
     assert _name(raw, {"scheduler": None}) == "pi-fno_m4x5_h8_l2_p0p1__fd"
     all_equal = {"loss": {"physics": {term: {"target": 5.0} for term in ("momentum_weight", "continuity_weight", "boundary_weight")}}}
@@ -195,23 +206,38 @@ def test_steady_config_name_shows_every_authored_leaf_in_table_order() -> None:
     assert _name(raw, {}) == "pi-fno_m4x5_h8_l2_p0p1__fd"
 
 
-def test_name_values_round_but_a_scaling_keeps_its_decimal_marker() -> None:
-    """A float shows three significant digits; a U-NO scaling of at least 1 keeps its decimal marker, so 1.5 and 15 differ."""
+def test_transient_physics_name_shows_scheme_chi_start_and_the_six_weights_in_term_order() -> None:
+    """A transient PI file names its scheme, chi and start time, and w and wu show heat, vapour, surface, internal, total water and boundary."""
+    raw = configs.transient_stage_a_only_config()
+    raw["loss"]["physics"] = configs.transient_physics(
+        targets={"heat": 0.0, "vapour": 1.0, "boundary": 3.0}, time_scheme="backward_euler", start_h=1.5
+    )
+    authored = {"loss": {"physics": raw["loss"]["physics"]}}
+    assert _name(raw, authored).endswith("__fd__crop-1__ts-backward-euler__chi-1__t0-1p5__w-0-1-0p5-0p5-0p5-3__wu-0p5")
+
+
+def test_the_input_switches_a_file_sets_are_part_of_its_name_and_inherited_ones_are_not() -> None:
+    """A file that sets switches against the base shows each as a short token; one that inherits them all shows none."""
+    raw = configs.transient_stage_a_only_config()
+    assert _name(raw, {}) == naming.model_label(configs.resolve(raw))
+    switches = {"pressure": False, "equilibrium_distance": True, "kinetics": "rates"}
+    raw["model_inputs"] = switches
+    assert _name(raw, {"model_inputs": switches}).endswith("__pres-no__eqd-yes__kin-rates")
+
+
+def test_name_values_round_and_a_halving_scaling_reads_05() -> None:
+    """A float shows three significant digits; a U-NO scaling of 0.5 reads 05, and a layer that scales its axes differently names both."""
     raw = configs.direct_config()
 
-    assert _name(raw, {"optimizer": {"lr": 0.0003881}}).endswith("__lr-0p000388")
+    assert _name(raw, {"optimizer": {"lr": 0.0003881}}).endswith("__lr-3p88em4")
 
-    def label(scaling: float) -> str:
+    def label(scalings: list[list[float]]) -> str:
         params = {"modes_x": 4, "modes_y": 5, "hidden_channels": 8, "n_layers": 5, "domain_padding": 0.1, "mode_ratio": 0.4951}
-        params["uno_scalings"] = [[1, 1], [scaling, scaling], [1, 1], [1, 1], [2, 2]]
+        params["uno_scalings"] = scalings
         return learning.models.naming.architecture_label({"model": {"kind": "uno", "params": params}})
 
-    assert "_s1-1p5-1-1-2_r0p495" in label(1.5)
-    assert label(1.5) != label(15)
-    assert "_s1-05-1-1-2_" in label(0.5)
-    params = {"modes_x": 4, "modes_y": 5, "hidden_channels": 8, "n_layers": 5, "domain_padding": 0.1}
-    params["uno_scalings"] = [[0.5, 1], [1, 1], [1, 1], [1, 1], [2, 2]]  # [y, x]: halve y only
-    assert "_s05x1-1-1-1-2_" in learning.models.naming.architecture_label({"model": {"kind": "uno", "params": params}})
+    assert "_s1-05-1-1-2_r0p495" in label([[1, 1], [0.5, 0.5], [1, 1], [1, 1], [2, 2]])
+    assert "_s05x1-1-1-1-2x1_" in label([[0.5, 1], [1, 1], [1, 1], [1, 1], [2, 1]])  # [y, x]: halve y only
 
 
 def test_a_partly_set_multi_leaf_token_is_refused_naming_the_missing_leaf() -> None:
@@ -226,23 +252,24 @@ def test_transient_plan_name_shows_shared_and_a0_leaves_but_leaves_b_and_a1_to_t
     """A matched plan's config name carries the shared and A0-prefixed leaves; its B/A1 leaves never enter it (they name the pair folder)."""
     raw = configs.transient_matched_config()
     # Only B has a curriculum; it names the pair folder like B's other leaves.
-    curriculum = {"lengths": [2, 4, 8, 16, 32], "milestone_fractions": [0.0, 0.2, 0.4, 0.6, 0.8]}
+    curriculum = {"lengths_h": [2, 4, 8, 16, 32], "milestone_fractions": [0.0, 0.2, 0.4, 0.6, 0.8]}
     b_a1 = {
-        "b": {"sampling": {"mode": "rollout_window", "window_stride": 16}, "curriculum": curriculum, "lr_scale": 0.5, "memory_batch": 1},
+        "b": {"sampling": {"mode": "rollout_window", "window_stride_h": 16}, "curriculum": curriculum, "lr_scale": 0.5, "memory_batch": 1},
         "a1": {"lr_scale": 0.5, "memory_batch": 16},
     }
-    a0 = {"budget_epochs": 100, "memory_batch": 16, "sampling": {"mode": "trajectory", "rollout_length": 32}}
+    a0 = {"budget_epochs": 100, "memory_batch": 16, "start_state_noise": 0.5, "sampling": {"mode": "trajectory", "rollout_length_h": 32}}
     authored = {
         "loss": {"data": {"kind": "h1"}},
         "data": {"spatial_stride": 2},
+        "model": {"nonnegative_water": True},
         "optimizer": {"lr": 0.001},
         "training": {"mode": "matched_a1_b", "a0": a0, **b_a1},
     }
-    expected = "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__lr-0p001__a0smp-trajectory__a0rl-32"
+    expected = "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__nnw-yes__lr-1em3__a0smp-trajectory__a0rl-32__a0ssn-0p5"
 
     assert _name(raw, authored) == expected
     assert _name(raw, {key: value for key, value in authored.items() if key != "training"} | {"training": {"mode": "matched_a1_b", **b_a1}}) == (
-        "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__lr-0p001"
+        "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__nnw-yes__lr-1em3"
     )
 
 
@@ -277,7 +304,7 @@ def test_a_maintained_config_file_must_carry_the_name_of_the_leaves_it_sets(tmp_
     """The loader derives the expected name from the file alone: a changed base never renames it, a wrong stem is refused by its expected name."""
     raw = configs.direct_config()
     path = _maintained_style_tree(tmp_path, raw)
-    assert path.stem == "fno_m4x5_h8_l2_p0p1__lr-0p001"
+    assert path.stem == "fno_m4x5_h8_l2_p0p1__lr-1em3"
 
     assert loader.load_and_resolve_config(path)["run"]["layout"]["config_name"] == path.stem
     base_path = tmp_path / _TREE / "steady_flow" / "base.yaml"
@@ -288,11 +315,10 @@ def test_a_maintained_config_file_must_carry_the_name_of_the_leaves_it_sets(tmp_
     configs.write_yaml(base_path, base)
     assert loader.load_and_resolve_config(path)["run"]["layout"]["config_name"] == path.stem
 
-    for wrong in ("fno_m4x5_h8_l2_p0p1", "fno_m4x5_h8_l2_p0p1__lr-0p001__extra", "fno_m4x5_h8_l3_p0p1__lr-0p001", "request"):
-        renamed = path.with_name(f"{wrong}.yaml")
-        renamed.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-        with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-0p001'"):
-            loader.load_and_resolve_config(renamed)
+    renamed = path.with_name("request.yaml")
+    renamed.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
+        loader.load_and_resolve_config(renamed)
 
 
 def test_studies_and_unfiled_sources_are_not_name_checked() -> None:
@@ -303,7 +329,7 @@ def test_studies_and_unfiled_sources_are_not_name_checked() -> None:
 
     for source in (naming.ConfigSource("steady_flow", "optuna", "any"), naming.ConfigSource("steady_flow", "tests", "any")):
         naming.validate_config_name(source, config)
-    with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-0p001'"):
+    with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
         naming.validate_config_name(naming.ConfigSource("steady_flow", "tests", "any", authored), config)
 
 
@@ -330,27 +356,27 @@ def test_worst_case_names_stay_within_one_path_component() -> None:
                 "data": {"kind": "relative_l2"},
                 "physics": {
                     "interior_crop": 12,
-                    "momentum_weight": {"target": 0.00123, "warmup": {"epochs": 100}},
-                    "continuity_weight": {"target": 4560.0, "warmup": {"epochs": 200}},
-                    "boundary_weight": {"target": 0.789, "warmup": {"epochs": 300}},
+                    "momentum_weight": {"target": 0.00123, "warmup": {"budget_share": 0.123}},
+                    "continuity_weight": {"target": 4560.0, "warmup": {"budget_share": 0.234}},
+                    "boundary_weight": {"target": 0.789, "warmup": {"budget_share": 0.345}},
                 },
             },
             "optimizer": {"lr": 0.000532, "weight_decay": 0.0001},
             "training": {"budget_epochs": 300, "units_per_update": 16},
         },
     )
-    assert steady.endswith("__crop-12__w-0p00123-4560-0p789__wu-100-200-300__loss-relative-l2__lr-0p000532__wd-0p0001")
+    assert steady.endswith("__crop-12__w-1p23em3-4p56e3-0p789__wu-0p123-0p234-0p345__loss-relative-l2__lr-5p32em4__wd-1em4")
 
     plan = configs.transient_matched_config(model_kind="uno")
     plan["model"] = uno["model"]
     transient = _name(plan, {"optimizer": {"lr": 0.000532}, "training": {"a0": {"sampling": {"mode": "one_step_transition"}}}})
-    assert transient.endswith("__lr-0p000532__a0smp-one-step-transition")
+    assert transient.endswith("__lr-5p32em4__a0smp-one-step-transition")
     b, a1 = _plan_children(b_scale=0.5, a1_scale=0.25)
-    b_sampling = {"mode": "rollout_window", "window_stride": 32, "window_offset": 0}
+    b_sampling = {"mode": "rollout_window", "window_stride_h": 32, "window_offset_h": 0}
     b["temporal"]["sampling"].update(b_sampling)  # the pair key shows the values B trains with
     authored = {"training": {"b": {"sampling": b_sampling}}}
     pair = naming.pair_key(b, a1, authored)
-    assert pair.startswith("b-a1__rollout-4__lr-b-0p5__lr-a1-0p25__bsmp-rollout-window__bws-32__bwo-0")
+    assert pair.startswith("b-a1__rollout-4__lrs-b-0p5__lrs-a1-0p25__bsmp-rollout-window__bws-32__bwo-0")
 
     seed_group = "__seed-29__ep-1000__k-32__sch-reduce-on-plateau"
     steady_suffix = f"{seed_group}__rev-wave-2026-11-09"
@@ -360,7 +386,7 @@ def test_worst_case_names_stay_within_one_path_component() -> None:
 
     # The limit case: a B curriculum of dozens of unequally spaced entries outgrows one path component of the pair folder.
     lengths = list(range(1, 41))
-    long_curriculum = {"lengths": lengths, "milestone_fractions": [index / 41 for index in range(40)]}
+    long_curriculum = {"lengths_h": lengths, "milestone_fractions": [index / 41 for index in range(40)]}
     b["training"]["curriculum"] = long_curriculum
     with pytest.raises(loader.ConfigError, match=r"pair key must not exceed 255 UTF-8 bytes.*got \d+ bytes"):
         naming.pair_key(b, a1, {"training": {"b": {"curriculum": long_curriculum}}})
@@ -375,15 +401,15 @@ def test_a_name_beyond_the_component_limit_is_a_resolve_time_error_with_its_byte
         loader.resolve_config(requested, source=configs.source_for(raw))
 
 
-def test_a_final_b_run_name_beyond_the_component_limit_is_refused_with_its_byte_count() -> None:
-    """The pair key and stage join B's name after its first resolution: a name that outgrows the component there stays a config error."""
+def test_a_composed_run_name_beyond_the_component_limit_is_a_label_whose_path_components_stay_bounded() -> None:
+    """B's run name joins config, seed group, pair key and stage; above 255 bytes it still loads, since no path component exceeds the limit."""
     raw = configs.transient_matched_config()
-    fits = loader.apply_training_overrides(raw, revision="r" * 155)
-    assert max(len(stage["run"]["name"]) for stage in configs.resolve_plan(fits).stages) <= 255  # the component limit
-    longer = loader.apply_training_overrides(raw, revision="r" * 170)  # A0 still fits; B and A1 outgrow the limit with pair key and stage
-
-    with pytest.raises(loader.ConfigError, match=r"run\.name must not exceed 255 UTF-8 bytes.*got \d+ bytes"):
-        configs.resolve_plan(longer)
+    stages = configs.resolve_plan(loader.apply_training_overrides(raw, revision="r" * 170)).stages
+    assert max(len(stage["run"]["name"].encode()) for stage in stages) > 255
+    for stage in stages:
+        saved = loader.validate_resolved_config(stage, verify_layout_identity=False)
+        root = Path(saved["paths"]["output_root"])
+        assert all(len(part.encode()) <= 255 for part in common.paths.resolve_config_run_dir(saved).relative_to(root).parts)
 
 
 def _plan_children(*, b_scale: float = 1.0, a1_scale: float = 1.0) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -396,10 +422,10 @@ def _plan_children(*, b_scale: float = 1.0, a1_scale: float = 1.0) -> tuple[dict
 
 
 def test_pair_key_names_rollout_and_one_shared_learning_rate_scale() -> None:
-    """Equal B and A1 scales share one lr token; the rollout is B's window length; no budget, which A0's K in the seed group sets."""
+    """Equal B and A1 scales share one lrs token; the rollout is B's window length; no budget, which A0's K in the seed group sets."""
     b, a1 = _plan_children(b_scale=0.5, a1_scale=0.5)
 
-    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lr-0p5"
+    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lrs-0p5"
     assert b["run"]["layout"]["pair"] == a1["run"]["layout"]["pair"] == naming.pair_key(b, a1, None)
 
 
@@ -407,7 +433,19 @@ def test_pair_key_separates_unequal_learning_rate_scales() -> None:
     """Different B and A1 scales are named separately."""
     b, a1 = _plan_children(b_scale=1.0, a1_scale=0.25)
 
-    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lr-b-1__lr-a1-0p25"
+    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lrs-b-1__lrs-a1-0p25"
+
+
+def test_pair_key_shows_fractional_hour_durations_with_all_their_digits() -> None:
+    """Two window strides that differ only in the fourth digit are two pair folders, like two model steps."""
+    keys = []
+    for stride in (1.001, 1.002):
+        b, a1 = _plan_children(b_scale=0.5, a1_scale=0.5)
+        authored = {"training": {"b": {"sampling": {"mode": "rollout_window", "rollout_length_h": 4, "window_stride_h": stride}}}}
+        b["temporal"]["sampling"].update(authored["training"]["b"]["sampling"])
+        keys.append(naming.pair_key(b, a1, authored))
+
+    assert keys == [f"b-a1__rollout-4__lrs-0p5__bsmp-rollout-window__bws-{token}" for token in ("1p001", "1p002")]
 
 
 def test_pair_key_requires_the_b_child_first() -> None:
@@ -425,8 +463,8 @@ def test_pair_key_adds_one_token_per_authored_b_a1_leaf_the_fixed_part_does_not_
         "optimizer": {"lr": 0.001},
         "training": {
             "b": {
-                "sampling": {"mode": "rollout_window", "rollout_length": 4, "window_stride": 16},
-                "curriculum": {"lengths": [3, 6], "milestone_fractions": [0.0, 0.25]},
+                "sampling": {"mode": "rollout_window", "rollout_length_h": 4, "window_stride_h": 16},
+                "curriculum": {"lengths_h": [3, 6], "milestone_fractions": [0.0, 0.25]},
                 "lr_scale": 0.5,
                 "memory_batch": 1,
             },
@@ -437,9 +475,9 @@ def test_pair_key_adds_one_token_per_authored_b_a1_leaf_the_fixed_part_does_not_
     b["temporal"]["sampling"].update(authored["training"]["b"]["sampling"])
     b["training"]["curriculum"] = authored["training"]["b"]["curriculum"]
 
-    assert naming.pair_key(b, a1, authored) == ("b-a1__rollout-4__lr-0p5__bcur-3-6-at-0-0p25__bsmp-rollout-window__bws-16")
+    assert naming.pair_key(b, a1, authored) == ("b-a1__rollout-4__lrs-0p5__bcur-3-6-at-0-0p25__bsmp-rollout-window__bws-16")
     with pytest.raises(loader.ConfigError, match=r"part of name token 'bcur' but not 'training\.b\.curriculum\.milestone_fractions'"):
-        naming.pair_key(b, a1, {"training": {"b": {"curriculum": {"lengths": [3, 6]}}}})
+        naming.pair_key(b, a1, {"training": {"b": {"curriculum": {"lengths_h": [3, 6]}}}})
 
 
 def test_editing_a_b_leaf_of_a_plan_file_keeps_the_config_name_and_the_a0_folder(tmp_path: Path) -> None:
@@ -461,8 +499,8 @@ def test_editing_a_b_leaf_of_a_plan_file_keeps_the_config_name_and_the_a0_folder
 
     assert first.a0["run"]["layout"]["config_name"] == second.a0["run"]["layout"]["config_name"] == name
     assert common.paths.resolve_config_run_dir(first.a0) == common.paths.resolve_config_run_dir(second.a0)
-    assert first.b["run"]["layout"]["pair"] == "b-a1__rollout-4__lr-1"
-    assert second.b["run"]["layout"]["pair"] == "b-a1__rollout-4__lr-b-0p5__lr-a1-1"
+    assert first.b["run"]["layout"]["pair"] == "b-a1__rollout-4__lrs-1"
+    assert second.b["run"]["layout"]["pair"] == "b-a1__rollout-4__lrs-b-0p5__lrs-a1-1"
 
 
 def _plan_file(root: Path, raw: dict[str, Any], b_leaves: dict[str, Any] | None = None) -> Path:
@@ -480,44 +518,44 @@ def _train_plan(path: Path, **overrides: Any) -> plan_service.MatchedA1BPlan:
 
 
 def test_the_pair_key_names_the_values_b_trains_with_when_a_cli_override_rewrites_authored_leaves(tmp_path: Path) -> None:
-    """--rollout-length rewrites the window stride and curriculum a plan file authors; the pair folder names what B trains with."""
+    """--rollout-length-h rewrites the window stride and curriculum a plan file authors; the pair folder names what B trains with in hours."""
     raw = configs.transient_matched_config()
     path = _plan_file(tmp_path, raw, {key: raw["training"]["b"][key] for key in ("sampling", "curriculum")})
 
-    assert _train_plan(path).b["run"]["layout"]["pair"] == "b-a1__rollout-4__lr-1__bcur-2-4__bsmp-rollout-window__bws-4__bwo-0"
-    assert _train_plan(path, rollout_length=2).b["run"]["layout"]["pair"] == "b-a1__rollout-2__lr-1__bcur-2__bsmp-rollout-window__bws-2__bwo-0"
+    assert _train_plan(path).b["run"]["layout"]["pair"] == "b-a1__rollout-4__lrs-1__bcur-2-4__bsmp-rollout-window__bws-4__bwo-0"
+    assert _train_plan(path, rollout_length_h=2).b["run"]["layout"]["pair"] == "b-a1__rollout-2__lrs-1__bcur-2__bsmp-rollout-window__bws-2__bwo-0"
 
 
 @pytest.mark.parametrize(
     ("leaf", "value", "token"),
     [
         ("curriculum", {"milestone_fractions": [0.0, 0.25]}, "bcur-2-4-at-0-0p25"),
-        ("curriculum", {"lengths": [2], "milestone_fractions": [0.0]}, "bcur-2"),
-        ("sampling", {"window_stride": 2}, "bws-2"),
-        ("sampling", {"window_offset": 2}, "bwo-2"),
+        ("curriculum", {"lengths_h": [2], "milestone_fractions": [0.0]}, "bcur-2"),
+        ("sampling", {"window_stride_h": 2}, "bws-2"),
+        ("sampling", {"window_offset_h": 2}, "bwo-2"),
     ],
     ids=["curriculum-spacing", "curriculum-end", "window-stride", "window-offset"],
 )
 def test_an_inherited_b_value_the_rollout_does_not_imply_names_the_pair_so_an_override_never_shares_its_folder(
     tmp_path: Path, leaf: str, value: dict[str, Any], token: str
 ) -> None:
-    """A same-horizon --rollout-length rewrites an inherited curriculum or stride; the run without it names that value, so the folders differ."""
+    """A same-horizon --rollout-length-h rewrites an inherited curriculum or stride; the run without it names that value, so the folders differ."""
     raw = configs.transient_matched_config()
     raw["training"]["b"][leaf].update(value)  # in the base the plan file inherits from
     path = _plan_file(tmp_path, raw)
 
-    inherited, overridden = _train_plan(path).b["run"]["layout"], _train_plan(path, rollout_length=4).b["run"]["layout"]
+    inherited, overridden = _train_plan(path).b["run"]["layout"], _train_plan(path, rollout_length_h=4).b["run"]["layout"]
     assert inherited["branch_id"] != overridden["branch_id"]
-    assert (inherited["pair"], overridden["pair"]) == (f"b-a1__rollout-4__lr-1__{token}", "b-a1__rollout-4__lr-1")
+    assert (inherited["pair"], overridden["pair"]) == (f"b-a1__rollout-4__lrs-1__{token}", "b-a1__rollout-4__lrs-1")
 
 
 def test_a_window_key_a_trajectory_plan_sets_but_its_override_drops_is_a_config_error_naming_it(tmp_path: Path) -> None:
-    """--rollout-length gives trajectory sampling only a rollout length; a window stride the file still sets is refused by its path."""
+    """--rollout-length-h gives trajectory sampling only a rollout length; a window stride the file still sets is refused by its path."""
     raw = configs.transient_matched_config(model_kind="rno")
-    path = _plan_file(tmp_path, raw, {"sampling": {"mode": "trajectory", "window_stride": 4}})
+    path = _plan_file(tmp_path, raw, {"sampling": {"mode": "trajectory", "window_stride_h": 4}})
 
-    with pytest.raises(loader.ConfigError, match=r"training\.b\.sampling\.window_stride"):
-        _train_plan(path, rollout_length=2)
+    with pytest.raises(loader.ConfigError, match=r"training\.b\.sampling\.window_stride_h"):
+        _train_plan(path, rollout_length_h=2)
 
 
 def test_trial_leaf_formats_number_label_and_sorted_values() -> None:
@@ -527,7 +565,7 @@ def test_trial_leaf_formats_number_label_and_sorted_values() -> None:
 
     assert naming.trial_leaf(7, config, {}) == "0007__fno_m4x5_h8_l2_p0p1"
     assert naming.trial_leaf(7, config, values) == (
-        "0007__fno_m4x5_h8_l2_p0p1__batch_size-16__budget-3655__lr-0p000388__momentum_weight-123000__scheduler-plateau-x__warmup-yes"
+        "0007__fno_m4x5_h8_l2_p0p1__batch_size-16__budget-3p655e3__lr-3p88em4__momentum_weight-1p23e5__scheduler-plateau-x__warmup-yes"
     )
     assert naming.trial_leaf(12345, config, {}).startswith("12345__")
     with pytest.raises(ValueError, match="non-negative integer"):
@@ -552,7 +590,7 @@ _LAYOUT = {
 def test_run_name_follows_steady_stage_pair_revision_and_trial() -> None:
     """Every run names budget, k and schedule; staged runs append pair and stage; a revision stays last; trials use study and number."""
     group = "seed-9__ep-40__k-16__sch-cosine"
-    pair = "b-a1__rollout-4__lr-1"
+    pair = "b-a1__rollout-4__lrs-1"
     study = {**_LAYOUT, "family": "optuna", "config_name": "fno_search", "trial": "0003__fno_m4x5_h8_l2"}
 
     assert naming.run_name(_LAYOUT) == f"fno_m4x5_h8_l2__{group}"

@@ -53,13 +53,13 @@ class CatalogEntry:
 # ----------------------------------------------------------------------------- synthetic data
 
 RUNS: Final = (
-    selectors.RunOption("fno_m128x160_h64_l3_p0p1__lr-0p000388", "fno", "fno-1"),
-    selectors.RunOption("fno_m64x80_h32_l4_p0p1__lr-0p000500", "fno", "fno-2"),
-    selectors.RunOption("uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-0p000532", "uno", "uno-1"),
-    selectors.RunOption("rno_m24x24_h16_l3_p0p1__lr-0p000388__a0rl-32", "rno", "rno-1"),
-    selectors.RunOption("pi-fno_m128x160_h64_l3_p0p1__fd__w-1-1000-100__lr-0p000388", "pi-fno", "pi-fno-1"),
-    selectors.RunOption("pi-uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__fd__lr-0p000532", "pi-uno", "pi-uno-1"),
-    selectors.RunOption("fno_m32x32_h16_l2_p0p1__lr-0p001", None, "broken-1", issue="physics block missing in the saved config"),
+    selectors.RunOption("fno_m128x160_h64_l3_p0p1__lr-3p9em4", "fno", "fno-1"),
+    selectors.RunOption("fno_m64x80_h32_l4_p0p1__lr-5em4", "fno", "fno-2"),
+    selectors.RunOption("uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-5p3em4", "uno", "uno-1"),
+    selectors.RunOption("rno_m24x24_h16_l3_p0p1__lr-3p9em4__a0rl-32", "rno", "rno-1"),
+    selectors.RunOption("pi-fno_m128x160_h64_l3_p0p1__fd__w-1-1000-100__lr-3p9em4", "pi-fno", "pi-fno-1"),
+    selectors.RunOption("pi-uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__fd__lr-5p3em4", "pi-uno", "pi-uno-1"),
+    selectors.RunOption("fno_m32x32_h16_l2_p0p1__lr-1em3", None, "broken-1", issue="physics block missing in the saved config"),
 )
 _ROLE_MATERIALS: Final = (("id", ("lentil", "chickpea", "field_pea")), ("parameter_ood", ("lentil", "chickpea")), ("material_ood", ("kidney_bean",)))
 _GROUP_LABELS: Final = {

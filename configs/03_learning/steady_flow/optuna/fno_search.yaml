@@ -1,5 +1,5 @@
 # Role: steady_flow Optuna study; its experiment section states only what differs from base.yaml and the FNO defaults. Edit: freely.
-# Supervised FNO search: 30 trials of half the 600-epoch budget on validation; copy the selected values into experiments/architecture_comparison/fno_m128x160_h64_l3_p0p1__lr-0p000388.yaml (renamed with the selected learning rate, `lr`) and the pi-fno_search study.
+# Supervised FNO search: 30 trials of half the 600-epoch budget on validation; copy the selected values into experiments/architecture_comparison/fno_m128x160_h64_l3_p0p1__lr-3p9em4.yaml (renamed with the selected learning rate, `lr`, which best_config.yaml rounds to two significant digits) and the pi-fno_search study.
 
 study:
   n_trials: 30  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
@@ -35,7 +35,7 @@ experiment:
       hidden_channels: 64  # Search base value: width of the hidden feature representation.
       n_layers: 3  # Search base value: number of Fourier layers.
   optimizer:
-    lr: 3.883614530748613e-4  # Search base value: initial learning rate.
+    lr: 3.9e-4  # Search base value: initial learning rate.
   tracking:
     wandb:
       workflow: optuna_trial  # Workflow label attached to tracking metadata.

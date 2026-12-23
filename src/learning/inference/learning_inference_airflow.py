@@ -7,12 +7,14 @@ Responsibilities:
   - Refuse cases whose coordinate grid or stationary conditioning differs from the run's Train Dataset
   - Predict each case's airflow on the full canonical grid with the run's model and Train scaling, refusing non-finite values
   - Return reference, prediction and error in u, v, p with the relative L2 per field of the shared case metric
+  - Time the predicting model call and, on request, warmed repetitions between device synchronizations
 
 Design principles:
   - Admission, case ID, grid identity, conditioning check, field transforms, scaling, metric and floors are their
     owners'; this module only wires them per case
-  - A batch is admitted and checked against the Train evidence once; the planner already requires one grid and one
-    stationary conditioning of every case of a selection, so the Train check of the batch covers each case
+  - A batch is admitted and checked against the Train evidence once, before any prediction; the planner already
+    requires one grid and one stationary conditioning of every case of a selection, so the Train check of the batch
+    covers each case, and a per-case prediction refusal leaves the other admitted cases predictable
   - Inference follows the steady artifact generator: the full canonical grid whatever the training stride, encoded
     inputs, a forward in evaluation mode, decoded states
   - Channels are selected by field name, never by position
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
@@ -79,6 +82,10 @@ class CaseAirflow:
         COMSOL fields, steady prediction and prediction minus reference, CPU float32 ``[3, Y, X]`` in physical units.
     relative_l2 : Mapping[str, float | None]
         Relative L2 per field, ``None`` where the reference lies below the field's floor.
+    cold_model_seconds : float
+        Wall seconds of the predicting model call between device synchronizations.
+    warmed_model_seconds : tuple[float, ...]
+        Wall seconds of each timed repeated model call, empty unless repetitions were requested.
 
     """
 
@@ -90,6 +97,17 @@ class CaseAirflow:
     prediction: torch.Tensor
     error: torch.Tensor
     relative_l2: Mapping[str, float | None]
+    cold_model_seconds: float
+    warmed_model_seconds: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedAirflowCase:
+    """One Generation case admitted for steady airflow: its raw case, Dataset builder case ID and exact Source identity."""
+
+    admitted: AdmittedRawCase
+    package_case_id: str
+    source_identity: Mapping[str, Any]
 
 
 def _admit_selection(task: str, references: Sequence[Mapping[str, str]], *, storage_root: Path | str | None) -> PreparedPackage:
@@ -128,20 +146,49 @@ def _require_train_evidence(steady: SteadyModelContext, case: PreparedPackage, *
         raise ValueError(msg)
 
 
-def _case_airflow(steady: SteadyModelContext, admitted: AdmittedRawCase, entry: Mapping[str, Any]) -> CaseAirflow:
-    """Predict one admitted case on its full canonical grid and compare it with its COMSOL airflow."""
+def _timed_forward(steady: SteadyModelContext, encoded_inputs: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """Run one model call between device synchronizations and return its output and wall seconds."""
+    if steady.device.type == "cuda":
+        torch.cuda.synchronize(steady.device)
+    started = perf_counter()
+    output = steady.model(encoded_inputs)
+    if steady.device.type == "cuda":
+        torch.cuda.synchronize(steady.device)
+    return output, perf_counter() - started
+
+
+def predict_admitted_airflow(steady: SteadyModelContext, case: AdmittedAirflowCase, *, warmup_passes: int = 0, repetitions: int = 0) -> CaseAirflow:
+    """
+    Predict one admitted case on its full canonical grid and compare it with its COMSOL airflow.
+
+    The first model call is the prediction and its cold time; ``warmup_passes`` untimed and ``repetitions`` timed
+    further calls of the same encoded input measure the warmed model-only time.
+
+    Raises
+    ------
+    ValueError
+        If the run predicts non-finite airflow for the case.
+
+    """
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in (warmup_passes, repetitions)):
+        msg = "Airflow timing requires non-negative integer warmup passes and repetitions."
+        raise ValueError(msg)
     steady_task = domain.tasks.registry.get_task(datasets.preprocessing.normalization.STEADY_TASK)
     _shape, inputs, outputs, _metadata, _source, _fingerprint = datasets.packages.generated_batch.interpret_admitted_source_case(
-        admitted, package_case_id=entry["package_case_id"], task=steady_task
+        case.admitted, package_case_id=case.package_case_id, task=steady_task
     )
     model_inputs = inputs[[steady_task.input_names.index(name) for name in steady.input_names]].unsqueeze(0).to(steady.device)
     steady.model.eval()
     with torch.no_grad():
         state_reference = steady.scaling.state_reference(model_inputs)
-        encoded = steady.model(steady.scaling.encode_inputs(model_inputs, reference=state_reference))
+        encoded_inputs = steady.scaling.encode_inputs(model_inputs, reference=state_reference)
+        encoded, cold_seconds = _timed_forward(steady, encoded_inputs)
+        for _ in range(warmup_passes):
+            _timed_forward(steady, encoded_inputs)
+        warmed = tuple(_timed_forward(steady, encoded_inputs)[1] for _ in range(repetitions))
         decoded = steady.scaling.decode_state(encoded, reference=state_reference)[0].cpu()
     if not bool(torch.isfinite(decoded).all()):
-        msg = f"Run {steady.run_name} predicts non-finite airflow for case {entry['package_case_id']}."
+        msg = f"Run {steady.run_name} predicts non-finite airflow for case {case.package_case_id}."
         raise ValueError(msg)
     prediction = decoded[[steady.output_names.index(name) for name in AIRFLOW_FIELDS]]
     reference = outputs[[steady_task.output_names.index(name) for name in AIRFLOW_FIELDS]]
@@ -152,13 +199,41 @@ def _case_airflow(steady: SteadyModelContext, admitted: AdmittedRawCase, entry: 
     }
     return CaseAirflow(
         run_name=steady.run_name,
-        package_case_id=str(entry["package_case_id"]),
-        source_identity=copy.deepcopy(entry["source"]),
+        package_case_id=case.package_case_id,
+        source_identity=copy.deepcopy(case.source_identity),
         fields=AIRFLOW_FIELDS,
         reference=reference,
         prediction=prediction,
         error=prediction - reference,
         relative_l2=relative_l2,
+        cold_model_seconds=cold_seconds,
+        warmed_model_seconds=warmed,
+    )
+
+
+def admit_cases_airflow(
+    steady: SteadyModelContext,
+    *,
+    task: str,
+    picks: Sequence[Mapping[str, str]],
+    storage_root: Path | str | None = None,
+) -> tuple[AdmittedAirflowCase, ...]:
+    """
+    Admit Generation cases for steady airflow as one exact selection checked against the run's Train evidence.
+
+    Every run-level incompatibility is refused here, before any prediction: a run without u, v, p outputs, a pick that
+    is not one successful case offering the steady view, cases whose grids or stationary conditioning differ from each
+    other or from the run's Train Dataset (``ValueError``), and a changed Train Dataset manifest (``RuntimeError``).
+    """
+    missing = [name for name in AIRFLOW_FIELDS if name not in steady.output_names]
+    if missing:
+        msg = f"Run {steady.run_name} predicts no airflow field {missing}; its outputs are {list(steady.output_names)}."
+        raise ValueError(msg)
+    prepared = _admit_selection(task, datasets.packages.select_exact_cases(task, picks, storage_root=storage_root), storage_root=storage_root)
+    _require_train_evidence(steady, prepared, storage_root=storage_root)
+    return tuple(
+        AdmittedAirflowCase(admitted=admitted, package_case_id=str(entry["package_case_id"]), source_identity=entry["source"])
+        for admitted, entry in zip(prepared.cases, prepared.source_case_identities, strict=True)
     )
 
 
@@ -172,8 +247,9 @@ def predict_cases_airflow(
     """
     Predict the steady airflow of Generation cases and compare each with the case's COMSOL airflow, in pick order.
 
-    All picks are admitted as one exact selection and checked against the run's Train evidence before the first
-    prediction; the forward pass and the non-finite refusal then run per case as the iterator advances.
+    All picks are admitted by :func:`admit_cases_airflow` before the first prediction; the forward pass and the
+    non-finite refusal then run per case as the iterator advances, so a refusal ends the iteration. A caller that
+    continues after a refused case predicts each admitted case with :func:`predict_admitted_airflow`.
 
     Parameters
     ----------
@@ -196,14 +272,14 @@ def predict_cases_airflow(
     ------
     ValueError
         If a pick is not one successful case offering the steady view, the cases' coordinate grids or stationary
-        conditioning differ from each other or from the run's Train Dataset, or the run predicts non-finite values for a case.
+        conditioning differ from each other or from the run's Train Dataset, the run predicts no u, v, p, or it
+        predicts non-finite values for a case.
     RuntimeError
         If the run's Train Dataset manifest changed since training.
 
     """
-    prepared = _admit_selection(task, datasets.packages.select_exact_cases(task, picks, storage_root=storage_root), storage_root=storage_root)
-    _require_train_evidence(steady, prepared, storage_root=storage_root)
-    return (_case_airflow(steady, admitted, entry) for admitted, entry in zip(prepared.cases, prepared.source_case_identities, strict=True))
+    admitted = admit_cases_airflow(steady, task=task, picks=picks, storage_root=storage_root)
+    return (predict_admitted_airflow(steady, case) for case in admitted)
 
 
 def predict_case_airflow(

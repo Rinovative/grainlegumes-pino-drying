@@ -2,10 +2,12 @@
 
 Responsibilities:
   - Build dropdowns, toggles, checkboxes, one-line choice groups, and action buttons sized from their full text
-  - Provide the shared control vocabularies (error mode, scale mode, kappa scale, scope, clock, display stride, channel, scale lock)
-  - Keep direct channel checkboxes whose rebinding retains valid choices and names removed ones
+  - Provide the shared control vocabularies (error mode, scale mode, value axis, kappa scale, scope, clock, display stride, channel,
+    scale lock)
+  - Keep direct channel checkboxes whose rebinding retains valid choices, names removed ones and closes the boxes it replaces
   - Show one wrapping status line, one failure display with a collapsed traceback, and guard busy actions
   - Measure, label-align, and round every element to whole grid columns
+  - Close a widget together with its layout and style, which are widgets registered of their own
 
 Design principles:
   - Widths come from generous text estimates rounded up to the column grid, never from fixed per-site numbers
@@ -259,6 +261,11 @@ def scale_mode_group() -> widgets.ToggleButtons:
     return choice_group(("Independent", "Shared (GT)"), description="Pred/GT scale")
 
 
+def value_axis_group() -> widgets.ToggleButtons:
+    """Return the value-axis choice of an error view, linear or log; its view preselects the position the plot's rule drew."""
+    return choice_group((("Linear", "linear"), ("Log", "log")), description="Value axis", value="linear")
+
+
 def kappa_scale_group() -> widgets.ToggleButtons:
     """Return the permeability scale choice."""
     return choice_group(("kappa", "log10(kappa)"), description="Kappa scale", value="log10(kappa)")
@@ -351,6 +358,10 @@ class ChannelChecks:
         """Call ``callback()`` after every change of the checked channels."""
         self._callbacks.append(callback)
 
+    def unobserve(self, callback: Callable[[], None]) -> None:
+        """Stop calling ``callback()``, which ``observe`` registered."""
+        self._callbacks.remove(callback)
+
     def rebind(
         self,
         options: Sequence[str],
@@ -384,7 +395,8 @@ class ChannelChecks:
         if not set(names) <= set(resolved):
             message = "Channel labels must be keyed by offered channels."
             raise ValueError(message)
-        for old in self.boxes.values():
+        replaced_boxes = tuple(self.boxes.values())
+        for old in replaced_boxes:
             old.unobserve(self._changed, names="value")
         self.boxes = {
             name: checkbox(
@@ -398,7 +410,11 @@ class ChannelChecks:
         children = (self._title, *self.boxes.values())
         self.widget.children = children
         total = sum(element_width(child) for child in children) + style.GAP_PX * (len(children) - 1)
+        replaced = self.widget.layout
         self.widget.layout = widgets.Layout(width=f"{total}px", flex="0 0 auto")
+        replaced.close()
+        for old in replaced_boxes:  # replaced for good and no longer shown: closed, so the widget registry keeps none of them
+            close_widget(old)
 
     def _changed(self, _change: object = None) -> None:
         """Notify observers once per user change."""
@@ -551,3 +567,10 @@ class BusyGuard:
 def set_visible(widget: widgets.DOMWidget, visible: bool) -> None:
     """Show or hide an element; a hidden element takes no space (rule 7)."""
     widget.layout.display = None if visible else "none"
+
+
+def close_widget(widget: widgets.Widget) -> None:
+    """Close ``widget`` with its layout and style: each is a widget of its own that the registry keeps, with all it reaches, until closed."""
+    for part in (widget, getattr(widget, "layout", None), getattr(widget, "style", None)):
+        if isinstance(part, widgets.Widget):
+            part.close()

@@ -2,8 +2,9 @@
 
 Responsibilities:
   - Normalize explicit current run paths and optional presentation labels; runs labelled alike are told apart by their
-    first separating run name, directory leaf or path
-  - Load the selected roles read-only; a missing or incompatible role is refused with its exact artifact command
+    first separating run name, directory leaf, path or evaluated step
+  - Load the selected roles read-only at each selection's evaluated step and refuse an artifact that records another step or
+    step mode; a missing or incompatible role is refused with its exact artifact command
   - Admit each requested role on its own and report every refused role with its reason
   - Compose session-owned role contexts for single-run or comparison panels
   - Admit a matched B or A1 without an eligible checkpoint into the A0/A1/B comparison from its finished run
@@ -16,7 +17,12 @@ Design principles:
   - A role the selected runs cannot share is refused alone: the other roles load and the session holds only admitted roles
   - Scientific run identity and mutable storage identity remain visibly separate
   - Presentation labels never participate in artifact or numerical identity
-  - Failed preparation closes any session created before the failure
+  - Every artifact and frame is keyed by its run, evaluated step and role, so one run selected at two steps loads both
+  - Failed preparation, an interrupt included, disposes an assembled panel before it closes the session created before the
+    failure, and closes the sequence indexes of every loaded transient role no session took over; a refused role's index is
+    closed at once
+  - A closed workflow releases its cached matched-compute table and refuses to build it again
+  - Steady contexts hold the session's typed tables; a transient session receives each role's table beside its sequence source
 
 This module does NOT:
   - Admit runs, reconstruct models, generate or rebuild payloads, or publish artifacts; held-out roles are evaluated
@@ -28,9 +34,8 @@ This module does NOT:
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -46,19 +51,21 @@ from src.learning.transient import learning_transient_handoff as transient_hando
 if TYPE_CHECKING:
     import ipywidgets as widgets
 
+    from src.analysis.artifacts.analysis_artifact_plan import EvaluationStep
     from src.analysis.artifacts.analysis_artifact_service import PreparedRunArtifacts
     from src.analysis.evaluation.evaluation_artifact_loader import LoadedEvaluationArtifact, LoadedRunArtifacts
     from src.analysis.evaluation.evaluation_panel import EvaluationContext
     from src.analysis.evaluation.evaluation_run_discovery import StageHistory
     from src.analysis.evaluation.evaluation_selection import EvaluationProtocol, EvaluationSelectionState
     from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import MatchedPerformanceTable, SteadyTable, TransientEvaluationInput
     from src.analysis.evaluation.evaluation_transient_comparison import LineageComparison
     from src.analysis.evaluation.evaluation_transient_session import TransientEvaluationSession
     from src.analysis.presentation.analysis_compute import AnalysisComputePreference
     from src.analysis.ui.analysis_ui_notebook import WidthScope
 
-ArtifactSelectionRole = Literal["id", "material_ood", "parameter_ood"]
-_SELECTION_ROLES: tuple[ArtifactSelectionRole, ...] = ("id", "material_ood", "parameter_ood")
+ArtifactSelectionRole = Literal["id", "material_ood", "parameter_ood", "validation"]
+_SELECTION_ROLES: tuple[ArtifactSelectionRole, ...] = ("id", "material_ood", "parameter_ood", "validation")
 _TRAINING_COMPARISON_ARM_COUNT = 3
 _MINIMUM_COMPARISON_RUNS = 2
 
@@ -74,12 +81,18 @@ class EvaluationRunSelection:
         Exact current direct-run or Optuna-trial directory.
     label : str | None, optional
         Presentation-only label. The storage alias is used when omitted.
+    artifact_roots : Mapping | None, optional
+        Explicit scoped transient roots by role.
+    evaluation_step : EvaluationStep | None, optional
+        Evaluated model step and step mode of a transient run, as discovery lists it; every loaded artifact must record
+        exactly this step. None reads a transient run's only trained step and is refused for a run trained on several.
 
     """
 
     run_dir: Path | str
     label: str | None = None
     artifact_roots: Mapping[ArtifactSelectionRole, Path | str] | None = None
+    evaluation_step: EvaluationStep | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +106,7 @@ class EvaluationContextSpec:
         Stable panel-local context key.
     label : str
         User-facing dataset context label.
-    artifact_role : {"id", "material_ood", "parameter_ood"}
+    artifact_role : {"id", "material_ood", "parameter_ood", "validation"}
         Selected run artifact role supplying each model frame.
 
     """
@@ -101,6 +114,33 @@ class EvaluationContextSpec:
     key: str
     label: str
     artifact_role: ArtifactSelectionRole
+
+
+@dataclass(eq=False, slots=True)
+class _MatchedPerformanceLoader:
+    """Build the matched-compute table of a transient comparison once, when first requested, without opening sequence payloads."""
+
+    session: TransientEvaluationSession
+    loaded_runs: Sequence[LoadedRunArtifacts]
+    display_labels: Sequence[str]
+    lineage: LineageComparison
+    table: MatchedPerformanceTable | None = None
+    closed: bool = False
+
+    def __call__(self) -> MatchedPerformanceTable | None:
+        """Return the table, built from the session's ID summaries on the first request; a closed loader refuses."""
+        if self.closed:
+            msg = "The matched-compute performance of a closed Evaluation workflow is released; prepare the workflow again."
+            raise RuntimeError(msg)
+        if self.table is None:
+            self.table = _transient_performance_frame(
+                self.session, loaded_runs=self.loaded_runs, display_labels=self.display_labels, lineage=self.lineage
+            )
+        return self.table
+
+    def close(self) -> None:
+        """Drop the cached table and refuse every later request."""
+        self.table, self.closed = None, True
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,17 +157,19 @@ class PreparedEvaluationWorkflow:
     transient_lineage: LineageComparison | None = None
     matched_stage_unavailable_reason: str | None = None
     refused_roles: Mapping[str, str] = MappingProxyType({})
-    _transient_performance_loader: Callable[[], pd.DataFrame | None] | None = None
+    _transient_performance_loader: _MatchedPerformanceLoader | None = None
 
     @property
-    def transient_performance(self) -> pd.DataFrame | None:
-        """Load and cache matched-compute performance only when explicitly requested."""
+    def transient_performance(self) -> MatchedPerformanceTable | None:
+        """Load and cache matched-compute performance only when explicitly requested; a closed workflow refuses."""
         if self._transient_performance_loader is None:
             return None
         return self._transient_performance_loader()
 
     def close(self) -> None:
-        """Release all session-owned case and numerical state."""
+        """Release the cached matched-compute table and all session-owned case and numerical state."""
+        if self._transient_performance_loader is not None:
+            self._transient_performance_loader.close()
         self.session.close()
 
 
@@ -208,6 +250,19 @@ def _selected_artifact(
     return artifact
 
 
+def _require_evaluated_step(loaded: LoadedRunArtifacts, step: EvaluationStep | None) -> None:
+    """Refuse a loaded role artifact whose provenance records another evaluated step or step mode than the selection names."""
+    for role in () if step is None else _SELECTION_ROLES:
+        if (artifact := loaded.artifact(role)) is None:
+            continue
+        provenance = _required_mapping(artifact.table.metadata.artifact_provenance, label="artifact provenance")
+        evaluation = _required_mapping(provenance.get("evaluation"), label="artifact Evaluation")
+        recorded = _required_mapping(evaluation.get("evaluated_step"), label="artifact evaluated step")
+        if analysis.artifacts.plan.EvaluationStep(**recorded) != step:
+            msg = f"The {role!r} artifact of {loaded.run_dir} records evaluated step {dict(recorded)}, not the selected {step}."
+            raise ValueError(msg)
+
+
 def _display_label(
     selection: EvaluationRunSelection,
     loaded: LoadedRunArtifacts,
@@ -247,8 +302,16 @@ def _required_nonnegative_int(value: Any, *, label: str) -> int:
 
 def _lineage_of(loaded: LoadedRunArtifacts) -> Mapping[str, Any]:
     """Return one run's persisted transient lineage from its ID artifact."""
-    provenance = _required_mapping(_selected_artifact(loaded, "id").frame.attrs.get("artifact_provenance"), label="transient artifact provenance")
+    provenance = _required_mapping(_selected_artifact(loaded, "id").table.metadata.artifact_provenance, label="transient artifact provenance")
     return _required_mapping(provenance.get("lineage"), label="transient lineage")
+
+
+def _transient_input(artifact: LoadedEvaluationArtifact) -> TransientEvaluationInput:
+    """Return the transient envelope (table and sequence source) of one admitted transient role."""
+    if not isinstance(artifact.data, analysis.evaluation.tables.TransientEvaluationInput):
+        msg = "Transient comparison requires an admitted transient artifact."
+        raise TypeError(msg)
+    return artifact.data
 
 
 def _matched_receipt(loaded: LoadedRunArtifacts) -> dict[str, Any] | None:
@@ -260,8 +323,8 @@ def _matched_receipt(loaded: LoadedRunArtifacts) -> dict[str, Any] | None:
 
 def _transient_arm_evidence(loaded: LoadedRunArtifacts) -> Any:
     """Extract one strict training-arm comparison record from admitted ID evidence."""
-    artifact = _selected_artifact(loaded, "id")
-    provenance = _required_mapping(artifact.frame.attrs.get("artifact_provenance"), label="transient artifact provenance")
+    envelope = _transient_input(_selected_artifact(loaded, "id"))
+    provenance = _required_mapping(envelope.table.metadata.artifact_provenance, label="transient artifact provenance")
     lineage = _required_mapping(provenance.get("lineage"), label="transient lineage")
     stage = _required_mapping(lineage.get("stage_identity"), label="transient stage identity")
     arm_id = _required_text(stage.get("comparison_arm"), label="transient comparison arm")
@@ -269,18 +332,11 @@ def _transient_arm_evidence(loaded: LoadedRunArtifacts) -> Any:
     if arm is None:
         msg = f"Unsupported transient comparison arm {arm_id!r}."
         raise ValueError(msg)
-    records = artifact.frame.attrs.get("transient_sequence_records")
-    index = artifact.frame.attrs.get("transient_sequence_index")
-    if isinstance(records, tuple) and records:
-        identity_evidence = records[0].identity
-    elif (
-        isinstance(
-            index,
-            analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex,
-        )
-        and index.summaries
-    ):
-        identity_evidence = index.summaries[0].identity
+    source = envelope.source
+    if isinstance(source, tuple) and source:
+        identity_evidence = source[0].identity
+    elif isinstance(source, analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex) and source.summaries:
+        identity_evidence = source.summaries[0].identity
     else:
         msg = "Transient comparison requires admitted sequence evidence."
         raise TypeError(msg)
@@ -371,9 +427,9 @@ def _transient_arm_evidence(loaded: LoadedRunArtifacts) -> Any:
             }
         ),
         split_id=common.serialization.canonical_json_sha256(
-            _required_mapping(artifact.frame.attrs.get("transient_physical_split"), label="transient physical split")
+            _required_mapping(envelope.table.metadata.physical_split, label="transient physical split")
         ),
-        input_profile_id=_required_text(identity.get("input_profile"), label="transient input profile"),
+        model_inputs_id=common.serialization.canonical_json_sha256(_required_mapping(identity.get("model_inputs"), label="transient model inputs")),
         scaling_id=_required_text(scaling.get("semantic_digest"), label="transient scaling digest"),
         boundary_representation_id=_required_text(
             identity.get("boundary_representation"),
@@ -407,7 +463,7 @@ def _own_handoff_sha256(run_dir: Path) -> str | None:
 
 def _role_membership(artifact: LoadedEvaluationArtifact) -> Any:
     """Extract the exact source Datasets and case membership both tasks persist in one admitted artifact's provenance."""
-    provenance = _required_mapping(artifact.frame.attrs.get("artifact_provenance"), label="artifact provenance")
+    provenance = _required_mapping(artifact.table.metadata.artifact_provenance, label="artifact provenance")
     dataset = _required_mapping(provenance.get("dataset"), label="artifact Dataset provenance")
     return analysis.evaluation.transient_comparison.SharedRoleMembership(
         dataset_name=_required_text(dataset.get("name"), label="artifact Dataset name"),
@@ -528,8 +584,8 @@ def _transient_performance_frame(
     loaded_runs: Sequence[LoadedRunArtifacts],
     display_labels: Sequence[str],
     lineage: LineageComparison | None,
-) -> pd.DataFrame | None:
-    """Attach factual arm and compute evidence to every transient ID summary row."""
+) -> MatchedPerformanceTable | None:
+    """Attach factual arm and compute evidence to every transient ID summary row, the lineage's comparisons in its record."""
     if lineage is None:
         return None
     summaries = session.dataset_dataframe()
@@ -552,33 +608,10 @@ def _transient_performance_frame(
         selected["checkpoint_role"] = "stage_a_handoff" if evidence.arm == "A0" else "best_within_budget"
         selected["checkpoint_identity"] = evidence.best_within_budget_checkpoint_id
         frames.append(selected)
-    result = pd.concat(frames, ignore_index=True)
-    result.attrs["primary_comparison"] = lineage.primary_comparison
-    result.attrs["separate_comparison"] = lineage.separate_comparison
-    return result
-
-
-def _lazy_transient_performance(
-    session: TransientEvaluationSession,
-    *,
-    loaded_runs: Sequence[LoadedRunArtifacts],
-    display_labels: Sequence[str],
-    lineage: LineageComparison | None,
-) -> Callable[[], pd.DataFrame | None] | None:
-    """Return one cached explicit loader without opening sequence payloads."""
-    if lineage is None:
-        return None
-
-    @cache
-    def load() -> pd.DataFrame | None:
-        return _transient_performance_frame(
-            session,
-            loaded_runs=loaded_runs,
-            display_labels=display_labels,
-            lineage=lineage,
-        )
-
-    return load
+    metadata = analysis.evaluation.tables.MatchedPerformanceMetadata(
+        primary_comparison=lineage.primary_comparison, separate_comparison=lineage.separate_comparison
+    )
+    return analysis.presentation.tables.AnalysisTable(pd.concat(frames, ignore_index=True), metadata)
 
 
 def _lazy_transient_histories(
@@ -656,12 +689,12 @@ def _transient_selection_case_ids(
 
 
 def _steady_selection_case_ids(
-    artifacts: Mapping[tuple[Path, ArtifactSelectionRole], LoadedEvaluationArtifact],
+    artifacts: Mapping[tuple[Path, EvaluationStep | None, ArtifactSelectionRole], LoadedEvaluationArtifact],
 ) -> tuple[str, ...]:
     """Return each role's cases shared by every run, role after role, each case once."""
     selected: dict[int, None] = {}
-    for role in dict.fromkeys(role for _run_dir, role in artifacts):
-        frames = [artifact.frame for (_run_dir, artifact_role), artifact in artifacts.items() if artifact_role == role]
+    for role in dict.fromkeys(key[-1] for key in artifacts):
+        frames = [artifact.table.rows for key, artifact in artifacts.items() if key[-1] == role]
         shared = set.intersection(*({int(value) for value in frame["case_index"]} for frame in frames))
         selected.update(dict.fromkeys(sorted(shared)))
     return _require_shared_case_ids(tuple(str(case_id) for case_id in selected))
@@ -669,10 +702,10 @@ def _steady_selection_case_ids(
 
 def _bind_steady_capabilities(
     selection_state: EvaluationSelectionState,
-    artifacts: Mapping[tuple[Path, ArtifactSelectionRole], LoadedEvaluationArtifact],
+    artifacts: Mapping[tuple[Path, EvaluationStep | None, ArtifactSelectionRole], LoadedEvaluationArtifact],
 ) -> None:
     """Bind exact steady channels and the role-wise shared case membership once."""
-    display_fields = analysis.evaluation.presentation.shared_display_fields(tuple(artifact.frame for artifact in artifacts.values()))
+    display_fields = analysis.evaluation.presentation.shared_display_fields(tuple(_steady_table(artifact) for artifact in artifacts.values()))
     selection_state.bind_capabilities(
         analysis.evaluation.selection.EvaluationViewCapabilities(
             task="steady_flow",
@@ -702,7 +735,7 @@ def _admit_roles(
         try:
             _validate_shared_membership(loaded_runs, roles=(role,))
             if task == "steady_flow":
-                _steady_selection_case_ids({(loaded.run_dir, role): _selected_artifact(loaded, role) for loaded in loaded_runs})
+                _steady_selection_case_ids({(loaded.run_dir, None, role): _selected_artifact(loaded, role) for loaded in loaded_runs})
         except ValueError as error:
             refused[role] = str(error)
         else:
@@ -741,15 +774,70 @@ def prepare_evaluation_workflow(
         msg = "An Evaluation workflow needs at least one selected run with artifacts."
         raise ValueError(msg)
     requested_roles = None if artifact_roles is None else tuple(artifact_roles)
-    prepared_runs = tuple(
-        analysis.artifacts.service.load_prepared_run_artifacts(
-            path,
-            artifact_roles=requested_roles,
-            artifact_root_overrides=selection.artifact_roots,
+    loading: list[PreparedRunArtifacts] = []
+    try:
+        for selection, path in normalized_selections:
+            loading.append(
+                analysis.artifacts.service.load_prepared_run_artifacts(
+                    path,
+                    artifact_roles=requested_roles,
+                    artifact_root_overrides=selection.artifact_roots,
+                    time_step_h=None if selection.evaluation_step is None else selection.evaluation_step.time_step_h,
+                )
+            )
+        return _prepare_loaded_workflow(
+            tuple(loading),
+            normalized_selections,
+            context_specs,
+            requested_roles=requested_roles,
+            unavailable_runs=unavailable_runs,
+            evaluation_compute_device=evaluation_compute_device,
+            sections=sections,
+            selection_state=selection_state,
+            widths=widths,
+            refused_roles=refused_roles,
         )
-        for selection, path in normalized_selections
-    )
+    except BaseException:  # an interrupt too
+        # Until a session takes them over, the admitted sequence indexes of every loaded role belong to this call.
+        _close_roles(prepared.loaded_run for prepared in loading)
+        raise
+
+
+def _close_roles(loaded_runs: Iterable[LoadedRunArtifacts], roles: Sequence[ArtifactSelectionRole] = _SELECTION_ROLES) -> None:
+    """Close the transient sequence indexes of the given roles of loaded runs that no session holds; a steady role holds none."""
+    for loaded in loaded_runs:
+        for role in roles:
+            if (artifact := loaded.artifact(role)) is not None:
+                artifact.close()
+
+
+def _steady_table(artifact: LoadedEvaluationArtifact) -> SteadyTable:
+    """Return the steady table of one admitted steady role."""
+    if isinstance(artifact.data, analysis.evaluation.tables.TransientEvaluationInput):
+        msg = "A steady Evaluation context requires an admitted steady artifact."
+        raise TypeError(msg)
+    return artifact.data
+
+
+def _prepare_loaded_workflow(
+    prepared_runs: tuple[PreparedRunArtifacts, ...],
+    normalized_selections: Sequence[tuple[EvaluationRunSelection, Path]],
+    context_specs: Sequence[EvaluationContextSpec],
+    *,
+    requested_roles: tuple[ArtifactSelectionRole, ...] | None,
+    unavailable_runs: tuple[Path, ...],
+    evaluation_compute_device: str | AnalysisComputePreference,
+    sections: Sequence[str] | str,
+    selection_state: EvaluationSelectionState | None,
+    widths: WidthScope | None,
+    refused_roles: Mapping[str, str] | None,
+) -> PreparedEvaluationWorkflow:
+    """Admit the roles of the loaded runs and hand them to one task session and its panel; the caller closes them on failure."""
     loaded_runs = tuple(prepared.loaded_run for prepared in prepared_runs)
+    for (selection, _path), loaded in zip(normalized_selections, loaded_runs, strict=True):
+        _require_evaluated_step(loaded, selection.evaluation_step)
+    # One run evaluated at two steps is two selections: each artifact and frame is keyed by its run, its step and its role.
+    run_keys = tuple((loaded.run_dir, item[0].evaluation_step) for item, loaded in zip(normalized_selections, loaded_runs, strict=True))
     tasks = {loaded.task for loaded in loaded_runs}
     if len(tasks) != 1:
         msg = "One Evaluation workflow cannot mix task identities."
@@ -767,6 +855,7 @@ def prepare_evaluation_workflow(
         msg = f"Selected Evaluation roles contradict task {task!r}."
         raise ValueError(msg)
     roles, own_refusals = _admit_roles(selected_roles, loaded_runs, task=task)
+    _close_roles(loaded_runs, [role for role in _SELECTION_ROLES if role not in roles])  # no session holds a refused role
     refused = {**(refused_roles or {}), **own_refusals}
     if not roles:
         msg = "No requested Evaluation artifact role is available across every selected run."
@@ -778,44 +867,49 @@ def prepare_evaluation_workflow(
     # Runs shown alike (one label, or one directory leaf) keep their own frames: the first separating run fact tells them apart.
     display_labels = analysis.presentation.display_labels.unique_display_labels(
         tuple(_display_label(selection, loaded) for (selection, _path), loaded in zip(normalized_selections, loaded_runs, strict=True)),
-        tuple((loaded.scientific_run_name, loaded.storage_alias, str(loaded.run_dir)) for loaded in loaded_runs),
+        tuple(
+            (loaded.scientific_run_name, loaded.storage_alias, str(loaded.run_dir), "" if step is None else step.folder_name)
+            for loaded, (_run_dir, step) in zip(loaded_runs, run_keys, strict=True)
+        ),
     )
     if len(display_labels) != len(set(display_labels)):
         msg = "Evaluation presentation labels must be unique."
         raise ValueError(msg)
     # A run selected by its path alone is labelled by its storage alias, which steady titles never name.
     unnamed_models = {label for (selection, _path), label in zip(normalized_selections, display_labels, strict=True) if selection.label is None}
-    artifacts: dict[tuple[Path, ArtifactSelectionRole], LoadedEvaluationArtifact] = {
-        (loaded.run_dir, role): _selected_artifact(loaded, role) for loaded in loaded_runs for role in roles
+    artifacts: dict[tuple[Path, EvaluationStep | None, ArtifactSelectionRole], LoadedEvaluationArtifact] = {
+        (*key, role): _selected_artifact(loaded, role) for key, loaded in zip(run_keys, loaded_runs, strict=True) for role in roles
     }
-    contexts = tuple(
-        analysis.evaluation.panel.EvaluationContext(
-            key=spec.key,
-            label=spec.label,
-            datasets={
-                display_label: artifacts[(loaded.run_dir, spec.artifact_role)].frame
-                for display_label, loaded in zip(display_labels, loaded_runs, strict=True)
-            },
+    # Steady contexts name the session's tables; a transient panel reads its frames from its session alone.
+    contexts = (
+        ()
+        if task == "transient_drying"
+        else tuple(
+            analysis.evaluation.panel.EvaluationContext(
+                key=spec.key,
+                label=spec.label,
+                datasets={label: _steady_table(artifacts[(*key, spec.artifact_role)]) for label, key in zip(display_labels, run_keys, strict=True)},
+            )
+            for spec in specs
         )
-        for spec in specs
     )
 
-    transient_performance_loader: Callable[[], pd.DataFrame | None] | None = None
+    transient_performance_loader: _MatchedPerformanceLoader | None = None
     lineage: LineageComparison | None = None
     matched_stage_unavailable_reason: str | None = None
+    panel: widgets.Widget | None = None
     session: EvaluationSession | TransientEvaluationSession
     if task == "transient_drying":
         session = analysis.evaluation.transient_session.TransientEvaluationSession(
             {
-                _frame_name(display_label, role): artifacts[(loaded.run_dir, role)].frame
-                for display_label, loaded in zip(display_labels, loaded_runs, strict=True)
+                _frame_name(display_label, role): _transient_input(artifacts[(*key, role)])
+                for display_label, key in zip(display_labels, run_keys, strict=True)
                 for role in roles
             }
         )
     else:
-        session = analysis.evaluation.session.EvaluationSession(
-            {f"{loaded.run_dir}:{role}": artifacts[(loaded.run_dir, role)].frame for loaded in loaded_runs for role in roles}
-        )
+        frames = {f"{run_dir}:{role}": _steady_table(artifact) for (run_dir, _step, role), artifact in artifacts.items()}
+        session = analysis.evaluation.session.EvaluationSession(frames)
     try:
         if task == "transient_drying":
             transient_session = cast("TransientEvaluationSession", session)
@@ -825,12 +919,8 @@ def prepare_evaluation_workflow(
                 if "id" in roles
                 else (None, "the controlled stage evidence is read from the ID role, which is not admitted for the selected runs")
             )
-            transient_performance_loader = _lazy_transient_performance(
-                transient_session,
-                loaded_runs=loaded_runs,
-                display_labels=display_labels,
-                lineage=lineage,
-            )
+            if lineage is not None:
+                transient_performance_loader = _MatchedPerformanceLoader(transient_session, loaded_runs, display_labels, lineage)
             if selection_state is not None:
                 ordered_cases = _transient_selection_case_ids(
                     transient_session,
@@ -838,24 +928,19 @@ def prepare_evaluation_workflow(
                     roles=roles,
                     single_model=len(loaded_runs) == 1,
                 )
-                indexes = tuple(artifact.frame.attrs.get("transient_sequence_index") for artifact in artifacts.values())
+                inputs = tuple(_transient_input(artifact) for artifact in artifacts.values())
                 summaries = tuple(
                     summary
-                    for index in indexes
-                    if isinstance(
-                        index,
-                        analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex,
-                    )
-                    for summary in index.summaries
+                    for envelope in inputs
+                    if isinstance(envelope.source, analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex)
+                    for summary in envelope.source.summaries
                 )
                 protocols = cast(
                     "tuple[EvaluationProtocol, ...]",
                     tuple(dict.fromkeys(summary.mode for summary in summaries)),
                 )
                 horizons = tuple(dict.fromkeys(summary.requested_horizon for summary in summaries))
-                channel_resolution = analysis.evaluation.presentation.transient_channel_resolution(
-                    tuple(artifact.frame for artifact in artifacts.values())
-                )
+                channel_resolution = analysis.evaluation.presentation.transient_channel_resolution(tuple(envelope.table for envelope in inputs))
                 selection_state.bind_capabilities(
                     analysis.evaluation.selection.EvaluationViewCapabilities(
                         task="transient_drying",
@@ -911,8 +996,8 @@ def prepare_evaluation_workflow(
             _report_row(prepared, artifact_roles=roles, display_label=display_label)
             for prepared, display_label in zip(prepared_runs, display_labels, strict=True)
         )
-    except Exception:
-        session.close()
+    except BaseException:  # an interrupt too: the caller then closes the roles
+        _dispose(panel, session.close)
         raise
     return PreparedEvaluationWorkflow(
         prepared_runs=prepared_runs,
@@ -952,30 +1037,43 @@ def _validated_expected_task(expected_task: str) -> str:
 
 
 def _default_context_specs() -> tuple[EvaluationContextSpec, ...]:
-    """Return the ID and the optional material-OOD and parameter-OOD notebook contexts."""
+    """Return the ID, the optional material-OOD and parameter-OOD and the validation notebook contexts."""
     return (
         EvaluationContextSpec("id", "ID", "id"),
         EvaluationContextSpec("material_ood", "Material OOD", "material_ood"),
         EvaluationContextSpec("parameter_ood", "Parameter OOD", "parameter_ood"),
+        EvaluationContextSpec("validation", "Validation", "validation"),
     )
 
 
 def _with_expected_task(workflow: PreparedEvaluationWorkflow, *, expected_task: str) -> PreparedEvaluationWorkflow:
-    """Bind one notebook workspace to its expected saved task and close on mismatch."""
+    """Bind one notebook workspace to its expected saved task; on a mismatch or any failure, dispose its panel and close it."""
     if workflow.task != expected_task:
-        workflow.close()
+        _dispose(workflow.panel, workflow.close)
         msg = f"Evaluation workspace expected task {expected_task!r}, got {workflow.task!r}."
         raise ValueError(msg)
-    return replace(
-        workflow,
-        summary_text=_workflow_summary(workflow),
-    )
+    try:
+        summary_text = _workflow_summary(workflow)
+    except BaseException:
+        _dispose(workflow.panel, workflow.close)
+        raise
+    return replace(workflow, summary_text=summary_text)
+
+
+def _dispose(panel: widgets.Widget | None, close: Callable[[], None]) -> None:
+    """Close an assembled panel, whose views and callbacks read the session, then the session (``close``) whatever happens."""
+    try:
+        if panel is not None:
+            analysis.evaluation.panel.close_panel(panel)
+    finally:
+        close()
 
 
 def prepare_single_model_evaluation_workspace(
     run_dir: Path | str,
     *,
     label: str | None = None,
+    evaluation_step: EvaluationStep | None = None,
     expected_task: str = "transient_drying",
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
     artifact_roots: Mapping[ArtifactSelectionRole, Path | str] | None = None,
@@ -984,7 +1082,7 @@ def prepare_single_model_evaluation_workspace(
     selection_state: EvaluationSelectionState | None = None,
     widths: WidthScope | None = None,
 ) -> PreparedEvaluationWorkflow:
-    """Prepare one notebook-facing Evaluation workspace with task-owned contexts."""
+    """Prepare one notebook-facing Evaluation workspace with task-owned contexts at the run's evaluated step (``EvaluationRunSelection``)."""
     task = _validated_expected_task(expected_task)
     workflow = prepare_evaluation_workflow(
         (
@@ -992,6 +1090,7 @@ def prepare_single_model_evaluation_workspace(
                 run_dir=run_dir,
                 label=label,
                 artifact_roots=artifact_roots,
+                evaluation_step=evaluation_step,
             ),
         ),
         _default_context_specs(),
@@ -1008,6 +1107,7 @@ def prepare_model_comparison_evaluation_workspace(
     run_dirs: Sequence[Path | str],
     *,
     labels: Sequence[str | None] | None = None,
+    evaluation_steps: Sequence[EvaluationStep | None] | None = None,
     expected_task: str = "transient_drying",
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
     evaluation_compute_device: str | AnalysisComputePreference = "auto",
@@ -1016,7 +1116,11 @@ def prepare_model_comparison_evaluation_workspace(
     widths: WidthScope | None = None,
     refused_roles: Mapping[str, str] | None = None,
 ) -> PreparedEvaluationWorkflow:
-    """Prepare an ordered multi-run notebook workspace with task-owned contexts; see ``prepare_evaluation_workflow`` for the roles."""
+    """
+    Prepare an ordered multi-run notebook workspace with task-owned contexts; see ``prepare_evaluation_workflow`` for the roles.
+
+    ``evaluation_steps`` gives each run's evaluated step in order (``EvaluationRunSelection``); one run may appear at several.
+    """
     task = _validated_expected_task(expected_task)
     if isinstance(run_dirs, (str, bytes)) or not isinstance(run_dirs, Sequence) or len(run_dirs) < _MINIMUM_COMPARISON_RUNS:
         msg = "Model-comparison Evaluation workspace requires at least two ordered run paths."
@@ -1025,10 +1129,14 @@ def prepare_model_comparison_evaluation_workspace(
         msg = "Model-comparison labels must be an ordered sequence or None."
         raise TypeError(msg)
     resolved_labels = (None,) * len(run_dirs) if labels is None else tuple(labels)
-    if len(resolved_labels) != len(run_dirs):
-        msg = "Model-comparison labels must match the ordered run-path count."
+    steps = (None,) * len(run_dirs) if evaluation_steps is None else tuple(evaluation_steps)
+    if len(resolved_labels) != len(run_dirs) or len(steps) != len(run_dirs):
+        msg = "Model-comparison labels and evaluated steps must match the ordered run-path count."
         raise ValueError(msg)
-    selections = tuple(EvaluationRunSelection(run_dir=run_dir, label=label) for run_dir, label in zip(run_dirs, resolved_labels, strict=True))
+    selections = tuple(
+        EvaluationRunSelection(run_dir=run_dir, label=label, evaluation_step=step)
+        for run_dir, label, step in zip(run_dirs, resolved_labels, steps, strict=True)
+    )
     workflow = prepare_evaluation_workflow(
         selections,
         _default_context_specs(),

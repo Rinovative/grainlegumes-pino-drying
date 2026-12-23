@@ -1,15 +1,20 @@
 """Tensorize admitted physical transient batches into task-owned model inputs.
 
 Responsibilities:
-  - Validate and normalize one-step and rollout batch shapes
-  - Assemble exact profile channels and optional normalized time
+  - Validate and normalize one-step and rollout batch shapes and their time evidence
+  - Assemble the selected input channels, the step channel ``dt``, and optional normalized time
   - Build teacher-forced sequence inputs from the stored reference states
-  - Reconstruct absolute physical state from predicted increments
+  - Reconstruct absolute physical state from predicted increments, with the optional hard bound of non-negative grain water
 
 Design principles:
   - The tensorizer is the sole owner of channel order and broadcast semantics
-  - Both boundary endpoints remain independent model features
-  - Absent startup support becomes an exact neutral encoded triple
+  - Both boundary endpoints and the step means remain independent model features
+  - The equilibrium-water inputs come from the given current state alone, never from a reference value of a later time,
+    and pass no gradient back to it
+  - ``dt`` enters unscaled in hours; one hour is its fixed physical scale, never a fitted statistic
+  - One sample row is one chain at one step: its ``dt`` is constant, ``t_n + dt`` ends at ``t_n+1`` within the
+    rounding of its operands, and every transition starts at the time where the previous one ended, within the time
+    tolerance alone
   - Physical evidence remains available beside scaled model tensors
   - Reference and teacher states are the stored states, never a cumulative sum of increments
 
@@ -27,14 +32,15 @@ from typing import Any
 
 import torch
 
-from src import datasets
+from src import datasets, domain
 from src.learning.learning_temporal import apply_temporal_conditioning
 
-from .learning_transient_contracts import TransientTensorizerSpec
+from .learning_transient_contracts import STEP_CHANNEL, TransientTensorizerSpec, equilibrium_inputs, material_inputs, steps_end_at, times_agree
 
 _STATE_CHANNELS = 4
+_WATER_START = 2  # w_surf and w_int follow T and phi in the state contract
 _STATIC_CHANNELS = 7
-_BOUNDARY_CHANNELS = 9
+_BOUNDARY_CHANNELS = len(datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
 _SCALAR_CHANNELS = 8
 _SPATIAL_BATCH_RANK = 4
 _SEQUENCE_BATCH_RANK = 5
@@ -43,7 +49,12 @@ _VECTOR_BATCH_RANK = 2
 
 @dataclass(frozen=True, slots=True)
 class TransientBatch:
-    """Hold validated physical evidence and model-ready transient tensors."""
+    """
+    Hold validated physical evidence and model-ready transient tensors.
+
+    ``start_states`` ``[B,L,4,Y,X]`` are the perturbed current states the inputs were assembled from, set only where
+    training perturbs them; ``state`` and ``next_state`` always hold the stored ones.
+    """
 
     state: torch.Tensor
     next_state: torch.Tensor
@@ -55,6 +66,7 @@ class TransientBatch:
     dt: torch.Tensor
     step_input: torch.Tensor
     sequence_input: torch.Tensor
+    start_states: torch.Tensor | None = None
 
     @property
     def batch_size(self) -> int:
@@ -98,14 +110,16 @@ def _require_shared_placement(
 
 
 class TransientTensorizer:
-    """Own exact transient profile assembly and physical reconstruction."""
+    """Own the assembly of the selected transient inputs and physical reconstruction."""
 
     def __init__(
         self,
         spec: TransientTensorizerSpec,
         scaling: datasets.preprocessing.normalization.TrainScaling,
+        *,
+        nonnegative_water: bool = False,
     ) -> None:
-        """Bind a task-owned profile to matching Train-only scaling evidence."""
+        """Bind an input selection to matching Train-only scaling evidence; ``nonnegative_water`` is the run's ``model.nonnegative_water``."""
         if not isinstance(spec, TransientTensorizerSpec):
             message = "spec must be a TransientTensorizerSpec."
             raise TypeError(message)
@@ -117,6 +131,7 @@ class TransientTensorizer:
             raise ValueError(message)
         self.spec = spec
         self.scaling = scaling
+        self.nonnegative_water = nonnegative_water
 
     def tensorize(self, raw: Mapping[str, Any]) -> TransientBatch:
         """Validate collated one-step/rollout evidence and assemble model tensors."""
@@ -180,7 +195,7 @@ class TransientTensorizer:
             rollout_length,
             _BOUNDARY_CHANNELS,
         ):
-            message = "Transient boundary conditioning must have shape [B,L,9]."
+            message = f"Transient boundary conditioning must have shape [B,L,{_BOUNDARY_CHANNELS}]."
             raise ValueError(message)
         if rollout_length < 1:
             message = "Transient rollout length must be positive."
@@ -219,26 +234,20 @@ class TransientTensorizer:
             device=self.scaling.device,
             dtype=self.scaling.dtype,
         )
-        if not torch.allclose(
-            dt,
-            torch.ones_like(dt),
-            rtol=0.0,
-            atol=1.0e-6,
-        ) or not torch.allclose(
-            t_next - t_n,
-            dt,
-            rtol=0.0,
-            atol=1.0e-6,
-        ):
-            message = "Transient tensorizer requires regular fixed 1h time evidence."
+        if not bool((dt > domain.time_axis.TIME_TOLERANCE_H).all()) or not times_agree(dt, dt[:, :1]) or not steps_end_at(t_n, dt, t_next):
+            message = "Transient time evidence must hold one positive step per sample with dt = t_n_plus_1 - t_n."
+            raise ValueError(message)
+        if not times_agree(t_next[:, :-1], t_n[:, 1:]):
+            message = "Transient time evidence must be one chain per sample: every t_n must equal the previous t_n_plus_1."
             raise ValueError(message)
 
-        sequence_input = self._teacher_forced_sequence_inputs(
+        sequence_input = self.sequence_inputs(
             current_states=torch.cat((state.unsqueeze(1), next_state[:, :-1]), dim=1),
             static=static,
             boundary=boundary,
             scalars=scalars,
             t_n=t_n,
+            dt=dt,
         )
         return TransientBatch(
             state=state,
@@ -270,7 +279,7 @@ class TransientTensorizer:
             raise ValueError(message)
         return value
 
-    def _teacher_forced_sequence_inputs(
+    def sequence_inputs(
         self,
         *,
         current_states: torch.Tensor,
@@ -278,8 +287,9 @@ class TransientTensorizer:
         boundary: torch.Tensor,
         scalars: torch.Tensor,
         t_n: torch.Tensor,
+        dt: torch.Tensor,
     ) -> torch.Tensor:
-        """Assemble every transition from its stored physical current state."""
+        """Assemble every transition ``[B,L]`` from its given physical current state."""
         inputs = [
             self.assemble_step(
                 current_state=current_states[:, step],
@@ -287,6 +297,7 @@ class TransientTensorizer:
                 boundary=boundary[:, step],
                 scalars=scalars,
                 t_n=t_n[:, step],
+                dt=dt[:, step],
             )
             for step in range(current_states.shape[1])
         ]
@@ -299,8 +310,17 @@ class TransientTensorizer:
         boundary: torch.Tensor,
         scalars: torch.Tensor,
         t_n: torch.Tensor,
+        dt: torch.Tensor,
     ) -> torch.Tensor:
-        """Assemble one model step from physical current-interval evidence."""
+        """
+        Assemble one model step from physical current-interval evidence.
+
+        ``dt`` holds each sample's model step in hours and fills the step channel unscaled. The equilibrium-water inputs
+        come from ``current_state``, so a self-fed rollout derives them from its own prediction at every step. They are
+        inputs, not a differentiable path: their slopes reach 1e6 near the humidity bounds and would multiply from step
+        to step, so the state is detached before they are computed and the gradient reaches an earlier state only
+        through the state channels themselves.
+        """
         current_state = _finite_tensor(
             current_state,
             label="current_state",
@@ -309,6 +329,7 @@ class TransientTensorizer:
         boundary = _finite_tensor(boundary, label="boundary")
         scalars = _finite_tensor(scalars, label="scalars")
         t_n = _finite_tensor(t_n, label="t_n")
+        dt = _finite_tensor(dt, label="dt")
         if current_state.ndim != _SPATIAL_BATCH_RANK or current_state.shape[1] != _STATE_CHANNELS:
             message = "current_state must have shape [B,4,Y,X]."
             raise ValueError(message)
@@ -322,13 +343,16 @@ class TransientTensorizer:
             message = "static must have shape [B,7,Y,X]."
             raise ValueError(message)
         if boundary.shape != (batch_size, _BOUNDARY_CHANNELS):
-            message = "boundary must have shape [B,9]."
+            message = f"boundary must have shape [B,{_BOUNDARY_CHANNELS}]."
             raise ValueError(message)
         if scalars.shape != (batch_size, _SCALAR_CHANNELS):
             message = "scalars must have shape [B,8]."
             raise ValueError(message)
-        if t_n.shape != (batch_size,):
-            message = "t_n must have shape [B]."
+        if t_n.shape != (batch_size,) or dt.shape != (batch_size,):
+            message = "t_n and dt must have shape [B]."
+            raise ValueError(message)
+        if not bool((dt > domain.time_axis.TIME_TOLERANCE_H).all()):
+            message = "dt must be a positive model step in hours."
             raise ValueError(message)
         _require_shared_placement(
             (
@@ -337,6 +361,7 @@ class TransientTensorizer:
                 ("boundary", boundary),
                 ("scalars", scalars),
                 ("t_n", t_n),
+                ("dt", dt),
             ),
             device=self.scaling.device,
             dtype=self.scaling.dtype,
@@ -344,13 +369,17 @@ class TransientTensorizer:
 
         state_encoded = self.scaling.encode_state(current_state)
         static_encoded = self.scaling.encode_static(static)
-        scalar_encoded = self.scaling.encode_scalars(scalars)
+        scalar_encoded = self.scaling.encode_scalars(material_inputs(scalars, self.scaling.group("scalar").names))
+        equilibrium = equilibrium_inputs(current_state.detach(), static, scalars, self.scaling.group("equilibrium").names)
+        equilibrium_encoded = self.scaling.encode_equilibrium(equilibrium)
         boundary_encoded = self.scaling.encode_boundary(boundary)
         named: dict[str, torch.Tensor] = {}
         for index, name in enumerate(self.scaling.group("state").names):
             named[name] = state_encoded[:, index]
         for index, name in enumerate(self.scaling.group("static").names):
             named[name] = static_encoded[:, index]
+        for index, name in enumerate(self.scaling.group("equilibrium").names):
+            named[name] = equilibrium_encoded[:, index]
         for index, name in enumerate(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning):
             named[name] = (
                 boundary_encoded[:, index]
@@ -371,6 +400,7 @@ class TransientTensorizer:
                 )
                 .expand(batch_size, height, width)
             )
+        named[STEP_CHANNEL] = dt.view(batch_size, 1, 1).expand(batch_size, height, width)
 
         normalized_time = apply_temporal_conditioning(
             t_n,
@@ -389,6 +419,19 @@ class TransientTensorizer:
             dim=1,
         )
 
+    def _next_state(self, current: torch.Tensor, decoded: torch.Tensor) -> torch.Tensor:
+        """
+        Return the next state of one decoded increment, the one place where every loss, rollout and prediction forms it.
+
+        With ``nonnegative_water`` a finite negative ``w_surf`` or ``w_int`` becomes zero and passes no gradient; a
+        non-finite value stays, so it remains evidence of a divergence.
+        """
+        result = current + decoded
+        if not self.nonnegative_water:
+            return result
+        water = result[:, _WATER_START:]
+        return torch.cat((result[:, :_WATER_START], torch.where(water.isfinite(), water.clamp_min(0.0), water)), dim=1)
+
     def reconstruct_next_state(
         self,
         current_state: torch.Tensor,
@@ -405,7 +448,7 @@ class TransientTensorizer:
             device=self.scaling.device,
             dtype=self.scaling.dtype,
         )
-        result = current + self.scaling.decode_delta(delta)
+        result = self._next_state(current, self.scaling.decode_delta(delta))
         if not bool(torch.isfinite(result).all().item()):
             message = "Transient reconstruction produced non-finite state."
             raise FloatingPointError(message)
@@ -416,7 +459,7 @@ class TransientTensorizer:
         current_state: torch.Tensor,
         scaled_delta: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Preserve decoded and reconstructed IEEE output from one finite model input."""
+        """Preserve decoded and reconstructed IEEE output from one finite model input; the decoded increment is never bounded."""
         current = _finite_tensor(current_state, label="diagnostic current state")
         delta = _real_tensor(scaled_delta, label="diagnostic scaled delta")
         if current.ndim != _SPATIAL_BATCH_RANK or current.shape[1] != _STATE_CHANNELS or delta.shape != current.shape:
@@ -428,4 +471,4 @@ class TransientTensorizer:
             dtype=self.scaling.dtype,
         )
         decoded = self.scaling.decode_delta_diagnostic(delta)
-        return current + decoded, decoded
+        return self._next_state(current, decoded), decoded

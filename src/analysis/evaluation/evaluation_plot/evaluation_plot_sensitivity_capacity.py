@@ -8,8 +8,8 @@ Responsibilities:
 
 Design principles:
   - Capacity uses persisted provenance and never a proxy efficiency score
-  - Point series get marker entries in their legend, and no line joins categories without an order; a model whose points carry
-    several markers is a neutral circle beside a key of the material shapes
+  - Point series get marker entries in their legend, and no line joins categories without an order; a model whose drawn points
+    carry several markers is a colour swatch beside a key of the material shapes
   - A pooled dataset weights its materials equally and keeps each material visible as a marker beside the pooled value
   - A pooled point is named the mean per-material error, never the artifact objective or the authoritative aggregate
   - Metadata filtering and labels come from one current-native presentation layer
@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 from src.analysis.artifacts import analysis_artifact_contracts as contracts
 from src.analysis.evaluation import evaluation_dataframe as dataframe
@@ -42,9 +43,12 @@ from src.analysis.presentation import analysis_field_labels as field_labels
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 
 if TYPE_CHECKING:
+    from matplotlib.artist import Artist
     from matplotlib.figure import Figure
 
     from src.analysis.evaluation import evaluation_datasets as dataset_cuts
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
     from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 
 _MINIMUM_SENSITIVITY_CASES = 20
@@ -59,7 +63,7 @@ _CAPACITY_PAD = 2.0  # one shared capacity: the log x range reaches this factor 
 _TREND_DODGE = 0.15  # the channels of one parameter row stand this far apart (in rows), so equal sensitivities stay visible
 
 
-def _trainable_count(frame: pd.DataFrame) -> int:
+def _trainable_count(frame: SteadyTable) -> int:
     """
     Read the exact trainable parameter count.
 
@@ -79,18 +83,21 @@ def _trainable_count(frame: pd.DataFrame) -> int:
     return int(trainable)
 
 
-def _prefix_objective(frame: pd.DataFrame, max_cases: int) -> tuple[Mapping[str, Any], int]:
+def _prefix_objective(frame: SteadyTable, max_cases: int) -> tuple[Mapping[str, Any], int]:
     """Finalize the unchanged task objective evidence, available or not, on one admitted saved prefix."""
     if isinstance(max_cases, bool) or not isinstance(max_cases, int) or max_cases <= 0:
         msg = "max_cases must be a positive integer."
         raise ValueError(msg)
-    selected_count = min(max_cases, len(frame))
-    selected = frame.iloc[:selected_count]
+    scales, floors = frame.metadata.train_scales, frame.metadata.reference_floors
+    if scales is None or floors is None:
+        msg = "A prefix objective requires the table's train scales and reference floors."
+        raise dataframe.ComparisonCompatibilityError(msg)
+    selected_count = min(max_cases, len(frame.rows))
     aggregate = contracts.aggregate_normalized_group_macro_rmse(
-        selected,
+        frame.rows.iloc[:selected_count],
         output_groups=dataframe.require_complete_provenance(frame)["evaluator"]["output_groups"],
-        train_scales=frame.attrs["train_scales"],
-        reference_floors=frame.attrs["reference_floors"],
+        train_scales=scales,
+        reference_floors=floors,
     )
     return aggregate, selected_count
 
@@ -98,35 +105,39 @@ def _prefix_objective(frame: pd.DataFrame, max_cases: int) -> tuple[Mapping[str,
 def _capacity_legend(
     figure: Figure,
     axes: np.ndarray,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     groups: Mapping[str, Mapping[str, tuple[str, ...]]],
     styles: Mapping[str, visual_semantics.SeriesStyle],
     material_styles: Mapping[str, visual_semantics.SeriesStyle],
+    marks: Mapping[str, set[str]],
 ) -> None:
     """
     Name the models, when several are drawn, and in a separate group the materials the markers show.
 
-    A model is its colour with the marker its points share, a neutral circle where they carry several. The material key names the
+    A model is a colour swatch where its drawn points carry several markers (``marks``, a pooled point's small material markers
+    included), else its colour with the one marker they share, a neutral circle where none is drawn. The material key names the
     marker of an unpooled series and every small marker of a pooled one (grey shapes, or circles in the material colour where the
     figure colours by material). A model named like a material keeps its own entry (``figure_layout.add_legend``).
     """
-    models: dict[str, tuple[str, set[str]]] = {}
+    colours: dict[str, str] = {}
     shapes: dict[str, Line2D] = {}
     for by_model in groups.values():
         for model, keys in by_model.items():
             style = styles[keys[0]]
-            models.setdefault(model, (style.color, set()))[1].add(style.marker or "o")
+            colours.setdefault(model, style.color)
             marked = keys if len(keys) > 1 else keys[:1] if style.marker else ()  # a pooled series' small markers, else its own marker
             for key in marked:
                 own = material_styles[key] if len(keys) > 1 else style
                 shape = Line2D([0], [0], color="0.35" if own.marker else own.color, marker=own.marker or "o", linestyle="", markersize=6)
                 shapes.setdefault(series.material_name(datasets[key]), shape)
-    entries = (
+    entries: dict[str, Artist] = (
         {
-            model: Line2D([0], [0], color=color, marker=next(iter(marks)) if len(marks) == 1 else "o", linestyle="", markersize=7)
-            for model, (color, marks) in models.items()
+            model: Patch(facecolor=color, edgecolor="none")
+            if len(marks[model]) > 1
+            else Line2D([0], [0], color=color, marker=next(iter(marks[model]), "o"), linestyle="", markersize=7)
+            for model, color in colours.items()
         }
-        if len(models) > 1
+        if len(colours) > 1
         else {}
     )
     named = {title: list(group.values()) for title, group in (("Model", entries), ("Material", shapes)) if group}
@@ -138,6 +149,7 @@ def plot_capacity_accuracy(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = 50,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """
     Plot exact capacity and accuracy, a panel per dataset with the models as points.
@@ -150,10 +162,10 @@ def plot_capacity_accuracy(
     The declared configuration of each model is the Model-family configuration table (``plot_architecture_table``), not a
     second copy beside the panels.
     """
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     groups = series.panel_series(datasets.labels)
     pools = [keys for models in groups.values() for keys in models.values() if len(keys) > 1]
-    dataframe.validate_pooled_grids(datasets, pools)
+    dataframe.validate_pooled_grids(datasets, pools, session=session)
     styles, material_styles = series.series_styles(datasets, pools), series.series_styles(datasets)
     # A pooled point is the mean of its materials' objectives, which is no artifact objective, so the figure names it as that mean.
     title, quantity = (
@@ -164,10 +176,12 @@ def plot_capacity_accuracy(
     figure_title, count_headings = layout.dataset_title_context(title, datasets, layout.effective_case_counts(datasets, max_cases=max_cases))
     figure, axes = figure_layout.panel_figure(1, len(groups), sharey="row")
     unavailable: list[str] = []
+    marks: dict[str, set[str]] = {}  # the markers each model's points are drawn with, its pooled points' small markers too
     for axis, (dataset, models) in zip(axes[0], groups.items(), strict=True):
         drawn: set[int] = set()
         for model, keys in models.items():
             style = styles[keys[0]]
+            shown = marks.setdefault(model, set())
             trainable = _trainable_count(datasets[keys[0]])
             aggregates = {key: _prefix_objective(datasets[key], max_cases)[0] for key in keys}
             values = {key: [aggregate["value"] if aggregate["available"] else np.nan] for key, aggregate in aggregates.items()}
@@ -175,11 +189,13 @@ def plot_capacity_accuracy(
             if np.isfinite(pooled[0]):
                 axis.scatter(trainable, pooled[0], marker=style.marker or "o", s=90, color=style.color)
                 drawn.add(trainable)
+                shown.add(style.marker or "o")
             for key, (value,) in zip(keys, per_material, strict=True):
                 if len(keys) > 1 and np.isfinite(value):
                     marker = material_styles[key]
                     axis.scatter(trainable, value, marker=marker.marker or "o", s=30, color=marker.color, edgecolors="black", linewidths=0.5)
                     drawn.add(trainable)  # a material drawn without its pooled point still sets the capacity range
+                    shown.add(marker.marker or "o")
                 if not aggregates[key]["available"]:
                     # An unavailable objective is named with its support counts and never placed on the accuracy axis.
                     material = f" ({series.material_name(datasets[key])})" if len(keys) > 1 else ""
@@ -194,15 +210,15 @@ def plot_capacity_accuracy(
         axis.grid(alpha=0.25, which="both")
         figure_layout.set_panel_title(axis, count_headings[dataset] or dataset)
     figure_layout.label_rows_once(axes, f"{quantity} [{field_labels.display_unit('1')}]\n(lower is better)")
-    _capacity_legend(figure, axes, datasets, groups, styles, material_styles)  # one data panel keeps its legend inside
+    _capacity_legend(figure, axes, datasets, groups, styles, material_styles, marks)  # one data panel keeps its legend inside
     notes = ["Not plotted: " + "; ".join(unavailable)] if unavailable else []
     figure_layout.set_figure_title(figure, axes, figure_title, note=layout.series_note(styles, *notes, layout.POOLED_NOTE if pools else None))
     return figure
 
 
-def _case_pairs(frame: pd.DataFrame, parameter: str, metric_column: str, *, max_cases: int) -> tuple[np.ndarray, np.ndarray]:
+def _case_pairs(frame: SteadyTable, parameter: str, metric_column: str, *, max_cases: int) -> tuple[np.ndarray, np.ndarray]:
     """Return parameter and metric values of the saved prefix without the cases whose metric is non-finite."""
-    prefix = frame.iloc[:max_cases]
+    prefix = frame.rows.iloc[:max_cases]
     explanatory = np.asarray(pd.to_numeric(prefix[parameter], errors="raise"), dtype=float)
     if explanatory.size == 0 or not np.isfinite(explanatory).all():
         msg = f"Sensitivity parameter {parameter!r} must be finite numeric."
@@ -213,7 +229,7 @@ def _case_pairs(frame: pd.DataFrame, parameter: str, metric_column: str, *, max_
 
 
 def _selected_fields(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, SteadyTable],
     channels: tuple[str, ...],
 ) -> tuple[presentation.DisplayField, ...]:
     """Resolve one non-empty stable channel selection."""
@@ -241,9 +257,10 @@ def plot_metadata_error_heatmap(
     *,
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = 100,
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render the all-channel metadata association heatmaps: a column per dataset and a row per run (headed by its name when several)."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = presentation.shared_display_fields(tuple(datasets.values()))
     parameters = presentation.metadata_parameters(tuple(datasets.values()), max_cases=max_cases)
     if not parameters:
@@ -317,9 +334,10 @@ def plot_metadata_error_trends(
     datasets: dataset_cuts.DisplayFrames,
     max_cases: int = 100,
     channels: tuple[str, ...] = ("p", "u", "v", "U"),
+    session: EvaluationSession | None = None,
 ) -> Figure:
     """Render registry-order metadata sensitivities with channel checkboxes: a column per dataset, a row per model, a colour per channel."""
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     fields = _selected_fields(datasets, channels)
     parameters = presentation.metadata_parameters(tuple(datasets.values()), max_cases=max_cases)
     if not parameters:

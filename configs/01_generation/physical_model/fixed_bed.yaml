@@ -18,6 +18,9 @@ parameter_values:
       evidence: project_baseline
       source_refs:
       - ba
+      applicability:
+        limitation: The shared support exceeds the SaskPulse bean quality recommendation (32 degC) for kidney bean;
+          grain quality is not modelled.
   T_in_amp:
     lower: 0.0
     upper: 8.0
@@ -35,20 +38,18 @@ parameter_values:
   # Base inlet humidity ratio; omega_in_amp adds the scheduled variation.
   omega_in_base:
     lower: 0.0045
-    upper: 0.0115
+    upper: 0.0125
     ood:
-    - lower: 0.0025
-      upper: 0.0034
-      hard_boundary: true
-    - lower: 0.013
+    - lower: 0.0138
       upper: 0.0145
       hard_boundary: true
-    nominal: 0.0075
+    nominal: 0.009
     distribution: uniform_in_registry_transform_space
     provenance:
-      evidence: engineering_estimate
+      evidence: literature_fit
       source_refs:
-      - transient_comsol_model_report
+      - harvest_climate_meteoswiss_swissmetnet
+      method: Nominal is the median 0.0090 of the July-September daily humidity ratios 1991-2020 at three MeteoSwiss stations (vapour pressure converted at p_ref); the support 0.0045 to 0.0125 covers more than 98 % of those days (1 % quantile 0.0052, 99 % quantile 0.0122 to 0.0125; owner decision D4b, 2026-12-11). The OOD band lies beyond the wettest observed day (0.0137) with the loader's 15 % gap (owner decision 250 (3) a, 2026-12-14). There is no dry band; inlet air drier than the support (driest observed day 0.0042) does not occur in the harvest months.
   omega_in_amp:
     lower: 0.0
     upper: 0.003
@@ -163,10 +164,11 @@ parameter_values:
       evidence: project_baseline
       source_refs:
       - ba
-# Startup handoff controls for transient inlet conditions; duration is physical hours, the RH margin is dimensionless, and the ceiling is relative humidity.
+# Startup handoff for transient inlet conditions (decision D8, evidence T18, T30 and T30b): at t = 0 the inlet air is in
+# equilibrium with the mean initial equilibrium RH of the bottom (inlet) cell row at T_init, without margin or ceiling;
+# T_in_bc and omega_in_bc then move linearly over duration_minutes onto the schedule-knot function.
+# The ramp is independent of the output clock (common.time): it must be positive and end before the last schedule knot.
 boundary_schedule:
   startup_ramp:
     enabled: true
-    duration_h: 0.5
-    initial_equilibrium_rh_dry_margin: 0.05
-    max_relative_humidity: 0.90
+    duration_minutes: 10

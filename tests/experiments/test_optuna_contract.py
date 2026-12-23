@@ -400,8 +400,8 @@ def test_every_maintained_study_embeds_its_configured_experiment_as_its_base(stu
     def identity(config: dict[str, Any]) -> dict[str, Any]:
         payload = optuna_runtime.learning.training.checkpoint.effective_config_identity_payload(config)
         params = payload["model"]["params"]
-        if payload["model"]["kind"] == "uno":
-            # A U-NO study leaves the schedule unset to search both depths; the configured experiment states its depth's default.
+        if payload["model"]["kind"] in {"uno", "urno"}:
+            # A U-NO or U-RNO study leaves the schedule unset to search both depths; the configured experiment states its depth's default.
             params["uno_scalings"] = optuna_runtime.learning.models.factory.resolve_uno_scalings(params["n_layers"], params.get("uno_scalings"))
         return payload
 
@@ -728,6 +728,25 @@ def test_best_config_of_an_external_steady_study_exports_against_the_task_base(t
     assert preflight.inspect_config(config_path, train_dataset="synthetic_train").family == "experiment"
 
 
+def test_best_config_rounds_only_the_learning_rate_to_two_significant_digits(tmp_path: Path) -> None:
+    """The exported config and the name its header states carry the rounded rate; another searched float stays exact."""
+    payload = configs.optuna_config(physics_enabled=True)
+    payload["search_space"]["loss.physics.momentum_weight.target"] = {"name": "momentum", "kind": "float", "low": 1e-3, "high": 1.0}
+    study = optuna_runtime.load_optuna_study_config(_write_study(tmp_path / "external", payload))
+    paths = _study_paths(tmp_path / "study")
+    best = {"hidden_channels": 12, "learning_rate": 3.883614530748613e-4, "momentum": 0.12345678}
+
+    optuna_runtime._publish_study_lifecycle_summary(
+        paths, {"study_name": "s", "best_trial_number": 1, "best_objective": 0.5, "best_parameters": best}, study
+    )
+
+    text = (paths.study_dir / "best_config.yaml").read_text(encoding="utf-8")
+    exported = yaml.safe_load(text)
+    assert exported["optimizer"]["lr"] == 3.9e-4
+    assert exported["loss"]["physics"]["momentum_weight"]["target"] == 0.12345678
+    assert "__lr-3p9em4" in text.splitlines()[0]
+
+
 def test_best_config_of_a_study_tuning_one_physics_weight_exports_the_whole_weight_groups(tmp_path: Path) -> None:
     """A name token that shows several leaves is exported with all of them, so the copy loads under the name its header states."""
     payload = configs.optuna_config(physics_enabled=True)
@@ -748,8 +767,8 @@ def test_best_config_of_a_study_tuning_one_physics_weight_exports_the_whole_weig
     assert physics["momentum_weight"]["target"] == 1.5
     for term in ("continuity_weight", "boundary_weight"):
         assert physics[term]["target"] == resolved[term]["target"]
-    assert {term: physics[term]["warmup"]["epochs"] for term in resolved if term.endswith("_weight")} == {
-        term: resolved[term]["warmup"]["epochs"] for term in resolved if term.endswith("_weight")
+    assert {term: physics[term]["warmup"]["budget_share"] for term in resolved if term.endswith("_weight")} == {
+        term: resolved[term]["warmup"]["budget_share"] for term in resolved if term.endswith("_weight")
     }
     target = tmp_path / "configs/03_learning/steady_flow"
     (target / "experiments/group").mkdir(parents=True)

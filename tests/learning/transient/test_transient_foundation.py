@@ -1,11 +1,19 @@
-"""Protect transient tensorization and the case-equal transient Train scaling fit.
+"""Protect transient tensorization and the case-equal transient Train scaling fit from stored cases.
 
 Responsibilities:
-  - Check tensorization, the case-equal streamed fit on stored states, serialization, and
-    reconstruction
+  - Check model channel order with the step channel, the unscaled ``dt`` channel, and time-evidence refusals
+  - Check that every regular step up to 168 h admits one chain, and that a joint or a step end that misses by more
+    than float32 rounding late in a case is refused
+  - Check the case-equal fit from stored cases against the closed-form computation, its independence of the
+    schedule's knot grid, serialization, identity admission, and reconstruction
+  - Check every combination of the ``model_inputs`` switches: channel order, shared values and one trained step
+  - Check the transforms of material and equilibrium-water inputs in fit and encoding, the refusal of a former scaling
+    and of one with other switches, and that a rollout derives those inputs from its own states, passes no gradient
+    through them and keeps them finite for extreme ones
 
 Design principles:
-  - Duplicate transitions, case order and zero statistics preserve authoritative float32 evidence
+  - Fixtures are tiny test-owned stored cases and batches with known statistics
+  - Batch times are cast to float32 from float64 stored times and their differences, like the runtime's
 
 This module does NOT:
   - Fit scales from external evaluation data or train transient models
@@ -14,31 +22,44 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 import torch
-from support.scaling import spatial_view
+from support import configs
+from support.scaling import STORED_SCALARS, model_inputs, spatial_view, tensorizer_spec, transient_scaling
 
-from src import datasets
-from src.learning import learning_temporal
-from src.learning.transient.learning_transient_contracts import (
-    TransientTensorizerSpec,
-)
+from src import datasets, domain
+from src.domain.physics import domain_physics_transient_drying as drying
+from src.learning.models import learning_models_factory as model_factory
+from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec, material_inputs, times_agree
+from src.learning.transient.learning_transient_rollout import autonomous_rollout, self_fed_rollout
 from src.learning.transient.learning_transient_scaling import fit_transient_scaling
-from src.learning.transient.learning_transient_tensorizer import (
-    TransientTensorizer,
-)
+from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable
 
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
+    from src.learning.learning_temporal import TemporalConditioningKind
 
 _F_SURF_INDEX = 2
+_PHI_INDEX = 1
 _W_SURF_INDEX = 2
 _W_INT_INDEX = 3
+# The input fields of the base switches in channel order, written out.
+_BASE_FIELDS = (
+    *("T", "phi", "w_surf", "w_int", "x", "y", "u", "v", "p", "eps_bed", "rho_bu_dry"),
+    *("T_in_bc_t_n", "T_in_bc_t_n_plus_1", "omega_in_bc_t_n", "omega_in_bc_t_n_plus_1", "T_amb", "T_in_bc_step_mean", "omega_in_bc_step_mean"),
+    *("r_surf_0", "r_int_surf", "f_surf", "w_eq", "dw_eq_dT", "dw_eq_dphi", "k_gr", "cp_gr_dry"),
+)
+_RATES = ("surface_evaporation_rate", "internal_exchange_rate")
+_BOUNDARY = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
+# Float32 resolves 2**-16 h between 128 h and 256 h; times four units apart there are distinct stored times.
+_FOUR_FLOAT32_UNITS_LATE_H = 4 * 2.0**-16
 
 
 def _digest(label: str) -> str:
@@ -46,67 +67,49 @@ def _digest(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
-def _item(
-    index: int = 0,
+def _stored_case(
+    name: str,
+    count: int,
     *,
-    startup: float = 0.0,
-    regular_omega: tuple[float, float] = (0.1, 0.2),
+    interval_h: float = 1.0,
+    offset: float = 0.0,
     f_surf: float = 0.25,
-) -> dict[str, Any]:
-    """Return one tiny raw physical one-step Train item whose stored next state is the next item's state."""
-    state = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2) + index
-    scalars = torch.arange(8, dtype=torch.float32)
+    knots_h: tuple[float, ...] | None = None,
+) -> datasets.contracts.transient.StoredTransientCase:
+    """Return one stored 2 x 2 case of ``count`` regular states and a linear inlet schedule over its extent."""
+    extent = (count - 1) * interval_h
+    times = np.array((0.0, extent) if knots_h is None else knots_h, dtype=np.float64)
+    # A linear schedule, so inserting knots on the line leaves the function unchanged.
+    values = np.stack((300.0 + offset + times, 0.01 + 0.002 * times + 0.001 * offset), axis=-1)
+    scalars = np.array(STORED_SCALARS, dtype=np.float32) * np.float32(1.0 + offset)
     scalars[_F_SURF_INDEX] = f_surf
-    boundary = torch.tensor(
-        [
-            300.0,
-            301.0,
-            regular_omega[0],
-            regular_omega[1],
-            295.0,
-            0.5,
-            302.0,
-            0.3,
-            startup,
-        ],
-        dtype=torch.float32,
+    return datasets.contracts.transient.StoredTransientCase(
+        package_case_id=name,
+        states=(np.arange(count * 16, dtype=np.float32).reshape(count, 4, 2, 2) * 0.5 + offset).astype(np.float32),
+        state_time=np.arange(count, dtype=np.float64) * interval_h,
+        stored_interval_h=interval_h,
+        static=(np.arange(28, dtype=np.float32).reshape(7, 2, 2) + offset).astype(np.float32),
+        scalars=scalars,
+        T_amb=295.0,
+        schedule=domain.time_axis.PiecewiseLinearSchedule(times, values),
+        exact_stop_time=None,
+        exact_stop_state=None,
     )
-    return {
-        "state": state,
-        "next_state": state + 1.0,
-        "static": torch.arange(28, dtype=torch.float32).reshape(7, 2, 2),
-        "boundary": boundary,
-        "scalars": scalars,
-        "time": {
-            "t_n": torch.tensor(float(index)),
-            "t_n_plus_1": torch.tensor(float(index + 1)),
-            "dt": torch.tensor(1.0),
-        },
-        "metadata": {
-            "simulation_case_id": "case",
-            "time_index_n": index,
-            "time_index_n_plus_1": index + 1,
-        },
-    }
 
 
-def _spec(
-    profile: str = "canonical_physics_complete",
-    temporal: learning_temporal.TemporalConditioningKind = "normalized_current_time",
-) -> TransientTensorizerSpec:
+def _spec(temporal: TemporalConditioningKind = "normalized_current_time", **input_changes: Any) -> TransientTensorizerSpec:
     """Return one authoritative tensorizer selection."""
-    return TransientTensorizerSpec(
-        input_profile=profile,
-        temporal_conditioning=learning_temporal.TemporalConditioningSpec(temporal),
-    )
+    return tensorizer_spec(temporal, **input_changes)
 
 
-def _fit(items: Iterable[dict[str, Any]], label: str = "membership", *, horizon: float = 10.0) -> TrainScaling:
-    """Fit the transient scaling of the default tensorizer on a 2 x 2 grid."""
+def _fit(
+    cases: Iterable[datasets.contracts.transient.StoredTransientCase], label: str = "membership", *, horizon: float = 10.0, **input_changes: Any
+) -> TrainScaling:
+    """Fit the transient scaling of the default tensorizer, or of one with other model inputs, on a 2 x 2 grid."""
     return fit_transient_scaling(
-        items,
+        cases,
         preprocessing=datasets.preprocessing.normalization.preprocessing_spec(
-            "transient_drying", spatial_view=spatial_view((2, 2)), tensorizer=_spec().as_dict()
+            "transient_drying", spatial_view=spatial_view((2, 2)), tensorizer=_spec(**input_changes).as_dict()
         ),
         dataset_identity={"dataset_id": "synthetic", "index_digest": _digest("index")},
         train_membership_digest=_digest(label),
@@ -114,289 +117,458 @@ def _fit(items: Iterable[dict[str, Any]], label: str = "membership", *, horizon:
     )
 
 
-def _artifact(
-    *,
-    startup: float = 1.0,
-) -> TrainScaling:
-    """Fit one tiny valid scaling."""
-    return _fit([_item(0, startup=startup), _item(1, startup=startup)], "train-membership")
+def _artifact(*, horizon: float = 10.0) -> TrainScaling:
+    """Fit one tiny valid scaling from two cases."""
+    return _fit([_stored_case("a", 3), _stored_case("b", 4, offset=2.0, f_surf=0.6)], "train-membership", horizon=horizon)
 
 
-def _batch(
-    rollout_length: int = 1,
-    *,
-    startup: float = 0.0,
-) -> dict[str, Any]:
-    """Collate one tiny physical one-step or rollout batch."""
-    item = _item(0, startup=startup)
-    next_state = item["next_state"].unsqueeze(0)
-    boundary = item["boundary"].unsqueeze(0)
-    if rollout_length > 1:
-        next_state = torch.stack([item["state"] + step for step in range(1, rollout_length + 1)]).unsqueeze(0)
-        boundary = boundary.repeat(1, rollout_length, 1)
+def _chain_batch(stored_times: torch.Tensor) -> dict[str, Any]:
+    """Collate one chain per row of float64 stored times ``[B, L+1]``, cast to float32 after their difference like the runtime."""
+    rows, rollout_length = stored_times.shape[0], stored_times.shape[1] - 1
+    state = torch.arange(16, dtype=torch.float32).reshape(1, 4, 2, 2).repeat(rows, 1, 1, 1)
+    boundary = torch.tensor([300.0, 301.0, 0.01, 0.02, 295.0, 300.5, 0.015])
     return {
-        "state": item["state"].unsqueeze(0),
-        "next_state": next_state,
-        "static": item["static"].unsqueeze(0),
-        "boundary": boundary,
-        "scalars": item["scalars"].unsqueeze(0),
-        "time": {
-            "t_n": torch.arange(
-                rollout_length,
-                dtype=torch.float32,
-            ).reshape(1, rollout_length),
-            "t_n_plus_1": torch.arange(
-                1,
-                rollout_length + 1,
-                dtype=torch.float32,
-            ).reshape(1, rollout_length),
-            "dt": torch.ones(1, rollout_length),
-        },
+        "state": state,
+        "next_state": torch.stack([state + step for step in range(1, rollout_length + 1)], dim=1),
+        "static": torch.arange(28, dtype=torch.float32).reshape(1, 7, 2, 2).repeat(rows, 1, 1, 1),
+        "boundary": boundary.repeat(rows, rollout_length, 1),
+        "scalars": torch.tensor(STORED_SCALARS).repeat(rows, 1),
+        "time": {"t_n": stored_times[:, :-1].float(), "t_n_plus_1": stored_times[:, 1:].float(), "dt": stored_times.diff(dim=1).float()},
     }
+
+
+def _batch(rollout_length: int = 1, *, dt: float = 1.0, start_h: float = 0.0) -> dict[str, Any]:
+    """Collate one tiny physical one-step or rollout batch of one chain at step ``dt`` from ``start_h``."""
+    return _chain_batch(start_h + torch.arange(rollout_length + 1, dtype=torch.float64).reshape(1, -1) * dt)
 
 
 @pytest.mark.parametrize(
-    ("profile", "temporal", "expected_channels"),
-    [
-        ("canonical_physics_complete", "none", 28),
-        ("canonical_physics_complete", "normalized_current_time", 29),
-    ],
+    ("temporal", "tail"),
+    [("none", ("dt",)), ("normalized_current_time", ("dt", "normalized_current_time"))],
 )
-def test_profiles_derive_exact_channels(
-    profile: str,
-    temporal: learning_temporal.TemporalConditioningKind,
-    expected_channels: int,
-) -> None:
-    """Keep optional time outside the exact task-owned profile."""
-    spec = _spec(profile, temporal)
-    assert spec.in_channels == expected_channels
+def test_model_channels_append_the_step_and_then_optional_time(temporal: TemporalConditioningKind, tail: tuple[str, ...]) -> None:
+    """Every model sees the step channel after the input fields; normalized current time follows only when configured."""
+    spec = _spec(temporal)
+    assert spec.model_channel_names == (*_BASE_FIELDS, *tail)
+    assert spec.in_channels == len(_BASE_FIELDS) + len(tail)
     assert spec.positional_embedding is None
-    assert ("normalized_current_time" in spec.model_channel_names) == (temporal == "normalized_current_time")
 
 
-def test_tensorizer_normalizes_one_step_and_teacher_forced_rollout() -> None:
-    """Build BCHW and BLCHW inputs from the stored current states."""
+@pytest.mark.parametrize("kinetics", ["drawn", "rates"])
+@pytest.mark.parametrize("equilibrium_distance", [False, True])
+@pytest.mark.parametrize("pressure", [True, False])
+def test_every_combination_of_model_inputs_trains_one_self_fed_step(pressure: bool, equilibrium_distance: bool, kinetics: str) -> None:
+    """
+    Each combination has its written-out channels, keeps the base values of every shared channel and trains a tiny FNO built from its config.
+
+    The physical batch still holds the pressure that the network does not see, so the physics loss reads it in every combination.
+    """
+    changes = {"pressure": pressure, "equilibrium_distance": equilibrium_distance, "kinetics": kinetics}
+    fields = [name for name in _BASE_FIELDS if pressure or name != "p"]
+    if equilibrium_distance:
+        fields.insert(fields.index("dw_eq_dphi") + 1, "equilibrium_distance")
+    if kinetics == "rates":
+        fields[fields.index("r_surf_0") : fields.index("f_surf")] = _RATES
+    spec, view = tensorizer_spec(**changes), spatial_view((12, 12))
+    assert spec.model_channel_names == (*fields, "dt")
+
+    raw = _batch(2)
+    raw["state"] = torch.tensor([293.15, 0.5, 90.0, 95.0]).view(1, 4, 1, 1).expand(1, 4, 12, 12)
+    raw["next_state"] = raw["state"].unsqueeze(1).expand(1, 2, 4, 12, 12)
+    raw["static"] = torch.linspace(1.0, 600.0, 7).view(1, 7, 1, 1).expand(1, 7, 12, 12)
+    tensorizer = TransientTensorizer(spec, transient_scaling(view, state_std=100.0, **changes))
+    batch = tensorizer.tensorize(raw)
+    base = TransientTensorizer(tensorizer_spec(), transient_scaling(view, state_std=100.0)).tensorize(raw)
+    base_names = tensorizer_spec().model_channel_names
+    for position, name in enumerate(spec.model_channel_names):
+        if name in base_names:
+            assert torch.equal(batch.sequence_input[:, :, position], base.sequence_input[:, :, base_names.index(name)]), name
+    assert torch.equal(batch.static, raw["static"])
+
+    config = configs.resolve(configs.transient_stage_a_only_config() | {"model_inputs": changes})
+    assert config["model"]["params"]["in_channels"] == len(fields) + 1
+    model = model_factory.build_model(config, device=torch.device("cpu"))
+    rollout = self_fed_rollout(model, batch, tensorizer, model_kind="fno")
+    rollout.normalized_prediction.square().mean().backward()
+    assert bool(torch.isfinite(rollout.physical_prediction).all())
+    assert all(parameter.grad is not None and bool(torch.isfinite(parameter.grad).all()) for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("dt", [0.25, 1.0])
+def test_tensorizer_feeds_dt_in_hours_unscaled_to_every_assembled_step(dt: float) -> None:
+    """One-step and teacher-forced inputs carry the item's step in hours, unscaled, in the dt channel."""
     artifact = _artifact()
     tensorizer = TransientTensorizer(_spec(), artifact)
-    one_step = tensorizer.tensorize(_batch())
-    rollout = tensorizer.tensorize(_batch(2))
+    one_step = tensorizer.tensorize(_batch(dt=dt))
+    rollout = tensorizer.tensorize(_batch(3, dt=dt))
+    index = _spec().model_channel_names.index("dt")
 
-    assert one_step.step_input.shape == (1, 29, 2, 2)
-    assert one_step.next_state.shape == (1, 1, 4, 2, 2)
-    assert rollout.sequence_input.shape == (1, 2, 29, 2, 2)
+    assert one_step.step_input.shape == (1, len(_BASE_FIELDS) + 2, 2, 2)
+    assert rollout.sequence_input.shape == (1, 3, len(_BASE_FIELDS) + 2, 2, 2)
+    assert torch.equal(rollout.sequence_input[:, :, index], torch.full((1, 3, 2, 2), dt))
+    assert torch.equal(one_step.step_input[:, index], torch.full((1, 2, 2), dt))
     assert torch.equal(rollout.sequence_input[:, 1, 0:4], artifact.encode_state(rollout.next_state[:, 0]))
+    torch.testing.assert_close(rollout.sequence_input[:, 2, -1], torch.full((1, 2, 2), 2.0 * dt / artifact.regular_horizon))
 
 
-def test_endpoints_remain_independent_and_absent_startup_is_neutral() -> None:
-    """Preserve both endpoints while masking absent startup placeholders."""
+@pytest.mark.parametrize(("step", "sums_exact"), [(0.1, False), (0.25, True), (0.3, False), (1.0, True)])
+def test_every_float32_step_of_a_regular_axis_up_to_168_h_is_one_chain(step: float, sums_exact: bool) -> None:
+    """
+    Every transition and joint of a regular axis up to 168 h is admitted, 64.0 to 64.1 h at 0.1 h included.
+
+    The rows are the two-transition chains from every stored time. On the 0.1 h and 0.3 h axes some float32 sums
+    ``t_n + dt`` miss ``t_n_plus_1`` by more than the bare time tolerance, so only the rounding allowance admits them.
+    """
+    stored = torch.arange(domain.time_axis.steps_in(168.0, step) + 1, dtype=torch.float64) * step
+    batch = _chain_batch(stored.unfold(0, 3, 1))
+    time = batch["time"]
+    bare_miss = (time["t_n"] + time["dt"] - time["t_n_plus_1"]).abs()
+    assert bool((bare_miss <= domain.time_axis.TIME_TOLERANCE_H).all()) is sums_exact
+
+    assert torch.equal(TransientTensorizer(_spec(), _artifact(horizon=168.0)).tensorize(batch).dt, time["dt"])
+
+
+def test_float32_steps_of_one_chain_within_the_stored_clock_budget_form_one_chain() -> None:
+    """
+    Two 16.2 h steps of one admitted 0.1 h clock, bent apart by its stored-time budget, round to neighbouring float32 values.
+
+    They are 1.9e-6 h apart after rounding, more than the bare time tolerance, and still one step of one chain, while
+    two steps one minimum stored interval apart stay two steps at the top of the horizon.
+    """
+    stored = torch.arange(487, dtype=torch.float64) * 0.1
+    stored[[162, 324, 486]] += torch.tensor([1.2e-7, -1.2e-7, 1.2e-7], dtype=torch.float64)
+    domain.time_axis.RegularClock.from_times_at(stored.numpy(), 0.1)
+    batch = _chain_batch(stored[[162, 324, 486]].reshape(1, -1))
+    dt = batch["time"]["dt"]
+    assert float((dt[0, 1] - dt[0, 0]).abs()) > domain.time_axis.TIME_TOLERANCE_H
+
+    assert times_agree(dt, dt[:, :1])
+    assert times_agree(dt, 16.2)
+    assert torch.equal(TransientTensorizer(_spec(), _artifact(horizon=168.0)).tensorize(batch).dt, dt)
+    assert not times_agree(torch.tensor(168.0), 168.0 - 1 / 60)
+
+
+def test_transitions_that_do_not_join_are_refused_as_a_chain() -> None:
+    """Float32 times four units apart late in a case are two times, so rows [167.7, 167.8] and [167.8, 167.9] h moved that far apart do not join."""
+    assert not times_agree(torch.tensor(168.0), 168.00006103515625)
+    gap = _batch(2, dt=0.1, start_h=167.7)
+    gap["time"]["t_n"][0, 1] += _FOUR_FLOAT32_UNITS_LATE_H
+    gap["time"]["t_n_plus_1"][0, 1] += _FOUR_FLOAT32_UNITS_LATE_H
+    with pytest.raises(ValueError, match="one chain"):
+        TransientTensorizer(_spec(), _artifact(horizon=168.0)).tensorize(gap)
+
+
+def test_a_step_that_misses_its_end_by_more_than_float32_rounding_is_refused() -> None:
+    """A 0.10006 h step from 167.9 h ends four float32 units past 168.0 h, beyond the rounding of its operands there."""
+    wrong = _batch(dt=0.1, start_h=167.9)
+    wrong["time"]["dt"].fill_(0.10006)
+    with pytest.raises(ValueError, match="dt = t_n_plus_1 - t_n"):
+        TransientTensorizer(_spec(), _artifact(horizon=168.0)).tensorize(wrong)
+
+
+def test_endpoints_and_step_means_remain_independent_features() -> None:
+    """Each boundary field moves only its own channel."""
     tensorizer = TransientTensorizer(_spec(), _artifact())
-    base = _batch()
-    endpoint_n = copy.deepcopy(base)
-    endpoint_next = copy.deepcopy(base)
-    endpoint_n["boundary"][0, 0] += 2.0
-    endpoint_next["boundary"][0, 1] += 3.0
-
-    base_input = tensorizer.tensorize(base).step_input
-    n_input = tensorizer.tensorize(endpoint_n).step_input
-    next_input = tensorizer.tensorize(endpoint_next).step_input
-    assert not torch.equal(base_input[:, 11], n_input[:, 11])
-    assert torch.equal(base_input[:, 12], n_input[:, 12])
-    assert not torch.equal(base_input[:, 12], next_input[:, 12])
-    assert torch.equal(base_input[:, 11], next_input[:, 11])
-
-    altered = _batch(startup=0.0)
-    altered["boundary"][0, 5:8] = 999.0
-    altered_input = tensorizer.tensorize(altered).step_input
-    assert torch.equal(base_input[:, 16:19], altered_input[:, 16:19])
+    names = _spec().model_channel_names
+    base_input = tensorizer.tensorize(_batch()).step_input
+    for field in ("T_in_bc_t_n", "T_in_bc_t_n_plus_1", "T_in_bc_step_mean", "omega_in_bc_step_mean"):
+        changed = _batch()
+        changed["boundary"][0, 0, _BOUNDARY.index(field)] += 2.0
+        changed_input = tensorizer.tensorize(changed).step_input
+        moved = {name for position, name in enumerate(names) if not torch.equal(base_input[:, position], changed_input[:, position])}
+        assert moved == {field}
 
 
-def _case(name: str, transitions: int, *, offset: float, f_surf: float) -> list[dict[str, Any]]:
-    """Return one canonical case of consecutive items whose static fields and scalars repeat within the case."""
-    items = [_item(index, regular_omega=(0.1 + offset, 0.3 + offset), f_surf=f_surf) for index in range(transitions)]
-    for item in items:
-        item["state"] = item["state"] + offset
-        item["next_state"] = item["next_state"] + offset
-        item["static"] = item["static"] + offset
-        item["scalars"] = item["scalars"] + offset
-        item["scalars"][_F_SURF_INDEX] = f_surf
-        item["metadata"]["simulation_case_id"] = name
-    return items
-
-
-def _case_equal(values_by_case: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+def _case_equal(values_by_case: list[np.ndarray]) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the direct float64 mean and population std of ``[channel, value]`` blocks in which every case weighs one."""
-    weights = torch.cat(
-        [torch.full((block.shape[1],), 1.0 / (len(values_by_case) * block.shape[1]), dtype=torch.float64) for block in values_by_case]
-    )
-    matrix = torch.cat([block.to(torch.float64) for block in values_by_case], dim=1)
-    mean = (matrix * weights).sum(dim=1)
-    variance = ((matrix - mean[:, None]).square() * weights).sum(dim=1)
-    return mean, variance.sqrt()
+    weights = np.concatenate([np.full(block.shape[1], 1.0 / (len(values_by_case) * block.shape[1])) for block in values_by_case])
+    matrix = np.concatenate([block.astype(np.float64) for block in values_by_case], axis=1)
+    mean = (matrix * weights).sum(axis=1)
+    variance = ((matrix - mean[:, None]) ** 2 * weights).sum(axis=1)
+    return torch.from_numpy(mean), torch.from_numpy(np.sqrt(variance))
 
 
-def _grain(state: torch.Tensor, f_surf: float) -> torch.Tensor:
-    """Return the direct float64 grain moisture of one [4,Y,X] state."""
-    fraction = float(torch.tensor(f_surf, dtype=torch.float32))
-    return fraction * state[_W_SURF_INDEX].to(torch.float64) + (1.0 - fraction) * state[_W_INT_INDEX].to(torch.float64)
+def test_fit_equals_the_closed_form_case_equal_moments_of_stored_cases() -> None:
+    """Two cases of different state counts and intervals weigh one each; omega comes from the schedule at the state times."""
+    cases = [_stored_case("short", 2, interval_h=1.0, f_surf=0.25), _stored_case("long", 9, interval_h=0.25, offset=3.0, f_surf=0.6)]
+    artifact = _fit(cases)
 
+    def grain(case: datasets.contracts.transient.StoredTransientCase) -> np.ndarray:
+        fraction = float(case.scalars[_F_SURF_INDEX])
+        return (fraction * case.states[:, _W_SURF_INDEX] + (1.0 - fraction) * case.states[:, _W_INT_INDEX]).reshape(1, -1)
 
-def test_streamed_fit_equals_the_direct_case_equal_computation() -> None:
-    """Every group's streamed moments equal the direct computation in which every Train case weighs one."""
-    cases = [_case("a", 1, offset=0.0, f_surf=0.25), _case("b", 2, offset=3.0, f_surf=0.6), _case("c", 4, offset=-1.5, f_surf=0.4)]
-    artifact = _fit(item for case in cases for item in case)
+    def scalars(case: datasets.contracts.transient.StoredTransientCase) -> np.ndarray:
+        r_surf_0, r_int_surf, f_surf, _a, _b, _c, k_gr, cp_gr_dry = case.scalars.astype(np.float64)
+        return np.array([[np.log(r_surf_0)], [np.log(r_int_surf)], [np.log(f_surf / (1.0 - f_surf))], [np.log(k_gr)], [np.log(cp_gr_dry)]])
 
-    def states(case: list[dict[str, Any]]) -> list[torch.Tensor]:
-        return [item["state"] for item in case] + [case[-1]["next_state"]]
-
-    f_surfs = (0.25, 0.6, 0.4)
     expected = {
-        "state": [torch.stack(states(case), dim=1).reshape(4, -1) for case in cases],
-        "grain_moisture": [torch.stack([_grain(state, f) for state in states(case)]).reshape(1, -1) for case, f in zip(cases, f_surfs, strict=True)],
-        "static": [case[0]["static"].reshape(7, -1) for case in cases],
-        "scalar": [case[0]["scalars"].reshape(8, 1) for case in cases],
-        "omega_boundary": [torch.stack([item["boundary"][2:4] for item in case]).reshape(1, -1) for case in cases],
+        "state": [case.states.transpose(1, 0, 2, 3).reshape(4, -1) for case in cases],
+        "grain_moisture": [grain(case) for case in cases],
+        "static": [case.static.reshape(7, -1) for case in cases],
+        "scalar": [scalars(case) for case in cases],
+        "omega_boundary": [case.schedule.at(case.state_time)[:, 1].reshape(1, -1) for case in cases],
     }
     assert artifact.train_case_count == len(cases)
+    assert artifact.preprocessing["fit_policy"] == "case_equal_regular_states_schedule_at_regular_times"
     for name, blocks in expected.items():
         mean, std = _case_equal(blocks)
         torch.testing.assert_close(artifact.group(name).mean, mean.to(torch.float32), rtol=1.0e-6, atol=1.0e-6)
         torch.testing.assert_close(artifact.group(name).std, std.to(torch.float32), rtol=1.0e-6, atol=1.0e-6)
 
 
-def test_a_long_and_a_short_case_weigh_the_same() -> None:
-    """A case with many transitions moves the Train mean exactly as far as a case with one transition."""
-    short, long = _case("short", 1, offset=0.0, f_surf=0.25), _case("long", 6, offset=10.0, f_surf=0.25)
-    artifact = _fit([*short, *long])
-
-    def case_mean(case: list[dict[str, Any]]) -> torch.Tensor:
-        values = [item["state"] for item in case] + [case[-1]["next_state"]]
-        return torch.stack(values).to(torch.float64).mean(dim=(0, 2, 3))
-
-    expected = (case_mean(short) + case_mean(long)) / 2.0
-    torch.testing.assert_close(artifact.group("state").mean, expected.to(torch.float32))
+def _uniform_case(name: str, count: int, *, phi: float, r_surf_0: float, f_surf: float) -> datasets.contracts.transient.StoredTransientCase:
+    """Return one stored case of ``count`` equal states at 293.15 K and ``phi`` with a dry bulk density of 600 kg/m^3."""
+    case = _stored_case(name, count, knots_h=(0.0, float(count)))
+    scalars = np.array((r_surf_0, STORED_SCALARS[1], f_surf, *STORED_SCALARS[3:]), dtype=np.float32)
+    states = np.broadcast_to(np.array((293.15, phi, 90.0, 95.0), dtype=np.float32)[None, :, None, None], (count, 4, 2, 2)).copy()
+    return dataclasses.replace(case, states=states, static=np.full((7, 2, 2), 600.0, dtype=np.float32), scalars=scalars)
 
 
-def test_the_terminal_state_is_the_stored_state_not_a_float32_reconstruction() -> None:
-    """Fit a case's stored terminal state, which ``state + increment`` loses once float32 rounds the increment.
-
-    From 1.0 to 1e-9 the float32 increment rounds to -1.0, so a reconstruction gives 0.0; the +1 and -1 pixels of the
-    first two channels cancel, which leaves the stored 1e-9 visible in their means. The water channels stay zero, because
-    grain moisture refuses negative water.
+def test_drawn_scalars_and_equilibrium_inputs_are_fitted_in_their_declared_transform() -> None:
     """
-    item = _item(0)
-    state = torch.zeros(4, 2, 2)
-    state[0:2, 0] = torch.tensor([1.0, -1.0])
-    stored_next = torch.zeros(4, 2, 2)
-    stored_next[0:2, 0, 0] = 1.0e-9
-    item["state"], item["next_state"] = state, stored_next
-    assert not torch.equal(state + (stored_next - state), stored_next)
+    Two Train cases of one and three states give the hand-computed log, logit and linear moments, each case weighing one.
 
-    artifact = _fit([item], "stored-terminal")
+    With A + 20 B = 11 and C = 0.5, phi = 0.5 and 0.8 have the ratio powers 1 and 2: w_eq = 66 and 132 kg/m^3,
+    dw_eq/dT = -0.3 and -0.6 kg/(m^3 K), dw_eq/dphi = w_eq C / (phi (1 - phi)) = 132 and 412.5 kg/m^3.
+    """
+    artifact = _fit([_uniform_case("a", 1, phi=0.5, r_surf_0=1.0e-4, f_surf=0.2), _uniform_case("b", 3, phi=0.8, r_surf_0=4.0e-4, f_surf=0.8)])
+    log = np.log
+    equilibrium, scalar = artifact.group("equilibrium"), artifact.group("scalar")
 
-    expected = {
-        "state": torch.stack((state, stored_next), dim=1).reshape(4, -1),
-        "grain_moisture": torch.stack([_grain(value, 0.25) for value in (state, stored_next)]).reshape(1, -1),
+    assert equilibrium.names == ("w_eq", "dw_eq_dT", "dw_eq_dphi")
+    np.testing.assert_allclose(equilibrium.mean, [99.0, -0.45, (log(132.0) + log(412.5)) / 2], rtol=1.0e-5)
+    np.testing.assert_allclose(equilibrium.std, [33.0, 0.15, (log(412.5) - log(132.0)) / 2], rtol=1.0e-5)
+    assert scalar.names == ("r_surf_0", "r_int_surf", "f_surf", "k_gr", "cp_gr_dry")
+    np.testing.assert_allclose(scalar.mean, [log(2.0e-4), log(0.2), 0.0, log(0.3), log(2000.0)], rtol=1.0e-6, atol=1.0e-6)
+    np.testing.assert_allclose(scalar.std, [log(2.0), 0.0, log(4.0), 0.0, 0.0], rtol=1.0e-6, atol=1.0e-6)
+
+    # The encoder applies the transforms of the fit, also after the artifact's round trip: the cases lie one std either side.
+    restored = type(artifact).from_state_dict(artifact.state_dict())
+    stored = torch.tensor([[1.0e-4, 0.2, 0.2, 12.0, -0.05, 0.5, 0.3, 2000.0], [4.0e-4, 0.2, 0.8, 12.0, -0.05, 0.5, 0.3, 2000.0]])
+    np.testing.assert_allclose(restored.encode_scalars(material_inputs(stored, scalar.names))[:, [0, 2]], [[-1.0, -1.0], [1.0, 1.0]], rtol=1.0e-5)
+    physical = torch.tensor([[66.0, -0.3, 132.0], [132.0, -0.6, 412.5]])[:, :, None, None]
+    np.testing.assert_allclose(restored.encode_equilibrium(physical)[..., 0, 0], [[-1.0, 1.0, -1.0], [1.0, -1.0, 1.0]], rtol=1.0e-5)
+
+
+def test_the_equilibrium_distance_and_the_rates_are_fitted_and_encoded_at_hand_computed_values() -> None:
+    """
+    The two Train cases of the fit test, whose surface holds 90 kg/m^3: distances 90 - 66 = 24 and 90 - 132 = -42 kg/m^3.
+
+    The evaporation rates are 0.2 * 1e-4 = 2e-5 and 0.8 * 4e-4 = 3.2e-4 1/s; both exchange rates are 1.6e-5 1/s,
+    0.8 * 0.2 * 1e-4 and 0.2 * 0.2 * 4e-4, so their logarithm has no spread.
+    """
+    changes = {"equilibrium_distance": True, "kinetics": "rates"}
+    cases = [_uniform_case("a", 1, phi=0.5, r_surf_0=1.0e-4, f_surf=0.2), _uniform_case("b", 3, phi=0.8, r_surf_0=4.0e-4, f_surf=0.8)]
+    artifact = _fit(cases, **changes)
+    equilibrium, scalar = artifact.group("equilibrium"), artifact.group("scalar")
+
+    assert equilibrium.names == ("w_eq", "dw_eq_dT", "dw_eq_dphi", "equilibrium_distance")
+    np.testing.assert_allclose([equilibrium.mean[3], equilibrium.std[3]], [-9.0, 33.0], rtol=1.0e-5)
+    assert scalar.names == (*_RATES, "f_surf", "k_gr", "cp_gr_dry")
+    np.testing.assert_allclose(scalar.mean[:2], [np.log(8.0e-5), np.log(1.6e-5)], rtol=1.0e-6)
+    np.testing.assert_allclose(scalar.std[:2], [np.log(4.0), 0.0], rtol=1.0e-6, atol=1.0e-6)
+
+    spec = _spec(**changes)
+    step = TransientTensorizer(spec, artifact).assemble_step(
+        torch.from_numpy(cases[1].states[:1]),
+        torch.from_numpy(cases[1].static)[None],
+        torch.zeros(1, 7),
+        torch.from_numpy(cases[1].scalars)[None],
+        torch.zeros(1),
+        torch.ones(1),
+    )
+    positions = [spec.model_channel_names.index(name) for name in ("equilibrium_distance", "surface_evaporation_rate")]
+    np.testing.assert_allclose(step[0, positions, 0, 0], [-1.0, 1.0], rtol=1.0e-5)
+
+
+def test_the_rate_inputs_are_the_coefficients_of_the_drying_equations() -> None:
+    """The two rates times their driving differences, 90 - 66 and 95 - 90 kg/m^3, are the evaporation and exchange of the physics loss."""
+    stored = torch.tensor([STORED_SCALARS], dtype=torch.float64)
+    names = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.scalar_conditioning]
+    unused = torch.zeros(1, 1, 1, dtype=torch.float64)
+    material = {name: stored[:, index].view(1, 1, 1) for index, name in enumerate(names)}
+    case = drying.DryingCase(eps_bed=unused, rho_bu_dry=unused + 600.0, u=unused, v=unused, p=unused, T_amb=unused, **material)
+    state = drying.DryingState(T=unused + 293.15, phi=unused + 0.5, w_surf=unused + 90.0, w_int=unused + 95.0)
+    fixed = drying.DryingFixedValues(cp_w=1.0, h_fg=1.0, D_v_air=1.0, M_v=1.0, U_wall=1.0, p_ref=1.0, phi_clip_min=1.0e-6, phi_clip_max=0.999)
+
+    evaporation, exchange = material_inputs(stored, _RATES)[0].tolist()
+    assert [evaporation, exchange] == pytest.approx([2.5e-5, 1.5e-5])
+    assert drying.evaporation_rate(state, case, fixed).item() == pytest.approx(evaporation * 24.0)
+    assert drying.internal_transfer(state, case).item() == pytest.approx(exchange * 5.0)
+
+
+@pytest.mark.parametrize("kinetics", ["drawn", "rates"])
+def test_a_stored_scalar_outside_the_domain_of_its_transform_is_refused(kinetics: str) -> None:
+    """A non-positive rate has no logarithm and is refused, never floored."""
+    raw = _batch()
+    raw["scalars"][0, 0] = 0.0
+    tensorizer = TransientTensorizer(tensorizer_spec(kinetics=kinetics), transient_scaling(spatial_view((2, 2)), kinetics=kinetics))
+    with pytest.raises(ValueError, match="transformed scalar conditioning"):
+        tensorizer.tensorize(raw)
+
+
+def test_a_scaling_of_the_former_input_contract_is_refused() -> None:
+    """A normalizer with raw coefficient statistics is refused by its groups, and one of other transforms by its task contract."""
+    artifact = _artifact()
+    raw_coefficients = artifact.state_dict()
+    del raw_coefficients["groups"]["equilibrium"]
+    raw_coefficients["groups"]["scalar"] = {
+        "names": [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.scalar_conditioning],
+        "mean": [0.0] * 8,
+        "std": [1.0] * 8,
     }
-    for name, block in expected.items():
-        mean, std = _case_equal([block])
-        torch.testing.assert_close(artifact.group(name).mean, mean.to(torch.float32), rtol=1.0e-6, atol=1.0e-12)
-        torch.testing.assert_close(artifact.group(name).std, std.to(torch.float32), rtol=1.0e-6, atol=1.0e-12)
+    with pytest.raises(ValueError, match="channel groups"):
+        type(artifact).from_state_dict(raw_coefficients)
+
+    task = domain.tasks.registry.get_task("transient_drying")
+    untransformed = tuple(dataclasses.replace(field, representation="identity_before_train_normalization") for field in task.inputs)
+    other_transforms = artifact.state_dict() | {"task_contract_digest": dataclasses.replace(task, inputs=untransformed).contract_digest}
+    with pytest.raises(ValueError, match="task contract"):
+        type(artifact).from_state_dict(other_transforms)
 
 
-def test_scaling_ignores_external_eval_values() -> None:
-    """Fit Train items only, so later changes to an evaluation item leave the digest unchanged."""
-    train_items = [_item(0, startup=0.0), _item(1, startup=0.0)]
-    evaluation = _item(2)
-    first = _fit(train_items)
-    evaluation["state"].fill_(1.0e9)
-    second = _fit(train_items)
-    assert first.train_case_count == 1
-    assert first.digest == second.digest
+@pytest.mark.parametrize("change", [{"pressure": False}, {"equilibrium_distance": True}, {"kinetics": "rates"}])
+def test_a_scaling_of_other_model_inputs_is_refused(change: dict[str, Any]) -> None:
+    """Every switch is part of the scaling identity: the tensorizer refuses other switches, and groups that contradict them are refused."""
+    artifact = _artifact()
+    with pytest.raises(ValueError, match="identities disagree"):
+        TransientTensorizer(_spec(**change), artifact)
+    if "pressure" not in change:
+        relabeled = artifact.state_dict()
+        relabeled["preprocessing"]["tensorizer"]["model_inputs"] = model_inputs(**change)
+        with pytest.raises(ValueError, match="channel groups"):
+            type(artifact).from_state_dict(relabeled)
 
 
-def test_scaling_rejects_noncanonical_case_time_order_and_varying_static_fields() -> None:
-    """Require the package index's grouped consecutive order and static evidence that repeats within a case."""
-    with pytest.raises(ValueError, match="canonical zero-time"):
-        _fit([_item(1), _item(0)], "reversed-order")
-    changed = _item(1)
-    changed["static"] = changed["static"] + 1.0
-    with pytest.raises(ValueError, match="repeat exactly"):
-        _fit([_item(0), changed], "changed-static")
+def _equilibrium_tensorizer() -> tuple[TransientTensorizer, list[int]]:
+    """Return a tensorizer with zero means and unit scales, and the positions of its four state-derived channels."""
+    spec = _spec("none", equilibrium_distance=True)
+    positions = [spec.model_channel_names.index(name) for name in ("w_eq", "dw_eq_dT", "dw_eq_dphi", "equilibrium_distance")]
+    return TransientTensorizer(spec, transient_scaling(spatial_view((2, 2)), equilibrium_distance=True)), positions
 
 
-def test_scaling_isolates_reused_one_shot_buffers() -> None:
-    """Snapshot yielded tensors before a one-shot iterator reuses its buffers."""
-    state_buffer = torch.empty_like(_item()["state"])
-    next_buffer = torch.empty_like(_item()["next_state"])
+def test_autonomous_rollout_derives_the_equilibrium_inputs_from_its_own_predicted_state() -> None:
+    """
+    The second step sees the isotherm at the predicted phi = 0.8, not at the start state's 0.5; values as in the fit test.
 
-    def reused_items() -> Iterator[dict[str, Any]]:
-        first = _item(0)
-        state_buffer.zero_()
-        next_buffer.fill_(1.0)
-        first["state"] = state_buffer
-        first["next_state"] = next_buffer
-        yield first
+    The model also adds 10 kg/m^3 surface water, so the distance goes from 90 - 66 = 24 to 100 - 132 = -32 kg/m^3.
+    """
+    tensorizer, positions = _equilibrium_tensorizer()
+    seen: list[torch.Tensor] = []
 
-        second = _item(1)
-        state_buffer.fill_(1.0)
-        next_buffer.fill_(3.0)
-        second["state"] = state_buffer
-        second["next_state"] = next_buffer
-        yield second
+    class _HumidityStep(torch.nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            seen.append(value[:, positions, 0, 0])
+            return torch.tensor([0.0, 0.3, 10.0, 0.0]).view(1, 4, 1, 1).expand(1, 4, 2, 2)
 
-    artifact = _fit(reused_items(), "reused-buffers")
+    rollout = autonomous_rollout(
+        _HumidityStep(),
+        tensorizer,
+        state=torch.tensor([293.15, 0.5, 90.0, 95.0]).view(1, 4, 1, 1).expand(1, 4, 2, 2),
+        static=torch.full((1, 7, 2, 2), 600.0),
+        boundary=torch.zeros(1, 2, 7),
+        scalars=torch.tensor([STORED_SCALARS]),
+        t_n=torch.tensor([[0.0, 1.0]]),
+        dt=torch.ones(1, 2),
+        model_kind="fno",
+    )
 
-    torch.testing.assert_close(artifact.group("state").mean, torch.full((4,), 4.0 / 3.0))
-    assert artifact.train_case_count == 1
-
-
-def test_scaling_rejects_a_transition_that_does_not_start_at_the_stored_previous_end() -> None:
-    """Bind every transition's start state exactly to the stored state its predecessor ended at."""
-    first = _item(0)
-    second = _item(1)
-    second["state"] = torch.nextafter(second["state"], torch.full_like(second["state"], float("inf")))
-
-    with pytest.raises(ValueError, match="stored state its predecessor ended at"):
-        _fit([first, second], "conflicting-direct-endpoint")
+    assert bool(rollout.prediction_available.all())
+    np.testing.assert_allclose(torch.cat(seen), [[66.0, -0.3, np.log(132.0), 24.0], [132.0, -0.6, np.log(412.5), -32.0]], rtol=1.0e-5)
 
 
-def test_scaling_keeps_direct_and_transition_duplicates_exact() -> None:
-    """Reject a duplicate whose stored start or end state differs, however slightly."""
-    original = _item(0)
-    changed_state = copy.deepcopy(original)
-    changed_state["state"][0, 0, 0] += 1.0
-    with pytest.raises(ValueError, match="direct transient state"):
-        _fit([original, changed_state], "conflicting-direct-duplicate")
+def test_self_fed_gradient_reaches_an_earlier_state_only_through_the_state_channels() -> None:
+    """
+    Three self-fed steps at and beyond the humidity bounds, and at an overflowing temperature, keep the state feedback's gradient.
 
-    changed_next = copy.deepcopy(original)
-    changed_next["next_state"][0, 0, 1] = torch.nextafter(changed_next["next_state"][0, 0, 1], torch.tensor(float("inf")))
-    with pytest.raises(ValueError, match="transition evidence"):
-        _fit([original, changed_next], "conflicting-transition-duplicate")
+    The model holds every state and weighs the change of the phi channel by 0.5 and of each equilibrium-water input by 1. Through
+    the state alone the terminal phi's gradient by a cell's offset runs 1, 1.5 * 1 + 1 = 2.5, 1.5 * 2.5 + 1 = 4.75. A path through
+    the derived inputs would multiply it at every step by their slopes, about -5e5 at phi = 1e-6, and make it NaN at -1e38 K.
+    """
+    tensorizer, positions = _equilibrium_tensorizer()
+    raw = _batch(3)
+    temperature, phi = (293.15, 293.15, 293.15, -1.0e38), (1.0e-6, 0.998, 0.9995, 0.999)
+    raw["state"] = torch.tensor([temperature, phi, (90.0,) * 4, (95.0,) * 4]).view(1, 4, 2, 2)
+    batch = tensorizer.tensorize(raw)
+
+    class _HoldState(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.offset = torch.nn.Parameter(torch.zeros(2, 2))
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            change = value - batch.step_input
+            step = self.offset + 0.5 * change[:, _PHI_INDEX] + change[:, positions].sum(dim=1)
+            still = torch.zeros_like(step)
+            return torch.stack((still, step, still, still), dim=1)
+
+    model = _HoldState()
+    rollout = self_fed_rollout(model, batch, tensorizer, model_kind="fno")
+    assert torch.equal(rollout.physical_prediction, batch.state.unsqueeze(1).expand(-1, 3, -1, -1, -1))
+    rollout.normalized_prediction[:, -1, _PHI_INDEX].sum().backward()
+    assert model.offset.grad is not None
+    assert model.offset.grad.tolist() == [[4.75, 4.75], [4.75, 4.75]]
+
+
+def test_encoded_equilibrium_inputs_saturate_where_a_finite_state_overflows_or_a_train_scale_is_at_its_floor() -> None:
+    """At -1e38 K and phi = 0.999 w_eq, dw_eq/dphi and the distance leave float32, and equal Train states floor every scale; all stay finite."""
+    artifact = _fit([_uniform_case("a", 1, phi=0.5, r_surf_0=1.0e-4, f_surf=0.2)], equilibrium_distance=True)
+    assert torch.equal(artifact.group("equilibrium").std, torch.zeros(4))
+    _, positions = _equilibrium_tensorizer()
+    state = torch.tensor([-1.0e38, 0.999, 90.0, 95.0]).view(1, 4, 1, 1).expand(1, 4, 2, 2)
+    step = TransientTensorizer(_spec(equilibrium_distance=True), artifact).assemble_step(
+        state, torch.full((1, 7, 2, 2), 600.0), torch.zeros(1, 7), torch.tensor([STORED_SCALARS]), torch.zeros(1), torch.ones(1)
+    )
+    encoded = step[0, positions, 0, 0]
+    assert bool(torch.isfinite(encoded).all()), encoded
+    limit = datasets.preprocessing.normalization.STATE_DERIVED_ENCODED_LIMIT
+    assert encoded.tolist() == [limit, -limit, limit, -limit]
+
+
+def test_extreme_predicted_states_give_finite_inputs() -> None:
+    """Humidity outside [0, 1] takes the clip bounds' values; a non-positive isotherm factor and an overflow stay finite."""
+    tensorizer, positions = _equilibrium_tensorizer()
+
+    def equilibrium(temperature: tuple[float, ...], phi: tuple[float, ...]) -> torch.Tensor:
+        state = torch.stack([torch.tensor(temperature), torch.tensor(phi), torch.zeros(4), torch.zeros(4)]).view(1, 4, 2, 2)
+        step = tensorizer.assemble_step(
+            state, torch.full((1, 7, 2, 2), 600.0), torch.zeros(1, 7), torch.tensor([STORED_SCALARS]), torch.zeros(1), torch.ones(1)
+        )
+        assert bool(torch.isfinite(step).all())
+        return step[0, positions].flatten(1)
+
+    clipped = equilibrium((300.0,) * 4, (-0.1, 0.0, 1.0, 1.2))
+    assert torch.equal(clipped, equilibrium((300.0,) * 4, (1.0e-6, 1.0e-6, 0.999, 0.999)))
+    # A + B (T - 273.15) is zero near 513 K and negative above it.
+    extreme = equilibrium((600.0, 1.0e38, -1.0e38, 300.0), (0.5, 1.0e30, -1.0e30, 0.5))
+    floor = np.log(datasets.preprocessing.normalization.STATE_DERIVED_LOG_FLOOR)
+    np.testing.assert_allclose(extreme[2, :2], [floor, floor], rtol=1.0e-6)
+
+
+def test_fit_is_identical_for_the_same_cases_on_another_schedule_knot_grid() -> None:
+    """The fit sees no model step and no knot grid: the same stored cases give the same scaling."""
+    coarse = _fit([_stored_case("a", 5, interval_h=0.25), _stored_case("b", 3, offset=1.0)])
+    fine = _fit([_stored_case("a", 5, interval_h=0.25, knots_h=(0.0, 0.5, 0.75, 1.0)), _stored_case("b", 3, offset=1.0, knots_h=(0.0, 1.0, 2.0))])
+    assert fine.digest == coarse.digest
+
+
+def test_fit_refuses_a_repeated_case_another_payload_and_a_case_past_the_horizon() -> None:
+    """Admit each Train case once, as a stored case, within the configured horizon."""
+    with pytest.raises(ValueError, match="twice"):
+        _fit([_stored_case("a", 2), _stored_case("a", 2)])
+    with pytest.raises(TypeError, match="StoredTransientCase"):
+        _fit([{"state": torch.zeros(4, 2, 2)}])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="past the configured horizon"):
+        _fit([_stored_case("a", 4)], horizon=2.0)
 
 
 def test_scaling_persists_raw_zero_statistics_and_floors_the_operational_scale() -> None:
     """Keep exact-zero statistics while every encoding divides by the floored scale."""
-    zero_item = _item(0)
-    zero_item["state"].zero_()
-    zero_item["next_state"].zero_()
-    artifact = _fit([zero_item], "zero-state")
+    case = _stored_case("zero", 2)
+    artifact = _fit([dataclasses.replace(case, states=np.zeros_like(case.states))], "zero-state")
 
     assert torch.equal(artifact.group("state").std, torch.zeros(4))
-    floor = datasets.preprocessing.normalization.SCALE_FLOOR
-    assert torch.equal(artifact.state_scale, torch.full((4,), floor))
-
-
-def test_regular_omega_fits_when_every_startup_flag_is_absent() -> None:
-    """Fit shared omega statistics from regular endpoints unconditionally."""
-    artifact = _fit(
-        [
-            _item(0, startup=0.0, regular_omega=(0.1, 0.3)),
-            _item(1, startup=0.0, regular_omega=(0.5, 0.7)),
-        ]
-    )
-    omega = artifact.group("omega_boundary")
-    assert omega.mean.item() == pytest.approx(0.4)
-    assert omega.std.item() > 0.0
+    assert torch.equal(artifact.state_scale, torch.full((4,), datasets.preprocessing.normalization.SCALE_FLOOR))
 
 
 def test_scaling_serialization_is_strict_and_device_independent() -> None:
@@ -464,24 +636,21 @@ def test_scaling_state_is_admitted_only_under_every_repeated_envelope_identity(f
 
 def test_scaling_rejects_direct_runtime_dtype_mismatch() -> None:
     """Keep scaling dtype admission strict for callers that bypass preparation."""
-    artifact = _artifact()
     with pytest.raises(ValueError, match="scaling device/dtype"):
-        artifact.encode_state(torch.zeros((1, 4, 2, 2), dtype=torch.float64))
+        _artifact().encode_state(torch.zeros((1, 4, 2, 2), dtype=torch.float64))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA runtime unavailable")
 def test_cuda_scaling_rejects_direct_cpu_state() -> None:
     """Keep scaling device admission strict for an unprepared CPU state."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    artifact = _artifact().to(device)
+    artifact = _artifact().to(torch.device("cuda", torch.cuda.current_device()))
     with pytest.raises(ValueError, match="scaling device/dtype"):
         artifact.encode_state(torch.zeros((1, 4, 2, 2), dtype=torch.float32))
 
 
 def test_zero_delta_reconstruction_is_exact_and_differentiable() -> None:
     """Preserve exact zeros and gradient flow through physical reconstruction."""
-    artifact = _artifact()
-    tensorizer = TransientTensorizer(_spec(), artifact)
+    tensorizer = TransientTensorizer(_spec(), _artifact())
     current = _batch()["state"].clone().requires_grad_(True)
     scaled_delta = torch.zeros_like(current, requires_grad=True)
 
@@ -492,19 +661,20 @@ def test_zero_delta_reconstruction_is_exact_and_differentiable() -> None:
     assert scaled_delta.grad is not None
 
 
-def test_invalid_time_flag_shape_and_finiteness_fail_closed() -> None:
-    """Reject scientific and tensor-contract drift before model execution."""
+def test_invalid_time_shape_and_finiteness_fail_closed() -> None:
+    """Reject a dt that disagrees with the timestamps or changes along a chain, and tensor-contract drift."""
     tensorizer = TransientTensorizer(_spec(), _artifact())
 
-    wrong_dt = _batch()
-    wrong_dt["time"]["dt"][0, 0] = 2.0
-    with pytest.raises(ValueError, match="1h"):
+    wrong_dt = _batch(dt=0.25)
+    wrong_dt["time"]["dt"][0, 0] = 1.0
+    with pytest.raises(ValueError, match="dt = t_n_plus_1 - t_n"):
         tensorizer.tensorize(wrong_dt)
 
-    invalid_flag = _batch()
-    invalid_flag["boundary"][0, 8] = 0.5
-    with pytest.raises(ValueError, match="binary"):
-        tensorizer.tensorize(invalid_flag)
+    mixed = _batch(2, dt=0.25)
+    mixed["time"]["dt"][0, 1] = 0.5
+    mixed["time"]["t_n_plus_1"][0, 1] = mixed["time"]["t_n"][0, 1] + 0.5
+    with pytest.raises(ValueError, match="one positive step per sample"):
+        tensorizer.tensorize(mixed)
 
     nonfinite = _batch()
     nonfinite["state"][0, 0, 0, 0] = torch.nan
@@ -515,7 +685,8 @@ def test_invalid_time_flag_shape_and_finiteness_fail_closed() -> None:
         tensorizer.assemble_step(
             current_state=torch.zeros(1, 4, 2),
             static=torch.zeros(1, 7, 2, 2),
-            boundary=torch.zeros(1, 9),
+            boundary=torch.zeros(1, len(_BOUNDARY)),
             scalars=torch.zeros(1, 8),
             t_n=torch.zeros(1),
+            dt=torch.ones(1),
         )

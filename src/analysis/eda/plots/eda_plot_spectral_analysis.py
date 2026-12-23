@@ -43,12 +43,17 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
+    from src.analysis.eda import eda_tables as tables
     from src.analysis.presentation.analysis_visual_semantics import SeriesStyle
 
 _DEFAULT_CASE_LIMIT = 100
 _PANEL_IN = (4.6, 3.2)  # one spectral panel
 _POWER_LINEWIDTH = 1.5
 _CUMULATIVE_LINEWIDTH = 0.9
+_BAND_FILL_ALPHA: Final = 0.10
+_BAND_EDGE_ALPHA: Final = 0.6
+_BAND_EDGE_LINEWIDTH: Final = 0.6
+_BAND_KEY_NOTE: Final = "Lines: median; shaded bands, outlined in their line's colour and style: 10th to 90th percentile of the cases."
 _COLORBAR_LABEL = f"Row-normalized power fraction [{field_labels.display_unit('1')}]"
 _HEADER_WRAP_WIDTH = 32  # characters per line of a dataset name above its column
 _HEADER_MAX_LINES = 3
@@ -98,15 +103,15 @@ def available_case_numbers(frame: pd.DataFrame) -> tuple[int, ...]:
     return tuple(numbers)
 
 
-def _case_row(frame: pd.DataFrame, case_number: int) -> pd.Series:
+def _case_row(frame: tables.EDATable, case_number: int) -> pd.Series:
     """Resolve one exact dataset-local case number without positional clamping."""
     if isinstance(case_number, bool) or not isinstance(case_number, int):
         msg = "case_number must be an integer."
         raise TypeError(msg)
-    numbers = available_case_numbers(frame)
-    for sample_id, number in zip(frame.index, numbers, strict=True):
+    numbers = available_case_numbers(frame.rows)
+    for sample_id, number in zip(frame.rows.index, numbers, strict=True):
         if number == case_number:
-            row = frame.loc[sample_id]
+            row = frame.rows.loc[sample_id]
             if not hasattr(row, "index"):
                 msg = f"Case ID {sample_id!r} did not resolve to one row."
                 raise RuntimeError(msg)
@@ -115,7 +120,7 @@ def _case_row(frame: pd.DataFrame, case_number: int) -> pd.Series:
     raise ValueError(msg)
 
 
-def _is_transient(frame: pd.DataFrame) -> bool:
+def _is_transient(frame: tables.EDATable) -> bool:
     """Return whether one admitted frame uses nested transient storage."""
     return capabilities.is_transient_frame(frame)
 
@@ -139,7 +144,7 @@ def _final_valid_state_index(row: pd.Series) -> int:
 
 
 def _field_values(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
 ) -> np.ndarray:
@@ -169,10 +174,10 @@ def _coordinate_values(row: pd.Series) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _select_datasets(
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     dataset_names: Sequence[str] | None,
-) -> dict[str, pd.DataFrame]:
-    """Select labelled frames in authoritative input order."""
+) -> dict[str, tables.EDATable]:
+    """Select labelled tables in authoritative input order."""
     if not datasets:
         msg = "At least one EDA dataset is required."
         raise ValueError(msg)
@@ -192,19 +197,19 @@ def _select_datasets(
     return {name: datasets[name] for name in available if name in requested_set}
 
 
-def _case_count(selected_datasets: dict[str, pd.DataFrame], resolution: capabilities.ResolvedFieldSelection, max_cases: int) -> tuple[str, str]:
+def _case_count(selected_datasets: dict[str, tables.EDATable], resolution: capabilities.ResolvedFieldSelection, max_cases: int) -> tuple[str, str]:
     """Return a summary's title count and note of the bound, naming the datasets that draw by the labels its figure writes."""
     plotted = capabilities.plotted_labels(selected_datasets)
     return transient_plots.case_count_text(capabilities.contributing_frames(selected_datasets, resolution), max_cases, plotted=plotted)
 
 
-def _stored_state_scope_text(datasets: dict[str, pd.DataFrame]) -> str:
+def _stored_state_scope_text(datasets: dict[str, tables.EDATable]) -> str:
     """Disclose final-valid-state extraction for nested transient spectral views."""
     return " — final valid stored state" if any(_is_transient(frame) for frame in datasets.values()) else ""
 
 
 def _validate_datasets(
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     *,
     max_cases: int,
     channels: Sequence[str] | None,
@@ -222,14 +227,9 @@ def _validate_datasets(
         requested=channels,
     )
     for label, frame in datasets.items():
-        if not label or frame.empty:
+        if not label or frame.rows.empty:
             msg = "EDA datasets require non-empty labels and frames."
             raise ValueError(msg)
-        task = frame.attrs.get("task_id")
-        contract = frame.attrs.get("task_contract_digest")
-        if not isinstance(task, str) or not isinstance(contract, str):
-            msg = "EDA spectra require internal task and task-contract metadata."
-            raise TypeError(msg)
     for field in resolution.fields:
         compatible = capabilities.compatible_frames(datasets, resolution, field)
         units = {capabilities.field_unit(frame, field) for frame in compatible.values()}
@@ -240,7 +240,7 @@ def _validate_datasets(
     return resolution
 
 
-def _field_representation(frame: pd.DataFrame, field: str) -> str:
+def _field_representation(frame: tables.EDATable, field: str) -> str:
     """Return one authoritative stored or derived field representation."""
     return capabilities.field_representation(frame, field)
 
@@ -276,7 +276,7 @@ def _hide_x_text(axis: Axes) -> None:
     axis.tick_params(axis="x", labelbottom=False)
 
 
-def _spectral_power_ylabel(frame: pd.DataFrame, field: str) -> str:
+def _spectral_power_ylabel(frame: tables.EDATable, field: str) -> str:
     """Label spectral power of the displayed values by the squared difference unit of their mean-removed fluctuations: Pa², (m/s)², or -."""
     representation = _field_representation(frame, field)
     if representation not in _SUPPORTED_REPRESENTATIONS:
@@ -361,7 +361,7 @@ def _spectra(field: np.ndarray, *, dx: float, dy: float) -> tuple[np.ndarray, np
 
 
 def _row_spectra(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
@@ -371,7 +371,7 @@ def _row_spectra(
 
 
 def _case_spectra(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     field: str,
     *,
     max_cases: int,
@@ -383,7 +383,7 @@ def _case_spectra(
     must remain identical within the frame. The result carries exact selected
     count and coordinate unit for disclosure.
     """
-    selected = frame.iloc[: min(max_cases, len(frame))]
+    selected = frame.rows.iloc[: min(max_cases, len(frame.rows))]
     collections: list[list[np.ndarray]] = [[], [], []]
     coordinates: list[np.ndarray | None] = [None, None, None]
     coordinate_unit = "m"
@@ -414,7 +414,7 @@ def _case_spectra(
 
 
 def _spectral_evolution_case_map(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     row: pd.Series,
     field: str,
     *,
@@ -467,14 +467,14 @@ def _spectral_evolution_case_map(
 
 
 def _spectral_evolution_map(
-    frame: pd.DataFrame,
+    frame: tables.EDATable,
     field: str,
     *,
     max_cases: int,
     orientation: SpectralEvolutionOrientation,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, str]:
     """Return median spectral fractions on one frequency/retained-position grid."""
-    selected = frame.iloc[: min(max_cases, len(frame))]
+    selected = frame.rows.iloc[: min(max_cases, len(frame.rows))]
     spectra: list[np.ndarray] = []
     reference_frequency: np.ndarray | None = None
     reference_position: np.ndarray | None = None
@@ -543,7 +543,14 @@ def _band(axis: Axes, k_values: np.ndarray, energy: np.ndarray, *, label: str, s
     valid = (k_values > 0.0) & (median > 0.0)
     axis.plot(k_values[valid], median[valid], label=label, **_line(style))
     band = valid & (q10 > 0.0)
-    axis.fill_between(k_values[band], q10[band], q90[band], color=style.color, alpha=0.18)
+    _fill_band(axis, k_values[band], q10[band], q90[band], style)
+
+
+def _fill_band(axis: Axes, k_values: np.ndarray, lower: np.ndarray, upper: np.ndarray, style: SeriesStyle) -> None:
+    """Shade one dataset's case band lightly and outline it in its color and line style, as its keyed median: bands of one material stay apart."""
+    axis.fill_between(k_values, lower, upper, facecolor=style.color, alpha=_BAND_FILL_ALPHA, linewidth=0.0)
+    for edge in (lower, upper):
+        axis.plot(k_values, edge, color=style.color, linestyle=style.linestyle, alpha=_BAND_EDGE_ALPHA, linewidth=_BAND_EDGE_LINEWIDTH)
 
 
 def _cumulative(energy: np.ndarray) -> np.ndarray:
@@ -562,7 +569,7 @@ def _set_log_frequency_axis(axis: Axes) -> None:
 
 
 def _direction_energy(
-    frame: pd.DataFrame, field: str, direction: str, *, max_cases: int, case_number: int | None
+    frame: tables.EDATable, field: str, direction: str, *, max_cases: int, case_number: int | None
 ) -> tuple[np.ndarray, np.ndarray, str]:
     """Return one direction's frequencies, its power ``[case, frequency]`` (the ``max_cases`` prefix or one ``case_number``) and coordinate unit."""
     if case_number is None:
@@ -585,7 +592,7 @@ def _draw_direction(
     if energy.shape[0] > 1:
         _band(power_axis, k_values, energy, label=label, style=style)
         lower, centre, upper = np.quantile(cumulative, (0.1, 0.5, 0.9), axis=0)
-        cumulative_axis.fill_between(k_values[1:], lower, upper, color=style.color, alpha=0.18)
+        _fill_band(cumulative_axis, k_values[1:], lower, upper, style)
         power = np.median(energy, axis=0)
     else:
         power, centre = energy[0], cumulative[0]
@@ -609,7 +616,7 @@ def _set_cumulative_range(axes: Iterable[Axes], lowest: float) -> str:
 
 
 def _spectra_figure(
-    selected_datasets: dict[str, pd.DataFrame],
+    selected_datasets: dict[str, tables.EDATable],
     resolution: capabilities.ResolvedFieldSelection,
     *,
     directions: Sequence[str],
@@ -634,7 +641,7 @@ def _spectra_figure(
             axis.sharey(axes[row, 0])
         figure_layout.set_panel_title(axes[0, 2 * column], f"{_DIRECTIONS[direction][0]} power")
         figure_layout.set_panel_title(axes[0, 2 * column + 1], f"{_DIRECTIONS[direction][0]} cumulative energy")
-    lowest, row_headers = 1.0, []
+    lowest, row_headers, banded = 1.0, [], False
     for row, field in enumerate(resolution.fields):
         field_datasets = capabilities.compatible_frames(selected_datasets, resolution, field)
         reference_frame = next(iter(field_datasets.values()))
@@ -644,7 +651,7 @@ def _spectra_figure(
             for label, frame in field_datasets.items():
                 k_values, energy, coordinate_unit = _direction_energy(frame, field, direction, max_cases=max_cases, case_number=case_number)
                 low, drawn = _draw_direction(power_axis, cumulative_axis, k_values, energy, styles[label], label=plotted[label])
-                lowest, positive = min(lowest, low), positive or drawn
+                lowest, positive, banded = min(lowest, low), positive or drawn, banded or energy.shape[0] > 1
             if not positive:
                 power_axis.text(0.5, 0.5, "No positive non-DC spectral power", transform=power_axis.transAxes, ha="center", va="center")
             figure_layout.set_log_scale(power_axis, "y")
@@ -667,14 +674,14 @@ def _spectra_figure(
         row_headers=row_headers,
         plotted=plotted,
         legend_axes=axes[:, 0],
-        note=" ".join(part for part in (note, focus) if part),
+        note=" ".join(part for part in (note, _BAND_KEY_NOTE if banded else "", focus) if part),
     )
     return figure
 
 
 def plot_isotropic_spectral_summary(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     max_cases: int = _DEFAULT_CASE_LIMIT,
     dataset_names: Sequence[str] | None = None,
@@ -685,8 +692,8 @@ def plot_isotropic_spectral_summary(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Task-compatible EDA frames with physical coordinates, fields, and units.
+    datasets : dict[str, EDATable]
+        Task-compatible EDA tables with physical coordinates, fields, and units.
     styles : collections.abc.Mapping[str, SeriesStyle]
         Color and line style of every dataset, resolved by the viewer over all loaded datasets.
     max_cases : int, optional
@@ -736,7 +743,7 @@ def plot_isotropic_spectral_summary(
 
 def plot_isotropic_spectral_case(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     case_number: int,
     dataset_names: Sequence[str] | None = None,
@@ -762,7 +769,7 @@ def plot_isotropic_spectral_case(
 
 def plot_directional_spectral_summary(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     max_cases: int = _DEFAULT_CASE_LIMIT,
     dataset_names: Sequence[str] | None = None,
@@ -773,8 +780,8 @@ def plot_directional_spectral_summary(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Task-compatible EDA frames on internally identical Cartesian grids.
+    datasets : dict[str, EDATable]
+        Task-compatible EDA tables on internally identical Cartesian grids.
     styles : collections.abc.Mapping[str, SeriesStyle]
         Color and line style of every dataset, resolved by the viewer over all loaded datasets.
     max_cases : int, optional
@@ -822,7 +829,7 @@ def plot_directional_spectral_summary(
 
 def plot_directional_spectral_case(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     styles: Mapping[str, SeriesStyle],
     case_number: int,
     dataset_names: Sequence[str] | None = None,
@@ -847,7 +854,7 @@ def plot_directional_spectral_case(
 
 
 def _evolution_figure(
-    selected_datasets: dict[str, pd.DataFrame],
+    selected_datasets: dict[str, tables.EDATable],
     resolution: capabilities.ResolvedFieldSelection,
     *,
     orientation: SpectralEvolutionOrientation,
@@ -921,7 +928,7 @@ def _evolution_figure(
 
 def plot_vertical_spectral_evolution(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     max_cases: int = _DEFAULT_CASE_LIMIT,
     dataset_names: Sequence[str] | None = None,
     channels: Sequence[str] | None = None,
@@ -932,8 +939,8 @@ def plot_vertical_spectral_evolution(
 
     Parameters
     ----------
-    datasets : dict[str, pandas.DataFrame]
-        Task-compatible EDA frames with identical declared fields/units and an
+    datasets : dict[str, EDATable]
+        Task-compatible EDA tables with identical declared fields/units and an
         internally shared increasing Cartesian grid.
     max_cases : int, optional
         Positive bound on the stored ordered prefix aggregated per dataset.
@@ -995,7 +1002,7 @@ def plot_vertical_spectral_evolution(
 
 def plot_vertical_spectral_case(
     *,
-    datasets: dict[str, pd.DataFrame],
+    datasets: dict[str, tables.EDATable],
     case_number: int,
     dataset_names: Sequence[str] | None = None,
     channels: Sequence[str] | None = None,

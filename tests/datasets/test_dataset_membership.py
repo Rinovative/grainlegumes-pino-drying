@@ -143,6 +143,7 @@ def test_transient_dataset_reads_pt_shards_only(transient_package: dict[str, Any
         dataset_view="transient_drying",
         transient_sampling=datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition"),
         storage_root=root,
+        time_steps_h=(1.0,),
     )
     shards = datasets.runtime.factory.create_dataset(request)
     assert isinstance(shards, TransientPhysicalDataset)

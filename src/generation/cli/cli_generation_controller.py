@@ -69,7 +69,10 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--case-timeout-seconds",
         type=float,
-        help="set case runtime with a stop reserve capped at 20 percent; the node-job time must still exceed it by 600 s",
+        help=(
+            "set case runtime with a stop reserve capped at 20 percent; the node-job time must still exceed it (rounded up) by the 600 s "
+            "publication margin plus the 120 s step start wait"
+        ),
     )
     run.add_argument(
         "--no-retry",

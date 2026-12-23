@@ -4,7 +4,8 @@ Responsibilities:
   - Resolve the saved task contract and reconstruct the semantic model kind
   - Load saved model weights only when the run's recorded model digest equals the running model code
   - Rebuild the saved Train scaling on the inference device
-  - Return a steady run's model and Train scaling without a split, for inference on cases outside its Datasets
+  - Return a steady run's model and Train scaling without a split, for inference on cases outside its Datasets, with
+    its recorded identity of a fixed field set
   - Reopen each saved split part through the shared runtime factory and refuse drift from its saved identity
   - Build deterministic split-aware evaluation datasets and dataloaders
   - Validate saved field contracts against model and dataset channels
@@ -66,6 +67,10 @@ if TYPE_CHECKING:
 
 SplitRole = Literal["train", "validation", "id_test", "material_ood", "parameter_ood"]
 _MODEL_CHANGED_REMEDY = "evaluate it with the model code it was trained with or train a new run with --revision <label>"
+# The fields of ``steady_run_identity``; an artifact that records a steady run records exactly these.
+STEADY_RUN_IDENTITY_FIELDS = frozenset(
+    {"name", "effective_config_digest", "best_checkpoint_sha256", "normalizer_sha256", "model_sha256", "train_dataset_id", "train_dataset_digest"}
+)
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,8 @@ class SteadyModelContext:
         Inference device.
     input_names, output_names : tuple[str, ...]
         Ordered model input and output channels of the run's task contract.
+    identity : Mapping[str, Any]
+        The run's recorded identity from :func:`steady_run_identity`, never its folder name.
 
     """
 
@@ -127,6 +134,7 @@ class SteadyModelContext:
     device: torch.device
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
+    identity: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,12 +422,41 @@ def _build_steady_model(admission: _SteadyRunAdmission) -> SteadyModelContext:
         device=device,
         input_names=admission.input_names,
         output_names=admission.output_names,
+        identity=steady_run_identity(evaluable_run),
     )
 
 
 # ======================================================================
 # PUBLIC INFERENCE ENTRY POINTS
 # ======================================================================
+def steady_run_identity(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Return the recorded identity of one admitted steady run: name, configuration, checkpoint, scaling and model code.
+
+    Every value comes from the run's recorded evidence, so a renamed run folder keeps its identity.
+
+    Raises
+    ------
+    ValueError
+        If the evidence belongs to another task.
+
+    """
+    config = evidence["config"]
+    if config["task"] != datasets.preprocessing.normalization.STEADY_TASK:
+        msg = f"Run {evidence['scientific_run_name']} belongs to task {config['task']!r}, not to steady_flow."
+        raise ValueError(msg)
+    train = datasets.preprocessing.normalization.TrainScaling.from_state_dict(evidence["normalizer_state"]).dataset_identity
+    return {
+        "name": str(evidence["scientific_run_name"]),
+        "effective_config_digest": evidence["effective_config_digest"],
+        "best_checkpoint_sha256": evidence["selected_checkpoint_sha256"],
+        "normalizer_sha256": evidence["normalizer_sha256"],
+        "model_sha256": config["producer"]["model_sha256"],
+        "train_dataset_id": str(train["dataset_id"]),
+        "train_dataset_digest": str(train["dataset_digest"]),
+    }
+
+
 def load_steady_model(*, run_dir: str | Path, device_resolution: learning_device.DeviceResolution) -> SteadyModelContext:
     """
     Rebuild a completed steady run's model and Train scaling without any saved split or Dataset.

@@ -45,7 +45,7 @@ class TrainingArmEvidence:
     architecture_id: str
     dataset_id: str
     split_id: str
-    input_profile_id: str
+    model_inputs_id: str
     scaling_id: str
     boundary_representation_id: str
     strategy: str
@@ -178,7 +178,7 @@ def matched_lineage_mismatch(
         "architecture_id",
         "dataset_id",
         "split_id",
-        "input_profile_id",
+        "model_inputs_id",
         "scaling_id",
         "boundary_representation_id",
     ):

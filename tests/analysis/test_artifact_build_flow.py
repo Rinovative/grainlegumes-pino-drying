@@ -10,6 +10,8 @@ Responsibilities:
   - Check that a read refuses one run of two producers, that a rollback attempts every target, and that a build refuses
     the backup of an interrupted publication
   - Check that the sibling check and the publication of a target hold the run-wide artifact lock
+  - Check that a condition-C request refuses a target or stage without its airflow run, and a steady run
+  - Check that rebuild guidance compares the airflow runs the roles record by identity, their directories only locators
   - Check that preparation only reads: published roles are evidence, and a missing held-out role is refused with the
     artifact command that releases exactly that role
 
@@ -24,7 +26,9 @@ This module does NOT:
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,9 +41,10 @@ from src.analysis.artifacts import analysis_artifact_contracts as contracts
 from src.analysis.artifacts import analysis_artifact_plan as artifact_plan
 from src.analysis.artifacts import analysis_artifact_service as service
 from src.analysis.evaluation import evaluation_artifact_loader as loader
+from src.analysis.presentation import analysis_presentation_tables as tables
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
 _TASKS = ("steady_flow", "transient_drying")
@@ -57,12 +62,23 @@ _RUNNING_ANALYSIS = "c" * 64
 _OTHER_ANALYSIS = "0" * 64
 
 
-def _write_artifact(root: Path, _reporter: Any = None, *, analysis_sha256: str = _RUNNING_ANALYSIS) -> None:
-    """Write one tiny artifact whose completion marker binds its producer and payload digests."""
+def _write_artifact(
+    root: Path,
+    _reporter: Any = None,
+    *,
+    analysis_sha256: str = _RUNNING_ANALYSIS,
+    airflow_run: dict[str, Any] | None = None,
+    airflow_run_dir: Path | None = None,
+) -> None:
+    """Write one tiny artifact whose completion marker binds its producer and payload digests, and any condition-C airflow run it records."""
     (root / "npz").mkdir(parents=True)
     (root / "artifacts.parquet").write_bytes(b"table")
     (root / "npz" / "case.npz").write_bytes(b"payload")
-    marker = {"producer": {"analysis_sha256": analysis_sha256}, "outputs": contracts.artifact_output_manifest(root)}
+    marker: dict[str, Any] = {"producer": {"analysis_sha256": analysis_sha256}, "outputs": contracts.artifact_output_manifest(root)}
+    if airflow_run is not None:
+        marker["evaluation"] = {"pipeline_analysis": {"airflow_run": airflow_run}}
+    if airflow_run_dir is not None:
+        marker["runtime"] = {"airflow_run_dir": str(airflow_run_dir)}
     contracts.artifact_provenance_path(root).write_text(json.dumps(marker), encoding="utf-8")
 
 
@@ -86,11 +102,18 @@ def _fake_task(
     monkeypatch.setitem(contracts.ANALYSIS_PROJECTIONS, task, SimpleNamespace(name=f"analysis_{task}", sha256=lambda: _RUNNING_ANALYSIS))
     completed = {"config": {}, "summary": {}, "scientific_run_name": "run"}
     monkeypatch.setattr(service.experiments.run, "validate_completed_run", lambda _run_dir: completed)
+    monkeypatch.setattr(service.experiments.run, "validate_evaluable_run", lambda _run_dir: completed)
     monkeypatch.setattr(experiments.config.loader, "validate_resolved_task_contract", lambda _config: SimpleNamespace(id=task))
-    plan = SimpleNamespace(role=lambda _split: _ID_ROLE, ood_roles={}, roles=(_ID_ROLE,))
+    plan = SimpleNamespace(role=lambda _split: _ID_ROLE, ood_roles={}, roles=(_ID_ROLE,), evaluation_step=None)
     monkeypatch.setattr(service.artifact_plan, "artifact_plan_from_completed", lambda *_args, **_kwargs: plan)
     build = service._TargetBuild(case_ids=(_CASE_ID,), generate=generate, finish_stage=lambda _stage: None)
     monkeypatch.setattr(service, "_transient_target_build" if task == "transient_drying" else "_steady_target_build", lambda **_kwargs: build)
+
+
+def _admitted(provenance: Any, **fields: Any) -> SimpleNamespace:
+    """Return a loaded role whose empty table records only ``provenance`` and that holds no sequence index to close."""
+    table = tables.AnalysisTable(pd.DataFrame(), SimpleNamespace(artifact_provenance=provenance))
+    return SimpleNamespace(table=table, close=lambda: None, **fields)
 
 
 def _recording_admission(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
@@ -99,16 +122,14 @@ def _recording_admission(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
     def admit(_run_dir: Path, _completed: Any, *, root: Path, **_kwargs: Any) -> Any:
         admitted.append(root)
-        frame = pd.DataFrame()
-        frame.attrs["artifact_provenance"] = json.loads(contracts.artifact_provenance_path(root).read_text(encoding="utf-8"))
-        return SimpleNamespace(frame=frame)
+        return _admitted(json.loads(contracts.artifact_provenance_path(root).read_text(encoding="utf-8")))
 
     monkeypatch.setattr(loader, "admit_role_artifact", admit)
     monkeypatch.setattr(service, "_report_admitted_target", lambda _frame: None)
     return admitted
 
 
-def _run(run_dir: Path) -> pd.DataFrame:
+def _run(run_dir: Path) -> Any:
     """Run the shared locked flow for the ID role."""
     return service._run_or_load_artifacts_locked(
         run_dir=run_dir,
@@ -178,7 +199,7 @@ def test_complete_target_of_the_running_analysis_code_is_reused_without_generati
 
     frame = _run(run_dir)
 
-    assert frame.attrs["artifact_provenance"]["producer"] == {"analysis_sha256": _RUNNING_ANALYSIS}
+    assert frame.metadata.artifact_provenance["producer"] == {"analysis_sha256": _RUNNING_ANALYSIS}
     assert admitted == [target]
     assert _tree_bytes(run_dir) == before
 
@@ -207,6 +228,59 @@ def test_complete_target_or_stage_of_other_analysis_code_is_refused_before_any_c
     assert admitted == ([target] if location == "target" else [])
 
 
+@pytest.mark.parametrize("location", ["target", "stage", "steady_run"])
+def test_a_condition_c_request_refuses_results_without_its_airflow_run_and_steady_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    location: str,
+) -> None:
+    """A complete target or stage that records no or another airflow run is refused for a C request, as is a steady run, before any change."""
+    run_dir = tmp_path.resolve() / "run"
+    target = common.paths.resolve_id_analysis_dir(run_dir)
+    _write_artifact(target.parent / ".id.stage" if location == "stage" else target)
+    before = _tree_bytes(run_dir)
+    task = "steady_flow" if location == "steady_run" else "transient_drying"
+    _fake_task(monkeypatch, task, lambda _stage, _reporter: pytest.fail("a C request regenerated a result"))
+    _recording_admission(monkeypatch)
+    airflow = service.transient.AirflowRequest(run_dir=tmp_path / "steady", identity={"name": "steady-run"})
+
+    refusal = (
+        "transient_drying artifacts only"
+        if location == "steady_run"
+        else r"records no airflow run \(B only\), but this request names airflow run 'steady-run'"
+    )
+    with pytest.raises((ValueError, service.ArtifactCacheError), match=refusal):
+        service._run_or_load_artifacts_locked(
+            run_dir=run_dir,
+            dataset_name="dataset",
+            split="eval",
+            device_resolution=cast("Any", SimpleNamespace(device=torch.device("cpu"))),
+            dataset_root=run_dir / "datasets",
+            airflow=airflow,
+        )
+
+    assert _tree_bytes(run_dir) == before
+
+
+def test_a_complete_c_stage_is_not_published_by_a_retry_without_its_airflow_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An unpublished stage is reused only for exactly its recorded airflow run: a retry without the option is refused and publishes nothing."""
+    run_dir = tmp_path.resolve() / "run"
+    target = common.paths.resolve_id_analysis_dir(run_dir)
+    _write_artifact(target.parent / ".id.stage", airflow_run={"name": "steady-run"})
+    before = _tree_bytes(run_dir)
+    _fake_task(monkeypatch, "transient_drying", lambda _stage, _reporter: pytest.fail("a retry regenerated the complete stage"))
+    admitted = _recording_admission(monkeypatch)
+
+    with pytest.raises(
+        service.ArtifactCacheError, match=r"records airflow run 'steady-run', but this request names no airflow run[\s\S]*--airflow-run-dir"
+    ):
+        _run(run_dir)
+
+    assert not target.exists()
+    assert _tree_bytes(run_dir) == before
+    assert admitted == []
+
+
 @pytest.mark.parametrize("task", _TASKS)
 def test_rebuild_replaces_a_target_of_other_analysis_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task: str) -> None:
     """With --rebuild the stale target and stage are regenerated and the published target records the running digest."""
@@ -223,7 +297,7 @@ def test_rebuild_replaces_a_target_of_other_analysis_code(monkeypatch: pytest.Mo
     _fake_task(monkeypatch, task, generate)
     _recording_admission(monkeypatch)
 
-    plan = SimpleNamespace(run_dir=run_dir, task=task, roles=(_ID_ROLE,))
+    plan = SimpleNamespace(run_dir=run_dir, task=task, roles=(_ID_ROLE,), evaluation_step=None)
     frames = service._rebuild_run_roles(
         plan=cast("Any", plan),
         roles=("id",),
@@ -232,7 +306,7 @@ def test_rebuild_replaces_a_target_of_other_analysis_code(monkeypatch: pytest.Mo
     )
 
     assert generated == [target.parent / ".id.stage"]
-    assert frames["eval"].attrs["artifact_provenance"]["producer"] == {"analysis_sha256": _RUNNING_ANALYSIS}
+    assert (frames["eval"].metadata.artifact_provenance or {})["producer"] == {"analysis_sha256": _RUNNING_ANALYSIS}
     stored = json.loads(contracts.artifact_provenance_path(target).read_text(encoding="utf-8"))
     assert stored["producer"] == {"analysis_sha256": _RUNNING_ANALYSIS}
 
@@ -288,7 +362,7 @@ def test_an_incompatible_scoped_output_is_never_offered_a_rebuild(tmp_path: Path
     assert "delete" in incompatible(scoped=True)
 
 
-_OTHER_ROLE = SimpleNamespace(dataset_name="other", split="material_ood", dataset_role="material_ood")
+_OTHER_ROLE = replace(_ID_ROLE, dataset_name="other", split="material_ood", dataset_role="material_ood")
 
 
 def _two_role_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task: str, generate: Callable[[Path, Any], None]) -> Path:
@@ -298,6 +372,7 @@ def _two_role_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task: str, ge
         ood_roles={"material_ood": _OTHER_ROLE},
         roles=(_ID_ROLE, _OTHER_ROLE),
         role=lambda split: _ID_ROLE if split == "eval" else _OTHER_ROLE,
+        evaluation_step=None,
     )
     monkeypatch.setattr(service.artifact_plan, "artifact_plan_from_completed", lambda *_args, **_kwargs: plan)
     _recording_admission(monkeypatch)
@@ -308,7 +383,7 @@ def _targets(run_dir: Path) -> tuple[Path, Path]:
     """Return the ID and material-OOD targets of the two-role run."""
     return (
         common.paths.resolve_id_analysis_dir(run_dir),
-        service._artifact_save_root(run_dir=run_dir, dataset_name="other", split="material_ood"),
+        _OTHER_ROLE.root(run_dir),
     )
 
 
@@ -318,14 +393,15 @@ def _producers(run_dir: Path) -> list[str]:
     return [json.loads(marker.read_text(encoding="utf-8"))["producer"]["analysis_sha256"] for marker in markers]
 
 
-def _rebuild(run_dir: Path, task: str, roles: tuple[str, ...]) -> dict[str, pd.DataFrame]:
-    """Rebuild the named roles of the two-role run through the run-level rebuild."""
-    plan = SimpleNamespace(run_dir=run_dir, task=task, roles=(_ID_ROLE, _OTHER_ROLE))
+def _rebuild(run_dir: Path, task: str, roles: tuple[str, ...], airflow: Any = None) -> Mapping[str, object]:
+    """Rebuild the named roles of the two-role run through the run-level rebuild, with condition C when ``airflow`` names a steady run."""
+    plan = SimpleNamespace(run_dir=run_dir, task=task, roles=(_ID_ROLE, _OTHER_ROLE), evaluation_step=None)
     return service._rebuild_run_roles(
         plan=cast("Any", plan),
         roles=cast("Any", roles),
         device_resolution=cast("Any", SimpleNamespace(device=torch.device("cpu"))),
         dataset_root=run_dir / "datasets",
+        airflow=airflow,
     )
 
 
@@ -359,6 +435,63 @@ def test_a_partial_rebuild_beside_a_stale_role_is_refused_with_the_command_namin
         _rebuild(run_dir, task, ("id",))
 
     assert _tree_bytes(run_dir) == before
+
+
+def test_a_partial_c_rebuild_beside_a_stale_role_keeps_the_requested_airflow_run_in_its_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The expanded rebuild command carries the request's --airflow-run-dir, not the run a stale sibling recorded."""
+    run_dir = _two_role_run(monkeypatch, tmp_path, "transient_drying", lambda _stage, _reporter: pytest.fail("a partial rebuild reached inference"))
+    id_target, sibling = _targets(run_dir)
+    _write_artifact(id_target, analysis_sha256=_OTHER_ANALYSIS)
+    _write_artifact(sibling, analysis_sha256=_OTHER_ANALYSIS, airflow_run={"name": "old-steady"}, airflow_run_dir=tmp_path.resolve() / "old-steady")
+    requested = tmp_path.resolve() / "new-steady"
+    airflow = service.transient.AirflowRequest(run_dir=requested, identity={"name": "new-steady"})
+
+    command = rf"--split id --split material_ood --rebuild --airflow-run-dir {re.escape(str(requested))}$"
+    with pytest.raises(service.ArtifactCacheError, match=command):
+        _rebuild(run_dir, "transient_drying", ("id",), airflow)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "conflict"),
+    [
+        ((("steady-a", "steady"), ("steady-b", "steady")), True),
+        ((("steady-a", "steady-a"), ("steady-a", "moved")), True),
+        ((("steady-a", "steady"), ("steady-a", "steady")), False),
+    ],
+    ids=["two-runs-in-one-reused-directory", "one-run-in-two-directories", "one-run-in-one-directory"],
+)
+def test_rebuild_guidance_compares_recorded_airflow_runs_and_uses_their_directories_only_as_locators(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recorded: tuple[tuple[str, str], ...], conflict: bool
+) -> None:
+    """
+    Stale roles are compared by the airflow run identity they record; its directory only locates the run for the command.
+
+    Two runs, even in one reused directory, or one run in two directories are named with their runs and rebuilt together
+    with one explicitly chosen run, never separately; one run in one directory yields one command with that directory.
+    """
+    run_dir = _two_role_run(monkeypatch, tmp_path, "transient_drying", lambda _stage, _reporter: pytest.fail("a partial rebuild reached inference"))
+    directories = [tmp_path.resolve() / directory for _name, directory in recorded]
+    for target, (name, _directory), directory in zip(_targets(run_dir), recorded, directories, strict=True):
+        identity = {"name": name, "best_checkpoint_sha256": name[-1] * 64}
+        _write_artifact(target, analysis_sha256=_OTHER_ANALYSIS, airflow_run=identity, airflow_run_dir=directory)
+    before = _tree_bytes(run_dir)
+
+    with pytest.raises(service.ArtifactCacheError) as refused:
+        _rebuild(run_dir, "transient_drying", ("id",))
+
+    message = str(refused.value)
+    assert _tree_bytes(run_dir) == before
+    if conflict:
+        for role, (name, _directory), directory in zip(("id", "material_ood"), recorded, directories, strict=True):
+            assert f"{role}: {name!r}" in message
+            assert str(directory) in message
+        assert "--split id --split material_ood --rebuild\n" in message
+        assert "one explicitly chosen --airflow-run-dir" in message
+        assert "separately" not in message
+    else:
+        assert message.endswith(f"--split id --split material_ood --rebuild --airflow-run-dir {directories[0]}")
 
 
 @pytest.mark.parametrize("task", _TASKS)
@@ -482,9 +615,7 @@ def test_preparation_reads_roles_of_other_analysis_code_as_evidence_and_never_re
     monkeypatch.setitem(contracts.ANALYSIS_PROJECTIONS, "steady_flow", SimpleNamespace(name="analysis_steady_flow", sha256=lambda: _RUNNING_ANALYSIS))
 
     def artifact() -> Any:
-        frame = pd.DataFrame()
-        frame.attrs["artifact_provenance"] = {"producer": {"analysis_sha256": _OTHER_ANALYSIS}}
-        return SimpleNamespace(frame=frame)
+        return _admitted({"producer": {"analysis_sha256": _OTHER_ANALYSIS}})
 
     loaded = loader.LoadedRunArtifacts(task="steady_flow", run_name="run", run_dir=run_dir, id_artifact=artifact(), material_ood_artifact=artifact())
     monkeypatch.setattr(loader, "load_run_artifacts", lambda _path, **_kwargs: loaded)
@@ -499,19 +630,24 @@ def test_preparation_reads_roles_of_other_analysis_code_as_evidence_and_never_re
 def test_a_read_of_one_run_whose_roles_carry_two_producers_is_refused_with_the_rebuild_of_every_role(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A crash after one publication, or a read across a publication, mixes producers within one run: refused on read."""
+    """A crash after one publication, or a read across a publication, mixes producers within one run: refused on read.
+
+    The rebuild command repeats the airflow run a condition-C role recorded, so the rebuilt roles keep C.
+    """
     run_dir = tmp_path.resolve() / "run"
     producers = {"id": _RUNNING_ANALYSIS, "material_ood": _OTHER_ANALYSIS}
+    airflow_run_dir = tmp_path.resolve() / "steady-run"
+    (tmp_path / "id").mkdir()
+    marker = {"evaluation": {"pipeline_analysis": {"airflow_run": {"name": "steady-run"}}}, "runtime": {"airflow_run_dir": str(airflow_run_dir)}}
+    contracts.artifact_provenance_path(tmp_path / "id").write_text(json.dumps(marker), encoding="utf-8")
 
     def load_role(*, role: str, **_kwargs: Any) -> Any:
-        frame = pd.DataFrame()
-        frame.attrs["artifact_provenance"] = {"producer": {"analysis_sha256": producers[role]}}
-        return SimpleNamespace(frame=frame)
+        return _admitted({"producer": {"analysis_sha256": producers[role]}}, root=tmp_path / role)
 
     monkeypatch.setattr(loader.experiments.config.loader, "validate_resolved_task_contract", lambda _config: SimpleNamespace(id="steady_flow"))
     monkeypatch.setattr(loader, "_steady_role_context", lambda *_args: ({}, {role: role for role in producers}))
     monkeypatch.setattr(loader, "_load_role", load_role)
-    command = rf"--run-dir {run_dir} --split id --split material_ood --rebuild"
+    command = rf"--run-dir {run_dir} --split id --split material_ood --rebuild --airflow-run-dir {airflow_run_dir}"
 
     with pytest.raises(loader.IncompatibleEvaluationArtifactsError, match=rf"two analysis producers[\s\S]*{command}"):
         loader._load_admitted_run_artifacts(run_dir, {"summary": {}, "config": {}})
@@ -522,8 +658,8 @@ def test_a_failed_rollback_still_restores_every_other_target_and_names_the_unres
     run_dir = tmp_path.resolve() / "run"
     targets = (
         common.paths.resolve_id_analysis_dir(run_dir),
-        service._artifact_save_root(run_dir=run_dir, dataset_name="first", split="material_ood"),
-        service._artifact_save_root(run_dir=run_dir, dataset_name="second", split="parameter_ood"),
+        common.paths.resolve_ood_analysis_dir(run_dir, "material_ood", "first"),
+        common.paths.resolve_ood_analysis_dir(run_dir, "parameter_ood", "second"),
     )
     stages = tuple(contracts.artifact_stage_path(target) for target in targets)
     for target, stage in zip(targets, stages, strict=True):

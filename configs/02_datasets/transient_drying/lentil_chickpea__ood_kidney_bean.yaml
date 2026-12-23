@@ -7,7 +7,7 @@ materials:  # Plan order = name order. Counts per design kind, each a power of t
   kidney_bean: {role: ood, test: 16}
 generation:
   seed_base: 9200  # Generation root of the transient task; every design seed derives from it, the material and the design kind.
-  minimum_success_rate: 0.6  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
+  minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml
   common_config: configs/01_generation/physical_model/common.yaml

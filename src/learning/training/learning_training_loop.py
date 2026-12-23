@@ -6,6 +6,7 @@ Responsibilities:
   - Keep the optimizer at the schedule's rate of the committed budget fraction: at stage start, after a
     restore and after every committed group
   - Consume the resolved semantic objective for plateau-schedule and best-metric updates
+  - With a weight average, update it after every optimizer step, validate it beside the current weights and select the better
   - Manage checkpoints, histories, and reproducibility state
   - Annotate a failure with its lifecycle phase and declare the phases that write the attempt's own history and checkpoints
   - Run one update path for both tasks: per update group, weight each unit's loss by its case weight,
@@ -38,22 +39,24 @@ import math
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import torch
 from torch import nn
 
-from src import common, datasets, experiments
+from src import common, datasets, domain, experiments
 from src.learning.metrics import learning_metrics as metric_impl
 
 from . import learning_training_checkpoint as checkpoints
+from . import learning_training_mirror as mirroring
 from .learning_training_adapter import OptimizerWork, UnitLosses
 from .learning_training_budget import StageBudget
 
 if TYPE_CHECKING:
     from torch.optim.optimizer import Optimizer
+    from torch.optim.swa_utils import AveragedModel
     from torch.utils.data import DataLoader
 
     from .learning_training_adapter import UnitLossTask
@@ -148,13 +151,23 @@ class _SteadyUnits:
         """Bind the Train scaling and the device that receive every microbatch."""
         self.scaling = scaling
         self.device = device
+        self.group: datasets.runtime.units.UnitGroup | None = None
 
     def begin_group(self, group: datasets.runtime.units.UnitGroup, *, progress: float) -> None:
-        """Steady units draw nothing per group."""
-        del group, progress
+        """Keep the group, whose marked units are mirrored; steady units draw nothing per group."""
+        del progress
+        self.group = group
 
     def unit_losses(self, model: nn.Module, raw_batch: Any, loss: nn.Module, *, positions: tuple[int, ...]) -> Iterator[UnitLosses]:
-        """Yield every case's loss of one microbatch from one forward pass."""
+        """Yield every case's loss of one microbatch from one forward pass, the marked cases mirrored left to right."""
+        mirrored = [] if self.group is None else self.group.mirrored_rows(positions)
+        if mirrored:
+            task = domain.tasks.registry.get_task("steady_flow")
+            physical = _move_batch_to_device(raw_batch, self.device)
+            raw_batch = {
+                "x": mirroring.mirror_rows(physical["x"], mirrored, fields=task.input_names),
+                "y": mirroring.mirror_rows(physical["y"], mirrored, fields=task.output_names),
+            }
         batch = _prepare_batch(raw_batch, self.device, self.scaling, training=True)
         units = _training_batch_size(batch)
         if units != len(positions):
@@ -344,13 +357,13 @@ def _set_group_warmup(loss_fn: nn.Module, budget: StageBudget, full_set_units: i
     if not callable(set_epoch):
         return None
     committed = copy.deepcopy(loss_fn.state_dict())
-    # The physics warm-up counts committed passes over the full Train set, like the budget, and is set per group:
-    # a Train subset ramps over the same budget fraction, and a resume at any group applies the same weights.
-    set_epoch(budget.units // full_set_units)
+    # The physics warm-up follows the committed passes over the full Train set, like the budget, in fractions of a pass:
+    # a short budget or a Train subset ramps over the same budget share, and a resume at any group applies the same weights.
+    set_epoch(budget.units / full_set_units)
     return committed
 
 
-def train_update_groups(
+def train_update_groups(  # noqa: C901 -- one linear update path; its optional parts are single guarded calls
     model: nn.Module,
     train_loader: DataLoader,
     optimizer: Optimizer,
@@ -362,6 +375,7 @@ def train_update_groups(
     scheduler: LearningRateSchedule | None = None,
     adapter: Any | None = None,
     attempt: AttemptWork | None = None,
+    weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
     Train the current epoch's uncommitted update groups up to the next stage event.
@@ -401,6 +415,8 @@ def train_update_groups(
         Transient compute accounting that receives every committed group's work.
     attempt : AttemptWork | None, optional
         Attempt record that receives the optimisation seconds of a group an exception or a divergence ends.
+    weight_average : torch.optim.swa_utils.AveragedModel | None, optional
+        Exponential average of ``model``, updated after every optimizer step inside the clock of its group.
 
     Returns
     -------
@@ -472,6 +488,8 @@ def train_update_groups(
                 group_supervised += microbatch_supervised
                 group_forward += microbatch_forward
             optimizer.step()
+            if weight_average is not None:
+                weight_average.update_parameters(model)
             optimizer.zero_grad()
             _synchronize_device(device)
         except BaseException as error:
@@ -553,24 +571,18 @@ def train_update_groups(
     )
     result.update({f"train/loss_{name}": value for name, value in averaged.items()})
     if bool(getattr(loss_fn, "physics_enabled", False)):
-        required = {"momentum", "continuity", "boundary"}
-        missing = sorted(required.difference(averaged))
+        terms = cast("tuple[str, ...]", loss_fn.physics_terms)
+        missing = sorted(set(terms).difference(averaged))
         if missing:
             msg = f"Physics-informed epoch aggregation is missing component(s): {missing}."
             raise RuntimeError(msg)
-        result.update(
-            {
-                "physics/train/loss_momentum": averaged["momentum"],
-                "physics/train/loss_continuity": averaged["continuity"],
-                "physics/train/loss_boundary": averaged["boundary"],
-            }
-        )
+        result.update({f"physics/train/loss_{term}": averaged[term] for term in terms})
         telemetry_state = getattr(loss_fn, "telemetry_state", None)
         if not callable(telemetry_state):
             msg = "Physics-informed loss does not expose applied weight telemetry."
             raise RuntimeError(msg)
         telemetry = cast("Mapping[str, float]", telemetry_state())
-        for term in ("momentum", "continuity", "boundary"):
+        for term in terms:
             result[f"physics/train/{term}_weight"] = float(telemetry[f"weight_{term}"])
     return result
 
@@ -706,6 +718,7 @@ def eval_one_epoch(
     adapter: Any | None = None,
     *,
     bound_cases: dict[str, dict[str, float]] | None = None,
+    time_steps_h: tuple[float, ...] | None = None,
 ) -> dict[str, float]:
     """
     Execute evaluation on physical tensors with dataset accumulation.
@@ -734,6 +747,9 @@ def eval_one_epoch(
         Mutated in place by the adapter evaluation: state channel to simulation
         case id to the hours of that case's first physical-bound violation, for
         violating cases only. Expected empty on entry; steady evaluation leaves it untouched.
+    time_steps_h : tuple[float, ...] | None, optional
+        The run's configured model steps ``data.time_steps_h``, given exactly with an adapter: its
+        validation must hold exactly these steps, and each value is the mean over them.
 
     Returns
     -------
@@ -743,7 +759,8 @@ def eval_one_epoch(
     Raises
     ------
     ValueError
-        If metric IDs or tensor views are inconsistent.
+        If metric IDs or tensor views are inconsistent, the model steps are given without an adapter or
+        missing with one, or the validation does not hold exactly the configured steps.
 
     Notes
     -----
@@ -751,11 +768,14 @@ def eval_one_epoch(
     No batch-level metric means are averaged.
 
     """
+    if (adapter is None) != (time_steps_h is None):
+        msg = "The run's model steps data.time_steps_h are given exactly with an adapter evaluation, which must hold exactly them."
+        raise ValueError(msg)
     if adapter is not None:
         if scaling is not None:
             msg = "Adapter evaluation and a loop scaling are mutually exclusive."
             raise ValueError(msg)
-        return _eval_adapter_one_epoch(model, eval_loader, eval_metrics, device, adapter, bound_cases=bound_cases)
+        return _eval_adapter_one_epoch(model, eval_loader, eval_metrics, device, adapter, bound_cases=bound_cases, time_steps_h=time_steps_h)
     model.eval()
     for metric_id, metric in eval_metrics.items():
         if getattr(metric, "id", metric_id) != metric_id:
@@ -852,6 +872,107 @@ def _collect_bound_cases(
             per_case[case_ids[row]] = min(hours, per_case.get(case_ids[row], math.inf))
 
 
+@dataclass(frozen=True, slots=True)
+class _StepEvaluation:
+    """Hold the validation metrics, one-step guardrails and per-case grain-moisture sums of the rows of one model step."""
+
+    metrics: dict[str, Any]
+    guardrails: dict[str, Any]
+    # Per case: material and the summed absolute and squared grain-moisture errors over its valid elements, and their count.
+    moisture: dict[str, tuple[str, float, float, int]]
+
+    def values(self, *, one_step_finite: bool) -> dict[str, float]:
+        """Return this step's metric values, its guardrails while the one-step view stayed finite, and its moisture telemetry."""
+        result = metric_impl.finalize_metrics(self.metrics)
+        if one_step_finite:
+            result.update({f"guardrail/one_step/{metric_id}": float(metric.compute()) for metric_id, metric in self.guardrails.items()})
+        result.update(_case_moisture_metrics(self.moisture))
+        return result
+
+
+def _row_steps(views: Any, rows: int, configured: tuple[float, ...] | None) -> tuple[float | None, ...]:
+    """
+    Return each row's model step in hours, or ``None`` for every row of a task whose views carry none.
+
+    With the run's ``configured`` steps every row must carry one of them within the time tolerance and gets that
+    configured value, so the rows of one step share one key whatever the rounding of their reported step.
+    """
+    steps = views.time_steps_h
+    if steps is None and configured is None:
+        return (None,) * rows
+    if steps is None or len(steps) != rows or not all(isinstance(step, float) and math.isfinite(step) and step > 0.0 for step in steps):
+        msg = "Adapter evaluation views must carry one positive finite model step in hours per batch row."
+        raise ValueError(msg)
+    if configured is None:
+        return tuple(steps)
+    matched = []
+    for step in steps:
+        candidates = [value for value in configured if abs(step - value) <= domain.time_axis.TIME_TOLERANCE_H]
+        if len(candidates) != 1:
+            msg = f"Validation holds an item at the model step {step} h, which is not one of the run's data.time_steps_h {list(configured)}."
+            raise ValueError(msg)
+        matched.append(candidates[0])
+    return tuple(matched)
+
+
+def _step_rows(views: Any, cases: metric_impl.CaseMembership | None, rows: list[int]) -> tuple[Any, metric_impl.CaseMembership | None]:
+    """Return the views and case membership of the batch rows at ``rows``, the inputs themselves when they are every row."""
+    if len(rows) == views.physical_target.shape[0]:
+        return views, cases
+    index = torch.tensor(rows, device=views.physical_target.device)
+
+    def select(value: torch.Tensor | None) -> torch.Tensor | None:
+        # A broadcast mask of one row applies to every row unchanged.
+        return value if value is None or value.shape[0] == 1 else value.index_select(0, index)
+
+    subset = replace(
+        views,
+        physical_prediction=views.physical_prediction.index_select(0, index),
+        physical_target=views.physical_target.index_select(0, index),
+        one_step_physical_prediction=views.one_step_physical_prediction.index_select(0, index),
+        valid_mask=select(views.valid_mask),
+        f_surf=select(views.f_surf),
+    )
+    if cases is None:
+        return subset, None
+    return subset, metric_impl.CaseMembership(tuple(cases.case_ids[row] for row in rows), tuple(cases.materials[row] for row in rows))
+
+
+def _update_step(
+    group: _StepEvaluation,
+    views: Any,
+    cases: metric_impl.CaseMembership | None,
+    *,
+    batch_index: int,
+    one_step_finite: bool,
+) -> None:
+    """Add the rows of one model step of one batch to that step's metrics, guardrails and grain-moisture sums."""
+    pred, target = views.physical_prediction.flatten(0, 1), views.physical_target.flatten(0, 1)
+    for metric_id, metric in group.metrics.items():
+        kwargs: dict[str, Any] = {"batch_index": batch_index}
+        if cases is not None and getattr(metric, "requires_cases", False):
+            kwargs["cases"] = cases.repeat(views.physical_target.shape[1])
+        mask = views.valid_mask
+        if mask is not None and "mask" in inspect.signature(metric.update).parameters:
+            kwargs["mask"] = mask.flatten(0, 1)
+        metric.update(pred, target, **kwargs)
+        if one_step_finite:
+            group.guardrails[metric_id].update(views.one_step_physical_prediction.flatten(0, 1), target, **kwargs)
+    if views.f_surf is not None:
+        _add_case_moisture(group.moisture, views, cases)
+
+
+def _mean_over_steps(per_step: Mapping[float | None, Mapping[str, float]]) -> dict[str, float]:
+    """Return every value that each model step reports as its mean over the steps, an equal weight per step."""
+    ordered = [per_step[step] for step in sorted(per_step, key=lambda step: -1.0 if step is None else step)]
+    return {key: math.fsum(values[key] for values in ordered) / len(ordered) for key in ordered[0] if all(key in values for values in ordered)}
+
+
+def _validation_steps(config: Mapping[str, Any], adapter: Any | None) -> tuple[float, ...] | None:
+    """Return the configured model steps an adapter validation must hold exactly; a run without an adapter has none."""
+    return None if adapter is None else tuple(float(step) for step in config["data"]["time_steps_h"])
+
+
 def _eval_adapter_one_epoch(
     model: nn.Module,
     eval_loader: Iterable[Any],
@@ -860,8 +981,17 @@ def _eval_adapter_one_epoch(
     adapter: Any,
     *,
     bound_cases: dict[str, dict[str, float]] | None = None,
+    time_steps_h: tuple[float, ...] | None = None,
 ) -> dict[str, float]:
-    """Accumulate adapter-provided BLCHW views through resolved metric objects; ``bound_cases``, when given, receives the per-case bound evidence."""
+    """
+    Accumulate adapter-provided BLCHW views through resolved metric objects; ``bound_cases``, when given, receives the per-case bound evidence.
+
+    Rows are accumulated per model step of the views, and each reported value is the mean over the steps of that step's
+    value, each already equal over cases and materials. With one step the value is that step's value; the given metric
+    objects accumulate the first step met and fresh copies accumulate any further step. With the run's configured
+    ``time_steps_h`` the validation must hold exactly these steps: a row at another step or a configured step without
+    a row is refused, so the selection objective is never a mean over a subset of the run's steps.
+    """
     if bound_cases is None:
         bound_cases = {}
     model.eval()
@@ -872,23 +1002,25 @@ def _eval_adapter_one_epoch(
             raise ValueError(msg)
         metric.reset()
         guardrails[metric_id].reset()
-    # Per case: material and the summed absolute and squared grain-moisture errors over its valid elements, and their count.
-    moisture: dict[str, tuple[str, float, float, int]] = {}
+    empty = copy.deepcopy(eval_metrics)
+    steps: dict[float | None, _StepEvaluation] = {}
+    # The model steps of every row, also of the batches an incomplete validation only counts.
+    observed: dict[float | None, None] = {}
     nonfinite_cases = 0
     one_step_finite = True
     # The channels the adapter reports keep their counts at zero; ``bound_cases`` holds the violating cases only.
     bound_channels: dict[str, None] = {}
+    clamped_cells: dict[str, int] = {}
     with torch.no_grad():
         for batch_index, raw_batch in enumerate(eval_loader):
             cases = _case_membership(raw_batch, key="metadata", metrics=eval_metrics.values())
             views = adapter.evaluation_step(model, adapter.prepare_batch(raw_batch, device=device, training=False))
             _collect_bound_cases(bound_cases, bound_channels, views.bound_violations, raw_batch, cases)
+            for channel, cells in (views.clamped_cells or {}).items():
+                clamped_cells[channel] = clamped_cells.get(channel, 0) + cells
             nonfinite_cases += int((~views.case_complete).sum().item())
             # The one-step guardrail is a diagnostic: a non-finite one-step value only leaves it without a value.
             one_step_finite = one_step_finite and bool(views.one_step_physical_prediction.isfinite().all().item())
-            if nonfinite_cases:
-                # An incomplete validation reports no metric value, so the remaining batches are only counted.
-                continue
             source_views = (views.physical_prediction, views.physical_target, views.one_step_physical_prediction)
             reference = views.physical_target
             if (
@@ -898,19 +1030,28 @@ def _eval_adapter_one_epoch(
             ):
                 msg = "Adapter evaluation views must be BLCHW tensors of one shape."
                 raise ValueError(msg)
-            pred, target = views.physical_prediction.flatten(0, 1), views.physical_target.flatten(0, 1)
-            for metric_id, metric in eval_metrics.items():
-                kwargs: dict[str, Any] = {"batch_index": batch_index}
-                if cases is not None and getattr(metric, "requires_cases", False):
-                    kwargs["cases"] = cases.repeat(reference.shape[1])
-                mask = views.valid_mask
-                if mask is not None and "mask" in inspect.signature(metric.update).parameters:
-                    kwargs["mask"] = mask.flatten(0, 1)
-                metric.update(pred, target, **kwargs)
-                if one_step_finite:
-                    guardrails[metric_id].update(views.one_step_physical_prediction.flatten(0, 1), target, **kwargs)
-            if views.f_surf is not None:
-                _add_case_moisture(moisture, views, cases)
+            row_steps = _row_steps(views, reference.shape[0], time_steps_h)
+            observed.update(dict.fromkeys(row_steps))
+            if nonfinite_cases:
+                # An incomplete validation reports no metric value, so the remaining batches are only counted and checked.
+                continue
+            for step in dict.fromkeys(row_steps):
+                if step not in steps:
+                    if steps and (None in steps) != (step is None):
+                        msg = "Adapter evaluation views must carry model steps for every batch or for none."
+                        raise ValueError(msg)
+                    fresh = not steps
+                    steps[step] = _StepEvaluation(eval_metrics if fresh else copy.deepcopy(empty), guardrails if fresh else copy.deepcopy(empty), {})
+                group = steps[step]
+                step_views, step_cases = _step_rows(views, cases, [row for row, row_step in enumerate(row_steps) if row_step == step])
+                _update_step(group, step_views, step_cases, batch_index=batch_index, one_step_finite=one_step_finite)
+    missing = [step for step in time_steps_h or () if step not in observed]
+    if missing:
+        msg = (
+            f"Validation holds no item at the configured model step(s) {missing} h of data.time_steps_h {list(time_steps_h or ())}; "
+            "its selection objective is the mean over exactly the configured steps."
+        )
+        raise ValueError(msg)
     # Finite physical-bound violations are diagnostics of every validation, never a stop or a selection criterion.
     result: dict[str, float] = {NONFINITE_CASES_KEY: float(nonfinite_cases)}
     # The flat aggregates derive from the per-case evidence: per channel its violating cases and the earliest first violation.
@@ -919,12 +1060,12 @@ def _eval_adapter_one_epoch(
         result[f"bounds/{channel}/violating_cases"] = float(len(violating))
         if violating:
             result[f"bounds/{channel}/first_violation_hours"] = min(violating.values())
+    result.update({f"bounds/{channel}/clamped_cells": float(cells) for channel, cells in clamped_cells.items()})
     if nonfinite_cases:
         return result
-    result.update(metric_impl.finalize_metrics(eval_metrics))
-    if one_step_finite:
-        result.update({f"guardrail/one_step/{metric_id}": float(metric.compute()) for metric_id, metric in guardrails.items()})
-    result.update(_case_moisture_metrics(moisture))
+    if not steps:
+        steps[None] = _StepEvaluation(eval_metrics, guardrails, {})
+    result.update(_mean_over_steps({step: group.values(one_step_finite=one_step_finite) for step, group in steps.items()}))
     return result
 
 
@@ -961,7 +1102,7 @@ def evaluate_selected_checkpoint(
         msg = "Selected best checkpoint epoch disagrees with its best-objective epoch."
         raise RuntimeError(msg)
     extra = () if adapter is None else (adapter,)
-    id_metrics = eval_one_epoch(model, eval_loader, eval_metrics, device, scaling, *extra)
+    id_metrics = eval_one_epoch(model, eval_loader, eval_metrics, device, scaling, *extra, time_steps_h=_validation_steps(config, adapter))
     objective_id = str(cast("Mapping[str, Any]", config["evaluation"])["objective"]["id"])
     # The selected checkpoint's ID validation was eligible.
     if not validation_eligible(id_metrics, objective_id):
@@ -988,9 +1129,10 @@ def evaluate_selected_checkpoint(
     if bool(physics_config["enabled"]) and callable(telemetry):
         # The restored loss state holds the warm-up position of the selected checkpoint's last group.
         weights = cast("Mapping[str, float]", telemetry())
-        schedules = {term: cast("Mapping[str, Any]", physics_config[f"{term}_weight"]) for term in ("momentum", "continuity", "boundary")}
+        terms = cast("tuple[str, ...]", train_loss.physics_terms)
+        schedules = {term: cast("Mapping[str, Any]", physics_config[f"{term}_weight"]) for term in terms}
         applied = {term: float(weights[f"weight_{term}"]) for term in schedules}
-        dynamic = any(int(cast("Mapping[str, Any]", schedule["warmup"])["epochs"]) > 0 for schedule in schedules.values())
+        dynamic = any(float(cast("Mapping[str, Any]", schedule["warmup"])["budget_share"]) > 0 for schedule in schedules.values())
         differs_from_terminal = any(applied[term] != float(schedule["target"]) for term, schedule in schedules.items())
         if dynamic and differs_from_terminal:
             for term, value in applied.items():
@@ -1032,6 +1174,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     operational_timing: dict[str, Any] | None = None,
     attempt_work: AttemptWork | None = None,
     budget: StageBudget | None = None,
+    weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
     Train one stage over its budget, validating at its budget points, with a bounded ``last`` cadence.
@@ -1101,6 +1244,10 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         state, so the caller can publish it when the run ends with an exception.
     budget : StageBudget
         The stage budget (required); a resume restores its committed state from ``last``.
+    weight_average : torch.optim.swa_utils.AveragedModel | None, optional
+        Exponential average of ``model`` (``training.weight_average``). Every validation point then evaluates the
+        current and the averaged weights; its value and metrics are those of the better ones, which a new best
+        checkpoint holds and names. A resume restores the average exactly.
 
     Returns
     -------
@@ -1177,9 +1324,11 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     if objective_id not in eval_metrics:
         msg = f"Configured evaluation objective {objective_id!r} is absent from evaluation metrics."
         raise KeyError(msg)
+    validation_steps = _validation_steps(config, adapter)
 
     best_metric: float | None = None
     best_epoch: int | None = None
+    best_weights: str | None = None
     objective_history: list[dict[str, Any]] = []
     terminal_epoch_metrics: dict[str, float] = {}
     global_step = 0
@@ -1216,6 +1365,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             budget=budget,
             adapter=adapter,
             adapter_expected=adapter is not None,
+            weight_average=weight_average,
         )
         start_epoch_index = int(restored["next_epoch"]) - 1
         global_step = int(restored["global_step"])
@@ -1223,6 +1373,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         update_work = restored["update_work"]
         best_metric = restored["best_metric"]
         best_epoch = restored["best_epoch"]
+        best_weights = restored["best_weights"]
         objective_history = list(restored["objective_history"])
         divergence = restored["divergence"]
         # A completed stage budget or a recorded divergence already published the terminal best and last
@@ -1248,20 +1399,24 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     if scheduler is not None:
         scheduler.advance(budget.progress)
 
+    # Every validation point evaluates the current weights and, where the stage keeps one, their average.
+    validated_models: dict[str, nn.Module] = {"current": model, **({} if weight_average is None else {"averaged": weight_average.module})}
+
     def capture(role: checkpoints.CheckpointRole, payload_kind: checkpoints.CheckpointPayloadKind, completed_epoch: int) -> dict[str, Any]:
-        """Capture one checkpoint of the current committed state."""
+        """Capture one checkpoint of the current committed state; a best holds the weights its validation selected."""
         return checkpoints.make_checkpoint(
             role=role,
             payload_kind=payload_kind,
             identity=identity,
             completed_epoch=completed_epoch,
             global_step=global_step,
-            model=model,
+            model=model if role == "last" or best_weights is None else validated_models[best_weights],
             optimizer=optimizer,
             scheduler=scheduler,
             loss=train_loss,
             best_metric=best_metric,
             best_epoch=best_epoch,
+            best_weights=best_weights,
             objective_history=objective_history,
             train_loader=train_loader,
             runtime_device=device,
@@ -1270,11 +1425,12 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             budget=budget,
             adapter=adapter,
             divergence=divergence if role == "last" else None,
+            weight_average=weight_average if role == "last" else None,
         )
 
     def validate(completed_epoch: int, evaluated: dict[str, float]) -> dict[str, Any] | None:
         """Validate once at the reached budget point; return a new best's payload."""
-        nonlocal best_metric, best_epoch
+        nonlocal best_metric, best_epoch, best_weights
         point = budget.record_validation()
         _synchronize_device(device)
         if device.type == "cuda":
@@ -1282,27 +1438,43 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             # admission rule (85 % of the reserved peak) is measured with this release in place.
             torch.cuda.empty_cache()
         id_started = time.perf_counter()
-        # The point keeps the validation role's per-case bound evidence.
-        bound_cases: dict[str, dict[str, float]] = {}
+        # The metrics and the per-case bound evidence of the validation role under each validated weights.
+        evaluations: dict[str, tuple[dict[str, float], dict[str, dict[str, float]]]] = {}
         with _training_phase("id_evaluation", completed_epoch):
-            id_metrics = eval_one_epoch(
-                model, eval_loader, eval_metrics, device, scaling, *(() if adapter is None else (adapter,)), bound_cases=bound_cases
-            )
+            for name, candidate in validated_models.items():
+                cases: dict[str, dict[str, float]] = {}
+                metrics = eval_one_epoch(
+                    candidate,
+                    eval_loader,
+                    eval_metrics,
+                    device,
+                    scaling,
+                    *(() if adapter is None else (adapter,)),
+                    bound_cases=cases,
+                    time_steps_h=validation_steps,
+                )
+                evaluations[name] = (metrics, cases)
         _synchronize_device(device)
         evaluated["system/id_evaluation_duration_seconds"] = time.perf_counter() - id_started
         if adapter is not None:
             adapter.record_validation_work(evaluated["system/id_evaluation_duration_seconds"])
         evaluated["system/id_evaluation_case_count"] = float(_loader_case_count(eval_loader))
-        if not id_metrics[NONFINITE_CASES_KEY] and objective_id not in id_metrics:
+        if any(not metrics[NONFINITE_CASES_KEY] and objective_id not in metrics for metrics, _ in evaluations.values()):
             msg = f"Configured evaluation objective {objective_id!r} was not produced by ID evaluation metrics."
             raise KeyError(msg)
-        eligible = validation_eligible(id_metrics, objective_id)
-        current_metric = float(id_metrics[objective_id]) if eligible else None
+        eligible = {name: float(metrics[objective_id]) for name, (metrics, _) in evaluations.items() if validation_eligible(metrics, objective_id)}
+        # The point is the validation of the better weights, the current ones on a tie or without an eligible value: its value,
+        # metrics and bound evidence belong together.
+        weights = (min if objective_direction == "minimize" else max)(eligible, key=eligible.__getitem__, default="current")
+        id_metrics, bound_cases = evaluations[weights]
+        current_metric = eligible.get(weights)
         # Non-finite values never enter the event: the local history and the observers keep finite evidence only.
         evaluated.update({f"id/{name}": value for name, value in id_metrics.items() if math.isfinite(value)})
         evaluated["validation/point"] = float(point)
         evaluated["validation/skipped_points"] = float(len(budget.skipped_points))
-        evaluated["validation/eligible"] = float(eligible)
+        evaluated["validation/eligible"] = float(current_metric is not None)
+        if weight_average is not None:
+            evaluated.update({f"weight_average/objective_{name}": value for name, value in eligible.items()})
         # A non-eligible point keeps its entry without a value.
         objective_history.append(
             {"point": point, "epoch": completed_epoch, "objective_id": objective_id, "value": current_metric, "bound_violations": bound_cases}
@@ -1330,6 +1502,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         if is_better and current_metric is not None:
             best_metric = current_metric
             best_epoch = completed_epoch
+            best_weights = weights
             with _checkpoint_publication_timer(timing, device):
                 best_payload = capture("best", best_kind, completed_epoch)
         # The steady physics monitor rejects non-finite predictions, so it follows complete ID validations only.
@@ -1337,7 +1510,9 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             _synchronize_device(device)
             physics_started = time.perf_counter()
             with _training_phase("physics_monitor", completed_epoch):
-                evaluated.update(evaluate_physics_monitor(model, eval_loader, train_loss, device, scaling, max_cases=physics_monitor_max_cases))
+                evaluated.update(
+                    evaluate_physics_monitor(validated_models[weights], eval_loader, train_loss, device, scaling, max_cases=physics_monitor_max_cases)
+                )
             _synchronize_device(device)
             evaluated["system/physics_monitor_duration_seconds"] = time.perf_counter() - physics_started
             evaluated["system/physics_monitor_case_count"] = float(min(physics_monitor_max_cases, _loader_case_count(eval_loader)))
@@ -1373,6 +1548,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
                     scheduler=scheduler,
                     adapter=adapter,
                     attempt=attempt,
+                    weight_average=weight_average,
                 )
             if exact_end and budget.overrun > 0:
                 msg = f"A matched A1 must commit exactly B's transitions, one per unit; it exceeded them by {budget.overrun}."
@@ -1524,7 +1700,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         if last_checkpoint["completed_epoch"] != terminal_epoch:
             msg = "Last checkpoint does not represent the configured terminal epoch."
             raise RuntimeError(msg)
-        if best_checkpoint["best_metric"] != last_checkpoint["best_metric"] or best_checkpoint["best_epoch"] != last_checkpoint["best_epoch"]:
+        if any(best_checkpoint[key] != last_checkpoint[key] for key in ("best_metric", "best_epoch", "best_weights")):
             msg = "Best and last checkpoints disagree about the selected objective state."
             raise RuntimeError(msg)
 

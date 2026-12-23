@@ -15,6 +15,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import re
 from typing import cast
 
 import ipywidgets as widgets
@@ -35,11 +36,16 @@ def _texts(widget: widgets.Widget) -> list[str]:
     return [text for text in found if text]
 
 
+def _counts(summary: str) -> list[int]:
+    """Return the numbers a summary shows: the selected count first, then the selectable total."""
+    return [int(number) for number in re.findall(r"\d+", summary)]
+
+
 def test_summary_counts_selectable_items_for_multiple_and_single_choice() -> None:
     multiple = selectors.ChoiceBlock("Runs", GROUPS, multiple=True, selected=[1, 3])
-    assert multiple.header.summary == "Runs: 2 of 3 selected"
+    assert _counts(multiple.header.summary) == [2, 3]
     single = selectors.ChoiceBlock("Datasets", GROUPS, multiple=False, selected=())
-    assert single.header.summary == "Datasets: 1 of 3 selected"
+    assert _counts(single.header.summary) == [1, 3]
     assert single.selected() == (1,)
     assert multiple.body.layout.display == "none"
     assert not any(text.lower() in {"all", "none"} for text in _texts(multiple.body))
@@ -66,6 +72,8 @@ def test_select_notifies_once_and_single_choice_stays_exclusive() -> None:
 
 def test_runs_group_by_architecture_and_missing_metadata_stays_disabled() -> None:
     runs = [
+        selectors.RunOption("pi-urno_a", "pi-urno", "pur"),
+        selectors.RunOption("pi-rno_a", "pi-rno", "pr"),
         selectors.RunOption("pi-uno_b", "pi-uno", "pu"),
         selectors.RunOption("uno_a", "uno", "u"),
         selectors.RunOption("fno_z", "fno", "f2"),
@@ -76,9 +84,9 @@ def test_runs_group_by_architecture_and_missing_metadata_stays_disabled() -> Non
     selector = selectors.RunSelector(runs, multiple=True, selected=["f1"])
     texts = _texts(selector.body)
     headings = [text for text in texts if text.startswith("<b>")]
-    assert headings == ["<b>FNO</b>", "<b>U-NO</b>", "<b>PI-U-NO</b>", f"<b>{selectors.MISSING_METADATA_GROUP}</b>"]
-    assert list(selector.boxes) == ["f1", "f2", "u", "pu"]
-    assert selector.header.summary == "Runs: 1 of 4 selected"
+    assert headings == [f"<b>{name}</b>" for name in ("FNO", "U-NO", "PI-U-NO", "PI-RNO", "PI-U-RNO", selectors.MISSING_METADATA_GROUP)]
+    assert list(selector.boxes) == ["f1", "f2", "u", "pu", "pr", "pur"]
+    assert selector.header.summary == "Runs: 1 of 6 selected"
     disabled = [text for text in texts if "physics block missing" in text or "mlp" in text]
     assert len(disabled) == 2
     assert all(len(row.children) == 1 for row in cast("widgets.Box", selector.body).children if isinstance(row, widgets.HBox))

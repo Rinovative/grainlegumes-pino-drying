@@ -4,10 +4,10 @@ Responsibilities:
   - Admit base candidates: original first-attempt successes without support or schedule retry, transient ones at target;
     Train only, except for a material without Train cases, which takes any design kind
   - Order each material's candidates deterministically by maximin distance over the transformed keep-row coordinates
-  - Build per base the gate, the references R0, R_sin, R_gauss, R_texture, R_event, R_jitter and R_perturb, and the
+  - Build per base the gate, the references R0, R_texture, R_event, R_jitter and R_perturb, and the
     challenges of every tested row against each of its references
-  - Add the extra bases of the coupled-stream rows, and in stage B the fresh-base challenges of rows screened remove, the joint
-    test, and the constant-combination displacements of every prespecified merge whose two rows stage A tested
+  - Add the extra bases of the coupled-stream rows, and in stage B the fresh-base challenges of rows screened remove and the
+    joint test
   - Replan a roster version that replaces every base with a failed gate by its material's next unused base
 
 Design principles:
@@ -16,15 +16,13 @@ Design principles:
   - Every choice is a pure function of the frozen Source, the registry, and stage A's verdicts, so a replan yields the same digest
   - Every material of the Source design supplies its full quota of bases, or no roster is built
   - The keep-by-prior-evidence rows vary across bases and are never intervened on, except the R_texture partner
-  - Merges are prespecified here (E1) and confirmed in stage B regardless of the screening; stage A emits no merge verdict
 
 This module does NOT:
   - Run cases, write member records, or compute tolerances and verdicts
 
 Notes:
   Counts follow plan 223: steady 8 bases per material, transient 2 bases per material plus 2 extra bases for the four
-  coupled-stream rows; stage B uses 4 fresh bases per material for the joint test, of which the first 2 carry the challenges
-  and the 2 merge displacements (both ends of the jointly feasible segment of the constant combination at R0).
+  coupled-stream rows; stage B uses 4 fresh bases per material for the joint test, of which the first 2 carry the challenges.
   Bases are ordered from the candidate nearest the material's centroid, then by largest minimum distance to the chosen ones;
   ties follow case order. Coordinates are the registry transforms (log, logit, linear) scaled to the ID support.
 
@@ -84,19 +82,13 @@ _FRESH_JOINT_BASES: Final = 4
 # Each partner reference moves one partner from R0 to an active value: the largest feasible magnitude, the upper feasible
 # edge, or for the schedule simplex the variant with the event weight at its upper bound (plan 223, «Stage A»).
 _PARTNERS: Final = {
-    "R_sin": ("pressure_bc.sin_amp", "magnitude"),
-    "R_gauss": ("pressure_bc.gauss_amp", "magnitude"),
     "R_texture": ("initial_moisture.amplitude_db", "upper"),
     "R_event": ("schedule.component_weights", "event"),
     "R_jitter": ("permeability.orientation.jitter", "upper"),
     "R_perturb": ("bed.perturbations.amplitude", "upper"),
 }
+# The inlet shape rows act at R0: the nominal steepness is positive, so every shape row moves the solved inlet row there.
 _ROW_REFERENCES: Final = {
-    "pressure_bc.sin_freq": ("R_sin",),
-    "pressure_bc.sin_phase": ("R_sin",),
-    "pressure_bc.gauss_count": ("R_gauss",),
-    "pressure_bc.gauss_width": ("R_gauss",),
-    "pressure_bc.gauss_jitter": ("R_gauss",),
     "schedule.event_duration_rel": ("R_event",),
     "schedule.event_width_rel": ("R_event",),
     "permeability.orientation.smooth_len_rel": ("R_jitter",),
@@ -105,17 +97,7 @@ _ROW_REFERENCES: Final = {
     "bed.perturbations.sign_bias": ("R0", "R_perturb"),
 }
 _TEXTURE_ROW_PREFIX: Final = "initial_moisture.structure."
-# sin_phase levels: 0 and 2 pi give the same shape, so the nominal pi is challenged at pi -/+ pi/2 and at 0.
-_PHASE_LEVELS: Final = (("phase_minus", math.pi / 2), ("phase_plus", 3 * math.pi / 2), ("phase_zero", 0.0))
 _EMPTY_CONTRAST_TOLERANCE: Final = 1e-9
-# Prespecified exact merges (plan 223, E1): the permeability map reads strength and max_ratio only through
-# strength * (max_ratio - 1) (generation_cases_fields.py, principal_ratio). Value: (multiplier, ratio) of that product.
-_MERGES: Final = {
-    "merge:permeability.anisotropy.max_ratio+permeability.anisotropy.strength": (
-        "permeability.anisotropy.strength",
-        "permeability.anisotropy.max_ratio",
-    ),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,8 +188,6 @@ def _challenges(config: config_contract.GenerationConfig, case_index: int, row: 
     entry = _registry(config)[row]
     if entry["kind"] == "simplex":
         return [(f"simplex_{component}", _simplex_variant(entry, reference[row], str(component))) for component in entry["components"]]
-    if entry.get("transform") == "phase":
-        return list(_PHASE_LEVELS)
     if entry["kind"] == "integer":
         return [("low", int(entry["lower"])), ("high", int(entry["upper"]))]
     lower, upper = sampling_service.feasible_range(config, case_index, row, background=reference)
@@ -219,29 +199,13 @@ def _challenges(config: config_contract.GenerationConfig, case_index: int, row: 
     return levels
 
 
-def _merge_displacements(config: config_contract.GenerationConfig, case_index: int, merge: str, reference: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return the two constant-combination displacements of one merge at R0: both ends of the jointly feasible multiplier segment."""
-    multiplier, ratio = _MERGES[merge]
-    combination = float(reference[multiplier]) * (float(reference[ratio]) - 1.0)
-    if combination <= 0.0:
-        message = f"{merge}: the combination is not positive at R0, so a constant-combination displacement is undefined."
-        raise ValueError(message)
-    low, high = sampling_service.feasible_range(config, case_index, multiplier, background=reference)
-    ratio_low, ratio_high = sampling_service.feasible_range(config, case_index, ratio, background=reference)
-    low = max(low, combination / (ratio_high - 1.0))
-    high = high if ratio_low <= 1.0 else min(high, combination / (ratio_low - 1.0))
-    return [{**reference, multiplier: value, ratio: 1.0 + combination / value} for value in (low, high)]
-
-
 def _slug(text: str) -> str:
     """Return one lowercase member-id component."""
     return text.lower().replace(".", "_")
 
 
-def _members_for_base(
-    candidate: _Candidate, rows: tuple[str, ...], *, joint: Mapping[str, Any] | None = None, merges: tuple[str, ...] = ()
-) -> list[dict[str, Any]]:
-    """Return the gate, the references the rows and merges need, the challenges, the merge displacements, and an optional joint member."""
+def _members_for_base(candidate: _Candidate, rows: tuple[str, ...], *, joint: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return the gate, the references the rows need, the challenges, and an optional joint member."""
     base = candidate.base
     prefix = f"{base['material_family']}-{base['case_id']}"
     gate_id = f"{prefix}-gate"
@@ -252,7 +216,7 @@ def _members_for_base(
         return {"member_id": member_id, "role": role, "base": dict(base), **defaults, **fields, "intervention": canonical}
 
     members = [entry(gate_id, "gate", gate_member_id=None)]
-    kinds = {kind for row in rows for kind in reference_kinds(row)} | ({"R0"} if rows or merges else set())
+    kinds = {kind for row in rows for kind in reference_kinds(row)} | ({"R0"} if rows else set())
     missing = sorted(kinds - set(candidate.references))
     if missing:
         message = f"Base {prefix} lacks the references {missing} its rows need."
@@ -262,14 +226,6 @@ def _members_for_base(
         for kind in roster_service.REFERENCE_KINDS
         if kind in kinds
     )
-    for number, merge in enumerate(merges, start=1):
-        displacements = _merge_displacements(candidate.config, candidate.case_index, merge, candidate.references["R0"])
-        members.extend(
-            entry(
-                f"{prefix}-merge{number}-d{index}", "challenge", reference_member_id=f"{prefix}-ref-r0", row=merge, level="merge", intervention=value
-            )
-            for index, value in enumerate(displacements, start=1)
-        )
     for row in rows:
         for position, kind in enumerate(reference_kinds(row)):
             reference = candidate.references[kind]
@@ -416,14 +372,12 @@ def build_stage_b(task: str, test_id: str, stage_a_test_id: str, *, storage_root
     """
     Return the stage-B confirmation roster built from stage A's verdicts.
 
-    Rows screened remove get fresh-base challenges and the joint removal test. Every prespecified merge whose two rows
-    stage A tested gets two constant-combination displacements per challenge base, whatever their screening verdicts.
+    Rows screened remove get fresh-base challenges and the joint removal test.
 
     Raises
     ------
     ValueError
-        If the verdicts do not belong to stage A's roster or carry a merge verdict, nothing is screened remove and no merge
-        applies, or fresh bases run short.
+        If the verdicts do not belong to stage A's roster, nothing is screened remove, or fresh bases run short.
 
     """
     directory_a = common.paths.resolve_field_test_dir(task, stage_a_test_id, storage_root=storage_root)
@@ -437,15 +391,12 @@ def build_stage_b(task: str, test_id: str, stage_a_test_id: str, *, storage_root
         or verdicts.get("roster_version") != version_a
         or verdicts.get("stage") != "A"
         or not isinstance(verdicts.get("tolerances_sha256"), str)
-        or any(row["verdict"] == "merge" for row in verdicts["rows"])
     ):
-        message = f"Stage-A verdicts do not belong to roster version {version_a} or carry a merge verdict: {verdicts_path}"
+        message = f"Stage-A verdicts do not belong to roster version {version_a}: {verdicts_path}"
         raise ValueError(message)
     removals = tuple(str(row["row"]) for row in verdicts["rows"] if row["verdict"] == "remove")
-    tested = {str(member["row"]) for member in roster_a["members"] if member["role"] == "challenge"}
-    merges = tuple(name for name, pair in _MERGES.items() if set(pair) <= tested)
-    if not removals and not merges:
-        message = "Stage A screened no row remove and tested no prespecified merge pair; stage B has nothing to confirm."
+    if not removals:
+        message = "Stage A screened no row remove; stage B has nothing to confirm."
         raise ValueError(message)
     ordered, excluded = ordered_candidates(task, roster_a["base_source"], storage_root=storage_root)
     used = {(str(member["base"]["material_family"]), str(member["base"]["case_id"])) for member in roster_a["members"]}
@@ -457,11 +408,8 @@ def build_stage_b(task: str, test_id: str, stage_a_test_id: str, *, storage_root
                 message = f"Rows screened remove are not tested rows of {material}: {unknown}"
                 raise ValueError(message)
             registry = _registry(candidate.config)
-            joint = {row: _nominal(registry[row], row) for row in removals} or None
-            challenged = position < _FRESH_CHALLENGE_BASES
-            if joint is None and not challenged:
-                continue
-            members.extend(_members_for_base(candidate, removals if challenged else (), joint=joint, merges=merges if challenged else ()))
+            joint = {row: _nominal(registry[row], row) for row in removals}
+            members.extend(_members_for_base(candidate, removals if position < _FRESH_CHALLENGE_BASES else (), joint=joint))
     derived_from = {
         "test_id": stage_a_test_id,
         "roster_sha256": str(roster_a["roster_sha256"]),
@@ -479,14 +427,14 @@ def build_stage_b(task: str, test_id: str, stage_a_test_id: str, *, storage_root
         max_attempts=MAX_ATTEMPTS,
         derived_from=derived_from,
     )
-    return roster, {"removals": list(removals), "merges": list(merges), "excluded": excluded}
+    return roster, {"removals": list(removals), "excluded": excluded}
 
 
 def replace_failed_bases(task: str, test_id: str, *, storage_root: Path | str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Return the next roster version: every base whose gate sealed a failure is replaced by its material's next unused base.
 
-    The replacement base gets the failed base's members anew (the same rows, merges, and joint test); every earlier member
+    The replacement base gets the failed base's members anew (the same rows and joint test); every earlier member
     stays unchanged, so the failed base keeps its sealed records and the replacement is recorded in ``replacements``.
 
     Raises
@@ -515,12 +463,11 @@ def replace_failed_bases(task: str, test_id: str, *, storage_root: Path | str | 
         material = str(gate["base"]["material_family"])
         members = [item for item in roster["members"] if item["base"] == gate["base"]]
         challenges = [item for item in members if item["role"] == "challenge"]
-        rows = tuple(dict.fromkeys(str(item["row"]) for item in challenges if item["level"] != "merge"))
-        merges = tuple(dict.fromkeys(str(item["row"]) for item in challenges if item["level"] == "merge"))
+        rows = tuple(dict.fromkeys(str(item["row"]) for item in challenges))
         joint = next((item["intervention"] for item in members if item["role"] == "joint"), None)
         candidate = _take(ordered, material, 1, skip=used)[0]
         used.add((material, candidate.base["case_id"]))
-        added.extend(_members_for_base(candidate, rows, joint=joint, merges=merges))
+        added.extend(_members_for_base(candidate, rows, joint=joint))
         replacements.append(
             {
                 "material_family": material,

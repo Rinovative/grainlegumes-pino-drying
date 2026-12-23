@@ -5,12 +5,14 @@ training:
   budget_epochs: 600  # Budget K in passes over the full Train set, counted in seen units (a Train subset gets the same number); validation and the physics monitor run at each 1/20 of it; ID test and OOD are never evaluated in training, only by the separate artifact step. It names the run (seed-N__ep-E__k-k__sch-S), so another budget is another run; a study trains a fraction of it.
   units_per_update: 16  # k, Train cases per optimizer update (one case is one unit); every case counts once per epoch.
   memory_batch: 16  # Cases computed at once; gradients accumulate up to k, so it changes only floating-point rounding, never the science.
+  weight_average: null  # Decay in (0, 1) of an exponential average of the weights, validated beside the current ones at every point; the better of the two becomes the best checkpoint. null keeps none.
 
 data:
   train_dataset: null  # Exact built Dataset ID; null needs --train-dataset.
   train_subset: null  # null trains on every Train case; a power of two N trains on the first N Train cases per ID material (learning curve).
   evaluation_batch_size: 32  # Cases per evaluation batch; memory only, metrics accumulate over the whole role.
   spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 only for the stride comparison, and a stride that does not tile the grid is refused.
+  mirror: true  # Reflect each drawn Train case left to right with probability one half (u and Kxy change sign), exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built Datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
   num_workers: 8  # Data-loader worker processes; the loader benchmark measured 893 items/s with 8 workers against 763 with 0.
   pin_memory: true  # Page-locked host memory for faster host-to-GPU copies.

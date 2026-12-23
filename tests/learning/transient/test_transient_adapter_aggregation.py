@@ -4,6 +4,7 @@ Responsibilities:
   - Check rollout scoring with the one-step guardrail view
   - Check that physical moisture telemetry accumulates in float64 and stays finite for finite float32 predictions
   - Check that grain-moisture validation errors are reduced per case, then over cases and materials
+  - Check that a validation over several model steps reports the mean over steps of each step's value
   - Check that one non-finite case leaves a validation without metric values, and the per-channel bound diagnostics
 
 Design principles:
@@ -176,6 +177,41 @@ def test_adapter_evaluation_scores_the_rollout_and_guards_with_the_one_step_view
     assert values["guardrail/one_step/metric"] == 1.0
     assert values["nonfinite_cases"] == 0.0
     assert metric.masks[0] is not None
+
+
+def _stepped_views(errors: tuple[float, ...], steps: tuple[float, ...] | None) -> adapter_contract.AdapterEvaluationViews:
+    """Return views whose rows miss a zero target by ``errors`` everywhere, at the model steps ``steps``."""
+    target = torch.zeros(len(errors), 2, 4, 1, 1)
+    prediction = target + torch.tensor(errors).view(-1, 1, 1, 1, 1)
+    return adapter_contract.AdapterEvaluationViews(
+        physical_prediction=prediction,
+        physical_target=target,
+        one_step_physical_prediction=prediction,
+        sample_count=len(errors),
+        processed_target_transitions=2 * len(errors),
+        case_complete=torch.ones(len(errors), dtype=torch.bool),
+        bound_violations={},
+        time_steps_h=steps,
+    )
+
+
+def test_validation_with_several_model_steps_is_the_mean_over_steps_of_each_steps_value() -> None:
+    """Row a at 0.25 h misses by 1 and rows b, c at 1 h by 3 and 5: the steps score 1 and 4, so 2.5, not the pooled 3."""
+    batches = [
+        {**_batch("a", "b"), "views": _stepped_views((1.0, 3.0), (0.25, 1.0))},
+        {**_batch("c"), "views": _stepped_views((5.0,), (1.0,))},
+    ]
+
+    values = loop._eval_adapter_one_epoch(nn.Identity(), batches, {"metric": _Metric()}, torch.device("cpu"), _BatchViewsAdapter())
+
+    assert values["metric"] == pytest.approx(2.5)
+    assert values["guardrail/one_step/metric"] == pytest.approx(2.5)
+    one_step = [{**_batch("b", "c"), "views": _stepped_views((3.0, 5.0), (1.0, 1.0))}]
+    single = loop._eval_adapter_one_epoch(nn.Identity(), one_step, {"metric": _Metric()}, torch.device("cpu"), _BatchViewsAdapter())
+    assert single["metric"] == pytest.approx(4.0)
+    mixed = [{**_batch("a"), "views": _stepped_views((1.0,), (0.25,))}, {**_batch("b"), "views": _stepped_views((3.0,), None)}]
+    with pytest.raises(ValueError, match="model steps for every batch or for none"):
+        loop._eval_adapter_one_epoch(nn.Identity(), mixed, {"metric": _Metric()}, torch.device("cpu"), _BatchViewsAdapter())
 
 
 class _IncompleteSecondBatchAdapter(_EvalAdapter):

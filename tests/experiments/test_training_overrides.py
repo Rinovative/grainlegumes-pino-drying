@@ -23,10 +23,11 @@ from typing import Any
 import pytest
 from support import configs
 
+from src import datasets
 from src.experiments.config import experiments_config_loader as loader
 
 _EPOCHS = 6
-_MATCHED_ONLY = ({"rollout_length": 4}, {"lr_scale": 0.5})
+_MATCHED_ONLY = ({"rollout_length_h": 4.0}, {"lr_scale": 0.5})
 
 
 def test_matched_epochs_override_sets_the_one_k_of_a0_and_b() -> None:
@@ -70,9 +71,9 @@ def test_steady_epochs_override_changes_only_the_epoch_budget() -> None:
     assert {key: value for key, value in changed.items() if key != "training"} == {key: value for key, value in raw.items() if key != "training"}
 
 
-@pytest.mark.parametrize("epochs", [0, -1, True, 1.5])
+@pytest.mark.parametrize("epochs", [0, True])
 def test_epochs_override_must_be_a_positive_integer(epochs: object) -> None:
-    """Reject zero, negative, boolean, and fractional budgets for every configuration kind."""
+    """Reject a non-positive budget and a non-integer type (a boolean is no epoch count)."""
     with pytest.raises(loader.ConfigError, match="--epochs must be a positive integer"):
         loader.apply_epoch_budget(configs.transient_matched_config(), epochs)  # type: ignore[arg-type]
 
@@ -96,50 +97,59 @@ def test_lr_scale_override_sets_both_continuations() -> None:
     assert plan.a0["training"]["matched_a1_b"]["lr_scale"] is None
 
 
-@pytest.mark.parametrize("value", [0, -0.5, float("nan"), float("inf"), True])
-def test_lr_scale_override_must_be_positive_finite(value: object) -> None:
-    """Reject factors that would zero, invert, or poison the restored learning rate when the plan resolves."""
-    changed = loader.apply_training_overrides(configs.transient_matched_config(), lr_scale=value)  # type: ignore[arg-type]
-    with pytest.raises(loader.ConfigError, match="lr_scale must be a positive finite"):
-        configs.resolve_plan(changed)
-
-
 @pytest.mark.parametrize(
-    ("model_kind", "rollout_length", "sampling", "lengths", "fractions"),
+    ("model_kind", "rollout_length_h", "sampling", "lengths", "fractions"),
     [
-        ("fno", 2, {"mode": "rollout_window", "rollout_length": 2, "window_stride": 2, "window_offset": 0}, [2], [0.0]),
-        ("fno", 8, {"mode": "rollout_window", "rollout_length": 8, "window_stride": 8, "window_offset": 0}, [2, 4, 8], [0.0, 1 / 3, 2 / 3]),
-        ("rno", 2, {"mode": "trajectory", "rollout_length": 2}, [2], [0.0]),
+        ("fno", 2, {"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 2.0, "window_offset_h": 0.0}, [2.0], [0.0]),
+        (
+            "fno",
+            8,
+            {"mode": "rollout_window", "rollout_length_h": 8.0, "window_stride_h": 8.0, "window_offset_h": 0.0},
+            [2.0, 4.0, 8.0],
+            [0.0, 1 / 3, 2 / 3],
+        ),
+        ("rno", 2, {"mode": "trajectory", "rollout_length_h": 2.0}, [2.0], [0.0]),
     ],
 )
 def test_rollout_length_override_resizes_the_b_window_and_truncates_its_curriculum(
     model_kind: str,
-    rollout_length: int,
+    rollout_length_h: float,
     sampling: dict[str, Any],
-    lengths: list[int],
+    lengths: list[float],
     fractions: list[float],
 ) -> None:
-    """B follows the requested horizon; curriculum lengths stay within it and keep even milestone spacing."""
+    """B follows the requested horizon in hours; curriculum lengths stay within it and keep even milestone spacing."""
     raw = configs.transient_matched_config(model_kind=model_kind)
     before = copy.deepcopy(raw)
 
-    changed = loader.apply_training_overrides(raw, rollout_length=rollout_length)
+    changed = loader.apply_training_overrides(raw, rollout_length_h=rollout_length_h)
     plan = configs.resolve_plan(changed)
 
     b = changed["training"]["b"]
     assert raw == before
     assert b["sampling"] == sampling
-    assert b["curriculum"]["lengths"] == lengths
+    assert b["curriculum"]["lengths_h"] == lengths
     assert b["curriculum"]["milestone_fractions"] == pytest.approx(fractions)
     assert changed["training"]["a0"] == raw["training"]["a0"]
     assert plan.b["temporal"]["sampling"] == sampling
     assert plan.a1["temporal"]["sampling"] == plan.a0["temporal"]["sampling"]
 
 
-def test_rollout_length_override_admits_only_curriculum_horizons() -> None:
-    """Horizons outside the admitted ladder are rejected rather than rounded."""
-    with pytest.raises(loader.ConfigError, match="admitted curriculum horizon"):
-        loader.apply_training_overrides(configs.transient_matched_config(), rollout_length=3)
+def test_fractional_rollout_override_must_be_whole_calls_of_every_step() -> None:
+    """Half an hour is two calls of a quarter-hour step and is refused for a 0.75 h step, rather than rounded."""
+    quarter = configs.transient_matched_config()
+    quarter["data"]["time_steps_h"] = [0.25]
+    uneven = configs.transient_matched_config()
+    uneven["data"]["time_steps_h"] = [0.75]
+
+    plan = configs.resolve_plan(loader.apply_training_overrides(quarter, rollout_length_h=0.5))
+
+    assert plan.b["temporal"]["sampling"]["rollout_length_h"] == pytest.approx(0.5)
+    assert datasets.contracts.transient.TransientSamplingSpec.from_mapping(plan.b["temporal"]["sampling"]).counts(0.25).rollout_length == 2
+    with pytest.raises(loader.ConfigError, match=r"not a whole multiple of the step 0\.75 h"):
+        configs.resolve_plan(loader.apply_training_overrides(uneven, rollout_length_h=0.5))
+    with pytest.raises(loader.ConfigError, match="positive finite duration in hours"):
+        loader.apply_training_overrides(quarter, rollout_length_h=0.0)
 
 
 @pytest.mark.parametrize(

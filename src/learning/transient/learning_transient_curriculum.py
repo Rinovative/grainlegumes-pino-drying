@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Draw one self-fed rollout horizon and one valid origin per window, capped at short windows
+  - Convert curriculum horizons and the trajectory window of recurrent models from hours to model calls of each trained step
   - Persist private random sampling state at update-group boundaries
   - Bind A0, B, and A1 comparison arms to immutable teacher-handoff and B-receipt evidence
   - Account completed optimizer work: steps, microbatches, transitions, peak memory and validation time
@@ -9,6 +10,8 @@ Responsibilities:
 
 Design principles:
   - Curriculum progress is the stage budget fraction committed before an update group, in B its supervised transitions
+  - Horizons are configured and reported in hours; draws, caps and origins are model calls on one chain at its step
+  - One conversion turns horizons into whole calls of a step, at least one each, for validation and draws alike
   - Shorter horizons retain positive probability after later milestones
   - Completed groups retain transition accounting; their time is only on the stage budget's optimisation clock
 
@@ -20,6 +23,7 @@ This module does NOT:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -28,9 +32,12 @@ from typing import Any, ClassVar, Final, Literal, overload
 
 import torch
 
+from src import domain
+from src.learning.models import learning_models_factory as model_factory
+
 TrainingStage = Literal["stage_a_teacher_forcing", "stage_b_self_fed"]
 ComparisonArm = Literal["A0", "B", "A1"]
-DEFAULT_ROLLOUT_LENGTHS: Final = (2, 4, 8, 16, 32)
+DEFAULT_ROLLOUT_LENGTHS_H: Final = (2.0, 4.0, 8.0, 16.0, 32.0)
 DEFAULT_MILESTONE_FRACTIONS: Final = (0.0, 0.2, 0.4, 0.6, 0.8)
 # Immutable controller semantics shared by checkpoint admission and the stage digest.
 _CONTROLLER_IDENTITY_FIELDS: Final = ("arm", "stage", "config_digest", "teacher_handoff", "matched_receipt_sha256")
@@ -40,7 +47,7 @@ _SHA256_LENGTH: Final = 64
 _TERMINAL_VALUES_NOT_IN_HISTORY: Final = frozenset({"arm", "stage", "matched_receipt_sha256"})
 _TERMINAL_HISTORY_RENAMES: Final = {
     "active_stage": "curriculum_active_stage",
-    "max_horizon": "curriculum_max_horizon",
+    "max_horizon_h": "curriculum_max_horizon_h",
     "draw_index": "curriculum_draw_index",
 }
 
@@ -128,11 +135,10 @@ class TeacherHandoffIdentity:
     task_contract_sha256: str
     tensorizer_sha256: str
     model_kind: str
-    input_profile: str
 
     def __post_init__(self) -> None:
         """Reject incomplete handoff identity fields."""
-        for label in ("source_run_name", "model_kind", "input_profile"):
+        for label in ("source_run_name", "model_kind"):
             value = getattr(self, label)
             if not isinstance(value, str) or not value:
                 msg = f"{label} must be a non-empty string."
@@ -154,7 +160,6 @@ class TeacherHandoffIdentity:
             "task_contract_sha256": self.task_contract_sha256,
             "tensorizer_sha256": self.tensorizer_sha256,
             "model_kind": self.model_kind,
-            "input_profile": self.input_profile,
         }
 
     @classmethod
@@ -167,7 +172,6 @@ class TeacherHandoffIdentity:
             "task_contract_sha256",
             "tensorizer_sha256",
             "model_kind",
-            "input_profile",
         }
         if not isinstance(value, Mapping) or set(value) != expected:
             msg = "Teacher handoff evidence does not match the current strict schema."
@@ -177,25 +181,26 @@ class TeacherHandoffIdentity:
 
 @dataclass(frozen=True, slots=True)
 class RolloutCurriculum:
-    """Describe an admitted continuous Stage-B horizon schedule."""
+    """
+    Describe an admitted continuous Stage-B horizon schedule in physical hours.
 
-    DEFAULT_LENGTHS: ClassVar[tuple[int, ...]] = DEFAULT_ROLLOUT_LENGTHS
+    ``lengths_h`` are strictly increasing positive rollout horizons in hours; :meth:`calls`
+    converts them to model calls of one model step, which must divide every one of them
+    into at least one call.
+    """
+
+    DEFAULT_LENGTHS_H: ClassVar[tuple[float, ...]] = DEFAULT_ROLLOUT_LENGTHS_H
     DEFAULT_MILESTONE_FRACTIONS: ClassVar[tuple[float, ...]] = DEFAULT_MILESTONE_FRACTIONS
-    lengths: tuple[int, ...] = DEFAULT_LENGTHS
+    lengths_h: tuple[float, ...] = DEFAULT_LENGTHS_H
     milestone_fractions: tuple[float, ...] = DEFAULT_MILESTONE_FRACTIONS
 
     def __post_init__(self) -> None:
-        """Reject unbounded, unordered, or epoch-defined schedules."""
-        lengths = tuple(self.lengths)
-        allowed = (*DEFAULT_ROLLOUT_LENGTHS, 64)
-        if lengths == (1,):
-            pass
-        elif not lengths or tuple(sorted(set(lengths))) != lengths or any(length not in allowed for length in lengths):
-            msg = "Curriculum lengths must be the one-step horizon or increasing members of 2, 4, 8, 16, 32, optionally 64."
+        """Reject empty, non-positive, non-finite, unordered, or epoch-defined schedules."""
+        lengths = tuple(domain.time_axis.positive_hours(length, label="Curriculum lengths_h entry") for length in self.lengths_h)
+        if not lengths or any(later <= earlier for earlier, later in itertools.pairwise(lengths)):
+            msg = f"Curriculum lengths_h must be a non-empty, strictly increasing tuple of hours, got {list(lengths)}."
             raise ValueError(msg)
-        elif lengths[: len(DEFAULT_ROLLOUT_LENGTHS)] != DEFAULT_ROLLOUT_LENGTHS and lengths != DEFAULT_ROLLOUT_LENGTHS[: len(lengths)]:
-            msg = "Curriculum lengths must retain the canonical ordered prefix."
-            raise ValueError(msg)
+        object.__setattr__(self, "lengths_h", lengths)
         if len(self.milestone_fractions) != len(lengths) or self.milestone_fractions[0] != 0.0:
             msg = "Curriculum milestones must align with lengths and begin at zero."
             raise ValueError(msg)
@@ -217,13 +222,29 @@ class RolloutCurriculum:
                 stage = index
         return stage
 
-    def eligible_lengths(self, progress: float) -> tuple[int, ...]:
-        """Return positive-probability horizons through the active stage."""
-        return self.lengths[: self.active_stage(progress) + 1]
+    def eligible_lengths_h(self, progress: float) -> tuple[float, ...]:
+        """Return positive-probability horizons in hours through the active stage."""
+        return self.lengths_h[: self.active_stage(progress) + 1]
+
+    def calls(self, step_h: float) -> tuple[int, ...]:
+        """
+        Return every horizon as model calls of one model step; the one conversion of horizons to calls.
+
+        Raises
+        ------
+        ValueError
+            If a horizon is not a whole multiple of ``step_h`` or shorter than one call of it.
+
+        """
+        calls = tuple(domain.time_axis.steps_in(length, step_h, label="curriculum length") for length in self.lengths_h)
+        if min(calls) < 1:
+            msg = f"Curriculum lengths_h {list(self.lengths_h)} h hold a horizon shorter than one call of the step {step_h} h."
+            raise ValueError(msg)
+        return calls
 
     def as_dict(self) -> dict[str, Any]:
         """Return strict serializable curriculum semantics."""
-        return {"lengths": list(self.lengths), "milestone_fractions": list(self.milestone_fractions)}
+        return {"lengths_h": list(self.lengths_h), "milestone_fractions": list(self.milestone_fractions)}
 
     @property
     def digest(self) -> str:
@@ -239,7 +260,7 @@ class RolloutCurriculumState:
     generator: torch.Generator
     draw_index: int = 0
     active_stage: int = 0
-    max_horizon: int = 2
+    max_horizon_h: float = DEFAULT_ROLLOUT_LENGTHS_H[0]
     progress: float = 0.0
     completed_milestones: tuple[int, ...] = ()
 
@@ -248,26 +269,36 @@ class RolloutCurriculumState:
         """Create an isolated CPU generator from one explicit seed."""
         generator = torch.Generator(device="cpu")
         generator.manual_seed(_nonnegative_int(seed, label="seed"))
-        return cls(curriculum=curriculum, generator=generator)
+        return cls(curriculum=curriculum, generator=generator, max_horizon_h=curriculum.lengths_h[0])
 
-    def draw(self, *, progress: float, available_lengths: Sequence[int]) -> tuple[tuple[int, int], ...]:
+    def draw(self, *, progress: float, windows: Sequence[tuple[float, int]]) -> tuple[tuple[int, int], ...]:
         """
         Draw one horizon and one valid origin for every window, in the given order.
 
-        Each horizon is drawn uniformly from the lengths eligible at ``progress`` and
-        capped at its window's length, so a window shorter than the drawn horizon is
-        rolled out over its whole length. Returns ``(horizon, origin)`` per window.
+        ``windows`` holds each window's model step in hours and its length in model calls
+        on one chain. Each horizon is drawn uniformly from the hours eligible at
+        ``progress``, converted to calls of the window's step and capped at its length, so
+        a window shorter than the drawn horizon is rolled out over its whole length.
+        Returns ``(horizon, origin)`` per window, both in model calls.
+
+        Raises
+        ------
+        ValueError
+            If a window length is not a positive integer or :meth:`RolloutCurriculum.calls`
+            refuses the window's step.
+
         """
-        eligible = self.curriculum.eligible_lengths(progress)
+        eligible = len(self.curriculum.eligible_lengths_h(progress))
         draws: list[tuple[int, int]] = []
-        for length in available_lengths:
+        for step_h, length in windows:
             available = _positive_int(length, label="available_length")
-            horizon = min(eligible[int(torch.randint(len(eligible), (1,), generator=self.generator).item())], available)
+            calls = self.curriculum.calls(step_h)
+            horizon = min(calls[int(torch.randint(eligible, (1,), generator=self.generator).item())], available)
             draws.append((horizon, self._sample_origin(available_length=available, horizon=horizon)))
             self.draw_index += 1
         self.progress = float(progress)
         self.active_stage = self.curriculum.active_stage(progress)
-        self.max_horizon = self.curriculum.lengths[self.active_stage]
+        self.max_horizon_h = self.curriculum.lengths_h[self.active_stage]
         self.completed_milestones = tuple(
             index for index, milestone in enumerate(self.curriculum.milestone_fractions) if progress + 1.0e-12 >= milestone
         )
@@ -297,7 +328,7 @@ class RolloutCurriculumState:
             "generator_state": self.generator.get_state().tolist(),
             "draw_index": self.draw_index,
             "active_stage": self.active_stage,
-            "max_horizon": self.max_horizon,
+            "max_horizon_h": self.max_horizon_h,
             "progress": self.progress,
             "completed_milestones": list(self.completed_milestones),
         }
@@ -310,7 +341,7 @@ class RolloutCurriculumState:
             "generator_state",
             "draw_index",
             "active_stage",
-            "max_horizon",
+            "max_horizon_h",
             "progress",
             "completed_milestones",
         }
@@ -326,7 +357,11 @@ class RolloutCurriculumState:
         self.generator.set_state(state)
         self.draw_index = _nonnegative_int(value["draw_index"], label="draw_index")
         self.active_stage = _nonnegative_int(value["active_stage"], label="active_stage")
-        self.max_horizon = _positive_int(value["max_horizon"], label="max_horizon")
+        max_horizon_h = value["max_horizon_h"]
+        if max_horizon_h not in self.curriculum.lengths_h:
+            msg = "max_horizon_h must be one of the curriculum lengths_h."
+            raise ValueError(msg)
+        self.max_horizon_h = float(max_horizon_h)
         self.progress = float(_finite_nonnegative(value["progress"], label="progress"))
         if self.progress > 1.0:
             msg = "progress must not exceed one."
@@ -433,10 +468,11 @@ class TransientTrainingSpec:
     Bind one transient stage to a model, controller and, in Stage B, its curriculum.
 
     Only Stage B draws self-fed rollout horizons, so only Stage B has a curriculum and
-    its seed; teacher-forced Stage A has neither. ``trajectory_window`` is the window
-    length the RNO cuts from whole trajectories: its hidden state carries across
-    consecutive windows while gradients stop at each window boundary. Stateless models
-    leave it ``None``.
+    its seed; teacher-forced Stage A has neither. ``time_steps_h`` are the run's trained
+    model steps in hours, ascending. ``trajectory_window_h`` is the window duration a
+    recurrent model cuts from whole chains: its hidden state carries across consecutive windows of
+    one chain while gradients stop at each window boundary. Stateless models leave it
+    ``None``. Every duration must be a whole multiple of every trained step.
     """
 
     stage: TrainingStage
@@ -444,27 +480,45 @@ class TransientTrainingSpec:
     controller: MatchedComputeController
     curriculum: RolloutCurriculum | None
     curriculum_seed: int | None
-    trajectory_window: int | None = None
+    time_steps_h: tuple[float, ...]
+    trajectory_window_h: float | None = None
 
     def __post_init__(self) -> None:
-        """Reject incompatible stage, controller, curriculum and horizon selections."""
-        if self.model_kind not in {"fno", "uno", "rno"}:
-            msg = "Transient model_kind must be fno, uno, or rno."
+        """Reject incompatible stage, controller, curriculum, step and horizon selections."""
+        if self.model_kind not in model_factory.TRANSIENT_MODEL_KINDS:
+            msg = f"Transient model_kind must be one of {sorted(model_factory.TRANSIENT_MODEL_KINDS)}."
             raise ValueError(msg)
+        steps = tuple(self.time_steps_h)
+        if not steps or any(isinstance(step, bool) or not isinstance(step, (int, float)) for step in steps):
+            msg = "time_steps_h must be a non-empty tuple of model steps in hours."
+            raise ValueError(msg)
+        steps = tuple(float(step) for step in steps)
+        if tuple(sorted(set(steps))) != steps or any(not math.isfinite(step) or step <= domain.time_axis.TIME_TOLERANCE_H for step in steps):
+            msg = "time_steps_h must be distinct, ascending, positive and finite."
+            raise ValueError(msg)
+        object.__setattr__(self, "time_steps_h", steps)
+        if self.trajectory_window_h is not None:
+            object.__setattr__(self, "trajectory_window_h", _finite_nonnegative(self.trajectory_window_h, label="trajectory_window_h"))
+        for step in steps:
+            self.window_calls(step)
+            if self.curriculum is not None:
+                self.curriculum.calls(step)
         self_fed = self.stage == "stage_b_self_fed"
         if self_fed != (self.curriculum is not None) or self_fed != (self.curriculum_seed is not None):
             msg = "Exactly Stage B draws rollout horizons and has a curriculum and its seed; Stage A has neither."
             raise ValueError(msg)
         if self.curriculum_seed is not None:
             _nonnegative_int(self.curriculum_seed, label="curriculum_seed")
-        if (self.model_kind == "rno") != (self.trajectory_window is not None):
-            msg = "Exactly the recurrent RNO trains on trajectory windows."
+        if model_factory.carries_hidden_state(self.model_kind) != (self.trajectory_window_h is not None):
+            msg = "Exactly the models that carry a hidden state train on trajectory windows."
             raise ValueError(msg)
-        if self.trajectory_window is not None:
-            _positive_int(self.trajectory_window, label="trajectory_window")
-            if self.curriculum is not None and self.curriculum.lengths[-1] > self.trajectory_window:
-                msg = "Curriculum horizons must fit the trajectory window."
-                raise ValueError(msg)
+        if (
+            self.trajectory_window_h is not None
+            and self.curriculum is not None
+            and self.curriculum.lengths_h[-1] > self.trajectory_window_h + domain.time_axis.TIME_TOLERANCE_H
+        ):
+            msg = "Curriculum horizons must fit the trajectory window."
+            raise ValueError(msg)
         if self.stage != self.controller.stage:
             msg = "Training specification stage must match its compute controller."
             raise ValueError(msg)
@@ -475,6 +529,23 @@ class TransientTrainingSpec:
             msg = "Stage B requires the B comparison arm."
             raise ValueError(msg)
 
+    def window_calls(self, step_h: float) -> int | None:
+        """
+        Return the trajectory window of a recurrent model in model calls of one step, ``None`` for stateless models.
+
+        Raises
+        ------
+        ValueError
+            If ``step_h`` is not a trained step or does not divide the window.
+
+        """
+        if not any(abs(float(step_h) - step) <= domain.time_axis.TIME_TOLERANCE_H for step in self.time_steps_h):
+            msg = f"Model step {step_h} h is not one of the trained steps {list(self.time_steps_h)} h."
+            raise ValueError(msg)
+        if self.trajectory_window_h is None:
+            return None
+        return domain.time_axis.steps_in(self.trajectory_window_h, step_h, label="trajectory window")
+
     @property
     def digest(self) -> str:
         """Return immutable task-stage semantic identity excluding mutable work."""
@@ -484,7 +555,8 @@ class TransientTrainingSpec:
                 "model_kind": self.model_kind,
                 "curriculum": None if self.curriculum is None else self.curriculum.as_dict(),
                 "curriculum_seed": self.curriculum_seed,
-                "trajectory_window": self.trajectory_window,
+                "time_steps_h": list(self.time_steps_h),
+                "trajectory_window_h": self.trajectory_window_h,
                 "controller_identity": {
                     key: getattr(self.controller, key)
                     if key != "teacher_handoff"
@@ -509,7 +581,7 @@ def validate_terminal_evidence(
     controller : Mapping[str, Any]
         Terminal controller values without the handoff and digest identity, which the stage checkpoint binds.
     curriculum : Mapping[str, Any]
-        Terminal ``active_stage``, ``max_horizon`` and ``draw_index`` of a Stage B; empty for Stage A, which has no curriculum.
+        Terminal ``active_stage``, ``max_horizon_h`` and ``draw_index`` of a Stage B; empty for Stage A, which has no curriculum.
     final_record : Mapping[str, float]
         Last admitted completed-epoch history record; empty when the history holds none.
 

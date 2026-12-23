@@ -5,11 +5,17 @@ Responsibilities:
   - Write a published base Source case, a frozen roster (through the Generation roster authority), member seals, attempt
     outcomes and member cases in the interface layout, below the resolved field-test directory
   - Freeze stage A's tolerance table for a stage-B field test and bind it through the roster's ``derived_from``
-  - Build validation pairs whose prediction error pattern sets known tolerances
+  - Build validation pairs of runs at the fixture model step whose prediction error pattern sets known tolerances
 
 Design principles:
   - Fields are small (64 x 96 cells) but keep the real names, units, groups and JSON provenance encoding
   - Every variant is the base plus a scaled copy of one error pattern, so ratios against the tolerance are predictable
+  - Transient states are one closed form of time, so a case stored at a finer interval equals the hourly case at every
+    whole hour
+  - A transient case's f_wet_dm series ends at its stop and its final status repeats the last row, so the Dataset
+    completion-record validator admits it; the default series crosses the limit 0.05 at 3.5 h of an hourly case
+  - A stop after the last stored hour is an exact stop with its own ``exact_stop`` datasets, as the Generation writer
+    publishes it, so the completion is built on the stored hours and that stop
 
 This module does NOT:
   - Run Generation, a solver or a trained model
@@ -32,6 +38,10 @@ if TYPE_CHECKING:
 
 GRID = (64, 96)
 HOURS = np.arange(5, dtype=np.float64)
+MODEL_STEP_H = 1.0  # the fixture runs predict every stored hour
+# The default f_wet_dm series falls linearly over the stored times from 0.26 to 0.02: 0.08 at 3 h, so 0.05 at 3.5 h.
+WET_START = 0.26
+TIME_TO_TARGET_H = 3.5
 CAMPAIGN = "fixture-source"
 TEST_ID = "fixture-test"
 STAGE_A_TEST_ID = "fixture-stage-a"
@@ -66,11 +76,11 @@ def error_pattern(shape: tuple[int, ...]) -> np.ndarray:
     return np.broadcast_to(1.0 + x**2, shape).copy()
 
 
-def transient_states(seed: int) -> np.ndarray:
-    """Return drying-like states ``[5, 4, Y, X]`` of one base."""
-    time = HOURS[:, None, None]
+def transient_states(seed: int, times: np.ndarray) -> np.ndarray:
+    """Return drying-like states ``[time, 4, Y, X]`` of one base at the stored times in h."""
+    time = times[:, None, None]
     y = np.linspace(0.0, 1.0, GRID[0])[None, :, None]
-    base = np.zeros((len(HOURS), 4, *GRID))
+    base = np.zeros((len(times), 4, *GRID))
     base[:, 0] = 300.0 + 2.0 * time * (1.0 - 0.5 * y) + seed
     base[:, 1] = 0.6 - 0.05 * time * (1.0 - 0.5 * y)
     base[:, 2] = 200.0 - 10.0 * time * (1.0 - 0.5 * y)
@@ -85,12 +95,20 @@ def write_case_h5(
     fields: dict[str, np.ndarray] | None = None,
     times: np.ndarray | None = None,
     states: np.ndarray | None = None,
-    t_final: float = 3.5,
-    wet_final: float = 0.01,
+    t_final: float | None = None,
+    wet_final: float = 0.02,
     horizon: float = 10.0,
     wet_fractions: np.ndarray | None = None,
+    interval_h: float = 1.0,
 ) -> Path:
-    """Write one Source-format ``case.h5`` of either task and return its path; ``wet_fractions`` sets f_wet_dm per stored hour."""
+    """
+    Write one Source-format ``case.h5`` of either task and return its path.
+
+    A transient case stops at ``t_final``, by default its last stored time; a later stop is its exact stop, stored in
+    ``exact_stop`` with the last stored state. ``wet_fractions`` sets f_wet_dm per stored time (by default linear from
+    ``WET_START`` to ``wet_final``), ``wet_final`` is also f_wet_dm at an exact stop, and the final status repeats the
+    series' last row; ``interval_h`` is the stored interval the scientific config declares.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(path, "w") as handle:
         handle.attrs["schema_kind"] = "generation_source_case_hdf5"
@@ -102,7 +120,7 @@ def write_case_h5(
         values = fields if fields is not None else steady_fields(0)
         static = np.stack([values.get(name, np.ones(GRID)) for name in static_names]).astype(np.float32)
         _named(handle.create_group("static"), "fields", static, static_names)
-        config: dict[str, Any] = {"scientific_fixed_values": {"f_wet_dm_max": 0.05}, "time": {"stop": horizon}}
+        config: dict[str, Any] = {"scientific_fixed_values": {"f_wet_dm_max": 0.05}, "time": {"stop": horizon, "interval": interval_h}}
         provenance = handle.create_group("provenance")
         provenance.create_dataset("scientific_config_json", data=json.dumps(config), dtype=_STRING)
         if task == profiles.TRANSIENT_DRYING_PROFILE:
@@ -112,31 +130,45 @@ def write_case_h5(
             # The writer's hour classification tolerance: 16 eps times the largest time magnitude.
             handle.create_dataset("time", data=times).attrs["classification_atol"] = 16.0 * float(np.finfo(np.float64).eps) * max(1.0, horizon)
             _named(handle.create_group("transient"), "fields", states.astype(np.float32), profiles.TRANSIENT_FIELD_NAMES)
-            final = np.array([t_final, wet_final, 0.1, 0.12, 290.0, 310.0, 0.1, 0.7])
-            _named(handle.create_group("final_status"), "values", final, profiles.FINAL_STATUS_FIELDS)
-            # Global diagnostics hold the stored hours, then the exact stop when it lies after the last stored hour.
-            complete = np.append(times, t_final) if t_final > times[-1] else np.asarray(times)
-            per_hour = np.linspace(0.5, wet_final, len(times)) if wet_fractions is None else wet_fractions
+            stop = float(times[-1]) if t_final is None else t_final
+            # Global diagnostics hold the stored hours, then the exact stop when it lies after the last stored hour; as
+            # published, that stop also has its own exact_stop datasets, here holding the last stored state.
+            complete = np.append(times, stop) if stop > times[-1] else np.asarray(times)
+            if stop > times[-1]:
+                exact = handle.create_group("exact_stop")
+                exact.create_dataset("time", data=np.array([stop])).attrs["unit"] = "h"
+                _named(exact, "fields", states[-1].astype(np.float32), profiles.TRANSIENT_FIELD_NAMES)
+            per_hour = np.linspace(WET_START, wet_final, len(times)) if wet_fractions is None else wet_fractions
             diagnostics = np.zeros((complete.size, len(profiles.GLOBAL_FIELD_NAMES)))
             diagnostics[:, profiles.GLOBAL_FIELD_NAMES.index("t")] = complete
             diagnostics[:, profiles.GLOBAL_FIELD_NAMES.index("f_wet_dm")] = np.append(per_hour, wet_final)[: complete.size]
             _named(handle.create_group("global"), "values", diagnostics, profiles.GLOBAL_FIELD_NAMES)
+            final = np.array([stop, diagnostics[-1, profiles.GLOBAL_FIELD_NAMES.index("f_wet_dm")], 0.1, 0.12, 290.0, 310.0, 0.1, 0.7])
+            _named(handle.create_group("final_status"), "values", final, profiles.FINAL_STATUS_FIELDS)
             scalar_names = ("T_amb", "X_target_wb", "f_surf")
             _named(handle.create_group("scalar"), "values", np.array([293.15, 0.12, 0.5]), scalar_names)
     return path
 
 
-def case_kwargs(task: str, seed: int, *, scale: float = 0.0, **completion: float) -> dict[str, Any]:
-    """Return the ``write_case_h5`` arguments of base ``seed`` plus ``scale`` times the error pattern."""
+def case_kwargs(
+    task: str, seed: int, *, scale: float = 0.0, interval_h: float = 1.0, times: np.ndarray | None = None, **completion: Any
+) -> dict[str, Any]:
+    """
+    Return the ``write_case_h5`` arguments of base ``seed`` plus ``scale`` times the error pattern, every ``interval_h`` or at ``times``.
+
+    ``completion`` passes the stop, wet fractions and horizon through.
+    """
     if task == profiles.STEADY_FLOW_PROFILE:
         fields = steady_fields(seed)
         for name, size in (("p", 1.0), ("u", 1.0e-3), ("v", 1.0e-3)):
             fields[name] = fields[name] + scale * size * error_pattern(GRID)
         return {"task": task, "fields": fields}
-    states = transient_states(seed)
+    if times is None:
+        times = np.arange(round(float(HOURS[-1]) / interval_h) + 1) * interval_h
+    states = transient_states(seed, times)
     step = np.array([0.1, 0.002, 0.5, 0.5])[None, :, None, None]
-    states = states + scale * step * error_pattern(states.shape) * (1.0 + HOURS[:, None, None, None])
-    return {"task": task, "times": HOURS.copy(), "states": states, **completion}
+    states = states + scale * step * error_pattern(states.shape) * (1.0 + times[:, None, None, None])
+    return {"task": task, "times": times, "states": states, "interval_h": interval_h, **completion}
 
 
 def run_identity(run: str = "demo-run") -> dict[str, str]:
@@ -145,31 +177,35 @@ def run_identity(run: str = "demo-run") -> dict[str, str]:
 
 
 def validation_pairs(task: str, *, duration_error: float = 2.0, run: str = "demo-run") -> list[field_tests.tolerances.ValidationPair]:
-    """Return two validation pairs of the fixture run ``run`` whose prediction error is exactly the unit error pattern."""
+    """
+    Return two validation pairs of the fixture run ``run`` (transient: at ``MODEL_STEP_H``).
+
+    The prediction error is the unit error pattern; a transient prediction reaches the target ``duration_error`` h earlier.
+    """
+    step = None if task == profiles.STEADY_FLOW_PROFILE else MODEL_STEP_H
     pairs = []
     for seed in (0, 1):
-        reference = _fields(task, case_kwargs(task, seed))
-        prediction = _fields(task, case_kwargs(task, seed, scale=1.0, t_final=3.5 + duration_error))
-        pairs.append(field_tests.tolerances.ValidationPair(run_identity(run), f"case_{seed:04d}", reference, prediction))
+        reference = _fields(task, case_kwargs(task, seed), TIME_TO_TARGET_H)
+        prediction = _fields(task, case_kwargs(task, seed, scale=1.0), TIME_TO_TARGET_H - duration_error)
+        pairs.append(field_tests.tolerances.ValidationPair(run_identity(run), f"case_{seed:04d}", reference, prediction, step))
     return pairs
 
 
-def _fields(task: str, kwargs: dict[str, Any]) -> field_tests.endpoints.CaseFields:
-    """Return the in-memory case fields the reader would return for ``write_case_h5(**kwargs)``."""
+def _fields(task: str, kwargs: dict[str, Any], time_to_target: float) -> field_tests.endpoints.CaseFields:
+    """Return the in-memory case fields of ``write_case_h5(**kwargs)``, a transient case reaching the target at ``time_to_target``."""
     if task == profiles.STEADY_FLOW_PROFILE:
         values = {name: np.asarray(value, dtype=np.float32).astype(np.float64) for name, value in kwargs["fields"].items()}
         values["speed"] = np.hypot(values["u"], values["v"])
         return field_tests.endpoints.CaseFields(task=task, fields=values)
     completion = field_tests.endpoints.Completion(
-        t_stop=float(kwargs.get("t_final", 3.5)),
-        reached=True,
-        wet_fraction_final=0.01,
-        horizon=10.0,
-        fraction_limit=0.05,
-        target_wet_basis=0.12,
+        time_to_target=time_to_target, final_time=float(kwargs["times"][-1]), horizon=10.0, fraction_limit=0.05, target_wet_basis=0.12
     )
     return field_tests.endpoints.CaseFields(
-        task=task, times=kwargs["times"], states=np.asarray(kwargs["states"], dtype=np.float32), completion=completion
+        task=task,
+        times=kwargs["times"],
+        states=np.asarray(kwargs["states"], dtype=np.float32),
+        completion=completion,
+        interval_h=float(kwargs["interval_h"]),
     )
 
 
@@ -202,7 +238,7 @@ def make_field_test(
     stage: str,
     bases: list[tuple[str, int]],
     challenges: list[dict[str, Any]],
-    base_completion: dict[int, dict[str, float]] | None = None,
+    base_completion: dict[int, dict[str, Any]] | None = None,
     gate_cases: dict[int, dict[str, Any]] | None = None,
     published_cases: dict[int, dict[str, Any]] | None = None,
 ) -> Path:
@@ -212,7 +248,8 @@ def make_field_test(
     Each challenge mapping holds ``row``, ``level``, ``base`` (index into ``bases``), ``case`` (``write_case_h5``
     arguments or ``None``), optional ``seal`` overrides, ``role`` (``joint`` pairs the member with its base's gate),
     ``intervention`` and ``outcomes`` (the attempt classifications; by default the seal's disposition once per attempt).
-    ``base_completion`` overrides the transient completion arguments of a base's published case, gate and reference,
+    ``base_completion`` overrides the transient ``case_kwargs`` arguments (completion, ``interval_h`` or ``times``) of a
+    base's published case, gate and reference,
     ``published_cases`` replaces a base's published case and with it its gate's default case, and ``gate_cases``
     replaces a base's gate case. Every member is sealed on CPU model ``fixture`` unless its seal overrides say otherwise.
     A stage-B field test binds stage A's table, frozen here in ``STAGE_A_TEST_ID``.

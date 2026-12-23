@@ -38,6 +38,7 @@ dev = [
   "pandas-stubs",
   "pip",
   "pytest",
+  "pytest-xdist",
   "radon",
   "ruff==0.15.11",
   "setuptools",

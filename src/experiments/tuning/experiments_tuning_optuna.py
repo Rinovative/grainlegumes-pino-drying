@@ -77,6 +77,9 @@ _SAMPLER_METADATA_ATTR = "sampler_metadata"
 _NUMERICAL_ENVIRONMENT_ATTR = "numerical_environment"
 _STUDY_SUMMARY_FILENAME = "study_summary.json"
 _BEST_CONFIG_FILENAME = "best_config.yaml"
+# The best trial's learning rate is exported with two significant digits (3.883614530748613e-4 -> 3.9e-4).
+_ROUNDED_BEST_PATH = "optimizer.lr"
+_ROUNDED_BEST_FORMAT = ".2g"
 # Tracking workflow, device and seeds belong to the study, not to the config its best trial yields.
 _STUDY_ONLY_PATHS = frozenset({"tracking", "run"})
 _PARAMETER_IMPORTANCE_MIN_COMPLETED_TRIALS = 20
@@ -1084,6 +1087,8 @@ def _configured_dataset_identities(config: Mapping[str, Any]) -> dict[str, Any]:
         # The one manifest reader admits the manifest and rehashes the payload digests it binds, for either task.
         manifest = datasets.packages.manifest.load_package_manifest(task.id, dataset_id, storage_root=storage_root)
         # Locations stay outside the signature, as device and output root do: the digests identify the Dataset.
+        # A transient Dataset counts its cases and stored regular states; a steady study keeps its sample count alone.
+        counts = datasets.packages.manifest.MANIFEST_COUNT_KEYS[task.id] if task.id == "transient_drying" else ("sample_count",)
         return {
             "dataset_id": manifest["dataset_id"],
             "dataset_view": manifest["dataset_view"],
@@ -1092,7 +1097,7 @@ def _configured_dataset_identities(config: Mapping[str, Any]) -> dict[str, Any]:
             "manifest_schema": {"kind": manifest["schema_kind"]},
             "payload_sha256": manifest["payload_sha256"],
             "derived_payload_sha256": manifest["derived_payload_sha256"],
-            "sample_count": manifest["sample_count"],
+            **{key: manifest[key] for key in counts},
             "source_case_count": manifest["source_case_count"],
             "materials": copy.deepcopy(manifest["materials"]),
             "source_case_identity_digest": common.serialization.canonical_json_sha256(manifest["source_case_identities"]),
@@ -1421,8 +1426,8 @@ def _validate_transient_study_policy(
         message = "Transient Optuna must use the immutable Stage-A A0 comparison arm."
         raise ValueError(message)
     model_paths = tuple(parameter.path for parameter in parameters if parameter.path.startswith("model."))
-    if model_paths and config["model"]["kind"] not in {"fno", "uno", "rno"}:
-        message = "Transient Optuna architecture search admits only FNO, UNO, and RNO."
+    if model_paths and config["model"]["kind"] not in learning.models.factory.TRANSIENT_MODEL_KINDS:
+        message = "Transient Optuna architecture search admits only FNO, UNO, RNO, and U-RNO."
         raise ValueError(message)
 
 
@@ -2161,6 +2166,9 @@ def _best_experiment_yaml(config: OptunaStudyConfig, summary: Mapping[str, Any],
         parameter.path: parameter.value if parameter.kind == "fixed" else summary["best_parameters"][parameter.name]
         for parameter in config.search_space
     }
+    if any(parameter.path == _ROUNDED_BEST_PATH and parameter.kind != "fixed" for parameter in config.search_space):
+        # The search stays continuous; the copied config and its name keep a learning rate of two significant digits.
+        overrides[_ROUNDED_BEST_PATH] = float(format(overrides[_ROUNDED_BEST_PATH], _ROUNDED_BEST_FORMAT))
     authored = experiments.config.loader.load_yaml(config.path)["experiment"]
     # The trials derive from the study's K, an --epochs override included, so the export states that K wherever it differs from the base.
     merged = experiments.config.loader.apply_epoch_budget(

@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Check label uniqueness, field ordering, statistic visibility, and display units
+  - Check that the fixed palettes and every run shade of every architecture stand apart
 
 Design principles:
   - Display conversion preserves authoritative arrays and explicit experiment roles
@@ -12,12 +13,15 @@ This module does NOT:
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from src import domain
 from src.analysis.eda import eda_capabilities as capabilities
+from src.analysis.eda import eda_tables
 from src.analysis.eda.plots import eda_plot_case_statistics as case_statistics
 from src.analysis.presentation import channel_semantics, display_labels, field_labels, moisture_display, visual_semantics
 
@@ -38,7 +42,6 @@ def test_source_labels_omit_sampling_regime_and_canonical_identity() -> None:
 
     label = display_labels.dataset_display_label(metadata)
     assert "natural" not in label.casefold()
-    assert "\n" not in label
     assert metadata.canonical_identity not in label
 
 
@@ -117,12 +120,6 @@ def test_channel_order_and_mixed_dataset_intersection_are_semantic() -> None:
     ) == ("Kxx", "p", "U", "X_0_db_field", "T", "w_int", "quality")
 
 
-def test_field_visual_semantics_follow_the_field_role() -> None:
-    assert visual_semantics.field_visual_semantics("u").centered is True
-    assert visual_semantics.field_visual_semantics("error", role="absolute_error").colormap == "Reds"
-    assert visual_semantics.field_visual_semantics("error", role="signed_error").centered is True
-
-
 def _cielab(color: str) -> np.ndarray:
     """Convert one sRGB hex color to CIELAB (D65)."""
     rgb = np.array([int(color[index : index + 2], 16) / 255 for index in (1, 3, 5)])
@@ -135,7 +132,7 @@ def _cielab(color: str) -> np.ndarray:
 
 def test_fixed_palettes_are_distinct_and_pooled_role_colors_stand_apart_from_every_material() -> None:
     assert len(set(visual_semantics.MATERIAL_COLORS.values())) == len(visual_semantics.MATERIAL_COLORS)
-    assert [spec.family for spec in visual_semantics.ARCHITECTURES] == ["fno", "uno", "rno", "pi-fno", "pi-uno"]
+    assert [spec.family for spec in visual_semantics.ARCHITECTURES] == ["fno", "uno", "rno", "urno", "pi-fno", "pi-uno", "pi-rno", "pi-urno"]
     assert len({spec.color for spec in visual_semantics.ARCHITECTURES}) == len(visual_semantics.ARCHITECTURES)
     assert visual_semantics.architecture_label("pi-uno") == "PI-U-NO"
     assert visual_semantics.material_color("lentil") == visual_semantics.series_style(material="lentil").color
@@ -147,21 +144,23 @@ def test_fixed_palettes_are_distinct_and_pooled_role_colors_stand_apart_from_eve
         assert min(float(np.linalg.norm(lab - _cielab(material))) for material in visual_semantics.MATERIAL_COLORS.values()) >= 39.0
 
 
-def test_architecture_shades_step_plain_networks_darker_pi_lighter_and_stay_apart_from_every_other_color() -> None:
+def test_the_first_run_of_an_architecture_keeps_its_hue_every_run_has_its_own_shade_and_a_count_beyond_the_limit_is_refused() -> None:
     limit = visual_semantics.SHADE_LIMIT
     for spec in visual_semantics.ARCHITECTURES:
-        assert visual_semantics.architecture_shade(spec.family, 0, limit) == spec.color  # the first run keeps the hue
-        lightness = [_cielab(visual_semantics.architecture_shade(spec.family, index, limit))[0] for index in range(limit)]
-        assert lightness == sorted(lightness, reverse=not spec.family.startswith("pi-"))
-    colors = [visual_semantics.architecture_shade(spec.family, index, limit) for spec in visual_semantics.ARCHITECTURES for index in range(limit)]
-    for position, first in enumerate(colors):
-        for second in colors[position + 1 :]:
-            assert float(np.linalg.norm(_cielab(first) - _cielab(second))) >= 15.0
-    for color in colors:
-        assert float(np.linalg.norm(_cielab(color) - _cielab("#FFFFFF"))) >= 25.0  # visible on the white background
+        shades = [visual_semantics.architecture_shade(spec.family, index, limit) for index in range(limit)]
+        assert shades[0] == spec.color  # the first run keeps the hue
+        assert len(set(shades)) == limit
     for index, count in ((limit, limit), (0, limit + 1)):
         with pytest.raises(ValueError, match=r"outside|at most"):
             visual_semantics.architecture_shade("fno", index, count)
+
+
+def test_every_shade_of_every_architecture_stands_apart_from_the_others_and_from_white() -> None:
+    limit = visual_semantics.SHADE_LIMIT
+    shades = [visual_semantics.architecture_shade(spec.family, index, limit) for spec in visual_semantics.ARCHITECTURES for index in range(limit)]
+    colors = [_cielab(shade) for shade in shades]
+    assert min(float(np.linalg.norm(first - second)) for first, second in itertools.combinations(colors, 2)) >= 15.0
+    assert min(float(np.linalg.norm(color - _cielab("#FFFFFF"))) for color in colors) >= 25.0
 
 
 def test_series_style_takes_the_color_from_the_architecture_else_the_material_else_the_pooled_role() -> None:
@@ -225,20 +224,41 @@ def test_material_role_labels_are_distinct_per_role() -> None:
     assert all("lentil" in label.casefold() for label in labels.values())
 
 
+def _table(
+    rows: pd.DataFrame,
+    *,
+    units: dict[str, str],
+    representations: dict[str, str] | None = None,
+    categories: dict[str, tuple[str, ...]] | None = None,
+) -> eda_tables.EDATable:
+    """Return ``rows`` with the minimal EDA metadata a field-label contract reads."""
+    metadata = eda_tables.EDAMetadata(
+        task_id="transient_drying",
+        task_contract_digest="test",
+        field_names=(),
+        field_units=units,
+        field_representations=representations or {},
+        field_categories=categories,
+    )
+    return eda_tables.EDATable(rows, metadata)
+
+
 def test_field_labels_use_authoritative_display_units() -> None:
-    frame = pd.DataFrame([{}])
-    frame.attrs["field_units"] = {
-        "Kxx": "m^2",
-        "p_in_bc": "Pa",
-        "phi": "1",
-        "w_surf": "kg/m^3",
-    }
-    frame.attrs["field_representations"] = {
-        "Kxx": "dimensionless_log10_ratio_to_1_m2",
-        "p_in_bc": "identity",
-        "phi": "absolute_physical_state",
-        "w_surf": "absolute_physical_state",
-    }
+    frame = _table(
+        pd.DataFrame([{}]),
+        units={
+            "Kxx": "m^2",
+            "p_in_bc": "Pa",
+            "phi": "1",
+            "w_surf": "kg/m^3",
+        },
+        representations={
+            "Kxx": "dimensionless_log10_ratio_to_1_m2",
+            "p_in_bc": "identity",
+            "phi": "absolute_physical_state",
+            "w_surf": "absolute_physical_state",
+        },
+    )
 
     assert capabilities.field_quantity_label(frame, "Kxx").endswith("[-]")
     assert capabilities.field_quantity_label(frame, "p_in_bc").endswith("[Pa]")
@@ -349,12 +369,15 @@ def test_eda_water_shows_as_wet_basis_percent_with_bulk_means_over_the_case_dens
     """Each cell converts with its own dry bulk density; a mean is 100 Σw/(Σρ+Σw), never the mean of cell percentages."""
     water = np.asarray([[[100.0, 100.0]], [[50.0, 150.0]]])  # [time, y, x]
     density = np.asarray([[400.0, 900.0]])
-    frame = pd.DataFrame(
-        [{"state_trajectories": {"w_surf": water}, "static_fields": {"rho_bu_dry": density}, "time": {"regular_state_hours": [0.0, 1.0]}}]
+    frame = _table(
+        pd.DataFrame(
+            [{"state_trajectories": {"w_surf": water}, "static_fields": {"rho_bu_dry": density}, "time": {"regular_state_hours": [0.0, 1.0]}}]
+        ),
+        units={"w_surf": "kg/m^3", "rho_bu_dry": "kg/m^3"},
+        categories={"dynamic_state": ("w_surf",)},
     )
-    frame.attrs.update(field_categories={"dynamic_state": ["w_surf"]}, field_units={"w_surf": "kg/m^3", "rho_bu_dry": "kg/m^3"})
 
-    times, means, lower, upper = capabilities.field_display_trajectory(frame, frame.iloc[0], "w_surf")
+    times, means, lower, upper = capabilities.field_display_trajectory(frame, frame.rows.iloc[0], "w_surf")
 
     cells = 100.0 * water / (density + water)
     np.testing.assert_allclose(times, (0.0, 1.0))

@@ -1,8 +1,11 @@
 """Summarize validated transient sequence artifacts without refitting state.
 
 Responsibilities:
-  - Admit transient-sequence frames and their persisted scaling evidence
-  - Refuse frames that do not record one common valid analysis producer
+  - Admit transient tables with their sequence sources and persisted scaling evidence, keeping each source apart from its
+    table, an indexed table only with its own index's rows, root and provenance, and close each sequence index once when
+    the session closes, after which every computation over the frames refuses
+  - Refuse frames that do not record one common valid analysis producer, an input whose table and records name two Dataset
+    roles, and validation frames beside held-out ones
   - Aggregate complete-dataset endpoint and cumulative error statistics
   - Rank frames by the selection objective of their complete autonomous rollouts
   - Reduce the relative norms of complete rollouts per physical time, or per drying-phase point of ``time_ui.phase_cohort``,
@@ -10,11 +13,23 @@ Responsibilities:
     rollout's reference completion from its persisted target evidence
   - Expose bounded case and dataset views; a case's shown label is its generation case number (``case 48``)
   - Resolve the series styles of the comparison once over all loaded frames, for every transient view
+  - Score the frames of one Dataset role evaluated at different model steps on the physical times they share, at the origins
+    and horizons every step evaluates: every table, ranking, case row and matched-compute summary reduces their samples joined
+    there, cumulative errors included; a record of any mode without a shared time after its origin, or without its counterpart
+    in every frame that can hold one, is an unavailable case row with its reason, and every population reduction of its mode
+    refuses while one exists
+  - Report such frames' pipeline evidence with C unavailable and B/A on the shared times, since C persists only at the native
+    step, and classify each compared record's predicted target evidence on its common times beside the persisted reference
+    side
 
 Design principles:
   - Persisted scaling is reconstructed exactly and never refitted
   - Origin states are excluded from every error reduction over hours; a drying-phase point may resolve to the origin
   - Fixed horizons remain exact semantic values, not display labels
+  - The common-time join pairs ID frames with ID frames and each OOD role with itself, after their cases and grids are checked
+    to pair, and matches each time, and each compared record's origin among its counterparts, to its nearest neighbours on the
+    other sorted axis within ``domain.time_axis.TIME_TOLERANCE_H``, in linear memory; it reduces each case's records to
+    sufficient statistics as it opens the case, so the session keeps no joined state array
   - A group with any non-finite prediction value reports support counts instead of error metrics; over time a non-finite
     predicted field voids that field's relative norm at that time only
   - The objective and the per-field RMSE, MAE and relative norms of every table, ranking, and B/A pipeline error come from
@@ -31,7 +46,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
@@ -46,9 +61,11 @@ from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.ui import analysis_ui_time as time_ui
 
 from . import evaluation_prediction_validity as validity_contract
+from . import evaluation_tables as tables
 from . import evaluation_transient_artifact as sequence_artifact
 from . import evaluation_transient_comparison as comparison
 from . import evaluation_transient_metrics as metrics
+from . import evaluation_transient_rollout as rollout
 from . import evaluation_transient_timing as timing
 from .evaluation_plot import evaluation_plot_series as series
 
@@ -69,16 +86,18 @@ _SUMMARY_METRIC_COLUMNS = (
     "reference_bulk_wet_basis_mean",
     "bulk_moisture_valid_count",
     "bulk_moisture_unavailable_count",
+    "bulk_moisture_negative_water_count",
 )
 _ORIGIN_PLUS_TRANSITION_COUNT = 2
+# Why a record of frames scored across steps has no row values: the frames share no physical time after its origin.
+_NO_COMMON_TIME_REASON = "no_common_time_after_origin"
+# Why a compared record of frames scored across steps has no row values: a frame that can hold its counterpart lacks it.
+_COUNTERPART_MISSING_REASON = "counterpart_missing_in_frame"
+# Why C is unavailable across steps: the artifact persists C/A and C/B only as statistics over each case's native-step chain.
+_C_ACROSS_STEPS_REASON = "c_samples_not_persisted_for_common_times"
 _RHO_BULK_DENSITY_INDEX = sequence_artifact.STATIC_ORDER.index("rho_bu_dry")
-_REQUIRED_FRAME_ATTRS = frozenset(
-    {
-        "artifact_kind",
-        "transient_unavailable_horizons",
-        "transient_scaling_state",
-    }
-)
+# The eager records of a catalog or focused fixture, or the admitted index that opens persisted payloads per case.
+type _SequenceSource = sequence_artifact.TransientSequenceArtifactIndex | tuple[Any, ...]
 _TransientMetricSummary = metrics.TransientMetricSummary
 _TargetCensoringDiagnostics = metrics.TargetCensoringDiagnostics
 _PlausibilityDiagnostics = metrics.PlausibilityDiagnostics
@@ -92,7 +111,7 @@ class TransientSessionSummary:
     frame: str
     material_family: str
     mode: str
-    requested_horizon: int | str
+    requested_horizon: float | str
     scope: str
     # ``None`` when any contributing value is non-finite: never reduced over the finite subset.
     metrics: _TransientMetricSummary | None
@@ -113,6 +132,8 @@ class TransientSessionSummary:
     origin_time_min: float
     origin_time_max: float
     target: _TargetCensoringDiagnostics
+    # Records whose predicted target evidence rests on a state with negative grain water.
+    predicted_target_negative_water_count: int
     target_time_error_count: int
     target_time_error_mean: float | None
     target_time_error_mae: float | None
@@ -143,6 +164,26 @@ class TransientCaseInventoryEntry:
     evaluation_assignment: Mapping[str, Any] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ReducedRecord:
+    """Hold one record reduced, like a persisted summary, to the statistics every summary reads: no state array."""
+
+    mode: str
+    case_id: str
+    origin_index: int
+    requested_horizon: float | str
+    identity: Mapping[str, Any]
+    target: Mapping[str, Any]
+    origin_time: float
+    elapsed_physical_time: float
+    # ``None`` for a record of frames scored across steps without a common time after its origin.
+    metric_statistics: Mapping[str, Mapping[str, object]] | None
+    # Why a record of frames scored across steps is a gap without row values; ``None`` for a scored record.
+    unavailable_reason: str | None = None
+    # The frames without the counterpart of a ``_COUNTERPART_MISSING_REASON`` gap.
+    missing_frames: tuple[str, ...] = ()
+
+
 def _require_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
     """Return one mapping or raise one contract-focused error."""
     if not isinstance(value, Mapping):
@@ -166,62 +207,60 @@ def _record_value(record: Any, name: str) -> Any:
         raise ValueError(message) from error
 
 
-def _sequence_records(frame: pd.DataFrame) -> tuple[Any, ...]:
-    """Admit immutable transient-record references from one frame attribute."""
-    if not isinstance(frame, pd.DataFrame):
-        msg = "Transient session frames must be pandas DataFrames."
+def _sequence_records(source: _SequenceSource) -> tuple[Any, ...]:
+    """Return the array-free records of one sequence source: the eager records, or the index's summaries."""
+    return source.summaries if isinstance(source, sequence_artifact.TransientSequenceArtifactIndex) else source
+
+
+def _admit_input(data: tables.TransientEvaluationInput) -> str | None:
+    """
+    Refuse an input that is no transient table with eager records or one non-empty validated index, without loading arrays.
+
+    An indexed table must be the index's own: its rows, artifact root and provenance agree with the index, so no session reads
+    the scaling of one artifact beside the summaries and records of another. The Dataset roles its table and records name must
+    agree; that role is returned, ``None`` where none of them names one.
+    """
+    if not isinstance(data, tables.TransientEvaluationInput) or not isinstance(data.table.metadata, tables.TransientEvaluationMetadata):
+        msg = "Transient session inputs must be TransientEvaluationInput envelopes of one transient table."
         raise TypeError(msg)
-    attrs = frame.attrs
-    if not _REQUIRED_FRAME_ATTRS.issubset(attrs):
-        missing = sorted(_REQUIRED_FRAME_ATTRS.difference(attrs))
-        message = f"Transient sequence frame lacks required attrs {missing}."
-        raise ValueError(message)
-    if attrs["artifact_kind"] != "transient_sequence":
-        msg = "Transient session requires artifact_kind='transient_sequence'."
+    source = data.source
+    if not isinstance(source, tuple | sequence_artifact.TransientSequenceArtifactIndex) or not _sequence_records(source):
+        msg = "Transient input requires eager records or one non-empty validated index."
         raise ValueError(msg)
-    records = attrs.get("transient_sequence_records")
-    if isinstance(records, tuple) and records:
-        return records
-    index = attrs.get("transient_sequence_index")
-    if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
-        return index.summaries
-    msg = "Transient frame requires eager records or one validated sequence index."
-    raise ValueError(msg)
-
-
-def _validate_sequence_source(frame: pd.DataFrame) -> None:
-    """Validate eager or indexed sequence availability without loading arrays."""
-    attrs = frame.attrs
-    if not _REQUIRED_FRAME_ATTRS.issubset(attrs):
-        missing = sorted(_REQUIRED_FRAME_ATTRS.difference(attrs))
-        message = f"Transient sequence frame lacks required attrs {missing}."
-        raise ValueError(message)
-    if attrs["artifact_kind"] != "transient_sequence":
-        msg = "Transient session requires artifact_kind='transient_sequence'."
+    root = data.table.metadata.artifact_root
+    if isinstance(source, sequence_artifact.TransientSequenceArtifactIndex) and not (
+        data.table.rows.equals(source.frame)
+        and root is not None
+        and Path(root).resolve() == source.root.resolve()
+        and data.table.metadata.artifact_provenance == source.provenance
+    ):
+        msg = "A transient table admitted with a sequence index must hold the rows, artifact root and provenance of its sequence index."
         raise ValueError(msg)
-    records = attrs.get("transient_sequence_records")
-    index = attrs.get("transient_sequence_index")
-    if isinstance(records, tuple) and records:
-        return
-    if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex) and index.summaries:
-        return
-    msg = "Transient frame requires eager records or one non-empty validated index."
-    raise ValueError(msg)
+    # An eager table may lack its Dataset block; a record names its role itself and in its identity, which the figures read.
+    named = [(data.table.metadata.artifact_provenance.get("dataset") or {}).get("role")]
+    for record in _sequence_records(source):
+        named.append(record.get("dataset_role") if isinstance(record, Mapping) else getattr(record, "dataset_role", None))
+        named.append(_record_identity(record).get("dataset_role"))
+    roles = {str(role) for role in named if role is not None}
+    if len(roles) > 1:
+        msg = f"One transient input holds one Dataset role, but its table and records name {sorted(roles)}."
+        raise ValueError(msg)
+    return next(iter(roles), None)
 
 
-def _scale(frame: pd.DataFrame) -> datasets.preprocessing.normalization.TrainScaling:
+def _scale(metadata: tables.TransientEvaluationMetadata) -> datasets.preprocessing.normalization.TrainScaling:
     """Reconstruct one persisted train-only scale artifact on CPU."""
-    state = _require_mapping(frame.attrs["transient_scaling_state"], label="transient_scaling_state")
+    state = _require_mapping(metadata.scaling_state, label="transient scaling_state")
     return datasets.preprocessing.normalization.TrainScaling.from_state_dict(state)
 
 
-def _requested_horizon(record: Any) -> int | str:
-    """Return one preserved fixed or full horizon value."""
+def _requested_horizon(record: Any) -> float | str:
+    """Return one preserved fixed horizon in hours or ``"full"``."""
     value = _record_value(record, "requested_horizon")
     if value == "full":
         return "full"
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        msg = "Transient record requested_horizon must be positive integer or 'full'."
+    if isinstance(value, bool) or not isinstance(value, float) or not value > 0.0:
+        msg = "Transient record requested_horizon must be positive hours or 'full'."
         raise ValueError(msg)
     return value
 
@@ -367,6 +406,7 @@ def _summary_row(summary: TransientSessionSummary) -> dict[str, Any]:
         "predicted_right_censored_count": summary.target.predicted_right_censored_count,
         "reference_right_censored_count": summary.target.reference_right_censored_count,
         "target_agreement_count": summary.target.agreement_count,
+        "predicted_target_negative_water_count": summary.predicted_target_negative_water_count,
         "target_time_error_count": summary.target_time_error_count,
         "target_time_error_mean": summary.target_time_error_mean,
         "target_time_error_mae": summary.target_time_error_mae,
@@ -406,46 +446,97 @@ def _material_family(record: Any) -> str:
     return material
 
 
+def _identity_step(identity: Mapping[str, Any]) -> float:
+    """Return the model step in hours a record identity was evaluated at."""
+    return float(_require_mapping(identity.get("evaluation_step"), label="record evaluation_step")["time_step_h"])
+
+
+def _evaluated_step(source: _SequenceSource) -> float:
+    """Return the one model step in hours all records of a frame were evaluated at."""
+    steps = {_identity_step(_record_identity(record)) for record in _sequence_records(source)}
+    if len(steps) != 1:
+        msg = f"A transient frame's records must share one evaluated model step, got {sorted(steps)} h."
+        raise ValueError(msg)
+    return steps.pop()
+
+
 class TransientEvaluationSession:
     """
     Hold bounded read-only reductions over one mapping of transient artifact frames.
 
     Parameters
     ----------
-    frames : Mapping[str, pandas.DataFrame]
-        Named already-validated transient artifact frames. Every frame carries the
-        persisted transient scaling state used to normalize absolute states.
+    frames : Mapping[str, TransientEvaluationInput]
+        Named already-validated transient tables, each with its sequence source. Every table's
+        record carries the persisted transient scaling state used to normalize absolute states.
+
+    Notes
+    -----
+    The session keeps each table apart from its sequence source: inventory, steps, lineage,
+    channels and grids read the array-free summaries, and arrays are opened only where a record
+    or a case is requested. :meth:`close` closes each index once and drops every source; a computation
+    over the frames of a closed session raises ``RuntimeError`` instead of returning an empty result.
 
     """
 
-    def __init__(self, frames: Mapping[str, pd.DataFrame]) -> None:
-        """Validate frame contracts and reconstruct their persisted scale artifacts."""
+    def __init__(self, frames: Mapping[str, tables.TransientEvaluationInput]) -> None:
+        """Validate input contracts and reconstruct their persisted scale artifacts."""
         if not isinstance(frames, Mapping) or not frames:
             msg = "Transient evaluation session requires one non-empty frame mapping."
             raise ValueError(msg)
-        admitted: dict[str, tuple[pd.DataFrame, datasets.preprocessing.normalization.TrainScaling]] = {}
-        for name, frame in frames.items():
+        admitted: dict[str, tuple[tables.TransientTable, datasets.preprocessing.normalization.TrainScaling]] = {}
+        roles: list[str | None] = []
+        for name, data in frames.items():
             if not isinstance(name, str) or not name:
                 msg = "Transient session frame names must be non-empty text."
                 raise ValueError(msg)
-            _validate_sequence_source(frame)
-            admitted[name] = (frame, _scale(frame))
+            roles.append(_admit_input(data))
+            admitted[name] = (data.table, _scale(data.table.metadata))
+        # A panel draws every frame of the session, so validation frames and held-out ones, loaded apart, stay apart here too.
+        contracts.refuse_validation_beside_held_out(roles)
         # Every session view compares its frames, so they must come from one recorded analysis implementation; a scoped root's
         # remedy is to delete and generate it again, since it takes no --rebuild.
         contracts.require_common_analysis_producer(
-            {name: frame.attrs.get("artifact_provenance") for name, frame in frames.items()},
-            scoped=[name for name, frame in frames.items() if frame.attrs.get("artifact_scope") == "scoped_partial"],
+            {name: table.metadata.artifact_provenance for name, (table, _scale_state) in admitted.items()},
+            scoped=[name for name, (table, _scale_state) in admitted.items() if table.metadata.artifact_scope == "scoped_partial"],
         )
         self._frames = MappingProxyType(admitted)
+        self._sources: Mapping[str, _SequenceSource] = MappingProxyType({name: data.source for name, data in frames.items()})
         self._case_dataframe_cache: dict[tuple[str, ...], pd.DataFrame] = {}
         self._summary_cache: dict[tuple[str, ...], tuple[TransientSessionSummary, ...]] = {}
         self._dataset_dataframe_cache: dict[tuple[str, ...], pd.DataFrame] = {}
-        self._coordinate_records: dict[tuple[str, str], tuple[sequence_artifact.TransientSequenceArtifactIndex, Any]] = {}
+        self._coordinate_records: dict[tuple[str, str], Any] = {}
+        self._scored: dict[str, tuple[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord, ...]] | None = None
+        self._gaps: dict[str, tuple[_ReducedRecord, ...]] = {}  # per frame scored across steps: its gaps, each with its reason
 
     @property
     def frame_names(self) -> tuple[str, ...]:
         """Return stable named frame order."""
         return tuple(self._frames)
+
+    def _source(self, frame_name: str) -> _SequenceSource:
+        """Return the sequence source of one named frame; a closed session refuses."""
+        self._require_open()
+        try:
+            return self._sources[frame_name]
+        except KeyError as error:
+            msg = f"Unknown transient session frame {frame_name!r}."
+            raise KeyError(msg) from error
+
+    def _metadata(self, frame_name: str) -> tables.TransientEvaluationMetadata:
+        """Return the metadata record of one named frame; a closed session refuses."""
+        self._require_open()
+        try:
+            return self._frames[frame_name][0].metadata
+        except KeyError as error:
+            msg = f"Unknown transient session frame {frame_name!r}."
+            raise KeyError(msg) from error
+
+    def _require_open(self) -> None:
+        """Refuse a computation over the frames of a closed session, which would otherwise return an empty result."""
+        if not self._sources:  # a session is never built without sources: only close drops them
+            msg = "This transient Evaluation session is closed; prepare the workflow again."
+            raise RuntimeError(msg)
 
     def require_common_comparison_grids(self) -> None:
         """
@@ -454,10 +545,11 @@ class TransientEvaluationSession:
         A run has one frame per role (ID, material OOD), whose cases differ by design; frames of the same roles must hold the
         same exact cases on the same grids.
         """
+        self._require_open()
         baselines: dict[frozenset[str], tuple[str, dict[tuple[str, str], Mapping[str, Any]]]] = {}
-        for name, (frame, _artifact) in self._frames.items():
+        for name, source in self._sources.items():
             grids: dict[tuple[str, str], Mapping[str, Any]] = {}
-            for record in _sequence_records(frame):
+            for record in _sequence_records(source):
                 key = (str(_record_value(record, "dataset_role")), str(_record_value(record, "case_id")))
                 spatial = _record_identity(record).get("spatial_representation")
                 if not isinstance(spatial, Mapping) or not spatial.get("grid_identity_sha256"):
@@ -481,62 +573,42 @@ class TransientEvaluationSession:
                     raise ValueError(msg)
 
     @property
-    def canonical_frames(self) -> Mapping[str, pd.DataFrame]:
-        """Return live admitted frames without exposing mutable session ownership."""
-        return MappingProxyType({name: frame for name, (frame, _artifact) in self._frames.items()})
+    def canonical_frames(self) -> Mapping[str, tables.TransientTable]:
+        """Return the admitted table pairs, without their sequence sources or mutable session ownership."""
+        return MappingProxyType({name: table for name, (table, _artifact) in self._frames.items()})
 
     @property
     def artifact_roots(self) -> tuple[Path, ...]:
         """Return exact artifact roots for report-output separation checks."""
+        self._require_open()
         roots: list[Path] = []
-        for frame, _artifact in self._frames.values():
-            value = frame.attrs.get("artifact_root")
+        for table, _artifact in self._frames.values():
+            value = table.metadata.artifact_root
             if not isinstance(value, str) or not value:
-                msg = "Transient report rendering requires each artifact_root attribute."
+                msg = "Transient report rendering requires each table's artifact_root."
                 raise ValueError(msg)
             roots.append(Path(value).resolve())
         return tuple(roots)
 
     def records(self, frame_name: str) -> tuple[Any, ...]:
         """Return admitted sequence records for one named frame."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        index = frame.attrs.get("transient_sequence_index")
-        if isinstance(
-            index,
-            sequence_artifact.TransientSequenceArtifactIndex,
-        ):
-            return index.records()
-        return _sequence_records(frame)
+        source = self._source(frame_name)
+        return source.records() if isinstance(source, sequence_artifact.TransientSequenceArtifactIndex) else source
 
     def material_families(self, frame_name: str) -> tuple[str, ...]:
         """Return exact material identities without opening indexed payloads."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        return tuple(dict.fromkeys(_material_family(record) for record in _sequence_records(frame)))
+        return tuple(dict.fromkeys(_material_family(record) for record in _sequence_records(self._source(frame_name))))
 
     def dataset_role(self, frame_name: str) -> sequence_artifact.DatasetRole:
         """Return the exact run-relative Dataset role for one artifact frame."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        index = frame.attrs.get("transient_sequence_index")
-        if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
-            return index.dataset_role
-        provenance = frame.attrs.get("artifact_provenance")
-        dataset = provenance.get("dataset") if isinstance(provenance, Mapping) else None
+        source = self._source(frame_name)
+        if isinstance(source, sequence_artifact.TransientSequenceArtifactIndex):
+            return source.dataset_role
+        dataset = self._metadata(frame_name).artifact_provenance.get("dataset")
         role = dataset.get("role") if isinstance(dataset, Mapping) else None
         if role in sequence_artifact.DATASET_ROLES:
             return cast("sequence_artifact.DatasetRole", role)
-        roles = {_record_value(record, "dataset_role") for record in _sequence_records(frame)}
+        roles = {_record_value(record, "dataset_role") for record in source}
         if len(roles) == 1 and (only := next(iter(roles))) in sequence_artifact.DATASET_ROLES:
             return cast("sequence_artifact.DatasetRole", only)
         msg = f"Transient artifact frame {frame_name!r} has inconsistent Dataset roles."
@@ -544,29 +616,27 @@ class TransientEvaluationSession:
 
     def case_inventory(self) -> tuple[TransientCaseInventoryEntry, ...]:
         """Return every exact case with immutable owning-artifact provenance."""
+        self._require_open()
         entries: list[TransientCaseInventoryEntry] = []
-        for frame_name, (frame, _artifact) in self._frames.items():
-            index = frame.attrs.get("transient_sequence_index")
-            if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
-                summaries = index.summaries
-                case_ids = index.case_ids
-                provenance = _require_mapping(index.provenance, label="transient artifact provenance")
-                dataset_name = index.dataset_name
-                artifact_root = index.root
-                artifact_identity = index.identity_sha256
+        for frame_name, (table, _artifact) in self._frames.items():
+            source = self._sources[frame_name]
+            if isinstance(source, sequence_artifact.TransientSequenceArtifactIndex):
+                summaries = source.summaries
+                case_ids = source.case_ids
+                provenance = _require_mapping(source.provenance, label="transient artifact provenance")
+                dataset_name = source.dataset_name
+                artifact_root = source.root
+                artifact_identity = source.identity_sha256
             else:
-                summaries = _sequence_records(frame)
+                summaries = source
                 case_ids = tuple(dict.fromkeys(str(_record_value(summary, "case_id")) for summary in summaries))
-                provenance = _require_mapping(
-                    frame.attrs.get("artifact_provenance"),
-                    label="transient artifact provenance",
-                )
+                provenance = _require_mapping(table.metadata.artifact_provenance, label="transient artifact provenance")
                 dataset_value = _require_mapping(
                     provenance.get("dataset"),
                     label="transient artifact Dataset provenance",
                 )
                 dataset_name_value = dataset_value.get("name")
-                artifact_root_value = frame.attrs.get("artifact_root")
+                artifact_root_value = table.metadata.artifact_root
                 if (
                     not isinstance(dataset_name_value, str)
                     or not dataset_name_value
@@ -642,27 +712,22 @@ class TransientEvaluationSession:
 
     def _frame_provenance(self, frame_name: str) -> dict[str, Any]:
         """Return exact artifact, Dataset, checkpoint, run, and protocol ownership."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        index = frame.attrs.get("transient_sequence_index")
+        index = self._source(frame_name)
         if not isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
-            provenance = frame.attrs.get("artifact_provenance")
-            dataset_value = provenance.get("dataset") if isinstance(provenance, Mapping) else None
-            run_value = provenance.get("run") if isinstance(provenance, Mapping) else None
-            artifact_root = frame.attrs.get("artifact_root")
+            metadata = self._metadata(frame_name)
+            provenance = metadata.artifact_provenance
+            dataset_value = provenance.get("dataset")
+            run_value = provenance.get("run")
+            artifact_root = metadata.artifact_root
             if (
-                not isinstance(provenance, Mapping)
-                or not isinstance(dataset_value, Mapping)
+                not isinstance(dataset_value, Mapping)
                 or dataset_value.get("role") not in sequence_artifact.DATASET_ROLES
                 or not isinstance(artifact_root, str)
                 or not artifact_root
             ):
                 return {}
             run = run_value if isinstance(run_value, Mapping) else {}
-            identity = _record_identity(_sequence_records(frame)[0])
+            identity = _record_identity(index[0])
             lineage = identity.get("stage_identity")
             identity_value = provenance.get("identity_sha256")
             artifact_identity = (
@@ -680,6 +745,7 @@ class TransientEvaluationSession:
                 "checkpoint_epoch": run.get("best_checkpoint_epoch"),
                 "run_name": run.get("name"),
                 "model_kind": identity.get("model_kind"),
+                "time_step_h": _identity_step(identity),
                 "stage_identity": MappingProxyType(dict(lineage)) if isinstance(lineage, Mapping) else None,
                 "evaluation_config_identity": identity.get("evaluation_config_identity"),
             }
@@ -702,6 +768,7 @@ class TransientEvaluationSession:
             "checkpoint_epoch": run.get("best_checkpoint_epoch"),
             "run_name": run.get("name"),
             "model_kind": identity.get("model_kind"),
+            "time_step_h": _identity_step(identity),
             "stage_identity": MappingProxyType(dict(lineage)) if isinstance(lineage, Mapping) else None,
             "evaluation_config_identity": identity.get("evaluation_config_identity"),
         }
@@ -713,12 +780,7 @@ class TransientEvaluationSession:
         material_family: str | None = None,
     ) -> tuple[str, ...]:
         """Return exact optionally material-filtered case IDs without opening payloads."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        records = _sequence_records(frame)
+        records = _sequence_records(self._source(frame_name))
         if material_family is not None:
             if not isinstance(material_family, str) or not material_family:
                 msg = "material_family must be non-empty text or None."
@@ -732,13 +794,7 @@ class TransientEvaluationSession:
         case_id: str,
     ) -> tuple[Any, ...]:
         """Return case-local sequence coordinates without opening numerical arrays."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        index = frame.attrs.get("transient_sequence_index")
-        records = index.summaries if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex) else _sequence_records(frame)
+        records = _sequence_records(self._source(frame_name))
         selected = tuple(record for record in records if _record_value(record, "case_id") == case_id)
         if not selected:
             msg = f"Unknown transient artifact case {case_id!r}."
@@ -752,7 +808,7 @@ class TransientEvaluationSession:
         *,
         mode: str,
         origin_index: int,
-        requested_horizon: int | str,
+        requested_horizon: float | str,
     ) -> Any:
         """Load exactly one sequence selected from its compact case summary."""
         summaries = self.record_summaries_for_case(frame_name, case_id)
@@ -767,27 +823,18 @@ class TransientEvaluationSession:
             msg = "Transient protocol, origin, and horizon must identify exactly one sequence."
             raise ValueError(msg)
         summary = matches[0]
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        index = frame.attrs.get("transient_sequence_index")
+        index = self._source(frame_name)
         if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
             return self._shared_record(frame_name, index, str(_record_value(summary, "record_id")))
         return summary
 
     def _shared_record(self, frame_name: str, index: sequence_artifact.TransientSequenceArtifactIndex, record_id: str) -> Any:
-        """Return one record opened at most once per session for the index object that loaded it."""
+        """Return one record opened at most once per session from the frame's fixed index."""
         # Views of this session share each opened record; the index evicts per case and would reload it per view.
-        # A replaced index on the frame never serves a record opened from its predecessor.
         key = (frame_name, record_id)
-        cached = self._coordinate_records.get(key)
-        if cached is not None and cached[0] is index:
-            return cached[1]
-        record = index.record(record_id)
-        self._coordinate_records[key] = (index, record)
-        return record
+        if key not in self._coordinate_records:
+            self._coordinate_records[key] = index.record(record_id)
+        return self._coordinate_records[key]
 
     def full_autonomous_summaries(
         self,
@@ -800,12 +847,7 @@ class TransientEvaluationSession:
         selected: list[Any] = []
         case_keys: set[tuple[str, str]] = set()
         for name in frame_names:
-            try:
-                frame, _artifact = self._frames[name]
-            except KeyError as error:
-                msg = f"Unknown transient session frame {name!r}."
-                raise KeyError(msg) from error
-            for summary in _sequence_records(frame):
+            for summary in _sequence_records(self._source(name)):
                 if _record_value(summary, "mode") != "autonomous_full" or _requested_horizon(summary) != "full":
                     continue
                 if material_family is not None and _material_family(summary) != material_family:
@@ -831,19 +873,14 @@ class TransientEvaluationSession:
         *,
         material_family: str | None = None,
     ) -> tuple[Any, ...]:
-        """Return one optionally material-filtered full-autonomous record per case."""
+        """Return one optionally material-filtered full-autonomous record per case; a closed session refuses."""
+        self._require_open()
         frame_names = self.frame_names if frame_name is None else (frame_name,)
         selected: list[Any] = []
         case_keys: set[tuple[str, str]] = set()
         for name in frame_names:
-            try:
-                frame, _artifact = self._frames[name]
-            except KeyError as error:
-                msg = f"Unknown transient session frame {name!r}."
-                raise KeyError(msg) from error
-            index = frame.attrs.get("transient_sequence_index")
-            summaries = _sequence_records(frame)
-            for summary in summaries:
+            index = self._source(name)
+            for summary in _sequence_records(index):
                 if _record_value(summary, "mode") != "autonomous_full" or _requested_horizon(summary) != "full":
                     continue
                 if material_family is not None and _material_family(summary) != material_family:
@@ -869,44 +906,32 @@ class TransientEvaluationSession:
 
     def scaling_state(self, frame_name: str) -> Mapping[str, Any]:
         """Return the persisted train-only scaling state for one frame."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        return _require_mapping(
-            frame.attrs["transient_scaling_state"],
-            label="transient_scaling_state",
-        )
+        return _require_mapping(self._metadata(frame_name).scaling_state, label="transient scaling_state")
 
     def timing_report(self, frame_name: str) -> timing.TransientTimingReport:
         """Return one recomputed timing report from admitted artifact provenance."""
-        try:
-            frame, _artifact = self._frames[frame_name]
-        except KeyError as error:
-            msg = f"Unknown transient session frame {frame_name!r}."
-            raise KeyError(msg) from error
-        provenance = _require_mapping(
-            frame.attrs.get("artifact_provenance"),
-            label="artifact_provenance",
-        )
+        provenance = _require_mapping(self._metadata(frame_name).artifact_provenance, label="artifact_provenance")
         timing_block = _require_mapping(provenance.get("timing"), label="artifact_provenance.timing")
         return timing.admit_transient_timing_report(_require_mapping(timing_block.get("report"), label="artifact_provenance.timing.report"))
 
-    def pipeline_degradation(self) -> tuple[comparison.AirflowDegradationMetrics, ...]:
+    def pipeline_degradation(self) -> dict[str, comparison.AirflowDegradationMetrics]:
         """
-        Return B/A evidence and truthful available or unavailable C evidence per frame whose B/A error is available.
+        Return B/A evidence and truthful available or unavailable C evidence keyed by every frame whose B/A error is available.
 
-        The B/A drying-surrogate error is the frame's :meth:`selection_objective`, so it
-        reduces cases exactly as checkpoint selection and the comparison ranking do.
+        Without C the B/A drying-surrogate error is the frame's :meth:`selection_objective`, so it
+        reduces cases exactly as checkpoint selection and the comparison ranking do, and a frame
+        whose objective is unavailable has no entry. With C it is the artifact's B/A over the cases
+        with both B and C rollouts, the support of C/A and C/B, so another case's incomplete B
+        rollout leaves it available; it equals the objective when every case pairs. A frame whose
+        role was evaluated at different steps scores on their common times, which the native-step C
+        statistics cannot be cut to: its C is unavailable for that reason and its B/A is its objective.
         """
-        results: list[comparison.AirflowDegradationMetrics] = []
+        self._require_open()
+        results: dict[str, comparison.AirflowDegradationMetrics] = {}
         metric_id = metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE
-        for frame_name, (frame, _artifact) in self._frames.items():
-            surrogate_error = self.selection_objective(frame_name)
-            if not math.isfinite(surrogate_error):
-                continue
-            provenance = _require_mapping(frame.attrs.get("artifact_provenance"), label="artifact_provenance")
+        across_steps = {name for names in self._step_groups() for name in names}
+        for frame_name, (table, _artifact) in self._frames.items():
+            provenance = _require_mapping(table.metadata.artifact_provenance, label="artifact_provenance")
             evaluation = _require_mapping(provenance.get("evaluation"), label="artifact_provenance.evaluation")
             pipeline = _require_mapping(evaluation.get("pipeline_analysis"), label="evaluation.pipeline_analysis")
             c_available = pipeline.get("c_available")
@@ -915,79 +940,147 @@ class TransientEvaluationSession:
                 raise ValueError(msg)
             upstream = pipeline.get("upstream_airflow_error")
             upstream_error = float(upstream) if isinstance(upstream, Real) and not isinstance(upstream, bool) else None
-            if not c_available:
-                reasons = pipeline.get("c_unavailable_reasons")
-                if not isinstance(reasons, list) or not reasons or any(not isinstance(reason, str) or not reason for reason in reasons):
-                    msg = "Unavailable pipeline C requires exact non-empty reasons."
-                    raise ValueError(msg)
-                results.append(
-                    comparison.build_airflow_degradation_metrics(
-                        metric_id=metric_id,
-                        drying_surrogate_error=surrogate_error,
-                        complete_pipeline_error=None,
-                        airflow_substitution_discrepancy=None,
-                        upstream_airflow_error=upstream_error,
-                        unavailable_reason="; ".join(reasons),
-                    )
-                )
-                continue
-            raw_metrics = _require_mapping(pipeline.get("metrics"), label="evaluation.pipeline_analysis.metrics")
-            raw_metric = _require_mapping(raw_metrics.get(metric_id), label=f"pipeline metric {metric_id}")
-            results.append(
-                comparison.build_airflow_degradation_metrics(
+            if c_available and frame_name not in across_steps:
+                raw_metrics = _require_mapping(pipeline.get("metrics"), label="evaluation.pipeline_analysis.metrics")
+                raw_metric = _require_mapping(raw_metrics.get(metric_id), label=f"pipeline metric {metric_id}")
+                results[frame_name] = comparison.build_airflow_degradation_metrics(
                     metric_id=metric_id,
-                    drying_surrogate_error=surrogate_error,
+                    # C/A and C/B cover only the cases with both rollouts, so B/A is taken over the same paired cases.
+                    drying_surrogate_error=_required_pipeline_metric(raw_metric, "drying_surrogate_error"),
                     complete_pipeline_error=_required_pipeline_metric(raw_metric, "complete_pipeline_error"),
-                    airflow_substitution_discrepancy=_required_pipeline_metric(
-                        raw_metric,
-                        "airflow_substitution_discrepancy",
-                    ),
+                    airflow_substitution_discrepancy=_required_pipeline_metric(raw_metric, "airflow_substitution_discrepancy"),
                     upstream_airflow_error=upstream_error,
                 )
+                continue
+            reasons = [_C_ACROSS_STEPS_REASON] if c_available else pipeline.get("c_unavailable_reasons")
+            if not isinstance(reasons, list) or not reasons or any(not isinstance(reason, str) or not reason for reason in reasons):
+                msg = "Unavailable pipeline C requires exact non-empty reasons."
+                raise ValueError(msg)
+            surrogate_error = self.selection_objective(frame_name)
+            if not math.isfinite(surrogate_error):
+                continue
+            results[frame_name] = comparison.build_airflow_degradation_metrics(
+                metric_id=metric_id,
+                drying_surrogate_error=surrogate_error,
+                complete_pipeline_error=None,
+                airflow_substitution_discrepancy=None,
+                upstream_airflow_error=upstream_error,
+                unavailable_reason="; ".join(reasons),
             )
-        return tuple(results)
+        return results
 
     def close(self) -> None:
-        """Release frame, scaling, payload, and derived-table references."""
-        for frame, _artifact in self._frames.values():
-            index = frame.attrs.get("transient_sequence_index")
+        """Close each sequence index once and release table, source, scaling, payload, and derived-table references; computations then refuse."""
+        for index in {id(source): source for source in self._sources.values()}.values():
             if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
                 index.close()
         self._frames = MappingProxyType({})
+        self._sources = MappingProxyType({})
         self._case_dataframe_cache.clear()
         self._summary_cache.clear()
         self._dataset_dataframe_cache.clear()
         self._coordinate_records.clear()
+        self._scored = None
+        self._gaps = {}
+
+    def _step_groups(self) -> dict[tuple[str, ...], tuple[float, ...]]:
+        """Return the frame names of every Dataset role whose frames were evaluated at different model steps, with those steps."""
+        tolerance = domain.time_axis.TIME_TOLERANCE_H
+        steps = {name: _evaluated_step(source) for name, source in self._sources.items()} if len(self._sources) > 1 else {}
+        if not steps or np.ptp(list(steps.values())) <= tolerance:
+            return {}
+        roles: dict[str, list[str]] = {}
+        for name in steps:
+            roles.setdefault(self.dataset_role(name), []).append(name)
+        groups = {tuple(names): tuple(steps[name] for name in names) for names in roles.values()}
+        return {names: group for names, group in groups.items() if np.ptp(group) > tolerance}
+
+    def _scored_records(self, frame_name: str) -> tuple[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord, ...]:
+        """
+        Return the array-free records a frame's scores reduce: its persisted summaries, else its records reduced to statistics.
+
+        When the frames of one Dataset role were evaluated at different model steps, their cases and grids must pair, and each
+        of their records at an origin and a horizon every step evaluates is reduced on its samples at the physical times every
+        frame of that role reaches (:func:`_join_case`). The join runs case by case: each case's payloads are opened once and
+        only its reduced records are kept. Such a record without a common time after its origin, or without its counterpart in
+        every frame that can hold one, stays a gap of its frame with its reason (``_gaps``), whatever its mode, never silently
+        dropped.
+        """
+        if self._scored is None:
+            scored: dict[str, tuple[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord, ...]] = {}
+            gaps: dict[str, tuple[_ReducedRecord, ...]] = {}
+            groups = self._step_groups()
+            if groups:
+                self.require_common_comparison_grids()
+            for names, steps in groups.items():
+                joined: dict[str, list[_ReducedRecord]] = {name: [] for name in names}
+                frame_steps = dict(zip(names, steps, strict=True))
+                for case_id in self.case_ids(names[0]):
+                    for name, records in _join_case({name: self._case_records(name, case_id) for name in names}, frame_steps).items():
+                        joined[name].extend(records)
+                for name, reduced in joined.items():
+                    scored[name] = tuple(record for record in reduced if record.unavailable_reason is None)
+                    if missing := tuple(record for record in reduced if record.unavailable_reason is not None):
+                        gaps[name] = missing
+            for name, source in self._sources.items():
+                if name not in scored:
+                    scored[name] = tuple(
+                        record if isinstance(record, sequence_artifact.TransientSequenceRecordSummary) else _reduced_record(record)
+                        for record in _sequence_records(source)
+                    )
+            # Only a completed join is kept, so a refused pairing refuses every later score as well.
+            self._scored, self._gaps = scored, gaps
+        return self._scored[frame_name]
+
+    def _case_records(self, frame_name: str, case_id: str) -> tuple[Any, ...]:
+        """Return the full records of one case of a frame, opening an indexed artifact's case payload."""
+        index = self._source(frame_name)
+        if isinstance(index, sequence_artifact.TransientSequenceArtifactIndex):
+            return index.records(case_id=case_id)
+        return self.record_summaries_for_case(frame_name, case_id)
 
     def case_dataframe(self, *, modes: Sequence[str] = _DEFAULT_MODES) -> pd.DataFrame:
-        """Return cached cumulative and endpoint rows for every available sequence."""
+        """
+        Return cached cumulative and endpoint rows for every available sequence, and for every record without common times.
+
+        A gap of frames scored across steps, a record without a common time after its origin or without its counterpart in every
+        frame that can hold one, keeps its rows without values, one unavailable case each, with its origin in hours;
+        ``unavailable_reason`` names why a row has no values.
+        """
+        self._require_open()
         selected = _validate_modes(modes)
         cached = self._case_dataframe_cache.get(selected)
         if cached is not None:
             return cached.copy(deep=True)
         rows: list[dict[str, Any]] = []
-        for frame_name, (frame, artifact) in self._frames.items():
-            for record in _sequence_records(frame):
+        for frame_name, (_frame, artifact) in self._frames.items():
+            entries: list[tuple[Any, str | None]] = [(record, None) for record in self._scored_records(frame_name)]
+            entries += [(record, record.unavailable_reason) for record in self._gaps.get(frame_name, ())]
+            for record, gap in entries:
                 mode = _record_value(record, "mode")
                 if mode not in selected:
                     continue
                 horizon = _requested_horizon(record)
                 for scope in ("cumulative", "endpoint"):
                     summary = _summarize_group(
-                        (record,),
+                        () if gap else (record,),
                         frame=frame_name,
                         material_family=_material_family(record),
                         artifact=artifact,
                         mode=mode,
                         horizon=horizon,
                         scope=scope,
-                        unavailable_case_count=0,
+                        unavailable_case_count=int(gap is not None),
+                        unavailable_reason=gap,
                     )
                     row = _summary_row(summary)
+                    row["unavailable_reason"] = summary.metric_support["unavailable_reason"]
+                    if gap:
+                        row["origin_time_min"] = row["origin_time_max"] = record.origin_time
                     row.update(self._frame_provenance(frame_name))
                     identity = _record_identity(record)
                     assignment = identity.get("evaluation_assignment")
-                    row["declared_evaluation_role"] = assignment["role"] if isinstance(assignment, Mapping) else "id"
+                    row["declared_evaluation_role"] = assignment["role"] if isinstance(assignment, Mapping) else row.get("dataset_role", "id")
                     row["evaluation_relation"] = assignment["relation"] if isinstance(assignment, Mapping) else None
                     row.update(
                         {
@@ -1013,7 +1106,9 @@ class TransientEvaluationSession:
         average equally over the cases of a material and over the materials, as
         checkpoint selection does. A frame with any unavailable case returns NaN
         everywhere, so partial evidence never ranks; an unavailable relative norm is NaN.
+        A full rollout without a common time after its origin refuses, as :meth:`summaries` does.
         """
+        self._require_open()
         _frame, artifact = self._frames[frame_name]
         materials = [
             summary
@@ -1029,20 +1124,22 @@ class TransientEvaluationSession:
         """
         Return the fixed style of every series this comparison can draw, resolved once over all its loaded frames.
 
-        Each frame contributes its run (model kind and selected checkpoint), Dataset role and materials from its provenance
-        (``series.comparison_styles``); every transient view takes these styles, so a run keeps its colour in a view that holds
-        evidence for only some runs. Each frame's whole series is also held under the frame name, for views drawn per frame.
+        Each frame contributes its run (model kind and selected checkpoint), Dataset role, evaluated step and materials from its
+        provenance (``series.comparison_styles``); every transient view takes these styles, so a run keeps its colour in a view
+        that holds evidence for only some runs, and its frames at several steps differ by line style. Each frame's whole series is
+        also held under the frame name, for views drawn per frame.
         """
+        self._require_open()
         members: dict[str, list[tuple[Any, ...]]] = {}
         for frame_name in self.frame_names:
             provenance = self._frame_provenance(frame_name)
-            facts = (provenance.get("model_kind"), provenance.get("dataset_role"), provenance.get("checkpoint_sha256"))
-            members[frame_name] = [(facts[0], facts[1], material, facts[2]) for material in self.material_families(frame_name)]
+            facts = (provenance.get("model_kind"), provenance.get("dataset_role"), provenance.get("checkpoint_sha256"), provenance.get("time_step_h"))
+            members[frame_name] = [(facts[0], facts[1], material, facts[2], facts[3]) for material in self.material_families(frame_name)]
         styles = series.comparison_styles(member for frame_members in members.values() for member in frame_members)
         styles.update(series.select_styles(members, styles))
         return styles
 
-    def relative_norm_curve(self, frame_name: str, *, time_axis: str = "hours", case_ids: Collection[str] | None = None) -> pd.DataFrame:
+    def relative_norm_curve(self, frame_name: str, *, time_axis: str = "hours", case_ids: Collection[str] | None = None) -> tables.RelativeNormCurve:
         """
         Return the relative L2 and H1 of one frame's complete autonomous rollouts at every exact physical time or phase point.
 
@@ -1050,11 +1147,11 @@ class TransientEvaluationSession:
         does; ``case_ids`` restricts the cases to one dataset choice (one material, or a pooled role). A case whose predicted
         field at that time is non-finite voids that field's value there (NaN) and is counted in ``nonfinite_cases``; a case
         whose reference lies below the field's floor only lowers ``supported_cases``; both stay in ``cases`` and their other
-        times and fields count. Columns: ``physical_time``, ``metric_id``, ``value`` (also NaN when a material has no
-        supported case), ``cases``, ``supported_cases`` and ``nonfinite_cases``. ``attrs["members"]`` holds the entity facts
+        times and fields count. Row columns: ``physical_time``, ``metric_id``, ``value`` (also NaN when a material has no
+        supported case), ``cases``, ``supported_cases`` and ``nonfinite_cases``. The record's ``members`` hold the entity facts
         (``series.ENTITY_COLUMNS``) of every material of the drawn cases, by which a view looks up the curve's style. With
-        ``time_axis="phase"`` the clock column is ``phase``, every grid point of ``time_ui.phase_cohort``, and
-        ``attrs["phase_label"]`` names the cohort.
+        ``time_axis="phase"`` the clock column is ``phase``, every grid point of ``time_ui.phase_cohort``, and the record's
+        ``phase_label`` names the cohort.
         """
         phase = time_ui.is_phase(time_axis)
         reduction = learning.metrics.metrics
@@ -1065,12 +1162,12 @@ class TransientEvaluationSession:
         records = [record for record in self.full_autonomous_records(frame_name) if case_ids is None or _record_value(record, "case_id") in case_ids]
         # Each pooled record with the states it contributes: every post-origin state, or its phase states (the origin a candidate).
         pooled: list[tuple[Any, np.ndarray | slice]] = [(record, slice(1, None)) for record in records]
-        attrs: dict[str, str] = {}
+        phase_label: str | None = None
         if phase:
             completion: list[time_ui.Completion] = [reference_completion(record) for record in records]
             cohort = time_ui.phase_cohort([_record_value(record, "physical_times") for record in records], completion)
             pooled = [(records[case], states) for case, states in zip(cohort.cases, cohort.states, strict=True)]
-            by_time, attrs = {float(point): [] for point in time_ui.PHASE_GRID}, {"phase_label": cohort.label()}
+            by_time, phase_label = {float(point): [] for point in time_ui.PHASE_GRID}, cohort.label()
         for record, states in pooled:
             prediction = np.asarray(_record_value(record, "predicted_states"), dtype=np.float64)[states]
             reference = np.asarray(_record_value(record, "reference_states"), dtype=np.float64)[states]
@@ -1101,38 +1198,56 @@ class TransientEvaluationSession:
                     )
         curve = pd.DataFrame.from_records(result, columns=[clock, "metric_id", "value", "cases", "supported_cases", "nonfinite_cases"])
         provenance = self._frame_provenance(frame_name)
-        facts = (provenance.get("model_kind"), provenance.get("dataset_role"), provenance.get("checkpoint_sha256"))
-        curve.attrs.update(
-            attrs, members=[(facts[0], facts[1], material, facts[2]) for material in sorted({_material_family(record) for record in records})]
-        )
-        return curve
+        facts = (provenance.get("model_kind"), provenance.get("dataset_role"), provenance.get("checkpoint_sha256"), provenance.get("time_step_h"))
+        members = tuple((facts[0], facts[1], material, facts[2], facts[3]) for material in sorted({_material_family(record) for record in records}))
+        return tables.RelativeNormCurve(curve, tables.RelativeNormCurveMetadata(members=members, phase_label=phase_label))
 
     def _reduce_summaries(self, *, modes: tuple[str, ...]) -> tuple[TransientSessionSummary, ...]:
-        """Reduce exact record groups per material, mode, and horizon."""
+        """Reduce exact record groups per material, mode, and horizon; refuse while a record of these modes is a gap across steps."""
+        scored = {frame_name: self._scored_records(frame_name) for frame_name in self._frames}
+        gaps = {name: [gap for gap in records if gap.mode in modes] for name, records in self._gaps.items()}
+        if any(gaps.values()):
+            named = "; ".join(
+                f"{name!r}: "
+                + ", ".join(
+                    f"{gap.case_id!r} at {gap.origin_time:g} h ({gap.mode}, {gap.requested_horizon})"
+                    + (f" without its counterpart in {', '.join(map(repr, gap.missing_frames))}" if gap.missing_frames else "")
+                    for gap in records
+                )
+                for name, records in gaps.items()
+                if records
+            )
+            msg = (
+                "Frames of one Dataset role evaluated at different steps hold records without a shared physical time after their "
+                f"origin or without their counterpart in every frame ({named}); no summary, ranking or matched-compute table reduces "
+                "an incomplete population. The case rows show them unavailable."
+            )
+            raise ValueError(msg)
         results: list[TransientSessionSummary] = []
-        for frame_name, (frame, artifact) in self._frames.items():
-            records = _sequence_records(frame)
-            groups: dict[tuple[str, str, int | str], list[Any]] = {}
+        compared_steps = {name: steps for names, steps in self._step_groups().items() for name in names}
+        for frame_name, (table, artifact) in self._frames.items():
+            records = scored[frame_name]
+            groups: dict[tuple[str, str, float | str], list[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord]] = {}
             for record in records:
                 mode = _record_value(record, "mode")
                 if mode in modes:
                     groups.setdefault((_material_family(record), mode, _requested_horizon(record)), []).append(record)
-            unavailable = frame.attrs["transient_unavailable_horizons"]
-            if not isinstance(unavailable, tuple):
-                msg = "transient_unavailable_horizons must be one tuple."
-                raise TypeError(msg)
+            unavailable = table.metadata.unavailable_horizons
+            # A frame scored across steps counts only the entries at an origin and a horizon its join compares, as for records.
+            steps = compared_steps.get(frame_name, ())
+            entries = [_require_mapping(item, label="transient unavailable horizon") for item in unavailable]
+            entries = [entry for entry in entries if _compared(entry["requested_horizon"], entry.get("origin_time_h", math.nan), steps)]
             if "rolling_origin" in modes:
                 # Every material shows each rolling horizon that any case reaches or requests, so its missing cases stay visible.
-                requested = {_require_mapping(item, label="transient unavailable horizon").get("requested_horizon") for item in unavailable}
                 horizons = {horizon for _material, mode, horizon in groups if mode == "rolling_origin"} | {
-                    value for value in requested if isinstance(value, int) and not isinstance(value, bool)
+                    entry["requested_horizon"] for entry in entries if isinstance(entry["requested_horizon"], float)
                 }
                 for material in {_material_family(record) for record in records}:
                     for horizon in horizons:
                         groups.setdefault((material, "rolling_origin", horizon), [])
             for (material, mode, horizon), grouped in groups.items():
                 unavailable_cases = _unavailable_cases(
-                    unavailable,
+                    entries,
                     mode=mode,
                     horizon=horizon,
                     case_ids=set(self.case_ids(frame_name, material_family=material)),
@@ -1153,7 +1268,8 @@ class TransientEvaluationSession:
         return tuple(results)
 
     def summaries(self, *, modes: Sequence[str] = _DEFAULT_MODES) -> tuple[TransientSessionSummary, ...]:
-        """Return cached reductions for each material, mode, and horizon group."""
+        """Return cached reductions for each material, mode, and horizon group; refused while a record of these modes is a gap across steps."""
+        self._require_open()
         selected = _validate_modes(modes)
         cached = self._summary_cache.get(selected)
         if cached is not None:
@@ -1164,6 +1280,7 @@ class TransientEvaluationSession:
 
     def dataset_dataframe(self, *, modes: Sequence[str] = _DEFAULT_MODES) -> pd.DataFrame:
         """Return one cached scalar dataset summary table for plotting."""
+        self._require_open()
         selected = _validate_modes(modes)
         cached = self._dataset_dataframe_cache.get(selected)
         if cached is not None:
@@ -1175,6 +1292,169 @@ class TransientEvaluationSession:
                 result[column] = result["frame"].map(lambda frame_name, key=column: provenance_by_frame[str(frame_name)][key])
         self._dataset_dataframe_cache[selected] = result
         return result.copy(deep=True)
+
+
+def _matched(times: np.ndarray, others: np.ndarray) -> np.ndarray:
+    """
+    Return which of ``times`` lie within ``domain.time_axis.TIME_TOLERANCE_H`` of one of the ascending ``others``.
+
+    Each time is held against its nearest neighbour on either side of its sorted position, in memory linear in both axes;
+    stored chain times lie at least a minute apart, far beyond twice the tolerance, so every match is one-to-one.
+    """
+    if not others.size:
+        return np.zeros(times.shape, dtype=bool)
+    above = np.minimum(np.searchsorted(others, times), others.size - 1)
+    nearest = np.minimum(np.abs(times - others[np.maximum(above - 1, 0)]), np.abs(times - others[above]))
+    return nearest <= domain.time_axis.TIME_TOLERANCE_H
+
+
+def _compared(horizon: float | str, origin: float, steps: Collection[float]) -> bool:
+    """
+    Return whether frames scored across ``steps`` compare a record or unavailable entry at ``origin`` and ``horizon`` hours.
+
+    The origin must lie on every step's chain, as 0 h does on each (an entry without an origin, NaN, lies on none), and the
+    horizon must be ``full`` or one every step evaluates; without steps everything is compared.
+    """
+    return all(
+        (origin == 0.0 or sequence_artifact.horizon_applies(origin, step))
+        and (horizon == "full" or sequence_artifact.horizon_applies(float(horizon), step))
+        for step in steps
+    )
+
+
+def _join_case(records_by_frame: Mapping[str, Sequence[Any]], steps: Mapping[str, float]) -> dict[str, tuple[_ReducedRecord, ...]]:
+    """
+    Return each frame's compared records of one case reduced on the physical times all frames' full rollouts of it reach.
+
+    A time is common when every frame's full autonomous rollout holds a time within ``domain.time_axis.TIME_TOLERANCE_H`` of it
+    after the origin, so a 0.25 h and a 1 h chain share their whole hours; without a full rollout in every frame no time is
+    common. A record is compared when its origin lies on every frame's chain and its horizon is ``full`` or a whole multiple of
+    every frame's step in ``steps`` (:func:`_compared`); another record (the finer step's one-step records, 0.25 and 0.5 h beside
+    1 h, or a rolling origin at 3 h beside a 2 h chain) is not evaluated at every step and stays out, as a horizon not applicable
+    at one step does. Each compared record is reduced on its origin and its later samples at the common times, so cumulative
+    errors are taken over the common samples alone; one without a common later sample, of whatever mode, is a gap that holds no
+    statistics. Every other compared record needs its counterpart, of its mode and horizon at its origin, in each other frame
+    that can hold one: every frame, but for a one-step record, whose horizon is its frame's step, only the frames at that step.
+    Without one it is a gap that names the frames lacking it.
+    """
+    chains = {
+        name: np.asarray(_record_value(record, "physical_times"), dtype=np.float64)[1:]
+        for name, records in records_by_frame.items()
+        for record in records
+        if _record_value(record, "mode") == "autonomous_full" and _requested_horizon(record) == "full"
+    }
+    shared = next(iter(chains.values())) if chains.keys() == records_by_frame.keys() else np.empty(0)
+    for times in chains.values():
+        shared = shared[_matched(shared, times)]
+    joined: dict[str, list[_ReducedRecord]] = {name: [] for name in records_by_frame}
+    origins: dict[tuple[str, str, float | str], list[float]] = {}
+    for name, records in records_by_frame.items():
+        for record in records:
+            times = np.asarray(_record_value(record, "physical_times"), dtype=np.float64)
+            if _compared(_requested_horizon(record), float(times[0]), steps.values()):
+                reduced = _reduced_record(record, np.concatenate(([0], 1 + np.flatnonzero(_matched(times[1:], shared)))))
+                joined[name].append(reduced)
+                origins.setdefault((name, reduced.mode, reduced.requested_horizon), []).append(reduced.origin_time)
+    held = {key: np.sort(values) for key, values in origins.items()}
+    tolerance = domain.time_axis.TIME_TOLERANCE_H
+    for name, reduced_records in joined.items():
+        for index, record in enumerate(reduced_records):
+            # A one-step record's horizon is its frame's step, so only the frames at that step can hold its counterpart.
+            one_step = record.mode == "teacher_forced_one_step"
+            peers = [other for other in joined if other != name and (not one_step or abs(steps[other] - steps[name]) <= tolerance)]
+            origin, key = np.asarray([record.origin_time]), (record.mode, record.requested_horizon)
+            missing = tuple(other for other in peers if not _matched(origin, held.get((other, *key), np.empty(0)))[0])
+            if missing:
+                # A gap without a common time keeps that reason in its row, while its refusal still names the frames lacking it.
+                reason = record.unavailable_reason or _COUNTERPART_MISSING_REASON
+                reduced_records[index] = replace(record, unavailable_reason=reason, missing_frames=missing)
+    return {name: tuple(records) for name, records in joined.items()}
+
+
+def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedRecord:
+    """
+    Reduce one record's states, or only its ``samples`` (its origin first), to the statistics every summary reads.
+
+    The result holds no state array. ``samples`` select a record joined across steps: without a later state, of a record
+    without a common time after its origin, they give a gap that holds no statistics and no predicted target evidence;
+    otherwise the predicted target evidence is classified on the selected samples alone (scope ``common_times``), so the
+    predicted time to target is the first crossing interpolated between common times. The reference side stays as persisted.
+    """
+    times = np.asarray(_record_value(record, "physical_times"), dtype=np.float64)
+    prediction = np.asarray(_record_value(record, "predicted_states"), dtype=np.float32)
+    reference = np.asarray(_record_value(record, "reference_states"), dtype=np.float32)
+    target = _require_mapping(_record_value(record, "target"), label="record target")
+    gap = samples is not None and samples.size < _ORIGIN_PLUS_TRANSITION_COUNT
+    if samples is not None:
+        times, prediction, reference = times[samples], prediction[samples], reference[samples]
+        predicted = (
+            rollout.unavailable_predicted_target_evidence(_NO_COMMON_TIME_REASON)
+            if gap
+            else _common_time_prediction(record, target, prediction, times)
+        )
+        target = {**target, "predicted_evidence_scope": "common_times", **predicted}
+    return _ReducedRecord(
+        mode=str(_record_value(record, "mode")),
+        case_id=str(_record_value(record, "case_id")),
+        origin_index=int(_record_value(record, "origin_index")),
+        requested_horizon=_requested_horizon(record),
+        identity=_record_identity(record),
+        target=target,
+        origin_time=float(times[0]),
+        elapsed_physical_time=float(times[-1] - times[0]),
+        metric_statistics=None if gap else _state_statistics(record, prediction, reference),
+        unavailable_reason=_NO_COMMON_TIME_REASON if gap else None,
+    )
+
+
+def _common_time_prediction(record: Any, target: Mapping[str, Any], prediction: np.ndarray, times: np.ndarray) -> dict[str, Any]:
+    """Return the predicted target evidence of one record's selected states at ``times``, under its persisted validity status."""
+    validity = _require_mapping(_record_value(record, "prediction_validity"), label="record prediction_validity")
+    return rollout.predicted_target_evidence(
+        prediction,
+        times,
+        static=_static_conditioning(record, grid_shape=prediction.shape[-2:]),
+        scalars=np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64),
+        target_wet_basis=float(target["target_moisture_wb"]),
+        target_fraction_limit=float(target["limit"]),
+        prediction_status=cast("validity_contract.PredictionValidityStatus", validity["status"]),
+    )
+
+
+def _state_statistics(record: Any, prediction: np.ndarray, reference: np.ndarray) -> dict[str, Mapping[str, object]]:
+    """
+    Return the scope statistics and diagnostics of one record's selected predicted and reference states, its origin first.
+
+    Each scope counts every selected predicted value as required and computed and accumulates them only when all are finite;
+    the diagnostics inspect the selected states.
+    """
+    if prediction.shape != reference.shape or prediction.shape[0] < _ORIGIN_PLUS_TRANSITION_COUNT:
+        msg = "Transient records require matching origin-plus-transition state arrays."
+        raise ValueError(msg)
+    scalar = np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64)
+    if scalar.shape != (len(sequence_artifact.SCALAR_ORDER),):
+        msg = "Transient record scalar_conditioning must retain the canonical Dataset scalar fields."
+        raise ValueError(msg)
+    static = _static_conditioning(record, grid_shape=prediction.shape[-2:])
+    statistics: dict[str, Mapping[str, object]] = {}
+    for scope, rows in (("cumulative", slice(1, None)), ("endpoint", slice(-1, None))):
+        selected = prediction[rows]
+        support = validity_contract.support_evidence(required=selected.size, computed=selected.size, finite=int(np.isfinite(selected).sum()))
+        accumulator = metrics.TransientMetricAccumulator(scope=scope)
+        if support["available"]:
+            accumulator.update(
+                physical_prediction=selected,
+                physical_reference=reference[rows],
+                f_surf=np.asarray(scalar[2]),
+                rho_bu_dry=static[_RHO_BULK_DENSITY_INDEX],
+                spacing=metrics.grid_spacing(static),
+            )
+        statistics[scope] = {**support, "statistics": accumulator.state_dict() if support["available"] else None}
+    statistics["diagnostics"] = {
+        "plausibility": asdict(metrics.derive_plausibility_diagnostics(prediction[1:], temperature_range=metrics.TEMPERATURE_PLAUSIBILITY_RANGE_K)),
+        "stability": asdict(metrics.derive_stability_diagnostics(prediction)),
+    }
+    return statistics
 
 
 def _validate_modes(modes: Sequence[str]) -> tuple[str, ...]:
@@ -1190,11 +1470,15 @@ def _unavailable_cases(
     unavailable: Sequence[Any],
     *,
     mode: str,
-    horizon: int | str,
+    horizon: float | str,
     case_ids: set[str],
 ) -> int:
-    """Count the material's cases, whatever records exist at the horizon, with explicit unsupported fixed rolling horizons."""
-    if mode != "rolling_origin" or not isinstance(horizon, int):
+    """
+    Count the material's cases, whatever records exist at the horizon, with an explicit unsupported rolling origin or horizon.
+
+    Of a frame scored across steps, ``unavailable`` holds only the entries its join compares (:func:`_compared`).
+    """
+    if mode != "rolling_origin":
         return 0
     cases: set[str] = set()
     for item in unavailable:
@@ -1224,11 +1508,12 @@ def _population_metrics(
     """
     task = domain.tasks.registry.get_task("transient_drying")
     scales = _train_scales(artifact)
-    reduction = learning.metrics.metrics
-    objective = reduction.group_objective((case.errors() for case in cases), terms=task.error_terms, train_scales=scales)
+    objective = metrics.drying_objective(cases, train_scales=scales)
     floors = {field: task.reference_floor(field) for field in sequence_artifact.STATE_ORDER}
-    values, unavailable = reduction.field_metric_values(cases, train_scales=scales, reference_floors=floors, output_groups=task.output_groups)
-    return {metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE: objective.value, **values}, unavailable
+    values, unavailable = learning.metrics.metrics.field_metric_values(
+        cases, train_scales=scales, reference_floors=floors, output_groups=task.output_groups
+    )
+    return {metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE: objective, **values}, unavailable
 
 
 def _group_errors(
@@ -1246,17 +1531,22 @@ def _group_errors(
 
 
 def _summarize_group(
-    records: Sequence[Any],
+    records: Sequence[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord],
     *,
     frame: str,
     material_family: str,
     artifact: datasets.preprocessing.normalization.TrainScaling,
     mode: str,
-    horizon: int | str,
+    horizon: float | str,
     scope: str,
     unavailable_case_count: int,
+    unavailable_reason: str | None = None,
 ) -> TransientSessionSummary:
-    """Accumulate one exact material/mode/horizon/scope sufficient-statistic group; a group without records is unavailable."""
+    """
+    Merge the sufficient statistics of one exact material/mode/horizon/scope group of array-free records.
+
+    A group without records is unavailable, for ``unavailable_reason`` or because no record reaches its horizon.
+    """
     if not records:
         none_support = validity_contract.support_evidence(required=0, computed=0, finite=0)
         no_values = np.empty(0)
@@ -1270,7 +1560,7 @@ def _summarize_group(
             case_statistics=(),
             field_metrics=None,
             relative_unavailable_cases=None,
-            metric_support={**none_support, "available": False, "unavailable_reason": "no_records_at_horizon"},
+            metric_support={**none_support, "available": False, "unavailable_reason": unavailable_reason or "no_records_at_horizon"},
             contributing_record_count=0,
             contributing_case_count=0,
             unavailable_case_count=unavailable_case_count,
@@ -1280,6 +1570,7 @@ def _summarize_group(
             origin_time_min=math.nan,
             origin_time_max=math.nan,
             target=metrics.derive_target_censoring_diagnostics(predicted_reached=no_values, reference_reached=no_values),
+            predicted_target_negative_water_count=0,
             target_time_error_count=0,
             target_time_error_mean=None,
             target_time_error_mae=None,
@@ -1295,143 +1586,23 @@ def _summarize_group(
     if materials != {material_family}:
         msg = "Transient summary group mixes material identities."
         raise ValueError(msg)
-    if records and isinstance(
-        records[0],
-        sequence_artifact.TransientSequenceRecordSummary,
-    ):
-        summaries = cast(
-            "Sequence[sequence_artifact.TransientSequenceRecordSummary]",
-            records,
-        )
-        case_states: dict[str, list[Mapping[str, object]]] = {}
-        support = dict.fromkeys(("required", "computed", "finite"), 0)
-        plausibility = _empty_plausibility()
-        stability = _empty_stability()
-        for record in summaries:
-            statistics = record.metric_statistics
-            if statistics is None:
-                message = "Indexed transient summaries require persisted metric statistics."
-                raise ValueError(message)
-            metric_evidence = _require_mapping(
-                statistics[scope],
-                label=f"metric_statistics.{scope}",
-            )
-            for name in support:
-                support[name] += int(metric_evidence[f"{name}_value_count"])
-            if metric_evidence.get("available") is True:
-                case_states.setdefault(record.case_id, []).append(
-                    _require_mapping(metric_evidence.get("statistics"), label=f"metric_statistics.{scope}.statistics")
-                )
-            current_plausibility, current_stability = _persisted_diagnostics(statistics["diagnostics"])
-            plausibility = metrics.PlausibilityDiagnostics(
-                plausibility.inspected_values + current_plausibility.inspected_values,
-                plausibility.nonfinite_values + current_plausibility.nonfinite_values,
-                plausibility.negative_moisture_values + current_plausibility.negative_moisture_values,
-                plausibility.relative_humidity_bound_violations + current_plausibility.relative_humidity_bound_violations,
-                plausibility.temperature_range_violations + current_plausibility.temperature_range_violations,
-            )
-            stability = metrics.StabilityDiagnostics(
-                stability.increment_count + current_stability.increment_count,
-                stability.nonfinite_increment_count + current_stability.nonfinite_increment_count,
-                stability.oscillatory_increment_count + current_stability.oscillatory_increment_count,
-                stability.abnormal_growth_count + current_stability.abnormal_growth_count,
-            )
-        metric_support = validity_contract.support_evidence(**support)
-        (
-            predicted,
-            reference,
-            target_errors,
-            predicted_gaps,
-            reference_gaps,
-            gap_errors,
-        ) = _target_values(summaries)
-        target = metrics.derive_target_censoring_diagnostics(
-            predicted_reached=predicted,
-            reference_reached=reference,
-        )
-        error_array = np.asarray(target_errors, dtype=np.float64)
-        predicted_gap_array = np.asarray(predicted_gaps, dtype=np.float64)
-        reference_gap_array = np.asarray(reference_gaps, dtype=np.float64)
-        gap_error_array = np.asarray(gap_errors, dtype=np.float64)
-        elapsed_values = np.asarray(
-            [record.elapsed_physical_time for record in summaries],
-            dtype=np.float64,
-        )
-        origin_values = np.asarray(
-            [record.origin_time for record in summaries],
-            dtype=np.float64,
-        )
-        moisture, case_statistics, field_metrics, unavailable = (
-            _group_errors(case_states, material_family=material_family, artifact=artifact) if metric_support["available"] else (None, (), None, None)
-        )
-        return TransientSessionSummary(
-            frame=frame,
-            material_family=material_family,
-            mode=mode,
-            requested_horizon=horizon,
-            scope=scope,
-            metrics=moisture,
-            case_statistics=case_statistics,
-            field_metrics=field_metrics,
-            relative_unavailable_cases=unavailable,
-            metric_support=metric_support,
-            contributing_record_count=len(summaries),
-            contributing_case_count=len({record.case_id for record in summaries}),
-            unavailable_case_count=unavailable_case_count,
-            elapsed_physical_time_min=float(elapsed_values.min()),
-            elapsed_physical_time_median=float(np.median(elapsed_values)),
-            elapsed_physical_time_max=float(elapsed_values.max()),
-            origin_time_min=float(origin_values.min()),
-            origin_time_max=float(origin_values.max()),
-            target=target,
-            target_time_error_count=int(error_array.size),
-            target_time_error_mean=(float(np.mean(error_array)) if error_array.size else None),
-            target_time_error_mae=(float(np.mean(np.abs(error_array))) if error_array.size else None),
-            target_gap_count=int(gap_error_array.size),
-            predicted_final_target_gap_mean=(float(np.mean(predicted_gap_array)) if predicted_gap_array.size else None),
-            reference_final_target_gap_mean=(float(np.mean(reference_gap_array)) if reference_gap_array.size else None),
-            target_final_gap_error_mean=(float(np.mean(gap_error_array)) if gap_error_array.size else None),
-            target_final_gap_error_mae=(float(np.mean(np.abs(gap_error_array))) if gap_error_array.size else None),
-            plausibility=plausibility,
-            stability=stability,
-        )
-    accumulators: dict[str, metrics.TransientMetricAccumulator] = {}
-    required_count = finite_count = 0
-    elapsed: list[float] = []
-    origins: list[float] = []
+    case_states: dict[str, list[Mapping[str, object]]] = {}
+    support = dict.fromkeys(("required", "computed", "finite"), 0)
     plausibility = _empty_plausibility()
     stability = _empty_stability()
     for record in records:
-        prediction = np.asarray(_record_value(record, "predicted_states"), dtype=np.float32)
-        reference = np.asarray(_record_value(record, "reference_states"), dtype=np.float32)
-        if prediction.shape != reference.shape or prediction.shape[0] < _ORIGIN_PLUS_TRANSITION_COUNT:
-            msg = "Transient records require matching origin-plus-transition state arrays."
-            raise ValueError(msg)
-        selected_prediction = prediction[1:] if scope == "cumulative" else prediction[-1:]
-        selected_reference = reference[1:] if scope == "cumulative" else reference[-1:]
-        scalar = np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64)
-        if scalar.shape != (len(sequence_artifact.SCALAR_ORDER),):
-            msg = "Transient record scalar_conditioning must retain the canonical Dataset scalar fields."
-            raise ValueError(msg)
-        static = _static_conditioning(record, grid_shape=prediction.shape[-2:])
-        required_count += selected_prediction.size
-        finite_count += int(np.isfinite(selected_prediction).sum())
-        if finite_count == required_count:
-            case_id = str(_record_value(record, "case_id"))
-            accumulators.setdefault(case_id, metrics.TransientMetricAccumulator(scope=scope)).update(
-                physical_prediction=selected_prediction,
-                physical_reference=selected_reference,
-                f_surf=np.asarray(scalar[2]),
-                rho_bu_dry=static[_RHO_BULK_DENSITY_INDEX],
-                spacing=metrics.grid_spacing(static),
+        statistics = record.metric_statistics
+        if statistics is None:
+            message = "Indexed transient summaries require persisted metric statistics."
+            raise ValueError(message)
+        metric_evidence = _require_mapping(statistics[scope], label=f"metric_statistics.{scope}")
+        for name in support:
+            support[name] += int(metric_evidence[f"{name}_value_count"])
+        if metric_evidence.get("available") is True:
+            case_states.setdefault(record.case_id, []).append(
+                _require_mapping(metric_evidence.get("statistics"), label=f"metric_statistics.{scope}.statistics")
             )
-        times = np.asarray(_record_value(record, "physical_times"), dtype=np.float64)
-        elapsed.append(float(times[-1] - times[0]))
-        origins.append(float(times[0]))
-        current_plausibility = metrics.derive_plausibility_diagnostics(
-            prediction[1:],
-            temperature_range=metrics.TEMPERATURE_PLAUSIBILITY_RANGE_K,
-        )
+        current_plausibility, current_stability = _persisted_diagnostics(statistics["diagnostics"])
         plausibility = metrics.PlausibilityDiagnostics(
             plausibility.inspected_values + current_plausibility.inspected_values,
             plausibility.nonfinite_values + current_plausibility.nonfinite_values,
@@ -1439,28 +1610,23 @@ def _summarize_group(
             plausibility.relative_humidity_bound_violations + current_plausibility.relative_humidity_bound_violations,
             plausibility.temperature_range_violations + current_plausibility.temperature_range_violations,
         )
-        current_stability = metrics.derive_stability_diagnostics(prediction)
         stability = metrics.StabilityDiagnostics(
             stability.increment_count + current_stability.increment_count,
             stability.nonfinite_increment_count + current_stability.nonfinite_increment_count,
             stability.oscillatory_increment_count + current_stability.oscillatory_increment_count,
             stability.abnormal_growth_count + current_stability.abnormal_growth_count,
         )
+    metric_support = validity_contract.support_evidence(**support)
     predicted, reference, target_errors, predicted_gaps, reference_gaps, gap_errors = _target_values(records)
     target = metrics.derive_target_censoring_diagnostics(predicted_reached=predicted, reference_reached=reference)
     error_array = np.asarray(target_errors, dtype=np.float64)
     predicted_gap_array = np.asarray(predicted_gaps, dtype=np.float64)
     reference_gap_array = np.asarray(reference_gaps, dtype=np.float64)
     gap_error_array = np.asarray(gap_errors, dtype=np.float64)
-    metric_support = validity_contract.support_evidence(required=required_count, computed=required_count, finite=finite_count)
+    elapsed = np.asarray([record.elapsed_physical_time for record in records], dtype=np.float64)
+    origins = np.asarray([record.origin_time for record in records], dtype=np.float64)
     moisture, case_statistics, field_metrics, unavailable = (
-        _group_errors(
-            {case_id: [accumulator.state_dict()] for case_id, accumulator in accumulators.items()},
-            material_family=material_family,
-            artifact=artifact,
-        )
-        if metric_support["available"]
-        else (None, (), None, None)
+        _group_errors(case_states, material_family=material_family, artifact=artifact) if metric_support["available"] else (None, (), None, None)
     )
     return TransientSessionSummary(
         frame=frame,
@@ -1474,7 +1640,7 @@ def _summarize_group(
         relative_unavailable_cases=unavailable,
         metric_support=metric_support,
         contributing_record_count=len(records),
-        contributing_case_count=len({_record_value(record, "case_id") for record in records}),
+        contributing_case_count=len({record.case_id for record in records}),
         unavailable_case_count=unavailable_case_count,
         elapsed_physical_time_min=float(np.min(elapsed)),
         elapsed_physical_time_median=float(np.median(elapsed)),
@@ -1482,6 +1648,7 @@ def _summarize_group(
         origin_time_min=float(np.min(origins)),
         origin_time_max=float(np.max(origins)),
         target=target,
+        predicted_target_negative_water_count=sum(record.target.get("predicted_negative_water") is True for record in records),
         target_time_error_count=int(error_array.size),
         target_time_error_mean=float(np.mean(error_array)) if error_array.size else None,
         target_time_error_mae=float(np.mean(np.abs(error_array))) if error_array.size else None,

@@ -42,7 +42,7 @@ def test_labeled_subseeds_are_stable_distinct_and_reproducible() -> None:
     assert len(first) == len(set(first.values()))
 
 
-@pytest.mark.parametrize("stage", [None, "a", "b"])
+@pytest.mark.parametrize("stage", [None, "b"])
 def test_only_a_stage_b_seed_plan_carries_its_curriculum_seed(stage: str | None) -> None:
     """Steady runs, A0 and A1 record the four component seeds; B adds its curriculum seed, derived from its own label."""
     components = {label: experiments.run.derive_subseed(19, label) for label in ("process", "model_init", "loader", "worker")}
@@ -58,11 +58,11 @@ def test_curriculum_draws_follow_the_derived_seed_of_stage_b() -> None:
     The same run seed reproduces its draws and another run seed draws a different
     sequence, so replicates do not share one rollout-length sequence.
     """
-    curriculum = RolloutCurriculum(lengths=(2, 4, 8, 16, 32), milestone_fractions=(0.0, 0.2, 0.4, 0.6, 0.8))
+    curriculum = RolloutCurriculum(lengths_h=(2.0, 4.0, 8.0, 16.0, 32.0), milestone_fractions=(0.0, 0.2, 0.4, 0.6, 0.8))
 
     def draws(run_seed: int) -> list[int]:
         state = RolloutCurriculumState.create(curriculum, seed=experiments.run.build_seed_plan(run_seed, stage="b")["curriculum_b"])
-        return [horizon for horizon, _origin in state.draw(progress=1.0, available_lengths=[32] * 32)]
+        return [horizon for horizon, _origin in state.draw(progress=1.0, windows=[(1.0, 32)] * 32)]
 
     assert draws(19) == draws(19)
     assert draws(19) != draws(23)

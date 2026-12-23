@@ -8,15 +8,16 @@ Responsibilities:
   - Define the time windows of a line figure (the EDA start-up view, the evaluation's first, middle and last day, the
     drying phase τ) and style one axis per window: limits, ticks, and the time label under the bottom row only
   - Own the drying-phase rule of every pooled transient view (``phase_cohort``): τ = t / t_end on a fixed 20-point grid, the
-    nearest stored state per case and point, the reached-only cohort with its censored and unknown counts and its label, and
-    the views' hours-or-phase clock and per-series note
+    nearest stored state per case and point, the reached-only cohort with its censored, unknown and origin-only counts and
+    its label, and the views' hours-or-phase clock and per-series note
 
 Design principles:
   - Physical time comes only from validated caller-supplied coordinates
   - Axis conversion and locators never change stored scientific values
   - A window keeps the data in hours and lets only its ticks and label read in days, so its unit may follow the shown data
   - A phase cohort is the same at every grid point, one stored state per reached case and point (ties to the earlier), never
-    interpolated; a case without completion evidence is unknown, and a reached case without a post-origin hour is refused
+    interpolated; a case without completion evidence is unknown, and a reached case without a post-origin hour is counted,
+    never pooled
 
 This module does NOT:
   - Interpolate, align scientific arrays, or infer time coordinates
@@ -192,6 +193,7 @@ class PhaseCohort:
 
     ``cases`` are the input positions of the pooled cases; ``states`` and ``hours`` (``[pooled case, grid point]``) hold the
     index and the hour of the stored state each takes, so ``hours[:, -1]`` is each case's t_end, its last stored hour.
+    ``origin_only`` counts the reached cases stored only at t = 0, which have no phase.
     """
 
     cases: tuple[int, ...]
@@ -199,14 +201,16 @@ class PhaseCohort:
     hours: np.ndarray
     censored: int
     unknown: int
+    origin_only: int
 
     def take(self, values_by_case: Sequence[np.ndarray]) -> np.ndarray:
         """Return ``[pooled case, grid point]`` values from per-case series aligned with the input cases and their stored times."""
         return np.asarray([np.asarray(values_by_case[case])[states] for case, states in zip(self.cases, self.states, strict=True)])
 
     def label(self) -> str:
-        """Return the effective time of the pooled cases (t_end min-max and median in hours) and the reached, censored and unknown counts."""
-        left_out = ", ".join(f"{count} {name}" for name, count in (("censored", self.censored), ("unknown", self.unknown)) if count)
+        """Return the effective time of the pooled cases (t_end min-max and median in hours) and the counts of the pooled and left-out cases."""
+        named = (("censored", self.censored), ("unknown", self.unknown), ("reached stored at t = 0 only (no τ)", self.origin_only))
+        left_out = ", ".join(f"{count} {name}" for name, count in named if count)
         excluded = f"{left_out} not pooled" if left_out else ""
         if not self.cases:
             return "; ".join(filter(None, ("no reached case to pool", excluded)))
@@ -239,8 +243,8 @@ def _hour_tick_step(span_hours: float) -> float:
 
 
 def _hours_text(hours: float) -> str:
-    """Return hours with at most one decimal, the one number format of the phase labels."""
-    return f"{round(float(hours), 1):g}"
+    """Return hours with at most two decimals, so a quarter-hour clock reads exactly; the one number format of the time labels."""
+    return f"{round(float(hours), 2):g}"
 
 
 def is_phase(time_axis: str) -> bool:
@@ -278,20 +282,21 @@ def phase_cohort(times_by_case: Sequence[Sequence[float] | np.ndarray], completi
 
     t_end is a case's last stored hour (at most one interval before its exact stop), so every reached case spans the whole
     grid; every stored state of ``times_by_case``, the origin included, is a candidate, a tie goes to the earlier state and
-    nothing is interpolated. Censored and unknown cases are counted, not pooled. A reached case whose last stored hour is not
-    after 0 h has no phase and raises ``ValueError`` naming its position.
+    nothing is interpolated. Censored and unknown cases are counted, not pooled, and so is a reached case stored only at 0 h
+    (it stopped within its first stored interval), which has no phase.
     """
     if len(times_by_case) != len(completion) or any(status not in {"reached", "censored", "unknown"} for status in completion):
         message = "A phase cohort needs one completion status (reached, censored or unknown) per case."
         raise ValueError(message)
     cases, states, hours = [], [], []
+    origin_only = 0
     for case, (times, status) in enumerate(zip(times_by_case, completion, strict=True)):
         if status != "reached":
             continue
         clock = np.asarray(validated_times(times), dtype=np.float64)
-        if clock[-1] <= 0.0:
-            message = f"The reached case at position {case} ends at {clock[-1]:g} h, so it has no drying phase τ = t / t_end."
-            raise ValueError(message)
+        if clock[-1] <= 0.0:  # t_end = 0: no τ = t / t_end
+            origin_only += 1
+            continue
         distance = np.abs(clock[:, None] / clock[-1] - PHASE_GRID[None, :])
         nearest = np.argmax(distance <= distance.min(axis=0) + _PHASE_TIE, axis=0)  # the first, earliest, of equally near states
         cases.append(case)
@@ -304,6 +309,7 @@ def phase_cohort(times_by_case: Sequence[Sequence[float] | np.ndarray], completi
         hours=np.asarray(hours, dtype=np.float64).reshape(shape),
         censored=sum(status == "censored" for status in completion),
         unknown=sum(status == "unknown" for status in completion),
+        origin_only=origin_only,
     )
 
 
@@ -312,7 +318,7 @@ def format_terminal_physical_time_hours(
     *,
     include_unit: bool = True,
 ) -> str:
-    """Format one final or terminal physical time to the nearest full hour."""
+    """Format one final or terminal physical time with the time labels' hour format, so a hold at 0.75 h reads 0.75 h."""
     if isinstance(physical_time_hours, bool):
         message = "Terminal physical time must be one finite non-negative scalar."
         raise TypeError(message)
@@ -323,7 +329,7 @@ def format_terminal_physical_time_hours(
     if not isinstance(include_unit, bool):
         message = "include_unit must be boolean."
         raise TypeError(message)
-    formatted = f"{value:.0f}"
+    formatted = _hours_text(value)
     return f"{formatted} h" if include_unit else formatted
 
 
@@ -384,7 +390,7 @@ def drying_windows(end_hours: float, *, before_end: bool) -> tuple[TimeWindow, .
     and a case under 24 h only in the first. A window may start a fraction of an interval after its edge.
     """
     if end_hours < _LONG_RANGE_DAY_THRESHOLD_HOURS:
-        return (TimeWindow(f"whole run, {end_hours:.0f} h", 0.0, end_hours, "h", 1.0),)
+        return (TimeWindow(f"whole run, {_hours_text(end_hours)} h", 0.0, end_hours, "h", 1.0),)
     tail = end_hours - _HOURS_PER_DAY
     last = (-_HOURS_PER_DAY, 0.0) if before_end else (tail, end_hours)
     return (

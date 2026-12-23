@@ -8,7 +8,7 @@ Responsibilities:
     which says when it has no candidates; a local choice stays
   - Show campaign candidates, their rates per material, role and origin, and failure reasons in display names and headers,
     the rates and reasons in their campaign's material order under every filter, sampled parameters headed by their table
-    row labels, and pass the atlas the Dataset its case belongs to
+    row labels (the schedule component weights one column each), and pass the atlas the Dataset its case belongs to
   - Write the case context's input directories from the storage root the catalog was discovered from
   - Preserve automatic first rendering, lazy tabs, and current-figure PDF export
   - Keep transient capability filtering and notebook output ownership explicit: a transient Dataset or campaign offers the
@@ -28,11 +28,13 @@ This module does NOT:
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from html import escape
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 import ipywidgets as widgets
+import numpy as np
 
 from src.analysis import ui
 from src.analysis.generation_inputs import generation_input_controls as controls
@@ -55,6 +57,9 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
 _CANDIDATE_PREVIEW_ROWS: Final = 200  # the candidate table is a bounded preview; the rates count every candidate
+_RATE_COLUMNS: Final = ("success_fraction_terminal", "reason_fraction_terminal")
+_RATE_DECIMALS: Final = 3  # a rate or share reads as one number format in its column, never 0.9375 above 1
+_MISSING: Final = "\N{EN DASH}"
 
 
 class _LocalControls(Protocol):
@@ -325,21 +330,68 @@ def build_generation_input_eda_panel(
     return ui.notebook.LazyPanel(sections, titles, open_label=f"{title} - Open", export_state=export_state).widget
 
 
-def _parameter_header(name: str) -> str:
-    """Return the display header of a sampled parameter or boundary column from the shared row specs: its category and label."""
+def _parameter_header(name: str, unit: str = "") -> str:
+    """Return the display header of a sampled parameter or boundary column from the shared row specs: its category, label and display unit."""
     spec = table_schema.boundary_row_spec(name) if name in table_schema.BOUNDARY_ORDER else table_schema.parameter_row_spec(name)
-    return spec.label if spec.section == table_schema.UNCATEGORIZED_SECTION else f"{spec.category} · {spec.label}"
+    header = spec.label if spec.section == table_schema.UNCATEGORIZED_SECTION else f"{spec.category} · {spec.label}"
+    return diagnostics.unit_label(header, diagnostics.display_unit(name, unit, control=True)) if unit else header
 
 
-def _display_candidates(table: pd.DataFrame) -> pd.DataFrame:
+def _display_cell(value: object) -> object:
+    """Return one table cell as text a reader takes in: yes or no for a flag, a dash for a missing value."""
+    if isinstance(value, (bool, np.bool_)):
+        return "Yes" if value else "No"
+    return _MISSING if _is_missing(value) else value
+
+
+def _is_missing(value: object) -> bool:
+    """Return whether a cell holds no value: ``None`` or NaN."""
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _is_number(value: object) -> bool:
+    """Return whether ``value`` is a real number that is no flag."""
+    return isinstance(value, (int, float, np.number)) and not isinstance(value, (bool, np.bool_))
+
+
+def _display_case(case_id: str) -> str:
+    """Return a case id as the views write it, capitalized (``case_0048`` reads ``Case 48``)."""
+    text = display_labels.case_display_label(case_id)
+    return text[:1].upper() + text[1:]
+
+
+def _display_design(design_key: str) -> str:
+    """Return a design key (``train:1``) as its role and number (``Train 1``); a key of another form stays as it is."""
+    role, separator, number = design_key.partition(":")
+    return f"{display_labels.regime_display_label(role)} {number}" if separator and role and number else design_key
+
+
+def _display_candidates(table: pd.DataFrame, *, parameter_units: Mapping[str, str] | None = None) -> pd.DataFrame:
     """
     Return a candidate, rate or failure-reason table with display values and headers; sampled parameters read as their table row labels.
 
-    Failure stages, classes and reasons read as display text here; the evidence details of a candidate keep the exact codes and
-    parameter names.
+    Failure stages, classes and reasons read as display text here, cases and designs as words, flags as yes or no, a missing value as a
+    dash, a sampled parameter in its ``parameter_units`` display unit (an absolute temperature in °C) with that unit in its header (a
+    rate or failure-reason table has none), and a rate or share column in three decimals throughout, the schedule component weights as
+    one column each; the evidence details of a candidate keep the exact codes and parameter names.
     """
     shown = table.copy()
+    units: dict[str, str] = dict(parameter_units or {})
+    if (root := table_schema.COMPONENT_WEIGHTS) in shown:  # one column per component, as the Dataset tables list them, not one mapping per cell
+        position = list(shown.columns).index(root)
+        weights = [None if _is_missing(cell) else diagnostics.component_weights(cell) for cell in shown.pop(root)]
+        for offset, component in enumerate(table_schema.COMPONENT_WEIGHT_NAMES):
+            shown.insert(position + offset, f"{root}.{component}", [None if mapping is None else mapping[component] for mapping in weights])
+            units[f"{root}.{component}"] = units.get(root, "")
+    for name, unit in units.items():
+        if name in shown:
+            shown[name] = [diagnostics.display_value(name, value, unit) if _is_number(value) else value for value in shown[name]]
+    for column in _RATE_COLUMNS:
+        if column in shown:
+            shown[column] = [value if _is_missing(value) else f"{value:.{_RATE_DECIMALS}f}" for value in shown[column]]
     for column, display in (
+        ("case_id", _display_case),
+        ("design_key", _display_design),
         ("material_family", display_labels.material_display_label),
         ("sampling_regime", display_labels.regime_display_label),
         ("domain_profile", display_labels.humanize_identifier),
@@ -352,7 +404,8 @@ def _display_candidates(table: pd.DataFrame) -> pd.DataFrame:
         if column in shown:
             shown[column] = shown[column].map(display, na_action="ignore")  # a candidate that did not fail has no failure codes
     names = [str(column) for column in shown]
-    return shown.rename(columns={name: table_schema.CANDIDATE_COLUMN_LABELS.get(name) or _parameter_header(name) for name in names})
+    headers = {name: table_schema.CANDIDATE_COLUMN_LABELS.get(name) or _parameter_header(name, units.get(name, "")) for name in names}
+    return shown.map(_display_cell).rename(columns=headers)
 
 
 def _outcome_factory(
@@ -373,7 +426,7 @@ def _outcome_factory(
             # The frozen plan's material order: no filter and no partial checkpoint that leaves an ID material test designs only reorders it.
             campaign = cast("tuple[str, str]", local.campaign.value)  # the guard above matched it to a row's (task, source name)
             materials = source_service.campaign_material_order(catalog.designs.get(campaign, {}))
-            table = source_service.campaign_outcome_table(rows)
+            outcome = source_service.campaign_outcome_table(rows)
             rates = source_service.campaign_outcome_rates(scope, materials=materials)
             failure_rates = source_service.campaign_failure_rates(scope, materials=materials)
             shown = min(len(rows), _CANDIDATE_PREVIEW_ROWS)
@@ -389,7 +442,7 @@ def _outcome_factory(
             result: list[object] = [
                 message,
                 ui.tables.styled_dataframe(
-                    _display_candidates(table.head(_CANDIDATE_PREVIEW_ROWS)),
+                    _display_candidates(outcome.rows.head(_CANDIDATE_PREVIEW_ROWS), parameter_units=outcome.metadata.parameter_units),
                     title=f"Candidate outcomes — first {shown} of {len(rows)}",
                     shade_constant=False,
                 ),

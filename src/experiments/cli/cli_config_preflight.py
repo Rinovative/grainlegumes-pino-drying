@@ -7,6 +7,7 @@ Responsibilities:
 
 Design principles:
   - Configuration services are imported only after argument parsing
+  - Options are never abbreviated: a retired option such as ``--rollout-length`` is refused, never read as its successor
   - Output fields reject tabs and newlines before machine-readable publication
 
 This module does NOT:
@@ -26,12 +27,13 @@ def _build_parser() -> argparse.ArgumentParser:
     """Build the config-family preflight parser."""
     parser = argparse.ArgumentParser(
         description="Classify and strictly validate a train or Optuna config without runtime allocation",
+        allow_abbrev=False,
     )
     parser.add_argument("workflow", choices=("train", "optuna"))
     parser.add_argument("config_path")
     parser.add_argument("--epochs", type=int, help="Explicit single-stage, A0 or HPO epoch budget")
     parser.add_argument("--train-dataset")
-    parser.add_argument("--rollout-length", type=int)
+    parser.add_argument("--rollout-length-h", type=float, help="Matched plan: Stage-B rollout window in hours")
     parser.add_argument("--lr-scale", type=float)
     parser.add_argument("--revision", help="Label of a deliberately separate output location")
     parser.add_argument("--seed", type=int, help="Train only: replicate seed replacing run.seed")
@@ -51,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
             requested_workflow=args.workflow,
             epochs=args.epochs,
             train_dataset=args.train_dataset,
-            rollout_length=args.rollout_length,
+            rollout_length_h=args.rollout_length_h,
             lr_scale=args.lr_scale,
             revision=args.revision,
             seed=args.seed,

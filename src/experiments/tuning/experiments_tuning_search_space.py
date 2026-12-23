@@ -23,6 +23,8 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
+from src.learning.models import learning_models_factory as model_factory
+
 SearchKind = Literal["categorical", "float", "int", "fixed"]
 
 _COMMON_SEARCH_PATH_KINDS: dict[str, frozenset[SearchKind]] = {
@@ -51,13 +53,14 @@ _MODEL_SEARCH_PATH_KINDS: dict[str, dict[str, frozenset[SearchKind]]] = {
         "model.params.n_layers": frozenset({"categorical"}),
     },
 }
+_MODEL_SEARCH_PATH_KINDS["urno"] = _MODEL_SEARCH_PATH_KINDS["uno"]  # the U-RNO has exactly the U-NO's parameters
 _PHYSICS_SEARCH_PATH_KINDS: dict[str, frozenset[SearchKind]] = {
     "loss.physics.momentum_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.momentum_weight.warmup.epochs": frozenset({"categorical", "int"}),
+    "loss.physics.momentum_weight.warmup.budget_share": frozenset({"categorical", "float"}),
     "loss.physics.continuity_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.continuity_weight.warmup.epochs": frozenset({"categorical", "int"}),
+    "loss.physics.continuity_weight.warmup.budget_share": frozenset({"categorical", "float"}),
     "loss.physics.boundary_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.boundary_weight.warmup.epochs": frozenset({"categorical", "int"}),
+    "loss.physics.boundary_weight.warmup.budget_share": frozenset({"categorical", "float"}),
 }
 
 
@@ -462,7 +465,7 @@ def validate_search_space_paths(
         if parameter.kind not in allowed_kinds:
             msg = f"Search-space path {parameter.path!r} does not support kind {parameter.kind!r}. Allowed kinds are {sorted(allowed_kinds)}."
             raise ValueError(msg)
-        if model_kind == "uno" and parameter.path == "model.params.n_layers" and parameter.kind == "categorical":
+        if model_kind in model_factory.UNO_SCHEDULE_KINDS and parameter.path == "model.params.n_layers" and parameter.kind == "categorical":
             unsupported_depths = sorted(set(parameter.values).difference({5, 7}))
             if unsupported_depths:
                 msg = f"UNO search-space depths must be structurally supported values 5 or 7, got {unsupported_depths}."

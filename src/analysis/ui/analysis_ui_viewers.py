@@ -4,7 +4,7 @@ Responsibilities:
   - Render Matplotlib figures and other items into the plot slots of view panels
   - Let only the newest requested render of a view publish its figure and export target
   - Show a failing view in place instead of raising it into the notebook
-  - Manage dataset, case-count, and semantic view controls of the case-count viewer
+  - Manage dataset, case-count, and semantic view controls of the case-count viewer, which a closed viewer stops following
   - Store current figures for notebook export
 
 Design principles:
@@ -206,7 +206,7 @@ def fail_view(
     return _publish(view, view.supersede(), _Failure(error), _Export(export_state, export_plot_name, export_title))
 
 
-def _control_element(control: ViewControl) -> widgets.Widget:
+def control_element(control: ViewControl) -> widgets.Widget:
     """Return the row element of one view control."""
     return control.widget if isinstance(control, ui_controls.ChannelChecks) else control
 
@@ -216,20 +216,25 @@ def _view_control_value(control: ViewControl) -> Any:
     return control.selected if isinstance(control, ui_controls.ChannelChecks) else control.value
 
 
-def _observe_control(control: ViewControl, callback: Callable[[], None]) -> None:
-    """Call ``callback()`` after every change of one view control."""
+def _observe_control(control: ViewControl, callback: Callable[[], None]) -> Callable[[], None]:
+    """Call ``callback()`` after every change of one view control; return the call that stops it."""
     if isinstance(control, ui_controls.ChannelChecks):
         control.observe(callback)
-    elif isinstance(control, widgets.ValueWidget):
-        control.observe(lambda _change: callback(), names="value")
-    else:
+        return lambda: control.unobserve(callback)
+    if not isinstance(control, widgets.ValueWidget):
         message = f"A view control must be a value widget or ChannelChecks, got {type(control).__name__}."
         raise TypeError(message)
 
+    def changed(_change: object) -> None:
+        callback()
 
-def _labelled_frames(datasets: Mapping[Hashable, pd.DataFrame], *, kind: str) -> Mapping[Hashable, pd.DataFrame]:
-    """Return the datasets, a plain dict copied and any other mapping (an immutable one carrying labels) kept, refusing empty input."""
-    frames = dict(datasets) if isinstance(datasets, dict) else datasets
+    control.observe(changed, names="value")
+    return lambda: control.unobserve(changed, names="value")
+
+
+def _labelled_frames(datasets: Mapping[Hashable, pd.DataFrame], *, kind: str) -> dict[Hashable, pd.DataFrame]:
+    """Return a copy of the datasets keyed by their labels, refusing empty input."""
+    frames = dict(datasets)
     if not frames or any(frame.empty for frame in frames.values()):
         message = f"{kind} views require non-empty labelled datasets."
         raise ValueError(message)
@@ -243,9 +248,6 @@ def _require_separate_selector(selector: DatasetSelector | None, frames: Mapping
     if selector.pool_enabled:
         message = "Case viewers draw separate datasets; build their DatasetSelector with a pool_reason."
         raise ValueError(message)
-    if not isinstance(frames, dict):
-        message = "A dataset selector re-keys the frames by dataset label and would drop their display labels; pass a plain dict."
-        raise TypeError(message)
     missing = [item.key for item in selector.inventory.items if item.key not in frames]
     if missing:
         message = f"The dataset selector offers keys without a frame: {missing!r}."
@@ -253,9 +255,9 @@ def _require_separate_selector(selector: DatasetSelector | None, frames: Mapping
 
 
 def _selected_frames(frames: Mapping[Hashable, pd.DataFrame], selector: DatasetSelector | None) -> Mapping[Hashable, pd.DataFrame]:
-    """Return every frame as given (a plain dict copied), or the selected ones keyed by their dataset label (a plain dict)."""
+    """Return a copy of every frame, or the selected ones keyed by their dataset label."""
     if selector is None:
-        return dict(frames) if isinstance(frames, dict) else frames
+        return dict(frames)
     return {choice.label: frames[choice.items[0].key] for choice in selector.choices() if choice.available}
 
 
@@ -288,7 +290,8 @@ def case_count_view(
     ``max_cases``, one keyword per entry of ``controls`` and ``plot_kwargs``. An empty selection clears the view with
     an explanation. The count starts at ``start_cases``, limited to the shortest dataset; ``resume_cases``, the count a
     former view of the same datasets showed, wins and is kept up to the longest dataset. Built inside the render of a
-    ``host`` view, the view publishes only while that host render is current and the host is shown.
+    ``host`` view, the view publishes only while that host render is current and the host is shown. Once closed
+    (``ViewPanel.close``), the view no longer follows ``controls``, which stay the caller's.
     """
     frames = _labelled_frames(datasets, kind="Case-count")
     if isinstance(step_size, bool) or not isinstance(step_size, int) or step_size <= 0:
@@ -312,8 +315,14 @@ def case_count_view(
         on_change=lambda _count: request(),
     )
     rows, popovers = _selection_rows(selector)
-    rows.append(panel.row(count.widget, *(_control_element(control) for control in semantic.values())))
-    view = panel.ViewPanel(rows, slot=panel.PlotSlot(), popovers=popovers, host=host)
+    rows.append(panel.row(count.widget, *(control_element(control) for control in semantic.values())))
+    stops: list[Callable[[], None]] = []
+
+    def release() -> None:  # the caller's controls outlive a closed view: they must no longer reach it
+        for stop in stops:
+            stop()
+
+    view = panel.ViewPanel(rows, slot=panel.PlotSlot(), popovers=popovers, host=host, on_close=release)
 
     def render_now() -> None:
         selected = _selected_frames(frames, selector)
@@ -328,8 +337,7 @@ def case_count_view(
             **export,
         )
 
-    for control in semantic.values():
-        _observe_control(control, request)
+    stops.extend(_observe_control(control, request) for control in semantic.values())
     if selector is not None:
         selector.observe(request)
     request()

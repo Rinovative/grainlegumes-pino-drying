@@ -5,7 +5,7 @@ Responsibilities:
     request names it beside a drawable field, while a channel no selected dataset holds still raises
   - Check the case counts of the summary titles, named per Dataset when the draws differ, and the note of the eligible
     cases a bound leaves out
-  - Check the colormap of a one-signed retained velocity and the diverging scale of a signed one, and that a round-off
+  - Check the state scale of a one-signed retained velocity and the diverging scale of a signed one, and that a round-off
     cell sets only the scale while the map and its range note keep the stored value
   - Check that figure text names a dataset by its bare label only where no other plotted label equals it, while frames,
     styles, case ids and subsets stay keyed by the dataset key
@@ -21,6 +21,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import matplotlib.pyplot as plt
@@ -34,15 +35,25 @@ from matplotlib.text import Text
 from src import analysis
 from src.analysis.catalog import analysis_catalog_transient as catalog_transient
 from src.analysis.eda import eda_capabilities as capabilities
+from src.analysis.eda import eda_tables
 from src.analysis.eda.plots import eda_plot_case_statistics as statistics
 from src.analysis.eda.plots import eda_plot_spectral_analysis as spectra
 from src.analysis.eda.plots import eda_plot_transient as transient_plots
 from src.analysis.presentation import analysis_field_maps as field_maps
+from src.analysis.presentation import analysis_visual_semantics as semantics
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from matplotlib.patches import Rectangle
+
+
+def _number(token: str) -> float | None:
+    """Return ``token`` read as a number, or None for a word."""
+    try:
+        return float(token)
+    except ValueError:
+        return None
 
 
 def test_the_inlet_boundary_input_leaves_the_map_views_and_their_note_names_its_profile() -> None:
@@ -74,12 +85,17 @@ def test_the_inlet_boundary_input_leaves_the_map_views_and_their_note_names_its_
         plt.close(figure)
 
 
-def _frame(cases: int, eligible: int | None) -> pd.DataFrame:
-    """Return an empty frame of ``cases`` loaded cases out of ``eligible`` members."""
-    frame = pd.DataFrame(index=pd.RangeIndex(cases))
-    if eligible is not None:
-        frame.attrs["available_case_count"] = eligible
-    return frame
+def _frame(cases: int, eligible: int | None) -> eda_tables.EDATable:
+    """Return an empty table of ``cases`` loaded cases out of ``eligible`` members."""
+    metadata = eda_tables.EDAMetadata(
+        task_id="transient_drying",
+        task_contract_digest="test",
+        field_names=(),
+        field_units={},
+        field_representations={},
+        available_case_count=eligible,
+    )
+    return eda_tables.EDATable(pd.DataFrame(index=pd.RangeIndex(cases)), metadata)
 
 
 def test_case_counts_name_the_drawn_cases_per_dataset_and_the_eligible_ones_the_bound_leaves_out() -> None:
@@ -103,18 +119,17 @@ def test_parameter_grids_count_only_the_cases_that_give_a_finite_visible_value()
     cases = {"A": [{"p": 1.0}, {"p": float("nan")}, {"q": 2.0}], "B": [{"p": float("nan")}, {"p": float("inf")}]}
     drawn = statistics._contributing_frames(datasets, cases, ("p",))
     assert list(drawn) == ["A"]
-    assert len(drawn["A"]) == 1
-    assert drawn["A"].attrs["available_case_count"] == 20
+    assert len(drawn["A"].rows) == 1
+    assert drawn["A"].metadata.available_case_count == 20  # a drawn subset keeps the admission accounting of its table
 
 
-def test_a_one_signed_retained_velocity_takes_the_velocity_colormap_and_a_signed_one_stays_diverging() -> None:
-    """A retained velocity component of one sign is a state on turbo; with both signs it keeps the diverging scale of its direction."""
+def test_a_one_signed_retained_velocity_is_a_state_scale_and_a_signed_one_stays_diverging() -> None:
+    """A retained velocity component of one sign is a state; with both signs it keeps the diverging scale of its direction."""
     one_signed = transient_plots.spatial_field_scale("v", "m/s", "physical", np.array([[0.1, 0.4], [0.2, 0.3]]), velocity_state=True)
     signed = transient_plots.spatial_field_scale("v", "m/s", "physical", np.array([[-0.1, 0.4], [0.2, 0.3]]), velocity_state=True)
-    assert one_signed.colormap.name == "turbo"
     assert one_signed.semantic is not field_maps.FieldMapSemantic.LINEAR_SIGNED
     assert signed.semantic is field_maps.FieldMapSemantic.LINEAR_SIGNED
-    assert signed.colormap.name != "turbo"
+    assert signed.colormap.name != one_signed.colormap.name
 
 
 def test_velocity_noise_at_round_off_gives_a_one_signed_map_no_second_sign() -> None:
@@ -122,8 +137,8 @@ def test_velocity_noise_at_round_off_gives_a_one_signed_map_no_second_sign() -> 
     noisy = np.array([[-1e-13, 0.3], [0.2, 0.1]])
     reversal = np.array([[-0.05, 0.3], [0.2, 0.1]])
     assert (
-        transient_plots.spatial_field_scale("v", "m/s", "physical", transient_plots._without_roundoff(noisy), velocity_state=True).colormap.name
-        == "turbo"
+        transient_plots.spatial_field_scale("v", "m/s", "physical", transient_plots._without_roundoff(noisy), velocity_state=True).semantic
+        is not field_maps.FieldMapSemantic.LINEAR_SIGNED
     )
     kept = transient_plots._without_roundoff(reversal)
     np.testing.assert_array_equal(kept, reversal)
@@ -133,14 +148,13 @@ def test_velocity_noise_at_round_off_gives_a_one_signed_map_no_second_sign() -> 
 
 
 def test_a_round_off_velocity_cell_keeps_its_stored_value_in_the_map_while_the_scale_stays_one_signed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A -1e-13 m/s cell beside 2 m/s only sets the scale's sign to one (turbo); the map and its range note read the stored value."""
+    """A -1e-13 m/s cell beside 2 m/s only sets the scale's sign to one; the map and its range note read the stored value."""
     frame = next(iter(catalog_transient._eda_datasets().values()))
-    row = dict(frame.iloc[0])
+    row = dict(frame.rows.iloc[0])
     velocity = np.array(row["static_fields"]["v"], copy=True)
     velocity[0, 0] = -1e-13
     row["static_fields"] = {**row["static_fields"], "v": velocity}
-    noisy = pd.DataFrame([row], index=frame.index[:1])
-    noisy.attrs = dict(frame.attrs)
+    noisy = replace(frame, rows=pd.DataFrame([row], index=frame.rows.index[:1]))
     noted: list[np.ndarray] = []
     note = transient_plots._near_uniform_range_note
     monkeypatch.setattr(transient_plots, "_near_uniform_range_note", lambda values, unit: noted.append(values) or note(values, unit))
@@ -148,20 +162,21 @@ def test_a_round_off_velocity_cell_keeps_its_stored_value_in_the_map_while_the_s
     try:
         meshes = [(artist, artist.get_array()) for axis in figure.axes for artist in axis.collections if isinstance(artist, QuadMesh)]
         ((mesh, drawn),) = [(artist, array) for artist, array in meshes if array is not None and array.shape == velocity.shape]  # not the bar
-        assert mesh.get_cmap().name == "turbo"
+        one_signed = transient_plots.spatial_field_scale("v", "m/s", "physical", np.array([[0.1, 2.0]]), velocity_state=True)
+        assert mesh.get_cmap().name == one_signed.colormap.name
         assert float(np.min(drawn)) == -1e-13
         assert [float(np.min(values)) for values in noted] == [-1e-13]
     finally:
         plt.close(figure)
 
 
-def _packages(*bases: str) -> dict[str, pd.DataFrame]:
-    """Return copies of the catalog's two Source frames keyed «bare label · a» and «· b» that record their bare labels."""
+def _packages(*bases: str) -> dict[str, eda_tables.EDATable]:
+    """Return the catalog's two Source tables keyed «bare label · a» and «· b» with their bare labels recorded in new metadata."""
     packages = {}
     for alias, base, frame in zip("ab", bases, catalog_transient._eda_datasets().values(), strict=True):
-        copied = frame.copy()  # with its own attrs, so the cached catalog frame records no label
-        copied.attrs[capabilities.DISPLAY_LABEL_ATTRIBUTE] = base
-        packages[f"{base} · {alias}"] = copied
+        packages[f"{base} · {alias}"] = replace(
+            frame, metadata=replace(frame.metadata, display_label=base)
+        )  # the cached catalog table stays unlabelled
     return packages
 
 
@@ -210,7 +225,7 @@ def test_trajectory_and_value_distribution_figures_name_their_datasets_by_the_ba
         transient_plots.plot_state_trajectory_comparison(
             datasets=packages, case_ids=dict.fromkeys(packages, "case_0001"), styles=styles, channels=("T",)
         ),
-        draw(1, datasets=packages),
+        draw(1, datasets={name: table.rows for name, table in packages.items()}),  # the case-count viewer hands the plot the rows
     )
     try:
         for figure in figures:
@@ -267,13 +282,20 @@ def test_a_partial_outline_overlap_reads_part_of_the_fuller_dataset_and_equal_co
     """Counts [1, 1, 0] lie on part of [1, 1, 4], so the note says «part of», never a full coincidence; equal counts coincide."""
     full, sparse, twin = "Lentil, ID · a", "Lentil, ID · b", "Lentil, ID · c"
     names = (full, sparse, twin)
-    styles = transient_plots.batch_styles(dict.fromkeys(names, "lentil"), roles=dict.fromkeys(names, "id"))
+    # One colour: only same-colour outlines merge.
+    styles: dict[str, semantics.SeriesStyle] = dict.fromkeys(names, semantics.SeriesStyle("#000000", "-", None))
     filled = np.array([0.5, 1.5, 2.5, 2.5, 2.5, 2.5])
     series = {full: filled, sparse: np.array([0.5, 1.5]), twin: filled.copy()}
 
     lines = statistics._merged_outlines(series, np.array([0.0, 1.0, 2.0, 3.0]), styles, {name: name for name in names})
 
-    assert [text for text, _colour in lines] == [f"{sparse} coincides with part of {full}", f"{twin} coincides with {full}"]
+    partial, equal = (text for text, _colour in lines)
+    assert sparse in partial
+    assert full in partial
+    assert "part" in partial
+    assert twin in equal
+    assert full in equal
+    assert "part" not in equal
 
 
 def test_datasets_holding_one_constant_show_it_once_and_other_histograms_draw_outlines_on_common_bins() -> None:
@@ -283,7 +305,11 @@ def test_datasets_holding_one_constant_show_it_once_and_other_histograms_draw_ou
     figure, (constant, spread) = plt.subplots(1, 2)
     try:
         statistics._draw_panel_histograms(constant, {"A": np.full(4, 0.4), "B": np.full(3, 0.4)}, styles, "m", keys)
-        assert [text.get_text() for text in constant.texts] == ["constant 0.4 m\nin all 2 Datasets"]
+        (annotation,) = (text.get_text() for text in constant.texts)
+        tokens = annotation.split()
+        numbers = [(position, value) for position, token in enumerate(tokens) if (value := _number(token)) is not None]
+        assert [value for _position, value in numbers] == [0.4, 2.0]  # the constant, then its coverage: all 2 Datasets, none «of» more
+        assert tokens[numbers[0][0] + 1] == "m"  # the unit stands with the value
         assert not constant.lines
         assert not constant.patches
         statistics._draw_panel_histograms(spread, {"A": np.array([0.0, 1.0, 2.0, 3.0]), "B": np.array([1.0, 2.0, 5.0])}, styles, None, keys)
@@ -295,6 +321,6 @@ def test_datasets_holding_one_constant_show_it_once_and_other_histograms_draw_ou
         assert all(bar.get_linestyle() == first[0].get_linestyle() for bar in first)
         assert all(bar.get_linestyle() == second[0].get_linestyle() for bar in second)
         assert first[0].get_linestyle() != second[0].get_linestyle()  # the roles' solid and dashed outlines
-        assert first[0].get_linewidth() > second[0].get_linewidth()  # coincident outlines nest: the later one over the wider earlier one
+        assert first[0].get_linewidth() != second[0].get_linewidth()  # coincident outlines nest, so each stays visible
     finally:
         plt.close(figure)

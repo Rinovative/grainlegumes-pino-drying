@@ -11,6 +11,7 @@ Design principles:
   - The kept set mirrors neuralop 2.0 SpectralConv; padding mirrors its DomainPadding
   - Results are floors or priors: the networks truncate lifted features, not the raw fields
   - Stride views come from the Dataset contract's index rule, never a second one
+  - Transient increments are the pairs of one declared model step on the case's stored clock
 
 This module does NOT:
   - Train, build models, or choose a mode count, padding, or stride
@@ -40,7 +41,7 @@ import pandas as pd
 import torch
 from torch.nn import functional
 
-from src import common, datasets
+from src import common, datasets, domain
 from src.learning.models import learning_models_factory as model_factory
 
 from . import component_checks_sources as sources
@@ -176,7 +177,7 @@ def maintained_mode_settings(task: str) -> pd.DataFrame:
     -------
     pandas.DataFrame
         One row per experiment (Optuna studies search their modes): ``config``,
-        ``model``, ``modes_y``, ``modes_x`` (FNO/RNO ``n_modes``, U-NO
+        ``model``, ``modes_y``, ``modes_x`` (FNO/RNO ``n_modes``, U-NO/U-RNO
         ``modes_y``/``modes_x`` of its first layer) and ``domain_padding``,
         each over the model kind's defaults as the architecture label reads them.
 
@@ -187,7 +188,7 @@ def maintained_mode_settings(task: str) -> pd.DataFrame:
             continue
         kind = item.config["model"]["kind"]
         params = {**model_factory.model_defaults(kind), **item.config["model"].get("params", {})}
-        modes = (params["modes_y"], params["modes_x"]) if kind == "uno" else params["n_modes"]
+        modes = (params["modes_y"], params["modes_x"]) if kind in model_factory.UNO_SCHEDULE_KINDS else params["n_modes"]
         rows.append(
             {
                 "config": item.name,
@@ -243,20 +244,46 @@ def strided_states(case: TransientReferenceCase, spatial_stride: int) -> Tensor:
     return torch.stack([stride_view(torch.from_numpy(case.states[name]), spatial_stride) for name in case.states], dim=1).to(torch.float32)
 
 
-def transient_truncation_errors(case: TransientReferenceCase, *, scaling: TrainScaling, spatial_stride: int, settings: pd.DataFrame) -> pd.DataFrame:
+def model_step_stride(case: TransientReferenceCase, time_step_h: float) -> int:
+    """
+    Return the stored positions one model step spans on a case's stored clock.
+
+    Raises
+    ------
+    ValueError
+        If the step is not a whole multiple of the stored interval or the case has no pair at it.
+
+    """
+    clock = domain.time_axis.RegularClock.from_times_at(case.time_hours, case.stored_interval_h)
+    if clock.pair_starts(time_step_h).size == 0:
+        message = f"Case {case.label} ends before one model step of {time_step_h} h; it has no pair at that step."
+        raise ValueError(message)
+    return clock.stride(time_step_h)
+
+
+def transient_truncation_errors(
+    case: TransientReferenceCase,
+    *,
+    scaling: TrainScaling,
+    spatial_stride: int,
+    time_step_h: float,
+    settings: pd.DataFrame,
+) -> pd.DataFrame:
     """
     Return :func:`truncation_errors` of states and increments at the training stride for one case.
 
-    At most :data:`TIME_SAMPLES` evenly spaced stored times are pooled; the
-    increments are the transitions starting at those times. States pass through
+    At most :data:`TIME_SAMPLES` evenly spaced pair origins are pooled; the increments
+    are the pairs of the model step ``time_step_h`` starting there. States pass through
     the scaling's state encoding and increments through its increment scale.
     """
+    step_stride = model_step_stride(case, time_step_h)
     states = strided_states(case, spatial_stride).to(scaling.dtype)
-    picks = np.unique(np.linspace(0, states.shape[0] - 2, min(TIME_SAMPLES, states.shape[0] - 1)).round().astype(int))
+    origins = states.shape[0] - step_stride
+    picks = np.unique(np.linspace(0, origins - 1, min(TIME_SAMPLES, origins)).round().astype(int))
     names = tuple(case.states)
     pairs = _mode_pairs(settings)
     encoded_states = scaling.encode_state(states[picks])
-    encoded_increments = scaling.encode_delta(states[picks + 1] - states[picks])
+    encoded_increments = scaling.encode_delta(states[picks + step_stride] - states[picks])
     return pd.concat(
         [
             truncation_errors(encoded_states, names, mode_pairs=pairs).assign(quantity="state"),
@@ -266,7 +293,7 @@ def transient_truncation_errors(case: TransientReferenceCase, *, scaling: TrainS
     ).assign(case=case.label)
 
 
-def stride_floor(case: TransientReferenceCase) -> pd.DataFrame:
+def stride_floor(case: TransientReferenceCase, *, time_step_h: float) -> pd.DataFrame:
     """
     Tabulate the bilinear full-grid reconstruction error of each :data:`STRIDES` view of one case.
 
@@ -274,15 +301,17 @@ def stride_floor(case: TransientReferenceCase) -> pd.DataFrame:
     -------
     pandas.DataFrame
         Rows with ``case``, ``stride``, ``quantity`` (``state`` or
-        ``increment``), ``field``, ``status`` and ``max_normalized_rmse``, the
-        maximum over stored times. A stride that does not tile the grid
-        exactly is refused by the grid contract and reported with NaN.
+        ``increment``, the latter over every pair of the model step ``time_step_h``),
+        ``field``, ``status`` and ``max_normalized_rmse``, the maximum over stored
+        times. A stride that does not tile the grid exactly is refused by the grid
+        contract and reported with NaN.
 
     Notes
     -----
     The floor applies only to evaluation on the full grid.
 
     """
+    step_stride = model_step_stride(case, time_step_h)
     shape = next(iter(case.states.values())).shape[-2:]
     quantities = ("state", "increment")
     rows: list[dict[str, object]] = []
@@ -296,7 +325,7 @@ def stride_floor(case: TransientReferenceCase) -> pd.DataFrame:
         for name, values in case.states.items():
             states = torch.from_numpy(values)[:, None]
             for quantity in quantities:
-                channel = states if quantity == "state" else states[1:] - states[:-1]
+                channel = states if quantity == "state" else states[step_stride:] - states[:-step_stride]
                 view = channel[..., list(representation.y_indices), :][..., list(representation.x_indices)]
                 rebuilt = view if stride == 1 else functional.interpolate(view, size=shape, mode="bilinear", align_corners=True)
                 rmse = (rebuilt - channel).square().mean(dim=(-3, -2, -1)).sqrt()

@@ -1,21 +1,33 @@
-"""Write and admit Dataset-bound derived PT shards for transient trajectories.
+"""Write and admit Dataset-bound derived PT shards of step-independent stored transient cases.
 
 Responsibilities:
-  - Pack complete canonical cases into soft-target immutable PyTorch shards inside a staged Dataset folder
-  - Bind derived payloads to the Dataset identity and index the manifest states, and return the receipt digest the manifest binds
-  - Strictly validate shard receipts and tensor contents before and after publication
+  - Pack complete stored cases into soft-target immutable PyTorch shards inside a staged Dataset folder
+  - Bind derived payloads to the Dataset identity and case index the manifest states, and return the receipt digest the manifest binds
+  - Bind the receipt bytes to the manifest's derived-payload digest at every validation depth; evidence depth only
+    skips rehashing shard files whose stat evidence is unchanged
+  - Refuse a receipt that is missing, a symlink or no regular file before anything opens it, for every reader that
+    hashes it
+  - Strictly validate shard receipts and case payloads before and after publication; full admission builds every case
+    with the stored-case reader, so inlet-schedule order and coverage are checked by the reader's own rule
+  - Remember the shard bytes it admitted in full in this process, so that a repeated load skips only the value scan
+  - Turn one admitted shard case payload into a ``StoredTransientCase`` in a spatial view
 
 Design principles:
   - Canonical HDF5 remains authoritative and sufficient for exact reconstruction
   - One case belongs to exactly one shard and exact-stop data remains diagnostic
+  - A shard stores every regular state, its time, and the inlet-schedule nodes; it fixes no model step
   - Scientific Dataset identity is independent of derived packing policy
   - Shards are written before the manifest, so the manifest binds the shard set and never the reverse
   - Shards become visible only with their Dataset, in the publisher's one atomic step
+  - A shard case reaches a caller only after full admission in this process; this module, never a caller, decides to
+    skip a repeated admission, keyed by the shard path, the Dataset identity, and the verified digest of the receipt
+    that binds the shard bytes
+  - A shard or receipt of another schema is refused with the instruction to republish the Dataset
 
 This module does NOT:
   - Lock, stage or publish Dataset folders; the Dataset publisher owns that step
   - Change package manifests, Dataset IDs, split membership, or Training semantics
-  - Delete, rewrite, or recover canonical Generation HDF5 artifacts
+  - Derive pairs, chains, or boundary rows, or delete, rewrite, or recover canonical Generation HDF5 artifacts
 
 Notes:
   Published layout:
@@ -24,13 +36,20 @@ Notes:
     numbered ``shard_00000.pt`` payloads.
     The receipt's ``case_locator`` maps each package case ID to its shard index
     and case position for case-complete lookup.
+  Case payload:
+    ``states`` float32 ``[S, 4, Y, X]``, ``state_time`` float64 ``[S]``, ``static`` float32 ``[7, Y, X]``,
+    ``scalars`` float32 ``[8]``, ``T_amb`` float, ``schedule_nodes`` float64 ``[K, 3]`` (``t``, ``T_in_bc``,
+    ``omega_in_bc``), ``exact_stop_time`` and ``exact_stop_state`` (float32 ``[4, Y, X]``) or both ``None``,
+    ``case_index``, ``case_record`` and ``field_order`` (``dynamic``, ``static``, ``scalars``, ``inlet_schedule``).
 
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -39,9 +58,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import h5py
+import numpy as np
 import torch
 
-from src import common
+from src import common, domain
+from src.datasets.contracts import dataset_contracts_grid as grid_contract
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
 
@@ -52,18 +73,37 @@ from . import dataset_packages_trajectory as trajectory
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-TRANSIENT_PT_SHARD_SCHEMA_KIND: Final = "transient_dataset_pt_shard_payload"
-TRANSIENT_PT_RECEIPT_SCHEMA_KIND: Final = "transient_dataset_pt_shard_receipt"
+TRANSIENT_PT_SHARD_SCHEMA_KIND: Final = "transient_dataset_case_pt_shard"
+TRANSIENT_PT_RECEIPT_SCHEMA_KIND: Final = "transient_dataset_case_pt_shard_receipt"
 TRANSIENT_PT_SHARD_DIRECTORY: Final = "transient_pt_shards"
 TRANSIENT_PT_RECEIPT_FILENAME: Final = "receipt.json"
 _TASK: Final = "transient_drying"
-_MINIMUM_STATE_COUNT: Final = 2
 _TRANSIENT_TENSOR_RANK: Final = 4
 _STATIC_TENSOR_RANK: Final = 3
+_SCHEDULE_TENSOR_RANK: Final = 2
 _SHA256_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 _DATASET_PUBLICATION_IDENTITY_KEYS: Final = {"dataset_id", "dataset_digest", "index_digest"}
 _CONTENT_STAT_CACHE_SIZE: Final = 128
+_CASE_PAYLOAD_KEYS: Final = frozenset(
+    {
+        "case_index",
+        "case_record",
+        "field_order",
+        "states",
+        "state_time",
+        "static",
+        "scalars",
+        "T_amb",
+        "schedule_nodes",
+        "exact_stop_time",
+        "exact_stop_state",
+    }
+)
+_CONTRACT: Final = transient_contract.TRANSIENT_STEP_CONTRACT
 ValidationDepth = Literal["evidence", "full"]
+# Admission keys of the shards that load_transient_shard_payload admitted in full in this process.
+_ADMITTED_SHARDS: Final[set[str]] = set()
+os.register_at_fork(after_in_child=_ADMITTED_SHARDS.clear)
 
 
 class TransientShardContractError(ValueError):
@@ -73,6 +113,14 @@ class TransientShardContractError(ValueError):
 def _utc_now() -> str:
     """Return one timezone-aware UTC timestamp."""
     return datetime.now(UTC).isoformat()
+
+
+def _require_schema(value: Mapping[str, Any], expected: str, *, label: str, path: Path) -> None:
+    """Refuse a payload of another schema with the instruction to republish the Dataset."""
+    observed = value.get("schema_kind")
+    if observed != expected:
+        message = f"Transient PT shard {label} {path} has schema {observed!r}, not {expected!r}; republish the Dataset from its admitted Sources."
+        raise TransientShardContractError(message)
 
 
 def transient_shard_directory(
@@ -107,7 +155,7 @@ def _publication_identity_from_dataset(
     manifest: Mapping[str, Any],
     index: Mapping[str, Any],
 ) -> dict[str, str]:
-    """Derive shard provenance from the Dataset identity and index the manifest states; the manifest binds the shards."""
+    """Derive shard provenance from the Dataset identity and case index the manifest states; the manifest binds the shards."""
     return _validate_publication_identity(
         {
             "dataset_id": manifest["dataset_id"],
@@ -123,7 +171,7 @@ def _package_context(
     storage_root: Path | str | None,
     validation_depth: ValidationDepth = "full",
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    """Return an admitted transient manifest and index."""
+    """Return an admitted transient manifest and case index."""
     if validation_depth not in {"evidence", "full"}:
         message = f"Unsupported transient shard validation depth: {validation_depth!r}."
         raise ValueError(message)
@@ -131,13 +179,13 @@ def _package_context(
     manifest_loader = package_manifest.load_package_manifest if validation_depth == "full" else package_manifest.load_package_manifest_evidence
     manifest = manifest_loader(_TASK, dataset_id, storage_root=storage)
     datasets_root = common.paths.get_datasets_root(storage_root=storage)
-    index = trajectory.load_transient_index(common.paths.resolve_dataset_path(_TASK, dataset_id, dataset_root=datasets_root))
+    index = trajectory.load_transient_case_index(common.paths.resolve_dataset_path(_TASK, dataset_id, dataset_root=datasets_root))
     package_manifest.validate_transient_payload_identity(manifest, index)
     return storage, manifest, index
 
 
 def _canonical_payload_path(storage: Path, manifest: Mapping[str, Any]) -> Path:
-    """Locate the canonical index independently of any shard staging directory."""
+    """Locate the canonical case index independently of any shard staging directory."""
     return common.paths.resolve_dataset_path(_TASK, str(manifest["dataset_id"]), dataset_root=common.paths.get_datasets_root(storage_root=storage))
 
 
@@ -147,17 +195,6 @@ def _canonical_payload_stat_identity(
 ) -> tuple[int, dict[str, int]]:
     """Return the cheap immutable identity of one admitted package payload."""
     return _file_stat_identity(_canonical_payload_path(storage, manifest))
-
-
-def _case_samples(index: Mapping[str, Any]) -> tuple[tuple[dict[str, Any], ...], ...]:
-    """Group ordered transition records by their exact case index."""
-    grouped: list[list[dict[str, Any]]] = [[] for _ in index["cases"]]
-    for sample in index["samples"]:
-        grouped[int(sample["case_index"])].append(dict(sample))
-    if any(not values for values in grouped):
-        message = "Transient shard source index contains a case without transitions."
-        raise TransientShardContractError(message)
-    return tuple(tuple(values) for values in grouped)
 
 
 def _resolve_source(
@@ -178,44 +215,87 @@ def _resolve_source(
     return path
 
 
+def _expected_field_order() -> dict[str, list[str]]:
+    """Return the exact stored-case field ordering of one shard case payload."""
+    return {
+        "dynamic": [field.name for field in _CONTRACT.dynamic_state],
+        "static": [field.name for field in _CONTRACT.static_spatial_conditioning],
+        "scalars": [field.name for field in _CONTRACT.scalar_conditioning],
+        "inlet_schedule": [field.name for field in _CONTRACT.inlet_schedule],
+    }
+
+
 def _case_payload(
     *,
     path: Path,
     index: Mapping[str, Any],
     case_index: int,
     case: Mapping[str, Any],
-    samples: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Materialize one complete canonical case as simple tensors and metadata."""
+    """Materialize one complete canonical stored case as simple tensors and metadata."""
     with h5py.File(path, "r") as handle:
-        arrays = trajectory.read_transient_case_arrays(
+        stored = trajectory.read_stored_transient_case(
             handle,
             path,
             case,
-            samples,
             expected_regular_horizon=float(index["configured_regular_horizon"]["value"]),
-            complete_case=True,
         )
+    nodes = np.column_stack((stored.schedule.times_h, stored.schedule.values))
     return {
         "case_index": case_index,
         "case_record": dict(case),
-        "samples": [dict(sample) for sample in samples],
-        "field_order": {
-            "dynamic": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state],
-            "static": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning],
-            "boundary": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning],
-            "scalars": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.scalar_conditioning],
-        },
-        "states": torch.from_numpy(arrays.states),
-        "static": torch.from_numpy(arrays.static),
-        "boundary": torch.from_numpy(arrays.boundary),
-        "scalars": torch.from_numpy(arrays.scalars),
-        "state_time": torch.from_numpy(arrays.time),
-        "valid_state_count": int(arrays.states.shape[0]),
-        "valid_transition_count": len(samples),
-        "exact_stop_time": arrays.exact_stop_time,
-        "exact_stop_state": (None if arrays.exact_stop_state is None else torch.from_numpy(arrays.exact_stop_state)),
+        "field_order": _expected_field_order(),
+        "states": torch.from_numpy(stored.states),
+        "state_time": torch.from_numpy(stored.state_time),
+        "static": torch.from_numpy(stored.static),
+        "scalars": torch.from_numpy(stored.scalars),
+        "T_amb": float(stored.T_amb),
+        "schedule_nodes": torch.from_numpy(np.ascontiguousarray(nodes)),
+        "exact_stop_time": stored.exact_stop_time,
+        "exact_stop_state": (None if stored.exact_stop_state is None else torch.from_numpy(stored.exact_stop_state)),
     }
+
+
+def stored_case_from_shard(case_payload: Mapping[str, Any], *, spatial_stride: int = 1) -> transient_contract.StoredTransientCase:
+    """
+    Return one admitted shard case payload as a stored case in an endpoint-preserving spatial view.
+
+    Parameters
+    ----------
+    case_payload : Mapping[str, Any]
+        One case of a shard admitted by :func:`load_transient_shard_payload`.
+    spatial_stride : int, optional
+        Exact stride; states, static fields, and the exact-stop state are read at ``[..., ::s, ::s]``.
+
+    Returns
+    -------
+    StoredTransientCase
+        Every regular state, its times, the Dataset's stored interval, the inlet schedule, and the exact stop.
+
+    Raises
+    ------
+    ValueError
+        If the stride does not tile the stored grid or the payload violates the stored-case contract.
+
+    """
+    stride = grid_contract.validate_spatial_stride(spatial_stride)
+    states = case_payload["states"]
+    grid_contract.resolve_spatial_view((int(states.shape[2]), int(states.shape[3])), stride)
+    record = case_payload["case_record"]
+    nodes = case_payload["schedule_nodes"].numpy()
+    exact_state = case_payload["exact_stop_state"]
+    return transient_contract.StoredTransientCase(
+        package_case_id=str(record["package_case_id"]),
+        states=np.ascontiguousarray(states[:, :, ::stride, ::stride].numpy()),
+        state_time=np.array(case_payload["state_time"].numpy(), dtype=np.float64),
+        stored_interval_h=float(record["stored_interval_h"]),
+        static=np.ascontiguousarray(case_payload["static"][:, ::stride, ::stride].numpy()),
+        scalars=np.array(case_payload["scalars"].numpy(), dtype=np.float32),
+        T_amb=float(case_payload["T_amb"]),
+        schedule=domain.time_axis.PiecewiseLinearSchedule(nodes[:, 0], nodes[:, 1:]),
+        exact_stop_time=case_payload["exact_stop_time"],
+        exact_stop_state=None if exact_state is None else np.ascontiguousarray(exact_state[:, ::stride, ::stride].numpy()),
+    )
 
 
 def _tensor_bytes(value: Any) -> int:
@@ -292,45 +372,35 @@ def _published_file_matches(
     )
 
 
-def _planned_case_tensor_bytes(
-    path: Path,
-    case: Mapping[str, Any],
-    samples: Sequence[Mapping[str, Any]],
-) -> int:
+def _planned_case_tensor_bytes(path: Path, case: Mapping[str, Any]) -> int:
     """Return exact output tensor bytes from bounded HDF5 shape metadata."""
     with h5py.File(path, "r") as handle:
         transient = trajectory.require_hdf5_dataset(handle, "transient/fields")
         static = trajectory.require_hdf5_dataset(handle, "static/fields")
-        if transient.ndim != _TRANSIENT_TENSOR_RANK or static.ndim != _STATIC_TENSOR_RANK:
-            message = f"Transient shard source tensor rank is invalid: {path}."
-            raise TransientShardContractError(message)
-        state_count = case.get("sequence_length")
+        schedule = trajectory.require_hdf5_dataset(handle, "schedule/values")
+        state_count = case["stored_state_count"]
         if (
-            isinstance(state_count, bool)
-            or not isinstance(state_count, int)
-            or state_count < _MINIMUM_STATE_COUNT
+            transient.ndim != _TRANSIENT_TENSOR_RANK
+            or static.ndim != _STATIC_TENSOR_RANK
+            or schedule.ndim != _SCHEDULE_TENSOR_RANK
+            or schedule.shape[1] != len(_CONTRACT.inlet_schedule)
             or transient.shape[0] != state_count
             or transient.shape[2:] != static.shape[1:]
+            or int(transient.shape[2]) * int(transient.shape[3]) < 1
         ):
-            message = f"Transient shard source shapes disagree with its index: {path}."
+            message = f"Transient shard source shapes disagree with its index or the stored-case contract: {path}."
             raise TransientShardContractError(message)
         grid_values = int(transient.shape[2]) * int(transient.shape[3])
-        if grid_values < 1:
-            message = f"Transient shard source grid is empty: {path}."
-            raise TransientShardContractError(message)
-    dynamic_count = len(transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
-    static_count = len(transient_contract.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning)
-    boundary_count = len(transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
-    scalar_count = len(transient_contract.TRANSIENT_STEP_CONTRACT.scalar_conditioning)
+        schedule_values = int(schedule.shape[0]) * int(schedule.shape[1])
     float32_bytes = 4
     float64_bytes = 8
-    total = state_count * dynamic_count * grid_values * float32_bytes
-    total += static_count * grid_values * float32_bytes
-    total += len(samples) * boundary_count * float32_bytes
-    total += scalar_count * float32_bytes
-    total += state_count * float64_bytes
+    total = int(state_count) * len(_CONTRACT.dynamic_state) * grid_values * float32_bytes
+    total += len(_CONTRACT.static_spatial_conditioning) * grid_values * float32_bytes
+    total += len(_CONTRACT.scalar_conditioning) * float32_bytes
+    total += int(state_count) * float64_bytes
+    total += schedule_values * float64_bytes
     if case.get("irregular_stop_time") is not None:
-        total += dynamic_count * grid_values * float32_bytes
+        total += len(_CONTRACT.dynamic_state) * grid_values * float32_bytes
     return total
 
 
@@ -387,7 +457,6 @@ def _save_shards(
     case_groups: Sequence[Sequence[int]],
     case_sizes: Sequence[int],
     source_paths: Sequence[Path],
-    grouped_samples: Sequence[Sequence[Mapping[str, Any]]],
 ) -> tuple[str, list[dict[str, Any]], dict[str, dict[str, int]], int]:
     """Materialize and serialize one bounded whole-case shard at a time."""
     case_id_groups = [[str(index["cases"][case_index]["package_case_id"]) for case_index in group] for group in case_groups]
@@ -404,17 +473,8 @@ def _save_shards(
     for shard_index, group in enumerate(case_groups):
         packed_cases: list[dict[str, Any]] = []
         for case_index in group:
-            case = index["cases"][case_index]
-            samples = grouped_samples[case_index]
-            payload = _case_payload(
-                path=source_paths[case_index],
-                index=index,
-                case_index=case_index,
-                case=case,
-                samples=samples,
-            )
-            observed_case_bytes = _tensor_bytes(payload)
-            if observed_case_bytes != case_sizes[case_index]:
+            payload = _case_payload(path=source_paths[case_index], index=index, case_index=case_index, case=index["cases"][case_index])
+            if _tensor_bytes(payload) != case_sizes[case_index]:
                 message = f"Transient shard tensor-byte plan changed for case {case_index}."
                 raise RuntimeError(message)
             packed_cases.append(payload)
@@ -436,20 +496,21 @@ def _save_shards(
         common.serialization.atomic_torch_save(shard_payload, path)
         size_bytes, stat_identity = _file_stat_identity(path)
         case_bytes = sum(case_sizes[case_index] for case_index in group)
-        record = {
-            "filename": filename,
-            "shard_index": shard_index,
-            "case_ids": case_ids,
-            "case_count": len(packed_cases),
-            "transition_count": sum(int(case["valid_transition_count"]) for case in packed_cases),
-            "tensor_bytes": case_bytes,
-            "size_bytes": size_bytes,
-            "stat_identity": stat_identity,
-            "sha256": common.serialization.file_sha256(path),
-            "oversized_single_case": len(packed_cases) == 1 and case_bytes > target_shard_bytes,
-            "oversized_reason": ("complete_case_exceeds_soft_target" if len(packed_cases) == 1 and case_bytes > target_shard_bytes else None),
-        }
-        shards.append(record)
+        oversized = len(packed_cases) == 1 and case_bytes > target_shard_bytes
+        shards.append(
+            {
+                "filename": filename,
+                "shard_index": shard_index,
+                "case_ids": case_ids,
+                "case_count": len(packed_cases),
+                "tensor_bytes": case_bytes,
+                "size_bytes": size_bytes,
+                "stat_identity": stat_identity,
+                "sha256": common.serialization.file_sha256(path),
+                "oversized_single_case": oversized,
+                "oversized_reason": "complete_case_exceeds_soft_target" if oversized else None,
+            }
+        )
         total_size += size_bytes
         for case_position, case in enumerate(packed_cases):
             case_id = str(case["case_record"]["package_case_id"])
@@ -465,16 +526,6 @@ def _save_shards(
     return derived_id, shards, locator, total_size
 
 
-def _expected_field_order() -> dict[str, list[str]]:
-    """Return the exact transient Training field ordering."""
-    return {
-        "dynamic": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state],
-        "static": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning],
-        "boundary": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning],
-        "scalars": [field.name for field in transient_contract.TRANSIENT_STEP_CONTRACT.scalar_conditioning],
-    }
-
-
 def _finite_tensor(
     value: Any,
     *,
@@ -483,7 +534,7 @@ def _finite_tensor(
     label: str,
     validate_values: bool = True,
 ) -> torch.Tensor:
-    """Validate one CPU tensor shape and, on first process access, values."""
+    """Validate one CPU tensor's dtype, shape and device and, with ``validate_values``, its finite values."""
     if (
         not isinstance(value, torch.Tensor)
         or value.device.type != "cpu"
@@ -502,74 +553,46 @@ def _validate_case_payload(
     *,
     expected_case_index: int,
     expected_case: Mapping[str, Any],
-    expected_samples: Sequence[Mapping[str, Any]],
     validate_values: bool = True,
 ) -> None:
-    """Validate one complete case payload against its scientific index."""
-    required = {
-        "case_index",
-        "case_record",
-        "samples",
-        "field_order",
-        "states",
-        "static",
-        "boundary",
-        "scalars",
-        "state_time",
-        "valid_state_count",
-        "valid_transition_count",
-        "exact_stop_time",
-        "exact_stop_state",
-    }
+    """Validate one complete case payload against its scientific case record.
+
+    The metadata, tensor dtypes and shapes, stored clock, inlet-schedule digest, and exact-stop time are always checked.
+    ``validate_values`` adds the reader's own rule, by building the case with :func:`stored_case_from_shard`: finite
+    values, strictly increasing schedule nodes, and schedule coverage of every stored time and the exact stop. Only
+    :func:`load_transient_shard_payload` skips it, for shard bytes this process has already admitted with it.
+    """
     if (
         not isinstance(value, dict)
-        or set(value) != required
+        or set(value) != _CASE_PAYLOAD_KEYS
         or value["case_index"] != expected_case_index
         or value["case_record"] != dict(expected_case)
-        or value["samples"] != [dict(sample) for sample in expected_samples]
         or value["field_order"] != _expected_field_order()
-        or value["valid_state_count"] != expected_case["sequence_length"]
-        or value["valid_transition_count"] != expected_case["transition_count"]
     ):
         message = f"Transient shard case metadata is invalid at index {expected_case_index}."
         raise TransientShardContractError(message)
+    order = _expected_field_order()
+    count = int(expected_case["stored_state_count"])
+    # Finite values of the spatial tensors are part of the stored-case rule applied at the end.
     states = _finite_tensor(
-        value["states"],
-        dtype=torch.float32,
-        shape=(int(expected_case["sequence_length"]), len(_expected_field_order()["dynamic"]), None, None),
-        label="states",
-        validate_values=validate_values,
+        value["states"], dtype=torch.float32, shape=(count, len(order["dynamic"]), None, None), label="states", validate_values=False
     )
-    _finite_tensor(
-        value["static"],
-        dtype=torch.float32,
-        shape=(len(_expected_field_order()["static"]), states.shape[2], states.shape[3]),
-        label="static",
-        validate_values=validate_values,
-    )
-    _finite_tensor(
-        value["boundary"],
-        dtype=torch.float32,
-        shape=(len(expected_samples), len(_expected_field_order()["boundary"])),
-        label="boundary",
-        validate_values=validate_values,
-    )
-    _finite_tensor(
-        value["scalars"],
-        dtype=torch.float32,
-        shape=(len(_expected_field_order()["scalars"]),),
-        label="scalars",
-        validate_values=validate_values,
-    )
-    time = _finite_tensor(
-        value["state_time"],
-        dtype=torch.float64,
-        shape=(int(expected_case["sequence_length"]),),
-        label="state_time",
-        validate_values=validate_values,
-    )
-    if time.numel() < _MINIMUM_STATE_COUNT or not bool(torch.all(time[1:] > time[:-1])):
-        message = f"Transient shard state times are not strictly increasing at case {expected_case_index}."
+    spatial = (states.shape[2], states.shape[3])
+    _finite_tensor(value["static"], dtype=torch.float32, shape=(len(order["static"]), *spatial), label="static", validate_values=False)
+    _finite_tensor(value["scalars"], dtype=torch.float32, shape=(len(order["scalars"]),), label="scalars", validate_values=False)
+    time = _finite_tensor(value["state_time"], dtype=torch.float64, shape=(count,), label="state_time")
+    nodes = _finite_tensor(value["schedule_nodes"], dtype=torch.float64, shape=(None, len(order["inlet_schedule"])), label="schedule_nodes")
+    try:
+        domain.time_axis.RegularClock.from_times_at(time.numpy(), float(expected_case["stored_interval_h"]))
+    except ValueError as error:
+        message = f"Transient shard state times are not the stored clock of case {expected_case_index}."
+        raise TransientShardContractError(message) from error
+    ambient = value["T_amb"]
+    if isinstance(ambient, bool) or not isinstance(ambient, float) or not math.isfinite(ambient):
+        message = f"Transient shard T_amb is not one finite float at case {expected_case_index}."
+        raise TransientShardContractError(message)
+    if trajectory.inlet_schedule_sha256(nodes.numpy()) != expected_case["inlet_schedule_sha256"]:
+        message = f"Transient shard inlet-schedule nodes disagree with the case index at case {expected_case_index}."
         raise TransientShardContractError(message)
     exact_time = value["exact_stop_time"]
     exact_state = value["exact_stop_state"]
@@ -578,21 +601,17 @@ def _validate_case_payload(
         if exact_time is not None or exact_state is not None:
             message = f"Transient shard has unexpected exact-stop data at case {expected_case_index}."
             raise TransientShardContractError(message)
+    elif isinstance(exact_time, bool) or not isinstance(exact_time, float) or exact_time != float(expected_exact):
+        message = f"Transient shard exact-stop time is invalid at case {expected_case_index}."
+        raise TransientShardContractError(message)
     else:
-        if (
-            isinstance(exact_time, bool)
-            or not isinstance(exact_time, (int, float))
-            or not math.isclose(float(exact_time), float(expected_exact), rel_tol=0.0, abs_tol=1.0e-12)
-        ):
-            message = f"Transient shard exact-stop time is invalid at case {expected_case_index}."
-            raise TransientShardContractError(message)
-        _finite_tensor(
-            exact_state,
-            dtype=torch.float32,
-            shape=(states.shape[1], states.shape[2], states.shape[3]),
-            label="exact_stop_state",
-            validate_values=validate_values,
-        )
+        _finite_tensor(exact_state, dtype=torch.float32, shape=(states.shape[1], *spatial), label="exact_stop_state", validate_values=False)
+    if validate_values:
+        try:
+            stored_case_from_shard(value)
+        except ValueError as error:
+            message = f"Transient shard case at index {expected_case_index} violates the stored-case contract: {error}"
+            raise TransientShardContractError(message) from error
 
 
 def _load_transient_shard_payload(path: Path) -> dict[str, Any]:
@@ -638,11 +657,11 @@ def _validate_loaded_shard(
     manifest: Mapping[str, Any],
     index: Mapping[str, Any],
     publication_identity: Mapping[str, str],
-    expected_grouped: Sequence[Sequence[Mapping[str, Any]]],
     locator: Mapping[str, Any],
     validate_values: bool = True,
 ) -> dict[str, Any]:
-    """Validate one safely loaded shard against receipt and scientific index."""
+    """Validate one safely loaded shard against receipt and scientific case index."""
+    _require_schema(payload, TRANSIENT_PT_SHARD_SCHEMA_KIND, label="payload", path=shard_path)
     required = {
         "schema_kind",
         "dataset_id",
@@ -657,7 +676,6 @@ def _validate_loaded_shard(
     }
     if (
         set(payload) != required
-        or payload["schema_kind"] != TRANSIENT_PT_SHARD_SCHEMA_KIND
         or payload["dataset_id"] != manifest["dataset_id"]
         or payload["dataset_digest"] != manifest["dataset_digest"]
         or payload["index_digest"] != index["index_digest"]
@@ -671,7 +689,6 @@ def _validate_loaded_shard(
     ):
         message = f"Transient PT shard payload identity is invalid: {shard_path}."
         raise TransientShardContractError(message)
-    transition_count = 0
     tensor_bytes = 0
     for case_position, case_payload in enumerate(payload["cases"]):
         case_id = record["case_ids"][case_position]
@@ -696,13 +713,11 @@ def _validate_loaded_shard(
             case_payload,
             expected_case_index=case_index,
             expected_case=index["cases"][case_index],
-            expected_samples=expected_grouped[case_index],
             validate_values=validate_values,
         )
-        transition_count += int(case_payload["valid_transition_count"])
         tensor_bytes += _tensor_bytes(case_payload)
-    if transition_count != record["transition_count"] or tensor_bytes != record["tensor_bytes"]:
-        message = f"Transient PT shard byte or transition totals are invalid: {shard_path}."
+    if tensor_bytes != record["tensor_bytes"]:
+        message = f"Transient PT shard tensor-byte total is invalid: {shard_path}."
         raise TransientShardContractError(message)
     return dict(payload)
 
@@ -737,13 +752,16 @@ def _validate_receipt_directory(
         "derived_payload_id",
         "shard_count",
         "case_count",
-        "transition_count",
         "total_size_bytes",
         "case_locator",
         "shards",
         "shard_inventory_digest",
     }
-    if not isinstance(receipt, dict) or set(receipt) != required:
+    if not isinstance(receipt, dict):
+        message = f"Transient PT shard receipt schema is invalid: {directory}."
+        raise TransientShardContractError(message)
+    _require_schema(receipt, TRANSIENT_PT_RECEIPT_SCHEMA_KIND, label="receipt", path=directory / TRANSIENT_PT_RECEIPT_FILENAME)
+    if set(receipt) != required:
         message = f"Transient PT shard receipt schema is invalid: {directory}."
         raise TransientShardContractError(message)
     observed_publication = _validate_publication_identity(receipt["publication_identity"])
@@ -775,8 +793,7 @@ def _validate_receipt_directory(
         else None
     )
     if (
-        receipt["schema_kind"] != TRANSIENT_PT_RECEIPT_SCHEMA_KIND
-        or receipt["status"] != "complete"
+        receipt["status"] != "complete"
         or not isinstance(receipt["created_at"], str)
         or not receipt["created_at"]
         or receipt["dataset_id"] != manifest["dataset_id"]
@@ -801,12 +818,10 @@ def _validate_receipt_directory(
         or receipt["derived_payload_id"] != expected_derived_id
         or receipt["shard_count"] != len(shards)
         or receipt["case_count"] != len(index["cases"])
-        or receipt["transition_count"] != len(index["samples"])
         or receipt["shard_inventory_digest"] != common.serialization.canonical_json_sha256(shards)
     ):
         message = f"Transient PT shard receipt identity is invalid: {directory}."
         raise TransientShardContractError(message)
-    expected_grouped = _case_samples(index)
     observed_case_ids: list[str] = []
     observed_bytes = 0
     for shard_index, record in enumerate(shards):
@@ -815,7 +830,6 @@ def _validate_receipt_directory(
             "shard_index",
             "case_ids",
             "case_count",
-            "transition_count",
             "tensor_bytes",
             "size_bytes",
             "stat_identity",
@@ -880,7 +894,6 @@ def _validate_receipt_directory(
             manifest=manifest,
             index=index,
             publication_identity=observed_publication,
-            expected_grouped=expected_grouped,
             locator=locator,
         )
     expected_case_ids = [str(case["package_case_id"]) for case in index["cases"]]
@@ -895,6 +908,39 @@ def _validate_receipt_directory(
     return dict(receipt)
 
 
+def require_receipt_file(path: Path) -> Path:
+    """Return a shard receipt path only when it names a regular file that is no symlink, before anything opens it.
+
+    A FIFO, socket or device in its place could block or stream on open, so it is refused like a missing receipt.
+    """
+    if not path.is_file() or path.is_symlink():
+        message = f"Transient PT shard receipt is missing or unsafe: {path}."
+        raise FileNotFoundError(message)
+    return path
+
+
+def _read_bound_receipt(path: Path, manifest: Mapping[str, Any]) -> Any:
+    """Parse the receipt only from bytes that hash to the manifest's derived-payload digest, at every validation depth.
+
+    The receipt's own inventory digest is evidence inside the receipt; only this manifest binding ties the shard set to
+    the Dataset, so a receipt rewritten after publication is refused even where shard bytes are not rehashed.
+    """
+    require_receipt_file(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        message = f"Transient PT shard receipt is unreadable: {path}."
+        raise TransientShardContractError(message) from error
+    if hashlib.sha256(raw).hexdigest() != manifest["derived_payload_sha256"]:
+        message = f"Transient PT shard receipt is not the receipt its Dataset manifest binds: {path}."
+        raise TransientShardContractError(message)
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as error:
+        message = f"Transient PT shard receipt is unreadable: {path}."
+        raise TransientShardContractError(message) from error
+
+
 def _load_transient_shard_receipt_directory(
     directory: Path,
     *,
@@ -906,18 +952,9 @@ def _load_transient_shard_receipt_directory(
     validation_depth: ValidationDepth,
 ) -> dict[str, Any]:
     """Load one shard receipt using an already admitted package context."""
-    receipt_path = directory / TRANSIENT_PT_RECEIPT_FILENAME
-    if not receipt_path.is_file() or receipt_path.is_symlink():
-        message = f"Transient PT shard receipt is missing or unsafe: {receipt_path}."
-        raise FileNotFoundError(message)
-    try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, TypeError, ValueError) as error:
-        message = f"Transient PT shard receipt is unreadable: {receipt_path}."
-        raise TransientShardContractError(message) from error
     return _validate_receipt_directory(
         directory,
-        receipt,
+        _read_bound_receipt(directory / TRANSIENT_PT_RECEIPT_FILENAME, manifest),
         manifest=manifest,
         index=index,
         canonical_payload_size_bytes=canonical_payload_size_bytes,
@@ -965,41 +1002,78 @@ def load_transient_shard_payload(
     *,
     storage_root: Path | str | None = None,
     receipt: Mapping[str, Any] | None = None,
-    validate_values: bool = True,
 ) -> dict[str, Any]:
-    """Stat-admit and mmap-load one shard, scanning values once per process."""
+    """
+    Stat-admit and mmap-load one shard, and return it only after every case passed full admission in this process.
+
+    Parameters
+    ----------
+    dataset_id : str
+        Dataset whose shard is loaded.
+    shard_index : int
+        Position of the shard in the receipt.
+    storage_root : Path | str | None, optional
+        Storage root of the Dataset.
+    receipt : Mapping[str, Any] | None, optional
+        Receipt of this Dataset admitted with :func:`load_transient_shard_receipt`; loaded with evidence depth when omitted.
+        A supplied receipt must have the current schema and equal the receipt whose bytes the manifest binds.
+
+    Returns
+    -------
+    dict[str, Any]
+        The shard payload; its cases are admitted, and :func:`stored_case_from_shard` reads them.
+
+    Raises
+    ------
+    ValueError
+        If ``shard_index`` is not a non-negative integer.
+    TransientShardContractError
+        If the receipt does not bind the Dataset, the shard bytes changed, or a case violates the stored-case contract.
+    FileNotFoundError
+        If the shard file is missing or unsafe.
+
+    Notes
+    -----
+    The first load builds every case with :func:`stored_case_from_shard`. A repeated load in the same process of the
+    same shard bytes, under the same Dataset identity and receipt, skips only that value scan; identity, metadata,
+    clock, and digest checks run on every load. A forked child admits its shards anew.
+
+    """
     if isinstance(shard_index, bool) or not isinstance(shard_index, int) or shard_index < 0:
         message = "shard_index must be a non-negative integer."
         raise ValueError(message)
-    if type(validate_values) is not bool:
-        message = "validate_values must be boolean."
-        raise TypeError(message)
     storage, manifest, index = _package_context(
         dataset_id,
         storage_root=storage_root,
         validation_depth="evidence",
     )
-    if receipt is None:
+    dataset_identity = _publication_identity_from_dataset(manifest, index)
+    receipt_path = transient_shard_directory(dataset_id, storage_root=storage) / TRANSIENT_PT_RECEIPT_FILENAME
+    if receipt is not None:
+        _require_schema(receipt, TRANSIENT_PT_RECEIPT_SCHEMA_KIND, label="receipt", path=receipt_path)
+        if dict(receipt) != _read_bound_receipt(receipt_path, manifest):
+            message = f"Supplied transient PT shard receipt is not the receipt its Dataset manifest binds: {receipt_path}."
+            raise TransientShardContractError(message)
+        admitted = dict(receipt)
+    else:
         canonical_size, canonical_stat = _canonical_payload_stat_identity(
             storage,
             manifest,
         )
         admitted = _load_transient_shard_receipt_directory(
-            transient_shard_directory(dataset_id, storage_root=storage),
+            receipt_path.parent,
             manifest=manifest,
             index=index,
             canonical_payload_size_bytes=canonical_size,
             canonical_payload_stat_identity=canonical_stat,
-            publication_identity=_publication_identity_from_dataset(manifest, index),
+            publication_identity=dataset_identity,
             validation_depth="evidence",
         )
-    else:
-        admitted = dict(receipt)
     shards = admitted.get("shards")
     if admitted.get("dataset_id") != dataset_id or not isinstance(shards, list) or shard_index >= len(shards):
         message = f"Transient PT shard index {shard_index} is outside the admitted receipt."
         raise TransientShardContractError(message)
-    if admitted.get("publication_identity") != _publication_identity_from_dataset(manifest, index):
+    if admitted.get("publication_identity") != dataset_identity:
         message = "Transient PT shard receipt does not bind the current Dataset identity."
         raise TransientShardContractError(message)
     record = shards[shard_index]
@@ -1018,13 +1092,17 @@ def load_transient_shard_payload(
     ):
         message = f"Transient PT shard changed after immutable publication: {shard_path}."
         raise TransientShardContractError(message)
+    # The admitted receipt is the one whose bytes hash to the manifest's derived digest, and it holds the digest the shard
+    # bytes were just verified against, so changed bytes need another receipt and with it another key.
+    admission = common.serialization.canonical_json_sha256(
+        {"shard_path": str(shard_path), "shard_index": shard_index, "dataset": dataset_identity, "receipt_sha256": manifest["derived_payload_sha256"]}
+    )
     payload = _load_transient_shard_payload(shard_path)
-    publication_identity = _validate_publication_identity(admitted["publication_identity"])
     locator = admitted.get("case_locator")
     if not isinstance(locator, dict):
         message = "Transient PT shard receipt case locator is malformed."
         raise TransientShardContractError(message)
-    return _validate_loaded_shard(
+    admitted_payload = _validate_loaded_shard(
         payload,
         shard_path=shard_path,
         shard_index=shard_index,
@@ -1032,11 +1110,12 @@ def load_transient_shard_payload(
         receipt=admitted,
         manifest=manifest,
         index=index,
-        publication_identity=publication_identity,
-        expected_grouped=_case_samples(index),
+        publication_identity=dataset_identity,
         locator=locator,
-        validate_values=validate_values,
+        validate_values=admission not in _ADMITTED_SHARDS,
     )
+    _ADMITTED_SHARDS.add(admission)
+    return admitted_payload
 
 
 def write_transient_shards(
@@ -1051,7 +1130,7 @@ def write_transient_shards(
     Parameters
     ----------
     directory : Path
-        Staged Dataset folder that already holds the transition index.
+        Staged Dataset folder that already holds the case index.
     manifest : Mapping[str, Any]
         The staged manifest without its derived payload digest; it states the Dataset identity and the index digest.
     storage_root : Path | str | None, optional
@@ -1075,15 +1154,12 @@ def write_transient_shards(
         raise ValueError(message)
     storage = common.paths.get_storage_root(storage_root=storage_root).expanduser().resolve()
     index_path = directory / common.paths.get_dataset_payload_filename(_TASK)
-    index = trajectory.load_transient_index(index_path)
+    index = trajectory.load_transient_case_index(index_path)
     package_manifest.validate_transient_payload_identity(manifest, index)
     publication_identity = _publication_identity_from_dataset(manifest, index)
     canonical_size, canonical_stat = _file_stat_identity(index_path)
-    grouped_samples = _case_samples(index)
     source_paths = [_resolve_source(storage, case) for case in index["cases"]]
-    case_sizes = [
-        _planned_case_tensor_bytes(path, case, samples) for path, case, samples in zip(source_paths, index["cases"], grouped_samples, strict=True)
-    ]
+    case_sizes = [_planned_case_tensor_bytes(path, case) for path, case in zip(source_paths, index["cases"], strict=True)]
     shard_directory = directory / TRANSIENT_PT_SHARD_DIRECTORY
     shard_directory.mkdir()
     derived_id, shards, locator, total_size = _save_shards(
@@ -1095,7 +1171,6 @@ def write_transient_shards(
         case_groups=_plan_case_groups(case_sizes, target_shard_bytes=target_shard_bytes),
         case_sizes=case_sizes,
         source_paths=source_paths,
-        grouped_samples=grouped_samples,
     )
     receipt = {
         "schema_kind": TRANSIENT_PT_RECEIPT_SCHEMA_KIND,
@@ -1113,7 +1188,6 @@ def write_transient_shards(
         "derived_payload_id": derived_id,
         "shard_count": len(shards),
         "case_count": len(index["cases"]),
-        "transition_count": len(index["samples"]),
         "total_size_bytes": total_size,
         "case_locator": locator,
         "shards": shards,

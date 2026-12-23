@@ -28,7 +28,7 @@ from . import eda_selection as selection
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    import pandas as pd
+    from . import eda_tables as tables
 
 
 def _inventory(catalog: selection.GeneratedOutputEDACatalog) -> presentation.dataset_selection.DatasetInventory:
@@ -126,8 +126,8 @@ class GeneratedOutputControls:
         """Return selected descriptors compatible with this view's requirements."""
         return self._state.selected_views(required_capabilities=self._required_capabilities)
 
-    def selected_frames(self) -> dict[str, pd.DataFrame]:
-        """Lazily load only selected frames compatible with this view."""
+    def selected_frames(self) -> dict[str, tables.EDATable]:
+        """Lazily load only selected tables compatible with this view."""
         return self._catalog.frames(
             self.current_selection.dataset_keys,
             required_capabilities=self._required_capabilities,

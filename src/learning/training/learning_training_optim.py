@@ -6,6 +6,7 @@ Responsibilities:
   - Anneal the rate by a half cosine over the completed stage budget fraction
   - Provide the halve-on-plateau comparison variant stepped at validation points
   - Return no schedule for a constant rate (``scheduler: null``)
+  - Build the exponential weight average a run validates beside its current weights
 
 Design principles:
   - YAML semantics map directly to optimizer arguments
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 if TYPE_CHECKING:
     from torch import nn
     from torch.optim.optimizer import Optimizer
+    from torch.optim.swa_utils import AveragedModel
 
 _ADAM_BETA_COUNT = 2
 
@@ -91,6 +93,20 @@ def build_optimizer(
         betas=betas,
         eps=float(second_moment_floor),
     )
+
+
+def build_weight_average(model: nn.Module, config: Mapping[str, Any]) -> AveragedModel | None:
+    """
+    Return the exponential average of a stage's parameters with decay ``training.weight_average``, or ``None`` without one.
+
+    The average holds its own copy of the model, so the current weights and their training stay untouched. Its first
+    update after an optimizer step takes that step's weights over; every later one moves it by ``1 - decay`` of the
+    difference. A continuation therefore starts its own average from its first step, never A0's.
+    """
+    from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn  # noqa: PLC0415
+
+    decay = config["training"]["weight_average"]
+    return None if decay is None else AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(float(decay)))
 
 
 def cosine_factor(progress: float) -> float:

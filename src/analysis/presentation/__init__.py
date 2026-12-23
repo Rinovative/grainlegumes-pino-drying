@@ -8,8 +8,9 @@ Provides:
 - field_labels: canonical user-facing scientific field labels
 - field_maps: exact shared discrete scientific field-map scales
 - histograms: shared exact constant and non-constant histogram rendering
-- moisture_display: wet-basis percent display of water densities with masked unphysical cells
+- moisture_display: wet-basis percent display of water densities, negative water with its sign
 - registry: numbered EDA and evaluation presentation definitions
+- tables: generic pair of analysis table rows and their typed metadata record
 - visual_semantics: semantic colormaps and fixed material, architecture, and role series styles
 """
 
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from . import analysis_histograms as histograms
     from . import analysis_moisture_display as moisture_display
     from . import analysis_presentation_registry as registry
+    from . import analysis_presentation_tables as tables
     from . import analysis_visual_semantics as visual_semantics
 
 _MODULES = {
@@ -38,6 +40,7 @@ _MODULES = {
     "histograms": "analysis_histograms",
     "moisture_display": "analysis_moisture_display",
     "registry": "analysis_presentation_registry",
+    "tables": "analysis_presentation_tables",
     "visual_semantics": "analysis_visual_semantics",
 }
 __all__ = [
@@ -49,6 +52,7 @@ __all__ = [
     "histograms",
     "moisture_display",
     "registry",
+    "tables",
     "visual_semantics",
 ]
 

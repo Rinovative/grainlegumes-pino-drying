@@ -3,17 +3,25 @@
 Responsibilities:
   - Tensorize physical transient evidence on a caller-selected device
   - Compute every unit's loss share from teacher-forced Stage A and self-fed Stage B differentiable rollouts
-  - Fix each update group's windows and Stage-B horizon and origin draws before its microbatches load
-  - Train the RNO on whole trajectories window by window with a carried, detached hidden state
+  - Hand a physics loss each transition's physical start state: stored under teacher forcing, self-fed in Stage B
+  - Fix each update group's unit steps, windows and Stage-B horizon and origin draws before its microbatches load
+  - Train recurrent models (RNO, U-RNO) on whole chains window by window with a carried, detached hidden state
+  - Reflect the units the sampler marked and, in A0 with start-state noise, feed perturbed start states against the
+    stored targets
   - Select continuous Stage-B windows without padding or detached feedback
   - Persist compute-accounting and, in Stage B, curriculum continuation evidence; Stage A has no curriculum
-  - Validate with per-case stops before non-finite feedback and count finite physical-bound violations per channel
+  - Validate with per-case stops before non-finite feedback and count finite physical-bound violations per channel,
+    before the hard water bound where the run has one, and the cells that bound changed
+  - Report each validation row's trained step, so the loop averages the steps' metrics equally
 
 Design principles:
   - Tensorizer and scaling artifacts remain the channel and reconstruction owners
   - A unit's loss averages its supervised transitions, in Stage B each window's and then its windows equally;
     the generic loop owns weights, grouping and steps
   - Every stage is validated by the same autonomous rollout of whole trajectories, so A0, A1, and B select checkpoints alike
+  - A unit is one chain at one trained step (its key ``(time_step_h, transition_count)``); windows, horizons, origins
+    and hidden-state positions are model calls on that chain, converted from configured hours per step
+  - The 32-call teacher-forced diagnostic chunk is a memory limit in calls without physical meaning
   - Controller work advances only after generic-loop optimizer confirmation
 
 This module does NOT:
@@ -25,6 +33,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,10 +42,13 @@ from torch import nn
 
 from src import datasets
 from src.domain.tasks import domain_task_transient_drying as drying
+from src.learning.losses import learning_losses_transient as transient_loss
+from src.learning.models import learning_models_factory as model_factory
 from src.learning.training import learning_training_adapter as training_adapter
 from src.learning.training import learning_training_checkpoint as training_checkpoint
+from src.learning.training import learning_training_mirror as mirroring
 
-from .learning_transient_contracts import TransientTensorizerSpec
+from .learning_transient_contracts import TransientTensorizerSpec, times_agree
 from .learning_transient_curriculum import (
     ComparisonArm,
     MatchedComputeController,
@@ -60,12 +72,14 @@ from .learning_transient_tensorizer import TransientBatch, TransientTensorizer
 if TYPE_CHECKING:
     from src.datasets.runtime.dataset_runtime_units import UnitGroup
 
+    from .learning_transient_start_noise import StartStateNoise
+
 
 class TransientTrainingAdapter:
     """Implement task-owned Stage-A and Stage-B training adaptation."""
 
-    def __init__(self, *, tensorizer: TransientTensorizer, spec: TransientTrainingSpec) -> None:
-        """Bind immutable tensorization and stage semantics."""
+    def __init__(self, *, tensorizer: TransientTensorizer, spec: TransientTrainingSpec, start_noise: StartStateNoise | None = None) -> None:
+        """Bind immutable tensorization and stage semantics and, for an A0 that perturbs its start states, their noise."""
         if not isinstance(tensorizer, TransientTensorizer):
             msg = "tensorizer must be a TransientTensorizer."
             raise TypeError(msg)
@@ -74,14 +88,18 @@ class TransientTrainingAdapter:
             raise TypeError(msg)
         self.tensorizer = tensorizer
         self.spec = spec
+        self.start_noise = start_noise
         # Only Stage B draws rollout horizons, so only Stage B has curriculum state.
         self.curriculum_state = None if spec.curriculum is None else RolloutCurriculumState.create(spec.curriculum, seed=_seed(spec))
         self._last_origin_min: int | None = None
         self._last_origin_max: int | None = None
         # Windows and Stage-B draws of the current update group, by group position; never persisted,
         # because checkpoints fall on group boundaries.
+        self._group_steps: tuple[float, ...] = ()
         self._group_windows: tuple[tuple[tuple[int, int], ...], ...] = ()
         self._group_draws: tuple[tuple[tuple[int, int], ...], ...] = ()
+        self._group_noise_seeds: tuple[int, ...] = ()
+        self._group: UnitGroup | None = None
 
     def prepare_batch(self, raw_batch: Any, *, device: torch.device, training: bool) -> TransientBatch:
         """Recursively move physical evidence and tensorize it on the scaler device."""
@@ -98,16 +116,16 @@ class TransientTrainingAdapter:
             raise TypeError(msg)
         return self.tensorizer.tensorize(moved)
 
-    def _windows(self, transition_count: int) -> tuple[tuple[int, int], ...]:
+    def _windows(self, step_h: float, transition_count: int) -> tuple[tuple[int, int], ...]:
         """
-        Return the ``(start, length)`` windows one unit is trained on.
+        Return the ``(start, length)`` windows in model calls one unit of one chain is trained on.
 
-        A stateless unit (a transition or a window item) is one window. The RNO cuts
-        its trajectory into consecutive windows with a shorter rest window in Stage A,
-        so every transition counts once, and into end-aligned windows in Stage B, so
-        every curriculum horizon fits its window.
+        A stateless unit (a transition or a window item) is one window. A recurrent model cuts
+        its chain into consecutive windows of the trajectory window at the unit's step,
+        with a shorter rest window in Stage A, so every transition counts once, and into
+        end-aligned windows in Stage B, so every curriculum horizon fits its window.
         """
-        window = self.spec.trajectory_window
+        window = self.spec.window_calls(step_h)
         if window is None:
             return ((0, transition_count),)
         if self.spec.stage == "stage_a_teacher_forcing":
@@ -116,22 +134,26 @@ class TransientTrainingAdapter:
 
     def begin_group(self, group: UnitGroup, *, progress: float) -> None:
         """
-        Fix the windows of every unit of one update group and, in Stage B, one horizon and origin per window.
+        Fix the step and windows of every unit of one update group and, in Stage B, one horizon and origin per window.
 
-        The draws follow the group's unit order and each unit's window order at the
-        stage budget fraction ``progress`` committed before the group, so the memory
-        microbatch split cannot change them. A horizon longer than a short window is
-        capped at its length.
+        Each unit key is ``(time_step_h, transition_count)``: the unit's model step in
+        hours and its model calls on one chain. The draws follow the group's unit order
+        and each unit's window order at the stage budget fraction ``progress`` committed
+        before the group, so the memory microbatch split cannot change them. A horizon
+        is converted to calls of its unit's step and capped at a shorter window's length.
         """
-        lengths = tuple(_transition_count(key) for key in group.keys)
-        self._group_windows = tuple(self._windows(length) for length in lengths)
+        keys = tuple(_unit_key(key) for key in group.keys)
+        self._group = group
+        self._group_noise_seeds = () if self.start_noise is None else self.start_noise.draw(len(keys))
+        self._group_steps = tuple(step for step, _ in keys)
+        self._group_windows = tuple(self._windows(step, length) for step, length in keys)
         if self.curriculum_state is None:
             self._group_draws = ()
             return
         flat = iter(
             self.curriculum_state.draw(
                 progress=progress,
-                available_lengths=[length for windows in self._group_windows for _, length in windows],
+                windows=[(step, length) for step, windows in zip(self._group_steps, self._group_windows, strict=True) for _, length in windows],
             )
         )
         self._group_draws = tuple(tuple(next(flat) for _ in windows) for windows in self._group_windows)
@@ -144,23 +166,39 @@ class TransientTrainingAdapter:
 
         Every unit's loss averages its supervised transitions: Stage A every transition
         of its windows; Stage B each window's drawn horizon, and its windows equally, so
-        a longer horizon adds no weight. The RNO trains on its
+        a longer horizon adds no weight. A recurrent model trains on its
         windows in temporal order (truncated backpropagation through time): each window
-        starts from the hidden state built by teacher forcing from hour 0 with the
+        starts from the hidden state built by teacher forcing from its chain's start with the
         current weights, detached so gradients stop at the window start, and one result
         per window releases its graph before the next window. Stage-B self-feeding
         never leaks into the carried state.
         """
+        mirrored = [] if self._group is None else self._group.mirrored_rows(positions)
+        if mirrored:
+            raw_batch = _mirror_units(_move_to_device(raw_batch, self.tensorizer.scaling.device), mirrored)
         batch = self.prepare_batch(raw_batch, device=self.tensorizer.scaling.device, training=True)
-        unit_windows = {self._group_windows[position] for position in positions} if self._group_windows else set()
+        unit_windows = {(self._group_steps[position], self._group_windows[position]) for position in positions} if self._group_windows else set()
         if len(unit_windows) != 1 or batch.batch_size != len(positions):
-            msg = "A transient microbatch must hold units of one trajectory length from the current update group."
+            msg = "A transient microbatch must hold units of one step and one chain length from the current update group."
             raise ValueError(msg)
-        windows = unit_windows.pop()
+        step_h, windows = unit_windows.pop()
         if windows[-1][0] + windows[-1][1] != batch.rollout_length:
             msg = "Transient microbatch length disagrees with the windows fixed for its units."
             raise ValueError(msg)
+        if not times_agree(batch.dt, step_h):
+            msg = f"Transient microbatch dt disagrees with the step {step_h} h fixed for its units."
+            raise ValueError(msg)
         if self.spec.stage == "stage_a_teacher_forcing":
+            if self.start_noise is not None:
+                start_states = self.start_noise.perturb(
+                    torch.cat((batch.state.unsqueeze(1), batch.next_state[:, :-1]), dim=1),
+                    seeds=[self._group_noise_seeds[position] for position in positions],
+                    step_h=step_h,
+                )
+                inputs = self.tensorizer.sequence_inputs(
+                    current_states=start_states, static=batch.static, boundary=batch.boundary, scalars=batch.scalars, t_n=batch.t_n, dt=batch.dt
+                )
+                batch = replace(batch, start_states=start_states, step_input=inputs[:, 0], sequence_input=inputs)
             yield from self._teacher_forced_losses(model, batch, loss, windows)
         else:
             yield from self._self_fed_losses(model, batch, loss, windows, tuple(self._group_draws[position] for position in positions))
@@ -168,14 +206,15 @@ class TransientTrainingAdapter:
     def _teacher_forced_losses(
         self, model: nn.Module, batch: TransientBatch, loss: nn.Module, windows: tuple[tuple[int, int], ...]
     ) -> Iterator[training_adapter.UnitLosses]:
-        """Yield one teacher-forced share per window, carrying the detached RNO state to the next window."""
+        """Yield one teacher-forced share per window, carrying the detached hidden state to the next window."""
         hidden: object | None = None
         units = batch.batch_size
         for index, (start, length) in enumerate(windows):
             carry_to = None if index == len(windows) - 1 else windows[index + 1][0] - start
+            window = _slice_window(batch, start=start, length=length)
             rollout = teacher_forced_rollout(
                 model,
-                _slice_window(batch, start=start, length=length),
+                window,
                 self.tensorizer,
                 model_kind=self.spec.model_kind,
                 initial_hidden=hidden,
@@ -184,7 +223,9 @@ class TransientTrainingAdapter:
             if carry_to is not None:
                 hidden = detach_hidden(rollout.captured_hidden[carry_to])
             share = length / batch.rollout_length
-            components = loss.unit_components(rollout.normalized_prediction, y=rollout.normalized_target)
+            components = loss.unit_components(
+                rollout.normalized_prediction, y=rollout.normalized_target, x=_physics_inputs(loss, window, rollout, teacher_forced=True)
+            )
             yield training_adapter.UnitLosses(
                 components={name: value * share for name, value in components.items()},
                 supervised_transitions=units * length,
@@ -199,9 +240,9 @@ class TransientTrainingAdapter:
         windows: tuple[tuple[int, int], ...],
         draws: tuple[tuple[tuple[int, int], ...], ...],
     ) -> Iterator[training_adapter.UnitLosses]:
-        """Yield one self-fed share per window and drawn horizon; the RNO starts each origin from its teacher-forced state."""
+        """Yield one self-fed share per window and drawn horizon; a recurrent model starts each origin from its teacher-forced state."""
         kind = self.spec.model_kind
-        recurrent = self.spec.trajectory_window is not None
+        recurrent = self.spec.trajectory_window_h is not None
         units = batch.batch_size
         device = batch.state.device
         # Each window's loss is its mean over its own horizon; the unit averages its windows equally.
@@ -234,7 +275,9 @@ class TransientTrainingAdapter:
                     if recurrent
                     else self_fed_rollout(model, target, self.tensorizer, model_kind=kind)
                 )
-                components = loss.unit_components(rollout.normalized_prediction, y=rollout.normalized_target)
+                components = loss.unit_components(
+                    rollout.normalized_prediction, y=rollout.normalized_target, x=_physics_inputs(loss, target, rollout, teacher_forced=False)
+                )
                 # Units outside this horizon get a zero share, so every result keeps the microbatch's unit order.
                 scattered = {name: value.new_zeros(units).index_copy(0, row_index, value * share) for name, value in components.items()}
                 yield training_adapter.UnitLosses(
@@ -249,11 +292,12 @@ class TransientTrainingAdapter:
         Return whole-trajectory views for every stage's checkpoint selection.
 
         Every model starts from the reference state at the trajectory start and
-        rolls out the complete trajectory from its own predictions; the RNO
+        rolls out the complete trajectory from its own predictions; a recurrent model
         carries only its own hidden state. A case stops before its first
         non-finite state and the other cases continue. The teacher-forced one-step
-        view predicts every transition from its reference state, the RNO with the
-        state built over the reference transitions before it.
+        view predicts every transition from its reference state, a recurrent model with the
+        state built over the reference transitions before it. Each row reports its
+        trained step; a row of another step is refused.
         """
         kind = self.spec.model_kind
         with torch.no_grad():
@@ -265,10 +309,17 @@ class TransientTrainingAdapter:
                 boundary=batch.boundary,
                 scalars=batch.scalars,
                 t_n=batch.t_n,
+                dt=batch.dt,
                 model_kind=kind,
             )
             one_step_physical = _teacher_forced_in_chunks(model, batch, self.tensorizer, model_kind=kind)
         length = batch.rollout_length
+        unbounded, clamped_cells = rollout.physical_prediction, None
+        if self.tensorizer.nonnegative_water:
+            # The bound counters see each state before the water bound, so they still count what the network predicted.
+            unbounded = torch.cat((batch.state.unsqueeze(1), rollout.physical_prediction[:, :-1]), dim=1) + rollout.decoded_delta
+            clamped = (unbounded < 0.0) & unbounded.isfinite()
+            clamped_cells = {name: int(clamped[:, :, _STATE_FIELDS.index(name)].sum().item()) for name in ("w_surf", "w_int")}
         # Completeness is the autonomous trajectory's alone; the one-step view is a diagnostic. The standardized view of a
         # finite physical rollout can still overflow, which leaves the case incomplete as well.
         complete = encode_finite_cases(self.tensorizer.scaling, rollout.physical_prediction, reference=batch.next_state).flatten(1).isfinite().all(1)
@@ -279,8 +330,10 @@ class TransientTrainingAdapter:
             sample_count=batch.batch_size,
             processed_target_transitions=batch.batch_size * length,
             case_complete=complete,
-            bound_violations=_bound_violations(rollout.physical_prediction, batch.t_n_plus_1),
+            bound_violations=_bound_violations(unbounded, batch.t_n_plus_1),
+            clamped_cells=clamped_cells,
             f_surf=batch.scalars[:, 2].view(batch.batch_size, 1).expand(-1, length),
+            time_steps_h=_trained_row_steps(batch.dt, self.spec.time_steps_h),
         )
 
     def record_optimizer_work(self, work: training_adapter.OptimizerWork) -> None:
@@ -331,9 +384,8 @@ class TransientTrainingAdapter:
                 else {
                     "curriculum_progress": curriculum.progress,
                     "curriculum_active_stage": curriculum.active_stage,
-                    "curriculum_max_horizon": curriculum.max_horizon,
+                    "curriculum_max_horizon_h": curriculum.max_horizon_h,
                     "curriculum_draw_index": curriculum.draw_index,
-                    "selected_rollout_horizon": curriculum.max_horizon,
                 }
             ),
             "last_origin_min": getattr(self, "_last_origin_min", None),
@@ -354,14 +406,14 @@ class TransientTrainingAdapter:
             "spec_digest": self.spec.digest,
             "controller": self.spec.controller.state_dict(),
             **({} if self.curriculum_state is None else {"curriculum": self.curriculum_state.state_dict()}),
+            **({} if self.start_noise is None else {"start_state_noise": self.start_noise.generator.get_state()}),
             "last_origin_min": getattr(self, "_last_origin_min", None),
             "last_origin_max": getattr(self, "_last_origin_max", None),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore exact matching adapter continuation state; a Stage-A state with curriculum state is refused."""
-        required = {"spec_digest", "controller", "last_origin_min", "last_origin_max", *(() if self.curriculum_state is None else ("curriculum",))}
-        if not isinstance(state, dict) or set(state) != required or state["spec_digest"] != self.spec.digest:
+        """Restore exact matching adapter continuation state; a state with other entries than this stage saves is refused."""
+        if not isinstance(state, dict) or set(state) != set(self.state_dict()) or state["spec_digest"] != self.spec.digest:
             msg = "Saved transient adapter state conflicts with the configured semantic specification."
             raise ValueError(msg)
         if not isinstance(state["controller"], Mapping) or not isinstance(state.get("curriculum", {}), Mapping):
@@ -376,6 +428,8 @@ class TransientTrainingAdapter:
             raise ValueError(msg)
         controller_clone = _clone_controller(self.spec.controller)
         controller_clone.load_state_dict(state["controller"])
+        if self.start_noise is not None:
+            self.start_noise.generator.set_state(state["start_state_noise"])
         if self.curriculum_state is not None and self.spec.curriculum is not None:
             curriculum_clone = RolloutCurriculumState.create(self.spec.curriculum, seed=_seed(self.spec))
             curriculum_clone.load_state_dict(self.curriculum_state.state_dict())
@@ -417,18 +471,26 @@ def _move_to_device(value: Any, device: torch.device) -> Any:
     return value
 
 
+def _mirror_units(raw_batch: Mapping[str, Any], rows: Sequence[int]) -> dict[str, Any]:
+    """Return a raw physical batch whose ``rows`` are reflected left to right, each unit over its whole window or trajectory."""
+    static = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning)
+    fields = {"state": _STATE_FIELDS, "next_state": _STATE_FIELDS, "static": static}
+    # Boundary and scalar conditioning hold one value per step or case without an x profile.
+    return {**raw_batch, **{key: mirroring.mirror_rows(raw_batch[key], rows, fields=names) for key, names in fields.items()}}
+
+
 # Bounds the memory of batched teacher-forced inference over long trajectories.
 _TEACHER_FORCED_CHUNK = 32
 _STATE_FIELDS = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state)
 
 
 def _teacher_forced_in_chunks(model: nn.Module, batch: TransientBatch, tensorizer: TransientTensorizer, *, model_kind: str) -> torch.Tensor:
-    """Return the physical one-step predictions of whole trajectories, carrying the RNO state."""
+    """Return the physical one-step predictions of whole trajectories, carrying the hidden state."""
     hidden: object | None = None
     parts: list[TransientRollout] = []
     for start in range(0, batch.rollout_length, _TEACHER_FORCED_CHUNK):
         length = min(_TEACHER_FORCED_CHUNK, batch.rollout_length - start)
-        capture = (length,) if model_kind == "rno" else ()
+        capture = (length,) if model_factory.carries_hidden_state(model_kind) else ()
         part = teacher_forced_rollout(
             model,
             _slice_window(batch, start=start, length=length),
@@ -456,12 +518,63 @@ def _bound_violations(prediction: torch.Tensor, times: torch.Tensor) -> dict[str
     return result
 
 
-def _transition_count(key: object) -> int:
-    """Return one unit's transition count from its sampler key."""
-    if isinstance(key, bool) or not isinstance(key, int) or key < 1:
-        msg = f"A transient unit key must be its positive transition count, got {key!r}."
+def _trained_row_steps(dt: torch.Tensor, trained_steps_h: tuple[float, ...]) -> tuple[float, ...]:
+    """
+    Return the trained step in hours that each row of ``dt [B, L]`` holds, the tensorizer's one step per row.
+
+    The configured value is returned rather than the float32 ``dt``, so the loop groups the rows of one step exactly.
+    """
+    steps: list[float] = []
+    for row in dt:
+        step = next((step for step in trained_steps_h if times_agree(row, step)), None)
+        if step is None:
+            msg = f"An evaluation row holds the step {float(row[0])} h, none of the trained steps {list(trained_steps_h)} h."
+            raise ValueError(msg)
+        steps.append(step)
+    return tuple(steps)
+
+
+def _unit_key(key: object) -> tuple[float, int]:
+    """Return one unit's model step in hours and its model-call count on one chain from its sampler key."""
+    if (
+        not isinstance(key, tuple)
+        or len(key) != 2  # noqa: PLR2004 -- a unit key is (time_step_h, transition_count)
+        or isinstance(key[0], bool)
+        or not isinstance(key[0], (int, float))
+        or not math.isfinite(float(key[0]))
+        or float(key[0]) <= 0.0
+        or isinstance(key[1], bool)
+        or not isinstance(key[1], int)
+        or key[1] < 1
+    ):
+        msg = f"A transient unit key must be (positive time_step_h, positive transition count), got {key!r}."
         raise ValueError(msg)
-    return key
+    return float(key[0]), key[1]
+
+
+def _physics_inputs(
+    loss: nn.Module, batch: TransientBatch, rollout: TransientRollout, *, teacher_forced: bool
+) -> transient_loss.TransientPhysicsInputs | None:
+    """
+    Return the physical evidence the drying residuals of ``rollout`` need, or ``None`` for a data-only loss.
+
+    Under teacher forcing each transition starts from its stored state, also when the model was fed a perturbed one:
+    the stored next state it learns to reach follows from the stored state. In a self-fed rollout it starts from the
+    window's stored first state, then from the model's own predictions.
+    """
+    if not getattr(loss, "physics_enabled", False):
+        return None
+    following = rollout.physical_prediction if not teacher_forced else batch.next_state
+    return transient_loss.TransientPhysicsInputs(
+        current=torch.cat((batch.state.unsqueeze(1), following[:, :-1]), dim=1),
+        prediction=rollout.physical_prediction,
+        static=batch.static,
+        scalars=batch.scalars,
+        boundary=batch.boundary,
+        dt_hours=batch.dt,
+        start_hours=batch.t_n,
+        stored_current=teacher_forced,
+    )
 
 
 def _slice_window(batch: TransientBatch, *, start: int, length: int) -> TransientBatch:
@@ -483,6 +596,7 @@ def _slice_window(batch: TransientBatch, *, start: int, length: int) -> Transien
         dt=batch.dt[:, start:stop],
         step_input=sequence_input[:, 0],
         sequence_input=sequence_input,
+        start_states=None if batch.start_states is None else batch.start_states[:, start:stop],
     )
 
 
@@ -513,7 +627,7 @@ def _self_fed_from_snapshots(
     rows: Sequence[int],
 ) -> TransientRollout:
     """
-    Roll every sample of ``batch`` out from the RNO state captured at its own origin.
+    Roll every sample of ``batch`` out from the hidden state captured at its own origin.
 
     ``batch`` holds the microbatch samples ``rows``, whose snapshots and ``origins``
     cover the whole microbatch. Samples whose origin is still the trajectory start
@@ -572,7 +686,7 @@ def _select_window(batch: TransientBatch, *, tensorizer: TransientTensorizer, ho
     dt = batch.dt.gather(1, indices)
     inputs = torch.stack(
         [
-            tensorizer.assemble_step(current_states[:, index], batch.static, boundary[:, index], batch.scalars, t_n[:, index])
+            tensorizer.assemble_step(current_states[:, index], batch.static, boundary[:, index], batch.scalars, t_n[:, index], dt[:, index])
             for index in range(horizon)
         ],
         dim=1,
@@ -599,15 +713,22 @@ def build_transient_training_adapter(
     curriculum_seed: int | None,
     teacher_handoff: TeacherHandoffIdentity | None = None,
     matched_receipt_sha256: str | None = None,
+    start_noise: StartStateNoise | None = None,
 ) -> TransientTrainingAdapter:
-    """Build one fresh task adapter from resolved transient runtime semantics; only Stage B takes a curriculum and its seed."""
+    """
+    Build one fresh task adapter from resolved transient runtime semantics.
+
+    Only Stage B takes a curriculum and its seed, and exactly an A0 with a positive ``training.start_state_noise``
+    takes ``start_noise``.
+    """
     training = config.get("training")
     temporal = config.get("temporal")
-    profile = config.get("input_profile")
-    if not isinstance(training, Mapping) or not isinstance(temporal, Mapping) or not isinstance(profile, str):
+    if not isinstance(training, Mapping) or not isinstance(temporal, Mapping):
         msg = "Resolved transient adapter config lacks persisted training or tensorizer semantics."
         raise TypeError(msg)
-    tensorizer_spec = TransientTensorizerSpec.from_mapping({"input_profile": profile, "temporal_conditioning": temporal.get("temporal_conditioning")})
+    tensorizer_spec = TransientTensorizerSpec.from_mapping(
+        {"model_inputs": config.get("model_inputs"), "temporal_conditioning": temporal.get("temporal_conditioning")}
+    )
     stage: TrainingStage = "stage_a_teacher_forcing" if training.get("stage") == "a" else "stage_b_self_fed"
     arm_map: dict[str, ComparisonArm] = {"a0": "A0", "a1": "A1", "b": "B"}
     try:
@@ -622,18 +743,23 @@ def build_transient_training_adapter(
             msg = "Transient curriculum must be a mapping."
             raise TypeError(msg)
         curriculum = RolloutCurriculum(
-            lengths=tuple(curriculum_data["lengths"]),
+            lengths_h=tuple(curriculum_data["lengths_h"]),
             milestone_fractions=tuple(curriculum_data["milestone_fractions"]),
         )
     sampling = temporal.get("sampling")
-    if not isinstance(sampling, Mapping):
-        msg = "Resolved transient adapter config lacks its temporal sampling."
+    data = config.get("data")
+    if not isinstance(sampling, Mapping) or not isinstance(data, Mapping) or not isinstance(data.get("time_steps_h"), Sequence):
+        msg = "Resolved transient adapter config lacks its temporal sampling or data.time_steps_h."
         raise TypeError(msg)
-    trajectory_window = int(sampling["rollout_length"]) if sampling.get("mode") == "trajectory" else None
+    sampling_spec = datasets.contracts.transient.TransientSamplingSpec.from_mapping(sampling)
+    trajectory_window_h = sampling_spec.rollout_length_h if sampling_spec.mode == "trajectory" else None
     # The controller binds the stage's one training identity, the digest of resume and admission: its budget belongs to it
     # like every other scientific setting (a run is never extended), while execution settings such as the memory batch,
     # loader workers or the device stay outside it, so a resume may change them.
     config_digest = training_checkpoint.config_digest(config)
+    if (training.get("start_state_noise", 0.0) > 0.0) != (start_noise is not None):
+        msg = "Exactly a stage with a positive training.start_state_noise is built with its fitted noise."
+        raise ValueError(msg)
     if (arm == "A1") != (matched_receipt_sha256 is not None):
         msg = "Exactly A1 is built with an admitted exact B time receipt."
         raise ValueError(msg)
@@ -650,6 +776,8 @@ def build_transient_training_adapter(
         controller=controller,
         curriculum=curriculum,
         curriculum_seed=curriculum_seed,
-        trajectory_window=trajectory_window,
+        time_steps_h=tuple(data["time_steps_h"]),
+        trajectory_window_h=trajectory_window_h,
     )
-    return TransientTrainingAdapter(tensorizer=TransientTensorizer(tensorizer_spec, scaling.to(device)), spec=spec)
+    tensorizer = TransientTensorizer(tensorizer_spec, scaling.to(device), nonnegative_water=bool(config["model"]["nonnegative_water"]))
+    return TransientTrainingAdapter(tensorizer=tensorizer, spec=spec, start_noise=start_noise)

@@ -5,11 +5,15 @@ Responsibilities:
   - Check that the folder renamed into place is already complete and that a published Dataset opens at once
   - Check that training refuses a Dataset without Train cases, and that a Source HDF5 changed after admission, a
     manifest with corrupted identity or changed payload bytes is refused, with one exception type and message for both views
+  - Check the count fields each view's manifest states, and that an exact transient rebuild from the admitted Sources
+    writes the same case index and shard bytes
+  - Check that reuse of a transient Dataset admits its published shards in full and refuses a damaged one without rebuilding
   - Check that both training runtimes replay a saved split only under the same partition and manifest digest, and reuse
     the Train-only scaling cache only under its exact identity and recorded model digest, refusing a misplaced entry
 
 Design principles:
   - Fake-solver Sources exercise the real admission, staging and publication chain of each view
+  - Each Source is solved once per session; every test publishes into and tampers with its own storage copy
   - Shared contracts are parametrized over the registered task instead of tested once per implementation
 
 This module does NOT:
@@ -23,11 +27,12 @@ import copy
 import json
 import stat
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 import torch
-from support.generation_fixtures import successful_source_case
+from support.generation_fixtures import FakeSource, copy_fake_source
+from support.scaling import tensorizer_spec
 
 from src import common, domain, generation
 from src.datasets.contracts.dataset_contracts_transient import TransientSamplingSpec
@@ -36,16 +41,13 @@ from src.datasets.packages import dataset_packages_manifest as manifests
 from src.datasets.packages import dataset_packages_planning as planning
 from src.datasets.packages import dataset_packages_reproduction as reproduction
 from src.datasets.packages import dataset_packages_selection as selection
+from src.datasets.packages import dataset_packages_trajectory as trajectory
+from src.datasets.packages import dataset_packages_transient_shards as shards
 from src.datasets.preprocessing import dataset_preprocessing_splits as splits
 from src.datasets.runtime import dataset_runtime_factory as factory
 from src.datasets.runtime import dataset_runtime_training as steady_training
 from src.datasets.runtime import dataset_runtime_transient as transient_runtime
 from src.datasets.runtime import dataset_runtime_transient_training as transient_training
-from src.learning.learning_temporal import TemporalConditioningSpec
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("_dataset_producer_evidence")]
 
@@ -61,53 +63,24 @@ _SELECTOR_KEYS = (
 _MODEL_SHA256 = "a" * 64
 
 
-def _steady_source(request: pytest.FixtureRequest, root: Path) -> tuple[Path, list[dict[str, str]]]:
-    """Run and catalog one complete fake-solver steady Source of one Train, one validation and one test lentil case."""
-    make_config: Callable[..., tuple[Path, Path]] = request.getfixturevalue("generation_config_factory")
-    config_path, _ = make_config(
-        simulation_profile="steady_flow", executable=request.getfixturevalue("fake_comsol"), designs={"train": 1, "validation": 1, "test": 1}
-    )
-    campaign = generation.cases.config.load_campaign_config(config_path)
-    storage = root / "scientific-storage"
-    generation.lifecycle.create_campaign(campaign, storage_root=storage)
-    input_sources: dict[str, dict[str, Any]] = {}
-    for batch in campaign.batches:
-        inputs = generation.cases.input_generation.generate_input_cases(batch, len(batch.case_indices), storage_root=storage)
-        for case_index in batch.case_indices:
-            successful_source_case(campaign.source_name, batch, case_index, storage, root / "work")
-        input_sources[batch.batch_name] = {
-            "input_generation_id": inputs.input_generation_id,
-            "source_git_commit": "a" * 40,
-            "case_indices": list(batch.case_indices),
-        }
-    run_id = generation.campaign.campaign_run_id(campaign, git_commit="a" * 40)
-    run_dir = generation.publication.campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    run_manifest = generation.campaign._new_campaign_manifest(
-        campaign,
-        run_id=run_id,
-        requested_commit="a" * 40,
-        run_directory=run_dir,
-        scheduler_log_directory=root / "logs",
-        storage_root=storage,
-        input_sources=input_sources,
-    )
-    common.serialization.atomic_write_json(
-        generation.publication.campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), run_manifest
-    )
-    rows = generation.publication.catalog.list_campaign_cases("steady_flow", campaign.source_name, storage_root=storage)
-    return storage, [{key: row[key] for key in _SELECTOR_KEYS} for row in rows]
+def _steady_source(template: FakeSource, root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[dict[str, str]]]:
+    """Copy the session-built fake-solver steady Source and select its first Train, its validation and its test case."""
+    copied = copy_fake_source(template, root)
+    monkeypatch.setenv("PROJECT_ROOT", str(copied.project))
+    rows = generation.publication.catalog.list_campaign_cases("steady_flow", copied.source_name, storage_root=copied.storage)
+    chosen = [next(row for row in rows if row["sampling_regime"] == regime) for regime in ("train", "validation", "test")]
+    return copied.storage, [{key: row[key] for key in _SELECTOR_KEYS} for row in chosen]
 
 
 @pytest.fixture(params=["steady_flow", "transient_drying"])
-def source(request: pytest.FixtureRequest, tmp_path: Path) -> dict[str, Any]:
-    """Return the storage root and one successful Train, validation and test Source case of one registered task."""
+def source(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Return a private storage root and one successful Train, validation and test Source case of one registered task."""
     if request.param == "transient_drying":
         package = request.getfixturevalue("transient_package")
         # The package's Source holds Train, Train, validation, test, test.
         selectors = [package["source_selectors"][index] for index in (0, 2, 3)]
         return {"task": request.param, "storage": package["root"], "selectors": selectors}
-    storage, selectors = _steady_source(request, tmp_path)
+    storage, selectors = _steady_source(request.getfixturevalue("steady_source_template"), tmp_path, monkeypatch)
     return {"task": request.param, "storage": storage, "selectors": selectors}
 
 
@@ -150,13 +123,12 @@ def _open_training(
         train_dataset_id=dataset_id,
         material_ood_dataset_ids=(),
         train_subset=None,
-        tensorizer=TransientTensorizerSpec(
-            input_profile="canonical_physics_complete", temporal_conditioning=TemporalConditioningSpec("normalized_current_time")
-        ),
+        tensorizer=tensorizer_spec("normalized_current_time"),
         train_sampling=TransientSamplingSpec(mode="one_step_transition"),
         loader_settings=factory.LoaderSettings(),
         model_sha256=model_sha256,
         storage_root=str(source["storage"]),
+        time_steps_h=(1.0,),
         saved_split=saved_split,
         units_per_update=1,
         memory_batch=1,
@@ -201,6 +173,7 @@ def test_published_dataset_opens_without_a_second_step(source: dict[str, Any]) -
         dataset_view=source["task"],
         transient_sampling=TransientSamplingSpec(mode="one_step_transition") if transient else None,
         storage_root=source["storage"],
+        time_steps_h=(1.0,) if transient else None,
     )
     dataset = factory.create_dataset(request)
     try:
@@ -287,6 +260,51 @@ def test_manifest_refuses_changed_payload_bytes(source: dict[str, Any]) -> None:
         handle.write(b"\n")
     with pytest.raises(ValueError, match="payload bytes disagree"):
         manifests.load_package_manifest(source["task"], published["dataset_id"], storage_root=source["storage"])
+
+
+def test_manifest_states_the_counts_of_its_view(source: dict[str, Any]) -> None:
+    """A steady manifest counts samples and no transitions; a transient one counts cases and stored regular states like its index."""
+    published = _publish(source)
+    manifest = manifests.load_package_manifest(source["task"], published["dataset_id"], storage_root=source["storage"])
+    counts = {key: manifest[key] for key in manifests.MANIFEST_COUNT_KEYS[source["task"]]}
+    assert {key: published[key] for key in counts} == counts
+    if source["task"] == "steady_flow":
+        assert counts == {"sample_count": 3, "transition_count": 0}
+        return
+    index = trajectory.load_transient_case_index(Path(published["payload_path"]))
+    # Three fake-solver cases, each with regular states at 0, 1 and 2 h before its exact stop.
+    assert counts == {"case_count": 3, "regular_state_count": 9} == {key: index[key] for key in counts}
+
+
+def test_transient_rebuild_reproduces_the_case_index_and_shards(transient_package: dict[str, Any], tmp_path: Path) -> None:
+    """An exact rebuild from the admitted Sources, without COMSOL, writes the same case index and the same shard bytes."""
+    root, dataset_id = transient_package["root"], transient_package["train_dataset"]
+    folder = common.paths.resolve_dataset_dir("transient_drying", dataset_id, dataset_root=common.paths.get_datasets_root(storage_root=root))
+    receipt = shards.load_transient_shard_receipt(dataset_id, storage_root=root)
+    output = tmp_path / "rebuild"
+    reproduction.rebuild_dataset(folder / common.paths.DATASET_MANIFEST_FILENAME, storage_root=root, output_directory=output)
+    assert (output / "dataset.json").read_bytes() == (folder / "dataset.json").read_bytes()
+    rebuilt = json.loads((output / "transient_pt_shards" / "receipt.json").read_text(encoding="utf-8"))
+    assert [record["sha256"] for record in rebuilt["shards"]] == [record["sha256"] for record in receipt["shards"]]
+
+
+def test_transient_reuse_admits_the_published_shards_in_full(transient_package: dict[str, Any]) -> None:
+    """An intact transient Dataset is reused; after a shard is truncated, reuse is refused and nothing is rebuilt."""
+    source = {
+        "task": "transient_drying",
+        "storage": transient_package["root"],
+        "selectors": [transient_package["source_selectors"][index] for index in (0, 2, 3)],
+    }
+    published = _publish(source)
+    assert _publish(source)["status"] == "reused"
+    shard = Path(published["manifest_path"]).parent / shards.TRANSIENT_PT_SHARD_DIRECTORY / "shard_00000.pt"
+    shard.chmod(shard.stat().st_mode | stat.S_IWUSR)
+    truncated_size = shard.stat().st_size // 2
+    with shard.open("r+b") as handle:
+        handle.truncate(truncated_size)
+    with pytest.raises(RuntimeError, match="fails full PT shard admission"):
+        _publish(source)
+    assert shard.stat().st_size == truncated_size
 
 
 def test_saved_split_is_admitted_and_refused_on_a_changed_partition_digest(source: dict[str, Any]) -> None:

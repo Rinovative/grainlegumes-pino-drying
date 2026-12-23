@@ -6,7 +6,8 @@ Responsibilities:
   - Plot state trajectories in the documented drying windows of the ui time module (one below 72 h, else the first 24 h, the
     middle in days and the last 24 h), the aggregate state rows alternatively over the drying phase of
     ``analysis_ui_time.phase_cohort``, its cohort labels in the note; authored schedules keep their start-up and
-    exact-support clock up to each exact stop, in the trajectory view and in the band over the snapshots
+    exact-support clock up to each exact stop, in the trajectory view and in the band over the snapshots; the range of a
+    trajectory is two thin edge lines in its dataset's color and line style, never a fill, so overlapping ranges stay apart
   - Count the cases each dataset draws, and the eligible ones a bound leaves out, for the titles and notes of the EDA summaries
   - Consolidate target outcomes, terminal timing, final moisture, and exact evidence
 
@@ -26,12 +27,14 @@ This module does NOT:
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Final
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.colors import to_hex, to_rgb
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
@@ -54,6 +57,8 @@ if TYPE_CHECKING:
 
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
+
+    from src.analysis.eda import eda_tables as tables
 
 _LINE_ROW_HEIGHT_INCHES: Final = 1.65 * 4.0 / 3.0
 _PRESSURE_SCHEDULE_GROUP_SPACING: Final = 0.24 * 1.25
@@ -80,6 +85,13 @@ _NOTE_LINE_INCHES: Final = 0.2  # the rise of a column header over its note line
 _VELOCITY_COMPONENTS: Final = next(group.fields for group in domain.tasks.registry.get_task("steady_flow").output_groups if group.id == "velocity")
 _VELOCITY_COLORMAP: Final = "turbo"  # docs/06: u and v of the steady plots use turbo
 _ROUNDOFF_RELATIVE: Final = 1e-9  # a velocity cell this small against the field's peak is round-off (v holds -1e-13 on the inlet row)
+_PACKAGE_SHADES: Final = 3  # packages of one color and role, or of a color's pooled block, told apart by shade: CIELAB 15 apart, 20 from black
+_PACKAGE_SHADE_LIMIT: Final = 0.6  # share of the way to black (white) of the farthest shade
+_PACKAGE_LINESTYLE: Final[visual_semantics.LineStyle] = "-."  # no Dataset role's line style: the packages of a color past its roles' shades
+_PACKAGE_HATCH: Final = "xx"  # no role's hatch: the bar analogue of _PACKAGE_LINESTYLE
+_DARK_COLOR_LEVEL: Final = 0.25  # mean channel level under which a color steps lighter, not darker
+_BAND_EDGE_ALPHA: Final = 0.6  # a range's edge lines are thinner and paler than the center line, as the spectral bands' outlines
+_BAND_EDGE_LINEWIDTH: Final = 0.6
 
 # One window of a plotted row: coordinates, centre, range (lower, upper) or none, and the contributing cases of an aggregate.
 type _Series = tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]
@@ -92,8 +104,13 @@ def batch_styles(materials: Mapping[str, str | None], roles: Mapping[str, str | 
     ``materials`` maps every dataset label to its one registered material or ``None``. A dataset with a registered material always
     owns that material's color; every other dataset takes, by its label's sorted rank, a color of ``_ORDER_COLORS``, which no
     material uses. Line style and hatch are those of the dataset's evaluation role in ``roles`` (``analysis_visual_semantics``); a
-    dataset without a role is solid and unhatched, whatever its label. Viewers resolve this once over every loaded dataset, so a
-    style never follows a selection.
+    dataset without a role is solid and unhatched, whatever its label. Datasets that would share color and line style (packages of
+    one material and role) are told apart by sorted label: the first ``_PACKAGE_SHADES`` take shades of the color spread over their
+    count (the first keeps it); the further ones of every role of that color, at most ``_PACKAGE_SHADES``, take
+    ``_PACKAGE_LINESTYLE`` and ``_PACKAGE_HATCH``, which no Dataset role uses, shaded alike, so every package keeps a style of its own. A
+    color thus holds at most 3 packages per role plus 3 pooled; more raise a ``ValueError`` naming the color's count and the
+    limit, since their styles would read alike. Viewers resolve this once over every loaded dataset of a task, so a style never
+    follows a selection and a package of the other task never shades a lone one.
     """
     materials = {label: material if material in visual_semantics.MATERIAL_COLORS else None for label, material in materials.items()}
     unmatched = sorted(label for label, material in materials.items() if material is None)
@@ -103,26 +120,52 @@ def batch_styles(materials: Mapping[str, str | None], roles: Mapping[str, str | 
         color = _ORDER_COLORS[unmatched.index(label) % len(_ORDER_COLORS)] if material is None else visual_semantics.material_color(material)
         linestyle: visual_semantics.LineStyle = "-" if role is None else visual_semantics.ROLE_LINESTYLES[role]
         styles[label] = visual_semantics.SeriesStyle(color, linestyle, None, "" if role is None else visual_semantics.ROLE_HATCHES[role])
+    twins: dict[tuple[str, str], list[str]] = {}
+    for label in sorted(styles):
+        twins.setdefault((styles[label].color, styles[label].linestyle), []).append(label)
+    further: dict[str, list[str]] = {}  # per color, the packages past the shades of their role, of any role
+    for (color, _linestyle), labels in twins.items():
+        further.setdefault(color, []).extend(labels[_PACKAGE_SHADES:])
+        for position, label in enumerate(labels[1:_PACKAGE_SHADES], start=1):
+            styles[label] = replace(styles[label], color=_shade(color, position, min(len(labels), _PACKAGE_SHADES)))
+    for color, labels in further.items():
+        if len(labels) > _PACKAGE_SHADES:  # more pooled shades would sit under CIELAB 15 apart
+            count = sum(len(group) for (shared, _linestyle), group in twins.items() if shared == color)
+            message = f"Color {color} has {count} Datasets, more than distinct styles hold: {_PACKAGE_SHADES} per role plus {_PACKAGE_SHADES} pooled."
+            raise ValueError(message)
+        for position, label in enumerate(sorted(labels)):
+            styles[label] = replace(styles[label], color=_shade(color, position, len(labels)), linestyle=_PACKAGE_LINESTYLE, hatch=_PACKAGE_HATCH)
     return styles
 
 
-def case_count_text(datasets: Mapping[str, pd.DataFrame], max_cases: int | None, *, plotted: Mapping[str, str]) -> tuple[str, str]:
+def _shade(color: str, position: int, count: int) -> str:
+    """Return shade ``position`` of ``count`` of ``color``, spread up to ``_PACKAGE_SHADE_LIMIT`` toward black (white for a near-black color)."""
+    if not position:
+        return color
+    red, green, blue = to_rgb(color)
+    target = 1.0 if (red + green + blue) / 3.0 < _DARK_COLOR_LEVEL else 0.0
+    share = _PACKAGE_SHADE_LIMIT * position / (count - 1)
+    return to_hex((red + (target - red) * share, green + (target - green) * share, blue + (target - blue) * share))
+
+
+def case_count_text(datasets: Mapping[str, tables.EDATable], max_cases: int | None, *, plotted: Mapping[str, str]) -> tuple[str, str]:
     """
     Return a title's count of the cases each dataset draws (its first ``max_cases``, all without a bound) and a note of those left out.
 
     ``datasets`` are only those that contribute to the view; ``plotted`` maps each to the label the figure writes. The count
     reads «N cases» for one dataset, «N cases per Dataset» when every dataset draws N, else «label: N cases» for each. The note
-    names, for every dataset the bound leaves cases of, the drawn of its eligible cases (the frame's ``available_case_count``,
-    known before the load: the package or material membership, the successful cases of a source batch); else it is empty.
+    names, for every dataset the bound leaves cases of, the drawn of its eligible cases (the metadata's ``available_case_count``,
+    known before the load: the package or material membership, the successful cases of a source batch); else it is empty. The
+    drawn count is that of the table's rows, so a subset of rows keeps the admission accounting of the table it was drawn from.
     """
-    drawn = {label: len(frame) if max_cases is None else min(max_cases, len(frame)) for label, frame in datasets.items()}
+    drawn = {label: len(frame.rows) if max_cases is None else min(max_cases, len(frame.rows)) for label, frame in datasets.items()}
     counts = set(drawn.values())
     if len(counts) > 1:
         count = ", ".join(f"{plotted[label]}: {number} cases" for label, number in drawn.items())
     else:
         count = f"{next(iter(counts), 0)} cases{' per Dataset' if len(drawn) > 1 else ''}"
-    eligible = {label: frame.attrs.get("available_case_count") for label, frame in datasets.items()}
-    bounded = [f"{plotted[label]}: {drawn[label]} of {total}" for label, total in eligible.items() if isinstance(total, int) and total > drawn[label]]
+    eligible = {label: frame.metadata.available_case_count for label, frame in datasets.items()}
+    bounded = [f"{plotted[label]}: {drawn[label]} of {total}" for label, total in eligible.items() if total is not None and total > drawn[label]]
     return count, f"First cases drawn of the eligible ones — {'; '.join(bounded)}." if bounded else ""
 
 
@@ -157,7 +200,7 @@ def _schedule_fields() -> tuple[generation.contracts.FieldContract, ...]:
 
 
 def _case_time_resolutions(
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     master_time_hours: float,
 ) -> dict[str, time_axis.ResolvedPhysicalTime]:
@@ -176,7 +219,7 @@ def _draw_exact_schedule_split_axes(
     main_axes: Sequence[Axes],
     startup_axes: Sequence[Axes],
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     colors: Mapping[str, str],
     linestyles: Mapping[str, str],
@@ -263,7 +306,7 @@ def _section_three_dataset_header(label: str) -> str:
 def _display_case_time(
     resolved: time_axis.ResolvedPhysicalTime | None,
 ) -> str:
-    """Return current-time text with full-hour formatting for final holds."""
+    """Return current-time text, a final hold at its terminal time in fractional hours."""
     if resolved is None:
         return ""
     if resolved.final_hold:
@@ -277,7 +320,7 @@ def _display_case_time(
 def _draw_inlet_pressure_axis(
     axis: Axes,
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     colors: Mapping[str, str],
     linestyles: Mapping[str, str],
@@ -310,7 +353,7 @@ def _without_roundoff(values: np.ndarray) -> np.ndarray:
 
 def _spatial_map_figure(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     requested_fields: Sequence[str] | None,
     field_view: capabilities.FieldView,
@@ -512,7 +555,7 @@ def _single_case_details(
 def _draw_line_band(
     figure: Figure,
     geometry: layout.MapGeometry,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     schedule_fields: Sequence[generation.contracts.FieldContract],
     master_time: float | None,
@@ -581,25 +624,26 @@ def _draw_line_band(
     )
 
 
-def _has_complete_schedules(datasets: Mapping[str, pd.DataFrame]) -> bool:
+def _has_complete_schedules(datasets: Mapping[str, tables.EDATable]) -> bool:
     """Keep runtime interval conditioning distinct from a complete source schedule."""
-    return all(frame.attrs.get("complete_schedule_available", True) for frame in datasets.values())
+    return all(frame.metadata.complete_schedule_available is not False for frame in datasets.values())
 
 
 def spatial_field_scale(
     field: str, unit: str, representation: str, *values: np.ndarray, velocity_state: bool = False
 ) -> field_maps.FieldMapDefinition:
     """
-    Build one data-derived scale (round bands; geometric for permeability) from full arrays; masked unphysical water cells stay off it.
+    Build one data-derived scale (round bands; geometric for permeability) from full arrays; masked and negative moisture cells stay off it.
 
     Only a quantity signed by meaning (``Kxy``, a ``delta_`` field, a centred visual semantic) is diverging about 0; any other
     one, also with negative values (log10 permeability, a pressure undershoot), is sequential over its own range. With
     ``velocity_state`` (a retained map), a velocity component of one sign is a sequential state on the velocity colormap of
-    the steady plots; one of both signs keeps the diverging scale that shows its direction.
+    the steady plots; one of both signs keeps the diverging scale that shows its direction. Moisture without one valid cell
+    takes the fixed range of ``moisture_display.scale_support``.
     """
     combined = np.concatenate(tuple(np.ravel(value) for value in values))
     if moisture_display.is_moisture_field(field):
-        combined = combined[np.isfinite(combined)]
+        combined = moisture_display.scale_support(field, combined)
     semantic = field_maps.FieldMapSemantic.LINEAR_SEQUENTIAL if np.any(combined < 0.0) else field_maps.FieldMapSemantic.LINEAR_POSITIVE
     colormap = None
     if field in {"Kxx", "Kyy", "K_min", "K_max"} and unit == "m^2":
@@ -613,7 +657,7 @@ def spatial_field_scale(
 
 def plot_spatial_field_comparison(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     fields: Sequence[str] | None = None,
     lock_scale: bool = False,
@@ -639,7 +683,7 @@ def plot_spatial_field_comparison(
 
 def plot_state_snapshot_comparison(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     physical_time_hours: float,
     styles: Mapping[str, visual_semantics.SeriesStyle],
@@ -785,14 +829,25 @@ def _draw_range(
     axis: Axes, times: np.ndarray, lower: np.ndarray, upper: np.ndarray, supported: np.ndarray, style: visual_semantics.SeriesStyle
 ) -> None:
     """
-    Draw one window's range at its ``supported`` times: shaded between adjacent supported times, else a vertical interval.
+    Draw one window's range at its ``supported`` times: edge lines between adjacent supported times, else a vertical interval.
 
-    A band of zero width shows nothing, so a supported time without a supported neighbour (a window's only time among them)
-    shows its range as an unclipped interval in the series' color and line style.
+    The edges are thin lines in the series' color and line style without a fill, so the ranges of datasets that overlap stay
+    apart, each in its own color. A band of zero width shows nothing, so a supported time without a supported neighbour (a
+    window's only time among them) shows its range as an unclipped interval in the same color and line style. A time without
+    finite bounds (a fully masked state) is unsupported, so its neighbours never become edge points that draw nothing.
     """
+    supported = supported & np.isfinite(lower) & np.isfinite(upper)
     joined = supported & (np.r_[False, supported[:-1]] | np.r_[supported[1:], False])
     if joined.any():
-        axis.fill_between(times, lower, upper, color=style.color, alpha=0.18, where=joined)
+        for edge in (lower, upper):  # NaN breaks the line at an unsupported time
+            axis.plot(
+                times,
+                np.where(joined, edge, np.nan),
+                color=style.color,
+                linestyle=style.linestyle,
+                alpha=_BAND_EDGE_ALPHA,
+                linewidth=_BAND_EDGE_LINEWIDTH,
+            )
     if (isolated := supported & ~joined).any():
         axis.vlines(
             times[isolated], lower[isolated], upper[isolated], colors=style.color, linestyles=style.linestyle, alpha=0.4, linewidth=2.0, clip_on=False
@@ -858,7 +913,7 @@ def _style_window_block(
 
 def _trajectory_figure(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     channels: Sequence[str] | None,
     case_ids: Mapping[str, str] | None,
     max_cases: int | None,
@@ -886,7 +941,9 @@ def _trajectory_figure(
     plotted = capabilities.plotted_labels(datasets)
     schedules = {field.name: field for field in _schedule_fields()} if _has_complete_schedules(datasets) else {}
     aggregate = case_ids is None
-    cases = {label: (case_ids[label],) if case_ids is not None else tuple(map(str, frame.index[:max_cases])) for label, frame in datasets.items()}
+    cases = {
+        label: (case_ids[label],) if case_ids is not None else tuple(map(str, frame.rows.index[:max_cases])) for label, frame in datasets.items()
+    }
     rows = {label: [capabilities.case_row(datasets[label], case) for case in ids] for label, ids in cases.items()}
     completion: dict[str, list[time_axis.Completion]] = {
         label: [transient.case_completion(row) for row in case_rows] for label, case_rows in rows.items()
@@ -936,7 +993,7 @@ def _trajectory_figure(
     for axis, text in row_labels:  # the y label of the first column: the layout puts it left of that column's tick labels
         axis.set_ylabel(figure_layout.bold_label(text), fontsize=figure_layout.PANEL_TITLE_PT, fontweight="bold")
         axis.yaxis.label.set_gid("channel-row-label")
-    handles: list[Line2D | Patch] = [
+    handles: list[Line2D] = [
         Line2D(
             [],
             [],
@@ -951,7 +1008,10 @@ def _trajectory_figure(
     dataset_handles = list(handles)  # the Dataset group owns these entries by identity
     centre, spread = ("Median over cases", "q10-q90 over cases") if aggregate else ("State: spatial mean", "State: spatial min-max")
     counts = ", ".join(dict.fromkeys("n(τ)" if windows[0].unit == "1" else "n(t)" for _names, windows in blocks)) if aggregate else ""
-    handles += [Line2D([], [], color="black", label=centre), Patch(facecolor="black", alpha=0.18, label=spread)]
+    handles += [
+        Line2D([], [], color="black", label=centre),
+        Line2D([], [], color="black", alpha=_BAND_EDGE_ALPHA, linewidth=_BAND_EDGE_LINEWIDTH, label=spread),
+    ]
     handles += _temporal_support_legend(counts=counts, schedules=bool(schedules))
     scope = ("single exact cases" if case_number is None else f"Case {case_number}") if case_ids is not None else "available exact-time support"
     scope = "states over drying phase, reached cases only" if phase else scope
@@ -964,7 +1024,7 @@ def _trajectory_figure(
             if schedules
             else f"Reference physical trajectories — {scope}; full authored schedules unavailable"
         ),
-        note=time_axis.phase_note(notes),
+        note=time_axis.phase_note({**notes, "": f"{spread}: thin edge lines in each Dataset's colour and line style, without fill"}),
     )
     figure_layout.add_legend(figure, panels, handles, [str(handle.get_label()) for handle in handles], groups={"Dataset": dataset_handles})
     return figure
@@ -982,7 +1042,7 @@ def _temporal_support_legend(*, counts: str, schedules: bool) -> list[Line2D]:
 
 def plot_state_trajectory_comparison(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     case_ids: Mapping[str, str],
     styles: Mapping[str, visual_semantics.SeriesStyle],
     channels: Sequence[str] | None = None,
@@ -1004,7 +1064,7 @@ def plot_state_trajectory_comparison(
 
 def plot_state_trajectory_summary(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     max_cases: int,
     styles: Mapping[str, visual_semantics.SeriesStyle],
     channels: Sequence[str] | None = None,
@@ -1038,7 +1098,7 @@ def _completion_time_headroom(maximum_hours: float) -> float:
 
 def plot_completion_target_analysis(
     *,
-    datasets: Mapping[str, pd.DataFrame],
+    datasets: Mapping[str, tables.EDATable],
     styles: Mapping[str, visual_semantics.SeriesStyle],
 ) -> Figure:
     """Plot distinct outcome-share, timing, and final-state questions in the dataset ``styles`` of the viewer."""

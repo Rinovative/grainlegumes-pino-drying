@@ -292,14 +292,14 @@ def _case_input_identity(batch: Any, case_index: int) -> str:
 
 
 def _load_top_level(path: Path) -> tuple[Mapping[str, Any], str]:
-    """Read one YAML object while preserving an exact-byte configuration identity."""
+    """Read one YAML object, refusing a repeated mapping key, while preserving an exact-byte configuration identity."""
     try:
         data = path.read_bytes()
     except OSError as error:
         message = f"Generation run configuration is unreadable: {path}"
         raise FileNotFoundError(message) from error
     try:
-        raw = yaml.safe_load(data)
+        raw = config_service.load_unique_key_yaml(data, path=path)
     except yaml.YAMLError as error:
         message = f"Generation run configuration is not valid YAML: {path}"
         raise ValueError(message) from error

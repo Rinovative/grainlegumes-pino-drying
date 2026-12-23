@@ -4,7 +4,7 @@ Responsibilities:
   - Describe one admitted batch through its authoritative simulation profile
   - Describe one published package, or the cases of one of its materials, through its manifest, with the evaluation role
     its fixed partition gives the selected cases, labelled «material, role» like the evaluation inventory
-  - Materialize and cache validated dataframes only when compatible views need them
+  - Materialize and cache validated EDA tables (rows beside their metadata record) only when compatible views need them
   - Retain one session-scoped dataset set and exact shared case selection
   - Resolve profile-derived scientific capabilities without user task selection
 
@@ -24,17 +24,18 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-import pandas as pd
-
 from src import datasets, generation
 from src.analysis.presentation import analysis_dataset_selection as dataset_selection
 from src.analysis.presentation import analysis_display_labels as display_labels
+from src.analysis.presentation import analysis_presentation_tables as presentation_tables
 
 from . import eda_dataframe as dataframe
 from . import eda_sources as sources
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
+
+    from . import eda_tables as tables
 
 GeneratedOutputViewKey: TypeAlias = str  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
 GeneratedOutputCapability: TypeAlias = str  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
@@ -80,9 +81,9 @@ class GeneratedOutputEDAView:
         label: str,
         batch: sources.GeneratedOutputEDABatch,
         case_limit: int | None,
-        loader: Callable[[], pd.DataFrame],
+        loader: Callable[[], tables.EDATable],
     ) -> None:
-        """Retain lightweight identity, profile metadata, and one dataframe loader."""
+        """Retain lightweight identity, profile metadata, and one table loader."""
         if not isinstance(label, str) or not label.strip():
             message = "Generated-output view labels must be non-empty text."
             raise ValueError(message)
@@ -98,7 +99,7 @@ class GeneratedOutputEDAView:
         self._cases = tuple(selected)
         self._loader = loader
         self._capabilities = _profile_capabilities(batch.simulation_profile)
-        self._frame: pd.DataFrame | None = None
+        self._frame: tables.EDATable | None = None
 
     @property
     def key(self) -> GeneratedOutputViewKey:
@@ -177,18 +178,18 @@ class GeneratedOutputEDAView:
             raise ValueError(message)
         return matches[0]
 
-    def load(self) -> pd.DataFrame:
-        """Load, validate, and cache this profile-native dataframe once."""
+    def load(self) -> tables.EDATable:
+        """Load, validate, and cache this profile-native table once."""
         if self._frame is None:
             frame = self._loader()
-            if not isinstance(frame, pd.DataFrame) or frame.empty:
+            if not isinstance(frame, presentation_tables.AnalysisTable) or frame.rows.empty:
                 message = f"Generated-output loader returned no cases for {self.key!r}."
                 raise ValueError(message)
-            if frame.attrs.get("task_id") != self.simulation_profile:
+            if frame.metadata.task_id != self.simulation_profile:
                 message = f"Generated-output dataframe profile disagrees with {self.key!r}."
                 raise ValueError(message)
             expected = self.case_ids
-            observed = tuple(str(value) for value in frame.index)
+            observed = tuple(str(value) for value in frame.rows.index)
             if observed != expected:
                 message = f"Generated-output dataframe case membership disagrees with admitted view {self.key!r}."
                 raise ValueError(message)
@@ -209,7 +210,7 @@ class PublishedDatasetEDAView:
         *,
         manifest: dict[str, Any],
         case_limit: int | None,
-        loader: Callable[[], pd.DataFrame],
+        loader: Callable[[], tables.EDATable],
         material: str | None = None,
         label: str | None = None,
     ) -> None:
@@ -218,7 +219,7 @@ class PublishedDatasetEDAView:
         self._label = label
         self.manifest = manifest
         self._loader = loader
-        self._frame: pd.DataFrame | None = None
+        self._frame: tables.EDATable | None = None
         identities = manifest["source_case_identities"] if material is None else dataframe.material_case_identities(manifest, material)
         self._selected = tuple(identities if case_limit is None else identities[:case_limit])
         if not self._selected:
@@ -334,11 +335,11 @@ class PublishedDatasetEDAView:
             raise ValueError(message)
         return self._case_ids[case_number - 1]
 
-    def load(self) -> pd.DataFrame:
+    def load(self) -> tables.EDATable:
         """Cache one bounded physical package projection after exact admission."""
         if self._frame is None:
             frame = self._loader()
-            if frame.attrs.get("task_id") != self.task_id or tuple(map(str, frame.index)) != self.case_ids:
+            if frame.metadata.task_id != self.task_id or tuple(map(str, frame.rows.index)) != self.case_ids:
                 message = f"Published EDA frame disagrees with package membership: {self.key}."
                 raise ValueError(message)
             self._frame = frame
@@ -416,8 +417,8 @@ class GeneratedOutputEDACatalog:
         keys: Iterable[GeneratedOutputViewKey],
         *,
         required_capabilities: Iterable[GeneratedOutputCapability] = (),
-    ) -> dict[str, pd.DataFrame]:
-        """Load only selected compatible views and return label-keyed frames."""
+    ) -> dict[str, tables.EDATable]:
+        """Load only selected compatible views and return label-keyed tables."""
         selected = tuple(keys)
         if not selected:
             return {}

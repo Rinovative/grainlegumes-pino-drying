@@ -19,6 +19,7 @@ Responsibilities:
 
 Design principles:
   - Parser and dispatch code stays thin and import-light
+  - Options are never abbreviated: a retired option such as ``--rollout-length`` is refused, never read as its successor
   - Runtime overrides are forwarded without semantic reinterpretation
   - Training never evaluates a held-out role; ID test and OOD come only from the separate artifact command
   - Material lifecycle failures remain visible to shell and scheduler callers
@@ -42,7 +43,7 @@ from . import cli_device
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the training argument parser."""
-    parser = argparse.ArgumentParser(description="Train a neural operator model from config")
+    parser = argparse.ArgumentParser(description="Train a neural operator model from config", allow_abbrev=False)
     parser.add_argument(
         "config_path",
         nargs="?",
@@ -71,9 +72,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Replicate seed replacing run.seed; the run lands in its own seed-N leaf and derives its seed plan from N",
     )
     parser.add_argument(
-        "--rollout-length",
-        type=int,
-        help="Matched plan: Stage-B rollout window length and stride",
+        "--rollout-length-h",
+        type=float,
+        help="Matched plan: Stage-B rollout window length and stride in hours, a whole multiple of every model step",
     )
     parser.add_argument(
         "--lr-scale",
@@ -126,7 +127,7 @@ def _append_cli_overrides(command: list[str], args: argparse.Namespace) -> None:
         ("--epochs", args.epochs),
         ("--train-dataset", args.train_dataset),
         ("--seed", args.seed),
-        ("--rollout-length", args.rollout_length),
+        ("--rollout-length-h", args.rollout_length_h),
         ("--lr-scale", args.lr_scale),
         ("--revision", args.revision),
     ):
@@ -282,9 +283,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.seed is not None and args.seed < 0:
             msg = "--seed must be a non-negative integer."
             raise ValueError(msg)  # noqa: TRY301 -- thin CLI boundary translates argument-contract failures to process status
-        if args.rollout_length is not None and args.rollout_length < 1:
-            msg = "--rollout-length must be positive."
-            raise ValueError(msg)  # noqa: TRY301 -- thin CLI boundary translates argument-contract failures to process status
 
         outcome = experiments_run.run_experiment(
             args.config_path,
@@ -294,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             train_dataset=args.train_dataset,
             seed=args.seed,
-            rollout_length=args.rollout_length,
+            rollout_length_h=args.rollout_length_h,
             lr_scale=args.lr_scale,
             revision=args.revision,
         )

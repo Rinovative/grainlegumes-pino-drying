@@ -7,11 +7,15 @@ Responsibilities:
   - Stamp steady artifacts with the running analysis producer and refuse a complete target or stage of other analysis code
   - Reject partial or semantically mismatched caches without substitution
   - Rebuild only explicit exact targets and propagate every material failure
-  - Build exactly the held-out roles the explicit artifact call names, through one build flow shared by both tasks
+  - Build exactly the roles (held-out or validation) the explicit artifact call names, through one build flow shared by both tasks
   - Load valid artifacts read-only for notebook preparation, which never builds
   - Replace the named targets of one run by renames, all or none when a rename fails, and refuse a build beside the
     backup that a hard crash between renames left
   - Admit a ``--run-dir`` selection only as one exact completed run, never as a parent whose leaves would be discovered
+  - Reuse an unpublished stage only for exactly the airflow run it records (none for B only), and keep a request's
+    airflow run in the rebuild command a refusal prints
+  - Let one scoped build own its output from the first stage inspection through publication, refusing a concurrent
+    build and a complete stage of another evaluated step before touching the stage
 
 Design principles:
   - Saved split membership is always required
@@ -20,6 +24,8 @@ Design principles:
     the stage, every cache hit, and the published target
   - The required timing block is written into the stage before validation, so a timing failure publishes nothing
   - Rebuild publishes a validated replacement only for the requested target
+  - The held-out roles of a run share one analysis producer; validation, read alone, answers for its own freshness only, so
+    it is settled first, in a build of its own, and neither blocks nor joins the held-out release
 
 This module does NOT:
   - Parse CLI arguments or choose which runs a user intends to process
@@ -38,7 +44,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import numpy as np
@@ -54,6 +60,7 @@ from . import contracts, generation, timing, transient
 
 if TYPE_CHECKING:
     from src.analysis.evaluation.evaluation_artifact_loader import LoadedRunArtifacts
+    from src.analysis.evaluation.evaluation_tables import SteadyTable, TransientTable
     from src.learning.learning_device import DeviceResolution
 
 ArtifactSplit = artifact_plan.ArtifactSplit
@@ -215,7 +222,7 @@ def iter_run_dirs(root: Path, *, run_names: Iterable[str] | None = None) -> Iter
     trial leaf is refused.
     """
     root = Path(root).expanduser()
-    selected = {common.paths.validate_logical_name(name, label="run_name") for name in (run_names or ())}
+    selected = {common.paths.validate_logical_label(name, label="run_name") for name in (run_names or ())}
     if not root.is_dir():
         msg = f"Run discovery root not found: {root}"
         raise FileNotFoundError(msg)
@@ -275,33 +282,33 @@ def _load_run_config(run_dir: Path) -> Mapping[str, Any]:
     return config
 
 
-def load_run_artifact_plan(run_dir: Path) -> artifact_plan.ArtifactPlan:
+def load_run_artifact_plans(run_dir: Path, *, time_steps_h: Sequence[float] | None = None) -> tuple[artifact_plan.ArtifactPlan, ...]:
     """
-    Admit an evaluable run of either task and return its artifact roles from the saved split.
+    Admit an evaluable run of either task and return its artifact roles from the saved split, one plan per evaluated step.
+
+    A transient run is evaluated at ``time_steps_h``, by default at its trained steps; a step it was not trained on is
+    labelled untrained. A steady run has one plan and takes no step.
 
     Raises
     ------
     FileNotFoundError, TypeError, ValueError, RuntimeError
-        If the run is incomplete, an Optuna trial, or its config disagrees with ``split_indices.pt``.
+        If the run is incomplete, an Optuna trial, its config disagrees with ``split_indices.pt``, or a steady run is given steps.
 
     """
     run_dir = Path(run_dir).expanduser().resolve()
-    return artifact_plan.artifact_plan_from_completed(experiments.run.validate_evaluable_run(run_dir), run_dir=run_dir)
+    completed = experiments.run.validate_evaluable_run(run_dir)
+    if time_steps_h is None:
+        transient_run = cast("Mapping[str, Any]", completed["config"]).get("task") == "transient_drying"
+        steps: tuple[float | None, ...] = tuple(artifact_plan.trained_time_steps(completed)) if transient_run else (None,)
+    else:
+        steps = tuple(dict.fromkeys(float(step) for step in time_steps_h))
+    return tuple(artifact_plan.artifact_plan_from_completed(completed, run_dir=run_dir, time_step_h=step) for step in steps)
 
 
-def _artifact_save_root(
-    *,
-    run_dir: Path,
-    dataset_name: str,
-    split: ArtifactSplit,
-) -> Path:
-    """Resolve one split-qualified artifact save root."""
-    if split not in artifact_plan.ARTIFACT_SPLITS:
-        msg = f"Unknown artifact split {split!r}."
-        raise ValueError(msg)
-    if split == "eval":
-        return common.paths.resolve_id_analysis_dir(run_dir)
-    return common.paths.resolve_ood_analysis_dir(run_dir, split, dataset_name)
+def _role_target(run_dir: Path, split: ArtifactSplit, time_step_h: float | None) -> artifact_plan.ArtifactRolePlan:
+    """Return the role of one run and split at the evaluated step, the run's only trained step when None."""
+    completed = experiments.run.validate_evaluable_run(run_dir)
+    return artifact_plan.artifact_plan_from_completed(completed, run_dir=run_dir, time_step_h=time_step_h).role(split)
 
 
 def _normalise_path(path: Path) -> Path:
@@ -313,8 +320,8 @@ def _validated_artifact_target(*, run_dir: Path, save_root: Path) -> tuple[Path,
     """
     Admit one exact run-owned artifact leaf without following symlink aliases.
 
-    Only ``analysis/id`` and one named ``analysis/<material_ood|parameter_ood>/<dataset>`` leaf are
-    accepted. Lexical containment and every existing path component are checked
+    Only ``analysis/id``, ``analysis/validation`` and one named ``analysis/<material_ood|parameter_ood>/<dataset>`` leaf, or
+    one evaluated-step folder below one of them, are accepted. Lexical containment and every existing path component are checked
     before a destructive rebuild or publication lock path is derived.
     """
     run_root = Path(run_dir).expanduser().resolve(strict=False)
@@ -323,10 +330,14 @@ def _validated_artifact_target(*, run_dir: Path, save_root: Path) -> tuple[Path,
     if not analysis_root.is_relative_to(run_root) or analysis_root == run_root or not target.is_relative_to(analysis_root):
         msg = f"Refusing rebuild outside one exact artifact target: {target}"
         raise ValueError(msg)
-    id_target = analysis_root / "id"
+    own_targets = {analysis_root / "id", analysis_root / "validation"}
     role_roots = {analysis_root / role for role in common.paths.ANALYSIS_OOD_ROLES}
-    is_named_role_target = target.parent in role_roots and target.name not in {"", ".", ".."}
-    if target != id_target and not is_named_role_target:
+
+    def is_role_target(path: Path) -> bool:
+        return path in own_targets or (path.parent in role_roots and path.name not in {"", ".", ".."})
+
+    is_step_target = artifact_plan.STEP_FOLDER_PATTERN.fullmatch(target.name) is not None and is_role_target(target.parent)
+    if not is_role_target(target) and not is_step_target:
         msg = f"Refusing rebuild outside one exact artifact target: {target}"
         raise ValueError(msg)
 
@@ -380,7 +391,7 @@ def _build_artifact_request(
     run_dir : pathlib.Path
         Evaluable run whose immutable evidence owns the artifacts.
     role : ArtifactRolePlan
-        Saved ID-test, material-OOD or parameter-OOD role to materialize, all sources in split order.
+        Saved ID-test, material-OOD, parameter-OOD or validation role to materialize, all sources in split order.
     device_resolution : DeviceResolution
         Already resolved execution-device decision.
 
@@ -551,9 +562,9 @@ def _runtime_identities(request: ArtifactRequest) -> tuple[dict[str, Any], dict[
     )
 
 
-def _report_admitted_target(frame: pd.DataFrame) -> None:
+def _report_admitted_target(table: SteadyTable | TransientTable) -> None:
     """Print the warning and timing lines both tasks share for one admitted target."""
-    provenance = frame.attrs["artifact_provenance"]
+    provenance: Mapping[str, Any] = table.metadata.artifact_provenance or {}
     report = provenance[timing.TIMING_KEY]["report"]
     validity_contract.report_invalid_predictions(provenance["evaluation"]["prediction_validity"])
     print(f"timing validated: neural-operator runtime measured for {len(report['cases'])} cases")
@@ -1086,6 +1097,13 @@ def _progress_reporter(
     return reporter
 
 
+def _require_requested_airflow(document: object, airflow: transient.AirflowRequest | None, *, unit: str, remedy: str) -> None:
+    """Refuse a result whose recorded airflow run is not exactly this request's, both absent included."""
+    if (mismatch := transient.describe_airflow_mismatch(contracts.recorded_airflow_run(document), airflow)) is not None:
+        msg = f"{unit} {mismatch}, or {remedy}."
+        raise ArtifactCacheError(msg)
+
+
 def _transient_target_build(
     *,
     run_dir: Path,
@@ -1093,6 +1111,7 @@ def _transient_target_build(
     role: artifact_plan.ArtifactRolePlan,
     device_resolution: DeviceResolution,
     dataset_root: Path,
+    airflow: transient.AirflowRequest | None,
 ) -> _TargetBuild:
     """Bind the transient sequence writer, which resumes an incomplete stage case by case."""
     from src.analysis.evaluation import evaluation_transient_artifact as sequence_artifact  # noqa: PLC0415
@@ -1106,6 +1125,7 @@ def _transient_target_build(
             staging_root=stage,
             completed=completed,
             progress_reporter=reporter,
+            airflow=airflow,
         )
 
     return _TargetBuild(
@@ -1194,16 +1214,16 @@ class _StagedTarget:
 
     save_root: Path
     stage: Path
-    admit: Callable[[Path], pd.DataFrame]
+    admit: Callable[[Path], SteadyTable | TransientTable]
     reporter: artifact_performance.ArtifactProgressReporter
 
 
-def _publish_and_admit(run_dir: Path, staged: Sequence[_StagedTarget]) -> list[pd.DataFrame]:
+def _publish_and_admit(run_dir: Path, staged: Sequence[_StagedTarget]) -> list[SteadyTable | TransientTable]:
     """Publish the validated stages of one run together, then admit and report every published target in order."""
     finished = 0
     try:
         _publish_staged_artifacts(run_dir=run_dir, stages=[(target.save_root, target.stage) for target in staged])
-        frames: list[pd.DataFrame] = []
+        frames: list[SteadyTable | TransientTable] = []
         for target in staged:
             with target.reporter.phase("publication"):
                 frame = target.admit(target.save_root)
@@ -1225,7 +1245,9 @@ def _run_or_load_artifacts_locked(
     split: ArtifactSplit,
     device_resolution: DeviceResolution,
     dataset_root: Path,
-) -> pd.DataFrame:
+    airflow: transient.AirflowRequest | None = None,
+    time_step_h: float | None = None,
+) -> SteadyTable | TransientTable:
     """Load or generate and publish one target of one run; the caller holds the run-wide and target locks."""
     outcome = _load_or_stage_locked(
         run_dir=run_dir,
@@ -1234,8 +1256,10 @@ def _run_or_load_artifacts_locked(
         device_resolution=device_resolution,
         dataset_root=dataset_root,
         rebuild=False,
+        airflow=airflow,
+        time_step_h=time_step_h,
     )
-    return outcome if isinstance(outcome, pd.DataFrame) else _publish_and_admit(run_dir, (outcome,))[0]
+    return _publish_and_admit(run_dir, (outcome,))[0] if isinstance(outcome, _StagedTarget) else outcome
 
 
 def _load_or_stage_locked(
@@ -1246,7 +1270,9 @@ def _load_or_stage_locked(
     device_resolution: DeviceResolution,
     dataset_root: Path,
     rebuild: bool,
-) -> pd.DataFrame | _StagedTarget:
+    airflow: transient.AirflowRequest | None = None,
+    time_step_h: float | None = None,
+) -> SteadyTable | TransientTable | _StagedTarget:
     """
     Load one valid target of a run and saved split, or generate and validate its stage without publishing it.
 
@@ -1261,25 +1287,30 @@ def _load_or_stage_locked(
         Current run directory satisfying the saved-run contract.
     dataset_name : str
         Logical dataset name used for artifact file naming.
-    split : {"eval", "material_ood", "parameter_ood"}
+    split : {"eval", "material_ood", "parameter_ood", "validation"}
         Saved split role to load: "eval" is the ID-test membership, "material_ood" and "parameter_ood"
-        the declared material and parameter holdouts.
+        the declared material and parameter holdouts, "validation" the recorded validation membership.
     device_resolution : DeviceResolution
         Immutable device decision resolved once at the artifact boundary.
     dataset_root : Path
         Current final-dataset root.
     rebuild : bool
         Force staged regeneration of this target. Only the run-level rebuild passes it, after it checked that the
-        rebuild names every role of other analysis code, so the sibling check is skipped here.
+        rebuild names every held-out role of other analysis code, so the sibling check is skipped here.
+    airflow : transient.AirflowRequest | None, optional
+        The steady run of condition C (transient only); an existing target or complete stage must record the same run.
+    time_step_h : float | None, optional
+        Evaluated model step of a transient run in hours; None selects its only trained step.
 
     Returns
     -------
-    pandas.DataFrame or _StagedTarget
-        The validated frame of a valid existing target, or the validated stage the caller publishes.
+    SteadyTable, TransientTable or _StagedTarget
+        The validated table of a valid existing target, or the validated stage the caller publishes.
 
     Notes
     -----
-    - Artifacts cached in analysis/id or analysis/<material_ood|parameter_ood>/<dataset_name>/, as artifacts.parquet plus npz/.
+    - Artifacts cached in analysis/id, analysis/validation or analysis/<material_ood|parameter_ood>/<dataset_name>/, a transient
+      role below in its evaluated step's folder dt-<step>h[-untrained]/, as artifacts.parquet plus npz/.
     - ID and OOD evaluation always use saved split membership.
     - One validator (``evaluation_artifact_loader.admit_role_artifact``) admits the stage, a cache hit and the published target.
     - The deterministic stage ``.<target>.stage`` survives a failure; a complete stage is reused only after admission,
@@ -1295,31 +1326,39 @@ def _load_or_stage_locked(
         raise ValueError(msg)
     completed = experiments.run.validate_completed_run(run_dir)
     task = experiments.config.loader.validate_resolved_task_contract(completed["config"])
-    plan = artifact_plan.artifact_plan_from_completed(completed, run_dir=run_dir)
+    if airflow is not None and task.id != "transient_drying":
+        msg = f"--airflow-run-dir adds condition C to transient_drying artifacts only; {run_dir.name} is a {task.id} run."
+        raise ValueError(msg)
+    plan = artifact_plan.artifact_plan_from_completed(completed, run_dir=run_dir, time_step_h=time_step_h)
     role = plan.role(split)
     if role.dataset_name != dataset_name:
         msg = f"Requested dataset {dataset_name!r} does not match the saved {split!r} artifact Dataset {role.dataset_name!r}."
         raise RuntimeError(msg)
-    save_root = _artifact_save_root(run_dir=run_dir, dataset_name=dataset_name, split=split)
+    save_root = role.root(run_dir)
+    if role.evaluation_step is not None:
+        artifact_loader.refuse_step_less_artifact(role, run_dir=run_dir, airflow_run_dir=None if airflow is None else airflow.run_dir)
     label = artifact_performance.split_label(split)
     print(f"artifacts for {run_dir.name} | {label} | dataset {dataset_name}")
     print(f"      run_dir={run_dir}")
     print(f"      save_root={save_root}")
 
-    def admit(root: Path) -> pd.DataFrame:
+    def admit(root: Path) -> SteadyTable | TransientTable:
         try:
-            return artifact_loader.admit_role_artifact(
+            artifact = artifact_loader.admit_role_artifact(
                 run_dir,
                 completed,
                 selection_role=artifact_plan.dataset_role_of(split),
                 root=root,
-            ).frame
+                time_step_h=time_step_h,
+            )
         except (FileNotFoundError, OSError, RuntimeError, TypeError, ValueError) as error:
             msg = (
                 f"Artifact cache is incompatible for {run_dir.name}/{split}/{dataset_name}: {type(error).__name__}: {error}. "
                 "Rerun only this exact target with --rebuild."
             )
             raise ArtifactCacheError(msg) from error
+        artifact.close()  # the build reports and returns the table only, so a transient sequence index is released here
+        return artifact.table
 
     unit = f"{run_dir.name}/{split}/{dataset_name}"
     if not rebuild and _cache_has_outputs(
@@ -1328,14 +1367,16 @@ def _load_or_stage_locked(
         print(f"[VALIDATE] {run_dir.name} | {label} | {dataset_name} (existing cache)")
         frame = admit(save_root)
         # Admission validated the recorded producer as evidence; only this requested result is compared with the running code.
-        contracts.require_current_analysis(frame.attrs.get("artifact_provenance"), task_id=task.id, unit=f"Artifact {unit}")
+        contracts.require_current_analysis(frame.metadata.artifact_provenance, task_id=task.id, unit=f"Artifact {unit}")
+        if airflow is not None:  # a published result is kept for a request without an airflow run, whatever it records
+            _require_requested_airflow(frame.metadata.artifact_provenance, airflow, unit=f"Artifact {unit}", remedy="rerun it with --rebuild")
         print(f"[LOAD] {run_dir.name} | {label} | {dataset_name} (validated cache)")
         _report_admitted_target(frame)
         return frame
     if not rebuild and save_root.exists() and (save_root.is_symlink() or not save_root.is_dir()):
         msg = f"Artifact target is unsafe; rerun only this exact target with --rebuild: {save_root}"
         raise ArtifactCacheError(msg)
-    # Generating beside a published role of other analysis code would leave the run with two producers; --rebuild replaces them all.
+    # A held-out role generated beside one of other analysis code would leave the run with two producers; --rebuild replaces them all.
     if not rebuild and (sibling := _sibling_from_other_analysis(run_dir=run_dir, plan=plan, task_id=task.id, split=split)):
         msg = (
             f"Artifact {unit} would leave {run_dir.name} with two analysis producers: its published {sibling} artifact "
@@ -1344,8 +1385,10 @@ def _load_or_stage_locked(
         raise ArtifactCacheError(msg)
     stage_marker = contracts.artifact_provenance_path(contracts.artifact_stage_path(save_root))
     if not rebuild and stage_marker.is_file():
-        # A complete stage would be published as this requested result, so it must come from the running analysis code.
+        # A complete stage would be published as this requested result, so it must come from the running analysis code
+        # and record exactly the requested airflow run, or none for a request without one.
         contracts.require_current_analysis(_recorded_marker(stage_marker), task_id=task.id, unit=f"Artifact stage {unit}")
+        _require_requested_airflow(_recorded_marker(stage_marker), airflow, unit=f"Artifact stage {unit}", remedy="rerun it with --rebuild")
 
     build = (
         _transient_target_build(
@@ -1354,6 +1397,7 @@ def _load_or_stage_locked(
             role=role,
             device_resolution=device_resolution,
             dataset_root=dataset_root,
+            airflow=airflow,
         )
         if task.id == "transient_drying"
         else _steady_target_build(
@@ -1402,7 +1446,9 @@ def run_or_load_artifacts(
     split: ArtifactSplit,
     device_resolution: DeviceResolution,
     dataset_root: Path,
-) -> pd.DataFrame:
+    airflow: transient.AirflowRequest | None = None,
+    time_step_h: float | None = None,
+) -> SteadyTable | TransientTable:
     """
     Validate, reuse, or atomically generate one split-qualified artifact cache; replacing one is a run-level rebuild.
 
@@ -1412,18 +1458,25 @@ def run_or_load_artifacts(
         Current evaluable run with immutable config/checkpoint/split identity.
     dataset_name : str
         Logical dataset required by the saved split metadata.
-    split : {"eval", "material_ood", "parameter_ood"}
-        Saved membership role. ``eval`` publishes under ``analysis/id``, an OOD role under ``analysis/<role>/<dataset>``.
+    split : {"eval", "material_ood", "parameter_ood", "validation"}
+        Saved membership role. ``eval`` publishes under ``analysis/id``, ``validation`` under ``analysis/validation``, an OOD
+        role under ``analysis/<role>/<dataset>``.
     device_resolution : DeviceResolution
         Device decision resolved once before any inference allocation.
     dataset_root : pathlib.Path
         Final training-dataset root.
+    airflow : transient.AirflowRequest | None, optional
+        Admitted steady run (``transient.resolve_airflow_request``) whose predicted airflow adds condition C to a
+        transient target; an existing target must record the same run.
+    time_step_h : float | None, optional
+        Evaluated model step of a transient run in hours (its folder ``dt-<step>h[-untrained]`` below the role root);
+        None selects its only trained step.
 
     Returns
     -------
-    pandas.DataFrame
-        The role frame admitted by the shared role validator, as
-        ``load_run_artifacts`` returns it, with validated provenance attrs.
+    SteadyTable | TransientTable
+        The role table admitted by the shared role validator, as ``load_run_artifacts`` returns it with its validated
+        record; a transient role's sequence index is closed, since the build hands on only the table.
 
     Raises
     ------
@@ -1440,12 +1493,13 @@ def run_or_load_artifacts(
     The shared run reader lease excludes lifecycle writers; one run-wide artifact
     lock serializes the builds of one run, and the target-specific lock marks the
     target's active writer for run inspection. A target is generated and validated in its sibling stage before it is
-    published. Provenance remains the final completion marker. A target is not generated beside the run's other
-    published role when that role records other analysis code, so one run never gains a second producer.
+    published. Provenance remains the final completion marker. A held-out target is not generated beside another
+    published held-out role of other analysis code, so the held-out roles of one run never gain a second producer;
+    validation is checked for its own freshness only.
 
     """
     logical_dataset_name = common.paths.validate_logical_name(dataset_name, label="dataset_name")
-    save_root = _artifact_save_root(run_dir=run_dir, dataset_name=logical_dataset_name, split=split)
+    save_root = _role_target(run_dir, split, time_step_h).root(run_dir)
     with _run_artifact_locks(run_dir, (save_root,)):
         return _run_or_load_artifacts_locked(
             run_dir=run_dir,
@@ -1453,13 +1507,19 @@ def run_or_load_artifacts(
             split=split,
             device_resolution=device_resolution,
             dataset_root=dataset_root,
+            airflow=airflow,
+            time_step_h=time_step_h,
         )
 
 
 def _refuse_interrupted_publication(run_dir: Path) -> None:
     """Refuse a build of a run whose analysis tree still holds the backup of an interrupted publication."""
     analysis_root = common.paths.resolve_analysis_root(run_dir)
-    parents = (analysis_root, *(analysis_root / split for split in artifact_plan.ARTIFACT_SPLITS if split != "eval"))
+    ood_roots = tuple(analysis_root / role for role in common.paths.ANALYSIS_OOD_ROLES)
+    # A step-bound transient target's backup lies beside it, in analysis/id, analysis/validation or a folder below analysis/<OOD role>.
+    ood_folders = (folder for root in ood_roots if root.is_dir() for folder in root.iterdir() if folder.is_dir())
+    role_folders = (analysis_root / "id", analysis_root / "validation", *ood_folders)
+    parents = (analysis_root, *ood_roots, *role_folders)
     leftovers = sorted(path for parent in parents if parent.is_dir() for path in parent.glob(".*.backup.*"))
     if leftovers:
         # A backup can hold the only copy of the replaced target, so it is never deleted or restored automatically.
@@ -1485,17 +1545,25 @@ def _run_artifact_locks(run_dir: Path, save_roots: Sequence[Path]) -> Iterator[N
         yield
 
 
-def _require_every_stale_role_named(plan: artifact_plan.ArtifactPlan, roles: Sequence[ArtifactDatasetRole]) -> None:
-    """Refuse a rebuild that would leave a published role of other analysis code beside the roles it replaces."""
+def _require_every_stale_role_named(
+    plan: artifact_plan.ArtifactPlan, roles: Sequence[ArtifactDatasetRole], airflow: transient.AirflowRequest | None
+) -> None:
+    """Refuse a rebuild that would leave a held-out role of other analysis code beside a held-out one it replaces; its command keeps ``airflow``."""
     from src.analysis.evaluation import evaluation_artifact_loader as artifact_loader  # noqa: PLC0415
 
-    stale = [artifact_plan.dataset_role_of(split) for split in _splits_of_other_analysis(run_dir=plan.run_dir, plan=plan, task_id=plan.task)]
+    stale_splits = _splits_of_other_analysis(run_dir=plan.run_dir, plan=plan, task_id=plan.task, roles=roles)
+    stale = [artifact_plan.dataset_role_of(split) for split in stale_splits]
     unnamed = [role for role in stale if role not in roles]
     if unnamed:
-        affected: tuple[ArtifactDatasetRole, ...] = tuple(
-            role.dataset_role for role in plan.roles if role.dataset_role in roles or role.dataset_role in stale
+        affected: dict[ArtifactDatasetRole, Path] = {
+            role.dataset_role: role.root(plan.run_dir) for role in plan.roles if role.dataset_role in roles or role.dataset_role in stale
+        }
+        command = artifact_loader.rebuild_command(
+            run_dir=plan.run_dir,
+            roots=affected,
+            airflow_run_dir=None if airflow is None else airflow.run_dir,
+            time_step_h=None if plan.evaluation_step is None else plan.evaluation_step.time_step_h,
         )
-        command = artifact_loader.artifact_command(run_dir=plan.run_dir, roles=affected, rebuild=True)
         msg = (
             f"Rebuilding {list(roles)} of {plan.run_dir.name} would leave its {unnamed} artifacts of other analysis code beside them, "
             f"two analysis producers in one run; rebuild every affected role together:\n  {command}"
@@ -1509,11 +1577,12 @@ def _rebuild_run_roles(
     roles: Sequence[ArtifactDatasetRole],
     device_resolution: DeviceResolution,
     dataset_root: Path,
-) -> dict[str, pd.DataFrame]:
+    airflow: transient.AirflowRequest | None = None,
+) -> dict[str, SteadyTable | TransientTable]:
     """
-    Rebuild the named roles of one run so that it keeps one analysis producer; return their frames by artifact split.
+    Rebuild the named roles of one run so that its held-out roles keep one analysis producer; return their tables by artifact split.
 
-    The rebuild must name every published role of other analysis code (refused before any inference otherwise). Each
+    A rebuild of a held-out role must name every held-out role of other analysis code (refused before any inference otherwise). Each
     named target is regenerated and validated in its stage; only when every stage is valid are they published together,
     all or none when a rename fails and the rollback succeeds, so a failed role never leaves a new artifact beside a
     stale sibling: its validated sibling stages stay unpublished. A failed rollback names the roles it could not
@@ -1522,11 +1591,11 @@ def _rebuild_run_roles(
     """
     run_dir = plan.run_dir
     selected = [role for role in plan.roles if role.dataset_role in roles]
-    save_roots = {role.split: _artifact_save_root(run_dir=run_dir, dataset_name=role.dataset_name, split=role.split) for role in selected}
+    save_roots = {role.split: role.root(run_dir) for role in selected}
     observed = {split: _completion_marker_identity(contracts.artifact_provenance_path(root)) for split, root in save_roots.items()}
     with _run_artifact_locks(run_dir, tuple(save_roots.values())):
-        _require_every_stale_role_named(plan, roles)
-        outcomes: dict[str, pd.DataFrame | _StagedTarget] = {}
+        _require_every_stale_role_named(plan, roles, airflow)
+        outcomes: dict[str, SteadyTable | TransientTable | _StagedTarget] = {}
         for role in selected:
             current = _completion_marker_identity(contracts.artifact_provenance_path(save_roots[role.split]))
             outcomes[role.split] = _load_or_stage_locked(
@@ -1536,9 +1605,11 @@ def _rebuild_run_roles(
                 device_resolution=device_resolution,
                 dataset_root=dataset_root,
                 rebuild=current is None or current == observed[role.split],
+                airflow=airflow,
+                time_step_h=None if role.evaluation_step is None else role.evaluation_step.time_step_h,
             )
         published = iter(_publish_and_admit(run_dir, [outcome for outcome in outcomes.values() if isinstance(outcome, _StagedTarget)]))
-        return {split: outcome if isinstance(outcome, pd.DataFrame) else next(published) for split, outcome in outcomes.items()}
+        return {split: next(published) if isinstance(outcome, _StagedTarget) else outcome for split, outcome in outcomes.items()}
 
 
 @dataclass(frozen=True)
@@ -1575,14 +1646,16 @@ def load_prepared_run_artifacts(
     *,
     artifact_roles: tuple[ArtifactDatasetRole, ...] | None = None,
     artifact_root_overrides: Mapping[ArtifactDatasetRole, Path | str] | None = None,
+    time_step_h: float | None = None,
 ) -> PreparedRunArtifacts:
     """
     Load the selected valid artifacts of one run read-only; preparation never builds, rebuilds or runs inference.
 
-    Every role is a held-out evaluation released only by the explicit artifact build, so a missing, partial, corrupt,
-    stale or incompatible role is refused by the path loader with the artifact command that builds exactly that role.
+    Every held-out role is released only by the explicit artifact build, and the validation role is read only when named, so a
+    missing, partial, corrupt, stale or incompatible role is refused by the path loader with the command that builds exactly it.
     Existing roles are read as historical evidence whatever analysis code produced them, but the roles read from one
-    run must share one producer. This service never changes lifecycle status.
+    run must share one producer. This service never changes lifecycle status. A transient run is read at ``time_step_h``,
+    by default at its only trained step.
     """
     from src.analysis.evaluation import evaluation_artifact_loader as artifact_loader  # noqa: PLC0415
 
@@ -1591,6 +1664,7 @@ def load_prepared_run_artifacts(
         path,
         artifact_roles=artifact_roles,
         artifact_root_overrides=artifact_root_overrides,
+        time_step_h=time_step_h,
     )
     overrides = {} if artifact_root_overrides is None else dict(artifact_root_overrides)
     return PreparedRunArtifacts(
@@ -1606,17 +1680,25 @@ def _sibling_from_other_analysis(
     task_id: str,
     split: ArtifactSplit,
 ) -> ArtifactSplit | None:
-    """Return another published split of the run whose recorded analysis implementation is not the running one, otherwise None."""
-    return next((sibling for sibling in _splits_of_other_analysis(run_dir=run_dir, plan=plan, task_id=task_id) if sibling != split), None)
+    """Return another published split that ``split`` shares its producer with and that comes from other analysis code, otherwise None."""
+    stale = _splits_of_other_analysis(run_dir=run_dir, plan=plan, task_id=task_id, roles=(artifact_plan.dataset_role_of(split),))
+    return next((sibling for sibling in stale if sibling != split), None)
 
 
-def _splits_of_other_analysis(*, run_dir: Path, plan: artifact_plan.ArtifactPlan, task_id: str) -> tuple[ArtifactSplit, ...]:
-    """Return every published split of the run, in plan order, whose recorded analysis implementation is not the running one."""
+def _splits_of_other_analysis(
+    *, run_dir: Path, plan: artifact_plan.ArtifactPlan, task_id: str, roles: Sequence[ArtifactDatasetRole]
+) -> tuple[ArtifactSplit, ...]:
+    """
+    Return every published held-out split, in plan order, that a build of ``roles`` would leave beside it with other analysis code.
+
+    The held-out roles of a run are read together, so they share one producer. Validation is read alone: its artifact never
+    counts here, and a build of validation alone has no split to share a producer with.
+    """
     current = contracts.ANALYSIS_PROJECTIONS[task_id].sha256()
     stale: list[ArtifactSplit] = []
-    for role in plan.roles:
-        marker = contracts.artifact_provenance_path(_artifact_save_root(run_dir=run_dir, dataset_name=role.dataset_name, split=role.split))
-        if not marker.is_file():
+    for role in plan.roles if set(roles).intersection(artifact_plan.HELD_OUT_DATASET_ROLES) else ():
+        marker = contracts.artifact_provenance_path(role.root(run_dir))
+        if role.dataset_role not in artifact_plan.HELD_OUT_DATASET_ROLES or not marker.is_file():
             continue
         recorded = _recorded_marker(marker)
         producer = recorded.get("producer") if isinstance(recorded, Mapping) else None
@@ -1633,8 +1715,23 @@ def _publish_scoped_transient_stage(*, target: Path, stage: Path) -> None:
     stage.replace(target)
 
 
-def _require_staged_selection(stage: Path, selected_role: artifact_plan.ArtifactRolePlan) -> None:
-    """Refuse a complete scoped stage of an earlier attempt whose persisted selection or analysis code differs from this request."""
+@contextmanager
+def _scoped_output_lock(target: Path) -> Iterator[None]:
+    """Hold the one scoped build's lock on an absent ``target`` without waiting; a build already holding it refuses this one."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(common.locking.exclusive_file_lock(target.parent / f".{target.name}.scoped.lock", blocking=False))
+        except common.locking.FileLockUnavailableError as error:
+            msg = f"Another scoped build into {target} holds it; wait for that build or choose another output."
+            raise RuntimeError(msg) from error
+        if target.exists() or target.is_symlink():
+            msg = f"Scoped artifact output already exists; refusing to overwrite it: {target}"
+            raise FileExistsError(msg)
+        yield
+
+
+def _require_staged_selection(stage: Path, selected_role: artifact_plan.ArtifactRolePlan, airflow: transient.AirflowRequest | None = None) -> None:
+    """Refuse a complete scoped stage of an earlier attempt whose cases, evaluated step, airflow run or analysis code differ from this request."""
     document = json.loads(contracts.artifact_provenance_path(stage).read_text(encoding="utf-8"))
     evaluation = document.get("evaluation") if isinstance(document, dict) else None
     scope = evaluation.get("scope") if isinstance(evaluation, dict) else None
@@ -1643,6 +1740,14 @@ def _require_staged_selection(stage: Path, selected_role: artifact_plan.Artifact
     remedy = "delete the stale stage and rerun (bounded generation takes no --rebuild)."
     if staged != requested:
         msg = f"Scoped artifact stage {stage} holds cases {staged}, but this request selects {requested}; {remedy}"
+        raise ValueError(msg)
+    staged_step = evaluation.get("evaluated_step") if isinstance(evaluation, dict) else None
+    step = None if selected_role.evaluation_step is None else selected_role.evaluation_step.as_dict()
+    if step is None or staged_step != step:
+        msg = f"Scoped artifact stage {stage} was evaluated at {staged_step}, but this request evaluates {step}; {remedy}"
+        raise ValueError(msg)
+    if (mismatch := transient.describe_airflow_mismatch(contracts.recorded_airflow_run(document), airflow)) is not None:
+        msg = f"Scoped artifact stage {stage} {mismatch}, or {remedy}"
         raise ValueError(msg)
     # The complete stage would be published as this request's result, so it must come from the running analysis code.
     producer = document.get("producer") if isinstance(document, dict) else None
@@ -1663,8 +1768,14 @@ def build_scoped_transient_artifact(
     case_ids: Sequence[str] | None = None,
     one_case: bool = False,
     device_policy: str = "auto",
+    airflow_run_dir: Path | str | None = None,
+    time_step_h: float | None = None,
 ) -> ScopedTransientArtifact:
-    """Generate selected transient cases into one explicit noncanonical root."""
+    """
+    Generate selected transient cases into one explicit noncanonical root; ``airflow_run_dir`` adds condition C per case.
+
+    ``time_step_h`` is the evaluated model step in hours, by default the run's only trained step.
+    """
     from src import learning  # noqa: PLC0415
     from src.analysis.evaluation import (  # noqa: PLC0415
         evaluation_transient_artifact as sequence_artifact,
@@ -1686,7 +1797,7 @@ def build_scoped_transient_artifact(
 
     path = Path(run_dir).expanduser().resolve(strict=True)
     _refuse_optuna_trial(path)
-    plan = transient.load_transient_artifact_plan(path)
+    plan = transient.load_transient_artifact_plan(path, time_step_h=time_step_h)
     saved_role = plan.role(artifact_plan.split_of(split))
     selected_ids = saved_role.case_ids[:1] if one_case else requested
     selected_role = transient.select_transient_role_cases(
@@ -1702,14 +1813,12 @@ def build_scoped_transient_artifact(
     if target.is_relative_to(canonical_analysis):
         msg = "Scoped artifacts cannot be written below the canonical run analysis root."
         raise ValueError(msg)
-    if target.exists() or target.is_symlink():
-        msg = f"Scoped artifact output already exists; refusing to overwrite it: {target}"
-        raise FileExistsError(msg)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.parent.is_symlink() or target.parent.resolve() != target.parent:
         msg = f"Scoped artifact output parent must be one exact regular directory: {target.parent}"
         raise ValueError(msg)
 
+    airflow = None if airflow_run_dir is None else transient.resolve_airflow_request(airflow_run_dir)
     resolution = learning.device.resolve_device(
         device_policy,
         path="device_policy",
@@ -1726,7 +1835,9 @@ def build_scoped_transient_artifact(
     stage = _artifact_stage_root(target)
     loaded: sequence_artifact.TransientSequenceArtifactIndex | None = None
     try:
-        with experiments.run.run_reader_lease(path):
+        # One build owns the output's stage from its first inspection through publication; a concurrent build, of any
+        # step, is refused instead of sharing or rewriting the stage.
+        with _scoped_output_lock(target), experiments.run.run_reader_lease(path):
             if not contracts.artifact_provenance_path(stage).is_file():
                 transient.generate_transient_role_artifact(
                     run_dir=path,
@@ -1737,24 +1848,18 @@ def build_scoped_transient_artifact(
                     staging_root=stage,
                     completed=completed,
                     progress_reporter=reporter,
+                    airflow=airflow,
                 )
             else:
-                _require_staged_selection(stage, selected_role)
+                _require_staged_selection(stage, selected_role, airflow)
             timing.write_stage_timing(stage, {"operational_performance": reporter.final_snapshot()})
             with reporter.phase("validation"):
                 sequence_artifact.cleanup_transient_resume_metadata(stage)
-                transient.validate_scoped_transient_role_artifact_index(stage, completed=completed, saved_role=saved_role)
-        lock_path = target.parent / f".{target.name}.scoped.lock"
-        with (
-            reporter.phase("publication"),
-            common.locking.exclusive_file_lock(lock_path, blocking=True),
-        ):
-            _publish_scoped_transient_stage(target=target, stage=stage)
-            loaded = transient.validate_scoped_transient_role_artifact_index(
-                target,
-                completed=completed,
-                saved_role=saved_role,
-            )
+                transient.validate_scoped_transient_role_artifact_index(stage, completed=completed, saved_role=saved_role).close()
+            with reporter.phase("publication"):
+                _publish_scoped_transient_stage(target=target, stage=stage)
+                loaded = transient.validate_scoped_transient_role_artifact_index(target, completed=completed, saved_role=saved_role)
+                loaded.close()  # only its identity is reported
         reporter.done()
     except BaseException:
         reporter.failure()
@@ -1782,17 +1887,19 @@ def build_artifacts(
     run_names: Iterable[str] | None = None,
     device_policy: str = "auto",
     rebuild: bool = False,
-) -> dict[str, dict[str, pd.DataFrame]]:
+    airflow_run_dir: Path | None = None,
+    time_steps_h: Sequence[float] | None = None,
+) -> dict[str, dict[str, SteadyTable | TransientTable]]:
     """
-    Build or validate exactly the named held-out roles of each selected run, keyed by its exact resolved path.
+    Build or validate exactly the named roles of each selected run at each evaluated step, keyed by run path.
 
     Parameters
     ----------
     dataset_root : Path
         Derived raw root containing immutable final task datasets.
-    roles : Sequence[{"id", "material_ood", "parameter_ood"}]
-        The held-out roles this call releases (``id`` is the ID test). There is
-        no default: every role is evaluated only when its caller names it.
+    roles : Sequence[{"id", "material_ood", "parameter_ood", "validation"}]
+        Either the held-out roles this call releases (``id`` is the ID test) or the unlocked ``validation`` role alone,
+        which is built first. There is no default: every role is evaluated only when its caller names it.
     runs_root : Path | None, optional
         Discovery root: one run or a container of runs; a non-completed leaf below it is skipped with one line.
     run_dir : Path | None, optional
@@ -1808,19 +1915,26 @@ def build_artifacts(
         all or none when a rename fails; a failed rollback names the roles it could not restore. A hard crash between
         renames can leave some roles published: it leaves a backup, which the next build refuses, only where an existing
         target was already renamed; after only new targets were published no backup remains, and readers refuse roles
-        of different producers. It must name every published role of other analysis code, or the run is refused before
-        inference. A newer concurrent publication is preserved and validated instead.
+        of different producers. A rebuild of a held-out role must name every published held-out role of other analysis
+        code, or the run is refused before inference. A newer concurrent publication is preserved and validated instead.
+    airflow_run_dir : Path | None, optional
+        Completed steady run whose predicted airflow adds condition C to every named role; it is admitted once before any
+        build, a steady run's target refuses it, and an existing target that records no or another airflow run is refused.
+    time_steps_h : Sequence[float] | None, optional
+        Evaluated model steps of transient runs in hours, by default each run's trained steps; a step a run was not
+        trained on is built as ``untrained_step`` in its labelled folder. A steady run refuses steps.
 
     Returns
     -------
-    dict[str, dict[str, pandas.DataFrame]]
-        Validated frames of the named roles, by artifact split (``eval`` for the ID test), keyed by run path.
+    dict[str, dict[str, SteadyTable | TransientTable]]
+        Validated tables of the named roles, keyed by run path, then by artifact split (``eval`` for the ID test), for
+        a transient run by ``<split>/<step folder>``.
 
     Raises
     ------
     FileNotFoundError, ArtifactCacheError, TypeError, ValueError, RuntimeError
-        If no or an unknown role is named, a selected run has no saved named role,
-        or device resolution, run admission, saved dataset identity, cache
+        If no or an unknown role is named, validation is named beside a held-out role, a selected run has no saved named
+        role, or device resolution, run admission, saved dataset identity, cache
         validation, inference, or publication fails. Role refusals come before any build.
 
     Notes
@@ -1832,7 +1946,14 @@ def build_artifacts(
 
     named = tuple(roles)
     if not named or len(set(named)) != len(named) or set(named).difference(artifact_plan.ARTIFACT_DATASET_ROLES):
-        msg = f"A canonical artifact build names no held-out role or repeats one; name roles from {list(artifact_plan.ARTIFACT_DATASET_ROLES)}."
+        msg = f"A canonical artifact build names no known role or repeats one; name roles from {list(artifact_plan.ARTIFACT_DATASET_ROLES)}."
+        raise ValueError(msg)
+    if "validation" in named and len(named) > 1:
+        msg = (
+            "One artifact build takes either validation or held-out roles, never both, because the analysis is settled in between: build "
+            "'validation' first, freeze the configurations and analysis rules, then release "
+            f"{[role for role in named if role != 'validation']} in one call."
+        )
         raise ValueError(msg)
     if run_dir is not None and runs_root is None and run_names is None:
         selected_dirs: Iterable[Path] = [_require_run_directory(run_dir)]
@@ -1841,24 +1962,26 @@ def build_artifacts(
     else:
         msg = "A canonical artifact build selects either one exact run_dir or a runs_root with optional run_names."
         raise ValueError(msg)
-    plans = [load_run_artifact_plan(path) for path in selected_dirs]
+    plans = [plan for path in selected_dirs for plan in load_run_artifact_plans(path, time_steps_h=time_steps_h)]
     # Every selected run must have every named role before the first inference; plan.role refuses one a run lacks.
     selected = [(plan, [role for role in plan.roles if role.dataset_role in named]) for plan in plans]
+    airflow = None if airflow_run_dir is None else transient.resolve_airflow_request(airflow_run_dir)
     for plan in plans:
         for role in named:
             plan.role(artifact_plan.split_of(role))
         if rebuild:
             # Checked again under the run's locks; here it refuses before the first run is rebuilt.
-            _require_every_stale_role_named(plan, named)
+            _require_every_stale_role_named(plan, named, airflow)
     device_resolution = learning.device.resolve_device(
         device_policy,
         path="device_policy",
     )
-    results: dict[str, dict[str, pd.DataFrame]] = {}
+    results: dict[str, dict[str, SteadyTable | TransientTable]] = {}
     for plan, plan_roles in selected:
         common.paths.record_job_log_owner(plan.run_dir)
+        step = plan.evaluation_step
         if rebuild:
-            frames = _rebuild_run_roles(plan=plan, roles=named, device_resolution=device_resolution, dataset_root=dataset_root)
+            frames = _rebuild_run_roles(plan=plan, roles=named, device_resolution=device_resolution, dataset_root=dataset_root, airflow=airflow)
         else:
             frames = {
                 role.split: run_or_load_artifacts(
@@ -1867,9 +1990,12 @@ def build_artifacts(
                     split=role.split,
                     device_resolution=device_resolution,
                     dataset_root=dataset_root,
+                    airflow=airflow,
+                    time_step_h=None if step is None else step.time_step_h,
                 )
                 for role in plan_roles
             }
-        results[str(plan.run_dir.resolve())] = frames
+        keyed = frames if step is None else {f"{split}/{step.folder_name}": frame for split, frame in frames.items()}
+        results.setdefault(str(plan.run_dir.resolve()), {}).update(keyed)
         cleanup_runtime(device_resolution.device)
     return results

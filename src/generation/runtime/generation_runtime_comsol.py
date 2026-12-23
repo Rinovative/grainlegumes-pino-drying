@@ -3,6 +3,7 @@
 Responsibilities:
   - Own canonical COMSOL job and case-local model names
   - Build one safe COMSOL batch argument vector for every execution path
+  - Pass the transient case scalars, grid and time plan, and configured template fixed values in one parameter vector
   - Select exactly one save mode, one runtime-owned batch log, and case-local recovery and temporary directories
 
 Design principles:
@@ -38,6 +39,22 @@ RETAINED_MODEL_FILENAME: Final = "solved.mph"
 SCRATCH_DIRNAME: Final = "comsol"
 RECOVERY_DIRNAME: Final = "recovery"
 TEMPORARY_DIRNAME: Final = "tmp"
+TRANSIENT_GRID_TIME_PARAMETERS: Final = ("Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max")
+# Template-global parameters whose values scientific_fixed_values owns; the template derives U_wall from d_wall, k_wall and h_ext.
+TRANSIENT_FIXED_VALUE_PARAMETERS: Final = (
+    "p_out",
+    "p_ref",
+    "cp_w",
+    "h_fg",
+    "d_wall",
+    "k_wall",
+    "h_ext",
+    "D_v_air",
+    "M_v",
+    "f_wet_dm_max",
+    "T_flow_ref",
+    "t_stop_grid",
+)
 
 
 def create_scratch_directories(work_directory: Path) -> Path:
@@ -91,16 +108,27 @@ def _comsol_parameter_arguments(
     if grid["nx"] < minimum_nodes or grid["ny"] < minimum_nodes or time["interval"] <= 0.0 or time["stop"] <= 0.0:
         message = "Transient COMSOL discretization must match an admitted positive grid and time plan."
         raise ValueError(message)
-    fixed_names = ("Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max")
-    fixed_values = (
+    fixed_values = config.scientific_values["scientific_fixed_values"]
+    fixed_records = config.scientific_values["scientific_fixed_records"]
+    missing = [name for name in TRANSIENT_FIXED_VALUE_PARAMETERS if name not in fixed_values or "unit" not in fixed_records.get(name, {})]
+    if missing:
+        message = f"Transient COMSOL commands require scientific_fixed_values with a value and unit for {missing}."
+        raise ValueError(message)
+    grid_time_values = (
         str(grid["nx"]),
         str(grid["ny"]),
         *(f"{scalar_handoff_contract.format_scalar_number(float(grid[name]))}[m]" for name in ("Lx", "Ly", "Lz")),
         f"{scalar_handoff_contract.format_scalar_number(float(time['interval']))}[h]",
         f"{scalar_handoff_contract.format_scalar_number(float(time['stop']))}[h]",
     )
-    parameter_names = (*names, *fixed_names)
-    parameter_values = (*values, *fixed_values)
+    template_fixed_values = tuple(
+        scalar_handoff_contract.format_comsol_parameter(
+            scalar_handoff_contract.ScalarHandoffEntry(name, fixed_values[name], str(fixed_records[name]["unit"]), "package_fixed")
+        )
+        for name in TRANSIENT_FIXED_VALUE_PARAMETERS
+    )
+    parameter_names = (*names, *TRANSIENT_GRID_TIME_PARAMETERS, *TRANSIENT_FIXED_VALUE_PARAMETERS)
+    parameter_values = (*values, *grid_time_values, *template_fixed_values)
     indices = tuple(str(index) for index in range(1, len(parameter_names) + 1))
     return [
         "-pname",

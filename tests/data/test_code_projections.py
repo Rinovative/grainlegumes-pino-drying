@@ -13,6 +13,7 @@ Responsibilities:
 Design principles:
   - Classification is verified from the source syntax and never by importing or executing members
   - Projection fixtures are tiny test-owned trees; the real tree is only read, or copied for the fail-closed check
+  - One resolver of the unchanged real tree is shared by the projection checks; synthetic and changed trees get new ones
   - A scientific dependency can no longer be omitted silently: a new import must be added to a projection or exempted with a reason
 
 This module does NOT:
@@ -22,6 +23,8 @@ This module does NOT:
 
 from __future__ import annotations
 
+import ast
+import re
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -29,7 +32,7 @@ from typing import TYPE_CHECKING
 import pytest
 from support import import_closure
 
-from src import common, datasets, generation, learning
+from src import common, datasets, domain, generation, learning
 from src.analysis.artifacts import analysis_artifact_contracts as artifact_contracts
 from src.experiments.tuning import experiments_tuning_optuna as optuna_runtime
 
@@ -39,20 +42,32 @@ if TYPE_CHECKING:
 CodeProjection = common.code_identity.CodeProjection
 
 _SOURCE_ROOT = Path(common.code_identity.__file__).resolve().parents[1]
-_PROJECTIONS: dict[str, CodeProjection] = {
-    projection.name: projection
-    for projection in (
-        generation.contracts.source.GENERATION_INPUT_PROJECTION,
-        generation.contracts.source.GENERATION_SOURCE_PROJECTION,
-        *datasets.packages.reproduction.DATASET_CONVERSION_PROJECTIONS.values(),
-        *learning.training.checkpoint.MODEL_PROJECTIONS.values(),
-        *learning.training.checkpoint.TRAINING_PROJECTIONS.values(),
-        *optuna_runtime.HPO_PROJECTIONS.values(),
-        *artifact_contracts.ANALYSIS_PROJECTIONS.values(),
-    )
+_PER_TASK_TABLES: dict[str, Mapping[str, CodeProjection]] = {
+    "dataset_conversion": datasets.packages.reproduction.DATASET_CONVERSION_PROJECTIONS,
+    "model": learning.training.checkpoint.MODEL_PROJECTIONS,
+    "training": learning.training.checkpoint.TRAINING_PROJECTIONS,
+    "hpo": optuna_runtime.HPO_PROJECTIONS,
+    "analysis": artifact_contracts.ANALYSIS_PROJECTIONS,
 }
-_EXPECTED_PROJECTION_COUNT = 12
+_DECLARED: tuple[CodeProjection, ...] = (
+    generation.contracts.source.GENERATION_INPUT_PROJECTION,
+    generation.contracts.source.GENERATION_SOURCE_PROJECTION,
+    *(projection for table in _PER_TASK_TABLES.values() for projection in table.values()),
+)
+_PROJECTIONS: dict[str, CodeProjection] = {projection.name: projection for projection in _DECLARED}
+# Declared projections that decide no Generation, Dataset, model, training, study or analysis identity.
+_OUTSIDE_THE_SWEEP = {
+    "field_test_endpoints": "field-test evidence identity of the endpoint definitions",
+    "field_test_effects": "field-test evidence identity of the effect analysis",
+    "neuraloperator": "digest of the installed third-party neuraloperator package, not of src",
+}
 _ONE = "value = 1\n"
+
+
+@pytest.fixture(scope="module")
+def real_tree() -> import_closure.SourceTree:
+    """Share the cached file analyses of the unchanged executing source tree across this module's projection checks."""
+    return import_closure.SourceTree(_SOURCE_ROOT)
 
 
 def _write_tree(root: Path, files: Mapping[str, str]) -> None:
@@ -62,9 +77,34 @@ def _write_tree(root: Path, files: Mapping[str, str]) -> None:
         path.write_text(text, encoding="utf-8")
 
 
+def _declared_projection_names() -> set[str]:
+    """Return the name of every ``CodeProjection`` that the source syntax constructs, found without importing a module."""
+    names: set[str] = set()
+    for path in sorted(_SOURCE_ROOT.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "CodeProjection(" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call) and ast.unparse(node.func).rsplit(".", 1)[-1] == "CodeProjection":
+                [name] = [keyword.value for keyword in node.keywords if keyword.arg == "name"]
+                assert isinstance(name, ast.Constant), path
+                names.add(str(name.value))
+    return names
+
+
 def test_all_declared_projections_are_covered() -> None:
-    """Cover generation input and source, both Dataset views, and the model, training, study and analysis projections of both tasks."""
-    assert len(_PROJECTIONS) == _EXPECTED_PROJECTION_COUNT
+    """Cover generation input and source, and the Dataset view, model, training, study and analysis projection of each task.
+
+    The sweep must equal every projection the source declares, apart from the reasoned exceptions, so dropping one from
+    the tables above or declaring a new one without sweeping it fails here; every projection keeps its own name.
+    """
+    declared = _declared_projection_names()
+    assert set(_PROJECTIONS) == declared - set(_OUTSIDE_THE_SWEEP)
+    assert set(_OUTSIDE_THE_SWEEP) <= declared
+    [tasks] = {frozenset(table) for table in _PER_TASK_TABLES.values()}  # every table owns a projection for the same tasks
+    assert len(tasks) > 1
+    assert all(domain.tasks.registry.get_task(task_id).id == task_id for task_id in tasks)
+    assert len(_PROJECTIONS) == len(_DECLARED)
 
 
 @pytest.mark.parametrize("name", sorted(_PROJECTIONS))
@@ -77,16 +117,16 @@ def test_projection_resolves_to_sorted_unique_existing_members(name: str) -> Non
 
 
 @pytest.mark.parametrize("name", sorted(_PROJECTIONS))
-def test_every_static_import_of_every_member_is_classified(name: str) -> None:
+def test_every_static_import_of_every_member_is_classified(real_tree: import_closure.SourceTree, name: str) -> None:
     """Require each intra-src import of a member to be a member, infrastructure, an exemption, or cross-task."""
-    unclassified = import_closure.unclassified_imports(_PROJECTIONS[name], _SOURCE_ROOT)
+    unclassified = import_closure.unclassified_imports(_PROJECTIONS[name], real_tree)
     assert not unclassified, "\n".join(item.message() for item in unclassified)
 
 
 @pytest.mark.parametrize("name", sorted(_PROJECTIONS))
-def test_no_reached_package_initializer_binds_a_name_contradictorily(name: str) -> None:
+def test_no_reached_package_initializer_binds_a_name_contradictorily(real_tree: import_closure.SourceTree, name: str) -> None:
     """Require one runtime module per package name, so alias resolution never has to pick between two."""
-    contradictions = import_closure.contradictory_aliases(_PROJECTIONS[name], _SOURCE_ROOT)
+    contradictions = import_closure.contradictory_aliases(_PROJECTIONS[name], real_tree)
     assert not contradictions, "\n".join(item.message() for item in contradictions)
 
 
@@ -121,15 +161,19 @@ def test_unclassified_import_of_a_real_member_is_reported_with_file_and_line(tmp
     copied = tmp_path / "src"
     shutil.copytree(_SOURCE_ROOT, copied, ignore=shutil.ignore_patterns("__pycache__"))
     projection = generation.contracts.source.GENERATION_INPUT_PROJECTION
-    assert import_closure.unclassified_imports(projection, copied) == []
+    assert import_closure.unclassified_imports(projection, import_closure.SourceTree(copied)) == []
     member = copied / "generation/cases/generation_cases_seeding.py"
     lines = member.read_text(encoding="utf-8").splitlines()
     member.write_text("\n".join([*lines, "from src.generation import generation_run as _unclassified  # noqa: F401", ""]), encoding="utf-8")
-    reported = import_closure.unclassified_imports(projection, copied)
+    # The changed tree gets a new resolver: cached analyses of the unchanged bytes must not hide the new import.
+    reported = import_closure.unclassified_imports(projection, import_closure.SourceTree(copied))
     assert [(item.importer, item.lineno, item.target) for item in reported] == [
         ("generation/cases/generation_cases_seeding.py", len(lines) + 1, "generation/generation_run.py"),
     ]
-    assert "classify it: add it to the projection or exempt it with a reason" in reported[0].message()
+    message = reported[0].message()
+    assert f"src/generation/cases/generation_cases_seeding.py:{len(lines) + 1} " in message
+    assert "src/generation/generation_run.py" in message
+    assert repr(projection.name) in message
 
 
 def test_unclassified_imports_are_resolved_through_direct_alias_and_lazy_references(tmp_path: Path) -> None:
@@ -165,7 +209,7 @@ def test_unclassified_imports_are_resolved_through_direct_alias_and_lazy_referen
         },
     )
     projection = CodeProjection(name="synthetic", files=("pkg/pkg_member.py", "pkg/__init__.py"))
-    reported = {(item.importer, item.target) for item in import_closure.unclassified_imports(projection, tmp_path)}
+    reported = {(item.importer, item.target) for item in import_closure.unclassified_imports(projection, import_closure.SourceTree(tmp_path))}
     assert reported == {
         ("pkg/pkg_member.py", "pkg/pkg_direct.py"),
         ("pkg/pkg_member.py", "pkg/pkg_aliased.py"),
@@ -190,9 +234,9 @@ def test_runtime_lazy_binding_wins_over_a_stale_type_checking_alias(tmp_path: Pa
         },
     )
     projection = CodeProjection(name="synthetic", files=("pkg/pkg_member.py", "pkg/pkg_old.py"))
-    reported = import_closure.unclassified_imports(projection, tmp_path)
+    reported = import_closure.unclassified_imports(projection, import_closure.SourceTree(tmp_path))
     assert [(item.importer, item.target) for item in reported] == [("pkg/pkg_member.py", "pkg/pkg_new.py")]
-    assert import_closure.contradictory_aliases(projection, tmp_path) == []
+    assert import_closure.contradictory_aliases(projection, import_closure.SourceTree(tmp_path)) == []
 
 
 def test_contradictory_runtime_bindings_of_one_package_name_are_reported_not_resolved(tmp_path: Path) -> None:
@@ -210,7 +254,7 @@ def test_contradictory_runtime_bindings_of_one_package_name_are_reported_not_res
         },
     )
     projection = CodeProjection(name="synthetic", files=("pkg/pkg_member.py", "pkg/pkg_old.py", "pkg/pkg_new.py"))
-    reported = import_closure.contradictory_aliases(projection, tmp_path)
+    reported = import_closure.contradictory_aliases(projection, import_closure.SourceTree(tmp_path))
     assert [(item.initializer, item.name, item.targets) for item in reported] == [
         ("pkg/__init__.py", "chosen", ("pkg/pkg_new.py", "pkg/pkg_old.py")),
     ]
@@ -252,9 +296,31 @@ def test_imports_are_accepted_as_member_exemption_infrastructure_cross_task_or_p
         excluded_markers=("transient",),
         exemptions={"pkg/pkg_exempt.py": "test exemption"},
     )
-    reported = import_closure.unclassified_imports(projection, tmp_path)
+    reported = import_closure.unclassified_imports(projection, import_closure.SourceTree(tmp_path))
     assert [(item.importer, item.target) for item in reported] == [("pkg/pkg_member.py", "pkg/pkg_unclassified.py")]
     assert reported[0].lineno == 1
+
+
+def test_an_included_marker_matching_a_member_no_longer_classifies_cross_task_imports(tmp_path: Path) -> None:
+    """A composition that holds both tasks' code (transient analysis with the steady model) classifies every import of either task."""
+    _write_tree(
+        tmp_path,
+        {
+            "__init__.py": "",
+            "pkg/__init__.py": "",
+            "pkg/pkg_steady_model.py": "from . import pkg_steady_helper\n",
+            "pkg/pkg_steady_helper.py": _ONE,
+            "pkg/pkg_transient_writer.py": "from . import pkg_steady_model\n",
+        },
+    )
+    steady = CodeProjection(name="steady", files=("pkg/pkg_steady_model.py",), excluded_markers=("transient",))
+    transient_part = CodeProjection(name="transient", files=("pkg/pkg_transient_writer.py",), excluded_markers=("steady",))
+    composed = CodeProjection(name="composed", includes=(transient_part, steady))
+
+    reported = import_closure.unclassified_imports(composed, import_closure.SourceTree(tmp_path))
+
+    assert import_closure.unclassified_imports(transient_part, import_closure.SourceTree(tmp_path)) == []
+    assert [(item.importer, item.target) for item in reported] == [("pkg/pkg_steady_model.py", "pkg/pkg_steady_helper.py")]
 
 
 def test_members_resolve_directories_recursively_with_markers_and_never_filter_explicit_files(tmp_path: Path) -> None:
@@ -392,11 +458,26 @@ def test_current_implementation_guard_accepts_the_running_digest_and_refuses_dri
 
     guard(projection, recorded, unit="Run x", remedy="start a new run")
     (tmp_path / "core.py").write_text("value = 2\n", encoding="utf-8")
-    with pytest.raises(ValueError, match=r"^Run x: synthetic implementation changed \(recorded \w{12}, current \w{12}\); start a new run$"):
+    current = projection.sha256()
+
+    def fields(refusal: pytest.ExceptionInfo[ValueError]) -> tuple[bool, bool, bool]:
+        """Whether the refusal opens with the whole unit, names the projection as a word and ends with the whole remedy (the guard's contract)."""
+        message = str(refusal.value)
+        return (
+            re.match(r"Run x\b", message) is not None,
+            re.search(r"\bsynthetic\b", message) is not None,
+            re.search(r"\bstart a new run\W*$", message) is not None,
+        )
+
+    with pytest.raises(ValueError, match="implementation changed") as drift:
         guard(projection, recorded, unit="Run x", remedy="start a new run")
+    assert fields(drift) == (True, True, True)
+    # Both digests keep their roles, each a complete 12-character token.
+    assert re.findall(r"\brecorded ([0-9a-f]+)\b.*\bcurrent ([0-9a-f]+)\b", str(drift.value)) == [(recorded[:12], current[:12])]
     for bad in (None, recorded.upper(), recorded[:-1]):
-        with pytest.raises(ValueError, match=r"^Run x: recorded synthetic implementation digest is missing or malformed; start a new run$"):
+        with pytest.raises(ValueError, match="missing or malformed") as malformed:
             guard(projection, bad, unit="Run x", remedy="start a new run")
+        assert fields(malformed) == (True, True, True)
 
 
 def test_composition_includes_the_included_members_in_members_and_digest(tmp_path: Path) -> None:
@@ -467,6 +548,18 @@ def test_generation_source_identity_includes_input_code_but_input_identity_exclu
     assert "generation/runtime/generation_runtime_comsol.py" in source_members - input_members
 
 
+def test_time_axis_rules_bind_every_identity_that_reads_transient_times() -> None:
+    """An edit of the shared time-axis rules moves Generation, transient conversion, model, training, study and analysis identities."""
+    time_axis = "domain/domain_time_axis.py"
+    source = generation.contracts.source
+    projections = (
+        source.GENERATION_INPUT_PROJECTION,
+        source.GENERATION_SOURCE_PROJECTION,
+        *(table["transient_drying"] for table in _PER_TASK_TABLES.values()),
+    )
+    assert [projection.name for projection in projections if time_axis not in projection.members()] == []
+
+
 @pytest.mark.parametrize(
     ("task_id", "relative_path", "changes_identity"),
     [
@@ -533,12 +626,19 @@ def test_model_projection_covers_fit_and_application_code_but_not_losses_metrics
 
 
 @pytest.mark.parametrize("task_id", sorted(artifact_contracts.ANALYSIS_PROJECTIONS))
-def test_analysis_projection_includes_the_model_projection_of_its_task_only(task_id: str) -> None:
-    """Refuse stale artifacts after prediction-code edits of the same task, never after the other task's artifact code."""
-    model = learning.training.checkpoint.MODEL_PROJECTIONS[task_id]
+def test_analysis_projection_includes_the_model_projections_it_predicts_with(task_id: str) -> None:
+    """Refuse stale artifacts after edits of the prediction code they run, never after the other task's artifact code.
+
+    Transient artifacts also run the steady model (condition C), so they include its projection and the airflow service.
+    """
+    models = learning.training.checkpoint.MODEL_PROJECTIONS
+    expected = {"steady_flow": (models["steady_flow"],), "transient_drying": (models["transient_drying"], models["steady_flow"])}
     analysis = artifact_contracts.ANALYSIS_PROJECTIONS[task_id]
-    assert analysis.includes == (model,)
-    assert set(model.members()) < set(analysis.members())
+    assert analysis.includes == expected[task_id]
+    for model in expected[task_id]:
+        assert set(model.members()) < set(analysis.members())
+    if task_id == "transient_drying":
+        assert {"learning/inference/learning_inference.py", "learning/inference/learning_inference_airflow.py"} <= set(analysis.members())
     other = next(other for other in artifact_contracts.ANALYSIS_PROJECTIONS if other != task_id)
     own_writer = {"steady_flow": "analysis_artifact_generation.py", "transient_drying": "analysis_artifact_transient.py"}
     members = {Path(member).name for member in analysis.members()}
@@ -557,6 +657,8 @@ def test_analysis_projection_includes_the_model_projection_of_its_task_only(task
         ("transient_drying", "analysis/evaluation/evaluation_transient_metrics.py", {"analysis"}),
         ("transient_drying", "learning/transient/learning_transient_curriculum.py", {"training"}),
         ("transient_drying", "analysis/artifacts/analysis_artifact_generation.py", set()),
+        ("transient_drying", "domain/tasks/domain_task_steady_flow.py", {"analysis"}),
+        ("transient_drying", "learning/inference/learning_inference_airflow.py", {"analysis"}),
     ],
 )
 def test_analysis_projection_composes_with_model_and_training_identities(

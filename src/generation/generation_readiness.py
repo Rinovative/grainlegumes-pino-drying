@@ -52,6 +52,9 @@ def _primary_missing(path: Path, *, authored_value: Mapping[str, Any] | None = N
         return [f"{prefix}:sampling"]
     if sampling.get("seed_base") is None:
         missing.append(f"{prefix}:sampling.seed_base")
+    if "kind" in sampling:
+        # A point list's content is admitted by the campaign loader; readiness asks only for an authored list.
+        return [*missing, f"{prefix}:sampling.points"] if not sampling.get("points") else missing
     designs = sampling.get("designs")
     if not isinstance(designs, dict):
         missing.append(f"{prefix}:sampling.designs")

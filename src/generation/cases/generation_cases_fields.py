@@ -2,8 +2,11 @@
 
 Responsibilities:
   - Preserve the maintained multiscale permeability and porosity construction
-  - Use independent label-derived streams for bed, pressure, and moisture fields
+  - Use independent label-derived streams for bed and moisture fields; the inlet pressure row is deterministic in its sampled values
   - Derive the base inlet pressure from the sampled target superficial velocity by Darcy's law on the drawn mean permeability
+  - Solve the scale of the mean-centred inlet shape so that the inlet row has the drawn steepness, and record drawn and realised steepness
+  - Own the one value-level inlet admissibility (structural domain, tilt bound, plateau contribution) that the generator and the
+    intervention replay both call on the same values, and the tilt bound that sampling conditions onto
   - Build a smooth bounded dry-basis initial-moisture field without clipping
 
 Design principles:
@@ -20,7 +23,8 @@ Notes:
     - Scalar permeability uses a lognormal transform parameterized by its configured scale and coefficient of variation; tensor orientation follows a
       smoothed director derived from bed-background gradients.
     - Local porosity texture is centered on a case-level Kozeny-Carman trend with bounded packing scatter, clipped to global guards, then checked
-      against natural or active permeability-OOD mean support.
+      against natural or active permeability-OOD mean support; a density-OOD case is centered on the porosity of its packing record instead,
+      whose porosity and dry bulk density the means of the generated bed must meet, and its permeability stays as drawn.
 
 """
 
@@ -34,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 import numpy as np
-from scipy import signal
+from scipy import signal, special
 
 from src import domain
 from src.generation.contracts import generation_contracts_porosity as porosity_service
@@ -45,6 +49,20 @@ from . import generation_cases_seeding as seeding
 _MINIMUM_AXIS_POINTS = 2
 _EQUAL_PROBABILITY = 0.5
 _MAX_SPATIAL_SUPPORT_ATTEMPTS = 32
+# Relative tolerance to which the mean porosity and the mean dry bulk density of a density-OOD bed must meet its record. The
+# zero-mean texture keeps both to rounding, so only clipping at the global porosity guards can miss it.
+_DENSITY_RECORD_TOLERANCE: Final = 1.0e-3
+# The inlet shape scale is bisected on the precomputed node slopes down to adjacent floats. The final row must then meet the
+# drawn steepness to C * eps * max|1 + q| / min(dx): the rounding of its O(1) relative values, amplified by the 1/dx of
+# np.gradient; C covers the few roundings per node with a margin (8000 sampled ID and plateau rows needed at most 1.4).
+_INLET_SCALE_BISECTION_STEPS: Final = 200
+_INLET_STEEPNESS_ROUNDING_FACTOR: Final = 32.0
+# A shape component whose relative variation (max - min over max|.|) lies below this floor is flat to rounding and is refused,
+# never amplified to unit slope; the authored supports reach down to 2.8e-2 (Gaussian comb) and 0.95 (plateau comb).
+_INLET_COMPONENT_VARIATION_FLOOR: Final = 1e-6
+# The inlet tilt t = a*(2x/L_x - 1) has the relative slope 2|a|/L_x. Decision 250 (5) admits |a| <= share*g*L_x/2, so the tilt
+# keeps at most this share of the drawn steepness g and the solved shape carries the rest.
+_INLET_TILT_STEEPNESS_SHARE: Final = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,46 +191,66 @@ def _array_sha256(field: np.ndarray) -> str:
     return digest.hexdigest()
 
 
+def _correlation_sigma(length_rel: float, *, length_x: float, resolution: float) -> float:
+    """Return the Gaussian kernel width in cells of one relative correlation length (full width at half maximum)."""
+    return length_rel * length_x / math.sqrt(8.0 * math.log(2.0)) / resolution
+
+
 def _multiscale_background(
     shape: tuple[int, int],
     *,
-    resolution: float,
-    length_x: float,
-    coarse_len_rel: float,
-    fine_len_rel: float,
+    sigma_coarse: float,
+    sigma_fine: tuple[float, float],
     coarse_weight: float,
     fine_weight: float,
-    fine_ani_x: float,
-    fine_ani_y: float,
     cross_scale_corr: float,
     random: np.random.Generator,
     label: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return correlated coarse, fine, and weighted multiscale fields."""
+    """Return correlated coarse, fine, and weighted multiscale fields of the kernel widths in cells, the fine one along x and y."""
     if (
-        coarse_len_rel <= 0
-        or fine_len_rel <= 0
-        or fine_ani_x <= 0
-        or fine_ani_y <= 0
+        min(sigma_coarse, *sigma_fine) <= 0
         or not -1 <= cross_scale_corr <= 1
         or min(coarse_weight, fine_weight) < 0
         or not math.isclose(coarse_weight + fine_weight, 1.0, rel_tol=0.0, abs_tol=1e-12)
     ):
         msg = f"{label} multiscale parameters violate their physical domains."
         raise ValueError(msg)
-    denominator = math.sqrt(8.0 * math.log(2.0))
-    sigma_coarse = coarse_len_rel * length_x / denominator / resolution
-    sigma_fine_x = fine_len_rel * length_x / denominator / resolution * fine_ani_x
-    sigma_fine_y = fine_len_rel * length_x / denominator / resolution * fine_ani_y
-    shared_radius = max(sigma_coarse, sigma_fine_x, sigma_fine_y)
+    shared_radius = max(sigma_coarse, *sigma_fine)
     coarse_kernel = _gaussian_kernel(sigma_coarse, sigma_coarse, shared_radius=shared_radius)
-    fine_kernel = _gaussian_kernel(sigma_fine_x, sigma_fine_y, shared_radius=shared_radius)
+    fine_kernel = _gaussian_kernel(*sigma_fine, shared_radius=shared_radius)
     seed_coarse = random.standard_normal(shape)
     independent = random.standard_normal(shape)
     seed_fine = cross_scale_corr * seed_coarse + math.sqrt(max(0.0, 1.0 - cross_scale_corr**2)) * independent
     coarse = _standardize(_convolve(seed_coarse, coarse_kernel), label=f"{label} coarse structure")
     fine = _standardize(_convolve(seed_fine, fine_kernel), label=f"{label} fine structure")
     return coarse, fine, coarse_weight * coarse + fine_weight * fine
+
+
+def _texture_background(
+    shape: tuple[int, int],
+    values: Mapping[str, Any],
+    *,
+    owner: str,
+    resolution: float,
+    length_x: float,
+    random: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the multiscale fields of one texture from its sampled ``<owner>.structure`` lengths, weights and cross-scale correlation."""
+    coarse, fine_x, fine_y = (
+        _correlation_sigma(_finite(values, f"{owner}.structure.{name}"), length_x=length_x, resolution=resolution)
+        for name in ("coarse_len_rel", "fine_len_x_rel", "fine_len_y_rel")
+    )
+    return _multiscale_background(
+        shape,
+        sigma_coarse=coarse,
+        sigma_fine=(fine_x, fine_y),
+        coarse_weight=_finite(values, f"{owner}.structure.coarse_weight"),
+        fine_weight=_finite(values, f"{owner}.structure.fine_weight"),
+        cross_scale_corr=_finite(values, f"{owner}.structure.cross_scale_corr"),
+        random=random,
+        label=owner.replace("_", " "),
+    )
 
 
 def _bed_structure(
@@ -225,20 +263,7 @@ def _bed_structure(
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Generate the maintained bed background and optional local perturbations."""
     length_x = float(x_grid[0, -1] - x_grid[0, 0])
-    coarse, fine, background = _multiscale_background(
-        x_grid.shape,
-        resolution=resolution,
-        length_x=length_x,
-        coarse_len_rel=_finite(values, "bed.structure.coarse_len_rel"),
-        fine_len_rel=_finite(values, "bed.structure.fine_len_rel"),
-        coarse_weight=_finite(values, "bed.structure.coarse_weight"),
-        fine_weight=_finite(values, "bed.structure.fine_weight"),
-        fine_ani_x=_finite(values, "bed.structure.fine_ani_x"),
-        fine_ani_y=_finite(values, "bed.structure.fine_ani_y"),
-        cross_scale_corr=_finite(values, "bed.structure.cross_scale_corr"),
-        random=random,
-        label="bed",
-    )
+    coarse, fine, background = _texture_background(x_grid.shape, values, owner="bed", resolution=resolution, length_x=length_x, random=random)
     local = np.zeros_like(background)
     level = _finite(values, "bed.perturbations.amplitude")
     if level < 0:
@@ -277,12 +302,11 @@ def _bed_structure(
         background,
         {
             "coarse_len_rel": _finite(values, "bed.structure.coarse_len_rel"),
-            "fine_len_rel": _finite(values, "bed.structure.fine_len_rel"),
+            "fine_len_x_rel": _finite(values, "bed.structure.fine_len_x_rel"),
+            "fine_len_y_rel": _finite(values, "bed.structure.fine_len_y_rel"),
             "coarse_weight": _finite(values, "bed.structure.coarse_weight"),
             "fine_weight": _finite(values, "bed.structure.fine_weight"),
             "cross_scale_corr": _finite(values, "bed.structure.cross_scale_corr"),
-            "fine_ani_x": _finite(values, "bed.structure.fine_ani_x"),
-            "fine_ani_y": _finite(values, "bed.structure.fine_ani_y"),
             "perturbation_amplitude": level,
             "coarse_mean": float(np.mean(coarse)),
             "fine_mean": float(np.mean(fine)),
@@ -301,7 +325,7 @@ def _permeability_fields(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Map bed structure to scalar and symmetric positive-definite permeability.
 
-    The local principal-permeability ratio is ``r = 1 + strength * (max_ratio - 1) * |b|**exponent``;
+    The local principal-permeability ratio is ``r = 1 + ratio_excess * |b|**exponent``;
     the principal permeabilities are ``kappa * sqrt(r)`` and ``kappa / sqrt(r)``, so ``k1 / k2 = r``
     and the geometric mean stays ``kappa``.
     """
@@ -315,9 +339,8 @@ def _permeability_fields(
     sigma_theta = max(_finite(values, "permeability.orientation.smooth_len_rel") * length_x / resolution, 1.0)
     orientation_kernel = _gaussian_kernel(sigma_theta, sigma_theta)
     normalized_absolute = np.abs(background) / max(float(np.max(np.abs(background))), np.finfo(np.float64).eps)
-    principal_ratio = 1.0 + _finite(values, "permeability.anisotropy.strength") * (
-        (_finite(values, "permeability.anisotropy.max_ratio") - 1.0) * normalized_absolute ** _finite(values, "permeability.anisotropy.exponent")
-    )
+    exponent = _finite(values, "permeability.anisotropy.exponent")
+    principal_ratio = 1.0 + _finite(values, "permeability.anisotropy.ratio_excess") * normalized_absolute**exponent
     if np.any(principal_ratio <= 0):
         msg = "Principal-permeability ratio must remain positive."
         raise ValueError(msg)
@@ -367,23 +390,30 @@ def _permeability_fields(
     )
 
 
-def _packing_reference(
+def packing_reference(
     values: Mapping[str, Any],
     *,
     coupling: Mapping[str, Any],
     active_ood_unit: str | None,
     packing_scatter_seed: int,
 ) -> dict[str, Any]:
-    """Resolve one fixed case-level KC trend and bounded packing scatter."""
+    """Resolve the case-level porosity of one bed: the fixed KC trend with bounded packing scatter, or the porosity of a density OOD record.
+
+    Such a record changes the packing alone: the permeability stays as drawn in its natural support, so no trend relates it
+    to the porosity and ``eps_kc_trend`` is ``None``.
+    """
     minimum = _finite(values, "eps_min_global")
     maximum = _finite(values, "eps_max_global")
     permeability = _finite(values, "kappa_mean")
     coefficient = float(coupling["A_KC_reference"])
-    trend = porosity_service.solve_reference_porosity(permeability, coefficient, eps_min_global=minimum, eps_max_global=maximum)
     support_kind, support_lower, support_upper = porosity_service.resolve_active_packing_support_for_value(
-        coupling, sampled_kappa_mean=permeability, active_ood_unit=active_ood_unit
+        coupling, sampled_kappa_mean=permeability, eps_bed_ref=_finite(values, "eps_bed_ref"), active_ood_unit=active_ood_unit
     )
-    if support_kind == "natural":
+    trend: float | None = None
+    if support_kind != porosity_service.DENSITY_OOD_SUPPORT:
+        trend = porosity_service.solve_reference_porosity(permeability, coefficient, eps_min_global=minimum, eps_max_global=maximum)
+    center = support_lower if trend is None else trend
+    if support_kind in {"natural", porosity_service.DENSITY_OOD_SUPPORT}:
         active_kappa_support = copy.deepcopy(coupling["effective_joint_permeability_support"])
     else:
         direction = support_kind.removeprefix("kappa_mean_ood_")
@@ -392,7 +422,7 @@ def _packing_reference(
             "lower": float(tail["kappa_lower"]),
             "upper": float(tail["kappa_upper"]),
         }
-    margin = min(trend - support_lower, support_upper - trend)
+    margin = min(center - support_lower, support_upper - center)
     tolerance = 1e-14
     if margin < -tolerance:
         msg = f"Kozeny-Carman trend {trend} lies outside active packing support [{support_lower}, {support_upper}]."
@@ -404,7 +434,7 @@ def _packing_reference(
         margin = 0.0
     sigma = margin / porosity_service.PACKING_SCATTER_TRUNCATION_UPPER
     z = porosity_service.draw_truncated_standard_normal(packing_scatter_seed)
-    reference = trend + sigma * z
+    reference = center + sigma * z
     if not support_lower - tolerance <= reference <= support_upper + tolerance:
         msg = "Packing scatter reference lies outside its active support."
         raise RuntimeError(msg)
@@ -466,6 +496,8 @@ def _porosity_field(
         retained_state = realized_mean < natural_lower
     elif support_kind == "kappa_mean_ood_upper":
         retained_state = realized_mean > natural_upper
+    elif support_kind == porosity_service.DENSITY_OOD_SUPPORT:
+        retained_state = True  # the bed is compared with its record once its density field exists
     else:
         msg = f"Unknown packing scatter support kind {support_kind!r}."
         raise PorositySupportError(msg, retryable=False)
@@ -490,40 +522,150 @@ def _porosity_field(
     return porosity, diagnostics
 
 
-def _pressure_boundary(
-    x_grid: np.ndarray, *, length_y: float, values: Mapping[str, Any], random: np.random.Generator
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Generate one-dimensional inlet pressure in its case-owned stream.
+def inlet_tilt_bound(steepness: float, length_x: float) -> float:
+    """Return the largest admitted inlet tilt amplitude g*L_x/4; sampling maps onto it, ``require_inlet_shape_admissible`` compares |a| exactly."""
+    return _INLET_TILT_STEEPNESS_SHARE * steepness * length_x / 2.0
 
-    The base pressure is Darcy's law on the drawn mean permeability,
-    ``p_base = v_s * mu * L_y / kappa_mean``, for the sampled target superficial velocity ``v_s``
-    (``airflow.superficial_velocity``); the inlet profile is ``p_base * (1 + shape)``. Heterogeneity,
-    anisotropy, the shape terms and the Brinkman term move the realised mean superficial velocity away
-    from ``v_s``; the pilot Generation checks that it stays mostly within about 20 %. Forchheimer drag would add
-    ``rho * beta * L_y * v_s**2`` to ``p_base``. The base pressure is neither capped nor used to reject cases.
+
+def require_inlet_shape_admissible(values: Mapping[str, Any], *, length_x: float) -> None:
+    """
+    Refuse inlet values outside their structural domain, a tilt beyond ``inlet_tilt_bound``, or a plateau without contribution.
+
+    This is the one value-level inlet admissibility: ``_pressure_boundary`` and the intervention replay of the sampling chain
+    call it on the same merged values and compare exactly, so every intervention that sampling admits passes these checks in
+    the generator. A plateau case (positive ``plateau_width``) needs a nonzero comb coefficient ``1 - cos_share`` and a nonzero
+    steepness; a natural pure cosine and a flat row stay admitted. Refusals that depend on the node row (a component flat to
+    rounding, a non-positive row, a missed steepness) cannot be replayed and stay with the generator.
+
+    Raises
+    ------
+    ValueError
+        If a value is not finite or leaves its structural domain, the tilt amplitude exceeds ``inlet_tilt_bound`` of the
+        drawn steepness, or a plateau case has a zero comb coefficient or zero steepness.
+
+    """
+    half_waves, count, bump = (int(_finite(values, f"pressure_bc.{name}")) for name in ("cos_half_waves", "feature_count", "feature_bump"))
+    share, sigma, plateau_width, target, amplitude = (
+        _finite(values, f"pressure_bc.{name}") for name in ("cos_share", "feature_sigma", "plateau_width", "steepness", "linear_amp")
+    )
+    if half_waves < 1 or count < 1 or bump not in {0, 1} or not 0.0 <= share <= 1.0 or sigma <= 0.0 or plateau_width < 0.0 or target < 0.0:
+        msg = "Inlet shape parameters leave their structural domain."
+        raise ValueError(msg)
+    if abs(amplitude) > inlet_tilt_bound(target, length_x):
+        msg = f"Inlet tilt amplitude {amplitude} exceeds the tilt bound g*L_x/4 of the drawn steepness {target} 1/m at L_x = {length_x} m."
+        raise ValueError(msg)
+    if plateau_width > 0.0 and ((1.0 - share) == 0.0 or target == 0.0):
+        msg = f"Plateau case without plateau contribution: comb coefficient 1 - cos_share = {1.0 - share} and steepness {target} 1/m must be > 0."
+        raise ValueError(msg)
+
+
+def _row_steepness(x_axis: np.ndarray, row: np.ndarray) -> float:
+    """Return the steepness g = max|dp/dx| / mean p of one sorted inlet node row (``np.gradient``, as the template tests)."""
+    return float(np.max(np.abs(np.gradient(row, x_axis))) / np.mean(row))
+
+
+def _unit_slope(shape: np.ndarray, x_axis: np.ndarray, *, label: str) -> np.ndarray:
+    """Return one inlet shape component divided by its maximum absolute slope on the node row."""
+    if not np.ptp(shape) > _INLET_COMPONENT_VARIATION_FLOOR * float(np.max(np.abs(shape))):
+        msg = f"Inlet {label} is flat to rounding: its relative variation lies below {_INLET_COMPONENT_VARIATION_FLOOR}."
+        raise ValueError(msg)
+    slope = float(np.max(np.abs(np.gradient(shape, x_axis))))
+    if not math.isfinite(slope) or slope <= np.finfo(np.float64).tiny:
+        msg = f"Inlet {label} has no finite positive slope on the inlet row."
+        raise ValueError(msg)
+    return shape / slope
+
+
+def _feature_comb(x_axis: np.ndarray, *, length_x: float, count: int, offset: float, sigma: float, plateau_width: float) -> np.ndarray:
+    """Return the equally spaced comb of unit features at ``L_x * (i + offset) / count``, each mirrored at both side walls.
+
+    A feature is a Gaussian of width ``sigma`` or, for a positive ``plateau_width``, a smoothed top-hat of that total width
+    with Gaussian flanks ``sigma``. The images ``+-c + 2 k L_x`` (k = -1, 0, 1) make the comb even about x = 0 exactly and
+    about x = L_x up to terms below ``exp(-2 L_x**2 / sigma**2)``, so its slope vanishes at both walls for every centre.
+    """
+    comb = np.zeros_like(x_axis)
+    flank_scale = math.sqrt(2.0) * sigma
+    for index in range(count):
+        centre = length_x * (index + offset) / count
+        for image in (centre, -centre, 2.0 * length_x - centre, 2.0 * length_x + centre, centre - 2.0 * length_x, -centre - 2.0 * length_x):
+            distance = x_axis - image
+            if plateau_width == 0.0:
+                comb += np.exp(-(distance**2) / (2.0 * sigma**2))
+            else:
+                half = 0.5 * plateau_width
+                comb += 0.5 * (special.erf((distance + half) / flank_scale) - special.erf((distance - half) / flank_scale))
+    return comb
+
+
+def _solve_shape_scale(x_axis: np.ndarray, shape: np.ndarray, tilt: np.ndarray, target: float) -> tuple[float, np.ndarray]:
+    """Return the shape scale lambda >= 0 and the relative row ``1 + q``, ``q = lambda*(shape - mean shape) + tilt``, of steepness ``target``.
+
+    The centred shape and the tilt have zero mean, so the row mean is 1. ``np.gradient`` is linear, so the row steepness is
+    ``max|lambda*u_c' + t'|`` on the precomputed slopes: convex in lambda, the tilt's slope at 0 and unbounded above. A target
+    above the tilt-only steepness is met at exactly one lambda below ``(target + max|t'|) / max|u_c'|``, found by bisection.
+    The caller refuses a tilt amplitude beyond ``target * L_x / 4`` (``inlet_tilt_bound``), so the tilt's slope is at most half
+    of every positive target, and zero steepness comes without a tilt: its bracket [0, 0] gives the flat row with lambda = 0.
+    """
+    centred = shape - float(np.mean(shape))
+    shape_slope = np.gradient(centred, x_axis)
+    tilt_slope = np.gradient(tilt, x_axis)
+
+    def steepness(scale: float) -> float:
+        return float(np.max(np.abs(scale * shape_slope + tilt_slope)))
+
+    lower, upper = 0.0, (target + steepness(0.0)) / float(np.max(np.abs(shape_slope)))
+    for _ in range(_INLET_SCALE_BISECTION_STEPS):
+        middle = 0.5 * (lower + upper)
+        if middle in {lower, upper}:
+            break
+        if steepness(middle) < target:
+            lower = middle
+        else:
+            upper = middle
+    scale = min((lower, upper), key=lambda value: abs(steepness(value) - target))
+    return scale, 1.0 + scale * centred + tilt
+
+
+def _pressure_boundary(x_grid: np.ndarray, *, length_x: float, length_y: float, values: Mapping[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+    """Generate the one-dimensional inlet pressure row at its drawn steepness.
+
+    The base pressure is Darcy's law on the drawn mean permeability, ``p_base = v_s * mu * L_y / kappa_mean``, for the
+    sampled target superficial velocity ``v_s`` (``airflow.superficial_velocity``); the row is ``p_base * (1 + q)`` with
+    ``q = lambda * (u - mean u) + t``, so its mean stays ``p_base``. The shape ``u = sign * (w * c + (1 - w) * d)`` mixes
+    the wall-flat cosine ``c = cos(pi n x / L_x)`` and the wall-mirrored feature comb ``d``, each divided by its maximum
+    slope on the node row first; ``t`` is the zero-mean linear tilt; lambda is solved so that the row's steepness equals the
+    drawn ``pressure_bc.steepness`` (``_solve_shape_scale``), and the final row is checked against it to a rounding
+    tolerance. Values outside their structural domain, a tilt amplitude beyond ``g * L_x / 4`` and a plateau case with a zero
+    comb coefficient ``1 - w`` or zero ``g`` are refused first, by ``require_inlet_shape_admissible``, the same check the
+    intervention replay runs, so lambda is positive for every positive drawn ``g`` and a plateau case keeps its comb.
+    Heterogeneity, anisotropy, the shape and the Brinkman term move the realised mean superficial velocity away from ``v_s``.
+    Neither the base pressure nor the depth is capped; a non-positive row is refused, never clipped.
     """
     base = _finite(values, "airflow.superficial_velocity") * domain.physics.contracts.AIR_DYNAMIC_VISCOSITY * length_y / _finite(values, "kappa_mean")
     x_axis = x_grid[0, :]
-    normalized_x = (x_axis - np.min(x_axis)) / max(float(np.ptp(x_axis)), np.finfo(np.float64).eps)
-    shape = _finite(values, "pressure_bc.sin_amp") * np.sin(
-        2.0 * math.pi * _finite(values, "pressure_bc.sin_freq") * normalized_x + _finite(values, "pressure_bc.sin_phase")
+    half_waves = int(_finite(values, "pressure_bc.cos_half_waves"))
+    count = int(_finite(values, "pressure_bc.feature_count"))
+    bump = int(_finite(values, "pressure_bc.feature_bump"))
+    share = _finite(values, "pressure_bc.cos_share")
+    sigma = _finite(values, "pressure_bc.feature_sigma")
+    plateau_width = _finite(values, "pressure_bc.plateau_width")
+    target = _finite(values, "pressure_bc.steepness")
+    require_inlet_shape_admissible(values, length_x=length_x)
+    cosine = _unit_slope(np.cos(math.pi * half_waves * x_axis / length_x), x_axis, label="cosine")
+    comb = _feature_comb(
+        x_axis, length_x=length_x, count=count, offset=_finite(values, "pressure_bc.feature_offset"), sigma=sigma, plateau_width=plateau_width
     )
-    count = int(_finite(values, "pressure_bc.gauss_count"))
-    gaussian_amplitude = _finite(values, "pressure_bc.gauss_amp")
-    if count > 0 and gaussian_amplitude != 0:
-        centers = np.linspace(0.0, 1.0, count + 2)[1:-1]
-        sigma_zero = _finite(values, "pressure_bc.gauss_width")
-        if sigma_zero <= 0:
-            msg = "pressure_bc.gauss_width must be positive when Gaussian pressure terms are active."
-            raise ValueError(msg)
-        sigmas = sigma_zero * (1.0 + _finite(values, "pressure_bc.gauss_jitter") * random.standard_normal(count))
-        sigmas = np.maximum(sigmas, 0.05 * sigma_zero)
-        for center, sigma in zip(centers, sigmas, strict=True):
-            shape += gaussian_amplitude / count * np.exp(-((normalized_x - center) ** 2) / (2.0 * sigma**2))
-    shape += _finite(values, "pressure_bc.linear_amp") * (2.0 * normalized_x - 1.0)
-    inlet = base * (1.0 + shape)
+    shape = (1.0 if bump == 1 else -1.0) * (share * cosine + (1.0 - share) * _unit_slope(comb, x_axis, label="feature comb"))
+    tilt = _finite(values, "pressure_bc.linear_amp") * (2.0 * x_axis / length_x - 1.0)
+    scale, relative = _solve_shape_scale(x_axis, shape, tilt, target)
+    inlet = base * relative
     if not np.isfinite(inlet).all() or np.any(inlet <= 0.0):
         msg = "Generated inlet pressure must remain finite and strictly positive without clipping."
+        raise ValueError(msg)
+    realised = _row_steepness(x_axis, inlet)
+    tolerance = _INLET_STEEPNESS_ROUNDING_FACTOR * float(np.finfo(np.float64).eps) * float(np.max(np.abs(relative))) / float(np.min(np.diff(x_axis)))
+    if not abs(realised - target) <= tolerance:
+        msg = f"Inlet shape scale bisection missed the drawn steepness {target} 1/m by more than {tolerance} 1/m."
         raise ValueError(msg)
     field = np.zeros_like(x_grid)
     field[0, :] = inlet
@@ -533,6 +675,12 @@ def _pressure_boundary(
         "minimum": float(np.min(inlet)),
         "maximum": float(np.max(inlet)),
         "unit": "Pa",
+        "feature_form": "plateau" if plateau_width > 0.0 else "gaussian",
+        "steepness_drawn": target,
+        "steepness_realised": realised,
+        "steepness_unit": "1/m",
+        "shape_scale": scale,
+        "depth": 1.0 - float(np.min(inlet)) / float(np.mean(inlet)),
     }
 
 
@@ -546,20 +694,7 @@ def _initial_moisture(
     random: np.random.Generator,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Generate the independent smooth bounded dry-basis moisture realization."""
-    _base, _smooth, latent = _multiscale_background(
-        shape,
-        resolution=resolution,
-        length_x=length_x,
-        coarse_len_rel=_finite(values, "initial_moisture.structure.coarse_len_rel"),
-        fine_len_rel=_finite(values, "initial_moisture.structure.fine_len_rel"),
-        coarse_weight=_finite(values, "initial_moisture.structure.coarse_weight"),
-        fine_weight=_finite(values, "initial_moisture.structure.fine_weight"),
-        fine_ani_x=_finite(values, "initial_moisture.structure.fine_ani_x"),
-        fine_ani_y=_finite(values, "initial_moisture.structure.fine_ani_y"),
-        cross_scale_corr=_finite(values, "initial_moisture.structure.cross_scale_corr"),
-        random=random,
-        label="initial moisture",
-    )
+    _base, _smooth, latent = _texture_background(shape, values, owner="initial_moisture", resolution=resolution, length_x=length_x, random=random)
     latent -= np.mean(latent)
     maximum_absolute = float(np.max(np.abs(latent)))
     if maximum_absolute <= np.finfo(np.float64).eps:
@@ -650,9 +785,9 @@ def _generate_spatial_fields_once(
 ) -> SpatialFields:
     """Generate one deterministic profile-owned spatial input set."""
     if simulation_profile == profiles.STEADY_FLOW_PROFILE:
-        required_seeds = {"bed", "pressure_bc", "packing_scatter"}
+        required_seeds = {"bed", "packing_scatter"}
     elif simulation_profile == profiles.TRANSIENT_DRYING_PROFILE:
-        required_seeds = {"bed", "pressure_bc", "initial_moisture", "packing_scatter"}
+        required_seeds = {"bed", "initial_moisture", "packing_scatter"}
     else:
         available = ", ".join(profiles.available_profiles())
         msg = f"Unknown simulation_profile {simulation_profile!r}. Available profiles: {available}."
@@ -703,12 +838,7 @@ def _generate_spatial_fields_once(
         values=values,
         reference=porosity_reference,
     )
-    pressure, pressure_metadata = _pressure_boundary(
-        x_grid,
-        length_y=length_y,
-        values=values,
-        random=np.random.default_rng(seeds["pressure_bc"]),
-    )
+    pressure, pressure_metadata = _pressure_boundary(x_grid, length_x=length_x, length_y=length_y, values=values)
     columns = {
         "x": x_grid,
         "y": y_grid,
@@ -776,6 +906,11 @@ def _generate_spatial_fields_once(
             msg = "eps_bed_ref must lie strictly inside (0, 1)."
             raise ValueError(msg)
         dry_bulk_density = _finite(values, "rho_bu_dry_ref") * (1.0 - porosity) / (1.0 - eps_bed_ref)
+        if porosity_reference["packing_scatter_support_kind"] == porosity_service.DENSITY_OOD_SUPPORT:
+            realized = {"eps_bed_ref": float(np.mean(porosity)), "rho_bu_dry_ref": float(np.mean(dry_bulk_density))}
+            if not all(math.isclose(mean, _finite(values, name), rel_tol=_DENSITY_RECORD_TOLERANCE) for name, mean in realized.items()):
+                msg = f"The generated bed does not meet its density record in the means {realized}."
+                raise PorositySupportError(msg, retryable=True)
         initial_water = dry_bulk_density * moisture
         columns["X_0_db_field"] = moisture
         metadata["initial_moisture"] = moisture_metadata
@@ -834,7 +969,7 @@ def generate_spatial_fields(
     if "packing_scatter" not in seeds:
         msg = "Spatial generation requires one packing_scatter semantic seed."
         raise ValueError(msg)
-    porosity_reference = _packing_reference(
+    porosity_reference = packing_reference(
         values, coupling=porosity_coupling, active_ood_unit=active_ood_unit, packing_scatter_seed=int(seeds["packing_scatter"])
     )
     rejection_reasons: list[str] = []

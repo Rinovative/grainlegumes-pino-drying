@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Check campaign continuations, source snapshots, and storage containment
+  - Check that a blocked campaign whose node job never ends stops the driver after the completion's settle bound
   - Check that a public run freezes the source, including uncommitted changes, and submits its controller as a driver job from the login node
   - Check that the public minimum-success-rate amendment is a read-only admission delegating to the service operation
   - Check the printed stages, the live board cadence, and the one plain report of an expected failure
@@ -24,6 +25,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -163,10 +165,22 @@ def test_canonical_campaign_fails_on_an_undecided_failure_that_persists_through_
     port.responses["submit-campaign"] = [_resumed()]
     port.responses["campaign-status"] = [undecided, undecided, undecided]
     port.responses["resume-campaign"] = [_resumed(), _resumed()]
-    with pytest.raises(
-        GenerationControllerError, match=r"case_0001.*fail-case .* MATERIAL CASE_ID --reason-code CODE --detail TEXT.*rerun the same command"
-    ):
+    with pytest.raises(GenerationControllerError, match="lentil case_0001") as failure:
         GenerationController(port).run(_canonical_plan(), _CONFIG, max_admission_cases=1)
+    instruction = re.search(r"`([^`]*fail-case[^`]*)`", str(failure.value))
+    assert instruction is not None
+    assert shlex.split(instruction[1]) == [
+        "./scripts/generation",
+        "fail-case",
+        _CANONICAL,
+        "MATERIAL",
+        "CASE_ID",
+        "--reason-code",
+        "CODE",
+        "--detail",
+        "TEXT",
+    ]
+    assert "rerun the same command" in str(failure.value)  # docs/03_generation.md: record the failure, then rerun the same command
     assert _operations(port)[-5:] == ["campaign-status", "resume-campaign", "campaign-status", "resume-campaign", "campaign-status"]
 
 
@@ -253,14 +267,16 @@ def test_canonical_campaign_fails_on_an_unfillable_deficit_with_the_success_rate
     unfilled = _canonical_status(
         campaign_state=_QUIESCENT, case_states=("failed", "successful"), terminal_decisions=("failed", "successful"), replacement_deficit=1
     )
-    unfilled = json.dumps({**json.loads(unfilled), "success_rate_stop": "Stopped: lentil (test): k/n 1/2. Lower s with amend-replacements."})
+    stop = "Stopped: lentil (test): k/n 1/2. Lower s with amend-replacements."
+    unfilled = json.dumps({**json.loads(unfilled), "success_rate_stop": stop})
     port.responses["submit-campaign"] = [_resumed()]
     port.responses["campaign-status"] = [unfilled, unfilled, unfilled]
     port.responses["resume-campaign"] = [_resumed(), _resumed()]
-    with pytest.raises(
-        GenerationControllerError, match=r"1 unfilled success slot\(s\) and no pending or running job\. Stopped: .*amend-replacements"
-    ):
+    with pytest.raises(GenerationControllerError, match=re.escape(stop)) as failure:
         GenerationController(port).run(_canonical_plan(), _CONFIG)
+    deficit = re.search(r"(\d+) unfilled success slot", str(failure.value))
+    assert deficit is not None
+    assert deficit[1] == "1"  # the status's replacement_deficit
     assert _operations(port)[-5:] == ["campaign-status", "resume-campaign", "campaign-status", "resume-campaign", "campaign-status"]
 
 
@@ -644,7 +660,9 @@ def test_legacy_campaign_plan_is_rejected_before_submission(port: FakePort) -> N
 def test_preflight_checks_execution_readiness_without_starting_work(port: FakePort) -> None:
     """Readiness reads the resource contract, the node launcher and the COMSOL version, and submits nothing."""
     result = GenerationController(port).preflight(_canonical_plan())
-    assert result == f"PREFLIGHT COMPLETE: plan={_CANONICAL} kind=campaign host=shared-filesystem COMSOL=COMSOL Multiphysics 6.4.0.293"
+    assert result.startswith("PREFLIGHT COMPLETE")
+    fields = dict(re.findall(r"(\w+)=(.+?)(?= \w+=|$)", result))
+    assert fields == {"plan": _CANONICAL, "kind": "campaign", "host": "shared-filesystem", "COMSOL": "COMSOL Multiphysics 6.4.0.293"}
     assert _operations(port) == ["validate-config"]
 
 
@@ -735,20 +753,27 @@ def test_executing_controller_schedules_only_explicit_compute_continuation(
     assert len(metadata_calls) == (0 if initial_compute else 2 if needs_compute else 3)
 
 
-@pytest.mark.parametrize("field", ["success_rate_stop", "admission_cap_stop"])
+@pytest.mark.parametrize("field", ["success_rate_stop", "admission_cap_stop", "point_list_stop"])
 def test_blocked_campaign_names_its_stop_and_its_restart_preserves_admission_and_scientific_flags(port: FakePort, field: str) -> None:
-    """A blocked campaign reports its success-rate or cap stop from its status; following the continuation keeps the original constraints."""
+    """A blocked campaign reports its success-rate, cap or point-list stop from its status; its continuation keeps the original constraints."""
     plan = _canonical_plan()
     plan.payload["scientific_overrides"] = {"materials": ["lentil"], "duration_hours": 4, "revision": "producer-fix"}
+    stop = "Stopped: lentil (test): k/n 1/4."
     port.responses["submit-campaign"] = [json.dumps({"campaign_run_id": _CANONICAL, "state": "blocked"})]
-    port.responses["campaign-status"] = [json.dumps({"campaign_run_id": _CANONICAL, field: "Stopped: lentil (test): k/n 1/4."})]
-    with pytest.raises(GenerationControllerError, match=r"blocked\. Stopped: lentil \(test\): k/n 1/4") as failure:
+    port.responses["campaign-status"] = [json.dumps({"campaign_run_id": _CANONICAL, field: stop})]
+    with pytest.raises(GenerationControllerError, match="blocked") as failure:  # the sibling stops name another state
         GenerationController(port).run(plan, _CONFIG, max_admission_cases=2)
-    continuation = failure.value.report()
-    assert "--revision producer-fix" in continuation
-    assert "--max-admission-cases 2" in continuation
-    assert "--materials lentil" in continuation
-    assert "--duration-hours 4" in continuation
+    assert stop in str(failure.value)
+    assert failure.value.next_command is not None
+    continuation = shlex.split(failure.value.next_command)
+    assert continuation[:3] == ["./scripts/generation", "run", _CONFIG]
+    # Every flag-value pair, each once in any order: a repeated flag would leave the CLI to refuse or override one of its values.
+    assert sorted(zip(continuation[3::2], continuation[4::2], strict=True)) == [
+        ("--duration-hours", "4"),
+        ("--materials", "lentil"),
+        ("--max-admission-cases", "2"),
+        ("--revision", "producer-fix"),
+    ]
 
 
 def test_normal_resource_flags_reach_inspection_submission_and_restart(port: FakePort) -> None:
@@ -903,14 +928,15 @@ def test_public_revision_reaches_the_resolved_campaign_and_its_continuation(
     assert [unit["input_identity"] for unit in revised["units"]] == [unit["input_identity"] for unit in plain["units"]]
 
 
-@pytest.mark.parametrize("label", ["Upper", "dot.v2", "-lead", "trail-", "a--b", "nested/label", ""])
-def test_public_run_refuses_a_malformed_revision_before_any_source_is_frozen(label: str, monkeypatch: Any, capsys: Any, tmp_path: Path) -> None:
-    """The label grammar is checked on the login node before admission, so a typo never freezes a snapshot."""
+def test_public_run_refuses_a_malformed_revision_before_any_source_is_frozen(monkeypatch: Any, capsys: Any, tmp_path: Path) -> None:
+    """The label grammar (its spellings are the identity test's) is checked on the login node before admission, so a typo never freezes a snapshot."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(host_service, "admit_source", lambda *_args, **_kwargs: pytest.fail("source admitted for a malformed revision"))
 
-    assert public_cli.main(["run", "campaign.yaml", f"--revision={label}", "--dry-run"]) == 2
-    assert "Revision" in capsys.readouterr().err
+    assert public_cli.main(["run", "campaign.yaml", "--revision=Upper", "--dry-run"]) == 2
+    refusal = capsys.readouterr().err
+    assert "Revision" in refusal
+    assert "'Upper'" in refusal  # the refused label
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -1063,6 +1089,7 @@ def test_scheduled_run_prints_a_returned_json_object_as_one_line_without_a_file_
         assert printed == ""
     else:
         digest = hashlib.sha256(output.encode()).hexdigest()[:12]
+        # The receipt line is documented (docs/03_generation.md, log table): OPERATION, size, digest and the step's state.
         assert printed == f"resume-campaign: JSON result returned to the driver ({len(output)} bytes, sha256 {digest}){state}\n"
         assert captured.out == ""  # stdout stays the step's own result
         assert not list(layout.logs.glob("python-resume-campaign.*"))
@@ -1100,6 +1127,39 @@ def test_completed_campaign_waits_until_its_node_jobs_have_ended(port: FakePort,
     assert isinstance(result, LeafResult)
     assert result.result == "OK"
     assert _operations(port)[-3:] == ["campaign-status", "resume-campaign", "campaign-status"]
+
+
+def test_a_blocked_campaign_whose_node_job_never_ends_stops_the_driver_after_the_settle_bound(port: FakePort, monkeypatch: Any) -> None:
+    """A blocked campaign drains with its state kept; the driver polls for the completion's settle bound, then stops naming the job."""
+    monkeypatch.setattr("src.generation.generation_controller.time.sleep", lambda _: None)
+    _advance_clock_per_read(monkeypatch, seconds=900.0)
+    status = _canonical_status(campaign_state="active", case_states=("failed", "successful"), terminal_decisions=("failed", "successful"))
+    draining = json.dumps({**json.loads(status), "running_jobs": 1, "open_node_jobs": 1, "blocked_drain_job_ids": ["7001"]})
+    port.responses["submit-campaign"] = [_resumed("active")]
+    port.responses["campaign-status"] = [draining] * 3
+    port.responses["resume-campaign"] = [_resumed("active")] * 2
+    with pytest.raises(GenerationControllerError, match=r"node jobs 7001 did not end within 1800 s; it keeps state 'active'"):
+        GenerationController(port).run(_canonical_plan(), _CONFIG)
+    # Polled at 0 s and 900 s, stopped at the third read (1800 s); nothing but status and resume reached the campaign.
+    assert _operations(port)[-5:] == ["campaign-status", "resume-campaign", "campaign-status", "resume-campaign", "campaign-status"]
+    assert set(_operations(port)) == {"validate-config", "prepare-campaign-inputs", "submit-campaign", "campaign-status", "resume-campaign"}
+
+
+def test_a_blocked_drain_with_an_exited_worker_and_an_unfilled_slot_stops_only_at_the_settle_bound(port: FakePort, monkeypatch: Any) -> None:
+    """A worker's exit receipt leaves no open node job while its live queue row keeps the drain; the failure window never stops it."""
+    monkeypatch.setattr("src.generation.generation_controller.time.sleep", lambda _: None)
+    _advance_clock_per_read(monkeypatch, seconds=600.0)
+    unfilled = _canonical_status(
+        campaign_state=_QUIESCENT, case_states=("failed", "successful"), terminal_decisions=("failed", "successful"), replacement_deficit=1
+    )
+    draining = json.dumps({**json.loads(unfilled), "open_node_jobs": 0, "blocked_drain_job_ids": ["7001"]})
+    port.responses["submit-campaign"] = [_resumed()]
+    port.responses["campaign-status"] = [draining] * 4
+    port.responses["resume-campaign"] = [_resumed()] * 3
+    with pytest.raises(GenerationControllerError, match=r"node jobs 7001 did not end within 1800 s; it keeps state 'completed_with_failures'"):
+        GenerationController(port).run(_canonical_plan(), _CONFIG)
+    # Polled at 0, 600 and 1200 s, past the 120 s failure window, and stopped at the fourth read (1800 s).
+    assert _operations(port).count("campaign-status") == 4
 
 
 def _live_case(case_id: str, state: str = "running", *, simulated: float | None = None, **extra: Any) -> dict[str, Any]:
@@ -1187,7 +1247,10 @@ def test_each_stage_prints_its_line_and_its_duration(port: FakePort, capsys: pyt
 def test_board_appears_on_a_state_change_and_a_compact_line_every_minute_but_not_at_every_poll(
     port: FakePort, monkeypatch: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Progress alone prints one compact line per running case after 60 s; only a changed case state reprints the whole board."""
+    """The driver feeds the board its own clock: one board at the first poll and at a state change, one compact line after 60 s.
+
+    The board's rows, cadence and stale mark are the monitoring tests'; this only checks that the controller wires them.
+    """
 
     def two(simulated: float) -> str:
         return _live_status(_live_case("case_0001", simulated=simulated), _live_case("case_0002", "never_started"))
@@ -1195,25 +1258,9 @@ def test_board_appears_on_a_state_change_and_a_compact_line_every_minute_but_not
     finished = _live_status(_live_case("case_0001", "successful", elapsed="00:10:00"), _live_case("case_0002", simulated=50.0))
     _poll(port, monkeypatch, [two(100.0), two(200.0), two(300.0), finished], seconds_per_poll=30.0)
     printed = capsys.readouterr().out
-    first, second = _boards(printed)
-    assert first[0].startswith("Board  done 0  running 1  waiting 1  failed 0  of 2  elapsed 0 s")
-    assert any("simulated 0.02778 h" in line for line in first)
-    assert any("case_0002  waiting  not started yet" in line for line in first)
-    assert second[0].startswith("Board  done 1  running 1  waiting 0  failed 0  of 2  elapsed 1 min 30 s")
-    assert any("case_0001  done" in line and "took 10 min" in line for line in second)
+    assert len(_boards(printed)) == 2  # the first poll and the poll at which case_0001 finished
     compact = [line for line in printed.splitlines() if "lentil/case_0001  simulated" in line]
     assert len(compact) == 1  # polls at 30 s and 60 s: only the one at 60 s is a full minute after the board
-    assert "simulated 0.08333 h" in compact[0]
-
-
-def test_a_case_with_a_nonzero_window_start_shows_the_simulated_time_past_the_start(
-    port: FakePort, monkeypatch: Any, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A case whose persisted time window starts at 24 h shows its simulated time counted from that start."""
-    case = _live_case("case_0001", simulated=25 * 3600.0, physical_start_hours=24.0, physical_horizon_hours=4.0)
-    _poll(port, monkeypatch, [_live_status(case)], seconds_per_poll=1.0)
-    (board,) = _boards(capsys.readouterr().out)
-    assert any("case_0001" in line and "simulated 1 h" in line for line in board)
 
 
 @pytest.mark.parametrize("failing", ["prepare-campaign-inputs", "submit-campaign"])
@@ -1227,17 +1274,6 @@ def test_logs_are_attached_once_the_campaign_exists_also_when_its_submission_fai
     campaign = common.paths.resolve_generation_campaign_directory(*parts, storage_root=port.storage)
     assert port.attached == ([] if failing == "prepare-campaign-inputs" else [campaign])
     assert campaign.is_dir() is (failing == "submit-campaign")
-
-
-def test_a_running_case_without_new_solver_evidence_is_marked_after_ten_minutes(
-    port: FakePort, monkeypatch: Any, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The mark counts from when the board last saw the evidence change, not from the receipt's own heartbeat."""
-    still = _live_status(_live_case("case_0001", simulated=100.0))
-    _poll(port, monkeypatch, [still, still, still], seconds_per_poll=400.0)
-    lines = capsys.readouterr().out.splitlines()
-    marked = [line for line in lines if "no progress" in line]
-    assert [line.endswith("no progress for 13 min") for line in marked] == [True]  # compact lines at 400 s and 800 s; only the second is stale
 
 
 def _undecided_failure_run(port: FakePort, monkeypatch: Any) -> tuple[list[str], GenerationControllerError]:
@@ -1362,9 +1398,11 @@ def test_an_expected_failure_carries_its_stage_and_continuation_for_the_one_plai
     """The error, not the controller, reports the failure: FAILED with the stage and message, then the command that continues."""
     _operations_seen, error = _undecided_failure_run(port, monkeypatch)
     assert error.stage == "campaign submission and reconciliation"
-    assert (
-        error.report() == f"FAILED: campaign submission and reconciliation: {error}\nNext: ./scripts/generation run {_CONFIG} --max-admission-cases 1"
-    )
+    assert error.next_command is not None
+    assert shlex.split(error.next_command) == ["./scripts/generation", "run", _CONFIG, "--max-admission-cases", "1"]
+    failed, following = error.report().splitlines()
+    assert failed == f"FAILED: {error.stage}: {error}"  # documented: FAILED: STAGE: MESSAGE, then Next: COMMAND
+    assert following == f"Next: {error.next_command}"
     assert "FAILED" not in capsys.readouterr().err
     assert GenerationControllerError("plain").report() == "plain"
 
@@ -1383,7 +1421,10 @@ def test_a_failure_before_a_run_carries_its_stage_and_the_dry_run_that_checks_th
         port.responses["validate-config"] = [GenerationCommandError("validate-config", 2, "invalid resources")]
         with pytest.raises(GenerationCommandError):
             controller.preflight(_canonical_plan())
-    assert capsys.readouterr().err.startswith(f"FAILED: {step}\nNext: ./scripts/generation run {_CONFIG} --dry-run")
+    failed, following, *_traceback = capsys.readouterr().err.splitlines()
+    assert failed == f"FAILED: {step}"
+    assert following.startswith("Next: ")
+    assert shlex.split(following.removeprefix("Next: ")) == ["./scripts/generation", "run", _CONFIG, "--dry-run"]
 
 
 def test_a_failing_status_suggests_no_dry_run(port: FakePort, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1402,9 +1443,11 @@ def test_an_unexpected_failure_is_still_reported_by_the_controller_before_its_tr
     port.responses["submit-campaign"] = [GenerationCommandError("submit-campaign", 3, "boom")]
     with pytest.raises(GenerationCommandError):
         GenerationController(port).run(_canonical_plan(), _CONFIG)
-    assert capsys.readouterr().err.startswith(
-        f"FAILED: campaign submission and reconciliation\ncampaign_run_id: {_CANONICAL}\nNext: ./scripts/generation run"
-    )
+    failed, identity, following, *_traceback = capsys.readouterr().err.splitlines()
+    assert failed == "FAILED: campaign submission and reconciliation"
+    assert identity.rpartition(": ")[2] == _CANONICAL
+    assert following.startswith("Next: ")
+    assert shlex.split(following.removeprefix("Next: ")) == ["./scripts/generation", "run", _CONFIG]
 
 
 def test_public_run_reports_an_expected_failure_as_one_plain_report_with_its_exit_status(
@@ -1431,9 +1474,10 @@ def test_public_run_reports_an_expected_failure_as_one_plain_report_with_its_exi
     monkeypatch.setattr(public_cli.host_service, "admit_source", lambda *_args, **_kwargs: _admission(uncommitted=True))
     monkeypatch.setattr(public_cli.controller_service, "GenerationController", Controller)
     assert public_cli.main(["run", _CONFIG]) == failure.exit_code
-    assert capsys.readouterr().err.endswith(
-        "FAILED: campaign submission and reconciliation: campaign failed\nNext: ./scripts/generation run campaign.yaml\n"
-    )
+    lines = capsys.readouterr().err.splitlines()
+    assert [line for line in lines if line.startswith("FAILED")] == [f"FAILED: {failure.stage}: campaign failed"]
+    assert lines[-1].startswith("Next: ")
+    assert shlex.split(lines[-1].removeprefix("Next: ")) == ["./scripts/generation", "run", "campaign.yaml"]
 
 
 def test_the_driver_job_is_submitted_with_an_unbuffered_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

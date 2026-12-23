@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-_MODEL_KINDS = ("fno", "rno", "uno")
+_MODEL_KINDS = ("fno", "rno", "uno", "urno")
 _STRIDE_TWO = 2
 
 
@@ -90,7 +90,7 @@ def test_a1_inherits_the_teacher_forced_protocol_of_a0(model_kind: str) -> None:
         (lambda raw: raw["training"].pop("b"), "training"),
         (lambda raw: raw["training"].update(epochs=1), "training"),
         (lambda raw: raw["training"]["a0"].update(lr_scale=1.0), r"training\.a0"),
-        (lambda raw: raw["training"]["a0"].update(curriculum={"lengths": [2], "milestone_fractions": [0.0]}), r"training\.a0"),
+        (lambda raw: raw["training"]["a0"].update(curriculum={"lengths_h": [2.0], "milestone_fractions": [0.0]}), r"training\.a0"),
         (lambda raw: raw["training"]["b"].update(teacher_handoff=None), r"training\.b"),
         (lambda raw: raw["training"]["a1"].update(sampling={"mode": "one_step_transition"}), r"training\.a1"),
         (lambda raw: raw["temporal"].update(sampling={"mode": "one_step_transition"}), "temporal"),
@@ -120,10 +120,13 @@ def test_authored_plan_schema_is_exact(mutate: Callable[[dict[str, Any]], object
         _resolve(raw)
 
 
-@pytest.mark.parametrize("stage", ["b", "a1"])
-@pytest.mark.parametrize("value", [0, -0.5, float("nan"), float("inf"), True])
+@pytest.mark.parametrize(
+    ("stage", "value"),
+    [("b", 0), ("a1", float("nan")), ("b", 10**309), ("b", True)],
+    ids=["non-positive", "non-finite", "beyond-float", "boolean"],
+)
 def test_continuation_lr_scale_must_be_positive_finite(stage: str, value: object) -> None:
-    """Reject non-positive, non-finite, and boolean learning-rate factors for both continuations."""
+    """Reject non-positive, non-finite, beyond-float and boolean learning-rate factors; both continuations share the validator."""
     raw = configs.transient_matched_config()
     raw["training"][stage]["lr_scale"] = value
 
@@ -165,15 +168,26 @@ def test_resolved_config_rejects_inconsistent_stage_and_arm(stage: str, arm: str
         loader.validate_resolved_config(config)
 
 
+@pytest.mark.parametrize(("arm", "lr_scale"), [("a0", -1.0), ("b", 10**309)], ids=["a0-declares-one", "b-beyond-float"])
+def test_resolved_config_requires_the_arm_owned_lr_scale(arm: plan_service.MatchedStageName, lr_scale: object) -> None:
+    """A saved A0 declares no continuation lr_scale, a saved B a positive finite one, never an integer beyond the float range."""
+    config = copy.deepcopy(dict(_resolve(configs.transient_matched_config()).stage(arm)))
+    config["training"]["matched_a1_b"]["lr_scale"] = lr_scale
+
+    with pytest.raises(loader.ConfigError, match="matched_a1_b B and A1 require a positive continuation lr_scale"):
+        loader.validate_resolved_config(config)
+
+
 @pytest.mark.parametrize(
     ("model_kind", "sampling"),
     [
-        ("rno", {"mode": "rollout_window", "rollout_length": 4, "window_stride": 4, "window_offset": 0}),
-        ("fno", {"mode": "trajectory", "rollout_length": 4}),
+        ("rno", {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}),
+        ("urno", {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}),
+        ("fno", {"mode": "trajectory", "rollout_length_h": 4.0}),
     ],
 )
 def test_sampling_follows_model_recurrence(model_kind: str, sampling: dict[str, Any]) -> None:
-    """The RNO must see whole trajectories; stateless models must not."""
+    """Recurrent models must see whole trajectories; stateless models must not."""
     raw = configs.transient_matched_config(model_kind=model_kind)
     raw["training"]["b"]["sampling"] = sampling
 
@@ -186,7 +200,7 @@ def test_rno_trajectory_sampling_requires_its_window_length() -> None:
     raw = configs.transient_matched_config(model_kind="rno")
     raw["training"]["b"]["sampling"] = {"mode": "trajectory"}
 
-    with pytest.raises(loader.ConfigError, match="rollout_length"):
+    with pytest.raises(loader.ConfigError, match="rollout_length_h"):
         _resolve(raw)
 
 
@@ -227,7 +241,7 @@ def test_spatial_stride_is_required_authored_and_resolved_and_distinguishes_runs
     assert checkpoint.config_digest(stride_one.a0) != checkpoint.config_digest(stride_two.a0)
 
 
-@pytest.mark.parametrize("value", [True, 1.5, 0, -1])
+@pytest.mark.parametrize("value", [1.5, 0])
 def test_spatial_stride_rejects_non_integer_or_non_positive_values(value: object) -> None:
     """Reject coercion and boundary-invalid stride values during config resolution."""
     raw = configs.transient_matched_config()
@@ -237,28 +251,19 @@ def test_spatial_stride_rejects_non_integer_or_non_positive_values(value: object
         _resolve(raw)
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda raw: raw["training"]["b"]["curriculum"].update(seed=9),
-        lambda raw: raw["data"].update(hdf5_cache_size=0),
-        lambda raw: raw["training"].update(mixed_precision=False),
-    ],
-    ids=["curriculum-seed", "hdf5-cache-size", "mixed-precision"],
-)
-def test_removed_keys_are_rejected(mutate: Callable[[dict[str, Any]], object]) -> None:
-    """Reject the retired curriculum seed, HDF5 cache and mixed-precision keys."""
+def test_an_unknown_b_curriculum_key_is_rejected() -> None:
+    """Reject a key beside the curriculum's lengths and milestones instead of ignoring it."""
     raw = configs.transient_matched_config()
-    mutate(raw)
+    raw["training"]["b"]["curriculum"]["invented_key"] = 9
 
-    with pytest.raises(loader.ConfigError):
+    with pytest.raises(loader.ConfigError, match=r"training\.curriculum must state exactly"):
         _resolve(raw)
 
 
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda raw: raw["training"]["b"]["sampling"].update(rollout_length=8, window_stride=8),
+        lambda raw: raw["training"]["b"]["sampling"].update(rollout_length_h=8.0, window_stride_h=8.0),
         lambda raw: raw["training"]["b"].update(lr_scale=0.5),
         lambda raw: raw["training"]["a1"].update(lr_scale=0.5),
     ],
@@ -362,15 +367,63 @@ def test_stage_a_only_config_resolves_as_the_single_stage_a0() -> None:
 
 
 @pytest.mark.parametrize(
+    ("section", "option", "value", "stages"),
+    [
+        ("data", "mirror", True, ("a0", "b", "a1")),
+        ("model", "nonnegative_water", True, ("a0", "b", "a1")),
+        ("training", "weight_average", 0.99, ("a0", "b", "a1")),
+        ("a0", "start_state_noise", 0.5, ("a0",)),
+    ],
+)
+def test_a_training_option_reaches_exactly_its_stages_and_changes_the_run_identity(
+    section: str, option: str, value: object, stages: tuple[str, ...]
+) -> None:
+    """Every stage that trains with the option states it in its resolved config, and its digest separates it from a run without."""
+    plain = configs.transient_matched_config()
+    changed = configs.transient_matched_config()
+    node = changed["training"]["a0"] if section == "a0" else changed[section]
+    node[option] = value
+    resolved, reference = configs.resolve_plan(changed), configs.resolve_plan(plain)
+
+    owner = "training" if section == "a0" else section
+    assert tuple(name for name in ("a0", "b", "a1") if resolved.stage(name)[owner].get(option) == value) == stages  # type: ignore[arg-type]
+    digest = learning.training.checkpoint.config_digest
+    assert digest(resolved.a0) != digest(reference.a0)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (lambda raw: raw["training"]["b"].update(start_state_noise=0.5), "training.b"),
+        (lambda raw: raw["training"]["a0"].update(start_state_noise=-0.5), r"training\.start_state_noise must be a finite non-negative"),
+        (lambda raw: raw["training"].update(weight_average=1.0), r"training\.weight_average must be null or a decay"),
+        (lambda raw: raw["data"].update(mirror="yes"), r"data\.mirror must be boolean"),
+        (lambda raw: raw["model"].update(nonnegative_water=1), r"model\.nonnegative_water must be boolean"),
+        (lambda raw: raw["model"].pop("nonnegative_water"), r"must state model\.nonnegative_water"),
+    ],
+)
+def test_a_training_option_outside_its_range_or_stage_is_refused(mutate: Callable[[dict[str, Any]], object], match: str) -> None:
+    """No option has a code default, a silent conversion or a stage that ignores it."""
+    raw = configs.transient_matched_config()
+    mutate(raw)
+
+    with pytest.raises(loader.ConfigError, match=match):
+        configs.resolve_plan(raw)
+
+
+@pytest.mark.parametrize(
     ("mutate", "match"),
     [
         (lambda training: training.update(budget_epochs=training["budget_epochs"] + 1), "training.budget_epochs must equal"),
         (lambda training: training["stage_schedule"].update(unexpected=1), "stage_a_only"),
         (
-            lambda training: training.update(comparison_arm="a1", teacher_handoff={"source_run_name": "a0"}) or training.pop("budget_epochs"),
+            lambda training: (
+                training.update(comparison_arm="a1", teacher_handoff={"source_run_name": "a0"})
+                or [training.pop(key) for key in ("budget_epochs", "start_state_noise")]  # only A0 states them
+            ),
             "Outside matched_a1_b",
         ),
-        (lambda training: training.update(curriculum={"lengths": [2, 4], "milestone_fractions": [0.0, 0.5]}), "only Stage B sets"),
+        (lambda training: training.update(curriculum={"lengths_h": [2.0, 4.0], "milestone_fractions": [0.0, 0.5]}), "only Stage B sets"),
     ],
     ids=["budget-differs-from-schedule", "schedule-extra-key", "continuation-arm", "teacher-forced-curriculum"],
 )

@@ -1,10 +1,11 @@
 """Stored case-input container, canonical CSV rendering, and identity contracts.
 
 Responsibilities:
-  - Pin the CPU-independent config digests and scalar CSV of one steady and one transient fixture case, and check the
-    CPU-dependent CSVs against a frozen copy of the CSV-storing writer
+  - Check the rendered input CSVs of one steady and one transient fixture case against a frozen copy of the CSV-storing
+    writer
   - Check that the writer stores only the input container, whose rendered CSV bytes reproduce the recorded identities
   - Check that equivalent containers written independently give the same identities
+  - Check that the row-wise field table keeps the bytes of the per-value renderer for edge magnitudes and refuses non-finite values
   - Check that corrupt or malformed containers, rendered mismatches, and CSV-only case inputs are refused
   - Check that raw publication evidence refuses a container changed after admission
 
@@ -41,21 +42,9 @@ if TYPE_CHECKING:
 
 case_service = generation.cases.case
 
-# Generated maps and schedules differ in the last digits between ICE CPU types (numpy SIMD loops, OpenBLAS kernels), so the
-# identity pins below are only the CPU-independent ones: the config digests and the transient scalars.csv, both recorded with
-# the CSV-storing writer that preceded the input store. The CPU-dependent CSVs are checked against a frozen copy of that writer.
-_SCALARS_CSV = {"sha256": "f951ea5064de394da09b9703ef76b06cea4f5b4c00cbfc584b670d21e1c666dc", "size_bytes": 401}
-# (case_input_config_digest, scientific_config_digest) per profile.
-_CONFIG_DIGESTS: dict[str, tuple[str, str]] = {
-    "steady_flow": (
-        "5aa5d22fa9ad2275899e96205bf5c2bebf3d2cc6754fa8ad089b96ee1c632532",
-        "94ee25b0d764fec3cdf41418304c97fd56c6a5b07864a22d95db4fe64376e56f",
-    ),
-    "transient_drying": (
-        "6def8700e3ce5d9695529d7955fe3fd360c96e7c8f30de5f4ca702d3725cfd5c",
-        "6c4cb2a3f9f6299029e298b3ca96ada3d03ad9b5441f4c21ceeeda5ce628591e",
-    ),
-}
+# Generated maps and schedules differ in the last digits between ICE CPU types (numpy SIMD loops, OpenBLAS kernels), and every
+# CSV and config digest follows the production configs the fixture copies, so no identity is pinned: the rendered CSVs are
+# checked against a frozen copy of the CSV-storing writer that preceded the input store.
 _REGENERATE = r"no regular inputs\.h5.*regenerate"
 
 
@@ -131,21 +120,18 @@ def _legacy_csv_bytes(content: Any, contract: dict[str, Any]) -> dict[str, bytes
 
 @pytest.mark.parametrize("profile_id", ["steady_flow", "transient_drying"])
 def test_case_identities_equal_the_csv_writer_contract(generation_config_factory: Any, tmp_path: Path, profile_id: str) -> None:
-    """Keep config digests and COMSOL CSV bytes identical to the CSV-storing writer, on every CPU, while storing only the container."""
+    """Keep COMSOL CSV bytes and case ids identical to the CSV-storing writer, on every CPU, while storing only the container."""
     config = _config(generation_config_factory, profile_id)
     with patch.object(case_service, "_write_case_inputs", wraps=case_service._write_case_inputs) as writer:
         bundle = case_service.generate_case_input_bundle(config, 1, tmp_path / "case")
     payload = bundle.case_payload
     generated = SimpleNamespace(**writer.call_args.kwargs)
 
-    assert (config.case_input_config_digest, config.scientific_config_digest) == _CONFIG_DIGESTS[profile_id]
     assert {path.name for path in bundle.directory.iterdir()} == {"case.json", "inputs.h5"}
     assert _identities(_legacy_csv_bytes(generated, payload["input_contract"])) == payload["input_files"]
     stored = case_service.read_case_inputs(bundle.directory, payload)
     assert _identities(case_service.render_input_files(stored, payload["input_contract"])) == payload["input_files"]
     assert (payload["case_input_id"], payload["simulation_case_id"]) == _legacy_case_ids(payload)
-    if profile_id == "transient_drying":
-        assert payload["input_files"]["scalars.csv"] == _SCALARS_CSV
 
 
 def test_independently_written_equivalent_containers_give_the_same_identity(generation_config_factory: Any, tmp_path: Path) -> None:
@@ -162,6 +148,33 @@ def test_independently_written_equivalent_containers_give_the_same_identity(gene
     contract = bundle.case_payload["input_contract"]
     assert case_service.render_input_files(rewritten, contract) == case_service.render_input_files(original, contract)
     np.testing.assert_array_equal(rewritten.fields["X_0_db_field"], original.fields["X_0_db_field"])
+
+
+@pytest.mark.parametrize("delimiter", [",", ";", "\t"])
+def test_field_table_bytes_equal_the_per_value_renderer_for_edge_magnitudes(delimiter: str) -> None:
+    """Render the field table with one formatting per row and keep the bytes of the per-value ``.17g`` renderer."""
+    edge = np.array([-0.0, 0.0, 5e-324, -2.2250738585072014e-308, 1.7976931348623157e308, 3.0, -7.0, 1e22, 1e-5, 0.1, 1 / 3, 123456789.123456789])
+    fields = {"a": edge.reshape(3, 4), "b": edge[::-1].reshape(3, 4).copy(), "c": np.arange(12, dtype=np.float32).reshape(3, 4)}
+    columns = ["a", "b", "c"]
+    contract = {"spatial": {"filename": "fields.csv", "delimiter": delimiter, "columns": columns}}
+
+    rendered = case_service.render_input_files(case_service.StoredCaseInputs(fields=fields, scalars=(), schedule=None), contract)
+
+    flattened = [fields[name].ravel(order="F") for name in columns]
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, delimiter=delimiter, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+    writer.writerow(columns)
+    writer.writerows([format(float(value), ".17g") for value in row] for row in zip(*flattened, strict=True))
+    assert rendered == {"fields.csv": stream.getvalue().encode()}
+
+
+def test_field_table_refuses_a_non_finite_value() -> None:
+    """Refuse a NaN field value with the scalar contract's finiteness message."""
+    fields = {"a": np.array([[1.0, np.nan]]), "b": np.ones((1, 2))}
+    contract = {"spatial": {"filename": "fields.csv", "delimiter": ";", "columns": ["a", "b"]}}
+
+    with pytest.raises(ValueError, match="'serialized_value' must be finite"):
+        case_service.render_input_files(case_service.StoredCaseInputs(fields=fields, scalars=(), schedule=None), contract)
 
 
 def _corrupt(handle: h5py.File, corruption: str) -> None:

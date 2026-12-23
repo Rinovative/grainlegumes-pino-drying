@@ -1,0 +1,72 @@
+# Role: the physics-informed twin of the transient_drying U-NO matched A0 -> {B, A1} experiment; identical except loss.physics. Edit: freely.
+# loss.physics follows decision 245 (2026-12-17): start weights calibrated on this U-NO's A0 one-step errors on Train from 2 h (measurement of 2026-12-16).
+
+model:
+  kind: uno  # Architecture family; its params below are interpreted by that family.
+  params:
+    modes_x: 64  # Fourier modes retained along the x axis.
+    modes_y: 64  # Fourier modes retained along the y axis.
+    hidden_channels: 32  # Width of the hidden feature representation.
+    n_layers: 7  # Number of U-NO layers; affects capacity and compute.
+    mode_ratio: 0.4951318201313778  # Fraction controlling the intermediate Fourier-mode allocation.
+    uno_scalings: [[1, 1], [0.5, 0.5], [0.5, 0.5], [1, 1], [1, 1], [2, 2], [2, 2]]  # Per-layer [y, x] spatial scaling schedule; its length must match n_layers.
+
+optimizer:
+  lr: 5.3e-4  # Initial learning rate; the supervised twin's value.
+
+loss:
+  physics:
+    enabled: true  # Add the scaled drying residuals to the data loss: the active ones are evaluated on every transition and contribute from start_h.
+    derivatives:
+      kind: physical  # Interior derivatives: finite differences on the grid (suffix __fd), spectral adds Fourier continuation (__spec); the boundary term always uses one-sided finite differences.
+    interior_crop: 2  # Cells removed from every edge of the interior residual fields, where the wall layers are under-resolved.
+    time_scheme: trapezoid  # trapezoid averages storage plus operator at both ends of a transition (lowest probe floor); backward_euler evaluates them at its end.
+    chi: 1  # 1 keeps the phi c_sat'(T) dT/dt part of the vapour storage (exact dw/dt), 0 drops it.
+    start_h: 2  # Transitions starting before 2 h add zero to every term: the 1 h step does not resolve the steep start (measurement of 2026-12-16).
+    heat_weight:
+      target: 10.0  # Power of ten of data over term response on the U-NO A0's one-step errors from 2 h (factor 13).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target, 20 of 100 passes over the full Train set; B and A1 apply the target at once.
+    vapour_weight:
+      target: 0.0  # Off: its exact-solution floor exceeds its response (F/A 8 against a 1 % error, 1.7 against model errors, also spectral and backward Euler).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target.
+    surface_water_weight:
+      target: 100.0  # Power of ten of data over term response on the U-NO A0's one-step errors from 2 h (factor 134-155).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target.
+    internal_water_weight:
+      target: 1000.0  # Power of ten of data over term response on the U-NO A0's one-step errors from 2 h (factor 406-949).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target.
+    total_water_weight:
+      target: 0.0  # Off: its exact-solution floor is about its response (F/A 0.9 against a 1 % error, 1.1 against model errors).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target.
+    boundary_weight:
+      target: 10000.0  # Power of ten of data over term response on the U-NO A0's one-step errors from 2 h (factor 1.1e4).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the A0 budget over which the weight ramps to its target.
+
+training:
+  a0:
+    memory_batch: 16  # Units computed at once (GPU probe 156); gradients accumulate up to k, so it changes only floating-point rounding, never the science.
+    sampling:
+      mode: one_step_transition  # Teacher-forced single-transition training examples; A0 draws no rollout horizon.
+  b:
+    memory_batch: 2  # Rollout windows computed at once in B (GPU probe 156); the physics terms need a new GPU probe.
+    sampling:
+      mode: rollout_window  # Self-fed rollout windows of the base rollout_length_h.
+      window_stride_h: 32  # Hours between rollout-window starts along a chain.
+      window_offset_h: 0  # Hours from the chain start to the first rollout-window placement.
+  a1:
+    memory_batch: 16  # A1 trains A0's teacher-forced protocol, so it computes as many units at once as A0.
+
+task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
+base: ../../base.yaml  # Shared task settings; every value set in this file overrides them.

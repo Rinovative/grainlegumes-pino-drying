@@ -2,6 +2,8 @@
 
 Responsibilities:
   - Check schema-based run dispatch and the authored-campaign plan resolved from a Dataset plan
+  - Check that the run configuration and the cases loader's layers refuse a repeated mapping key, also inside a merge
+    source or as an equal spelling, keep a key that overrides a merged one, and name the repeating layer as the owner
 
 Design principles:
   - Planning rejects unknown schema kinds before any loader runs
@@ -81,6 +83,45 @@ def test_rejects_unknown_top_level_schema_without_loader(tmp_path: Path, monkeyp
 
     with pytest.raises(ValueError, match="Unsupported Generation run schema_kind"):
         run_service.resolve_generation_run(config, source_commit=COMMIT, repository_root=tmp_path)
+
+
+def test_a_run_configuration_that_repeats_a_key_is_refused_before_dispatch(tmp_path: Path) -> None:
+    """YAML would keep the last of two equal keys, so the run configuration is refused with the keys and the line."""
+    config = _write_yaml(tmp_path / "repeated.yaml", "schema_kind: generation_source_campaign\nschema_kind: unknown\n")
+    with pytest.raises(ValueError, match=r"repeats the mapping keys \['schema_kind'\] at line 1"):
+        run_service.resolve_generation_run(config, source_commit=COMMIT, repository_root=tmp_path)
+
+
+def test_a_material_layer_that_repeats_a_nested_key_is_refused_and_named_as_the_owner(generation_config_factory: Any) -> None:
+    """Every layer of the cases loader refuses a repeated key, here one nested in a material file; validate-config names that file."""
+    path, _ = generation_config_factory(simulation_profile="steady_flow")
+    material_path = common.paths.get_project_root() / "configs/01_generation/physical_model/materials/lentil.yaml"
+    lines = material_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    position = next(index for index, line in enumerate(lines) if line.strip() == "C_osw: 0.8")
+    material_path.write_text("".join([*lines[: position + 1], lines[position], *lines[position + 1 :]]), encoding="utf-8")
+    with pytest.raises(config_service.GenerationConfigError, match=r"repeats the mapping keys \['C_osw'\] at line \d+") as refused:
+        config_service.load_campaign_config(path)
+    details = config_service.validation_error_details(path, refused.value)
+    owner = "configs/01_generation/physical_model/materials/lentil.yaml"
+    assert (details["file"], details["owner_to_edit"], details["key"], details["actual_value"]) == (owner, owner, "oswin.components.C_osw", 0.8)
+
+
+@pytest.mark.parametrize(
+    ("text", "repeated"),
+    [("outer: {<<: {a: 1, a: 2}}\n", r"\['a'\]"), ("switches: {yes: 1, true: 2}\n", r"\['true', 'yes'\]")],
+    ids=["inline-merge-source", "equal-spellings"],
+)
+def test_a_key_repeated_inside_a_merge_source_or_by_an_equal_spelling_is_refused(tmp_path: Path, text: str, repeated: str) -> None:
+    """A merge source is an authored mapping too, and two spellings of one key (yes and true) collapse like a repeated key."""
+    with pytest.raises(config_service.GenerationConfigError, match=rf"repeats the mapping keys {repeated} at line 1"):
+        config_service.load_unique_key_yaml(text, path=tmp_path / "layer.yaml")
+
+
+def test_a_key_that_overrides_a_merged_key_is_kept(tmp_path: Path) -> None:
+    """Overriding a merged key is what a merge is for (the corner-test points), also through an anchored mapping merged twice."""
+    text = "base: &base {a: 1, b: 2}\npoint: &point {<<: *base, a: 3}\nfirst: {<<: *point, c: 4}\nsecond: {<<: *point, b: 5}\n"
+    loaded = config_service.load_unique_key_yaml(text, path=tmp_path / "layer.yaml")
+    assert (loaded["point"], loaded["first"], loaded["second"]) == ({"a": 3, "b": 2}, {"a": 3, "b": 2, "c": 4}, {"a": 3, "b": 5})
 
 
 def test_authored_campaign_plan_dispatches_mapping_and_preserves_plan_bytes(

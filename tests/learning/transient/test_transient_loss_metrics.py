@@ -103,12 +103,12 @@ def test_mae_averages_each_case_over_its_states_before_the_materials() -> None:
 
 
 def test_transient_training_loss_is_the_data_only_state_loss() -> None:
-    """Build the transient state loss from the resolved selection and reject physics terms."""
+    """Build the transient state loss from the resolved selection; physics terms need the Dataset's fixed values."""
     config = {"task": _TASK.id, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": False}}}
     loss = learning.losses.factory.build_training_loss(config, device=torch.device("cpu"))
     assert isinstance(loss, learning.losses.transient.TransientStateLoss)
     assert loss.physics_enabled is False
-    with pytest.raises(ValueError, match="data-only"):
+    with pytest.raises(ValueError, match="fixed physical values"):
         learning.losses.factory.build_training_loss(
             {**config, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": True}}}, device=torch.device("cpu")
         )

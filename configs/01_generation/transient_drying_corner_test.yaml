@@ -1,0 +1,52 @@
+# Role: point-list Source of the transient corner test (WORK_STATUS 251, 247 point 12): per material an ID corner at the established slow ends, its bracketing variants and one OOD unit each on that corner. Checks: stop before 168 h, COMSOL runtime under 4 h, no backflow. Edit: when ranges, materials or OOD units change, before a production campaign.
+schema_kind: generation_source_campaign
+sources_config: configs/01_generation/physical_model/sources.yaml
+registry_config: configs/01_generation/physical_model/registry.yaml
+common_config: configs/01_generation/physical_model/common.yaml
+operations_config: configs/01_generation/physical_model/fixed_bed.yaml
+bed_fields_config: configs/01_generation/physical_model/bed_fields.yaml
+profile_config: configs/01_generation/physical_model/profiles/transient_drying.yaml
+execution_config: configs/01_generation/execution.yaml
+materials: [lentil, chickpea, kidney_bean]
+sampling:
+  kind: point_list
+  seed_base: 9300
+  # Corner (first point per material), set where the slow direction is established: lowest superficial velocity, coolest
+  # and most humid ID inlet, wettest ID bed (upper initial-moisture mean), heaviest ID bed (effective lower permeability,
+  # upper dry bulk density) and the lowest ID kinetics of the material (r_surf_0, r_int_surf, f_surf). The moisture
+  # amplitude has no established slow direction (the stop follows the wettest 5 % of dry mass), so the corner takes an
+  # amplitude just below the no-clipping bound (0.0399, 0.0499) and a variant the lower bound. The permeability variation has none either
+  # (patches starve, but the realized airflow changes too), so the corner keeps its nominal and two variants take its ends.
+  # A last ID variant takes the steepest inlet profile for the backflow check. Each OOD point adds one OOD unit on the corner;
+  # the dense record owns the bulk density, so that point leaves it out.
+  points:
+    - {material: lentil, values: &lentil {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0399, kappa_mean: 2.473545547241739e-09, rho_bu_dry_ref: 730.0, r_surf_0: 4.7e-05, r_int_surf: 0.12, f_surf: 0.3}}
+    - {material: lentil, values: {<<: *lentil, initial_moisture.amplitude_db: 0.005}}
+    - {material: lentil, values: {<<: *lentil, kappa_cv: 0.25}}
+    - {material: lentil, values: {<<: *lentil, kappa_cv: 0.65}}
+    - {material: lentil, values: {<<: *lentil, pressure_bc.steepness: 0.6}}
+    - {material: lentil, values: {<<: *lentil, omega_in_base: 0.0145, omega_in_amp: 0.0}, ood: {unit: omega_in_base, band: omega_in_base__tail_1}}
+    - {material: lentil, values: {<<: *lentil, T_in_base: 298.15}, ood: {unit: T_in_base, band: T_in_base__tail_1}}
+    - {material: lentil, values: {<<: *lentil, initial_moisture.mean_db: 0.35}, ood: {unit: initial_moisture.mean_db, band: initial_moisture.mean_db__tail_1}}
+    - {material: lentil, values: {<<: *lentil, pressure_bc.feature_count: 2}, ood: {unit: pressure_bc.plateau_width, choice: 0.3}}
+    - {material: lentil, values: {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0399, kappa_mean: 2.473545547241739e-09, r_surf_0: 4.7e-05, r_int_surf: 0.12, f_surf: 0.3}, ood: {unit: density_calibration, record: dense_high_density}}
+    - {material: chickpea, values: &chickpea {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0399, kappa_mean: 2.0848693840667526e-08, rho_bu_dry_ref: 730.0, r_surf_0: 5.5e-05, r_int_surf: 0.1, f_surf: 0.28}}
+    - {material: chickpea, values: {<<: *chickpea, initial_moisture.amplitude_db: 0.005}}
+    - {material: chickpea, values: {<<: *chickpea, kappa_cv: 0.25}}
+    - {material: chickpea, values: {<<: *chickpea, kappa_cv: 0.65}}
+    - {material: chickpea, values: {<<: *chickpea, pressure_bc.steepness: 0.6}}
+    - {material: chickpea, values: {<<: *chickpea, omega_in_base: 0.0145, omega_in_amp: 0.0}, ood: {unit: omega_in_base, band: omega_in_base__tail_1}}
+    - {material: chickpea, values: {<<: *chickpea, T_in_base: 298.15}, ood: {unit: T_in_base, band: T_in_base__tail_1}}
+    - {material: chickpea, values: {<<: *chickpea, initial_moisture.mean_db: 0.35}, ood: {unit: initial_moisture.mean_db, band: initial_moisture.mean_db__tail_1}}
+    - {material: chickpea, values: {<<: *chickpea, pressure_bc.feature_count: 2}, ood: {unit: pressure_bc.plateau_width, choice: 0.3}}
+    - {material: chickpea, values: {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0399, kappa_mean: 2.0848693840667526e-08, r_surf_0: 5.5e-05, r_int_surf: 0.1, f_surf: 0.28}, ood: {unit: density_calibration, record: dense_high_density}}
+    - {material: kidney_bean, values: &kidney_bean {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0499, kappa_mean: 2.4951794243795383e-08, rho_bu_dry_ref: 620.0, r_surf_0: 4.94e-05, r_int_surf: 0.08, f_surf: 0.22}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, initial_moisture.amplitude_db: 0.006}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, kappa_cv: 0.25}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, kappa_cv: 0.65}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, pressure_bc.steepness: 0.6}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, omega_in_base: 0.0145, omega_in_amp: 0.0}, ood: {unit: omega_in_base, band: omega_in_base__tail_1}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, T_in_base: 298.15}, ood: {unit: T_in_base, band: T_in_base__tail_1}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, initial_moisture.mean_db: 0.35}, ood: {unit: initial_moisture.mean_db, band: initial_moisture.mean_db__tail_1}}
+    - {material: kidney_bean, values: {<<: *kidney_bean, pressure_bc.feature_count: 2}, ood: {unit: pressure_bc.plateau_width, choice: 0.3}}
+    - {material: kidney_bean, values: {airflow.superficial_velocity: 0.05, T_in_base: 303.15, omega_in_base: 0.0125, initial_moisture.mean_db: 0.28205128205128205, initial_moisture.amplitude_db: 0.0499, kappa_mean: 2.4951794243795383e-08, r_surf_0: 4.94e-05, r_int_surf: 0.08, f_surf: 0.22}, ood: {unit: density_calibration, record: dense_high_density}}

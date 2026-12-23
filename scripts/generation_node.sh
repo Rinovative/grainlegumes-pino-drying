@@ -99,38 +99,64 @@ validate_case_environment() {
 
 WORKER_WORKSPACE_MARKER=".generation-worker-workspace.json"
 
-# ICE does not reclaim node-local scratch after a job ends, and a killed worker (time limit, OOM, KILL) never runs its trap.
-# Remove only this user's marked worker roots whose job no longer exists in the queue; skip the sweep when the queue is unknown.
+# Nothing reclaims worker scratch after a job ends, and a killed worker (time limit, OOM, KILL) never runs its trap.
+# Remove only this user's worker scratch whose job no longer exists in the queue; skip the sweep when the queue is unknown.
+# A worker creates its lock before its root and removes it after the root, so the locks lead to everything a kill or a failed
+# cleanup leaves: a lock alone, a lock beside an unmarked root, or a lock beside a marked root.
+# The parent is shared by node jobs on every node: the locks are listed before the cluster-wide queue is read, so every lock
+# that exists at the listing belongs to a job that the later queue snapshot still shows while it runs. The worker's lifetime
+# lock is the second guard: on the compute nodes' NFS mount flock becomes a server-side POSIX lock that conflicts across nodes.
 sweep_stale_worker_scratch() {
-  local scratch_parent="$1" active_jobs entry name job_id lock
-  if ! active_jobs="$(squeue -h -u "$(id -un)" -o %A 2>/dev/null)"; then
-    printf 'Stale worker scratch sweep skipped: the Slurm queue is unavailable.\n' >&2
+  local scratch_parent="$1" active_jobs lock root marker job_id published
+  local -a locks=("${scratch_parent%/}"/vp2-generation-*.lock)
+  # Every partition and job state, without inherited SQUEUE_* filters: a suspended or filtered job still owns its roots.
+  # Admitted are only the empty answer (no jobs) and lines of one job ID each ended by a newline, as squeue ends its records;
+  # the sentinel follows a successful squeue only and keeps the trailing newlines that command substitution would strip.
+  if ! active_jobs="$(unset -v "${!SQUEUE_@}"; squeue --all -t all -h -u "$(id -un)" -o %A 2>/dev/null && printf x)" \
+    || [[ ! "${active_jobs%x}" =~ ^([0-9]+$'\n')*$ ]]; then
+    printf 'Stale worker scratch sweep skipped: the Slurm queue is unavailable or not one job ID per line.\n' >&2
     return 0
   fi
-  active_jobs=$'\n'"${active_jobs// /}"$'\n'
-  for entry in "${scratch_parent%/}"/vp2-generation-*.*; do
-    if [[ ! -d "${entry}" || -L "${entry}" || ! -O "${entry}" \
-      || ! -f "${entry}/${WORKER_WORKSPACE_MARKER}" || -L "${entry}/${WORKER_WORKSPACE_MARKER}" ]]; then
-      continue
-    fi
-    name="${entry##*/}"
-    if [[ ! "${name}" =~ ^vp2-generation-([0-9]+)[.-] ]]; then
+  active_jobs=$'\n'"${active_jobs%x}"
+  for lock in "${locks[@]}"; do
+    root="${lock%.lock}"
+    marker="${root}/${WORKER_WORKSPACE_MARKER}"
+    if [[ ! -f "${lock}" || -L "${lock}" || ! -O "${lock}" || ! "${root##*/}" =~ ^vp2-generation-([0-9]+)[.-] ]]; then
       continue
     fi
     job_id="${BASH_REMATCH[1]}"
-    if [[ "${active_jobs}" == *$'\n'"${job_id}"$'\n'* ]]; then
+    if [[ "${active_jobs}" == *$'\n'"${job_id}"$'\n'* ]] || [[ -L "${root}" || -e "${root}" && ( ! -d "${root}" || ! -O "${root}" ) ]]; then
       continue
     fi
-    # The worker holds this lock for its whole lifetime; only a free lock proves the owner is gone.
-    lock="${entry}.lock"
-    if [[ ! -f "${lock}" || -L "${lock}" || ! -O "${lock}" ]]; then
-      continue
+    published=false
+    if [[ -e "${marker}" || -L "${marker}" ]]; then
+      # Only the marker this root's own worker wrote authorizes recursive removal: the worker schema, this path and the job.
+      if [[ ! -f "${marker}" || -L "${marker}" ]] || ! python3 -I -c 'import json, sys
+marker = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = {"schema_kind": "generation_worker_workspace", "work_directory": sys.argv[2], "slurm_job_id": sys.argv[3]}
+sys.exit(not isinstance(marker, dict) or any(marker.get(key) != value for key, value in expected.items()))' \
+        "${marker}" "${root}" "${job_id}" 2>/dev/null; then
+        continue
+      fi
+      published=true
     fi
     (
-      flock -n -x 9 || exit 0
-      printf 'Removing stale worker scratch of finished job %s: %s\n' "${job_id}" "${entry}" >&2
-      rm -rf -- "${entry}" && rm -f -- "${lock}"
-    ) 9<>"${lock}" || printf 'Could not remove stale worker scratch: %s\n' "${entry}" >&2
+      # Opened read-only, never created: a lock another sweeper removed does not reappear, and a missing lock skips the root.
+      { exec 9<"${lock}"; } 2>/dev/null || exit 0
+      # On NFS a read-only descriptor gets only a shared lock, which still fails while the worker holds its exclusive one.
+      flock -n -s 9 || exit 0
+      if [[ -d "${root}" ]]; then
+        # The marker goes last, so a removal cut short leaves a marked root or an empty unmarked one for the next sweep.
+        if [[ "${published}" == true ]]; then
+          find "${root}" -mindepth 1 -maxdepth 1 ! -name "${WORKER_WORKSPACE_MARKER}" -exec rm -rf -- {} + && rm -f -- "${marker}" || exit 1
+        fi
+        # Unmarked, a root holds at most the marker's interrupted atomic write (".<name>.<random>.tmp", the sibling naming of
+        # common_serialization.atomic_path_write); any other content makes rmdir fail and keeps the root with its lock.
+        rm -f -- "${root}/.${WORKER_WORKSPACE_MARKER}".*.tmp && rmdir -- "${root}" || exit 1
+      fi
+      rm -f -- "${lock}"
+      printf 'Removed stale worker scratch of finished job %s: %s\n' "${job_id}" "${root}" >&2
+    ) || printf 'Could not remove stale worker scratch: %s\n' "${root}" >&2
   done
 }
 
@@ -144,13 +170,14 @@ INTERRUPTION_SIGNAL=""
 
 cleanup_case_worker() {
   local cleanup_status=0
-  if [[ "${MARKER_READY}" != true ]]; then
-    rmdir -- "${WORK_ROOT}" || cleanup_status=$?
-  else
+  if [[ "${MARKER_READY}" == true ]]; then
     run_python cleanup-worker-workspace "${WORK_ROOT}" \
       --campaign-run-id "${CASE_RUN_ID}" --storage-root "${STORAGE_ROOT}" || cleanup_status=$?
+  elif [[ -n "${WORK_ROOT}" ]]; then
+    rmdir -- "${WORK_ROOT}" || cleanup_status=$?
   fi
-  if [[ -n "${WORKER_LOCK}" ]]; then
+  # A root that remains keeps its lock, so a later sweep still finds it and removes the two together.
+  if [[ -n "${WORKER_LOCK}" && ! -e "${WORK_ROOT}" ]]; then
     rm -f -- "${WORKER_LOCK}"
   fi
   return "${cleanup_status}"
@@ -165,8 +192,17 @@ handle_case_signal() {
 
 on_case_exit() {
   local status="$?" cleanup_status=0
-  trap - EXIT INT TERM
+  trap - EXIT
+  # The receipt and the cleanup must finish: from here INT and TERM are ignored, and the Python children of both inherit the
+  # ignored dispositions, so a signal that Slurm sends to every process of the step stops neither. A first signal that arrives
+  # only now, after the worker exited, is ignored as well: the step ends with the worker's status after a finished cleanup.
+  # Slurm's KILL after KillWait still bounds this handler.
+  trap '' INT TERM
   set +e
+  # A recorded interruption sets the status of every exit path, also of a command that failed after the signal.
+  if [[ -n "${INTERRUPTION_SIGNAL}" ]]; then
+    status="$(( 128 + $(kill -l "${INTERRUPTION_SIGNAL}") ))"
+  fi
   # Interruption receipts belong to campaigns; a field-test step's interruption is its own outcome evidence.
   if [[ -n "${INTERRUPTION_SIGNAL}" && "${MODE}" == campaign-case ]]; then
     run_python record-worker-interruption "${CASE_RUN_ID}" \
@@ -187,12 +223,22 @@ on_case_exit() {
 }
 
 run_case_worker() {
-  local scratch_parent prefix worker_status
+  local scratch_parent canonical_parent prefix worker_status=0
   validate_case_environment
-  scratch_parent="${TMPDIR:-/tmp}"
-  if [[ "${scratch_parent}" != /* || ! -d "${scratch_parent}" || ! -w "${scratch_parent}" ]]; then
+  # A long case needs tens of GB while it runs, more than a node's /tmp holds; its scratch lives on the project filesystem.
+  scratch_parent="${RUNTIME_ROOT}/work"
+  # The work-root boundaries of resolve_work_root hold for the parent before anything below it is created or swept.
+  canonical_parent="$(realpath -m -- "${scratch_parent}")"
+  if [[ "${canonical_parent}/" == "${STORAGE_ROOT%/}"/* || "${canonical_parent}/" == "${REPOSITORY_ROOT%/}"/* \
+    || "${canonical_parent}" == / || "${canonical_parent}" == "$(realpath -m -- ~)" ]]; then
+    generation_prerequisite_missing "CPU compute-node" \
+      "scratch parent outside STORAGE_ROOT, the source tree, / and HOME: ${scratch_parent}" "compute"
+  fi
+  mkdir -p -- "${scratch_parent}" || true
+  if [[ "${scratch_parent}" != /* || -L "${scratch_parent}" || ! -d "${scratch_parent}" \
+    || ! -O "${scratch_parent}" || ! -w "${scratch_parent}" ]]; then
     generation_prerequisite_missing \
-      "CPU compute-node" "writable scratch parent: ${scratch_parent}" "compute"
+      "CPU compute-node" "user-owned writable scratch parent: ${scratch_parent}" "compute"
   fi
   sweep_stale_worker_scratch "${scratch_parent}"
   # A case step inside a node job shares its job ID with every other step; the step ID keeps the scratch root attributable.
@@ -200,35 +246,44 @@ run_case_worker() {
   if [[ "${SLURM_STEP_ID:-}" =~ ^[0-9]+$ ]]; then
     prefix+="-${SLURM_STEP_ID}"
   fi
-  WORK_ROOT="$(mktemp -d "${scratch_parent%/}/${prefix}.XXXXXX")"
-  # Held until this worker and every child inheriting the descriptor exit; the sweep never removes a locked scratch.
-  WORKER_LOCK="${WORK_ROOT}.lock"
-  exec {WORKER_LOCK_FD}>"${WORKER_LOCK}"
-  flock -x "${WORKER_LOCK_FD}"
+  # Set before anything is created: from here a TERM or INT only records the interruption, and every exit runs the cleanup.
   trap 'handle_case_signal INT' INT
   trap 'handle_case_signal TERM' TERM
   trap on_case_exit EXIT
+  # The lock comes before its root and outlives it (see the sweep); its exclusive name also reserves the root's name.
+  WORKER_LOCK="$(mktemp --suffix=.lock "${scratch_parent%/}/${prefix}.XXXXXX")"
+  # Held until this worker and every child inheriting the descriptor exit; the sweep never removes a locked scratch.
+  exec {WORKER_LOCK_FD}>"${WORKER_LOCK}"
+  flock -x "${WORKER_LOCK_FD}"
+  mkdir -m 700 -- "${WORKER_LOCK%.lock}"
+  WORK_ROOT="${WORKER_LOCK%.lock}"
 
   run_python initialize-worker-workspace "${WORK_ROOT}" \
     --campaign-run-id "${CASE_RUN_ID}" --storage-root "${STORAGE_ROOT}" >/dev/null
   MARKER_READY=true
 
-  # Python starts directly in the background (not through run_python): a backgrounded shell function is a subshell,
-  # and the trap's TERM would stop that subshell while the case worker kept running without its orderly stop.
-  "${GENERATION_NATIVE_VENV}/bin/python" "${CASE_COMMAND[@]}" --storage-root "${STORAGE_ROOT}" --work-root "${WORK_ROOT}" &
-  CHILD_PID="$!"
-  set +e
-  wait "${CHILD_PID}"
-  worker_status="$?"
-  if [[ -n "${INTERRUPTION_SIGNAL}" ]]; then
-    wait "${CHILD_PID}" 2>/dev/null
-    case "${INTERRUPTION_SIGNAL}" in
-      INT) worker_status=130 ;;
-      TERM) worker_status=143 ;;
-    esac
+  # A signal that arrived before the launch ends the step here, and the case worker never starts.
+  if [[ -z "${INTERRUPTION_SIGNAL}" ]]; then
+    # Python starts directly in the background (not through run_python): a backgrounded shell function is a subshell,
+    # and the trap's TERM would stop that subshell while the case worker kept running without its orderly stop.
+    "${GENERATION_NATIVE_VENV}/bin/python" "${CASE_COMMAND[@]}" --storage-root "${STORAGE_ROOT}" --work-root "${WORK_ROOT}" &
+    CHILD_PID="$!"
+    # A signal between the check above and the PID capture found no worker to forward to.
+    if [[ -n "${INTERRUPTION_SIGNAL}" ]]; then
+      kill -TERM "${CHILD_PID}" 2>/dev/null || true
+    fi
+    set +e
+    # A trapped signal ends wait early with a status above 128 while the worker still runs; cleanup waits for its real exit.
+    while :; do
+      wait "${CHILD_PID}"
+      worker_status="$?"
+      if ! kill -0 "${CHILD_PID}" 2>/dev/null; then
+        break
+      fi
+    done
+    set -e
+    CHILD_PID=""
   fi
-  set -e
-  CHILD_PID=""
   exit "${worker_status}"
 }
 

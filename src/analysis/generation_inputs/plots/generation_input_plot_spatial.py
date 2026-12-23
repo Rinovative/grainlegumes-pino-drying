@@ -19,7 +19,8 @@ Design principles:
     distribution's value axis; only a wide log bar keeps its decades and a bar whose steps would need more than three
     decimals in that power its own, and their maps say so
   - Summary-table numbers are written with three significant digits, zeros kept, in the row's power of ten (a row with a
-    value far from it writes each number with its own remaining power, so one row never mixes notations) and in columns
+    value far from it writes each number in e-notation of the plain unit and names no factor, so one row never mixes
+    notations and never scales a value twice) and in columns
     wide enough that they never overlap, on unfilled cells, since a figure table has no key that would give a shade a
     meaning; its unit brackets read as the figure label style writes them
   - The two cases of a distribution are unfilled outlines in their own colours, Case B's dashed, so coincident bars or
@@ -65,10 +66,10 @@ if TYPE_CHECKING:
 
 _MAP_COLUMNS: Final = 3  # case A, case B, B minus A
 _ROW_LABEL_WIDTH: Final = 16  # characters per line of a row label: a long field name stays within its map's height
-_MATH_SPAN: Final = re.compile(r"\$[^$]*\$")  # a mathtext span, which a row label never splits
-_UNBROKEN_SPAN: Final = re.compile(r"\$[^$]*\$|\[[^\]]*\]")  # a mathtext span or a unit bracket, which a panel text never splits
+_UNBROKEN_SPAN: Final = re.compile(rf"{figure_layout.MATH_SPAN.pattern}|\[[^\]]*\]")  # a mathtext span or a unit bracket, never split in a panel text
 _COMPRESSION_NOTE_FIELDS: Final = frozenset({"K_anisotropy"})  # a ratio whose cells may crowd one end of its state bands
 _CASE_LINESTYLES: Final = ("-", "--")  # Case A solid, Case B dashed: a coincident outline or line never hides Case A
+_MEAN_NEST_STEP: Final = 2.0  # points a mean line is wider than the next one drawn over it: coinciding means stay both visible
 _SUMMARY_VALUE_COLUMN_COUNT: Final = 4
 # The summary column of the lower row: its longest row label (2.0 in) and its widest number (a negative value with its own
 # negative power, such as -1.23e-10 with true minus signs, 0.65 in) each fit their cell inside the cell padding at the table font.
@@ -196,9 +197,10 @@ def _draw_distribution(
         )
         if drawn.constant_line is not None:  # a uniform field is drawn as one line, which the shared key names as well
             drawn.constant_line.set(label=caption, linestyle=linestyle)
-    for dataset, label, color in identities.means:
+    for rank, (dataset, label, color) in enumerate(identities.means):  # an earlier mean is wider, so a coinciding later one shows inside it
         mean = diagnostics.display_value(quantity, dataset.field_summary_means[(quantity, "mean")], diagnostics.FIELD_UNITS[quantity])
-        axis.axvline(mean / scale, color=color, linestyle="--", linewidth=layout.FIGURE_LAYOUT.line_width, label=label)
+        nested = width + _MEAN_NEST_STEP * (len(identities.means) - 1 - rank)
+        axis.axvline(mean / scale, color=color, linestyle="--", linewidth=nested, label=label)
     axis.set_xlabel(layout.quantity_axis_label(quantity, exponent), fontsize=layout.FIGURE_LAYOUT.label_size)
     axis.ticklabel_format(axis="x", style="plain", useOffset=False)  # the power of ten stands in the unit bracket, never as offset text
     if count_label:
@@ -206,13 +208,15 @@ def _draw_distribution(
     _finish_panel(axis, f"{layout.quantity_label(quantity)} distribution")
 
 
-def _formatted_table_row(values: Sequence[object], exponent: int) -> tuple[str, ...]:
+def _formatted_table_row(values: Sequence[object], exponent: int) -> tuple[int, tuple[str, ...]]:
     """
-    Return the values of one figure-table row in 10**``exponent``, the power of ten of its row, with three significant digits.
+    Return the power of ten the row's label names and the values of one figure-table row, with three significant digits.
 
-    A row with a value outside 10^-3 to 10^4 in that power, where a state bar takes a power of its own and the written-out
-    digits could overflow the cell, writes each of its numbers with its own remaining power instead, with the true minus sign,
-    so that a row keeps one notation: 12345 and 0.5 in a row without factor read 1.23e4 and 5.00e-1. Zero reads 0, a
+    The values are written in 10**``exponent``, the power of ten of their row, and that power is the one returned. A row
+    with a value outside 10^-3 to 10^4 in that power, where a state bar takes a power of its own and the written-out
+    digits could overflow the cell, writes each of its numbers in e-notation of the unit itself instead, with the true minus
+    sign, so that a row keeps one notation and names its factor only once (none): 12345 and 0.5 in a row without factor
+    read 1.23e4 and 5.00e-1, and 4.5e-13 in a row of 10^-8 reads 4.50e-13 under the plain unit. Zero reads 0, a
     non-finite statistic a dash.
     """
     numeric = {
@@ -231,8 +235,8 @@ def _formatted_table_row(values: Sequence[object], exponent: int) -> tuple[str, 
             continue
         own = number.adjusted() if scientific and number else 0  # the power of the rounded number
         text = shared_layout.significant(numeric[index], exponent=exponent + own)
-        texts.append(f"{text}e{own}".replace("-", "\N{MINUS SIGN}") if scientific and number else text)
-    return tuple(texts)
+        texts.append(f"{text}e{exponent + own}".replace("-", "\N{MINUS SIGN}") if scientific and number else text)
+    return (0 if scientific else exponent), tuple(texts)
 
 
 def _table_row_label(quantity: str, label: str) -> str:
@@ -257,13 +261,10 @@ def _draw_summary_table(
         raise TypeError(msg)
     axis.set_axis_off()
     labels = [_table_row_label(quantity, index[2]) for index, (quantity, _exponent) in zip(table.index, rows, strict=True)]
-    cell_text = tuple(
-        (
-            shared_layout.label_with_exponent(label, exponent) if exponent else label,
-            *_formatted_table_row(values, exponent),
-        )
-        for label, (_quantity, exponent), values in zip(labels, rows, table.itertuples(index=False, name=None), strict=True)
-    )
+    cell_text = []
+    for label, (_quantity, exponent), values in zip(labels, rows, table.itertuples(index=False, name=None), strict=True):
+        shown_exponent, texts = _formatted_table_row(values, exponent)
+        cell_text.append((shared_layout.label_with_exponent(label, shown_exponent) if shown_exponent else label, *texts))
     column_labels = (
         "Summary",
         f"Case {first.case.case_index}\n(A)",
@@ -298,7 +299,7 @@ def _draw_summary_table(
 
 def _row_label(label: str) -> str:
     """Wrap a row label between words to lines of ``_ROW_LABEL_WIDTH`` characters, never inside a mathtext span."""
-    protected = _MATH_SPAN.sub(lambda match: match.group(0).replace(" ", "\0"), label)
+    protected = figure_layout.MATH_SPAN.sub(lambda match: match.group(0).replace(" ", "\0"), label)
     return textwrap.fill(protected, _ROW_LABEL_WIDTH, break_long_words=False, break_on_hyphens=False).replace("\0", " ")
 
 
@@ -539,7 +540,7 @@ def comparison_block(
     if incompatibility is not None:
         return widgets.HTML(f"<p><b>Spatial comparison unavailable.</b> {incompatibility} Scalar field summaries remain available.</p>")
     identities = _identities(first, mean_a, second, mean_b)
-    table = diagnostics.field_summary_comparison_table(first, mean_a, second, mean_b, quantities=summarized)
+    table = diagnostics.field_summary_comparison_table(first, mean_a, second, mean_b, quantities=summarized).rows
     exponents = {
         quantity: layout.histogram_exponent(layout.display_field(first, quantity), layout.display_field(second, quantity)) for quantity in fields
     }

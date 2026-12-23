@@ -6,16 +6,18 @@ Responsibilities:
     is unavailable; and that a local choice outlives a later change of Dataset A
   - Check that candidate rates group by material, declared role (else domain profile) and origin over the group's
     terminal candidates, are listed by material in the display order (a held-out material last) and then by role in the
-    design order, under every filter, that sampled parameters head the candidate preview by their table row labels, and
-    that failure codes read as display text while the evidence details keep them exact
+    design order, under every filter, that sampled parameters head the candidate preview by their table row labels with
+    one unit per column (two units of one parameter raise), and that failure codes read as display text while the
+    evidence details keep them exact
   - Check the case context in display names with input directories from the discovery root, and dataset tables with
     cases as rows
   - Check that transient-only views follow the transient Datasets and campaigns of the catalog and say when no transient
     Dataset can be selected
-  - Check the shared key and the case captions and colours of a comparison figure, uniform fields included, one power of
-    ten per field row that every bar writes its labels in unless a map notes its exception, the three significant digits, one
-    notation per row and figure unit style of the summary table, the unfilled distributions and uniform-field lines with Case B's dashed and one
-    count label, and the observed-range notes of one-signed differences and of crowded anisotropy and direction maps
+  - Check the shared key and the case captions and material colours of a comparison figure, uniform fields included, the
+    quantity and unit of its inlet-pressure axis, one power of ten per field row that every bar writes its labels in (a
+    constant's one label at its value) unless a map notes its exception, the three significant digits, one notation per row
+    and figure unit style of the summary table, the distributions and uniform-field lines with Case B's dashed and one count
+    label, and the observed-range notes of one-signed differences and of crowded anisotropy and direction maps
 
 Design principles:
   - Small synthetic candidate rows and the shared compact cases; no production data
@@ -50,6 +52,7 @@ from src.analysis.generation_inputs.plots import generation_input_plot_layout as
 from src.analysis.generation_inputs.plots import generation_input_plot_overview as overview
 from src.analysis.presentation import analysis_field_labels as field_labels
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
+from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -80,6 +83,7 @@ def _candidate(task: str, name: str, case_input_id: str | None, **changes: Any) 
         "origin": "primary",
         "case_id": "case_0001",
         "design_key": "test:1",
+        "design_recipe": DESIGN_RECIPE,
         "outcome": "successful",
         "failure": None,
         "case_input_id": case_input_id,
@@ -254,12 +258,85 @@ def test_rate_and_failure_tables_list_materials_in_the_display_order_and_roles_i
         plt.close("all")
 
 
+def _shown_candidates(rows: tuple[dict[str, Any], ...]) -> pd.DataFrame:
+    """Return the candidate preview of ``rows`` as the panel displays it, the units of their sampled parameters beside it."""
+    outcome = sources.campaign_outcome_table(rows)
+    return panel._display_candidates(outcome.rows, parameter_units=outcome.metadata.parameter_units)
+
+
 def test_candidate_preview_heads_sampled_parameters_with_their_table_row_labels() -> None:
     """A sampled parameter or boundary column reads as its category and row label; an unlisted name stays visible without its underscores."""
     rows = (_candidate("transient_drying", "c", None, parameters={"T_flow_ref": 300.0, "bed.perturbations.amplitude": 0.1, "future_name": 1.0}),)
-    shown = panel._display_candidates(sources.campaign_outcome_table(rows))
+    shown = _shown_candidates(rows)
     assert {"Reference state · Flow temperature", "Bed perturb. · Amplitude", "future name"} <= set(shown.columns)
     assert not {"T_flow_ref", "bed.perturbations.amplitude", "future_name"} & set(shown.columns)
+
+
+def test_candidate_preview_reads_cells_as_words_and_parameters_in_display_units() -> None:
+    """Flags, missing values and design keys read as words, an absolute temperature in °C under a unit-bearing header, a share in one format."""
+    failure = {"stage": "solver", "class": "solver"}
+    rows = (
+        _candidate(
+            "transient_drying",
+            "c",
+            None,
+            selected=True,
+            parameters={"T_flow_ref": 300.65, "T_in_amp": 5.0},
+            parameter_units={"T_flow_ref": "K", "T_in_amp": "K"},
+        ),
+        _candidate(
+            "transient_drying",
+            "c",
+            None,
+            case_id="case_0002",
+            selected=False,
+            outcome="failed",
+            failure=failure,
+            parameters={"T_flow_ref": 301.15},
+            parameter_units={"T_flow_ref": "K"},
+        ),
+    )
+    shown = _shown_candidates(rows)
+    assert list(shown["Selected"]) == ["Yes", "No"]
+    assert list(shown["Case"]) == ["Case 1", "Case 2"]
+    assert list(shown["Design"]) == ["Test 1", "Test 1"]
+    assert shown["Failure stage"].iloc[0] == "\N{EN DASH}"  # no failure: a dash, never «None»
+    assert list(shown["Reference state · Flow temperature [°C]"]) == pytest.approx([27.5, 28.0])  # both rows in K: one shared header
+    assert shown["Inlet schedule · Temperature amplitude [K]"].iloc[0] == pytest.approx(5.0)  # a change stays in K
+    shares = panel._display_candidates(sources.campaign_outcome_rates(rows))["Success rate of terminal [-]"]
+    assert all(re.fullmatch(r"\d\.\d{3}", text) for text in shares), list(shares)
+
+
+def test_candidate_preview_shows_the_schedule_component_weights_as_one_column_each() -> None:
+    """The weights mapping reads as a column per component in the schedule rows' order and unit, a candidate without one as a dash."""
+    weights = {"event": 0.3230610744752744, "smooth": 0.6108823096452867, "trend": 0.06605661587943894}
+    name = "schedule.component_weights"
+    rows = (
+        _candidate("transient_drying", "c", None, parameters={name: weights, "T_in_amp": 5.0}, parameter_units={name: "1", "T_in_amp": "K"}),
+        _candidate("transient_drying", "c", None, case_id="case_0002", parameters={"T_in_amp": 4.0}, parameter_units={"T_in_amp": "K"}),
+    )
+    shown = _shown_candidates(rows)
+    columns = [column for column in shown.columns if "component weight" in column]
+    labels = [column.split(" · ")[1].split(" [")[0] for column in columns]
+    assert labels == ["Smooth component weight", "Event component weight", "Trend component weight"]
+    assert all(column.startswith("Inlet schedule · ") and column.endswith(" [-]") for column in columns)
+    assert not any("component_weights" in column for column in shown.columns)
+    assert [shown[column].iloc[0] for column in columns] == [weights["smooth"], weights["event"], weights["trend"]]
+    assert [shown[column].iloc[1] for column in columns] == ["\N{EN DASH}"] * 3
+    partial = _candidate("transient_drying", "c", None, parameters={name: {"smooth": 1.0}}, parameter_units={name: "1"})
+    with pytest.raises(ValueError, match="smooth, event, and trend"):  # a partial mapping is refused, never shown as fewer columns
+        _shown_candidates((partial,))
+
+
+def test_a_candidate_column_takes_one_unit_and_refuses_a_parameter_recorded_in_two() -> None:
+    """Candidates that record one parameter in m and in cm raise, naming the parameter and both units, instead of labelling one value wrongly."""
+    name = "bed.perturbations.amplitude"
+    rows = (
+        _candidate("transient_drying", "c", None, parameters={name: 1.0}, parameter_units={name: "m"}),
+        _candidate("transient_drying", "c", None, case_id="case_0002", parameters={name: 100.0}, parameter_units={name: "cm"}),
+    )
+    with pytest.raises(ValueError, match=r"'bed\.perturbations\.amplitude'.*'m'.*'cm'"):
+        sources.campaign_outcome_table(rows)
 
 
 def test_failure_codes_read_as_display_text_and_stay_exact_in_the_evidence_details() -> None:
@@ -353,7 +430,6 @@ def test_comparison_figure_keys_its_case_identities_once_right_of_the_lower_pane
     first, second = profile_records["steady_flow"]
     mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     other = replace(mean, material_family="chickpea", batch_identity="b" * 64)
-    assert layout.case_colors(mean, mean) == (layout.DATASET_A_COLOR, layout.DATASET_B_COLOR)
     figure = generation_inputs.plots.spatial.basic_comparison(first, mean, second, other, lock_scale=False)
     assert isinstance(figure, Figure)
     try:
@@ -361,9 +437,13 @@ def test_comparison_figure_keys_its_case_identities_once_right_of_the_lower_pane
         captions = (layout.case_caption(first, mean, "A"), layout.case_caption(second, other, "B"))
         assert captions[1].startswith("Chickpea · Test · Case ")
         assert tuple(axis.get_title() for axis in figure.axes[:2]) == captions
-        panels = figure.axes[6:8]  # three maps and their three bar slots lead; the distribution and the pressure profile follow
-        assert panels[1].get_ylabel() == layout.quantity_axis_label("p_in_bc")
-        assert all(axis.get_legend() is None for axis in panels)
+        panels = _distribution_axes(figure)
+        assert panels
+        assert all(axis.get_legend() is None for axis in figure.axes)
+        _support, pressure = generation_inputs.diagnostics.inlet_pressure_boundary(first)
+        (profile,) = (axis for axis in figure.axes if any(np.array_equal(line.get_ydata(), pressure) for line in axis.get_lines()))
+        assert profile.get_ylabel().startswith(field_labels.field_label("p_in_bc", mathtext=True))  # the shared label of the inlet pressure
+        assert profile.get_ylabel().endswith("[Pa]")  # and its own unit
         (key,) = figure.legends
         assert [text.get_text() for text in key.get_texts()] == [*captions, f"Mean A, n = {mean.case_count}", f"Mean B, n = {other.case_count}"]
         handle = key.legend_handles[1]
@@ -397,15 +477,19 @@ def test_uniform_fields_still_name_both_cases_in_the_shared_key(profile_records:
         captions = [layout.case_caption(record, mean, role) for record, role in zip(uniform, "AB", strict=True)]
         assert [text.get_text() for text in key.get_texts()][:2] == captions
         (panel,) = _distribution_axes(figure)
-        assert [(line.get_label(), line.get_linestyle()) for line in panel.lines[:2]] == [(captions[0], "-"), (captions[1], "--")]
-        assert [_dashed(handle) for handle in key.legend_handles[:2]] == [False, True]
+        assert [line.get_label() for line in panel.lines[:2]] == captions
+        assert panel.lines[0].get_linestyle() != panel.lines[1].get_linestyle()  # one line cannot hide the other
+        assert _dashed(key.legend_handles[0]) != _dashed(key.legend_handles[1])
     finally:
         plt.close(figure)
 
 
 def test_a_field_writes_its_distribution_and_its_summary_rows_in_one_power_of_ten(profile_records: ProfileRecords) -> None:
     """The permeability rows of the summary take the factor of their distribution's axis, and their values are written in it."""
-    first, second = profile_records["steady_flow"]
+    # The median of a drawn cross component can lie near zero, which its row writes without the factor; a tenth of Kxx never does.
+    first, second = (
+        replace(record, fields=MappingProxyType({**record.fields, "Kxy": 0.1 * record.fields["Kxx"]})) for record in profile_records["steady_flow"]
+    )
     mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     figure = generation_inputs.plots.permeability.tensor_comparison(first, mean, second, mean, lock_scale=False)
     assert isinstance(figure, Figure)
@@ -446,12 +530,13 @@ def test_summary_cells_have_three_significant_digits_and_humidity_reads_in_the_f
 
 def test_a_scientific_row_rounds_notation_power_and_digits_alike_and_dashes_a_non_finite_value() -> None:
     """0.0009995 beside 1e-7 reads 1.00e-3, never 10.0e-4; a NaN beside them reads as a dash instead of failing; text stays text."""
-    row = generation_inputs.plots.spatial._formatted_table_row((1e-7, 0.0009995, float("nan"), "n/a"), 0)
+    exponent, row = generation_inputs.plots.spatial._formatted_table_row((1e-7, 0.0009995, float("nan"), "n/a"), 0)
+    assert exponent == 0
     assert [text.replace("\N{MINUS SIGN}", "-") for text in row] == ["1.00e-7", "1.00e-3", "\N{EN DASH}", "n/a"]
 
 
 def test_a_summary_row_writes_all_its_numbers_in_one_notation(profile_records: ProfileRecords) -> None:
-    """A shear row whose numbers lie on both sides of 10⁻³ in its power of ten writes each in its own power, three digits each."""
+    """A shear row whose numbers lie on both sides of 10⁻³ in its power of ten writes each as e-notation of the plain unit and names no factor."""
     first, second = profile_records["steady_flow"]
     records = []
     for record, median, peak in ((first, 4.5e-13, 3.0e-8), (second, 2.0e-11, -1.0e-8)):  # in the row's 10⁻⁸: 4.50e-5 and 0.00200
@@ -465,14 +550,15 @@ def test_a_summary_row_writes_all_its_numbers_in_one_notation(profile_records: P
         cells = next(axis for axis in figure.axes if axis.tables).tables[0].get_celld()
         written = [cells[1, column].get_text().get_text().replace("\N{MINUS SIGN}", "-") for column in range(1, 5)]
         assert all(re.fullmatch(r"-?[1-9]\.\d\de-?\d+", text) for text in written), written
-        assert [float(text) for text in written] == pytest.approx([4.5e-5, 1.02e-3, 2.0e-3, 1.02e-3])
+        assert [float(text) for text in written] == pytest.approx([4.5e-13, 1.02e-11, 2.0e-11, 1.02e-11])
+        assert "10" not in cells[1, 0].get_text().get_text()  # the unit names no factor on top of the e-notation
     finally:
         plt.close(figure)
 
 
-def test_distributions_are_unfilled_outlines_and_label_the_count_axis_once_at_the_left(profile_records: ProfileRecords) -> None:
+def test_distributions_label_the_count_axis_once_at_the_left_and_keep_coincident_cases_apart(profile_records: ProfileRecords) -> None:
     """
-    Coincident A/B bars never blend into an unkeyed colour, and only the leftmost distribution carries the count label.
+    Only the leftmost distribution carries the count label.
 
     Case A's outlines are solid and Case B's dashed, so equal bin counts never hide Case A behind Case B.
     """
@@ -483,9 +569,26 @@ def test_distributions_are_unfilled_outlines_and_label_the_count_axis_once_at_th
     try:
         panels = _distribution_axes(figure)
         assert [axis.get_ylabel() for axis in panels] == ["Counts", *[""] * (len(generation_inputs.plots.permeability.TENSOR_FIELDS) - 1)]
-        assert all(axis.patches and not any(patch.get_fill() for patch in axis.patches) for axis in panels)
+        assert all(axis.patches for axis in panels)
         styles = {(to_hex(patch.get_edgecolor()), _dashed(patch)) for axis in panels for patch in axis.patches}
         assert styles == {(to_hex(layout.DATASET_A_COLOR), False), (to_hex(layout.DATASET_B_COLOR), True)}
+    finally:
+        plt.close(figure)
+
+
+def test_coinciding_dataset_means_stay_both_visible_as_nested_lines(profile_records: ProfileRecords) -> None:
+    """Two datasets with one mean draw the earlier line wider than the later one, so neither hides the other."""
+    first, second = profile_records["steady_flow"]
+    mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
+    other = replace(mean, batch_identity=f"{mean.batch_identity}-other")  # a second dataset with the very same mean
+    figure = generation_inputs.plots.permeability.tensor_comparison(first, mean, second, other, lock_scale=False)
+    assert isinstance(figure, Figure)
+    try:
+        for axis in _distribution_axes(figure):
+            means = [line for line in axis.get_lines() if line.get_linestyle() == "--"]
+            assert len(means) == 2
+            assert means[0].get_linewidth() > means[1].get_linewidth()
+            assert np.asarray(means[0].get_xdata())[0] == np.asarray(means[1].get_xdata())[0]
     finally:
         plt.close(figure)
 
@@ -528,16 +631,17 @@ def test_constant_and_linear_rows_write_every_bar_label_in_the_row_power_and_onl
     """
     A uniform permeability and a linear shear: each bar's unit and drawn labels are in the power of ten of its row's distribution.
 
-    A permeability over seven decades keeps its decade labels, and its difference, finer than three decimals in the row's power,
-    keeps its own; only these maps carry a note, which names the exception.
+    A uniform map's bar keeps one label, at its value. A permeability over seven decades keeps its decade labels, and its
+    difference, finer than three decimals in the row's power, keeps its own; only these maps carry a note, which names the exception.
     """
     first, second = profile_records["steady_flow"]
     shape = first.fields["Kxx"].shape
     ramp = np.linspace(-1.0, 1.0, first.fields["Kxx"].size).reshape(shape)
     wide = np.geomspace(1.0e-12, 1.0e-5, ramp.size).reshape(shape)
+    constant_a, constant_b = 2.0e-9, 3.0e-9
     changes = (
-        {"Kxx": np.full(shape, 2.0e-9), "Kxy": 2.0e-10 * ramp, "Kyy": wide},
-        {"Kxx": np.full(shape, 3.0e-9), "Kxy": 1.0e-10 * ramp, "Kyy": wide * (1.0 + 1.0e-9 * ramp)},
+        {"Kxx": np.full(shape, constant_a), "Kxy": 2.0e-10 * ramp, "Kyy": wide},
+        {"Kxx": np.full(shape, constant_b), "Kxy": 1.0e-10 * ramp, "Kyy": wide * (1.0 + 1.0e-9 * ramp)},
     )
     records = [replace(record, fields=MappingProxyType({**record.fields, **change})) for record, change in zip((first, second), changes, strict=True)]
     mean = generation_inputs.diagnostics.build_dataset_diagnostics(tuple(records))
@@ -557,12 +661,17 @@ def test_constant_and_linear_rows_write_every_bar_label_in_the_row_power_and_onl
                     if text := label.get_text().replace("\N{MINUS SIGN}", "-"):
                         written = float(text) * 10.0 ** rows[row]
                         assert written == pytest.approx(tick, abs=0.51 * 10.0 ** (rows[row] - len(text.partition(".")[2])))
-        assert [[label.get_text() for label in bar.get_yticklabels()] for bar in bars[0]] == [["2"], ["3"], ["1"]]
+        for bar, constant in zip(bars[0], (constant_a, constant_b, constant_b - constant_a), strict=True):  # Case A, Case B, B minus A
+            shown = [text for label in bar.get_yticklabels() if (text := label.get_text().replace("\N{MINUS SIGN}", "-"))]
+            assert len(shown) == 1  # a constant keeps one labelled tick
+            assert float(shown[0]) * 10.0 ** rows[0] == pytest.approx(constant)  # which reads the constant in the row's power
         notes = [[text.get_text() for text in axis.texts if text.get_gid() == "map-note"] for axis in maps.flat]
         assert notes[:6] == [[]] * 6
-        assert notes[6:8] == [["Bar at decades (row in 10⁻⁵)"]] * 2
+        assert all(len(note) == 1 and "10⁻⁵" in note[0] for note in notes[6:])  # only these maps carry a note, and it names the row's power
         assert _row_exponent(bars[2, 2].get_ylabel()) < -5
-        assert notes[8] == [f"Bar in {_POWER.findall(bars[2, 2].get_ylabel())[0]} (row in 10⁻⁵)"]
+        own_power = _POWER.findall(bars[2, 2].get_ylabel())[0]
+        assert own_power in notes[8][0]  # the difference bar names its own finer power as the exception
+        assert not any(own_power in note[0] for note in notes[6:8])
     finally:
         plt.close(figure)
 

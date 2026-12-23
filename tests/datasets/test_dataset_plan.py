@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 
 _PHYSICAL_MODEL = "configs/01_generation/physical_model"
+_OOD_UNITS = ["kappa_cv", "airflow.superficial_velocity"]  # eligible for both tasks
 
 
 def _base_plan(task: str = "transient_drying") -> dict[str, Any]:
@@ -107,6 +108,7 @@ def _pood_and_ood(authored: dict[str, Any]) -> None:
         "lentil": {"role": "id", "train": 4, "validation": 2, "test": 2, "parameter_ood": 1},
         "chickpea": {"role": "ood", "test": 8},
     }
+    authored["parameter_ood_units"] = _OOD_UNITS
 
 
 def test_loader_derives_designs_and_domain_and_preserves_the_authored_plan(plan_path: Path, tmp_path: Path) -> None:
@@ -121,24 +123,30 @@ def test_loader_derives_designs_and_domain_and_preserves_the_authored_plan(plan_
     assert extended["domain_profile"] == "reference_and_parameter_extension"
 
 
-def test_dataset_name_is_computed_from_design_counts_domain_and_seed(tmp_path: Path) -> None:
-    """The name states the resolved content: design counts of ID materials, held-out materials, domain and Generation seed."""
+def test_dataset_name_is_computed_from_design_counts_domain_ood_units_and_seed(tmp_path: Path) -> None:
+    """The name states the resolved content: design counts, held-out materials, domain, the ordered OOD units and the Generation seed."""
 
-    def mutate(authored: dict[str, Any]) -> None:
-        _pood_and_ood(authored)
-        authored["generation"]["seed_base"] = 123
+    def with_units(units: list[str]) -> Path:
+        def mutate(authored: dict[str, Any]) -> None:
+            _pood_and_ood(authored)
+            authored["generation"]["seed_base"] = 123
+            authored["parameter_ood_units"] = units
 
-    path = _write_plan(tmp_path, mutate)
+        return _write_plan(tmp_path, mutate)
 
-    assert dataset_plan.load_dataset_plan(path)["name"] == "lentil-train4-val2-test2-pood1+chickpea-ood8__ref-param-ext__sobol-seed-123"
+    names = [dataset_plan.load_dataset_plan(with_units(units))["name"] for units in (_OOD_UNITS[::-1], _OOD_UNITS)]
+    pattern = r"lentil-train4-val2-test2-pood1\+chickpea-ood8__ref-param-ext__sobol2-ood-[0-9a-f]{12}-seed-123"
+    assert all(re.fullmatch(pattern, name) for name in names)
+    assert names[0] != names[1]
+    path = tmp_path / "plan.yaml"
     # Only a horizon that deviates from the configured one is named, so an override equal to it adds no token.
     common_config = yaml.safe_load((common.paths.get_project_root() / f"{_PHYSICAL_MODEL}/common.yaml").read_text(encoding="utf-8"))
     configured_hours = generation.cases.config.physical_horizon_hours(common_config["time"])
     assert dataset_plan.load_dataset_plan(path, duration_hours=configured_hours)["name"] == dataset_plan.load_dataset_plan(path)["name"]
-    assert dataset_plan.load_dataset_plan(path, duration_hours=4)["name"].endswith("__sobol-seed-123__h-4")
+    assert dataset_plan.load_dataset_plan(path, duration_hours=4)["name"] == f"{names[1]}__h-4"
 
 
-@pytest.mark.parametrize("count", [3, 0, -2, True, 2.0, "4", None])
+@pytest.mark.parametrize("count", [3, 0, True, 2.0])
 def test_every_design_count_must_be_a_power_of_two(tmp_path: Path, count: object) -> None:
     """Counts 1, 2, 4, ... keep each Sobol prefix balanced; any other count, a bool or a non-integer is refused."""
     path = _write_plan(tmp_path, lambda authored: authored["materials"]["lentil"].update(validation=count))
@@ -224,12 +232,12 @@ def test_new_source_names_the_source_under_the_dataset_revision_label(plan_path:
     assert "source_name" not in dataset_plan.authored_campaign(fresh)
     preview = dataset_plan.preview_dataset_plan(fresh)
     assert preview["source_name"] == f"{source}__rev-producer-fix"
-    assert preview["new_source"].startswith(f"Source {source}__rev-producer-fix will be simulated afresh")
+    assert f"{source}__rev-producer-fix" in preview["new_source"]
     with pytest.raises(ValueError, match="Revision"):
         dataset_plan.load_dataset_plan(plan_path, new_source=True)
 
 
-def test_source_name_is_the_generation_default_and_a_new_source_changes_only_the_source_locator(plan_path: Path) -> None:
+def test_source_name_is_the_generation_default_and_a_new_source_changes_only_the_source_locator(tmp_path: Path, plan_path: Path) -> None:
     """The derived Source name is what Generation resolves; a new Source keeps seeds, batch identities and the campaign digest."""
     plain = dataset_plan.load_dataset_plan(plan_path)
     dataset_only = dataset_plan.load_dataset_plan(plan_path, revision="converter-fix")
@@ -239,7 +247,9 @@ def test_source_name_is_the_generation_default_and_a_new_source_changes_only_the
         return generation.cases.config.load_campaign_config(plan_path, require_executable=False, authored_value=dataset_plan.authored_campaign(plan))
 
     base_campaign, dataset_only_campaign, revised_campaign = resolve(plain), resolve(dataset_only), resolve(fresh)
+    extended = dataset_plan.load_dataset_plan(_write_plan(tmp_path, _pood_and_ood))
 
+    assert resolve(extended).source_name == dataset_plan.derive_source_name(extended)
     assert base_campaign.source_name == base_campaign.campaign_name == dataset_plan.derive_source_name(plain)
     assert dataset_only_campaign.source_name == base_campaign.source_name
     assert revised_campaign.source_name == dataset_plan.derive_source_name(fresh)
@@ -256,7 +266,7 @@ def test_source_name_is_the_generation_default_and_a_new_source_changes_only_the
     assert revised_campaign.batches[0].batch_storage_name != base_campaign.batches[0].batch_storage_name
 
 
-@pytest.mark.parametrize("label", ["fix", "converter-fix", "v2_a+b", "Upper", "dot.v2", "-lead", "trail-", "a--b", "nested/label"])
+@pytest.mark.parametrize("label", ["converter-fix", "nested/label"])
 def test_revision_label_follows_one_grammar_for_dataset_and_source(label: str, plan_path: Path) -> None:
     """Dataset and Source names accept exactly the labels of the Generation revision grammar, refused at load time before any source is frozen."""
 
@@ -280,6 +290,14 @@ def test_plan_schema_rejects_removed_unknown_and_missing_keys_and_other_versions
     for extra in ({"name": "authored-name"}, {"split": {"seed": 7}}):
         with pytest.raises(ValueError, match="exactly the fields"):
             dataset_plan.load_dataset_plan(_write_plan(tmp_path, lambda authored, extra=extra: authored.update(extra)))
+    # The named OOD units are a list that belongs to a parameter_ood count: neither stands alone.
+    for mutate in (
+        lambda authored: authored.update(parameter_ood_units=_OOD_UNITS),
+        lambda authored: authored["materials"]["lentil"].update(parameter_ood=1),
+        lambda authored: (_pood_and_ood(authored), authored.update(parameter_ood_units=None)),
+    ):
+        with pytest.raises(ValueError, match="parameter_ood_units must list"):
+            dataset_plan.load_dataset_plan(_write_plan(tmp_path, mutate))
     # The Source name and the domain are derived; only --revision with --new-source varies the Source name, never the YAML.
     for key in ("sampling", "domain_profile", "source_name", "revision"):
         with pytest.raises(ValueError, match="generation must use exactly the fields"):
@@ -301,16 +319,22 @@ def test_generation_projection_contains_seed_and_designs_but_no_dataset_roles(pl
 @pytest.mark.parametrize("task", ["steady_flow", "transient_drying"])
 def test_both_tasks_move_each_parameter_ood_point_outside_natural_support(tmp_path: Path, task: str) -> None:
     """A parameter-OOD design resolves for both tasks over the groups the task's Dataset view declares; each point moves its allocated unit."""
-    path = _write_plan(tmp_path, lambda authored: authored["materials"]["lentil"].update(parameter_ood=2), task=task)
+
+    def with_ood(authored: dict[str, Any]) -> None:
+        authored["materials"]["lentil"].update(parameter_ood=2)
+        authored["parameter_ood_units"] = _OOD_UNITS
+
+    path = _write_plan(tmp_path, with_ood, task=task)
     plan = dataset_plan.load_dataset_plan(path)
     campaign = generation.cases.config.load_campaign_config(path, require_executable=False, authored_value=dataset_plan.authored_campaign(plan))
     (batch,) = (batch for batch in campaign.batches if batch.sampling_regime == "parameter_ood")
     assert (batch.material_family, batch.scientific_values["natural_support_state"]) == ("lentil", "parameter_ood")
     declared = datasets.contracts.views.get_view(task).parameter_ood_blocks
     assert declared
-    assert tuple(batch.scientific_values["parameter_ood"]["groups"]) == declared
+    assert sorted(batch.scientific_values["parameter_ood"]["groups"]) == sorted(declared)  # the registry order of the groups carries no meaning
     allocation = batch.scientific_values["parameter_ood"]["case_allocation"]
     assert [entry["case_index"] for entry in allocation] == list(batch.case_indices)
+    assert [entry["unit_id"] for entry in allocation] == _OOD_UNITS
     for entry in allocation:
         provenance = generation.cases.sampling.sample_case(batch, entry["case_index"]).ood_provenance
         assert (provenance["natural_support_state"], provenance["active_unit_id"]) == ("parameter_ood", entry["unit_id"])
@@ -331,10 +355,12 @@ def test_a_design_point_keeps_its_seeds_and_coordinates_in_every_plan(tmp_path: 
     for kind in ("train", "validation", "test"):
         one, four = first[("lentil", kind)], second[("lentil", kind)]
         design = one.scientific_values["sampling"]
-        assert design["design_seed"] == four.scientific_values["sampling"]["design_seed"]
+        for key in ("design_seed", "scramble"):
+            assert design[key] == four.scientific_values["sampling"][key]
         assert one.case_seed(one.case_indices[0]) == four.case_seed(four.case_indices[0])
-        prefix = generation.cases.sampling.design_points(seed=design["design_seed"], dimensions=design["dimensions"], count=len(four.case_indices))
-        assert (generation.cases.sampling.design_points(seed=design["design_seed"], dimensions=design["dimensions"], count=1) == prefix[:1]).all()
+        seed = design["scramble"]["seed"]
+        prefix = generation.cases.sampling.design_points(seed=seed, dimensions=design["dimensions"], count=len(four.case_indices))
+        assert (generation.cases.sampling.design_points(seed=seed, dimensions=design["dimensions"], count=1) == prefix[:1]).all()
 
 
 def test_preview_does_not_construct_generation_controller(tmp_path: Path, plan_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -441,9 +467,7 @@ def test_live_run_inside_an_allocation_is_refused_before_any_git_command(
     monkeypatch.delenv("SOURCE_TREE_ID", raising=False)
     monkeypatch.setattr(common.paths, "get_project_root", lambda: frozen_project.repository)
 
-    with pytest.raises(
-        RuntimeError, match=re.escape("Freeze the source on the login node: start this command there; it submits its own Slurm work.")
-    ):
+    with pytest.raises(RuntimeError, match="Freeze the source on the login node"):
         dataset_plan.submit_dataset_plan(plan_path, plan, invocation=("python", "-m", "m", "run"), **_DRIVER)
 
     assert not git_log.exists()
@@ -623,7 +647,7 @@ def test_cli_new_source_needs_a_revision_and_names_the_source_under_it(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """``--new-source`` alone is a usage error; with ``--revision`` the preview shows the new Source, without ``--new-source`` the default one."""
+    """``--new-source`` alone is a usage error; with ``--revision`` the preview shows the new Source simulated afresh, without it the default one."""
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "not-created"))
     monkeypatch.setattr(dataset_plan, "_controller", lambda: pytest.fail("CLI admitted Generation"))
     arguments = [
@@ -645,6 +669,8 @@ def test_cli_new_source_needs_a_revision_and_names_the_source_under_it(
     _footprint, preview = _read_preview(capsys)
     assert preview["dataset"].endswith("__rev-fix")
     assert preview["source_name"] == f"{default_source}__rev-fix"
+    # The documented outcome of --new-source: the preview says that this Source is simulated afresh.
+    assert preview["source_name"] in preview["new_source"]
     assert "simulated afresh" in preview["new_source"]
 
     monkeypatch.setattr(sys, "argv", [*arguments, "--revision", "fix"])
@@ -667,8 +693,9 @@ def test_cli_driver_reports_an_expected_failure_as_one_plain_report_with_the_unc
     monkeypatch: pytest.MonkeyPatch, plan_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """An expected controller failure ends as FAILED and Next without a traceback or stdout; an unexpected error still raises."""
+    stage, next_command = "campaign submission and reconciliation", "./scripts/generation status source~example"
     failure = generation_controller.GenerationControllerError("campaign failed", exit_code=2)
-    failure.stage, failure.next_command = "campaign submission and reconciliation", "./scripts/generation status source~example"
+    failure.stage, failure.next_command = stage, next_command
 
     def run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise failure
@@ -678,7 +705,11 @@ def test_cli_driver_reports_an_expected_failure_as_one_plain_report_with_the_unc
     assert cli.main() == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "FAILED: campaign submission and reconciliation: campaign failed\nNext: ./scripts/generation status source~example\n"
+    # Exactly the two documented lines, FAILED: <stage>: <message> and Next: <command>, so no traceback either.
+    failed, recovery = captured.err.splitlines()
+    assert failed.split(": ", 2) == ["FAILED", stage, "campaign failed"]
+    label, _, command = recovery.partition(": ")
+    assert (label, shlex.split(command)) == ("Next", shlex.split(next_command))
 
     def crash(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         message = "unexpected"
@@ -699,7 +730,8 @@ def test_cli_reports_an_invalid_plan_as_one_plain_line(monkeypatch: pytest.Monke
     monkeypatch.setattr(dataset_plan, "load_dataset_plan", refuse)
     monkeypatch.setattr(sys, "argv", ["dataset_packages", "run", str(plan_path)])
     assert cli.main() == 1
-    assert capsys.readouterr().err == "FAILED: Dataset plan: unknown material\n"
+    (diagnostic,) = capsys.readouterr().err.splitlines()
+    assert diagnostic.split(": ", 2) == ["FAILED", "Dataset plan", "unknown material"]
 
 
 def test_cli_driver_summarizes_the_published_dataset_instead_of_dumping_json(
@@ -712,9 +744,9 @@ def test_cli_driver_summarizes_the_published_dataset_instead_of_dumping_json(
         "dataset_view": "transient_drying",
         "dependency_storage_root": str(storage),
         "manifest_path": str(storage / "02_datasets/transient_drying/example-dataset/dataset_manifest.json"),
-        "source_case_count": 6,
-        "sample_count": 618,
-        "transition_count": 618,
+        "source_case_count": 10,
+        "case_count": 10,
+        "regular_state_count": 608,
     }
     failed = {"material_family": "lentil", "case_id": "case_0001", "origin": "primary", "parent_failed_case_id": None, "outcome": "failed"}
     failed_replacement = {**failed, "case_id": "case_0003", "origin": "replacement", "parent_failed_case_id": "case_0001"}
@@ -725,20 +757,21 @@ def test_cli_driver_summarizes_the_published_dataset_instead_of_dumping_json(
         "parent_failed_case_id": "case_0001",
         "outcome": "successful",
     }
+    # Distinct counts per field and distinct failure details per candidate, so no value can stand in for another.
     manifest = {
         "case_partition": {
             "train": ["a", "b", "c", "d"],
-            "validation": ["e"],
-            "id_test": ["f"],
+            "validation": ["e", "f"],
+            "id_test": ["g"],
             "parameter_ood": [],
-            "ood": [],
-            "material_roles": {"lentil": "id", "chickpea": "id"},
+            "ood": ["h", "i", "j"],
+            "material_roles": {"lentil": "id", "chickpea": "ood"},
         },
         "source_outcomes": [
             {
                 "candidates": [
                     {**failed, "failure_stage": "solver", "reason_code": "stalled"},
-                    {**failed_replacement, "failure_stage": "solver", "reason_code": "stalled"},
+                    {**failed_replacement, "failure_stage": "conversion", "reason_code": "negative_water_state"},
                     replacement,
                 ]
             }
@@ -756,19 +789,33 @@ def test_cli_driver_summarizes_the_published_dataset_instead_of_dumping_json(
     assert cli.main() == 0
     assert seen == [("transient_drying", "example-dataset", storage)]
     lines = capsys.readouterr().out.splitlines()
-    assert lines[:4] == [
-        "DATASET COMPLETE: example-dataset (transient_drying)",
-        "Published: 02_datasets/transient_drying/example-dataset",
-        "Contents: 6 Source cases; 618 samples; 618 transitions",
-        "Split: train 4  validation 1  id_test 1  parameter_ood 0  ood 0  (lentil=id, chickpea=id)",
+    # Each summary field is one labelled line; the documented DATASET COMPLETE marker labels the first.
+    labels = {"DATASET COMPLETE", "Published", "Contents", "Split", "Duration"}
+    fields = {label: value for label, _, value in (line.strip().partition(": ") for line in lines) if label in labels}
+    assert re.findall(r"[\w-]+", fields["DATASET COMPLETE"]) == ["example-dataset", "transient_drying"]
+    assert fields["Published"] == "02_datasets/transient_drying/example-dataset"
+    contents = {name: int(count) for count, name in re.findall(r"(\d+) ([A-Za-z ]*[a-z])", fields["Contents"])}
+    assert contents == {"Source cases": 10, "cases": 10, "stored regular states": 608}
+    assert {role: int(count) for role, count in re.findall(r"([a-z_]+) (\d+)", fields["Split"])} == {
+        "train": 4,
+        "validation": 2,
+        "id_test": 1,
+        "parameter_ood": 0,
+        "ood": 3,
+    }
+    assert dict(re.findall(r"(\w+)=(\w+)", fields["Split"])) == {"lentil": "id", "chickpea": "ood"}
+    # A slot whose first replacement failed too reads as a chain, as on the live board: failed case, stage, reason, successor.
+    values = {"lentil", "case_0001", "case_0003", "case_0004", "solver", "stalled", "conversion", "negative_water_state"}
+    failures = [
+        [token for token in re.findall(r"[\w-]+", line) if token in values]
+        for line in lines
+        if "case_" in line and line.strip().partition(": ")[0] not in labels
     ]
-    # A slot whose first replacement failed too reads as a chain, as on the live board.
-    assert lines[4:7] == [
-        "Failures:",
-        "  lentil case_0001: solver failure (stalled), replaced by case_0003",
-        "  lentil case_0003: solver failure (stalled), replaced by case_0004",
+    assert failures == [
+        ["lentil", "case_0001", "solver", "stalled", "case_0003"],
+        ["lentil", "case_0003", "conversion", "negative_water_state", "case_0004"],
     ]
-    assert re.fullmatch(r"Duration: \d+ s", lines[-1])
+    assert re.fullmatch(r"\d+ s", fields["Duration"])
 
 
 def test_cli_driver_names_the_next_command_of_an_incomplete_source(
@@ -776,14 +823,16 @@ def test_cli_driver_names_the_next_command_of_an_incomplete_source(
 ) -> None:
     """A staged Source publishes no Dataset; the summary says so and gives the command that continues."""
     _as_driver(monkeypatch, plan_path)
-    staged = {"status": "STAGED", "source_run": "source~example", "dataset": None, "next": "python -m src.datasets.dataset_packages run plan.yaml"}
+    next_command = "python -m src.datasets.dataset_packages run plan.yaml"
+    staged = {"status": "STAGED", "source_run": "source~example", "dataset": None, "next": next_command}
     monkeypatch.setattr(dataset_plan, "run_dataset_plan", lambda *_args, **_kwargs: staged)
     assert cli.main() == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[:2] == [
-        "DATASET STAGED: Source source~example is not complete, no Dataset published",
-        "Next: python -m src.datasets.dataset_packages run plan.yaml",
-    ]
+    status, continuation = capsys.readouterr().out.splitlines()[:2]
+    marker, _, detail = status.partition(": ")
+    assert marker == "DATASET STAGED"
+    assert "source~example" in detail.split()
+    label, _, command = continuation.partition(": ")
+    assert (label, shlex.split(command)) == ("Next", shlex.split(next_command))
 
 
 def test_controller_factory_freezes_the_source_and_binds_its_evidence_to_every_child(

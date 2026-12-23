@@ -3,7 +3,8 @@
 Responsibilities:
   - Derive the (task, family, name) source of an experiment or Optuna YAML from its location
   - Derive the model label from the resolved architecture and physics-loss settings
-  - Derive the config name: the model label plus a token for every shared, single-stage and A0 leaf the config file authors
+  - Derive the config name: the model label plus a token for every shared, single-stage and A0 leaf the config file authors;
+    durations show in hours and the model steps as one ascending ``dt`` token
   - Require every config file's name to equal the derived name and refuse an authored leaf no token shows
   - Derive B/A1 pair keys (rollout, learning rates, then a token per authored B/A1 leaf with the value its stage trains
     with, and per inherited B window or curriculum value the rollout does not imply), Optuna trial leaves and run and parent names
@@ -46,6 +47,7 @@ _EXPERIMENT_SHAPE_PARTS = 4
 _OPTUNA_SHAPE_PARTS = 3
 _TRIAL_NUMBER_DIGITS = 4
 _VALUE_SIGNIFICANT_FORMAT = ".3g"
+_MODEL_STEPS_LABEL = "dt"
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +171,7 @@ def model_label(config: Mapping[str, Any]) -> str:
     -------
     str
         The architecture label (including domain padding and non-default model
-        switches), prefixed ``pi-`` with a ``__fd`` (central finite differences) or
+        switches), prefixed ``pi-`` with a ``__fd`` (finite differences) or
         ``__spec`` (spectral) suffix when the physics loss is enabled.
 
     Raises
@@ -195,13 +197,15 @@ def model_label(config: Mapping[str, Any]) -> str:
 
 
 _PHYSICS_TERMS = ("momentum_weight", "continuity_weight", "boundary_weight")
+_TRANSIENT_PHYSICS_TERMS = tuple(f"{term}_weight" for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS)
 # Leaves of one matched-plan stage by token suffix; A0's budget epochs name the seed group instead.
+# Durations are in hours, so their tokens show hours (``a0rl-32`` is a 32 h window, ``bws-0p5`` a 0.5 h stride).
 _STAGE_LEAVES = {
-    "cur": ("curriculum.lengths", "curriculum.milestone_fractions"),
+    "cur": ("curriculum.lengths_h", "curriculum.milestone_fractions"),
     "smp": ("sampling.mode",),
-    "rl": ("sampling.rollout_length",),
-    "ws": ("sampling.window_stride",),
-    "wo": ("sampling.window_offset",),
+    "rl": ("sampling.rollout_length_h",),
+    "ws": ("sampling.window_stride_h",),
+    "wo": ("sampling.window_offset_h",),
     "lrs": ("lr_scale",),
 }
 
@@ -217,29 +221,39 @@ def _stage_tokens(*stages: str) -> dict[str, tuple[str, ...]]:
 
 
 # The pair key's fixed part already shows these B/A1 leaves.
-_PAIR_SHOWN = ("training.b.sampling.rollout_length", "training.b.lr_scale", "training.a1.lr_scale")
+_PAIR_SHOWN = ("training.b.sampling.rollout_length_h", "training.b.lr_scale", "training.a1.lr_scale")
 # The tables of name tokens, in name order: token -> the authored leaves whose values it shows. The config name takes the
 # shared, single-stage and A0 tokens; the pair folder takes the B/A1 tokens, so editing a B/A1 setting never renames the config that holds A0.
 _PAIR_TOKENS: dict[str, tuple[str, ...]] = {token: paths for token, paths in _stage_tokens("b", "a1").items() if not set(paths) & set(_PAIR_SHOWN)}
 _TOKENS: dict[str, tuple[str, ...]] = {
     "crop": ("loss.physics.interior_crop",),
+    "ts": ("loss.physics.time_scheme",),
+    "chi": ("loss.physics.chi",),
+    "t0": ("loss.physics.start_h",),
     "w": tuple(f"loss.physics.{term}.target" for term in _PHYSICS_TERMS),
-    "wu": tuple(f"loss.physics.{term}.warmup.epochs" for term in _PHYSICS_TERMS),
+    "wu": tuple(f"loss.physics.{term}.warmup.budget_share" for term in _PHYSICS_TERMS),
     "loss": ("loss.data.kind",),
     "lw": ("loss.data.weight",),
     "stride": ("data.spatial_stride",),
+    _MODEL_STEPS_LABEL: ("data.time_steps_h",),  # the model steps in hours, ascending: dt-0p25-1
     "sub": ("data.train_subset",),
+    "mir": ("data.mirror",),
+    "nnw": ("model.nonnegative_water",),
     "lr": ("optimizer.lr",),
     "wd": ("optimizer.weight_decay",),
     "betas": ("optimizer.betas",),
     "eps": ("optimizer.second_moment_floor",),
     "schf": ("scheduler.factor",),
     "schp": ("scheduler.patience",),
+    "ema": ("training.weight_average",),
     "det": ("run.deterministic",),
-    "profile": ("input_profile",),
+    "pres": ("model_inputs.pressure",),
+    "eqd": ("model_inputs.equilibrium_distance",),
+    "kin": ("model_inputs.kinetics",),
     "tcond": ("temporal.temporal_conditioning.kind",),
     "obj": ("evaluation.objective.id",),
     **_stage_tokens("a0"),
+    "a0ssn": ("training.a0.start_state_noise",),
 }
 # Authored leaves no token shows; each reason is why the config name need not show it.
 _UNNAMED = (
@@ -251,7 +265,7 @@ _UNNAMED = (
     "model",  # the model label shows the architecture and every deviating parameter
     "loss.physics.enabled",  # the pi- prefix
     "loss.physics.derivatives",  # the __fd/__spec suffix
-    *(f"loss.physics.{term}.warmup.kind" for term in _PHYSICS_TERMS),  # one admitted kind
+    *(f"loss.physics.{term}.warmup.kind" for term in (*_PHYSICS_TERMS, *_TRANSIENT_PHYSICS_TERMS)),  # one admitted kind
     "optimizer.kind",  # one admitted kind
     "training.mode",  # the matched plan's one admitted protocol
     "training.stage_schedule",  # stage markers derived from the plan or the study mode
@@ -275,6 +289,17 @@ _UNNAMED = (
 )
 
 
+def _tokens(task: str) -> dict[str, tuple[str, ...]]:
+    """Return the name tokens of ``task``: ``w`` and ``wu`` show the task's physics weights in its term order."""
+    if task != "transient_drying":
+        return _TOKENS
+    weights = {
+        "w": tuple(f"loss.physics.{term}.target" for term in _TRANSIENT_PHYSICS_TERMS),
+        "wu": tuple(f"loss.physics.{term}.warmup.budget_share" for term in _TRANSIENT_PHYSICS_TERMS),
+    }
+    return {token: weights.get(token, paths) for token, paths in _TOKENS.items()}
+
+
 def _flatten(node: Any, prefix: str = "") -> dict[str, Any]:
     """Return the dotted leaf paths of a mapping; lists and null are leaves, an empty mapping states nothing."""
     if not isinstance(node, Mapping):
@@ -283,17 +308,25 @@ def _flatten(node: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def _equally_spaced(fractions: Any, count: int) -> bool:
-    """Return whether curriculum milestones are the ``count`` equally spaced ones from 0, as ``--rollout-length`` writes them."""
+    """Return whether curriculum milestones are the ``count`` equally spaced ones from 0, as ``--rollout-length-h`` writes them."""
     return list(fractions) == [i / count for i in range(count)]
 
 
-def _token_text(token: str, values: list[Any]) -> str:
-    """Render leaf values as one name value: a curriculum shows its fractions only when not equally spaced, equal values show once."""
+def _token_text(token: str, values: list[Any], paths: tuple[str, ...]) -> str:
+    """Render leaf values as one name value: a curriculum shows its fractions only when not equally spaced, equal values show once.
+
+    The model steps show in their canonical ascending order, whatever order the file lists them in. Durations in hours
+    (leaves ending in ``_h``, the model steps included) show all their digits, so two different durations never share a
+    name; other non-integral values keep three significant digits.
+    """
+    if token == _MODEL_STEPS_LABEL:
+        return "-".join(common.names.number_token(step) for step in sorted(float(step) for step in values[0]))
     if token.endswith("cur"):
         lengths, fractions = values
-        text = "-".join(_value_token(length) for length in lengths)
+        text = "-".join(map(_hours_token, lengths))
         return text + ("" if _equally_spaced(fractions, len(lengths)) else "-at-" + "-".join(map(_value_token, fractions)))
-    parts = [_value_token(item) for value in values for item in (value if isinstance(value, list) else [value])]
+    render = _hours_token if all(path.endswith("_h") for path in paths) else _value_token
+    parts = [render(item) for value in values for item in (value if isinstance(value, list) else [value])]
     return parts[0] if len(values) > 1 and len(set(parts)) == 1 else "-".join(parts)
 
 
@@ -306,7 +339,7 @@ def _token_texts(tokens: Mapping[str, tuple[str, ...]], leaves: Mapping[str, Any
             if missing is not None:
                 message = f"Config sets part of name token {token!r} but not {missing!r}: set all of {', '.join(paths)} together."
                 raise loader.ConfigError(message)
-            texts.append(f"{token}-{_token_text(token, [leaves[path] for path in paths])}")
+            texts.append(f"{token}-{_token_text(token, [leaves[path] for path in paths], paths)}")
     return texts
 
 
@@ -314,7 +347,7 @@ def complete_token_groups(authored: Mapping[str, Any], effective: Mapping[str, A
     """Return ``authored`` plus every leaf of each multi-leaf name token it partly sets, taken from the ``effective`` config."""
     completed = copy.deepcopy(dict(authored))
     leaves = _flatten(authored)
-    for paths in _TOKENS.values():
+    for paths in _tokens(str(effective["task"])).values():
         if len(paths) > 1 and any(path in leaves for path in paths):
             for path in paths:
                 *parents, leaf = path.split(".")
@@ -339,12 +372,13 @@ def config_name(config: Mapping[str, Any], authored: Mapping[str, Any]) -> str:
 
     """
     leaves = _flatten(authored)
-    covered = {path for paths in (*_TOKENS.values(), *_PAIR_TOKENS.values()) for path in paths}
+    tokens = _tokens(str(config["task"]))
+    covered = {path for paths in (*tokens.values(), *_PAIR_TOKENS.values()) for path in paths}
     for path in leaves:
         if path not in covered and not any(path == name or path.startswith(f"{name}.") for name in _UNNAMED):
             message = f"Config sets {path!r}, which no config-name token shows: add a name token for {path} in experiments_config_naming."
             raise loader.ConfigError(message)
-    return "__".join([model_label(config), *_token_texts(_TOKENS, leaves)])
+    return "__".join([model_label(config), *_token_texts(tokens, leaves)])
 
 
 def validate_config_name(source: ConfigSource, config: Mapping[str, Any]) -> None:
@@ -371,7 +405,7 @@ def validate_config_name(source: ConfigSource, config: Mapping[str, Any]) -> Non
 
 
 def _named_when_inherited(name: str, values: list[Any], rollout: object) -> bool:
-    """Return whether an inherited B window or curriculum value differs from the one B's rollout implies, which ``--rollout-length`` writes.
+    """Return whether an inherited B window or curriculum value differs from the one B's rollout implies, which ``--rollout-length-h`` writes.
 
     No override changes the sampling mode or A1's sampling (A0's, which the config name shows), so those tokens follow the file alone.
     """
@@ -400,13 +434,13 @@ def pair_key(b_config: Mapping[str, Any], a1_config: Mapping[str, Any], authored
     Returns
     -------
     str
-        ``b-a1__rollout-<L>__lr-<x>`` with B's rollout length ``L``; unequal learning-rate scales
-        read ``lr-b-<x>__lr-a1-<y>``. One ``__<token>-<value>`` follows for every other B/A1 leaf
+        ``b-a1__rollout-<L>__lrs-<x>`` with B's rollout length ``L`` in hours; unequal learning-rate scales
+        read ``lrs-b-<x>__lrs-a1-<y>``. One ``__<token>-<value>`` follows for every other B/A1 leaf
         the file authors (``_PAIR_TOKENS``), with the value its stage trains with, a CLI override such as
-        ``--rollout-length`` included, so the pair folder, not the config folder holding A0, shows them.
+        ``--rollout-length-h`` included, so the pair folder, not the config folder holding A0, shows them.
         An inherited B window or curriculum gets its token too unless B's rollout implies it (stride equal
         to the rollout, offset 0, a curriculum ending at the rollout at equally spaced milestones): these
-        are the values ``--rollout-length`` writes, so a run whose override rewrote an inherited value
+        are the values ``--rollout-length-h`` writes, so a run whose override rewrote an inherited value
         never shares the pair folder of a run that kept it.
 
     Raises
@@ -422,9 +456,9 @@ def pair_key(b_config: Mapping[str, Any], a1_config: Mapping[str, Any], authored
         raise ValueError(message)
     number = common.names.number_token
     scale_b, scale_a1 = protocol["b"]["lr_scale"], protocol["a1"]["lr_scale"]
-    scales = number(scale_b) if scale_b == scale_a1 else f"b-{number(scale_b)}__lr-a1-{number(scale_a1)}"
-    rollout = b_config.get("temporal", {}).get("sampling", {}).get("rollout_length", 1)
-    fixed = f"b-a1__rollout-{number(rollout)}__lr-{scales}"
+    scales = number(scale_b) if scale_b == scale_a1 else f"b-{number(scale_b)}__lrs-a1-{number(scale_a1)}"
+    rollout = b_config["temporal"]["sampling"]["rollout_length_h"]
+    fixed = f"b-a1__rollout-{number(rollout)}__lrs-{scales}"
     trained: dict[str, Any] = {}
     for stage, config in (("b", b_config), ("a1", a1_config)):
         trained |= _flatten(config.get("temporal", {}).get("sampling", {}), f"training.{stage}.sampling")
@@ -435,7 +469,7 @@ def pair_key(b_config: Mapping[str, Any], a1_config: Mapping[str, Any], authored
         set_paths = [path for path in paths if path in authored_leaves]
         dropped = next((path for path in set_paths if path not in trained), None)
         if dropped is not None:
-            message = f"The plan file sets {dropped!r}, but its stage trains without it: --rollout-length leaves trajectory sampling only its length."
+            message = f"The plan file sets {dropped!r}, but its stage trains without it: --rollout-length-h leaves trajectory sampling its length."
             raise loader.ConfigError(message)
         if set_paths:
             shown |= {path: trained[path] for path in set_paths}
@@ -446,6 +480,11 @@ def pair_key(b_config: Mapping[str, Any], a1_config: Mapping[str, Any], authored
         return common.paths.validate_logical_name(key, label="pair key")
     except ValueError as error:
         raise loader.ConfigError(str(error)) from error
+
+
+def _hours_token(value: float) -> str:
+    """Render a duration in hours with all its digits, so two different durations never share a name."""
+    return common.names.number_token(float(value))
 
 
 def _value_token(value: object) -> str:

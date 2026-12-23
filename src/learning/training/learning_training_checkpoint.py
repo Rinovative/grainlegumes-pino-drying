@@ -2,7 +2,9 @@
 
 Responsibilities:
   - Define the current checkpoint schema and run-identity binding
-  - Capture model, optimizer, schedule, loss, RNG, unit sampler, stage budget, and optional adapter state
+  - Capture model, optimizer, schedule, loss, RNG, unit sampler, stage budget, and optional adapter and weight-average state
+  - Name the weights a best checkpoint holds, the current or the averaged ones, and bind a saved average to the model's
+    parameters and the committed updates
   - Decide from the admitted config whether a run's best keeps the full training state
   - Keep schedule state out of a teacher handoff source, so a continuation inherits only optimizer state
   - Validate the unit sampler's epoch order and committed group position as the exact continuation point
@@ -58,6 +60,7 @@ from . import learning_training_budget as budget_state
 
 if TYPE_CHECKING:
     from torch.optim.optimizer import Optimizer
+    from torch.optim.swa_utils import AveragedModel
     from torch.utils.data import DataLoader
 
     from .learning_training_budget import StageBudget
@@ -114,7 +117,9 @@ _CONFIG_SEMANTIC_ROOT_KEYS: Final = frozenset(
 _CONFIG_PROVENANCE_ROOT_KEYS: Final = frozenset({"paths", "tracking"})
 _RUN_SEMANTIC_KEYS: Final = frozenset({"seed", "deterministic"})
 _RUN_PROVENANCE_KEYS: Final = frozenset({"device", "name", "revision", "layout"})
-_DATA_SEMANTIC_KEYS: Final = frozenset({"train_dataset", "train_subset", "material_ood_datasets", "spatial_stride"})
+_DATA_SEMANTIC_KEYS: Final = frozenset({"train_dataset", "train_subset", "material_ood_datasets", "spatial_stride", "mirror"})
+# A transient run also trains on its model steps, so another step list is another run.
+_TRANSIENT_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"time_steps_h"}
 # Evaluation accumulates sufficient statistics over the whole role, so its batch size changes no selected value.
 _DATA_EXECUTION_KEYS: Final = frozenset({"evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers"})
 PRODUCER_KEYS: Final = frozenset({"training_sha256", "model_sha256"})
@@ -162,6 +167,7 @@ MODEL_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
         exemptions={
             **_MODEL_EXEMPTIONS,
             "learning/models/learning_models_rno_cell.py": "transient-only RNO cell, reached through the model factory's kind dispatch",
+            "learning/models/learning_models_urno.py": "transient-only U-RNO, reached through the model factory's kind dispatch",
         },
     ),
     "transient_drying": common.code_identity.CodeProjection(
@@ -172,9 +178,11 @@ MODEL_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "datasets/packages/dataset_packages_trajectory.py",
             "datasets/packages/dataset_packages_transient_shards.py",
             "domain/domain_moisture.py",
+            "domain/domain_time_axis.py",
             "domain/tasks/domain_task_transient_drying.py",
             "learning/learning_temporal.py",
             "learning/models/learning_models_rno_cell.py",
+            "learning/models/learning_models_urno.py",
             "learning/transient/learning_transient_contracts.py",
             "learning/transient/learning_transient_rollout.py",
             "learning/transient/learning_transient_scaling.py",
@@ -212,19 +220,22 @@ TRAINING_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             **_TRAINING_EXEMPTIONS,
             "experiments/experiments_matched_budget.py": "transient matched-budget protocol, reached through the run module dispatch",
             "learning/learning_temporal.py": "transient time-conditioning contract, reached through the loader's transient config validation",
+            "domain/domain_time_axis.py": "transient model-step tolerance, reached through the loader's config validation and the loop's step check",
         },
         includes=(MODEL_PROJECTIONS["steady_flow"],),
     ),
     "transient_drying": common.code_identity.CodeProjection(
         name="training_transient_drying",
         directories=(*_TRAINING_DIRECTORIES, "learning/transient"),
-        files=(*_TRAINING_FILES, "domain/physics/domain_physics_contracts.py", "experiments/experiments_matched_budget.py"),
+        files=(
+            *_TRAINING_FILES,
+            "domain/physics/domain_physics_contracts.py",
+            "domain/physics/domain_physics_derivatives.py",
+            "domain/physics/domain_physics_transient_drying.py",
+            "experiments/experiments_matched_budget.py",
+        ),
         excluded_markers=("steady", "_pino"),
-        exemptions={
-            **_TRAINING_EXEMPTIONS,
-            "domain/physics/domain_physics_derivatives.py": "steady PINO derivative operators, reached through the loss factory dispatch",
-            "domain/physics/domain_physics_brinkman.py": _STEADY_REFERENCE_EXEMPTION,
-        },
+        exemptions={**_TRAINING_EXEMPTIONS, "domain/physics/domain_physics_brinkman.py": _STEADY_REFERENCE_EXEMPTION},
         includes=(MODEL_PROJECTIONS["transient_drying"],),
     ),
 }
@@ -244,6 +255,7 @@ _CHECKPOINT_KEYS = frozenset(
         "loss_state_dict",
         "best_metric",
         "best_epoch",
+        "best_weights",
         "objective_history",
         "python_rng_state",
         "numpy_rng_state",
@@ -254,6 +266,7 @@ _CHECKPOINT_KEYS = frozenset(
         "update_work",
         "budget_state_dict",
         "divergence",
+        "weight_average_state_dict",
     }
 )
 # Committed optimizer groups, supervised predictions with a gradient, units, and distinct cases summed over updates.
@@ -275,6 +288,7 @@ _CONTINUATION_KEYS: Final = frozenset(
         "torch_cuda_rng_states",
         "train_sampler_state_dict",
         "divergence",
+        "weight_average_state_dict",
     }
 )
 
@@ -369,7 +383,7 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
             "temporal": copy.deepcopy(dict(temporal)),
         }
     is_transient = config.get("task") == "transient_drying"
-    transient_roots = frozenset({"input_profile", "temporal"}) if is_transient else frozenset()
+    transient_roots = frozenset({"model_inputs", "temporal"}) if is_transient else frozenset()
     allowed_roots = _CONFIG_SEMANTIC_ROOT_KEYS | _CONFIG_PROVENANCE_ROOT_KEYS | transient_roots
     required_roots = _CONFIG_SEMANTIC_ROOT_KEYS | transient_roots
     unknown = sorted(keys.difference(allowed_roots))
@@ -383,7 +397,12 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
         ignored_keys=_RUN_PROVENANCE_KEYS,
         label="run",
     )
-    data = _selected_config_mapping(config["data"], semantic_keys=_DATA_SEMANTIC_KEYS, ignored_keys=_DATA_EXECUTION_KEYS, label="data")
+    data = _selected_config_mapping(
+        config["data"],
+        semantic_keys=_TRANSIENT_DATA_SEMANTIC_KEYS if is_transient else _DATA_SEMANTIC_KEYS,
+        ignored_keys=_DATA_EXECUTION_KEYS,
+        label="data",
+    )
     task_contract = _required_mapping(config["task_contract"], label="config task_contract")
     required_task_contract = {"task", "digest", "data_contract_digest"}
     missing_contract = sorted(required_task_contract.difference(task_contract))
@@ -413,7 +432,7 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
         "training": training,
     }
     if is_transient:
-        payload["input_profile"] = copy.deepcopy(config["input_profile"])
+        payload["model_inputs"] = copy.deepcopy(config["model_inputs"])
         payload["temporal"] = copy.deepcopy(config["temporal"])
         layout = _required_mapping(config["run"], label="config run").get("layout")
         if isinstance(layout, Mapping) and layout.get("stage") in {"b", "a1"}:
@@ -796,6 +815,11 @@ def best_payload_kind(config: Mapping[str, Any]) -> CheckpointPayloadKind:
     return "full" if is_teacher_handoff_source(config) else "evaluation"
 
 
+def _load_weight_average(weight_average: AveragedModel, state: Mapping[str, Any]) -> None:
+    """Restore a saved average, without the metadata entry a neuraloperator model adds to its state and only itself can load."""
+    weight_average.load_state_dict({name: value for name, value in state.items() if name != "_metadata"})
+
+
 def make_checkpoint(
     *,
     role: CheckpointRole,
@@ -817,6 +841,8 @@ def make_checkpoint(
     budget: StageBudget,
     adapter: Any | None = None,
     divergence: str | None = None,
+    best_weights: str | None = None,
+    weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
     Capture a full continuation or an evaluation-only checkpoint payload.
@@ -862,6 +888,11 @@ def make_checkpoint(
     divergence : str | None, optional
         The non-finite training loss that ended the stage; only the terminal last checkpoint of a
         diverged stage carries it, so a resume finalizes the stage instead of training on.
+    best_weights : str | None, optional
+        The weights that own ``best_metric``, ``"current"`` or ``"averaged"``; a best checkpoint's ``model`` holds exactly
+        these. Defaults to the current weights when ``best_metric`` is present.
+    weight_average : torch.optim.swa_utils.AveragedModel | None, optional
+        The stage's weight average, which only a last checkpoint carries: a continuation of a best starts its own.
 
     Returns
     -------
@@ -914,6 +945,7 @@ def make_checkpoint(
         "loss_state_dict": loss.state_dict(),
         "best_metric": None if best_metric is None else float(best_metric),
         "best_epoch": best_epoch,
+        "best_weights": None if best_metric is None else best_weights or "current",
         "objective_history": copy.deepcopy(objective_history),
         "training_work": _validate_training_work(training_work),
         "update_work": validate_update_work(update_work, training_work=training_work),
@@ -924,6 +956,7 @@ def make_checkpoint(
         active_cuda_devices = _active_cuda_devices(model, runtime_device=runtime_device)
         payload |= {
             "divergence": divergence,
+            "weight_average_state_dict": None if weight_average is None else weight_average.state_dict(),
             "next_epoch": completed_epoch + (1 if sampler.epoch_complete else 0),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict() if scheduler is not None and role == "last" else None,
@@ -1119,10 +1152,20 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
         msg = "Checkpoint schedule state is absent or present inconsistently with the resolved config and role."
         raise ValueError(msg)
 
+    average = payload.get("weight_average_state_dict")
+    if average is not None and (
+        {name.removeprefix("module.") for name in _required_mapping(average, label="weight_average_state_dict")}
+        != {"n_averaged", *payload["model_state_dict"]}
+        or int(average["n_averaged"]) != global_step
+    ):
+        msg = "Checkpoint weight average must hold exactly the model's parameters and one update per committed optimizer step."
+        raise ValueError(msg)
+
     best_metric = payload["best_metric"]
     best_epoch = payload["best_epoch"]
-    if (best_metric is None) != (best_epoch is None):
-        msg = "Checkpoint best_metric/best_epoch presence is inconsistent."
+    best_weights = payload["best_weights"]
+    if (best_metric is None) != (best_epoch is None) or best_weights not in ((None,) if best_metric is None else ("current", "averaged")):
+        msg = "Checkpoint best_metric/best_epoch/best_weights presence is inconsistent; best_weights names 'current' or 'averaged'."
         raise ValueError(msg)
     if require_best and best_metric is None:
         msg = "Checkpoint requires a finite best objective but none is stored."
@@ -1405,6 +1448,7 @@ def restore_checkpoint(
     adapter: Any | None = None,
     adapter_expected: bool = False,
     continue_sampler_generator: bool = False,
+    weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
     Restore a validated last checkpoint transactionally.
@@ -1435,6 +1479,8 @@ def restore_checkpoint(
     continue_sampler_generator : bool, optional
         Adopt only the saved sampler generator at a fresh epoch, for a teacher handoff whose
         target trains on its own units.
+    weight_average : torch.optim.swa_utils.AveragedModel | None, optional
+        The run's weight average, which receives the saved one; the run identity binds that both have one or none has.
 
     Returns
     -------
@@ -1482,6 +1528,7 @@ def restore_checkpoint(
         "scheduler_state_dict": copy.deepcopy(scheduler.state_dict()) if scheduler is not None else None,
         "loss_state_dict": copy.deepcopy(loss.state_dict()),
         "adapter_state_dict": copy.deepcopy(adapter.state_dict()) if adapter is not None else None,
+        "weight_average_state_dict": copy.deepcopy(weight_average.state_dict()) if weight_average is not None else None,
         "train_sampler_state_dict": sampler.state_dict(),
         "budget_state_dict": budget.state_dict() if budget is not None else None,
         "python_rng_state": random.getstate(),
@@ -1500,6 +1547,8 @@ def restore_checkpoint(
             adapter.load_state_dict(dict(checkpoint["adapter_state_dict"]))
         if budget is not None:
             budget.load_state_dict(checkpoint["budget_state_dict"])
+        if weight_average is not None:
+            _load_weight_average(weight_average, checkpoint["weight_average_state_dict"])
 
         if continue_sampler_generator:
             sampler.continue_generator(sampler_state)
@@ -1540,6 +1589,12 @@ def restore_checkpoint(
             _attempt_rollback(
                 "adapter",
                 lambda: adapter.load_state_dict(cast("dict[str, Any]", snapshot["adapter_state_dict"])),
+                rollback_errors,
+            )
+        if weight_average is not None:
+            _attempt_rollback(
+                "weight average",
+                lambda: _load_weight_average(weight_average, cast("dict[str, Any]", snapshot["weight_average_state_dict"])),
                 rollback_errors,
             )
         _attempt_rollback(
@@ -1587,6 +1642,7 @@ def restore_checkpoint(
         "global_step": checkpoint["global_step"],
         "best_metric": checkpoint["best_metric"],
         "best_epoch": checkpoint["best_epoch"],
+        "best_weights": checkpoint["best_weights"],
         "objective_history": copy.deepcopy(checkpoint["objective_history"]),
         "training_work": _validate_training_work(checkpoint["training_work"]),
         "update_work": validate_update_work(checkpoint["update_work"], training_work=checkpoint["training_work"]),
@@ -1609,7 +1665,8 @@ def restore_handoff_checkpoint(
     The source is the best of an :func:`is_teacher_handoff_source` run, so it must
     be a full payload without schedule state; a source with schedule state is
     rejected. The target inherits the model, loss and optimizer state (AdamW moments
-    and step counters) and builds its own schedule and budget. The source adapter
+    and step counters) and builds its own schedule, budget and weight average; the model
+    is the one the best holds, the averaged weights when they validated better. The source adapter
     state is required and validated but deliberately not applied: the target arm owns
     a fresh controller and curriculum. The target's unit sampler continues only the
     source's generator stream at a fresh epoch, because the target trains on its own units.

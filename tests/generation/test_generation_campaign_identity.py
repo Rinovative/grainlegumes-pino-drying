@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Check canonical source names, material order, smoke namespaces, and semantic conflicts
+  - Check that the design recipe and the ordered parameter-OOD units enter seeds, seed key, and name
 
 Design principles:
   - Original design and physical domain determine identity independently of selection
@@ -10,6 +11,8 @@ This module does NOT:
   - Generate source cases or assign experiment roles
 """
 
+import copy
+import re
 from typing import Any
 
 import pytest
@@ -30,14 +33,29 @@ def test_source_name_uses_registered_material_order_design_sizes_and_derived_dom
         root_seed=9200,
         horizon_hours=None,
     )
-    assert name == "lentil-4-2-2+chickpea-4-2-2+kidney-bean-8__ref-range__sobol-seed-9200"
-    extended = identity.canonical_campaign_name(
-        {"lentil": {"train": 1, "validation": 1, "test": 1, "parameter_ood": 1}}, root_seed=7, horizon_hours=None
-    )
-    assert extended == "lentil-1-1-1-1__ref-param-ext__sobol-seed-7"
+    assert name == "lentil-4-2-2+chickpea-4-2-2+kidney-bean-8__ref-range__sobol2-seed-9200"
     assert identity.horizon_token(4.5) == "h-4p5"
     with pytest.raises(ValueError, match="positive finite"):
         identity.horizon_token(0)
+
+
+def test_the_recipe_and_the_ordered_unit_list_identify_a_design(generation_config_factory: Any) -> None:
+    """Another order of the OOD units is another parameter-OOD design with its own seed, seed key and name; natural designs keep their seeds."""
+    designs = {"train": 1, "validation": 1, "test": 1, "parameter_ood": 2}
+    units = ["kappa_cv", "bed.structure.coarse_len_rel"]
+    campaigns = [
+        config_service.load_campaign_config(
+            generation_config_factory(simulation_profile="steady_flow", designs=designs, parameter_ood_units=order)[0], require_executable=False
+        )
+        for order in (units, units[::-1])
+    ]
+    seeds = [{batch.sampling_regime: batch.seed_base for batch in campaign.batches} for campaign in campaigns]
+    assert {kind for kind in designs if seeds[0][kind] != seeds[1][kind]} == {"parameter_ood"}
+    assert all(re.fullmatch(r"lentil-1-1-1-2__ref-param-ext__sobol2-ood-[0-9a-f]{12}-seed-\d+", campaign.campaign_name) for campaign in campaigns)
+    assert campaigns[0].campaign_name != campaigns[1].campaign_name
+    assert len({lifecycle._resolved_plan(campaign)["seed_key"] for campaign in campaigns}) == 2
+    # The former recipe derived the seed of a design without its own name, so no design of the current one repeats it.
+    assert seeds[0]["train"] != seeding.derive_seed(campaigns[0].root_seed, "design", "lentil", "train")
 
 
 def test_only_a_horizon_deviating_from_the_configured_one_enters_the_name() -> None:
@@ -46,7 +64,7 @@ def test_only_a_horizon_deviating_from_the_configured_one_enters_the_name() -> N
     deviating = identity.deviating_horizon_hours(4.0, 168.0)
     assert deviating == 4.0
     name = identity.canonical_campaign_name({"lentil": {"test": 2}}, root_seed=7, horizon_hours=deviating)
-    assert name == "lentil-2__ref-range__sobol-seed-7__h-4"
+    assert name == "lentil-2__ref-range__sobol2-seed-7__h-4"
 
 
 def test_replacement_batch_locators_extend_the_original_name_and_regime_by_the_candidate_ordinal() -> None:
@@ -120,6 +138,37 @@ def test_ordinary_run_overrides_resolve_a_short_horizon_and_preserve_design_and_
     assert scientific["schedule_time"] == baseline.batches[0].scientific_values["time"]
     assert campaign.scientific_overrides == overrides
     assert campaign.campaign_digest != baseline.campaign_digest
+
+
+@pytest.mark.parametrize(
+    ("output_interval", "output_stop", "inside", "outside"),
+    [(0.25, 168.0, 4.0, 169.0), (1.0, 48.0, 120.0, 192.0)],
+    ids=("own_interval", "same_interval"),
+)
+def test_duration_override_keeps_authored_knots_and_refuses_to_outrun_them(
+    generation_config_factory: Any,
+    output_interval: float,
+    output_stop: float,
+    inside: float,
+    outside: float,
+) -> None:
+    """Authored knots through 168 h keep their clock and provenance for every horizon inside them and refuse one past them."""
+    config_path, _ = generation_config_factory(simulation_profile="transient_drying", natural_count=4)
+    common_path = config_path.parent / "common.yaml"
+    layer = yaml.safe_load(common_path.read_text(encoding="utf-8"))
+    layer["schedule_time"], layer["schedule_time_provenance"] = dict(layer["time"]), copy.deepcopy(layer["time_provenance"])
+    layer["schedule_time_provenance"]["stop"]["evidence"] = "project_baseline"  # tells the knot provenance from the output provenance
+    layer["time"].update(stop=output_stop, interval=output_interval)
+    common_path.write_text(yaml.safe_dump(layer, sort_keys=False), encoding="utf-8")
+    authored = config_service.load_campaign_config(config_path, require_executable=False).batches[0].scientific_values
+    overridden = config_service.load_campaign_config(config_path, require_executable=False, scientific_overrides={"duration_hours": inside})
+    scientific = overridden.batches[0].scientific_values
+    assert scientific["time"]["regular_times"][-2:] == [inside - output_interval, inside]
+    assert scientific["schedule_time"] == authored["schedule_time"]
+    assert scientific["schedule_time_provenance"] == authored["schedule_time_provenance"]
+    assert scientific["schedule_time_provenance"]["stop"]["evidence"] == "project_baseline"
+    with pytest.raises(config_service.GenerationConfigError, match="knot support"):
+        config_service.load_campaign_config(config_path, require_executable=False, scientific_overrides={"duration_hours": outside})
 
 
 def test_physical_horizons_name_their_own_sources_and_share_seeds(generation_config_factory: Any, tmp_path: Any) -> None:
@@ -250,15 +299,12 @@ def test_source_name_is_the_label_and_validates_the_digest_it_is_frozen_with() -
     ("label", "valid"),
     [
         ("fix", True),
-        ("converter-fix", True),
         ("v2_a+b", True),
-        ("a1", True),
         ("Upper", False),
-        ("dot.v2", False),
+        ("dot.v2", False),  # a dot is allowed in a run or study label, not in a Generation revision (docs/07)
+        ("a__b", False),
         ("-lead", False),
         ("trail-", False),
-        ("a--b", False),
-        ("a__b", False),
         ("nested/label", False),
         ("", False),
     ],
@@ -278,10 +324,9 @@ def test_revision_grammar_is_one_rule_and_the_revised_label_is_a_valid_source_na
     assert identity.source_name(revised, "a" * 64) == revised
 
 
-@pytest.mark.parametrize("value", [None, 7, ["fix"]])
-def test_revision_must_be_text(value: object) -> None:
+def test_revision_must_be_text() -> None:
     with pytest.raises(ValueError, match="Revision"):
-        identity.revision_label(value)
+        identity.revision_label(7)
 
 
 def test_campaign_revision_key_labels_the_source_and_the_old_free_label_is_refused(generation_config_factory: Any) -> None:

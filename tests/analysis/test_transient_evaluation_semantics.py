@@ -2,6 +2,9 @@
 
 Responsibilities:
   - Check per-case horizon norms, per-case grain-water metrics, target mass fractions, timing formulas, and matched lineage
+  - Check the evaluated-step contract: chains, origins and horizons in hours, common-time comparison, step labels,
+    step-bound identity and resume, old-format refusal, round-trippable step commands and per-rollout timing evidence
+  - Check that the Source cross-check compares the whole stored case, not only the evaluated chain
 
 Design principles:
   - Matched evidence, unavailable states and unavailable pipeline terms remain explicit
@@ -16,19 +19,26 @@ import json
 import math
 from dataclasses import asdict, replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from src import domain, learning
+from src import common, datasets, domain, learning
+from src.analysis.artifacts import analysis_artifact_contracts as contracts
+from src.analysis.artifacts import analysis_artifact_plan as artifact_plan
+from src.analysis.artifacts import analysis_artifact_service as service
 from src.analysis.artifacts import analysis_artifact_transient as artifact_generator
+from src.analysis.evaluation import evaluation_artifact_loader as loader
 from src.analysis.evaluation import evaluation_transient_artifact as transient_artifact
 from src.analysis.evaluation import evaluation_transient_comparison as comparison
 from src.analysis.evaluation import evaluation_transient_metrics as transient_metrics
 from src.analysis.evaluation import evaluation_transient_rollout as rollout
 from src.analysis.evaluation import evaluation_transient_timing as timing
 from src.learning.inference import learning_inference_transient as inference
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _GRID = (5, 5)
 _SPACING = (0.01, 0.02)
@@ -88,15 +98,106 @@ def test_granular_water_and_bulk_moisture_of_one_case_merge_exactly_across_parti
     assert summary.physical_w_gr_rmse == pytest.approx(5.25)
     assert summary.bulk_dry_basis_rmse == pytest.approx(0.525)
     assert summary.bulk_wet_basis_rmse == pytest.approx((8.75 / 18.75) - (3.5 / 13.5))
-    assert (summary.bulk_moisture_valid_count, summary.bulk_moisture_unavailable_count) == (2, 0)
+    assert _bulk_counts(summary) == (2, 0, 0)
 
     parts = [_accumulate(prediction[index : index + 1], reference[index : index + 1]).state_dict() for index in range(2)]
     merged = transient_metrics.TransientMetricAccumulator.merged(parts)
     np.testing.assert_allclose(merged.case_statistics("case", "m").sums, accumulator.case_statistics("case", "m").sums, rtol=1e-14)
     assert merged.case_moisture() == accumulator.case_moisture()
-    negative = transient_metrics.summarize_moisture([("m", _accumulate(-prediction[:1], reference[:1], scope="endpoint").case_moisture())])
-    assert (negative.bulk_dry_basis_rmse, negative.bulk_moisture_valid_count, negative.bulk_moisture_unavailable_count) == (None, 0, 1)
     assert transient_metrics.trapezoidal_cell_weights((2, 2)).tolist() == [[0.25, 0.25], [0.25, 0.25]]
+
+
+def _bulk_counts(summary: transient_metrics.TransientMetricSummary) -> tuple[int, int, int]:
+    """Return the valid, unavailable and negative-water state counts of one moisture summary."""
+    return summary.bulk_moisture_valid_count, summary.bulk_moisture_unavailable_count, summary.bulk_moisture_negative_water_count
+
+
+def test_negative_predicted_water_enters_the_bulk_moisture_with_its_sign_and_is_counted() -> None:
+    """
+    A finite state has the bulk moisture of its signed water sum while its dry plus water mass is positive.
+
+    One corner cell (weight 1/4 of 16) of -40 kg/m³ over 10 kg/m³ dry density has no positive mass of its own, yet the state
+    has; a wholly negative bulk value survives persistence, also on the reference side, where C against B holds a prediction.
+    """
+    reference = _constant_states([[300.0, 0.5, 2.0, 4.0]])
+    one_cell = reference.copy()
+    one_cell[0, 2:, 0, 0] = -40.0
+    summary = transient_metrics.summarize_moisture([("m", _accumulate(one_cell, reference).case_moisture())])
+    water = 3.5 * 15.75 - 40.0 * 0.25
+    assert summary.predicted_bulk_dry_basis_mean == pytest.approx(water / 160.0)
+    assert summary.predicted_bulk_wet_basis_mean == pytest.approx(water / (160.0 + water))
+    assert _bulk_counts(summary) == (1, 0, 1)
+
+    below = _constant_states([[300.0, 0.5, -4.0, -4.0]])
+    for prediction, other in ((below, reference), (reference, below)):
+        accumulator = _accumulate(prediction, other)
+        merged = transient_metrics.TransientMetricAccumulator.merged([accumulator.state_dict()])
+        assert merged.case_moisture() == accumulator.case_moisture()
+    assert merged.case_moisture().reference_bulk_dry == pytest.approx(-0.4)
+    assert merged.case_moisture().bulk_negative_water_count == 0  # the counter names predicted states
+
+
+def test_bulk_moisture_is_unavailable_only_without_positive_mass_and_a_non_finite_state_stays_refused() -> None:
+    """Water of -12 kg/m³ over 10 kg/m³ leaves no positive mass; a finite 1e30 kg/m³ still has a value; NaN never enters."""
+    reference = _constant_states([[300.0, 0.5, 2.0, 4.0]])
+    without_mass = transient_metrics.summarize_moisture(
+        [("m", _accumulate(_constant_states([[300.0, 0.5, -12.0, -12.0]]), reference).case_moisture())]
+    )
+    assert without_mass.bulk_dry_basis_rmse is None
+    assert _bulk_counts(without_mass) == (0, 1, 1)
+    diverging = _accumulate(_constant_states([[300.0, 0.5, 1.0e30, 1.0e30]]), reference).case_moisture()
+    assert (diverging.predicted_bulk_dry, diverging.predicted_bulk_wet) == (pytest.approx(1.0e29), 1.0)
+    with pytest.raises(ValueError, match="finite"):
+        _accumulate(_constant_states([[300.0, 0.5, math.nan, 4.0]]), reference)
+
+
+def _target_evidence(water: list[float], *, one_cell: dict[int, float] | None = None) -> dict[str, Any]:
+    """Return the predicted target evidence of hourly 5x5 states of constant ``water``, ``one_cell`` replacing the corner of a state."""
+    states = _constant_states([[300.0, 0.5, value, value] for value in water])
+    for index, value in (one_cell or {}).items():
+        states[index, 2:, 0, 0] = value
+    static = np.zeros((len(transient_artifact.STATIC_ORDER), *_GRID), dtype=np.float64)
+    static[transient_artifact.STATIC_ORDER.index("rho_bu_dry")] = 10.0
+    scalars = np.zeros(len(transient_artifact.SCALAR_ORDER), dtype=np.float64)
+    scalars[transient_artifact.SCALAR_ORDER.index("f_surf")] = 0.25
+    status: Any = "VALID" if all(map(math.isfinite, water)) else "NONFINITE"
+    return rollout.predicted_target_evidence(
+        states,
+        np.arange(len(water), dtype=np.float64),
+        static=static,
+        scalars=scalars,
+        target_wet_basis=0.25,
+        target_fraction_limit=0.5,
+        prediction_status=status,
+    )
+
+
+@pytest.mark.parametrize(
+    ("water", "one_cell", "time_h", "marked"),
+    [
+        pytest.param([10.0, 10.0, 0.0], {}, 1.5, False, id="valid"),
+        pytest.param([10.0, 10.0, 0.0], {1: -40.0}, 1.0 + (0.484375 / 0.984375), True, id="negative-cell-before-the-crossing"),
+        pytest.param([10.0, -40.0, 10.0], {}, 0.5, True, id="crossing-into-a-state-without-positive-mass"),
+        pytest.param([10.0, 0.0, 0.0], {2: -1.0}, 0.5, False, id="negative-only-after-the-crossing"),
+        pytest.param([10.0, 10.0, 10.0], {2: -1.0}, None, True, id="never-reached"),
+    ],
+)
+def test_a_cell_of_negative_water_lies_below_the_target_and_marks_the_evidence_that_rests_on_it(
+    water: list[float], one_cell: dict[int, float], time_h: float | None, marked: bool
+) -> None:
+    """The corner cell holds 1/64 of the dry mass; a mark needs negative water up to the crossing, or in any state without one."""
+    evidence = _target_evidence(water, one_cell=one_cell)
+    assert evidence["predicted_available"] is True
+    assert evidence["predicted_time_to_target"] == (None if time_h is None else pytest.approx(time_h))
+    assert evidence["predicted_negative_water"] is marked
+
+
+def test_a_non_finite_prediction_has_no_target_evidence() -> None:
+    """A non-finite state stays unavailable with its one reason and carries no negative-water mark."""
+    evidence = _target_evidence([10.0, math.nan, 0.0], one_cell={0: -1.0})
+    assert evidence["predicted_available"] is False
+    assert evidence["predicted_unavailable_reason"] == "prediction_contains_nonfinite_model_output"
+    assert evidence["predicted_negative_water"] is False
 
 
 def test_target_fraction_uses_canonical_masked_trapezoidal_mass_weighting() -> None:
@@ -268,6 +369,12 @@ def test_prepared_rollout_wall_clock_excludes_case_and_request_preparation(monke
     case = rollout.TransientEvaluationCase(
         case_id="case",
         dataset_role="id",
+        time_step_h=1.0,
+        step_mode="trained_step",
+        stored_interval_h=1.0,
+        stored_positions=np.arange(3),
+        last_regular_time_h=2.0,
+        exact_stop_time_h=None,
         physical_times=np.arange(3, dtype=np.float64),
         reference_states=np.zeros((3, 4, 1, 1)),
         static_conditioning=np.zeros((1, 1, 1)),
@@ -483,3 +590,144 @@ def test_serialized_timing_admission_recomputes_aggregates_and_rejects_coercion(
     stale["cases"][0]["dataset_backend"] = "pt_shards"
     with pytest.raises(ValueError, match="fields are invalid"):
         timing.admit_transient_timing_report(stale)
+
+
+_QUARTER_H = 0.25
+_TRAINED = {"config": {"data": {"time_steps_h": [_QUARTER_H, 1.0]}}}
+
+
+def _quarter_hour_case(last_regular_time_h: float = 5.5) -> datasets.contracts.transient.StoredTransientCase:
+    """Return one stored quarter-hour case whose states encode their own stored position."""
+    count = round(last_regular_time_h / _QUARTER_H) + 1
+    states = np.broadcast_to(np.arange(count, dtype=np.float32)[:, None, None, None], (count, 4, 2, 2)).copy()
+    schedule = domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, last_regular_time_h]), np.asarray([[300.0, 0.01], [320.0, 0.02]]))
+    return datasets.contracts.transient.StoredTransientCase(
+        package_case_id="case-q",
+        states=states,
+        state_time=np.arange(count, dtype=np.float64) * _QUARTER_H,
+        stored_interval_h=_QUARTER_H,
+        static=np.ones((7, 2, 2), dtype=np.float32),
+        scalars=np.full(8, 0.5, dtype=np.float32),
+        T_amb=290.0,
+        schedule=schedule,
+        exact_stop_time=None,
+        exact_stop_state=None,
+    )
+
+
+def test_quarter_hour_case_is_evaluated_on_each_steps_chain_with_identical_origins() -> None:
+    """At 0.25 h and 1 h the references are the stored states at the chain positions, origins match, horizons split."""
+    stored = _quarter_hour_case()
+    inventories = {}
+    for step in (_QUARTER_H, 1.0):
+        case = rollout.assemble_transient_evaluation_case(stored, time_step_h=step, step_mode="trained_step", dataset_role="id", metadata={})
+        stride = round(step / _QUARTER_H)
+        np.testing.assert_array_equal(case.stored_positions, np.arange(0, 23, stride))
+        np.testing.assert_array_equal(case.reference_states[:, 0, 0, 0], case.stored_positions.astype(np.float32))
+        np.testing.assert_allclose(case.physical_times, case.stored_positions * _QUARTER_H)
+        inventories[step] = transient_artifact.rolling_inventory(
+            case_id=case.case_id,
+            dataset_role="id",
+            evaluation_step=case.evaluation_step,
+            trajectory_length=case.transition_count + 1,
+            last_regular_time_h=case.last_regular_time_h,
+        )
+    # The 1 h chain ends at 5 h; the regular tail to 5.5 h is support loss of the step, not a stop.
+    assert inventories[1.0][0][-1] == (4, "full", 1)
+    assert transient_artifact.rolling_origin_times(5.5) == (0.0, 2.0, 4.0)
+    assert transient_artifact.applicable_horizons_h(1.0) == ((1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0), (0.25, 0.5))
+    for step, (available, unavailable) in inventories.items():
+        origins = {ordinal * step for ordinal, _horizon, _calls in available}
+        assert origins == {0.0, 2.0, 4.0}
+        applicable, _ = transient_artifact.applicable_horizons_h(step)
+        assert len(available) + len(unavailable) == 3 * (len(applicable) + 1)
+        assert all(item.reason == "requested_fixed_horizon_exceeds_case_future_support" for item in unavailable)
+        for _ordinal, horizon, calls in available:
+            assert horizon == "full" or calls * step == pytest.approx(horizon)
+    quarter_unavailable = {(item.origin_time_h, item.requested_horizon, item.available_calls) for item in inventories[_QUARTER_H][1]}
+    assert (4.0, 2.0, 6) in quarter_unavailable
+    assert all(item.as_dict()["available_horizon_h"] == pytest.approx(item.available_calls * item.time_step_h) for item in inventories[1.0][1])
+    two_hour = rollout.assemble_transient_evaluation_case(stored, time_step_h=2.0, step_mode="untrained_step", dataset_role="id", metadata={})
+    _available, off_chain = transient_artifact.rolling_inventory(
+        case_id="case-q",
+        dataset_role="id",
+        evaluation_step=two_hour.evaluation_step,
+        trajectory_length=two_hour.transition_count + 1,
+        last_regular_time_h=5.5,
+    )
+    assert {item.reason for item in off_chain if item.origin_time_h == 4.0} == {"origin_without_future_support"}
+
+
+@pytest.mark.parametrize("drift", ["off_chain_state", "schedule_node"])
+def test_source_check_compares_the_whole_stored_case_beyond_the_evaluated_chain(monkeypatch: pytest.MonkeyPatch, drift: str) -> None:
+    """A quarter-hour state off the 1 h chain, or schedule nodes with equal hourly endpoints and means, differ from Generation."""
+    canonical = _quarter_hour_case()
+    if drift == "off_chain_state":
+        states = canonical.states.copy()
+        states[1] += 1.0
+        dataset_case = replace(canonical, states=states)
+    else:
+        node_times = np.asarray([0.0, 0.25, 0.75, 1.0, 5.5])
+        bump = np.asarray([[0.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 0.0], [0.0, 0.0]])  # zero mean over the first hour
+        dataset_case = replace(canonical, schedule=domain.time_axis.PiecewiseLinearSchedule(node_times, canonical.schedule.at(node_times) + bump))
+    source = dict.fromkeys(("case_hdf5_sha256", "case_input_id", "simulation_case_id", "source_batch_id", "case_hdf5_relative"), "x")
+    record_keys = ("source_hdf5_sha256", "case_input_id", "simulation_case_id", "source_batch_id", "source_relative_path")
+    record: dict[str, str] = dict.fromkeys(record_keys, "x")
+    interpreted = {"stored_case": canonical, "runtime": {}}
+    monkeypatch.setattr(artifact_generator.generated_batch, "interpret_admitted_transient_source_case", lambda *_args, **_kwargs: interpreted)
+
+    def check(stored: datasets.contracts.transient.StoredTransientCase) -> tuple[dict[str, Any], dict[str, Any]]:
+        sources = {"case-q": SimpleNamespace(source_identity=source)}
+        return artifact_generator.canonical_case_evidence(stored, package_case_id="case-q", case_record=record, generation_sources=sources)
+
+    assert check(canonical)[0] is interpreted
+    with pytest.raises(RuntimeError, match="disagree for 'case-q'"):
+        check(dataset_case)
+
+
+def test_untrained_step_is_labelled_and_a_trained_step_is_never_untrained() -> None:
+    """A step outside data.time_steps_h is an untrained step in its own folder; a trained step cannot be relabelled."""
+    untrained = artifact_plan.evaluation_step(_TRAINED, 0.5)
+    assert untrained == artifact_plan.EvaluationStep(0.5, "untrained_step")
+    assert untrained.folder_name == "dt-0p5h-untrained"
+    assert artifact_plan.admit_evaluation_step(_TRAINED, untrained) == untrained
+    with pytest.raises(ValueError, match="trained steps"):
+        artifact_plan.admit_evaluation_step(_TRAINED, artifact_plan.EvaluationStep(1.0, "untrained_step"))
+    assert [step.time_step_h for step in artifact_plan.default_evaluation_steps(_TRAINED)] == [_QUARTER_H, 1.0]
+
+
+def test_step_bound_identity_destination_resume_and_old_format(tmp_path: Path) -> None:
+    """Two steps of one run give two protocol identities and targets; a stage never resumes at another step; old artifacts are refused."""
+    steps = [artifact_plan.EvaluationStep(step, "trained_step") for step in (_QUARTER_H, 1.0)]
+    identities = {transient_artifact.evaluation_protocol_identity({"metrics": []}, evaluation_step=step.as_dict()) for step in steps}
+    assert len(identities) == 2
+    run_dir = tmp_path / "run"
+    roots = [common.paths.resolve_id_analysis_dir(run_dir) / step.folder_name for step in steps]
+    assert len({service._artifact_lock_path(run_dir=run_dir, save_root=root) for root in roots}) == 2
+    stage = tmp_path / "stage"
+    stager = transient_artifact.TransientSequenceArtifactStager
+    stager(stage, dataset_name="data", dataset_role="id", resume_identity={"evaluation_step": steps[0].as_dict()})
+    with pytest.raises(transient_artifact.TransientSequenceArtifactError, match="incompatible"):
+        stager(stage, dataset_name="data", dataset_role="id", resume_identity={"evaluation_step": steps[1].as_dict()})
+    role = SimpleNamespace(
+        evaluation_step=steps[1], split="eval", dataset_role="id", root=lambda path: common.paths.resolve_id_analysis_dir(path) / "dt-1h"
+    )
+    loader.refuse_step_less_artifact(cast("Any", role), run_dir=run_dir)
+    legacy = common.paths.resolve_id_analysis_dir(run_dir)
+    legacy.mkdir(parents=True)
+    contracts.artifact_provenance_path(legacy).write_text("{}", encoding="utf-8")
+    with pytest.raises(loader.IncompatibleEvaluationArtifactsError, match="--time-step-h 1"):
+        loader.refuse_step_less_artifact(cast("Any", role), run_dir=run_dir)
+    # The command names the step round-trippably, so it builds the same step folder.
+    assert loader.artifact_command(run_dir=run_dir, roles=("id",), time_step_h=0.2500004).endswith(" --time-step-h 0.2500004")
+
+
+def test_timing_record_carries_step_calls_and_extent() -> None:
+    """The diagnostic benchmark names the step, the calls and the extent they reached; a short or stopped chain is not compared with COMSOL."""
+    case = rollout.assemble_transient_evaluation_case(_quarter_hour_case(), time_step_h=1.0, step_mode="trained_step", dataset_role="id", metadata={})
+    benchmark = rollout.TransientRolloutBenchmark("case-q", 1, 1, "time.perf_counter", "time.perf_counter", 5, 0.2, 0.3, (0.1,), (0.2,))
+    evidence = artifact_generator.diagnostic_benchmark(case, benchmark)
+    assert (evidence["time_step_h"], evidence["step_mode"], evidence["actual_model_calls_per_repetition"]) == (1.0, "trained_step", 5)
+    assert (evidence["represented_extent_h"], evidence["last_regular_time_h"], evidence["full_support"]) == (5.0, 5.5, False)
+    stopped = artifact_generator.diagnostic_benchmark(case, replace(benchmark, model_calls_per_repetition=3))
+    assert (stopped["represented_extent_h"], stopped["full_support"], stopped["warmed_model_seconds"]) == (3.0, False, [0.1])

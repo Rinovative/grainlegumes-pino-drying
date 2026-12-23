@@ -42,6 +42,7 @@ from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.presentation import analysis_field_labels as field_labels
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
+from src.analysis.ui import analysis_ui_plot_layout as shared_layout
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -67,6 +68,8 @@ LEARNING_CURVE_COLUMNS: Final = ("material", "architecture", "train_cases_per_ma
 _BAND_ALPHA: Final = 0.2
 _SECONDS_PER_HOUR: Final = 3600.0
 _BREAK_EVEN_SPAN: Final = 2.0  # the cost axis runs to twice the largest break-even (or train) case count
+_BREAK_EVEN_PANEL_IN: Final = (4.2, 3.0)  # one panel of several, as ``panel_figure`` sizes it by default
+_SINGLE_BREAK_EVEN_PANEL_IN: Final = (6.8, 3.0)  # wide enough for the two note lines at four-digit counts, so the note never widens the figure
 _LOG_SPAN: Final = 10.0  # a positive range narrower than a decade reads better on a linear axis with plain decimal ticks
 _ROUND_TRIP_DECIMALS: Final = 17  # decimals that write any float64 n* exactly, so its integer part is never rounded up
 _NBSP: Final = "\N{NO-BREAK SPACE}"  # keeps a number with its unit and a count with its noun on one line of the note
@@ -173,11 +176,6 @@ def _log_scale_when_positive(axis: Axes, values: Sequence[float]) -> None:
     plain = ScalarFormatter(useOffset=False)
     plain.set_scientific(False)
     axis.yaxis.set_major_formatter(plain)
-
-
-def _three_digits(value: float) -> str:
-    """Return ``value`` positionally with three significant digits and their trailing zeros (``2.00``, ``0.00222``, ``600``)."""
-    return np.format_float_positional(value, precision=3, unique=False, fractional=False, trim="k").removesuffix(".")
 
 
 def _crossing_text(n_star: float) -> str:
@@ -413,13 +411,15 @@ def plot_break_even(
     """
     Plot cumulative COMSOL cost n t_c against the surrogate's C_gen + C_train + n t_s, one panel per model.
 
-    The dotted line marks the break-even n*, where the costs cross; the note names each model's role and gives n* and the
-    first case from which the surrogate is cheaper (n* keeps the decimals that hold it below that case), the seconds and hours
-    three significant digits; a surrogate not faster per case is marked «never». The cost axis runs to twice the largest
-    finite n* (or twice the largest train case count when no model breaks even). ``styles`` (by label) are the colours the
-    other views give the runs, else each model is its own series. Below the figure stand the runs ``unavailable`` names as
-    lacking evidence; the clocks and hardware (``BreakEvenCost.clocks``) are the caller's runtime details, never figure text.
-    The title ends with the short labels ``models``.
+    The dotted line marks the break-even n*, where the costs cross; the note names each model's role (a single run's model only by
+    the legend), its seconds per case over the paired cases, C_gen and C_train, and n* with the first case from which the surrogate
+    is cheaper (n* keeps the decimals that hold it below that case), the seconds and hours three significant digits, in two lines
+    per model (a single run's panel is drawn wide enough to hold them up to four-digit case counts, a longer n* widens the
+    figure); a surrogate not faster per case is marked «never». The
+    cost axis runs to twice the largest finite n* (or twice the largest train case count when no model breaks even).
+    ``styles`` (by label) are the colours the other views give the runs, else each model is its own series. Below the figure stand
+    the runs ``unavailable`` names as lacking evidence; the clocks and hardware (``BreakEvenCost.clocks``) are the caller's runtime
+    details, never figure text. The title ends with the short labels ``models``.
 
     Raises
     ------
@@ -439,7 +439,8 @@ def plot_break_even(
     finite = [n for cost in costs if (n := cost.break_even_cases) is not None]
     span = _BREAK_EVEN_SPAN * (max(finite) if finite else max(cost.train_cases for cost in costs))
     cases = np.linspace(0.0, span, 200)
-    figure, axes = figure_layout.panel_figure(1, len(costs), sharey="row")
+    panel_in = _SINGLE_BREAK_EVEN_PANEL_IN if len(costs) == 1 else _BREAK_EVEN_PANEL_IN
+    figure, axes = figure_layout.panel_figure(1, len(costs), sharey="row", panel_in=panel_in)
     handles: list[Artist] = []
     markers: list[Artist] = []
     notes: list[str] = []
@@ -462,11 +463,14 @@ def plot_break_even(
         axis.grid(True, linestyle="--", alpha=0.3)
         if len(costs) > 1:  # one panel is named by the figure title and the legend
             figure_layout.set_panel_title(axis, cost.entity.label)
-        generation, training = (_three_digits(seconds / _SECONDS_PER_HOUR) for seconds in (cost.generation_seconds, cost.training_seconds))
+        three = shared_layout.significant  # three significant digits, trailing zeros kept
+        generation, training = (three(seconds / _SECONDS_PER_HOUR) for seconds in (cost.generation_seconds, cost.training_seconds))
+        role = display_labels.evaluation_role_display_label(cost.entity.role)
+        # A line with a symbol never wraps: every panel's width holds the two lines of its model.
         notes.append(
-            f"{cost.entity.label} · {display_labels.evaluation_role_display_label(cost.entity.role)}: "
-            f"{_T_C} = {_three_digits(cost.comsol_seconds)}{_NBSP}s, {_T_S} = {_three_digits(cost.surrogate_seconds)}{_NBSP}s per case over "
-            f"{cost.paired_cases}{_NBSP}paired{_NBSP}cases ({cost.unpaired_cases}{_NBSP}unpaired)\n"
+            f"{f'{cost.entity.label} · {role}' if len(costs) > 1 else role}: "  # one run is named by the figure title already
+            f"{_T_C} = {three(cost.comsol_seconds)}{_NBSP}s, {_T_S} = {three(cost.surrogate_seconds)}{_NBSP}s per case "
+            f"over {cost.paired_cases}{_NBSP}paired{_NBSP}cases ({cost.unpaired_cases}{_NBSP}unpaired)\n"
             f"{_C_GEN} = {generation}{_NBSP}h ({cost.train_cases}{_NBSP}train{_NBSP}cases{_NBSP}\N{MULTIPLICATION SIGN}{_NBSP}{_T_C}), "
             f"{_C_TRAIN} = {training}{_NBSP}h; {outcome}"
         )
@@ -474,7 +478,7 @@ def plot_break_even(
     formula = r"$C_\mathrm{gen} + C_\mathrm{train} + n\,t_\mathrm{s}$"
     legend_labels = [r"COMSOL: $n\,t_\mathrm{c}$", *(f"{label}: {formula}" for label in labels), *([r"Break-even $n^*$"] if markers else [])]
     figure_layout.add_legend(figure, axes, [comsol, *handles, *markers[:1]], legend_labels)
-    notes.append("Generation cost counts neither failed candidates nor validation cases")
+    notes.append(f"{_C_GEN} excludes failed candidates and validation cases")
     title = "Break-even against COMSOL" + layout.models_suffix(models)
     figure_layout.set_figure_title(figure, axes, title, note=layout.series_note(styles, *notes))
     if unavailable:

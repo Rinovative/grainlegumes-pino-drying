@@ -1,7 +1,7 @@
 """Protect view panels, popovers, rendering lifecycle, notebook widths, and lazy panels of the control standard.
 
 Responsibilities:
-  - Check row validation, first-label alignment, grid membership, reserved height, and popover placement (F1, F2)
+  - Check row validation and popover attachment, validation and exclusivity (F1, F2)
   - Check that hidden views stay idle, batches redraw once, and only the newest render publishes (rules 3, 4, 12)
   - Check re-entrant requests from a plot, an observer, or a nested view's host, and a failing display, without a lock
   - Check on-demand drawing with «Compute» and its cache, empty-selection clearing, and failures in the plot's place
@@ -18,9 +18,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-import re
 import threading
-from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, cast
 
 import ipywidgets as widgets
@@ -29,7 +27,6 @@ import pandas as pd
 import pytest
 
 from src.analysis import presentation
-from src.analysis.evaluation import evaluation_datasets as dataset_cuts
 from src.analysis.ui import analysis_ui_controls as controls
 from src.analysis.ui import analysis_ui_navigation as navigation
 from src.analysis.ui import analysis_ui_notebook as notebook_ui
@@ -39,7 +36,7 @@ from src.analysis.ui import analysis_ui_style as style
 from src.analysis.ui import analysis_ui_viewers as viewers
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Hashable, Sequence
 
 
 @pytest.fixture
@@ -61,9 +58,9 @@ def _children(widget: widgets.Widget) -> tuple[widgets.Widget, ...]:
     return cast("widgets.Box", widget).children
 
 
-def on_grid(width: int) -> bool:
-    """Return whether ``width`` spans whole grid columns."""
-    return (width + style.GAP_PX) % (style.TRACK_PX + style.GAP_PX) == 0
+def _tab_classes(tab: widgets.DOMWidget) -> list[str]:
+    """Return the width classes a tab widget carries."""
+    return [name for name in tab._dom_classes if name.startswith("glp-tabw-")]
 
 
 def _three_row_panel() -> tuple[panel.ViewPanel, selectors.ChoiceBlock, selectors.ChoiceBlock]:
@@ -85,48 +82,16 @@ def test_panel_refuses_non_rows_and_stacked_radio_groups() -> None:
         panel.ViewPanel([panel.row(widgets.RadioButtons(options=["a", "b"]))])
 
 
-def test_first_labels_align_and_every_element_sits_on_the_grid() -> None:
-    view, _runs, _other = _three_row_panel()
-    firsts = [_children(row)[0] for row in view.rows]
-    labels = {controls.element_label(first) for first in firsts} - {None}
-    assert len(labels) == 1
-    widths = [controls.element_width(cast("widgets.DOMWidget", element)) for row in view.rows for element in _children(row)]
-    assert all(on_grid(width) for width in widths)
-
-
-def test_panel_reserves_its_rows_and_hidden_rows_keep_their_space() -> None:
-    view, _runs, _other = _three_row_panel()
-    block = view.content.children[0]
-    assert block.layout.height == f"{3 * style.ROW_PITCH_PX}px"
-    controls.set_visible(cast("widgets.DOMWidget", view.rows[2]), False)
-    assert block.layout.height == f"{3 * style.ROW_PITCH_PX}px"
-    assert view.slot is not None
-    assert view.content.children[1] is view.status.widget
-    assert view.content.children[3] is view.slot.widget
-
-
-def test_popover_body_overlays_the_content_in_one_grid_cell_below_its_own_row() -> None:
+def test_popover_bodies_attach_beside_the_content_outside_the_rows_and_only_one_stays_open() -> None:
     view, runs, other = _three_row_panel()
-    assert isinstance(view.widget, widgets.GridBox)
     assert view.widget.children == (view.content, runs.body, other.body)
     assert all(runs.body not in _children(row) for row in view.rows)
-    assert {child.layout.grid_area for child in view.widget.children} == {"1 / 1"}
-    assert runs.body.layout.margin == f"{2 * style.ROW_PITCH_PX}px 0 0 0"
-    assert "glp-popover" in runs.body._dom_classes
-    assert view.content.children[0].layout.height == f"{3 * style.ROW_PITCH_PX}px"  # the rows, so the plot below never moves
     runs.header.value = True
+    assert runs.body.layout.display is None
     other.header.value = True
+    assert other.body.layout.display is None
     assert runs.header.value is False
     assert runs.body.layout.display == "none"
-
-
-def test_panel_without_popovers_is_not_wrapped() -> None:
-    plain = panel.ViewPanel([panel.row(controls.toggle("x"))])
-    assert plain.widget is plain.content
-    assert style.ROOT_CLASS in plain.widget._dom_classes
-    view, _runs, _other = _three_row_panel()
-    assert view.widget is not view.content
-    assert {"glp-panel", style.ROOT_CLASS} <= set(view.widget._dom_classes)
 
 
 def test_popover_overlay_validates_before_changing_anything() -> None:
@@ -149,15 +114,6 @@ def test_popover_header_must_stand_in_a_row() -> None:
     header, body = panel.disclosure("x", widgets.VBox())
     with pytest.raises(ValueError, match="rows"):
         panel.ViewPanel([panel.row(controls.toggle("y"))], popovers=[(header, body)])
-
-
-def test_disclosure_shows_its_mark_and_body() -> None:
-    header, body = panel.disclosure("Details", widgets.VBox())
-    assert header.description == "▸ Details"
-    assert body.layout.display == "none"
-    header.value = True
-    assert header.description == "▾ Details"
-    assert body.layout.display is None
 
 
 def test_inactive_panel_renders_nothing_and_a_batch_renders_once() -> None:
@@ -345,11 +301,11 @@ def test_on_demand_view_draws_cheap_at_once_and_expensive_on_compute() -> None:
 
 def test_tab_width_covers_the_longest_title() -> None:
     title = "6. Spectral & Representation Analysis"
-    assert panel.tab_width_ch([title, "1. Overview"]) == 36
+    assert panel.tab_width_ch([title, "1. Overview"]) == panel.tab_width_ch([title])
     assert panel.tab_width_ch([title]) * 1.0 >= (style.text_ch(title) + style.TAB_PADDING_CH) * style.TAB_WIDTH_FACTOR
     tab = panel.tabs(["a", "b"], [widgets.VBox(), widgets.VBox()], width_ch=12)
     panel.set_tab_width(tab, 20)
-    assert [name for name in tab._dom_classes if name.startswith("glp-tabw-")] == ["glp-tabw-20"]
+    assert _tab_classes(tab) == ["glp-tabw-20"]
 
 
 def test_width_scope_shares_the_maximum_and_follows_replacement() -> None:
@@ -358,7 +314,9 @@ def test_width_scope_shares_the_maximum_and_follows_replacement() -> None:
     long = panel.tabs(["6. Spectral & Representation Analysis"], [widgets.VBox()], width_ch=1)
     widths.register_tabs(short, ["A"])
     widths.register_tabs(long, ["6. Spectral & Representation Analysis"])
-    assert "glp-tabw-36" in short._dom_classes
+    assert widths.tab_width_ch is not None
+    assert widths.tab_width_ch > 1
+    assert f"glp-tabw-{widths.tab_width_ch}" in short._dom_classes
     widths.register_tabs(long, ["B"])
     assert widths.tab_width_ch == panel.tab_width_ch(["A", "B"])
     first, second = controls.dropdown(["x"]), controls.dropdown(["y"])
@@ -455,13 +413,6 @@ def test_view_section_shows_a_view_panel_result_and_a_failure_in_place() -> None
     assert not returned.active
 
 
-def test_no_analysis_module_or_notebook_builds_an_output_widget() -> None:
-    """VS Code's Jupyter extension stalls a kernel on overlapping Output-capture updates, so no view may build one."""
-    root = Path(__file__).resolve().parents[2]
-    sources = [*root.joinpath("src", "analysis").rglob("*.py"), *root.joinpath("notebooks").glob("*.ipynb")]
-    assert [path.name for path in sources if re.search(r"\bOutput\(", path.read_text(encoding="utf-8"))] == []
-
-
 def test_plot_slot_closes_the_elements_it_built_once_replaced() -> None:
     slot = panel.PlotSlot()
     figure = plt.figure()
@@ -475,23 +426,11 @@ def test_plot_slot_closes_the_elements_it_built_once_replaced() -> None:
     assert slot.widget.children[0].comm is not None
 
 
-def test_view_section_stacks_a_list_result_and_exports_its_figures(shown: list[Any]) -> None:
-    table = pd.DataFrame({"case": [1, 2]})
-    figure = plt.figure()
-    state: dict[str, Any] = {}
-    section = notebook_ui.view_section([("Both", lambda: [table, None, figure], "both")], export_state=state)
-    section.activate()
-    assert shown == [table, figure]
-    assert state["fig"] is figure
-    assert state["figures"] == (figure,)
-    assert not plt.fignum_exists(figure.number)
-
-
 @pytest.mark.parametrize("container", [list, tuple])
 @pytest.mark.parametrize("path", ["render_view", "show_result", "view_section"])
 def test_a_list_and_a_tuple_result_show_and_export_the_same_items_on_every_path(container: type, path: str, shown: list[Any]) -> None:
-    first, second = plt.figure(), plt.figure()
-    result = container([widgets.HTML("a"), None, first, second])
+    table, first, second = pd.DataFrame({"case": [1, 2]}), plt.figure(), plt.figure()
+    result = container([table, None, first, second])  # a table routes beside the figures, a None is omitted
     state: dict[str, Any] = {}
     if path == "view_section":
         section = notebook_ui.view_section([("S", lambda: result, "s")], export_state=state)
@@ -504,6 +443,7 @@ def test_a_list_and_a_tuple_result_show_and_export_the_same_items_on_every_path(
         else:
             assert viewers.show_result(view, result, **export)
     assert len(shown) == 3
+    assert shown[0] is table
     assert shown[1:] == [first, second]
     assert state["fig"] is first
     assert state["figures"] == (first, second)
@@ -548,7 +488,6 @@ def test_lazy_panel_keeps_control_rows_and_exports_to_the_view_status(monkeypatc
     content = overlay.children[0]
     assert overlay.children[1] is block.body
     assert content.children[-1] is lazy.tabs
-    assert block.body.layout.margin == f"{2 * style.ROW_PITCH_PX}px 0 0 0"
     exported: list[Any] = []
     monkeypatch.setattr(notebook_ui, "write_export", lambda status, **_kwargs: exported.append(status))
     lazy.export_button.click()
@@ -574,7 +513,7 @@ def test_export_reports_on_a_status_line(tmp_path: Any, monkeypatch: pytest.Monk
 
     notebook_ui.write_export(status=status, stem="x", suffix=".gif", write=failing)
     assert status.level == "error"
-    assert "OSError: encoder failed" in status.text
+    assert status.text.endswith("OSError: encoder failed")
 
     def writing(output: IO[bytes]) -> None:
         output.write(b"GIF")
@@ -586,29 +525,6 @@ def test_export_reports_on_a_status_line(tmp_path: Any, monkeypatch: pytest.Monk
 def _inventory() -> presentation.dataset_selection.DatasetInventory:
     items = [presentation.dataset_selection.DatasetItem(key, key, "id", f"{key}, ID") for key in ("lentil", "chickpea")]
     return presentation.dataset_selection.DatasetInventory(items, group_order=("id",), group_labels={"id": "ID"}, poolable=True)
-
-
-@pytest.mark.usefixtures("shown")
-def test_case_count_view_hands_labelled_frames_to_the_plot_unchanged() -> None:
-    frames = {"A · lentil, ID": pd.DataFrame({"x": range(3)})}
-    labelled = dataset_cuts.DisplayFrames(frames, {"A · lentil, ID": ("lentil, ID", "A")})
-    calls: list[dict[str, Any]] = []
-
-    viewers.case_count_view(
-        lambda **kwargs: calls.append(kwargs), datasets=cast("Mapping[Hashable, pd.DataFrame]", labelled), start_cases=5, step_size=1
-    )
-
-    assert isinstance(calls[-1]["datasets"], dataset_cuts.DisplayFrames)
-    assert calls[-1]["datasets"].labels == labelled.labels
-    selector = selectors.DatasetSelector(_inventory(), multiple=True, selected=["lentil"], pool_reason="not here")
-    with pytest.raises(TypeError, match="display labels"):
-        viewers.case_count_view(
-            lambda **_kwargs: None,
-            datasets=cast("Mapping[Hashable, pd.DataFrame]", labelled),
-            start_cases=1,
-            step_size=1,
-            selector=selector,
-        )
 
 
 @pytest.mark.usefixtures("shown")

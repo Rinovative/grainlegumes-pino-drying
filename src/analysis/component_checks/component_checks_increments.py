@@ -3,11 +3,13 @@
 Responsibilities:
   - Fit the transient scaling on the selected membership through the maintained scaling service
   - Accumulate per-channel RMS, quantiles, exact zeros, and the share of the group-weighted state loss
-  - Tabulate the stored time steps of every case with a uniformity flag
-  - Scan transient reference cases once for the spectral, stride, increment, and time-step tables
+  - Tabulate the stored intervals of every case's stored clock with a uniformity flag
+  - Scan transient reference cases once for the spectral, stride, increment, and time-step tables,
+    the increments at one declared model step over every pair origin
 
 Design principles:
   - Scaling, increments, loss, and stride views reuse the training services unchanged
+  - The scaling fit reads each selected stored case once, independent of the model step
   - Every count is exact; only the quantiles come from a fixed logarithmic histogram
   - Statistics describe targets only: they show how the group weights balance the channels
 
@@ -68,9 +70,9 @@ class TransientComponentTables:
     stride : pandas.DataFrame
         :func:`component_checks_spectral.stride_floor` of every case.
     increments : pandas.DataFrame
-        :func:`scaled_increment_statistics` over all cases.
+        :func:`scaled_increment_statistics` over all cases at the scan's model step.
     time_steps : pandas.DataFrame
-        :func:`time_step_table` of every case.
+        :func:`time_step_table` of every case on its stored clock.
 
     """
 
@@ -99,7 +101,8 @@ def fit_membership_scaling(
         Partition role whose leading cases are fitted.
     config : Mapping[str, Any]
         Maintained transient learning configuration; ``data.spatial_stride``,
-        ``input_profile`` and ``temporal`` are read.
+        ``model_inputs`` and ``temporal`` are read. The fit is step-independent, so the PT view
+        is opened without model steps and serves stored cases only.
     storage_root : pathlib.Path or str, optional
         Scientific storage root; defaults to the canonical resolution.
     max_cases : int, optional
@@ -136,10 +139,10 @@ def fit_membership_scaling(
         raise
     try:
         tensorizer = transient_contracts.TransientTensorizerSpec.from_mapping(
-            {"input_profile": config["input_profile"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
+            {"model_inputs": config["model_inputs"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
         )
         return transient_scaling.fit_transient_scaling(
-            selected.iter_scaling_items(),
+            selected.iter_stored_cases(),
             preprocessing=datasets.preprocessing.normalization.preprocessing_spec(
                 _TASK_ID,
                 spatial_view=selected.spatial_representation().view_evidence(),
@@ -236,6 +239,7 @@ def scan_transient_cases(
     *,
     scaling: datasets.preprocessing.normalization.TrainScaling,
     spatial_stride: int,
+    time_step_h: float,
     settings: pd.DataFrame,
 ) -> TransientComponentTables:
     """
@@ -249,6 +253,11 @@ def scan_transient_cases(
         Scaling fitted on the same membership; it also scales the loss terms.
     spatial_stride : int
         Training stride of the spectral and increment views.
+    time_step_h : float
+        Model step of the increments in hours, a whole multiple of every case's stored
+        interval; the increments are those of every pair ``(start, start + stride)``, i.e. of
+        every origin on every offset chain, as training samples them. A case without a pair
+        at that step is refused.
     settings : pandas.DataFrame
         :func:`component_checks_spectral.maintained_mode_settings` of the task.
 
@@ -258,13 +267,16 @@ def scan_transient_cases(
     times: dict[str, np.ndarray] = {}
 
     def scaled() -> Iterable[Tensor]:
-        """Evaluate the per-case tables and stream each case's scaled increments."""
+        """Evaluate the per-case tables and stream each case's scaled increments at the model step."""
         for case in cases:
-            spectral_rows.append(spectral.transient_truncation_errors(case, scaling=scaling, spatial_stride=spatial_stride, settings=settings))
-            stride_rows.append(spectral.stride_floor(case))
+            spectral_rows.append(
+                spectral.transient_truncation_errors(case, scaling=scaling, spatial_stride=spatial_stride, time_step_h=time_step_h, settings=settings)
+            )
+            stride_rows.append(spectral.stride_floor(case, time_step_h=time_step_h))
             times[case.label] = case.time_hours
+            step_stride = spectral.model_step_stride(case, time_step_h)
             states = spectral.strided_states(case, spatial_stride).to(scaling.dtype)
-            yield scaling.encode_delta(states[1:] - states[:-1])
+            yield scaling.encode_delta(states[step_stride:] - states[:-step_stride])
 
     channels = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state)
     loss = learning.losses.factory.build_data_loss(domain.tasks.registry.get_task(_TASK_ID), "mse")

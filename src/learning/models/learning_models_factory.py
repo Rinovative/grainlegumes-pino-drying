@@ -1,9 +1,11 @@
-"""Construct FNO, UNO, and capability-gated RNO models from resolved experiment configs.
+"""Construct FNO, UNO, and capability-gated RNO and U-RNO models from resolved experiment configs.
 
 Responsibilities:
   - Build FNO models from channel, mode and layer settings
   - Build UNO models with configured mode schedules
   - Build neuraloperator RNO models with the project-owned tanh-candidate cell when the installed dependency exposes the RNO
+  - Build U-RNO models: the configured UNO with gated memory on the layers that stay on its coarsest grid
+  - State which model kinds carry a hidden state, the one property that rollouts, sampling and inference ask
   - Declare the maintained neuraloperator UNO resampling semantics
   - Resolve semantic model identifiers from strict registries
 
@@ -15,6 +17,7 @@ Design principles:
 
 This module does NOT:
   - Implement FNO, UNO, or RNO architectures. ``neuraloperator`` supplies them; only the RNO cell variant lives in ``learning_models_rno_cell``
+    and the U-RNO forward pass in ``learning_models_urno``
   - Orchestrate training. ``learning.training.loop`` owns execution
   - Derive task channels or axes. Task contracts and config resolution own them
 """
@@ -24,13 +27,15 @@ from __future__ import annotations
 import copy
 import importlib
 import io
+import itertools
 import math
+import operator
 import sys
 from collections.abc import Mapping
 from contextlib import contextmanager, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -44,14 +49,18 @@ _UNO_LAYERS_7 = 7
 _MIN_UNO_MODE = 8
 _FNO_MODE_DIMENSIONS = 2
 _UNO_SPATIAL_DIMENSIONS = 2
+# Halving, keeping and doubling an axis multiply without rounding, so the products and the coarsest grid of a schedule are exact.
+_UNO_SCALING_FACTORS: Final = (0.5, 1.0, 2.0)
 UNO_RESAMPLING_MODE = "bicubic"
+# Kinds built from the U-NO parameters: layer-wise [y, x] scalings, modes_y and modes_x with a mode ratio, bicubic resampling.
+UNO_SCHEDULE_KINDS: Final = frozenset({"uno", "urno"})
 
 
 def resolve_uno_scalings(
     n_layers: int,
     uno_scalings: list[list[float]] | None,
 ) -> list[list[float]]:
-    """Return validated explicit or layer-derived UNO spatial scalings."""
+    """Return validated explicit or layer-derived UNO spatial scalings: 0.5, 1 or 2 per layer and axis, multiplying to 1 on each axis."""
     if n_layers == _UNO_LAYERS_5:
         defaults = [
             [1.0, 1.0],
@@ -87,15 +96,37 @@ def resolve_uno_scalings(
         values: list[float] = []
         for axis, value in zip(("y", "x"), pair, strict=True):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                msg = f"uno_scalings[{index}][{axis}] must be a finite positive number, got {value!r}."
+                msg = f"uno_scalings[{index}][{axis}] must be one of {list(_UNO_SCALING_FACTORS)}, got {value!r}."
                 raise TypeError(msg)
             numeric = float(value)
-            if not math.isfinite(numeric) or numeric <= 0:
-                msg = f"uno_scalings[{index}][{axis}] must be a finite positive number, got {value!r}."
+            if numeric not in _UNO_SCALING_FACTORS:
+                msg = f"uno_scalings[{index}][{axis}] must be one of {list(_UNO_SCALING_FACTORS)}, got {value!r}."
                 raise ValueError(msg)
             values.append(numeric)
         resolved.append(values)
+    # The last layer lands on the input grid, which every loss and rollout step compares with, only when the scalings cancel out.
+    cumulative = [math.prod(axis) for axis in zip(*resolved, strict=True)]
+    if cumulative != [1.0, 1.0]:
+        msg = f"uno_scalings must multiply to 1 on each axis, so that the output keeps the input grid, got [y, x] products {cumulative}."
+        raise ValueError(msg)
     return resolved
+
+
+def resolve_urno_recurrent_layers(n_layers: int, uno_scalings: list[list[float]] | None) -> tuple[int, ...]:
+    """
+    Return the layers that carry a hidden state in a U-RNO: those that stay on the coarsest grid of the UNO schedule.
+
+    The layer that downsamples onto the coarsest grid and the one that leaves it stay feed-forward. A schedule that
+    never coarsens or only passes through its coarsest grid has no such bottleneck and raises ``ValueError``.
+    """
+    scalings = resolve_uno_scalings(n_layers, uno_scalings)
+    areas = list(itertools.accumulate((y * x for y, x in scalings), operator.mul))
+    coarsest = min(areas)  # at most 1, the input grid the schedule returns to
+    layers = tuple(index for index, (pair, area) in enumerate(zip(scalings, areas, strict=True)) if pair == [1.0, 1.0] and area == coarsest)
+    if coarsest == 1.0 or not layers:
+        msg = f"U-RNO needs a schedule that coarsens and keeps at least one layer on its coarsest grid, got {scalings}."
+        raise ValueError(msg)
+    return layers
 
 
 def _validate_skip(name: str, value: str) -> _SkipConnection:
@@ -272,7 +303,7 @@ def validate_transient_model_spatial_shape(
             n_modes=(axis_modes[0], axis_modes[1]),
             spatial_shape=spatial_shape,
         )
-    elif kind == "uno":
+    elif kind in UNO_SCHEDULE_KINDS:
         modes_y = params.get("modes_y")
         modes_x = params.get("modes_x")
         n_layers = params.get("n_layers")
@@ -294,7 +325,7 @@ def validate_transient_model_spatial_shape(
             )
         ):
             _validate_transient_axis_modes(
-                label=f"UNO block {index}",
+                label=f"{str(kind).upper()} block {index}",
                 n_modes=(block_modes[0], block_modes[1]),
                 spatial_shape=shape,
             )
@@ -314,7 +345,7 @@ def assess_transient_model_spatial_compatibility(
         message = "Transient spatial compatibility requires resolved transient_drying model configuration."
         raise TypeError(message)
     kind = model.get("kind")
-    if kind not in {"fno", "uno", "rno"}:
+    if kind not in TRANSIENT_MODEL_KINDS:
         return {
             "decision": "UNKNOWN",
             "model_kind": kind,
@@ -341,9 +372,9 @@ def assess_transient_model_spatial_compatibility(
         "no_persisted_fixed_spatial_shape_parameter",
         "model_output_must_match_requested_shape_exactly",
     ]
-    if kind == "uno":
+    if kind in UNO_SCHEDULE_KINDS:
         constraints.append("every_uno_resampling_level_retains_valid_axis_modes")
-    if kind == "rno":
+    if carries_hidden_state(kind):
         constraints.append("recurrent_hidden_state_is_request_local_and_shape_checked")
     params = model.get("params")
     positional_embedding = params.get("positional_embedding") if isinstance(params, Mapping) else None
@@ -525,6 +556,19 @@ def build_rno(
     return model
 
 
+def build_urno(*, device: torch.device | str | None = None, **uno_params: Any) -> torch.nn.Module:
+    """Build the UNO of ``uno_params``, the parameters of :func:`build_uno`, with gated memory on its coarsest layers."""
+    recurrent_layers = resolve_urno_recurrent_layers(uno_params["n_layers"], uno_params.get("uno_scalings"))
+    network = build_uno(**uno_params)
+    # Imported here for the reason given in build_rno.
+    from . import learning_models_urno as urno  # noqa: PLC0415
+
+    model = urno.URNO(network, recurrent_layers=recurrent_layers)
+    if device is not None:
+        model.to(device)
+    return model
+
+
 def _resolve_rno_builder() -> Callable[..., torch.nn.Module] | None:
     """Return the neuraloperator RNO constructor when exposed."""
     try:
@@ -559,6 +603,8 @@ class ModelKindSpec:
         Accepted resolved model parameter names.
     required_params : frozenset[str]
         Required resolved model parameter names.
+    carries_hidden_state : bool
+        Whether the model is called step by step with the hidden state of the preceding step.
 
     """
 
@@ -567,8 +613,51 @@ class ModelKindSpec:
     defaults: Mapping[str, Any]
     allowed_params: frozenset[str]
     required_params: frozenset[str]
+    carries_hidden_state: bool = False
 
 
+_UNO_SPEC: Final = ModelKindSpec(
+    kind="uno",
+    builder=build_uno,
+    defaults=MappingProxyType(
+        {
+            "lifting_channel_ratio": 2,
+            "projection_channel_ratio": 2,
+            "channel_mlp_skip": "linear",
+        }
+    ),
+    allowed_params=frozenset(
+        {
+            "in_channels",
+            "out_channels",
+            "n_layers",
+            "hidden_channels",
+            "modes_x",
+            "modes_y",
+            "mode_ratio",
+            "uno_scalings",
+            "lifting_channel_ratio",
+            "projection_channel_ratio",
+            "channel_mlp_skip",
+            "positional_embedding",
+            "domain_padding",
+        }
+    ),
+    required_params=frozenset(
+        {
+            "in_channels",
+            "out_channels",
+            "n_layers",
+            "hidden_channels",
+            "modes_x",
+            "modes_y",
+            "positional_embedding",
+            "domain_padding",
+        }
+    ),
+)
+# A U-RNO decoder layer reads its horizontal skip beside its input, twice its own width: "soft-gating" fails to build there, "identity" to run.
+_URNO_CHANNEL_MLP_SKIPS: Final = ("linear",)
 _MODEL_KINDS = MappingProxyType(
     {
         "fno": ModelKindSpec(
@@ -611,46 +700,9 @@ _MODEL_KINDS = MappingProxyType(
                 }
             ),
         ),
-        "uno": ModelKindSpec(
-            kind="uno",
-            builder=build_uno,
-            defaults=MappingProxyType(
-                {
-                    "lifting_channel_ratio": 2,
-                    "projection_channel_ratio": 2,
-                    "channel_mlp_skip": "linear",
-                }
-            ),
-            allowed_params=frozenset(
-                {
-                    "in_channels",
-                    "out_channels",
-                    "n_layers",
-                    "hidden_channels",
-                    "modes_x",
-                    "modes_y",
-                    "mode_ratio",
-                    "uno_scalings",
-                    "lifting_channel_ratio",
-                    "projection_channel_ratio",
-                    "channel_mlp_skip",
-                    "positional_embedding",
-                    "domain_padding",
-                }
-            ),
-            required_params=frozenset(
-                {
-                    "in_channels",
-                    "out_channels",
-                    "n_layers",
-                    "hidden_channels",
-                    "modes_x",
-                    "modes_y",
-                    "positional_embedding",
-                    "domain_padding",
-                }
-            ),
-        ),
+        "uno": _UNO_SPEC,
+        # The U-RNO admits the UNO parameters with the skips above: its recurrent layers follow from the schedule, its candidate is always tanh.
+        "urno": replace(_UNO_SPEC, kind="urno", builder=build_urno, carries_hidden_state=True),
         "rno": ModelKindSpec(
             kind="rno",
             builder=build_rno,
@@ -686,9 +738,17 @@ _MODEL_KINDS = MappingProxyType(
             required_params=frozenset(
                 {"in_channels", "out_channels", "n_modes", "hidden_channels", "candidate_activation", "positional_embedding", "domain_padding"}
             ),
+            carries_hidden_state=True,
         ),
     }
 )
+# Every registered kind serves transient drying; kinds that carry a hidden state serve no other task.
+TRANSIENT_MODEL_KINDS: Final = frozenset(_MODEL_KINDS)
+
+
+def carries_hidden_state(kind: object) -> bool:
+    """Return whether a model kind is recurrent; an unregistered kind is not, and its admission refuses it elsewhere."""
+    return isinstance(kind, str) and kind in _MODEL_KINDS and _MODEL_KINDS[kind].carries_hidden_state
 
 
 def available_model_kinds() -> tuple[str, ...]:
@@ -701,10 +761,8 @@ def available_model_kinds() -> tuple[str, ...]:
         Exact model kinds accepted by the factory.
 
     """
-    kinds = set(_MODEL_KINDS)
-    if not _rno_is_available():
-        kinds.discard("rno")
-    return tuple(sorted(kinds))
+    recurrent_available = _rno_is_available()
+    return tuple(sorted(kind for kind, spec in _MODEL_KINDS.items() if recurrent_available or not spec.carries_hidden_state))
 
 
 def resolve_model_kind(kind: str) -> ModelKindSpec:
@@ -820,12 +878,21 @@ def validate_model_params(
         message = "model.params.candidate_activation must be 'tanh' for RNO; the project cell bounds the hidden state."
         raise ValueError(message)
 
-    if kind == "uno":
+    if kind == "urno" and params.get("channel_mlp_skip", "linear") not in _URNO_CHANNEL_MLP_SKIPS:
+        message = (
+            f"model.params.channel_mlp_skip must be one of {list(_URNO_CHANNEL_MLP_SKIPS)} for U-RNO, got {params['channel_mlp_skip']!r}: "
+            "its decoder layers read the horizontal skip beside their input, and only these skips map the doubled width back."
+        )
+        raise ValueError(message)
+
+    if kind in UNO_SCHEDULE_KINDS:
         n_layers = params["n_layers"]
         if isinstance(n_layers, bool) or not isinstance(n_layers, int) or n_layers not in (_UNO_LAYERS_5, _UNO_LAYERS_7):
             msg = f"UNO supports exactly {_UNO_LAYERS_5} or {_UNO_LAYERS_7} layers, got {n_layers!r}."
             raise ValueError(msg)
         resolve_uno_scalings(n_layers, params.get("uno_scalings"))
+        if kind == "urno":
+            resolve_urno_recurrent_layers(n_layers, params.get("uno_scalings"))
 
 
 def build_model(config: dict[str, Any], *, device: torch.device) -> torch.nn.Module:
@@ -842,7 +909,7 @@ def build_model(config: dict[str, Any], *, device: torch.device) -> torch.nn.Mod
     Returns
     -------
     torch.nn.Module
-        Constructed FNO or UNO implementation.
+        Constructed implementation of the configured kind.
 
     Raises
     ------

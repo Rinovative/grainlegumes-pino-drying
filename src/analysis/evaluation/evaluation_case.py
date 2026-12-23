@@ -24,14 +24,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Integral
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from src.analysis.artifacts import contracts
 
 if TYPE_CHECKING:
-    import pandas as pd
+    from .evaluation_session import EvaluationSession
+    from .evaluation_tables import SteadyTable
 
 _COMMON_ARRAY_NAMES = frozenset(
     {
@@ -234,43 +235,14 @@ def _finite_array(
     return result
 
 
-def _provenance(frame: pd.DataFrame) -> Mapping[str, Any] | None:
-    """
-    Return optional validated provenance carried by the DataFrame.
-
-    Parameters
-    ----------
-    frame : pandas.DataFrame
-        Evaluation frame that may carry artifact provenance.
-
-    Returns
-    -------
-    collections.abc.Mapping | None
-        Provenance mapping when present, otherwise ``None``.
-
-    Raises
-    ------
-    TypeError
-        If the provenance attribute exists but is not a mapping.
-
-    """
-    value = frame.attrs.get("artifact_provenance")
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        msg = "Evaluation DataFrame artifact_provenance attr must be a mapping."
-        raise TypeError(msg)
-    return value
-
-
-def _coordinate_units(frame: pd.DataFrame) -> tuple[str, str]:
+def _coordinate_units(frame: SteadyTable) -> tuple[str, str]:
     """
     Return x and y units from artifact provenance when available.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Evaluation frame with optional artifact provenance.
+    frame : SteadyTable
+        Evaluation table with optional artifact provenance.
 
     Returns
     -------
@@ -278,7 +250,7 @@ def _coordinate_units(frame: pd.DataFrame) -> tuple[str, str]:
         Declared coordinate units or explicit index-unit fallbacks.
 
     """
-    provenance = _provenance(frame)
+    provenance = frame.metadata.artifact_provenance
     evaluator = provenance.get("evaluator") if provenance is not None else None
     raw_units = evaluator.get("input_units") if isinstance(evaluator, Mapping) else None
     if isinstance(raw_units, Mapping):
@@ -346,15 +318,15 @@ def _metadata(value: np.ndarray) -> Mapping[str, Any]:
     return parsed
 
 
-def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCase:  # noqa: C901, PLR0912, PLR0915
+def _load_case_uncached(frame: SteadyTable, row_position: int) -> EvaluationCase:  # noqa: C901, PLR0912, PLR0915
     """
     Load one NPZ case by deterministic DataFrame row position.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Evaluation frame built through :mod:`evaluation_dataframe` with complete
-        field, unit, identity, and provenance attrs.
+    frame : SteadyTable
+        Evaluation table built through :mod:`evaluation_dataframe` with complete
+        field, unit, identity, and provenance metadata.
     row_position : int
         Zero-based position in exact saved artifact membership order.
 
@@ -384,10 +356,11 @@ def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCas
         msg = "row_position must be an integer."
         raise TypeError(msg)
     position = int(row_position)
-    if not 0 <= position < len(frame):
-        msg = f"row_position {position} is outside [0, {len(frame)})."
+    rows, metadata = frame.rows, frame.metadata
+    if not 0 <= position < len(rows):
+        msg = f"row_position {position} is outside [0, {len(rows)})."
         raise IndexError(msg)
-    row = frame.iloc[position]
+    row = rows.iloc[position]
     raw_path = row.loc["npz_path"]
     if not isinstance(raw_path, str) or not raw_path:
         msg = "Evaluation row npz_path must be a non-empty string."
@@ -397,15 +370,15 @@ def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCas
         msg = f"Artifact case NPZ does not exist: {path}"
         raise FileNotFoundError(msg)
 
-    task_id = frame.attrs.get("task_id")
+    task_id = metadata.task_id
     if not isinstance(task_id, str) or not task_id:
-        msg = "Evaluation DataFrame must carry one validated task_id attribute."
+        msg = "Evaluation table must carry one validated task_id."
         raise ValueError(msg)
     expected_names = set(_COMMON_ARRAY_NAMES)
     if task_id == "steady_flow":
         expected_names.update(_STEADY_ARRAY_NAMES)
     with (
-        contracts.open_verified_case_payload(str(frame.attrs.get("artifact_root", "")), frame.attrs.get("artifact_provenance") or {}, path) as handle,
+        contracts.open_verified_case_payload(metadata.artifact_root or "", metadata.artifact_provenance or {}, path) as handle,
         np.load(handle, allow_pickle=False) as stored,
     ):
         names = set(stored.files)
@@ -428,9 +401,7 @@ def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCas
 
     output_fields = _string_vector(payload["output_fields"], label="output_fields")
     output_units = _string_vector(payload["output_units"], label="output_units", require_unique=False)
-    frame_fields = tuple(frame.attrs.get("output_fields", output_fields))
-    frame_units = tuple(frame.attrs.get("output_units", output_units))
-    if output_fields != frame_fields or output_units != frame_units:
+    if output_fields != metadata.output_fields or output_units != metadata.output_units:
         msg = "Artifact NPZ output fields/units contradict the evaluation DataFrame."
         raise ValueError(msg)
 
@@ -462,8 +433,8 @@ def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCas
     if inputs.shape[0] != len(input_fields):
         msg = "Artifact input_fields do not match x_raw channel count."
         raise ValueError(msg)
-    frame_input_fields = tuple(frame.attrs.get("input_fields", ()))
-    frame_input_units = tuple(frame.attrs.get("input_units", ()))
+    frame_input_fields = metadata.input_fields or ()
+    frame_input_units = metadata.input_units or ()
     if input_fields != frame_input_fields or len(frame_input_units) != len(input_fields):
         msg = "Artifact NPZ input fields contradict complete evaluator provenance."
         raise ValueError(msg)
@@ -532,16 +503,18 @@ def _load_case_uncached(frame: pd.DataFrame, row_position: int) -> EvaluationCas
     )
 
 
-def load_case(frame: pd.DataFrame, row_position: int) -> EvaluationCase:
+def load_case(frame: SteadyTable, row_position: int, *, session: EvaluationSession | None = None) -> EvaluationCase:
     """
-    Load one case through a bound session or the uncached contract reader.
+    Load one case through a supplied session or the uncached contract reader.
 
     Parameters
     ----------
-    frame : pandas.DataFrame
-        Admitted evaluation artifact frame with exact saved membership.
+    frame : SteadyTable
+        Admitted evaluation artifact table with exact saved membership.
     row_position : int
         Zero-based position in persisted frame order.
+    session : EvaluationSession | None, optional
+        Live session that binds ``frame`` and owns selected-case reuse.
 
     Returns
     -------
@@ -553,21 +526,18 @@ def load_case(frame: pd.DataFrame, row_position: int) -> EvaluationCase:
     IndexError, FileNotFoundError, KeyError, TypeError, ValueError
         If the row or persisted NPZ payload violates the case contract.
     EvaluationSessionClosedError, EvaluationArtifactChangedError
-        If an attached session ended or detects changed artifact identity.
+        If the supplied session ended or detects changed artifact identity.
+    ValueError
+        Also if the supplied session does not bind ``frame``.
 
     Notes
     -----
-    A live session attached by the public load-only workflow owns selected-case
+    The session passed by the public load-only workflow owns selected-case
     reuse. Direct callers retain the exact uncached behavior.
 
     """
-    session = frame.attrs.get("_evaluation_session")
     if session is not None:
-        loader = getattr(session, "load_case", None)
-        if not callable(loader):
-            msg = "Evaluation DataFrame contains an invalid session accessor."
-            raise TypeError(msg)
-        return cast("EvaluationCase", loader(frame, row_position))
+        return session.load_case(frame, row_position)
     return _load_case_uncached(frame, row_position)
 
 

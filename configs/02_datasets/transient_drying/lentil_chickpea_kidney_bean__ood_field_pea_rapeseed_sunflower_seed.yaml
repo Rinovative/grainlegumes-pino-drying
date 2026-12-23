@@ -1,4 +1,4 @@
-# Role: Dataset plan of the transient production set: three materials in distribution with parameter OOD; field_pea, rapeseed and sunflower_seed as near, far and extreme material OOD. Edit: only to change the production set.
+# Role: Dataset plan of the transient production set: three materials in distribution with parameter OOD; field_pea, rapeseed and sunflower_seed as material OOD. Edit: only to change the production set.
 schema_kind: dataset_plan
 task: transient_drying
 materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design.
@@ -8,9 +8,18 @@ materials:  # Plan order = name order. Counts per design kind, each a power of t
   field_pea: {role: ood, test: 32}
   rapeseed: {role: ood, test: 32}
   sunflower_seed: {role: ood, test: 32}
+parameter_ood_units:  # Named OOD units; the parameter_ood points of each material take them in turn (32 points, 4 per unit). The ordered list is part of that design: another list draws other cases. Default list, not yet decided for production.
+  - T_in_base
+  - omega_in_base
+  - initial_moisture.mean_db
+  - two_compartment_kinetics
+  - density_calibration
+  - kappa_mean
+  - kappa_cv
+  - airflow.superficial_velocity
 generation:
   seed_base: 9200  # Generation root of the transient task; every design seed derives from it, the material and the design kind.
-  minimum_success_rate: 0.6  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
+  minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml
   common_config: configs/01_generation/physical_model/common.yaml

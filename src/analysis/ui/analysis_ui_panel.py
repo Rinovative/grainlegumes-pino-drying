@@ -7,6 +7,7 @@ Responsibilities:
   - Open a popover body directly below its own header's row, over the rows below, without moving the plot (F2)
   - Keep hidden views idle and coalesce the redraw requests of a batch of control changes into one (rules 4 and 12)
   - Number the render requests of a view so only the newest publishes, and bind a nested view to its host's render (rule 3)
+  - Close a view for good: its widgets with their layouts and styles, but the ones its owner keeps, and what its ``on_close`` releases
   - Draw cheap views at once and expensive views on «Compute», keeping the last results in kernel memory (rule 2)
   - Build tab sets whose headers are equally wide and fit the longest title
 
@@ -45,7 +46,7 @@ from . import analysis_ui_controls as controls
 from . import analysis_ui_style as style
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
     from types import ModuleType
 
 VIEW_CACHE_ENTRIES: Final = 8
@@ -105,6 +106,15 @@ def item_widget(item: Any) -> widgets.Widget:
     return rendered
 
 
+def close_tree(widget: widgets.Widget, *, keep: Collection[widgets.Widget] = ()) -> None:
+    """Close ``widget`` and every widget below it, each with its layout and style, except ``keep`` and what they hold."""
+    if any(widget is kept for kept in keep):
+        return
+    for child in getattr(widget, "children", ()):
+        close_tree(child, keep=keep)
+    controls.close_widget(widget)
+
+
 class PlotSlot:
     """The plot place of a view: a box of figure images and HTML items; a figure keeps its pixel size and the slot scrolls sideways."""
 
@@ -126,9 +136,7 @@ class PlotSlot:
         self.widget.children = elements
         replaced, self._built = self._built, built
         for element in replaced:
-            for part in (element, getattr(element, "layout", None), getattr(element, "style", None)):
-                if isinstance(part, widgets.Widget):
-                    part.close()
+            controls.close_widget(element)
 
 
 class DisclosureHeader(widgets.ToggleButton):
@@ -268,6 +276,9 @@ class ViewPanel:
     Every render request takes a new ``generation`` with ``supersede``; a request publishes only while ``current`` holds
     for its generation (rule 3). A panel built with a ``host`` is a view nested in the host's plot: it binds to the host
     render that built it and is current only while that render is current too.
+
+    ``close`` retires the panel for good; its ``on_close`` releases what the panel holds beyond its own widgets: a nested
+    view the panel owns, or the observers it set on controls its caller lent it.
     """
 
     def __init__(
@@ -279,6 +290,7 @@ class ViewPanel:
         popovers: Sequence[tuple[widgets.ToggleButton, widgets.DOMWidget]] = (),
         on_activate: Callable[[], None] | None = None,
         on_deactivate: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
         host: ViewPanel | None = None,
     ) -> None:
         """Assemble the panel; it starts active and, with a ``host``, bound to the host's current render."""
@@ -295,6 +307,7 @@ class ViewPanel:
         self.widget.add_class("glp-panel")
         self._on_activate = on_activate
         self._on_deactivate = on_deactivate
+        self._on_close = on_close
         self._active = True
         self._batch_depth = 0
         self._pending: Callable[[], None] | None = None
@@ -351,6 +364,15 @@ class ViewPanel:
         self.supersede()
         if self._on_deactivate is not None:
             self._on_deactivate()
+
+    def close(self, *, keep: Collection[widgets.Widget] = ()) -> None:
+        """Hide the panel for good, drop its waiting request, run ``on_close`` once, and close its widgets except ``keep`` and what they hold."""
+        self.deactivate()
+        self._pending = None
+        on_close, self._on_close = self._on_close, None
+        if on_close is not None:
+            on_close()
+        close_tree(self.widget, keep=keep)
 
     def show_failure(self, error: BaseException, export_state: dict[str, Any] | None = None) -> None:
         """Show ``error`` in the plot's place and release the export target (rules 9 and 10)."""

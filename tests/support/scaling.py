@@ -3,6 +3,7 @@
 Responsibilities:
   - Construct one current-format steady or transient TrainScaling on an explicit grid
   - Construct physical steady inputs whose mean inlet pressure P is chosen
+  - Provide one valid set of stored transient material scalars, the ``model_inputs`` block and its tensorizer
 
 Design principles:
   - Statistics are test-owned constants, so encoded values are known exactly
@@ -18,10 +19,24 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from src import datasets, domain
-from src.learning.transient.learning_transient_contracts import TemporalConditioningSpec, TransientTensorizerSpec
+from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
 
 if TYPE_CHECKING:
     from src.learning.learning_temporal import TemporalConditioningKind
+
+# Stored scalars in contract order (r_surf_0, r_int_surf, f_surf, A_osw, B_osw, C_osw, k_gr, cp_gr_dry), each inside the
+# domain of its transform. C_osw = 0.5 makes the isotherm's power a square root, so equilibrium values follow by hand.
+STORED_SCALARS = (1.0e-4, 0.2, 0.25, 12.0, -0.05, 0.5, 0.3, 2000.0)
+
+
+def model_inputs(**changes: Any) -> dict[str, Any]:
+    """Return a ``model_inputs`` block: every stored field as it is stored, with ``changes`` applied."""
+    return {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"} | changes
+
+
+def tensorizer_spec(temporal_conditioning: TemporalConditioningKind = "none", **changes: Any) -> TransientTensorizerSpec:
+    """Return the tensorizer of ``model_inputs(**changes)`` with one temporal conditioning."""
+    return TransientTensorizerSpec.from_mapping({"model_inputs": model_inputs(**changes), "temporal_conditioning": {"kind": temporal_conditioning}})
 
 
 def spatial_view(shape: tuple[int, int], *, stride: int = 1, canonical: tuple[int, int] | None = None) -> dict[str, int]:
@@ -45,7 +60,7 @@ def _scaling(
     normalization = datasets.preprocessing.normalization
     task = domain.tasks.registry.get_task(task_id)
     groups = {}
-    for name, names in normalization.expected_groups(task_id).items():
+    for name, names in normalization.expected_groups(task_id, tensorizer).items():
         mean, std = (state_mean, state_std) if name in {"state", "physical_state"} else (0.0, 1.0)
         groups[name] = normalization.ChannelStatistics(names=names, mean=torch.full((len(names),), mean), std=torch.full((len(names),), std))
     return normalization.TrainScaling(
@@ -97,9 +112,10 @@ def transient_scaling(
     dataset_identity: dict[str, Any] | None = None,
     temporal_conditioning: TemporalConditioningKind = "none",
     horizon: float = 8.0,
+    **input_changes: Any,
 ) -> datasets.preprocessing.normalization.TrainScaling:
-    """Return a transient scaling of the canonical complete profile with zero means and unit scales outside the state."""
-    spec = TransientTensorizerSpec("canonical_physics_complete", TemporalConditioningSpec(temporal_conditioning))
+    """Return a transient scaling of ``tensorizer_spec`` with zero means and unit scales outside the state."""
+    spec = tensorizer_spec(temporal_conditioning, **input_changes)
     return _scaling(
         datasets.preprocessing.normalization.TRANSIENT_TASK,
         view=view,

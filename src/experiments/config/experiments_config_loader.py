@@ -27,7 +27,12 @@ Notes:
     - Steady and A0 state ``training.budget_epochs``, epochs of the full Train set that the run converts to seen units.
     - ``stage_a_only`` trains A0 alone; ``training.budget_epochs`` equals the schedule's ``budget_epochs``.
     - ``matched_a1_b`` keeps A0's budget epochs K with ``budget_unit: supervised_transitions``: B stops after
-      K x N supervised transitions (N those of the full Train set) and A1 after B's receipt; neither has an epoch cap.
+      K x N supervised transitions (N those of the full Train set over every model step) and A1 after B's receipt;
+      neither has an epoch cap.
+  Model steps and durations:
+    - A transient run trains on the model steps ``data.time_steps_h`` (hours, canonical ascending); every configured
+      duration (``temporal.sampling.*_h``, ``training.curriculum.lengths_h``) is in hours and must be a whole number
+      of model calls at each of them. Steady flow has no time axis and refuses the key.
   Run layout:
     - Budget epochs, units per update and schedule name every run's seed group, so another value is another run.
 
@@ -41,6 +46,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -79,7 +85,7 @@ CANONICAL_EXPERIMENT_SECTION_ORDER = (
     "training",
     "run",
     "tracking",
-    "input_profile",
+    "model_inputs",
     "temporal",
     "evaluation",
 )
@@ -116,12 +122,18 @@ _DATA_KEYS = frozenset(
         "pin_memory",
         "persistent_workers",
         "spatial_stride",
+        "mirror",
     }
 )
-_REQUIRED_TRAINING_KEYS = ("units_per_update", "memory_batch")
+# A transient run also selects its model steps; steady flow has no time axis.
+_TRANSIENT_DATA_KEYS = _DATA_KEYS | {"time_steps_h"}
+_REQUIRED_TRAINING_KEYS = ("units_per_update", "memory_batch", "weight_average")
 # The cosine is the standard schedule; the plateau variant exists only until the scheduler comparison.
 _SCHEDULER_KEYS_BY_KIND = {"cosine": frozenset({"kind"}), "reduce_on_plateau": frozenset({"kind", "factor", "patience"})}
 _PHYSICS_WEIGHT_NAMES = ("momentum_weight", "continuity_weight", "boundary_weight")
+_TRANSIENT_PHYSICS_WEIGHT_NAMES = tuple(f"{term}_weight" for term in loss_factory.TRANSIENT_PHYSICS_TERMS)
+# An enabled transient physics loss states every one of these keys; the code holds no default for them.
+_TRANSIENT_PHYSICS_KEYS = frozenset({"enabled", "derivatives", "interior_crop", "time_scheme", "chi", "start_h", *_TRANSIENT_PHYSICS_WEIGHT_NAMES})
 _RESOLVED_PATH_KEYS = frozenset(
     {
         "project_root",
@@ -132,8 +144,8 @@ _RESOLVED_PATH_KEYS = frozenset(
 )
 _SECTION_KEYS = {
     "run": frozenset({"seed", "revision", "deterministic", "device", "name", "layout"}),
-    "data": _DATA_KEYS,
-    "model": frozenset({"kind", "params"}),
+    "data": _TRANSIENT_DATA_KEYS,  # the task-owned resolution refuses time_steps_h for steady flow
+    "model": frozenset({"kind", "params", "nonnegative_water"}),  # the task-owned resolution refuses nonnegative_water for steady flow
     "loss": frozenset({"data", "physics"}),
     "evaluation": frozenset({"metrics", "objective"}),
     "optimizer": frozenset({"kind", "lr", "weight_decay", "betas", "second_moment_floor"}),
@@ -149,11 +161,13 @@ _SECTION_KEYS = {
             "curriculum",
             "teacher_handoff",
             "matched_a1_b",
+            "weight_average",
+            "start_state_noise",
         }
     ),
     "tracking": frozenset({"wandb"}),
 }
-# Training keys only a transient stage reads; a steady run states its budget, k and memory batch alone.
+# Training keys only a transient stage reads; a steady run states its budget, k, memory batch and weight average alone.
 _TRANSIENT_TRAINING_KEYS = _SECTION_KEYS["training"].difference({"budget_epochs", *_REQUIRED_TRAINING_KEYS})
 # The training loop records an ID metric's history keys as ``id/<id>``, ``id/guardrail/one_step/<id>`` and ``id/<id>/component/<name>``,
 # the longest with a relative norm's unavailable case count; an id is bounded so that each fits the history's key bound.
@@ -169,17 +183,29 @@ def _as_mapping(value: Any, *, path: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _is_positive_finite(value: object) -> bool:
-    """Return whether one YAML value is a positive finite real number, rejecting booleans."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value)) and value > 0
+def _real_number(value: object) -> float:
+    """Return one YAML value as a float: NaN for booleans and non-numbers, infinity for integers beyond the float range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return math.nan
+    try:
+        return float(value)
+    except OverflowError:  # an integer beyond the float range is no finite number either
+        return math.inf
+
+
+def is_positive_finite(value: object) -> bool:
+    """Return whether one YAML value is a positive finite real number, rejecting booleans and integers beyond the float range."""
+    number = _real_number(value)
+    return math.isfinite(number) and number > 0
 
 
 def _non_negative_number(value: object, *, path: str) -> float:
-    """Return one finite non-negative YAML number; reject booleans and numeric text."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0:
+    """Return one finite non-negative YAML number; reject booleans, numeric text and integers beyond the float range."""
+    number = _real_number(value)
+    if not math.isfinite(number) or number < 0:
         msg = f"{path} must be a finite non-negative number, got {value!r}."
         raise ConfigError(msg)
-    return float(value)
+    return number
 
 
 def _non_negative_integer(value: object, *, path: str) -> int:
@@ -192,10 +218,19 @@ def _non_negative_integer(value: object, *, path: str) -> int:
 
 def _reject_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], *, path: str) -> None:
     """Reject keys outside one strict schema node."""
-    unknown = sorted(set(mapping).difference(allowed))
+    unknown = sorted(set(mapping).difference(allowed), key=str)  # YAML admits non-string keys, which plain sorting cannot order
     if unknown:
         msg = f"{path} contains unknown key(s): {unknown}. Allowed keys: {sorted(allowed)}."
         raise ConfigError(msg)
+
+
+def _exact_mapping(value: Any, keys: frozenset[str], *, path: str) -> dict[str, Any]:
+    """Return a mutable copy of one schema node that states exactly ``keys``, refusing a missing or unknown key by its path."""
+    mapping = _as_mapping(value, path=path)
+    if set(mapping) != keys:
+        msg = f"{path} must state exactly {sorted(keys)}, got {sorted(mapping, key=str)}."
+        raise ConfigError(msg)
+    return mapping
 
 
 def _validate_input_schema(user_config: Mapping[str, Any]) -> None:  # noqa: C901, PLR0912
@@ -244,16 +279,7 @@ def _validate_input_schema(user_config: Mapping[str, Any]) -> None:  # noqa: C90
             physics = _as_mapping(loss["physics"], path="loss.physics")
             _reject_unknown(
                 physics,
-                frozenset(
-                    {
-                        "enabled",
-                        "derivatives",
-                        "interior_crop",
-                        "momentum_weight",
-                        "continuity_weight",
-                        "boundary_weight",
-                    }
-                ),
+                frozenset({*_PHYSICS_WEIGHT_NAMES, *_TRANSIENT_PHYSICS_KEYS}),
                 path="loss.physics",
             )
             if "derivatives" in physics:
@@ -263,7 +289,7 @@ def _validate_input_schema(user_config: Mapping[str, Any]) -> None:  # noqa: C90
                     frozenset({"kind"}),
                     path="loss.physics.derivatives",
                 )
-            for weight_name in _PHYSICS_WEIGHT_NAMES:
+            for weight_name in (*_PHYSICS_WEIGHT_NAMES, *_TRANSIENT_PHYSICS_WEIGHT_NAMES):
                 if weight_name not in physics:
                     continue
                 weight = _as_mapping(physics[weight_name], path=f"loss.physics.{weight_name}")
@@ -276,7 +302,7 @@ def _validate_input_schema(user_config: Mapping[str, Any]) -> None:  # noqa: C90
                     warmup = _as_mapping(weight["warmup"], path=f"loss.physics.{weight_name}.warmup")
                     _reject_unknown(
                         warmup,
-                        frozenset({"kind", "epochs"}),
+                        frozenset({"kind", "budget_share"}),
                         path=f"loss.physics.{weight_name}.warmup",
                     )
 
@@ -518,10 +544,10 @@ def _validate_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) 
     size, and the three physics-term linear warmup schedules. Canonical numeric values are written back into ``config`` only
     after their path-qualified constraints have been checked.
     """
-    loss = _as_mapping(config["loss"], path="loss")
+    loss = _exact_mapping(config["loss"], _SECTION_KEYS["loss"], path="loss")
     data_loss = _validated_data_loss(loss, task=task)
 
-    physics = _as_mapping(loss["physics"], path="loss.physics")
+    physics = _exact_mapping(loss["physics"], frozenset({"enabled", "derivatives", "interior_crop", *_PHYSICS_WEIGHT_NAMES}), path="loss.physics")
     if not isinstance(physics["enabled"], bool):
         msg = "loss.physics.enabled must be a boolean."
         raise ConfigError(msg)
@@ -529,29 +555,36 @@ def _validate_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) 
     if selected_physics != task.physics:
         msg = f"Task {task.id!r} physics registry entry does not match its task contract."
         raise ConfigError(msg)
-    derivatives = _as_mapping(physics["derivatives"], path="loss.physics.derivatives")
-    _reject_unknown(derivatives, frozenset({"kind"}), path="loss.physics.derivatives")
+    _validate_physics_schedules(physics, _PHYSICS_WEIGHT_NAMES)
+
+    loss["data"] = data_loss
+    loss["physics"] = physics
+    config["loss"] = loss
+
+
+def _validate_physics_schedules(physics: dict[str, Any], weight_names: Sequence[str]) -> None:
+    """Validate, in place, the derivative kind, the interior crop and the linear warm-up schedule of every named weight, each node exactly."""
+    derivatives = _exact_mapping(physics["derivatives"], frozenset({"kind"}), path="loss.physics.derivatives")
     try:
         domain.physics.contracts.validate_derivative_kind(str(derivatives["kind"]))
     except ValueError as error:
         msg = f"loss.physics.derivatives: {error}"
         raise ConfigError(msg) from error
     physics["interior_crop"] = _non_negative_integer(physics["interior_crop"], path="loss.physics.interior_crop")
-
-    for weight_name in _PHYSICS_WEIGHT_NAMES:
-        weight_config = _as_mapping(physics[weight_name], path=f"loss.physics.{weight_name}")
+    for weight_name in weight_names:
+        weight_config = _exact_mapping(physics[weight_name], frozenset({"target", "warmup"}), path=f"loss.physics.{weight_name}")
         weight_config["target"] = _non_negative_number(weight_config["target"], path=f"loss.physics.{weight_name}.target")
-        warmup = _as_mapping(weight_config["warmup"], path=f"loss.physics.{weight_name}.warmup")
+        warmup = _exact_mapping(weight_config["warmup"], frozenset({"kind", "budget_share"}), path=f"loss.physics.{weight_name}.warmup")
         if warmup["kind"] != "linear":
             msg = f"Unknown warmup identifier {warmup['kind']!r} at loss.physics.{weight_name}.warmup.kind. Expected 'linear'."
             raise ConfigError(msg)
-        warmup["epochs"] = _non_negative_integer(warmup["epochs"], path=f"loss.physics.{weight_name}.warmup.epochs")
+        share_path = f"loss.physics.{weight_name}.warmup.budget_share"
+        warmup["budget_share"] = _non_negative_number(warmup["budget_share"], path=share_path)
+        if warmup["budget_share"] > 1:
+            msg = f"{share_path} is a share of the stage budget from 0 to 1, got {warmup['budget_share']!r}."
+            raise ConfigError(msg)
         weight_config["warmup"] = warmup
         physics[weight_name] = weight_config
-
-    loss["data"] = data_loss
-    loss["physics"] = physics
-    config["loss"] = loss
 
 
 def _metric_fields(
@@ -839,6 +872,9 @@ def _validate_tracking(config: dict[str, Any], *, require_derived: bool) -> None
     if type(monitor.get("enabled")) is not bool:
         msg = "tracking.wandb.monitor.enabled must be boolean."
         raise ConfigError(msg)
+    if monitor["enabled"] and config["task"] == "transient_drying":
+        msg = "tracking.wandb.monitor.enabled must be false for task 'transient_drying': the physics monitor evaluates the steady physics only."
+        raise ConfigError(msg)
     value = monitor.get("max_cases")
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         msg = "tracking.wandb.monitor.max_cases must be a positive integer."
@@ -878,8 +914,11 @@ def _validate_train_subset(data: Mapping[str, Any]) -> None:
         raise ConfigError(msg)
 
 
-def _validate_data_section(data: dict[str, Any]) -> None:
-    """Validate the data section both tasks share, the grid stride of training, scaling fit and selection included."""
+def _validate_data_section(data: dict[str, Any], *, transient: bool) -> None:
+    """Validate the data section both tasks share, the grid stride of training, scaling fit and selection included.
+
+    A transient section also holds ``time_steps_h``, which :func:`_validate_transient_extensions` resolves.
+    """
     batch_size = data.get("evaluation_batch_size")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         msg = "data.evaluation_batch_size must be a positive integer."
@@ -900,6 +939,9 @@ def _validate_data_section(data: dict[str, Any]) -> None:
         raise ConfigError(str(error)) from error
     _configured_dataset_list(data, path="data", key="material_ood_datasets", allow_empty=True)
     _validate_train_subset(data)
+    if type(data.get("mirror")) is not bool:
+        msg = f"data.mirror must be boolean, got {data.get('mirror')!r}; the task's base config owns it."
+        raise ConfigError(msg)
     if "spatial_stride" not in data:
         msg = "data.spatial_stride is required; the task's base config owns it (1 trains on the full grid)."
         raise ConfigError(msg)
@@ -908,8 +950,9 @@ def _validate_data_section(data: dict[str, Any]) -> None:
     except (TypeError, ValueError) as error:
         msg = f"data.spatial_stride: {error}"
         raise ConfigError(msg) from error
-    if set(data) != _DATA_KEYS:
-        msg = f"Data keys must be exactly {sorted(_DATA_KEYS)}; membership comes from the Dataset partition."
+    expected = _TRANSIENT_DATA_KEYS if transient else _DATA_KEYS
+    if set(data) != expected:
+        msg = f"Data keys must be exactly {sorted(expected)}; membership comes from the Dataset partition."
         raise ConfigError(msg)
 
 
@@ -977,7 +1020,11 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             msg = f"training.{key} must be a positive integer, got {value!r}."
             raise ConfigError(msg)
-    _validate_data_section(_as_mapping(config["data"], path="data"))
+    decay = training["weight_average"]
+    if decay is not None and not 0 < _real_number(decay) < 1:
+        msg = f"training.weight_average must be null or a decay in (0, 1), got {decay!r}."
+        raise ConfigError(msg)
+    _validate_data_section(_as_mapping(config["data"], path="data"), transient=config["task"] == "transient_drying")
 
     _validate_tracking(config, require_derived=require_derived_tracking)
 
@@ -990,18 +1037,19 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
         )
     except ValueError as error:
         raise ConfigError(str(error)) from error
-    for key in ("name", "revision"):
+    # The composed run name is a label (W&B display name, records), never one path component; the revision is part of one.
+    for key, validate in (("name", common.paths.validate_logical_label), ("revision", common.paths.validate_logical_name)):
         value = run.get(key)
         if value is None:
             continue
         try:
-            common.paths.validate_logical_name(value, label=f"run.{key}")
+            validate(value, label=f"run.{key}")
         except ValueError as error:
             raise ConfigError(str(error)) from error
 
 
 # One refusal for the matched-only training flags, whichever workflow or plan received them.
-MATCHED_TRAINING_FLAGS_MESSAGE = "--rollout-length and --lr-scale require a transient matched_a1_b plan."
+MATCHED_TRAINING_FLAGS_MESSAGE = "--rollout-length-h and --lr-scale require a transient matched_a1_b plan."
 _EXACT_DATASET_DIGEST_TOKEN = re.compile(r"[0-9a-f]{16,64}\Z")
 
 
@@ -1101,7 +1149,10 @@ def _derive_layout(
         run["layout"]["a0_id"] = allocation_digest(resolved)[:16]
     run["name"] = config_naming.run_name(run["layout"])
     try:
-        common.paths.validate_logical_name(run["name"], label="run.name")  # every layout finalisation, including a matched stage's pair key and stage
+        # The composed name is a label; the seed group is the one path component composed here, bounded at load like the others.
+        common.paths.validate_logical_label(run["name"], label="run.name")
+        if trial is None:
+            common.paths.validate_logical_name(common.paths.seed_group_name(run["layout"]), label="run.layout seed group")
     except ValueError as error:
         raise ConfigError(str(error)) from error
     return resolved
@@ -1182,12 +1233,28 @@ def _raise_config_error(message: str) -> NoReturn:
 
 
 def _validate_transient_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) -> None:
-    """Validate the data-only transient loss: the shared data-loss mapping and exactly disabled physics."""
-    loss = _as_mapping(config["loss"], path="loss")
+    """Validate the transient loss: the shared data-loss mapping and either exactly disabled physics or a complete physics block."""
+    loss = _exact_mapping(config["loss"], _SECTION_KEYS["loss"], path="loss")
     data = _validated_data_loss(loss, task=task)
     physics = _as_mapping(loss["physics"], path="loss.physics")
-    if physics != {"enabled": False}:
-        _raise_config_error("Transient physics must be exactly disabled.")
+    # 0 equals False, but the loss factory tests identity, so only a boolean may select disabled or enabled physics.
+    if type(physics.get("enabled")) is not bool:
+        _raise_config_error(f"loss.physics.enabled must be a boolean, got {physics.get('enabled')!r}.")
+    if physics.get("enabled") is not True:
+        if physics != {"enabled": False}:
+            _raise_config_error("Transient physics must be exactly {enabled: false} or enabled with every physics setting.")
+    else:
+        missing = sorted(_TRANSIENT_PHYSICS_KEYS.difference(physics))
+        if missing:
+            _raise_config_error(f"Enabled transient physics must state every setting; missing loss.physics keys: {missing}.")
+        _reject_unknown(physics, _TRANSIENT_PHYSICS_KEYS, path="loss.physics")
+        _validate_physics_schedules(physics, _TRANSIENT_PHYSICS_WEIGHT_NAMES)
+        schemes = list(loss_factory.TRANSIENT_TIME_SCHEMES)
+        if physics["time_scheme"] not in schemes:
+            _raise_config_error(f"loss.physics.time_scheme must be one of {schemes}, got {physics['time_scheme']!r}.")
+        if type(physics["chi"]) is not int or physics["chi"] not in {0, 1}:
+            _raise_config_error(f"loss.physics.chi must be the integer 0 or 1, got {physics['chi']!r}.")
+        physics["start_h"] = _non_negative_number(physics["start_h"], path="loss.physics.start_h")
     config["loss"] = {"data": data, "physics": physics}
 
 
@@ -1221,55 +1288,68 @@ def _resolve_temporal_config(value: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _resolve_curriculum(value: object, *, rollout_length: int) -> dict[str, Any]:
-    """Return a Stage-B curriculum in canonical form; its horizons must fit the rollout window."""
-    curriculum = _as_mapping(value, path="training.curriculum")
+def _resolve_time_steps(value: object) -> list[float]:
+    """Return ``data.time_steps_h`` canonical: distinct positive finite model steps in hours, ascending."""
+    if not isinstance(value, list) or not value or not all(is_positive_finite(item) for item in value):
+        _raise_config_error(f"data.time_steps_h must be a non-empty list of positive finite model steps in hours, got {value!r}.")
+    steps = sorted(float(item) for item in value)
+    if any(later - earlier <= domain.time_axis.TIME_TOLERANCE_H for earlier, later in pairwise(steps)):
+        _raise_config_error(f"data.time_steps_h must not repeat a model step, got {value!r}.")
+    return steps
+
+
+def _require_whole_calls(sampling: Mapping[str, Any], *, steps: Sequence[float]) -> None:
+    """Require every ``temporal.sampling`` duration to be a whole number of calls of every model step."""
+    spec = datasets.contracts.transient.TransientSamplingSpec.from_mapping(sampling)
+    for step in steps:
+        try:
+            spec.counts(step)
+        except ValueError as error:
+            message = f"temporal.sampling at the model step {step} h: {error}"
+            raise ConfigError(message) from error
+
+
+def _resolve_curriculum(value: object, *, rollout_length_h: float, steps: Sequence[float]) -> dict[str, Any]:
+    """Return a Stage-B curriculum in canonical hours; its horizons fit the rollout window and are whole calls of every step."""
+    curriculum = _exact_mapping(value, frozenset({"lengths_h", "milestone_fractions"}), path="training.curriculum")
+    lengths, fractions = curriculum["lengths_h"], curriculum["milestone_fractions"]
     if (
-        set(curriculum) != {"lengths", "milestone_fractions"}
-        or not isinstance(curriculum["lengths"], list)
-        or not curriculum["lengths"]
-        or any(isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in curriculum["lengths"])
-        or curriculum["lengths"] != sorted(set(curriculum["lengths"]))
+        not isinstance(lengths, list)
+        or not isinstance(fractions, list)
+        or any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in (*lengths, *fractions))
     ):
-        _raise_config_error("training.curriculum.lengths must be ascending unique positive integers.")
-    fractions = curriculum["milestone_fractions"]
-    if (
-        not isinstance(fractions, list)
-        or len(fractions) != len(curriculum["lengths"])
-        or any(isinstance(item, bool) or not isinstance(item, (int, float)) or not 0 <= float(item) <= 1 for item in fractions)
-        or [float(item) for item in fractions] != sorted(float(item) for item in fractions)
-    ):
-        _raise_config_error("training.curriculum.milestone_fractions must align with lengths and be ascending in [0, 1].")
+        _raise_config_error("training.curriculum.lengths_h and milestone_fractions must be lists of numbers.")
     try:
-        resolved = RolloutCurriculum(lengths=tuple(curriculum["lengths"]), milestone_fractions=tuple(float(item) for item in fractions))
+        resolved = RolloutCurriculum(lengths_h=tuple(lengths), milestone_fractions=tuple(float(item) for item in fractions))
+        for step in steps:
+            resolved.calls(step)
     except (TypeError, ValueError) as error:
         message = f"training.curriculum: {error}"
         raise ConfigError(message) from error
-    if resolved.lengths[-1] > rollout_length:
-        _raise_config_error("training.curriculum lengths must fit the temporal.sampling rollout length.")
+    if resolved.lengths_h[-1] > rollout_length_h + domain.time_axis.TIME_TOLERANCE_H:
+        _raise_config_error("training.curriculum.lengths_h must fit temporal.sampling.rollout_length_h.")
     return resolved.as_dict()
 
 
-def _validate_transient_extensions(  # noqa: C901
-    config: dict[str, Any], *, authored: Mapping[str, Any] | None = None
-) -> None:
-    """Resolve strict transient-only temporal, loader, and curriculum semantics."""
-    if authored is not None:
-        for key in ("input_profile", "temporal"):
-            if key not in authored:
-                _raise_config_error(f"Transient config requires top-level {key!r}.")
-    task = domain.tasks.registry.get_task("transient_drying")
-    profile = config.get("input_profile")
-    if not isinstance(profile, str):
-        _raise_config_error("input_profile must be a registered transient profile identifier.")
+def _validate_transient_extensions(config: dict[str, Any], *, authored: Mapping[str, Any] | None = None) -> None:
+    """Resolve strict transient-only model steps, temporal, loader, and curriculum semantics.
+
+    Every configured duration (``temporal.sampling`` and ``training.curriculum``) is in hours and must be a whole
+    number of model calls at every step of ``data.time_steps_h``, which is canonicalized ascending here.
+    """
+    if authored is not None and "temporal" not in authored:
+        _raise_config_error("Transient config requires top-level 'temporal'.")
+    data = _as_mapping(config.get("data"), path="data")
+    steps = _resolve_time_steps(data.get("time_steps_h"))
+    config["data"] = {**data, "time_steps_h": steps}
     try:
-        task.input_profile(profile)
         temporal = _resolve_temporal_config(_as_mapping(config["temporal"], path="temporal"))
+        tensorizer = TransientTensorizerSpec.from_mapping(
+            {"model_inputs": config["model_inputs"], "temporal_conditioning": temporal["temporal_conditioning"]}
+        )
     except (TypeError, ValueError) as error:
-        msg = f"temporal/input_profile: {error}"
+        msg = f"temporal/model_inputs: {error}"
         raise ConfigError(msg) from error
-    tensorizer = TransientTensorizerSpec.from_mapping({"input_profile": profile, "temporal_conditioning": temporal["temporal_conditioning"]})
-    config["input_profile"] = profile
     config["temporal"] = temporal
     training = _as_mapping(config["training"], path="training")
     stage, arm = training.get("stage"), training.get("comparison_arm")
@@ -1286,27 +1366,35 @@ def _validate_transient_extensions(  # noqa: C901
         "comparison_arm",
         "units_per_update",
         "memory_batch",
+        "weight_average",
         *(("curriculum",) if stage == "b" else ()),
+        *(("start_state_noise",) if arm == "a0" else ()),
         "teacher_handoff",
     }
     if set(training) not in (required_training, required_training | {"matched_a1_b"}):
         _raise_config_error("Transient training keys do not match the curriculum contract.")
+    if arm == "a0":
+        # Only A0 perturbs its start states; B feeds itself its own errors and A1 repeats the plain teacher forcing.
+        training["start_state_noise"] = _non_negative_number(training["start_state_noise"], path="training.start_state_noise")
+    if type(_as_mapping(config["model"], path="model").get("nonnegative_water")) is not bool:
+        _raise_config_error("model.nonnegative_water must be boolean; the task's base config owns it.")
     schedule = resolve_transient_stage_schedule(_as_mapping(training["stage_schedule"], path="training.stage_schedule"))
     matched_protocol = schedule["mode"] == "matched_a1_b"
     if arm == "a0" and training["budget_epochs"] != schedule["a0_budget_epochs" if matched_protocol else "budget_epochs"]:
         _raise_config_error("training.budget_epochs must equal the resolved stage_schedule allocation.")
     sampling = temporal["sampling"]
-    recurrent = config["model"]["kind"] == "rno"
+    recurrent = model_factory.carries_hidden_state(config["model"]["kind"])
     if recurrent != (sampling["mode"] == "trajectory"):
         _raise_config_error(
-            "RNO carries its hidden state through whole trajectories and requires temporal.sampling.mode='trajectory'; "
+            "A recurrent model carries its hidden state through whole trajectories and requires temporal.sampling.mode='trajectory'; "
             "stateless models train on one-step transitions or rollout windows."
         )
     if stage == "b" and sampling["mode"] == "one_step_transition":
         _raise_config_error("Stage B self-feeds rollout windows and cannot use one-step sampling.")
-    if recurrent and sampling.get("rollout_length") is None:
-        _raise_config_error("RNO trajectory sampling requires rollout_length, the window across which its hidden state is carried.")
-    curriculum = None if stage == "a" else _resolve_curriculum(training["curriculum"], rollout_length=sampling["rollout_length"])
+    if recurrent and sampling.get("rollout_length_h") is None:
+        _raise_config_error("Trajectory sampling requires rollout_length_h, the window across which its hidden state is carried.")
+    _require_whole_calls(sampling, steps=steps)
+    curriculum = None if stage == "a" else _resolve_curriculum(training["curriculum"], rollout_length_h=sampling["rollout_length_h"], steps=steps)
     handoff = training["teacher_handoff"]
     if handoff is not None and (
         not isinstance(handoff, Mapping)
@@ -1330,7 +1418,7 @@ def _validate_transient_extensions(  # noqa: C901
             _raise_config_error("matched_a1_b role or branch initialization is invalid.")
         if (arm == "a1") != (isinstance(protocol["receipt_source_run_name"], str) and bool(protocol["receipt_source_run_name"])):
             _raise_config_error("matched_a1_b A1 must name its B receipt source, other stages must not.")
-        if (arm != "a0") != _is_positive_finite(protocol["lr_scale"]):
+        if not (protocol["lr_scale"] is None if arm == "a0" else is_positive_finite(protocol["lr_scale"])):
             _raise_config_error("matched_a1_b B and A1 require a positive continuation lr_scale; A0 must not declare one.")
     elif protocol is not None or arm != "a0":
         _raise_config_error("Outside matched_a1_b, transient training is the stage-A-only A0 protocol.")
@@ -1344,9 +1432,16 @@ def _validate_transient_extensions(  # noqa: C901
 
 def _reject_transient_keys_for_steady(config: Mapping[str, Any]) -> None:
     """Keep the steady configuration schema byte-for-byte semantic compatible: no transient root key and no set transient training key."""
-    unexpected = sorted({"input_profile", "temporal"}.intersection(config))
+    unexpected = sorted({"model_inputs", "temporal"}.intersection(config))
     if unexpected:
         _raise_config_error(f"Steady-flow config does not admit transient root key(s): {unexpected}.")
+    if "time_steps_h" in _as_mapping(config.get("data", {}), path="data"):
+        _raise_config_error("Steady-flow config does not admit data.time_steps_h; steady flow has no time axis.")
+    model = _as_mapping(config.get("model", {}), path="model")
+    if model_factory.carries_hidden_state(model.get("kind")):
+        _raise_config_error("Steady-flow config does not admit a model.kind that carries a hidden state; steady flow has no time axis.")
+    if "nonnegative_water" in model:
+        _raise_config_error("Steady-flow config does not admit model.nonnegative_water; steady flow predicts no water.")
     # A transient stage_schedule would name the seed group after its A0 budget (layout_run_terms) while the run trains its own.
     # A null key states nothing, and steady configs saved with one (teacher_handoff: null) keep loading.
     training = _as_mapping(config.get("training"), path="training")
@@ -1387,16 +1482,17 @@ def apply_training_overrides(
     *,
     epochs: int | None = None,
     train_dataset: str | None = None,
-    rollout_length: int | None = None,
+    rollout_length_h: float | None = None,
     lr_scale: float | None = None,
     revision: str | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
     """Copy and bind explicit Dataset, matched-protocol, revision, seed and epoch-budget overrides.
 
-    ``rollout_length`` and ``lr_scale`` apply only to an authored matched plan: the B
-    window and its truncated curriculum, and the continuation learning-rate factor
-    shared by B and A1 for a paired sweep.
+    ``rollout_length_h`` and ``lr_scale`` apply only to an authored matched plan: the B
+    window in hours (also its stride, offset 0) with its curriculum truncated to it, and the
+    continuation learning-rate factor shared by B and A1 for a paired sweep. Resolution
+    admits the window only as a whole multiple of every model step in ``data.time_steps_h``.
     ``revision`` names a deliberately separate output location for otherwise identical
     science and is stored as ``run.revision``. ``seed`` replaces ``run.seed`` so a replicate
     needs no further config file; it derives the layout and every seed-plan entry.
@@ -1420,21 +1516,22 @@ def apply_training_overrides(
         and isinstance(requested.get("training"), Mapping)
         and (requested["training"].get("mode") == "matched_a1_b")
     )
-    if not matched and any(value is not None for value in (rollout_length, lr_scale)):
+    if not matched and any(value is not None for value in (rollout_length_h, lr_scale)):
         raise ConfigError(MATCHED_TRAINING_FLAGS_MESSAGE)
-    if rollout_length is not None:
-        if type(rollout_length) is not int or rollout_length not in {1, 2, 4, 8, 16, 32, 64}:
-            msg = "--rollout-length must be an admitted curriculum horizon: 1, 2, 4, 8, 16, 32 or 64."
+    if rollout_length_h is not None:
+        if not is_positive_finite(rollout_length_h):
+            msg = f"--rollout-length-h must be a positive finite duration in hours, got {rollout_length_h!r}."
             raise ConfigError(msg)
+        hours = float(rollout_length_h)
         stage_b = requested["training"]["b"]
         stage_b["sampling"] = (
-            {"mode": "trajectory", "rollout_length": rollout_length}
+            {"mode": "trajectory", "rollout_length_h": hours}
             if stage_b["sampling"]["mode"] == "trajectory"
-            else {"mode": "rollout_window", "rollout_length": rollout_length, "window_stride": rollout_length, "window_offset": 0}
+            else {"mode": "rollout_window", "rollout_length_h": hours, "window_stride_h": hours, "window_offset_h": 0.0}
         )
         curriculum = stage_b["curriculum"]
-        lengths = sorted({length for length in curriculum["lengths"] if length <= rollout_length} | {rollout_length})
-        curriculum["lengths"] = lengths
+        lengths = sorted({float(length) for length in curriculum["lengths_h"] if length <= hours} | {hours})
+        curriculum["lengths_h"] = lengths
         curriculum["milestone_fractions"] = [index / len(lengths) for index in range(len(lengths))]
     # The matched plan resolver validates the value after binding; it is copied unchanged here.
     if lr_scale is not None:
@@ -1677,7 +1774,7 @@ def _validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identi
         raise ConfigError(msg)
     effective = copy.deepcopy(dict(config))
     task_id = effective.get("task")
-    transient_roots = frozenset({"input_profile", "temporal"})
+    transient_roots = frozenset({"model_inputs", "temporal"})
     roots = _ROOT_KEYS if task_id == "transient_drying" else _ROOT_KEYS.difference(transient_roots)
     allowed = roots.union({"task_contract", "paths", _PRODUCER_KEY})
     missing = sorted(allowed.difference(effective))
@@ -1693,13 +1790,20 @@ def _validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identi
     ):
         msg = "Resolved producer must record exactly training_sha256 and model_sha256 as lowercase SHA-256 digests."
         raise ConfigError(msg)
+    # A config saved before model steps in hours also holds that time's task contract, so this check precedes the contract's.
+    if task_id == "transient_drying" and "time_steps_h" not in _as_mapping(effective["data"], path="data"):
+        msg = "Saved transient config has no data.time_steps_h: it predates model steps in hours and cannot be resumed or reused; retrain the run."
+        raise ConfigError(msg)
 
     task = validate_resolved_task_contract(effective)
-    _require_stated_paths(effective, task.id)
     is_transient = task.id == "transient_drying"
+    _require_stated_paths(effective, task.id)
     if is_transient:
         _validate_transient_extensions(effective)
         tensorizer = effective.pop("_transient_tensorizer")
+        if effective["data"]["time_steps_h"] != config["data"]["time_steps_h"]:
+            msg = "Saved data.time_steps_h must be canonical: distinct float hours in ascending order."
+            raise ConfigError(msg)
     else:
         _reject_transient_keys_for_steady(effective)
         tensorizer = None
@@ -1954,7 +2058,7 @@ def create_dataloaders_from_config(
             msg = "Transient drying has no held-out loaders; its ID-test and OOD roles are evaluated only by the artifact step."
             raise ValueError(msg)
         tensorizer = TransientTensorizerSpec.from_mapping(
-            {"input_profile": config["input_profile"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
+            {"model_inputs": config["model_inputs"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
         )
         settings = datasets.runtime.factory.LoaderSettings(
             batch_size=data_cfg["evaluation_batch_size"],
@@ -1971,9 +2075,11 @@ def create_dataloaders_from_config(
             loader_settings=settings,
             units_per_update=config["training"]["units_per_update"],
             memory_batch=config["training"]["memory_batch"],
+            mirror=data_cfg["mirror"],
             model_sha256=model_sha256,
             storage_root=dataset_storage_root(config),
             spatial_stride=data_cfg["spatial_stride"],
+            time_steps_h=tuple(data_cfg["time_steps_h"]),
             loader_seed=seed_plan["loader"],
             worker_seed=seed_plan["worker"],
             saved_split=split_indices,
@@ -2000,6 +2106,7 @@ def create_dataloaders_from_config(
         spatial_stride=data_cfg["spatial_stride"],
         units_per_update=config["training"]["units_per_update"],
         memory_batch=config["training"]["memory_batch"],
+        mirror=data_cfg["mirror"],
         evaluation_batch_size=data_cfg["evaluation_batch_size"],
         num_workers=num_workers,
         pin_memory=data_cfg["pin_memory"],

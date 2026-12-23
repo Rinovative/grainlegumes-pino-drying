@@ -10,6 +10,7 @@ Provides:
 - selection: lazy profile-native views and shared selection state
 - transient: completed-output transient scientific summaries and selectors
 - sources: read-only generated-output campaign and case discovery
+- tables: typed metadata record and table alias of an EDA table
 - viewers: shared-state live EDA viewers
 - workspace: thin generated-output EDA notebook orchestration
 """
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from . import eda_panel as panel
     from . import eda_selection as selection
     from . import eda_sources as sources
+    from . import eda_tables as tables
     from . import eda_transient as transient
     from . import eda_viewers as viewers
     from . import eda_workspace as workspace
@@ -39,6 +41,7 @@ _MODULES = {
     "plots": "plots",
     "selection": "eda_selection",
     "sources": "eda_sources",
+    "tables": "eda_tables",
     "transient": "eda_transient",
     "viewers": "eda_viewers",
     "workspace": "eda_workspace",
@@ -51,6 +54,7 @@ __all__ = [
     "plots",
     "selection",
     "sources",
+    "tables",
     "transient",
     "viewers",
     "workspace",

@@ -18,7 +18,7 @@ import json
 import os
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -144,7 +144,7 @@ def _steady_artifact(
     source_meta: dict[str, Any] | None = None,
     partition: tuple[int, ...] | None = None,
 ) -> tuple[pd.DataFrame, Path, dict[str, Any]]:
-    """Generate one steady artifact of manufactured cases, batched by ``partition``, and return frame, root and request provenance."""
+    """Generate one steady artifact of manufactured cases, batched by ``partition``, and return its rows, root and request provenance."""
     task = domain.tasks.steady_flow.STEADY_FLOW
     y_values = torch.linspace(0.0, 1.0, _STEADY_SHAPE[0])
     x_values = torch.linspace(0.0, 2.0, _STEADY_SHAPE[1])
@@ -206,7 +206,7 @@ def _steady_artifact(
         "physics": analysis.artifacts.contracts.steady_physics_provenance(task),
     }
     _attach_objective_contract(provenance, task=task)
-    frame, _parquet_path = analysis.artifacts.generation.generate_artifacts(
+    table, _parquet_path = analysis.artifacts.generation.generate_artifacts(
         task=task,
         model=model,
         loader=loader,
@@ -216,7 +216,7 @@ def _steady_artifact(
         provenance=provenance,
         case_ids=list(case_ids if call_case_ids is None else call_case_ids),
     )
-    return frame, root, provenance
+    return table.rows, root, provenance
 
 
 def _role_plan(case_ids: tuple[str, ...]) -> Any:
@@ -343,14 +343,17 @@ def test_steady_artifact_rows_and_objective_do_not_depend_on_the_batch_partition
     channels = torch.arange(1, task.out_channels + 1, dtype=torch.float32)[:, None, None]
     target = torch.stack([1.0 + 0.4 * (case + 1) * torch.sin(channels * x_grid + y_grid) for case in range(len(case_ids))])
     model = _SteadyProjection(task)
-    whole, _root, _provenance = _steady_artifact(tmp_path / "whole", model, case_ids=case_ids, target=target)
-    split, _root, _provenance = _steady_artifact(tmp_path / "split", model, case_ids=case_ids, target=target, partition=partition)
+    whole, whole_root, _provenance = _steady_artifact(tmp_path / "whole", model, case_ids=case_ids, target=target)
+    split, split_root, _provenance = _steady_artifact(tmp_path / "split", model, case_ids=case_ids, target=target, partition=partition)
 
     metric_columns = [column for column in whole.columns if whole[column].dtype.kind == "f"]
     assert whole["physical_relative_l2"].nunique() == len(case_ids)
     pd.testing.assert_frame_equal(split[metric_columns], whole[metric_columns], rtol=1e-6)
-    whole_value = whole.attrs["artifact_provenance"]["aggregate"]["value"]
-    assert split.attrs["artifact_provenance"]["aggregate"]["value"] == pytest.approx(whole_value, rel=1e-9)
+    whole_value, split_value = (
+        json.loads(analysis.artifacts.contracts.artifact_provenance_path(root).read_text(encoding="utf-8"))["aggregate"]["value"]
+        for root in (whole_root, split_root)
+    )
+    assert split_value == pytest.approx(whole_value, rel=1e-9)
 
 
 def test_non_steady_task_is_rejected_by_artifact_generation(tmp_path: Path, synthetic_task: domain.tasks.spec.TaskSpec) -> None:
@@ -418,7 +421,7 @@ def test_steady_artifact_publishes_a_nonfinite_case_with_counts_instead_of_value
 
     analysis.artifacts.service._validate_staged_case_payloads(root, request=_staged_request(provenance, case_ids))
     loaded = analysis.evaluation.artifact_loader._read_artifact_root(root)
-    assert loaded.attrs[analysis.evaluation.dataframe.PRIMARY_OBJECTIVE_ID] == aggregate
+    assert loaded.metadata.normalized_group_macro_rmse == aggregate
 
     capsys.readouterr()
     validity_contract.report_invalid_predictions(evidence)
@@ -611,23 +614,22 @@ def test_physical_cross_permeability_is_reconstructed_from_its_ratio() -> None:
 @pytest.mark.parametrize(
     "case_id",
     [
-        "case_0003",
-        "Lentil__case_0003__fe83e052fbf2",
-        "lentil__case_3__fe83e052fbf2",
-        "lentil__case_0003__fe83e052fbf",
-        "lentil__case_0003__fe83e052fbf2.npz",
-        "../lentil__case_0003__fe83e052fbf2",
+        "Lentil__case_0003__fe83e052fbf2",  # the material part
+        "lentil__case_3__fe83e052fbf2",  # fewer case digits than the pattern admits
+        "lentil__case_0003__fe83e052fbf",  # one hex digit short of the 12
+        "lentil__case_0003__fe83e052fbf2.npz",  # a file name instead of an ID
+        "../lentil__case_0003__fe83e052fbf2",  # a path instead of an ID
     ],
 )
 def test_case_payload_filename_rejects_non_package_case_ids(case_id: str) -> None:
     """Name NPZ files only after the strict package case ID pattern accepted the ID."""
-    assert analysis.artifacts.contracts.case_payload_filename(_CASE_ID) == f"{_CASE_ID}.npz"
     with pytest.raises(ValueError, match="package case ID"):
         analysis.artifacts.contracts.case_payload_filename(case_id)
 
 
 def test_dataset_case_payload_filenames_drop_dataset_qualifier_and_reject_repeats() -> None:
     """Combined evaluation Datasets keep the package case ID as file name and cannot repeat one."""
+    assert analysis.artifacts.contracts.case_payload_filename(_CASE_ID) == f"{_CASE_ID}.npz"
     other = "field_pea__case_0001__0123456789ab"
     names = analysis.artifacts.contracts.dataset_case_payload_filenames([f"ood_a::{_CASE_ID}", other])
     assert names == (f"{_CASE_ID}.npz", f"{other}.npz")
@@ -714,38 +716,52 @@ def test_artifact_batch_preserves_distinct_grouped_runs_with_equal_leaf_names(
     assert tuple(service.iter_run_dirs(root, run_names=("same-scientific-name",))) == runs
     monkeypatch.setattr(
         service,
-        "load_run_artifact_plan",
-        lambda run: analysis.artifacts.plan.ArtifactPlan(
-            run_dir=run,
-            run_name="same-scientific-name",
-            task="steady_flow",
-            id_role=_role_plan(("case",)),
-            ood_roles={},
+        "load_run_artifact_plans",
+        lambda run, **_kwargs: (
+            analysis.artifacts.plan.ArtifactPlan(
+                run_dir=run,
+                run_name="same-scientific-name",
+                task="steady_flow",
+                id_role=_role_plan(("case",)),
+                ood_roles={},
+            ),
         ),
     )
-    monkeypatch.setattr(service, "run_or_load_artifacts", lambda **kwargs: pd.DataFrame({"run": [str(kwargs["run_dir"])]}))
+    monkeypatch.setattr(
+        service,
+        "run_or_load_artifacts",
+        lambda **kwargs: analysis.presentation.tables.AnalysisTable(pd.DataFrame({"run": [str(kwargs["run_dir"])]}), None),
+    )
     monkeypatch.setattr(service, "cleanup_runtime", lambda _device: None)
     owners_file = tmp_path / "owners"
     monkeypatch.setenv("JOB_LOG_OWNERS_FILE", str(owners_file))
     outputs = service.build_artifacts(runs_root=root, dataset_root=tmp_path / "datasets", device_policy="cpu", roles=("id",))
     assert set(outputs) == {str(run.resolve()) for run in runs}
     for run in runs:
-        assert outputs[str(run.resolve())]["eval"]["run"].tolist() == [str(run)]
+        assert outputs[str(run.resolve())]["eval"].rows["run"].tolist() == [str(run)]
     assert owners_file.read_text(encoding="utf-8").splitlines() == [str(run.resolve()) for run in runs]
 
 
-def test_a_canonical_build_evaluates_only_the_held_out_roles_its_caller_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No role is released by default: an empty request or a role the run lacks is refused before any build; a named role builds alone."""
+def test_a_canonical_build_evaluates_only_the_roles_its_caller_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No role is released by default: an empty request, validation beside a held-out role or a role the run lacks is refused before any build."""
     service = analysis.artifacts.service
     run = tmp_path / "run"
     run.mkdir()
     material = replace(_role_plan(("ood-case",)), split="material_ood", dataset_role="material_ood", dataset_name="ood")
+    validation = replace(_role_plan(("validation-case",)), split="validation", dataset_role="validation")
     monkeypatch.setattr(service, "iter_run_dirs", lambda root, **_kwargs: iter((root,)))
     monkeypatch.setattr(
         service,
-        "load_run_artifact_plan",
-        lambda path: analysis.artifacts.plan.ArtifactPlan(
-            run_dir=path, run_name="run", task="steady_flow", id_role=_role_plan(("case",)), ood_roles={"material_ood": material}
+        "load_run_artifact_plans",
+        lambda path, **_kwargs: (
+            analysis.artifacts.plan.ArtifactPlan(
+                run_dir=path,
+                run_name="run",
+                task="steady_flow",
+                id_role=_role_plan(("case",)),
+                ood_roles={"material_ood": material},
+                validation_role=validation,
+            ),
         ),
     )
     built: list[str] = []
@@ -753,16 +769,20 @@ def test_a_canonical_build_evaluates_only_the_held_out_roles_its_caller_names(tm
     monkeypatch.setattr(service, "cleanup_runtime", lambda _device: None)
     monkeypatch.setenv("JOB_LOG_OWNERS_FILE", str(tmp_path / "owners"))
 
-    with pytest.raises(ValueError, match="names no held-out role"):
-        service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=())
+    for refused in ((), ("validation", "validation"), ("train",)):
+        with pytest.raises(ValueError, match="names no known role or repeats one"):
+            service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=cast("Any", refused))
+    with pytest.raises(ValueError, match=r"never both.*'validation' first.*freeze.*release \['material_ood'\]"):
+        service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=("material_ood", "validation"))
     with pytest.raises(FileNotFoundError, match="no saved parameter_ood artifact role"):
-        service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=("parameter_ood",))
+        service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=("id", "parameter_ood"))
     assert built == []
 
-    outputs = service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=("material_ood",))
-
-    assert built == ["material_ood"]
-    assert set(outputs[str(run.resolve())]) == {"material_ood"}
+    for role in ("material_ood", "validation"):
+        outputs = service.build_artifacts(runs_root=run, dataset_root=tmp_path, device_policy="cpu", roles=(role,))
+        assert built.pop() == role
+        assert built == []
+        assert set(outputs[str(run.resolve())]) == {role}
 
 
 @pytest.mark.parametrize("task", ["steady_flow", "transient_drying"])
@@ -772,18 +792,24 @@ def test_artifact_plan_projects_the_admitted_split_of_either_task(tmp_path: Path
     parts = (("ood_b", ("pea__case_0002__00000000000b",)), ("ood_a", ("chickpea__case_0001__00000000000a",)))[:part_count]
     parameter = ("lentil__case_0009__000000000009",)[: min(part_count, 1)]
     split = synthetic_split_payload(task, material_ood=parts, parameter_ood=parameter)
-    completed = {"config": {"task": task, "run": {"name": "scientific-run"}, "data": {"train_dataset": "train_data"}}, "split_indices": split}
+    data = {"train_dataset": "train_data", "time_steps_h": [1.0]}
+    completed = {"config": {"task": task, "run": {"name": "scientific-run"}, "data": data}, "split_indices": split}
     plan = analysis.artifacts.plan.artifact_plan_from_completed(completed, run_dir=tmp_path)
     assert plan.id_role.source_dataset_ids == ("train_data",)
     assert plan.id_role.case_ids == tuple(split["roles"]["id_test"]["case_ids"])
+    step_folder = () if task == "steady_flow" else ("dt-1h",)
+    validation = plan.role("validation")
+    assert validation.case_ids == tuple(split["roles"]["validation"]["case_ids"])
+    assert validation.split_role == "validation"
+    assert validation.root(tmp_path) == tmp_path.joinpath("analysis", "validation", *step_folder)
     if not part_count:
         assert dict(plan.ood_roles) == {}
-        assert plan.dataset_roles == ("id",)
+        assert plan.held_out_roles == ("id",)
         for split_name in ("material_ood", "parameter_ood"):
             with pytest.raises(FileNotFoundError, match=f"no saved {split_name} artifact role"):
                 plan.role(split_name)
         return
-    assert plan.dataset_roles == ("id", "material_ood", "parameter_ood")
+    assert plan.held_out_roles == ("id", "material_ood", "parameter_ood")  # a read that names no role never takes validation
     role = plan.role("material_ood")
     assert role.source_dataset_ids == ("ood_b", "ood_a")
     assert role.case_source_dataset_ids == ("ood_b", "ood_a")
@@ -792,7 +818,7 @@ def test_artifact_plan_projects_the_admitted_split_of_either_task(tmp_path: Path
     parameter_role = plan.role("parameter_ood")
     assert parameter_role.source_dataset_ids == ("train_data",)
     assert parameter_role.case_ids == parameter
-    assert parameter_role.root(tmp_path) == tmp_path / "analysis" / "parameter_ood" / "train_data"
+    assert parameter_role.root(tmp_path) == tmp_path.joinpath("analysis", "parameter_ood", "train_data", *step_folder)
 
 
 def test_artifact_plan_refuses_material_ood_parts_sharing_a_case_id(tmp_path: Path) -> None:

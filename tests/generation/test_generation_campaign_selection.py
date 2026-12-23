@@ -456,12 +456,17 @@ def test_sealing_validates_every_material_history_and_writes_no_receipt_for_an_i
     assert not common.paths.resolve_generation_selected_pool_path(root).exists()
 
 
-@pytest.mark.parametrize("rate", [0, 1.5, True, {"lentil": 0.9}])
-def test_a_plan_rate_is_validated_and_belongs_to_plans(generation_config_factory: Any, rate: Any) -> None:
-    """Reject a rate outside (0, 1], a boolean or a mapping, and a rate written into a campaign file."""
+def test_an_invalid_plan_rate_is_refused_by_the_campaign_loader(generation_config_factory: Any) -> None:
+    """Reject a rate outside (0, 1] at either end, a boolean (numerically inside the range) and a mapping."""
     config_path, _template = generation_config_factory(simulation_profile="steady_flow", natural_count=2)
-    with pytest.raises(generation.cases.config.GenerationConfigError, match="0 < s <= 1"):
-        generation.cases.config.load_campaign_config(config_path, authored_value=_authored(config_path, rate))
+    for rate in (0, 1.5, True, {"lentil": 0.9}):
+        with pytest.raises(generation.cases.config.GenerationConfigError, match="0 < s <= 1"):
+            generation.cases.config.load_campaign_config(config_path, authored_value=_authored(config_path, rate))
+
+
+def test_a_rate_written_into_a_campaign_file_is_refused_because_it_belongs_to_plans(generation_config_factory: Any) -> None:
+    """A valid rate in a campaign file is refused: only a Dataset plan pre-registers it."""
+    config_path, _template = generation_config_factory(simulation_profile="steady_flow", natural_count=2)
     config_path.write_text(yaml.safe_dump(_authored(config_path, 0.9), sort_keys=False), encoding="utf-8")
     with pytest.raises(generation.cases.config.GenerationConfigError, match="pre-registered by a Dataset plan"):
         generation.cases.config.load_campaign_config(config_path)

@@ -1,7 +1,7 @@
 """Publish immutable Dataset selections from exact admitted source cases.
 
 Responsibilities:
-  - Build steady tensor payloads or transient trajectory indexes and PT shards from prepared plans
+  - Build steady tensor payloads or transient case indexes and stored-case PT shards from prepared plans
   - Bind content-derived Dataset identities to complete source provenance
   - Publish or reuse exact immutable payload and manifest pairs under writer locks
   - Keep identical content from being published under a second name
@@ -10,6 +10,8 @@ Design principles:
   - Source admission and compatibility remain owned by package planning
   - Immutable publication rejects conflicting content instead of overwriting it
   - Publication completes only after payload and manifest evidence agree
+  - Reuse admits the existing payload like a full load: payload bytes, and for the transient view every PT shard; a
+    damaged publication is refused, never rebuilt in place
   - One staged folder holds manifest and complete payload; one rename publishes it, a failure publishes nothing
   - The shared identity registry binds a content digest to its one Dataset directory
   - A live producer capture stays locked against snapshot pruning from the provenance through publication, reuse or failure
@@ -188,6 +190,17 @@ def _identical_content_error(registry: common.identity_registry.IdentityRegistry
     return conflict
 
 
+def _admit_reused_derived_payload(task: str, dataset_id: str, payload_dir: Path, *, storage_root: Path | str | None) -> None:
+    """Admit the PT shards of a reused transient Dataset like a full-depth load; an immutable publication is never rebuilt."""
+    if task != "transient_drying":
+        return
+    try:
+        transient_shards.load_transient_shard_receipt(dataset_id, storage_root=storage_root, validation_depth="full")
+    except (OSError, ValueError) as error:
+        msg = f"Existing Dataset publication {payload_dir} fails full PT shard admission and cannot be reused: {error}"
+        raise RuntimeError(msg) from error
+
+
 def _publish(
     *,
     task: str,
@@ -245,6 +258,7 @@ def _publish(
                 raise FileExistsError(msg)
             if validate_ordered_claim and selection_request["selection"] != existing["selection"]:
                 selection.validate_ordered_publication_claim(selection_request, storage_root=storage_root)
+            _admit_reused_derived_payload(task, dataset_id, payload_dir, storage_root=storage_root)
             if registry is not None:
                 registry.ensure_bound(content_digest, payload_dir, kind=_REGISTRY_KIND, conflict=_identical_content_error(registry))
             return payload_path, manifest_path, True, existing
@@ -261,7 +275,7 @@ def _publish(
             staged_payload_dir.mkdir()
             staged_payload = staged_payload_dir / payload_filename
             counts = dict(build_payload(staged_payload))
-            if set(counts) != {"sample_count", "transition_count"}:
+            if set(counts) != set(package_manifest.MANIFEST_COUNT_KEYS[task]):
                 msg = "Dataset representation returned invalid count metadata."
                 raise RuntimeError(msg)
             manifest = {**prefix, **counts, "payload_sha256": common.serialization.file_sha256(staged_payload), "derived_payload_sha256": None}
@@ -353,15 +367,14 @@ def build_dataset_selection(
         elif dataset_view == "transient_drying":
 
             def build_payload(path: Path) -> Mapping[str, int]:
-                index = trajectory.build_transient_index(
+                index = trajectory.build_transient_case_index(
                     _transient_sources(prepared),
-                    None,
                     dataset_name=prepared.request["dataset_name"],
                     dataset_id=dataset_id,
                     source_root=common.paths.get_storage_root(storage_root=storage_root),
                 )
                 common.serialization.atomic_write_text(path, json.dumps(index, ensure_ascii=True, indent=2, sort_keys=True) + "\n")
-                return {"sample_count": index["sample_count"], "transition_count": index["transition_count"]}
+                return {key: index[key] for key in package_manifest.MANIFEST_COUNT_KEYS[dataset_view]}
 
         else:
             msg = f"Unsupported Dataset view {dataset_view!r}."
@@ -396,9 +409,8 @@ def build_dataset_selection(
         "dataset_view": dataset_view,
         "payload_path": payload_path,
         "manifest_path": manifest_path,
-        "sample_count": manifest["sample_count"],
         "source_case_count": manifest["source_case_count"],
-        "transition_count": manifest["transition_count"],
+        **{key: manifest[key] for key in package_manifest.MANIFEST_COUNT_KEYS[dataset_view]},
         "status": "reused" if reused else "complete",
         "dependency_storage_root": str(common.paths.get_storage_root(storage_root=storage_root)),
         "independent_source_bytes": False if output_directory is not None else None,

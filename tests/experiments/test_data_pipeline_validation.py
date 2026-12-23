@@ -24,13 +24,11 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import torch
 from support import configs
-from support.scaling import steady_inputs, steady_scaling
+from support.scaling import model_inputs, steady_inputs, steady_scaling, tensorizer_spec
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from src import common, datasets, domain, experiments
-from src.learning.learning_temporal import TemporalConditioningSpec
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -306,6 +304,7 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
         "paths": {"dataset_root": str(tmp_path / "02_datasets")},
@@ -367,6 +366,7 @@ def test_dataloader_workers_never_exceed_the_cpus_available_to_the_process(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
         "paths": {"dataset_root": str(tmp_path / "02_datasets")},
@@ -503,8 +503,9 @@ def test_transient_training_factory_opens_only_the_training_dataset_and_builds_n
         train_dataset_id=transient_package["train_dataset"],
         material_ood_dataset_ids=[],
         train_subset=None,
-        tensorizer=TransientTensorizerSpec(input_profile="canonical_physics_complete", temporal_conditioning=TemporalConditioningSpec("none")),
+        tensorizer=tensorizer_spec(),
         train_sampling=datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition"),
+        time_steps_h=(1.0,),
         loader_settings=datasets.runtime.factory.LoaderSettings(batch_size=1, num_workers=0),
         units_per_update=2,
         memory_batch=1,
@@ -557,8 +558,9 @@ def test_saved_transient_scaling_state_must_repeat_the_envelope_identity(transie
         train_dataset_id=transient_package["train_dataset"],
         material_ood_dataset_ids=[],
         train_subset=None,
-        tensorizer=TransientTensorizerSpec(input_profile="canonical_physics_complete", temporal_conditioning=TemporalConditioningSpec("none")),
+        tensorizer=tensorizer_spec(),
         train_sampling=sampling,
+        time_steps_h=(1.0,),
         loader_settings=datasets.runtime.factory.LoaderSettings(batch_size=1, num_workers=0),
         units_per_update=2,
         memory_batch=1,
@@ -575,8 +577,9 @@ def test_saved_transient_scaling_state_must_repeat_the_envelope_identity(transie
             "material_ood_datasets": [],
             "train_subset": None,
             "spatial_stride": 1,
+            "mirror": False,
         },
-        "input_profile": "canonical_physics_complete",
+        "model_inputs": model_inputs(),
         "temporal": {"temporal_conditioning": {"kind": "none"}, "sampling": sampling.as_dict()},
     }
     split = datasets.preprocessing.splits.admit_split(loaders.split)

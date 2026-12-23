@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 from src.experiments.config import experiments_config_defaults as config_defaults
+from src.experiments.config import experiments_config_naming as naming
 from src.learning.models import learning_models_factory as model_factory
 
 if TYPE_CHECKING:
@@ -66,6 +67,16 @@ def _authored(task: str) -> list[tuple[str, dict[str, Any]]]:
     return blocks
 
 
+def _token_partners(task: str) -> dict[tuple[str, ...], frozenset[tuple[str, ...]]]:
+    """Map each leaf of a multi-leaf name token to the partners the naming rule requires a config to set with it."""
+    partners: dict[tuple[str, ...], frozenset[tuple[str, ...]]] = {}
+    for paths in (*naming._tokens(task).values(), *naming._PAIR_TOKENS.values()):
+        group = frozenset(tuple(path.split(".")) for path in paths)
+        if len(group) > 1:
+            partners |= {leaf: group - {leaf} for leaf in group}
+    return partners
+
+
 def _has_path(mapping: dict[str, Any], dotted: str) -> bool:
     """Return whether a dotted key path exists in a nested mapping."""
     node: Any = mapping
@@ -78,13 +89,17 @@ def _has_path(mapping: dict[str, Any], dotted: str) -> bool:
 
 @pytest.mark.parametrize("task", _TASKS)
 def test_experiments_and_studies_state_only_what_base_and_the_model_factory_do_not(task: str) -> None:
-    """Restating a base value or a model-factory default hides the one place that owns it."""
+    """Restating a base value or a model-factory default hides the one place that owns it; a name token's partner of a changed leaf is required."""
     base = _base_leaves(task)
+    partners = _token_partners(task)
     restated = []
     for name, block in _authored(task):
         defaults = model_factory.model_defaults(block["model"]["kind"])
-        for path, value in _leaves(block):
-            if path in base and base[path] == value:
+        stated = dict(_leaves(block))
+        for path, value in stated.items():
+            named = name.startswith("experiments/")  # Optuna studies are exempt from config naming, so nothing requires their partners.
+            required = named and any(partner in stated and base.get(partner) != stated[partner] for partner in partners.get(path, ()))
+            if path in base and base[path] == value and not required:
                 restated.append(f"{name}: {'.'.join(path)} equals base.yaml")
             if len(path) == _MODEL_PARAMS_DEPTH and path[:2] == ("model", "params") and path[2] in defaults and defaults[path[2]] == value:
                 restated.append(f"{name}: {'.'.join(path)} equals the {block['model']['kind']} default")

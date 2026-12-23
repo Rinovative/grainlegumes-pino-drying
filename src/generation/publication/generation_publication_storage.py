@@ -4,7 +4,18 @@ Responsibilities:
   - Map explicit profile-config headers to stable logical fields
   - Validate Cartesian static/transient data, schedules, globals, and final status
   - Reject a transient case with a negative stored or post-horizon water state (negative_water_state) and record its undershoot numbers
+  - Mark a transient case reached at the first crossing of its stored f_wet_dm series through f_wet_dm_max, and reject,
+    before case.h5 exists, one that ends before the horizon tick without stopping at the target (transient_early_end),
+    one whose final-status f_wet_dm_final lies outside [0, 1 + FRACTION_ROUNDOFF], the bound the Dataset shares
+    (transient_final_status_out_of_range; a non-finite export value fails earlier as an invalid export), and one whose
+    final status and stored series end on different sides of the limit or differ beyond the Final-Status consistency
+    tolerance the Dataset shares (transient_target_disagreement); t_stop_exact is the stored axis end
   - Validate float32 conversion before atomic compressed HDF5 publication
+  - Record the stored-run water balance from the cumulative boundary masses M_v_in, M_v_out; only an accumulator off
+    zero at the start or a falling M_v_out raises an advisory
+  - Record one per-case QA mapping (water gap, energy closure, phi and grain-moisture extremes of the stored float32
+    states, stop offset, inlet g and r) in status.json and, for transient cases, in case.h5, without a threshold or a
+    rejection, and admit a persisted one only with exactly its profile's fields and units (validate_case_qa)
 
 Design principles:
   - CSV is a temporary adapter; case.h5 is the sole canonical case payload
@@ -20,8 +31,20 @@ Notes:
   Profile-dependent HDF5 layout:
     - Required root groups are `coords` (`x`, `y`), `static` (`fields`), and `provenance` (scalar JSON datasets) for both profiles.
     - Steady flow adds `stationary_fixed/values`. Transient drying adds `scalar/values`, `time`, `transient/fields`, `schedule/values`,
-      `global/values`, and `final_status/values`.
+      `global/values`, `final_status/values`, and the per-case QA record `qa/case_qa_json` (the one status.json carries).
     - Optional `exact_stop/{time,fields}` is marked diagnostic-only and remains separate from the regular `time` and `transient/fields` trajectory.
+      Conversion and HDF5 validation admit it by one rule: strictly after the last regular state and before the next configured tick.
+  Transient clocks:
+    - `time` follows the output clock (`common.time`); `schedule/values` holds the schedule knots plus the startup-ramp
+      nodes, so a finer output interval than the knot interval adds no schedule rows.
+    - Admission requires the clock policy, `regular_output_grid`, and `temporal_provenance` that the scientific config
+      implies (all three only with `schedule_time`), checks that the declared output grid lies inside the knot support,
+      and rebuilds the canonical knots from the table and the replaced-knot evidence to check node times and the rejoin.
+    - The stored table then passes the shared physical boundary-schedule validator of input admission, with the
+      case's own schedule diagnostics, sampled temperatures, and package-fixed reference pressure, and with the ramp
+      policy that every handoff, a disabled one too, persists completely; a missing policy field is malformed evidence.
+    - Each `temporal_provenance` record must be the resolved record the provenance contract rebuilds unchanged from its
+      embedded source records; the persisted scientific config carries no clock provenance to compare it with.
 
 """
 
@@ -29,6 +52,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping
@@ -46,6 +70,7 @@ from src.generation.cases import generation_cases_fields as fields_service
 from src.generation.cases import generation_cases_schedule as schedule_service
 from src.generation.contracts import generation_contracts_comsol_spreadsheet as spreadsheet_contract
 from src.generation.contracts import generation_contracts_profiles as profiles
+from src.generation.contracts import generation_contracts_provenance as provenance_contract
 from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
 from src.generation.validation import generation_validation_policy as validation_policy
 
@@ -62,11 +87,38 @@ _STATIONARITY_RTOL = profiles.STATIONARITY_TOLERANCE
 _TIME_CLASSIFICATION_FACTOR = 16.0
 _UNIT_INTERVAL_ROUNDOFF_ATOL = 64.0 * np.finfo(np.float64).eps
 _MASS_BALANCE_PREFERRED_RELATIVE_TOLERANCE = 1.0e-6
+# Final Status and the global series or the stored states are separate COMSOL exports; every Final-Status consistency
+# comparison holds them equal within these tolerances, and the Dataset completion admission applies the same ones.
+FINAL_STATUS_CONSISTENCY_RTOL = 1.0e-6
+FINAL_STATUS_CONSISTENCY_ATOL = 1.0e-9
+# Roundoff a fraction computed as a ratio may carry above one. Publication refuses a final f_wet_dm outside
+# [0, 1 + FRACTION_ROUNDOFF], and the Dataset completion admission bounds its fractions by the same one.
+FRACTION_ROUNDOFF = 4.0 * math.ulp(1.0)
+# Start offset of M_v_in and M_v_out, and decrease of M_v_out, tolerated relative to each accumulator's own largest
+# magnitude. The CSV prints binary64 at round-trip precision (17 significant digits), so export rounding (about 1e-16)
+# bounds nothing; COMSOL's consistent initialization integrates both accumulators over a first sub-step before the t=0
+# row (the eight template probes of item 247: start offsets of 3.4e-6 to 5.9e-5 of the inlet's and 2.9e-6 to 4.1e-5 of
+# the outlet's own final mass, no decrease), which this bound admits.
+_CUMULATIVE_MASS_RELATIVE_TOLERANCE = 1.0e-4
 _FLOAT32_VALIDATION_CHUNK_VALUES = 1_000_000
 _SHA256_HEX_LENGTH = 64
 _SHA256_CHARACTERS = frozenset("0123456789abcdef")
 _CASE_SCIENTIFIC_PROVENANCE_SCHEMA_KIND = "vp2_case_scientific_provenance"
 _WATER_STATE_FIELDS = ("w_surf", "w_int")
+_SECONDS_PER_HOUR = 3600.0
+# Per-case QA fields with their units (decisions 247 D2, D10, D12 (a) and energy option (b)): recorded for the report
+# and later statistics, never compared with a threshold and never a reason to reject or flag a case. Steady cases carry
+# the inlet fields only; transient cases carry all of them.
+_INLET_QA_UNITS = {"inlet_g": "1/m", "inlet_g_drawn": "1/m", "inlet_ratio_r": "1"}
+_TRANSIENT_QA_UNITS = {
+    "water_balance_gap_percent": "%",
+    "energy_closure_percent": "%",
+    "phi_max": "1",
+    "phi_above_one_cells_max": "1",
+    "moisture_ratio_max": "1",
+    "stop_offset_hours": "h",
+    **_INLET_QA_UNITS,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +164,54 @@ class NegativeWaterStateError(ValueError):
             f"from t={self.evidence['first_negative_time_h']:g} h to t={self.evidence['last_negative_time_h']:g} h, "
             f"lowest at t={self.evidence['minimum_time_h']:g} h, over {checked}; the case is neither clipped nor published."
         )
+
+
+class TransientEarlyEndError(ValueError):
+    """Reject a transient case that ends before the horizon without stopping at the drying target, carrying both times."""
+
+    reason_code: ClassVar[str] = "transient_early_end"
+
+    def __init__(self, *, end_time: float, horizon: float) -> None:
+        """Initialize the failure from the time of the case's last stored state and the configured horizon, both in hours."""
+        self.evidence = {"t_final_h": end_time, "horizon_h": horizon}
+        super().__init__(f"{self.reason_code}: the case ends at t={end_time!r} h without stopping at the target, before the horizon {horizon:g} h.")
+
+
+class TransientTargetDisagreementError(ValueError):
+    """Reject a transient case whose stored series and final status straddle the drying target or differ beyond their tolerance."""
+
+    reason_code: ClassVar[str] = "transient_target_disagreement"
+
+    def __init__(self, *, series_last: float, final: float, limit: float) -> None:
+        """Initialize the failure from the last f_wet_dm of the stored series, the final-status f_wet_dm_final and f_wet_dm_max."""
+        self.evidence = {"f_wet_dm_series_last": series_last, "f_wet_dm_final": final, "f_wet_dm_max": limit}
+        detail = f"the stored f_wet_dm series ends at {series_last!r} and the final status f_wet_dm_final={final!r}"
+        super().__init__(
+            f"{self.reason_code}: {detail} lie on different sides of f_wet_dm_max={limit!r} or differ beyond the Final-Status "
+            f"consistency tolerance (rtol {FINAL_STATUS_CONSISTENCY_RTOL:g}, atol {FINAL_STATUS_CONSISTENCY_ATOL:g}); the case is not published."
+        )
+
+
+class TransientFinalStatusOutOfRangeError(ValueError):
+    """Reject a transient case whose finite final-status f_wet_dm_final lies outside [0, 1 + FRACTION_ROUNDOFF]."""
+
+    reason_code: ClassVar[str] = "transient_final_status_out_of_range"
+
+    def __init__(self, *, final: float) -> None:
+        """Initialize the failure from f_wet_dm_final and the admitted bounds."""
+        self.evidence = {"f_wet_dm_final": final, "lower_bound": 0.0, "upper_bound": 1.0 + FRACTION_ROUNDOFF}
+        super().__init__(f"{self.reason_code}: f_wet_dm_final={final!r} lies outside [0, {1.0 + FRACTION_ROUNDOFF!r}]; the case is not published.")
+
+
+def require_transient_end_at_horizon(
+    last_regular_time: float, exact_stop_time: float | None, *, target_reached: bool, time_contract: Mapping[str, Any]
+) -> bool:
+    """Return ``hit_t_max`` from the stored states (no exact stop, last regular state at ``time.stop``); refuse an unreached target otherwise."""
+    stop = float(time_contract["stop"])
+    hit_t_max = exact_stop_time is None and abs(float(last_regular_time) - stop) <= float(time_classification_tolerance(time_contract))
+    if not target_reached and not hit_t_max:
+        raise TransientEarlyEndError(end_time=float(last_regular_time if exact_stop_time is None else exact_stop_time), horizon=stop)
+    return hit_t_max
 
 
 def time_classification_tolerance(time_contract: Mapping[str, Any]) -> float:
@@ -287,6 +387,12 @@ def _transient_time_error(
     raise ValueError(message)
 
 
+def _follows_last_regular_state(exact_time: float, last_regular_time: float, time_contract: Mapping[str, Any]) -> bool:
+    """Return whether an exact-stop time lies strictly after the last regular state and before the next configured tick."""
+    tolerance = time_classification_tolerance(time_contract)
+    return last_regular_time + tolerance < exact_time < last_regular_time + float(time_contract["interval"]) - tolerance
+
+
 def _classify_transient_times(
     times: np.ndarray,
     time_contract: Mapping[str, Any],
@@ -344,11 +450,12 @@ def _classify_transient_times(
     post_position = beyond[0] if beyond else None
     if exact_position is not None:
         exact_time = float(values[exact_position])
-        if exact_position != values.size - 1 or exact_time <= float(expected[regular_indices[-1]]) + tolerance:
+        if exact_position != values.size - 1 or not _follows_last_regular_state(exact_time, float(expected[regular_indices[-1]]), time_contract):
+            # A skipped regular state before the candidate shows as a configured tick missing before it.
             _transient_time_error(
                 time_contract,
                 values,
-                missing_expected=missing,
+                missing_expected=[time for time in missing if time < exact_time],
                 unexpected_inside_horizon=[exact_time],
                 exact_stop_candidate=exact_time,
             )
@@ -404,6 +511,7 @@ def _transient_fields(
         path,
         delimiter=str(contract["delimiter"]),
         include_values=False,
+        repeated_temporal_descriptors=True,
     )
     groups = spreadsheet_contract.group_temporal_columns(
         table.raw_header,
@@ -480,10 +588,13 @@ def _transient_fields(
         if not np.allclose(row_numeric_times, observed_numeric_times, rtol=0.0, atol=time_tolerance):
             message = "Native wide transient numeric t columns must be spatially constant within canonical tolerance."
             raise ValueError(message)
+        # The tolerance above admits a reversed pair of states closer than twice it, and two states may share a header time.
+        if np.any(np.diff(row_numeric_times) <= 0.0):
+            message = "Native wide transient numeric t columns must strictly increase across states on every grid node."
+            raise ValueError(message)
         for state_index, group in enumerate(groups):
             numeric_time = float(row_numeric_times[state_index])
-            header_tolerance = max(column.state_time_text_atol for column in group.columns)
-            if abs(numeric_time - group.state_time) > max(time_tolerance, header_tolerance):
+            if not group.admits_numeric_time(numeric_time, atol=time_tolerance):
                 message = f"Native wide transient numeric t disagrees with header-owned time {group.state_time:g}: observed={numeric_time!r}."
                 raise ValueError(message)
             state_x = float(row[group.column_index(source_by_logical["x"])])
@@ -516,7 +627,7 @@ def _transient_fields(
         raise ValueError(message)
     numeric_regular = observed_numeric_times[regular_positions]
     if not np.allclose(numeric_regular, regular_times, rtol=0.0, atol=time_tolerance):
-        message = "Native wide transient regular numeric times disagree with the configured schedule prefix."
+        message = "Native wide transient regular numeric times disagree with the configured regular output times."
         raise ValueError(message)
     exact_stop_time = None if irregular_position is None else float(observed_numeric_times[irregular_position])
     post_horizon_time = None if post_horizon_position is None else float(observed_numeric_times[post_horizon_position])
@@ -773,11 +884,10 @@ def transient_initial_state_matches(
 
 def _global_range_diagnostics(
     f_wet: np.ndarray,
-    evaporation: np.ndarray,
     vapor_in: np.ndarray,
     vapor_out: np.ndarray,
 ) -> list[validation_policy.DiagnosticRecord]:
-    """Return advisory finite global-range diagnostics."""
+    """Return advisory finite global-range diagnostics; signed m_dot_evap is two-way sorption and has no preferred sign."""
     records: list[validation_policy.DiagnosticRecord] = []
     diagnostic_sources = ("source_export:global_timeseries.csv", "source_export:final_status.csv")
     if np.any(_outside_unit_interval(f_wet)):
@@ -793,7 +903,6 @@ def _global_range_diagnostics(
             )
         )
     minimum_flows = {
-        "m_dot_evap": float(np.min(evaporation)),
         "m_dot_v_in": float(np.min(vapor_in)),
         "m_dot_v_out": float(np.min(vapor_out)),
     }
@@ -810,6 +919,158 @@ def _global_range_diagnostics(
             )
         )
     return records
+
+
+def _water_balance(global_values: np.ndarray) -> dict[str, Any]:
+    """Return the total-water closure from the first to the last stored row with the cumulative boundary masses, in kg."""
+    names = profiles.GLOBAL_FIELD_NAMES
+
+    def change(name: str) -> float:
+        column = global_values[:, names.index(name)]
+        return float(column[-1] - column[0])
+
+    removed = change("M_v_out") - change("M_v_in")
+    # The direct fall of the stored grain and gas water, so a small loss never cancels out of a large outflow.
+    lost = -(change("m_w_gr") + change("m_v_gas"))
+    closure = removed - lost
+    return {
+        "closure_kg": closure,
+        "net_vapour_removed_kg": removed,
+        "relative_closure": closure / removed if removed > 0.0 else None,
+        "water_lost_kg": lost,
+    }
+
+
+def _water_balance_diagnostics(global_values: np.ndarray) -> list[validation_policy.DiagnosticRecord]:
+    """Return the advisory for an M_v_in or M_v_out accumulator off zero at the start or M_v_out decreasing; the closure is QA only."""
+    names = profiles.GLOBAL_FIELD_NAMES
+    cumulative = global_values[:, [names.index("M_v_in"), names.index("M_v_out")]]
+    # Per accumulator, so the larger one never hides a start offset of the smaller.
+    tolerance = _CUMULATIVE_MASS_RELATIVE_TOLERANCE * np.max(np.abs(cumulative), axis=0)
+    start = cumulative[0]
+    # Below the running maximum, so a drop spread over several rows counts in full.
+    decrease = float(np.max(np.maximum.accumulate(cumulative[:, 1]) - cumulative[:, 1]))
+    if np.all(np.abs(start) <= tolerance) and decrease <= tolerance[1]:
+        return []
+    return [
+        validation_policy.diagnostic_record(
+            "water_balance_tolerance_exceeded",
+            severity="warning",
+            stage="diagnostics",
+            message="A cumulative vapour mass M_v_in or M_v_out starts off zero, or M_v_out falls.",
+            metrics={"M_v_in_start_kg": float(start[0]), "M_v_out_start_kg": float(start[1]), "M_v_out_maximum_decrease_kg": decrease},
+            thresholds={"M_v_in_absolute_kg": float(tolerance[0]), "M_v_out_absolute_kg": float(tolerance[1])},
+            source_artifacts=("source_export:global_timeseries.csv",),
+        )
+    ]
+
+
+def _inlet_qa(case_payload: Mapping[str, Any], x_axis: np.ndarray, static_fields: np.ndarray, profile_id: str) -> dict[str, float | None]:
+    """Return the inlet generator's realised and drawn steepness g and r = min interior v / trapezoidal mean v on the inlet row y = min."""
+    boundary = case_payload["spatial_diagnostics"]["pressure_boundary"]
+    inlet_v = static_fields[profiles.static_field_names(profile_id).index("v"), 0]
+    # The two wall nodes are excluded from the minimum only (prototype T31); a negative r means backflow. Without an
+    # interior node (nx < 3) or with a zero row mean, r is undefined.
+    interior = inlet_v[1:-1]
+    mean = float(np.trapezoid(inlet_v, x_axis)) / float(x_axis[-1] - x_axis[0])
+    ratio = float(np.min(interior)) / mean if interior.size and mean != 0.0 else None
+    return {"inlet_g": float(boundary["steepness_realised"]), "inlet_g_drawn": float(boundary["steepness_drawn"]), "inlet_ratio_r": ratio}
+
+
+def _transient_qa(
+    config: GenerationConfig,
+    state_time: np.ndarray,
+    regular_fields: np.ndarray,
+    exact_stop_fields: np.ndarray | None,
+    global_values: np.ndarray,
+    *,
+    stop_time: float,
+    f_surf: float,
+) -> dict[str, float | None]:
+    """
+    Return the transient QA fields over the stored states and the aligned global series.
+
+    The water gap is T22's closure, |lost - net vapour removed| / lost with lost the decrease of grain and gas water;
+    the energy closure is the stored-energy residual at the last stored time over the trapezoidal latent sink
+    h_fg * m_dot_evap; the stop offset is the stop minus the first crossing of f_wet_dm through f_wet_dm_max on the
+    stored times, as the Dataset completion record computes it. The field extremes read the states as case.h5 stores
+    them (float32). An undefined ratio is ``None``.
+    """
+    names = profiles.GLOBAL_FIELD_NAMES
+
+    def column(name: str) -> np.ndarray:
+        return global_values[:, names.index(name)]
+
+    fixed = config.scientific_values["scientific_fixed_values"]
+    balance = _water_balance(global_values)
+    lost = balance["water_lost_kg"]
+    seconds = column("t") * _SECONDS_PER_HOUR
+    latent = float(fixed["h_fg"]) * column("m_dot_evap")
+    sink = float(np.trapezoid(latent, seconds))
+    inflow = np.trapezoid(column("H_in") - column("H_out") - column("Q_wall") - latent - column("S_w"), seconds)
+    residual = float(column("E_bed")[-1] - column("E_bed")[0] - inflow)
+    crossing, reached = domain.time_axis.first_crossing(state_time, column("f_wet_dm"), float(fixed["f_wet_dm_max"]))
+    state_names = profiles.TRANSIENT_FIELD_NAMES
+    phi_index, surface, interior = (state_names.index(name) for name in ("phi", "w_surf", "w_int"))
+    initial = domain.moisture.granular_water_content(regular_fields[0, surface], regular_fields[0, interior], f_surf)
+    phi_max, above_one, ratio_max = -np.inf, 0, -np.inf
+    # One state at a time, so no stacked copy of the trajectory is made.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for state in regular_fields if exact_stop_fields is None else chain(regular_fields, (exact_stop_fields,)):
+            phi_max = max(phi_max, float(np.max(state[phi_index])))
+            above_one = max(above_one, int(np.count_nonzero(state[phi_index] > 1.0)))
+            water = domain.moisture.granular_water_content(state[surface], state[interior], f_surf)
+            ratio_max = max(ratio_max, float(np.max(water / initial)))
+    return {
+        "water_balance_gap_percent": 100.0 * abs(balance["closure_kg"]) / lost if lost > 0.0 else None,
+        "energy_closure_percent": 100.0 * residual / sink if sink != 0.0 else None,
+        "phi_max": phi_max,
+        "phi_above_one_cells_max": float(above_one),
+        "moisture_ratio_max": ratio_max,
+        "stop_offset_hours": stop_time - crossing if reached and crossing is not None else None,
+    }
+
+
+def _qa_record(values: Mapping[str, float | None], units: Mapping[str, str]) -> dict[str, Any]:
+    """Return the one persisted QA mapping; a value that is not finite (a zero denominator) is recorded as ``None``."""
+    return {
+        "values": {name: (value if (value := values[name]) is not None and np.isfinite(value) else None) for name in units},
+        "units": dict(units),
+    }
+
+
+def validate_case_qa(record: Any, *, profile: str) -> dict[str, Any]:
+    """
+    Admit one persisted per-case QA record read back from status.json or case.h5.
+
+    The record must hold exactly the profile's QA fields with their units, each value a finite float or null.
+
+    Raises
+    ------
+    ValueError
+        If the record is not a mapping holding exactly the profile's fields and units.
+
+    """
+    units = _TRANSIENT_QA_UNITS if profile == profiles.TRANSIENT_DRYING_PROFILE else _INLET_QA_UNITS
+    values = record.get("values") if isinstance(record, dict) else None
+    if (
+        not isinstance(record, dict)
+        or not isinstance(values, dict)
+        or set(record) != {"values", "units"}
+        or record["units"] != units
+        or set(values) != set(units)
+        or any(value is not None and not (isinstance(value, float) and np.isfinite(value)) for value in values.values())
+    ):
+        msg = f"A {profile} per-case QA record must hold exactly the profile's QA fields with their units, each finite or null."
+        raise ValueError(msg)
+    return record
+
+
+def admit_status_case_qa(status: Mapping[str, Any], *, profile: str) -> dict[str, Any] | None:
+    """Admit a status's QA record; only a steady status may lack the key (published before the QA fields), a present null fails."""
+    if "case_qa" not in status and profile != profiles.TRANSIENT_DRYING_PROFILE:
+        return None
+    return validate_case_qa(status.get("case_qa"), profile=profile)
 
 
 def _derived_final_status_values(
@@ -911,8 +1172,8 @@ def _admit_transient_output_horizon(
         if not np.isclose(
             float(raw_observed[name]),
             raw_expected[name],
-            rtol=0.0 if name == "t_final" else 1.0e-6,
-            atol=tolerance if name == "t_final" else 1.0e-9,
+            rtol=0.0 if name == "t_final" else FINAL_STATUS_CONSISTENCY_RTOL,
+            atol=tolerance if name == "t_final" else FINAL_STATUS_CONSISTENCY_ATOL,
         )
     ]
     if inconsistent:
@@ -981,23 +1242,15 @@ def _transient_output_diagnostics(
     evaporation = global_values[:, profiles.GLOBAL_FIELD_NAMES.index("m_dot_evap")]
     vapor_in = global_values[:, profiles.GLOBAL_FIELD_NAMES.index("m_dot_v_in")]
     vapor_out = global_values[:, profiles.GLOBAL_FIELD_NAMES.index("m_dot_v_out")]
-    records.extend(
-        _global_range_diagnostics(
-            f_wet,
-            evaporation,
-            vapor_in,
-            vapor_out,
-        )
-    )
+    records.extend(_global_range_diagnostics(f_wet, vapor_in, vapor_out))
+    records.extend(_water_balance_diagnostics(global_values))
 
     consistency_metrics: dict[str, float] = {}
-    comparisons = {
-        "f_wet_dm_final": float(f_wet[-1]),
-        "X_wb_bulk_final": float(global_values[-1, profiles.GLOBAL_FIELD_NAMES.index("X_wb_bulk")]),
-    }
+    # No f_wet_dm_final comparison: _status refuses every case whose value is off the series' last one at these tolerances.
+    comparisons = {"X_wb_bulk_final": float(global_values[-1, profiles.GLOBAL_FIELD_NAMES.index("X_wb_bulk")])}
     for name, expected in comparisons.items():
         observed = float(final[name])
-        if not np.isclose(observed, expected, rtol=1.0e-6, atol=1.0e-9):
+        if not np.isclose(observed, expected, rtol=FINAL_STATUS_CONSISTENCY_RTOL, atol=FINAL_STATUS_CONSISTENCY_ATOL):
             consistency_metrics[f"{name}_observed"] = observed
             consistency_metrics[f"{name}_derived"] = expected
 
@@ -1033,7 +1286,7 @@ def _transient_output_diagnostics(
     )
     final_x_wb = domain.moisture.wet_basis_moisture(final_water, rho_bu_dry)
     derived_maximum = float(np.max(final_x_wb))
-    if not np.isclose(float(final["X_wb_max_final"]), derived_maximum, rtol=1.0e-6, atol=1.0e-9):
+    if not np.isclose(float(final["X_wb_max_final"]), derived_maximum, rtol=FINAL_STATUS_CONSISTENCY_RTOL, atol=FINAL_STATUS_CONSISTENCY_ATOL):
         consistency_metrics["X_wb_max_final_observed"] = float(final["X_wb_max_final"])
         consistency_metrics["X_wb_max_final_derived"] = derived_maximum
     final_temperature = final_state[state_names.index("T")]
@@ -1046,7 +1299,7 @@ def _transient_output_diagnostics(
     }
     for name, expected in extrema.items():
         observed = float(final[name])
-        if not np.isclose(observed, expected, rtol=1.0e-6, atol=1.0e-9):
+        if not np.isclose(observed, expected, rtol=FINAL_STATUS_CONSISTENCY_RTOL, atol=FINAL_STATUS_CONSISTENCY_ATOL):
             consistency_metrics[f"{name}_observed"] = observed
             consistency_metrics[f"{name}_derived"] = expected
     if consistency_metrics:
@@ -1057,19 +1310,20 @@ def _transient_output_diagnostics(
                 stage="diagnostics",
                 message="Finite Final Status values differ from independently reconstructed exported-state values.",
                 metrics=consistency_metrics,
-                thresholds={"rtol": 1.0e-6, "atol": 1.0e-9},
+                thresholds={"rtol": FINAL_STATUS_CONSISTENCY_RTOL, "atol": FINAL_STATUS_CONSISTENCY_ATOL},
                 source_artifacts=diagnostic_sources,
             )
         )
-    if np.any(_outside_unit_interval(final_phi)):
+    # A relative humidity above one is the QA field phi_max (decision 247 D12 (a)), never a flag; a negative one stays one.
+    if np.any(final_phi < -_UNIT_INTERVAL_ROUNDOFF_ATOL):
         records.append(
             validation_policy.diagnostic_record(
                 "relative_humidity_excursion",
                 severity="warning",
                 stage="diagnostics",
-                message="Solved relative humidity contains finite values outside the preferred [0, 1] range.",
-                metrics={"minimum": float(np.min(final_phi)), "maximum": float(np.max(final_phi))},
-                thresholds={"minimum": 0.0, "maximum": 1.0},
+                message="Solved relative humidity contains finite negative values.",
+                metrics={"minimum": float(np.min(final_phi))},
+                thresholds={"minimum": 0.0},
                 source_artifacts=("source_export:transient_states.csv",),
             )
         )
@@ -1236,25 +1490,51 @@ def _status(
     global_values: np.ndarray | None,
     runtime_seconds: float,
     diagnostics: Sequence[validation_policy.DiagnosticRecord],
+    case_qa: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Derive status while retaining observed QA without a pass tolerance."""
+    """
+    Derive status, reached at the first f_wet_dm crossing of the stored series, and keep observed QA without a pass tolerance.
+
+    Only a reached case at or below the limit at its end may end before the horizon tick (transient_early_end otherwise);
+    a final-status f_wet_dm_final outside [0, 1 + FRACTION_ROUNDOFF] (finite: the export reader refused non-finite ones) fails first, at any end
+    (transient_final_status_out_of_range), and a case whose final status and stored series end on different sides of
+    the limit, or differ beyond the Final-Status consistency tolerance, fails at any end (transient_target_disagreement).
+    The stop is the stored axis end.
+    """
     if transient_time is None or final_status is None or global_values is None:
-        t_final = None
+        t_stop = None
         wet_final = None
         target_reached = None
         hit_t_max = None
         regular_states = 0
         last_regular = None
         mass_balance = None
+        water_balance = None
     else:
         values = dict(zip(profiles.FINAL_STATUS_FIELDS, final_status[0], strict=True))
-        t_final = float(values["t_final"])
         wet_final = float(values["f_wet_dm_final"])
+        # Checked first, so a value the Dataset completion or timing admission would refuse is named as out of range.
+        if not 0.0 <= wet_final <= 1.0 + FRACTION_ROUNDOFF:
+            raise TransientFinalStatusOutOfRangeError(final=wet_final)
         limit = float(config.scientific_values["scientific_fixed_values"]["f_wet_dm_max"])
-        target_reached = wet_final <= limit
-        hit_t_max = t_final >= float(config.scientific_values["time"]["stop"])
+        # Decision 250 (9) a: reached is the first crossing on the series the Dataset reads (every regular state, then the
+        # exact stop), also when the case is wet again later; only a reached case at or below the limit may end early.
+        series_wet = global_values[:, profiles.GLOBAL_FIELD_NAMES.index("f_wet_dm")]
+        target_reached = domain.time_axis.stored_series_crossing(transient_time, exact_stop_time, series_wet, limit)[1]
+        # f_wet_dm_final stays COMSOL's (the Dataset compares it exactly), so it must lie on the stored series' side of the
+        # limit and match its last value within the Dataset completion admission's tolerance, or the case fails here.
+        series_last = float(series_wet[-1])
+        matches = np.isclose(wet_final, series_last, rtol=FINAL_STATUS_CONSISTENCY_RTOL, atol=FINAL_STATUS_CONSISTENCY_ATOL)
+        if (series_last <= limit) != (wet_final <= limit) or not matches:
+            raise TransientTargetDisagreementError(series_last=series_last, final=wet_final, limit=limit)
         regular_states = int(transient_time.size)
         last_regular = float(transient_time[-1])
+        # The stored axis end, not COMSOL's t_final (equal to it within the time tolerance, kept in case.h5): the first
+        # crossing never lies after it, so the Dataset's stop offset is never negative.
+        t_stop = last_regular if exact_stop_time is None else exact_stop_time
+        time_contract = config.scientific_values["time"]
+        stopped_at_target = target_reached and wet_final <= limit
+        hit_t_max = require_transient_end_at_horizon(last_regular, exact_stop_time, target_reached=stopped_at_target, time_contract=time_contract)
         residual = global_values[:, profiles.GLOBAL_FIELD_NAMES.index("mt_mass_balance")]
         maximum_position = int(np.argmax(np.abs(residual)))
         mass_balance = {
@@ -1264,12 +1544,13 @@ def _status(
             "unit": "kg/s",
             "acceptance_tolerance": None,
         }
+        water_balance = {**_water_balance(global_values), "unit": "kg", "acceptance_tolerance": None}
     return {
         "schema_kind": "simulation_case_status",
         "solver_success": True,
         "target_reached": target_reached,
         "hit_t_max": hit_t_max,
-        "t_stop_exact": t_final,
+        "t_stop_exact": t_stop,
         "t_last_regular": last_regular,
         "has_exact_stop_state": exact_stop_time is not None,
         "exact_stop_state_time": exact_stop_time,
@@ -1290,6 +1571,8 @@ def _status(
             "runtime_s": "s",
         },
         "mass_balance_qa": mass_balance,
+        "water_balance_qa": water_balance,
+        "case_qa": dict(case_qa),
         "contains_nan_or_inf": False,
         "field_shape_valid": True,
         "schedule_valid": None if transient_time is None else True,
@@ -1379,8 +1662,9 @@ def _write_hdf5(
     global_values: np.ndarray | None,
     final_status: np.ndarray | None,
     source_hashes: Mapping[str, Any],
+    case_qa: Mapping[str, Any],
 ) -> None:
-    """Write one complete case payload to a private temporary path."""
+    """Write one complete case payload to a private temporary path; the transient states arrive float32-validated."""
     storage = config.scientific_values["storage"]
     static_float32 = validate_float32_conversion(
         static_fields,
@@ -1388,22 +1672,6 @@ def _write_hdf5(
         atol=float(storage["float32_atol"]),
         label="static fields",
     )
-    transient_float32 = None
-    if transient_fields is not None:
-        transient_float32 = validate_float32_conversion(
-            transient_fields,
-            rtol=float(storage["float32_rtol"]),
-            atol=float(storage["float32_atol"]),
-            label="regular transient fields",
-        )
-    exact_stop_float32 = None
-    if exact_stop_fields is not None:
-        exact_stop_float32 = validate_float32_conversion(
-            exact_stop_fields,
-            rtol=float(storage["float32_rtol"]),
-            atol=float(storage["float32_atol"]),
-            label="exact-stop transient fields",
-        )
     compression = {
         "compression": storage["compression"],
         "compression_opts": int(storage["compression_level"]),
@@ -1503,7 +1771,7 @@ def _write_hdf5(
                 raise ValueError(message)
             scalar_dataset.attrs["ownership"] = _json_attribute(list(scalar_handoff.ownership))
         if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-            if transient_time is None or transient_float32 is None or schedule_values is None or global_values is None or final_status is None:
+            if transient_time is None or transient_fields is None or schedule_values is None or global_values is None or final_status is None:
                 msg = "Transient HDF5 publication requires every regular, schedule, global, and final-status value."
                 raise ValueError(msg)
             time_dataset = handle.create_dataset("time", data=np.asarray(transient_time, dtype=np.float64))
@@ -1514,7 +1782,7 @@ def _write_hdf5(
             transient = handle.create_group("transient")
             transient_dataset = transient.create_dataset(
                 "fields",
-                data=transient_float32,
+                data=transient_fields,
                 chunks=(
                     min(int(storage["chunk_time"]), transient_time.size),
                     1,
@@ -1525,13 +1793,13 @@ def _write_hdf5(
             )
             transient_dataset.attrs["field_names"] = _json_attribute(list(profiles.TRANSIENT_FIELD_NAMES))
             transient_dataset.attrs["units"] = _json_attribute(list(profiles.TRANSIENT_FIELD_UNITS))
-            if exact_stop_time is not None and exact_stop_float32 is not None:
+            if exact_stop_time is not None and exact_stop_fields is not None:
                 exact_stop = handle.create_group("exact_stop")
                 exact_time_dataset = exact_stop.create_dataset("time", data=np.asarray([exact_stop_time], dtype=np.float64))
                 exact_time_dataset.attrs["unit"] = "h"
                 exact_fields_dataset = exact_stop.create_dataset(
                     "fields",
-                    data=exact_stop_float32,
+                    data=exact_stop_fields,
                     chunks=(1, min(int(storage["chunk_y"]), y_axis.size), min(int(storage["chunk_x"]), x_axis.size)),
                     **compression,
                 )
@@ -1560,6 +1828,7 @@ def _write_hdf5(
             final_dataset = final_group.create_dataset("values", data=np.asarray(final_status[0], dtype=np.float64))
             final_dataset.attrs["field_names"] = _json_attribute(list(profiles.FINAL_STATUS_FIELDS))
             final_dataset.attrs["units"] = _json_attribute(list(profiles.FINAL_STATUS_UNITS))
+            _write_json_dataset(handle.create_group("qa"), "case_qa_json", case_qa)
         handle.flush()
 
 
@@ -1709,7 +1978,7 @@ def _dataset_contract(dataset: h5py.Dataset, *, names: tuple[str, ...], units: t
     observed_names = json.loads(_hdf5_text_attribute(dataset.attrs.get("field_names", ""), label=f"{label}.field_names"))
     observed_units = json.loads(_hdf5_text_attribute(dataset.attrs.get("units", ""), label=f"{label}.units"))
     if observed_names != list(names) or observed_units != list(units):
-        msg = f"Canonical {label} field-name or unit metadata is invalid."
+        msg = f"Canonical {label} has fields {observed_names} with units {observed_units}, expected {list(names)} with {list(units)}."
         raise ValueError(msg)
 
 
@@ -1719,7 +1988,7 @@ def _validate_hdf5_members(handle: h5py.File, profile: str) -> None:
     if profile == profiles.STEADY_FLOW_PROFILE:
         expected.add("stationary_fixed")
     if profile == profiles.TRANSIENT_DRYING_PROFILE:
-        expected |= {"scalar", "time", "transient", "schedule", "global", "final_status"}
+        expected |= {"scalar", "time", "transient", "schedule", "global", "final_status", "qa"}
         if "exact_stop" in handle:
             expected.add("exact_stop")
     if set(handle) != expected:
@@ -2105,11 +2374,46 @@ def _validate_hdf5_regular_trajectory(
     return time_values
 
 
+def _validate_temporal_provenance(value: Any) -> None:
+    """
+    Admit the output and knot clock provenance only as the resolved records the Generation loader writes.
+
+    The provenance contract must rebuild every record unchanged from its own embedded source records, which refuses missing
+    or unknown fields, an unadmitted evidence class, and missing, unknown, or unreferenced source records.
+    """
+    message = "Canonical separate output and schedule horizons require complete temporal provenance"
+    time_fields = {"start", "stop", "interval", "internal_steps", "irregular_stop_state"}
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != {"output_time", "schedule_time"}
+        or any(
+            not isinstance(records, Mapping) or set(records) != time_fields or not all(isinstance(record, Mapping) for record in records.values())
+            for records in value.values()
+        )
+    ):
+        msg = f"{message}."
+        raise ValueError(msg)
+    for clock, records in value.items():
+        for name, record in records.items():
+            label = f"temporal_provenance.{clock}.{name}"
+            embedded = record.get("sources")
+            compact = {key: item for key, item in record.items() if key != "sources"}
+            try:
+                sources = provenance_contract.validate_source_registry({"schema_kind": "generation_sources", "sources": embedded}) if embedded else {}
+                rebuilt = provenance_contract.resolve_provenance(compact, sources=sources, label=label)
+            except (TypeError, ValueError) as error:
+                msg = f"{message}: {label} is not a resolved provenance record."
+                raise ValueError(msg) from error
+            if rebuilt != record:
+                msg = f"{message}: {label} must embed exactly its referenced source records."
+                raise ValueError(msg)
+
+
 def _validate_hdf5_schedule(
     handle: h5py.File,
     scientific: Mapping[str, Any],
 ) -> None:
-    """Validate the exact COMSOL boundary table without changing regular output time."""
+    """Validate the exact COMSOL boundary table and its clock evidence without changing regular output time."""
     _require_group_members(handle, "schedule", {"values"})
     schedule = _hdf5_dataset(handle, "schedule/values")
     values = np.asarray(schedule, dtype=np.float64)
@@ -2166,49 +2470,32 @@ def _validate_hdf5_schedule(
     ):
         msg = "COMSOL boundary schedule provenance is invalid."
         raise ValueError(msg)
-    enabled = handoff_ramp.get("enabled")
-    duration_h = handoff_ramp.get("duration_h")
-    scientific_ramp = {"enabled": enabled}
-    if enabled is True:
-        scientific_ramp["duration_h"] = duration_h
-        scientific_ramp["initial_equilibrium_rh_dry_margin"] = handoff_ramp.get("initial_equilibrium_rh_dry_margin")
-        scientific_ramp["max_relative_humidity"] = handoff_ramp.get("startup_relative_humidity_max")
-    if scientific.get("boundary_schedule") != {"startup_ramp": scientific_ramp}:
+    # Every handoff, a disabled one too, persists the complete ramp policy; it is required evidence, read like input admission.
+    try:
+        ramp_policy = {"enabled": handoff_ramp["enabled"], "duration_h": handoff_ramp["duration_h"]}
+    except KeyError as error:
+        msg = f"COMSOL boundary handoff startup-ramp evidence is malformed: it lacks {error}."
+        raise ValueError(msg) from error
+    enabled, duration_h = ramp_policy["enabled"], ramp_policy["duration_h"]
+    # The scientific identity of a disabled ramp names only `enabled`.
+    if scientific.get("boundary_schedule") != {"startup_ramp": ramp_policy if enabled is True else {"enabled": enabled}}:
         msg = "COMSOL boundary handoff disagrees with active scientific startup identity."
         raise ValueError(msg)
-    if "schedule_time" in scientific:
-        temporal_provenance = json.loads(_hdf5_text_attribute(schedule.attrs.get("temporal_provenance", ""), label="schedule.temporal_provenance"))
-        time_fields = {"start", "stop", "interval", "internal_steps", "irregular_stop_state"}
-        if (
-            not isinstance(temporal_provenance, Mapping)
-            or set(temporal_provenance) != {"output_time", "schedule_time"}
-            or any(
-                not isinstance(records, Mapping)
-                or set(records) != time_fields
-                or any(not isinstance(record, Mapping) or not record.get("evidence") for record in records.values())
-                for records in temporal_provenance.values()
-            )
-        ):
-            msg = "Canonical separate output and schedule horizons require complete temporal provenance."
-            raise ValueError(msg)
-        schedule_time = scientific["schedule_time"]
-        output_time = scientific["time"]
-        if (
-            schedule_time["start"] != output_time["start"]
-            or schedule_time["interval"] != output_time["interval"]
-            or schedule_time["stop"] < output_time["stop"]
-        ):
-            msg = "Canonical schedule horizon must contain the configured output horizon on the same grid."
-            raise ValueError(msg)
-        expected_grid = {
-            "start_h": schedule_time["start"],
-            "stop_h": schedule_time["stop"],
-            "interval_h": schedule_time["interval"],
-            "node_count": len(schedule_time["regular_times"]),
-        }
-        if boundary_handoff.get("canonical_regular_grid") != expected_grid:
-            msg = "Canonical boundary handoff disagrees with the configured schedule_time grid."
-            raise ValueError(msg)
+    output_time = scientific["time"]
+    separate_clocks = "schedule_time" in scientific
+    knot_times = np.asarray((scientific["schedule_time"] if separate_clocks else output_time)["regular_times"], dtype=np.float64)
+    expected_policy = schedule_service.SEPARATE_OUTPUT_TIME_POLICY if separate_clocks else schedule_service.COINCIDENT_OUTPUT_TIME_POLICY
+    if (
+        boundary_handoff.get("regular_output_time_policy") != expected_policy
+        or ("regular_output_grid" in boundary_handoff) != separate_clocks
+        or ("temporal_provenance" in schedule.attrs) != separate_clocks
+    ):
+        msg = "Canonical boundary handoff policy or schedule attributes disagree with the scientific output and schedule clocks."
+        raise ValueError(msg)
+    if separate_clocks:
+        _validate_temporal_provenance(
+            json.loads(_hdf5_text_attribute(schedule.attrs.get("temporal_provenance", ""), label="schedule.temporal_provenance"))
+        )
         expected_output_grid = {
             "start_h": output_time["start"],
             "stop_h": output_time["regular_times"][-1],
@@ -2218,19 +2505,44 @@ def _validate_hdf5_schedule(
         if boundary_handoff.get("regular_output_grid") != expected_output_grid:
             msg = "Canonical boundary handoff disagrees with the actual regular output grid."
             raise ValueError(msg)
-        expected_times = np.asarray(schedule_time["regular_times"], dtype=np.float64)
-        requested_times = schedule_service.regular_output_times(boundary_handoff, expected_times)
-        if not np.array_equal(requested_times, np.asarray(output_time["regular_times"], dtype=np.float64)):
-            msg = "Canonical boundary handoff does not retain the actual requested regular output times."
+    expected_grid = {
+        "start_h": float(knot_times[0]),
+        "stop_h": float(knot_times[-1]),
+        "interval_h": float(knot_times[1] - knot_times[0]),
+        "node_count": int(knot_times.size),
+    }
+    if boundary_handoff.get("canonical_regular_grid") != expected_grid:
+        msg = "Canonical boundary handoff disagrees with the configured schedule knot grid."
+        raise ValueError(msg)
+    # Output and knot clocks are independent: the output grid must lie inside the knot support, and the
+    # table holds the knots and the ramp nodes, not a row at every output time.
+    requested_times = schedule_service.regular_output_times(boundary_handoff, knot_times)
+    if not np.array_equal(requested_times, np.asarray(output_time["regular_times"], dtype=np.float64)):
+        msg = "Canonical boundary handoff does not declare the actual regular output times inside the schedule knot support."
+        raise ValueError(msg)
+    ramp_duration: float | None = None
+    if enabled is True:
+        if isinstance(duration_h, bool) or not isinstance(duration_h, (int, float)) or not np.isfinite(float(duration_h)):
+            msg = "Canonical schedule startup support must have a finite duration."
             raise ValueError(msg)
-        if enabled is True:
-            if isinstance(duration_h, bool) or not isinstance(duration_h, (int, float)) or not np.isfinite(float(duration_h)):
-                msg = "Canonical schedule startup support must have a finite duration."
-                raise ValueError(msg)
-            expected_times = np.sort(np.append(expected_times, float(duration_h)))
-        if not np.array_equal(values[:, 0], expected_times):
-            msg = "Canonical boundary table does not contain the complete configured schedule_time grid and startup support."
-            raise ValueError(msg)
+        ramp_duration = float(duration_h)
+    # One owner rebuilds the canonical knots behind the table and checks node times, replaced knots, and the rejoin.
+    schedule_service.canonical_knot_rows(values, boundary_handoff, knot_times=knot_times, ramp_duration_h=ramp_duration)
+    # The stored table passes the same physical boundary and derived-RH rule as input admission, from the case's own evidence.
+    schedule_service.validate_comsol_boundary_schedule(
+        values,
+        regular_times=knot_times,
+        startup_ramp=ramp_policy,
+        initial_temperature=float(sampled_values["T_init"]),
+        source_air_temperature=float(sampled_values["T_amb"]),
+        pressure=p_ref,
+        metadata=metadata,
+    )
+    # The published static fields are float32, so the startup is not re-derived here: raw input admission binds it to
+    # the float64 initial moisture field (schedule_service.validate_startup_binding). The grid still fixes the row size.
+    if enabled is True and handoff_ramp["inlet_row_cell_count"] != int(scientific["grid"]["nx"]):
+        msg = "COMSOL startup evidence must record one inlet-row cell per grid column."
+        raise ValueError(msg)
 
 
 def _complete_hdf5_time(
@@ -2265,7 +2577,7 @@ def _complete_hdf5_time(
     if (
         exact_time.dtype != np.float64
         or values.shape != (1,)
-        or values[0] <= regular_time[-1] + tolerance
+        or not _follows_last_regular_state(float(values[0]), float(regular_time[-1]), time_contract)
         or values[0] > float(time_contract["stop"]) + tolerance
         or not separated_from_regular
         or exact_fields.dtype != np.float32
@@ -2291,8 +2603,8 @@ def _validate_hdf5_diagnostics(
     handle: h5py.File,
     complete_time: np.ndarray,
     scientific: Mapping[str, Any],
-) -> None:
-    """Validate complete global diagnostics and actual Final Status."""
+) -> dict[str, Any] | None:
+    """Validate complete global diagnostics and actual Final Status, and return the admitted per-case QA record."""
     _require_group_members(handle, "global", {"values"})
     _require_group_members(handle, "final_status", {"values"})
     global_values = _hdf5_dataset(handle, "global/values")
@@ -2301,6 +2613,13 @@ def _validate_hdf5_diagnostics(
     final_array = np.asarray(final_status, dtype=np.float64)
     storage = scientific["storage"]
     tolerance = time_classification_tolerance(scientific["time"])
+    # The layout first, so a case without the current global fields is refused by name rather than by shape.
+    _dataset_contract(
+        global_values,
+        names=profiles.GLOBAL_FIELD_NAMES,
+        units=profiles.GLOBAL_FIELD_UNITS,
+        label="global",
+    )
     if (
         global_values.dtype != np.float64
         or global_array.shape != (complete_time.size, len(profiles.GLOBAL_FIELD_NAMES))
@@ -2310,12 +2629,6 @@ def _validate_hdf5_diagnostics(
     ):
         msg = "Canonical complete global diagnostic values or time semantics are invalid."
         raise ValueError(msg)
-    _dataset_contract(
-        global_values,
-        names=profiles.GLOBAL_FIELD_NAMES,
-        units=profiles.GLOBAL_FIELD_UNITS,
-        label="global",
-    )
     if (
         final_status.dtype != np.float64
         or final_array.shape != (len(profiles.FINAL_STATUS_FIELDS),)
@@ -2330,17 +2643,19 @@ def _validate_hdf5_diagnostics(
         units=profiles.FINAL_STATUS_UNITS,
         label="final_status",
     )
+    _require_group_members(handle, "qa", {"case_qa_json"})
+    return validate_case_qa(_hdf5_json_dataset(handle, "qa/case_qa_json"), profile=profiles.TRANSIENT_DRYING_PROFILE)
 
 
 def _validate_hdf5_transient(
     handle: h5py.File,
     scientific: Mapping[str, Any],
-) -> None:
-    """Validate all transient-only members."""
+) -> dict[str, Any] | None:
+    """Validate all transient-only members and return the admitted per-case QA record."""
     regular_time = _validate_hdf5_regular_trajectory(handle, scientific)
     _validate_hdf5_schedule(handle, scientific)
     complete_time = _complete_hdf5_time(handle, regular_time, scientific)
-    _validate_hdf5_diagnostics(handle, complete_time, scientific)
+    return _validate_hdf5_diagnostics(handle, complete_time, scientific)
 
 
 def validate_case_hdf5(
@@ -2349,7 +2664,7 @@ def validate_case_hdf5(
     expected_profile: str | None = None,
     include_reuse_evidence: bool = False,
 ) -> dict[str, Any]:
-    """Validate exact layout, provenance, units, shapes, and identities."""
+    """Validate exact layout, provenance, units, shapes, and identities; the result carries the transient per-case QA record."""
     if not isinstance(include_reuse_evidence, bool):
         message = "include_reuse_evidence must be boolean."
         raise TypeError(message)
@@ -2382,8 +2697,7 @@ def validate_case_hdf5(
             scalar_handoff,
             scientific,
         )
-        if profile == profiles.TRANSIENT_DRYING_PROFILE:
-            _validate_hdf5_transient(handle, scientific)
+        case_qa = _validate_hdf5_transient(handle, scientific) if profile == profiles.TRANSIENT_DRYING_PROFILE else None
         identities = {
             name: _hdf5_text_attribute(handle.attrs[name], label=name)
             for name in ("case_input_id", "simulation_case_id", "scientific_config_digest", "template_sha256")
@@ -2423,6 +2737,7 @@ def validate_case_hdf5(
             "available_learning_views": tuple(available_views),
             "airflow_source": airflow_source,
             "retention_policy": retention_policy,
+            "case_qa": case_qa,
             **identities,
         }
         if include_reuse_evidence:
@@ -2518,6 +2833,7 @@ def convert_exports_to_hdf5(
     raw_global_shape: tuple[int, int] | None = None
     raw_final_status_shape: tuple[int, int] | None = None
     diagnostics: list[validation_policy.DiagnosticRecord] = _solver_diagnostics(solver_metrics)
+    transient_qa: dict[str, float | None] | None = None
     if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
         transient_time, transient_fields, exact_stop_time, exact_stop_fields, post_horizon_time, post_horizon_fields = _transient_fields(
             config,
@@ -2568,6 +2884,36 @@ def convert_exports_to_hdf5(
                 f_surf=f_surf,
             )
         )
+        # One float32 conversion: case.h5 stores these arrays, and the field QA reads exactly them (1 + 1e-8 is stored as 1).
+        storage = config.scientific_values["storage"]
+        rtol, atol = float(storage["float32_rtol"]), float(storage["float32_atol"])
+        transient_fields = validate_float32_conversion(transient_fields, rtol=rtol, atol=atol, label="regular transient fields")
+        if exact_stop_fields is not None:
+            exact_stop_fields = validate_float32_conversion(exact_stop_fields, rtol=rtol, atol=atol, label="exact-stop transient fields")
+        # After the structural checks above, so the QA reads a global series aligned with every stored state.
+        transient_qa = _transient_qa(
+            config,
+            _combined_state_time(transient_time, exact_stop_time, exact_stop_fields),
+            transient_fields,
+            exact_stop_fields,
+            global_values,
+            stop_time=float(transient_time[-1]) if exact_stop_time is None else exact_stop_time,
+            f_surf=f_surf,
+        )
+    inlet_qa = _inlet_qa(case_payload, x_axis, static_fields, config.profile.id)
+    case_qa = _qa_record(inlet_qa, _INLET_QA_UNITS) if transient_qa is None else _qa_record({**inlet_qa, **transient_qa}, _TRANSIENT_QA_UNITS)
+    # Derived before case.h5 is written: a stopped computation is not a right-censored case, so _status refuses it here.
+    status = _status(
+        config,
+        transient_time=transient_time,
+        exact_stop_time=exact_stop_time,
+        post_horizon_time=post_horizon_time,
+        final_status=final_status,
+        global_values=global_values,
+        runtime_seconds=runtime_seconds,
+        diagnostics=diagnostics,
+        case_qa=case_qa,
+    )
     role_shapes = {
         profiles.STEADY_FLOW_EXPORT_ROLE: (
             int(x_axis.size * y_axis.size),
@@ -2623,22 +2969,13 @@ def convert_exports_to_hdf5(
             global_values=global_values,
             final_status=final_status,
             source_hashes=source_hashes,
+            case_qa=case_qa,
         )
         validate_case_hdf5(temporary, expected_profile=config.profile.id)
         temporary.replace(destination)
         validate_case_hdf5(destination, expected_profile=config.profile.id)
     finally:
         temporary.unlink(missing_ok=True)
-    status = _status(
-        config,
-        transient_time=transient_time,
-        exact_stop_time=exact_stop_time,
-        post_horizon_time=post_horizon_time,
-        final_status=final_status,
-        global_values=global_values,
-        runtime_seconds=runtime_seconds,
-        diagnostics=diagnostics,
-    )
     status_path = common.serialization.atomic_write_json(runtime_directory / "status.json", status)
     return CanonicalCase(
         path=destination,

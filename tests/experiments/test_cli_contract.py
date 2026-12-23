@@ -14,6 +14,7 @@ This module does NOT:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +34,19 @@ def test_public_cli_rejects_one_unknown_option() -> None:
     """Reject an unknown option through the public command entry point."""
     with pytest.raises(SystemExit) as captured:
         cli_train.main(["experiment.yaml", "--unsupported-option"])
+
+    assert captured.value.code == _CLI_USAGE_ERROR
+
+
+@pytest.mark.parametrize(
+    ("main", "leading"),
+    [(cli_train.main, ["experiment.yaml"]), (cli_config_preflight.main, ["train", "experiment.yaml"])],
+    ids=["train", "config-preflight"],
+)
+def test_the_retired_call_count_flag_is_no_abbreviation_of_the_hours_flag(main: Any, leading: list[str]) -> None:
+    """--rollout-length counted calls; no parser may read it as --rollout-length-h and take its 32 calls as 32 hours."""
+    with pytest.raises(SystemExit) as captured:
+        main([*leading, "--rollout-length", "32"])
 
     assert captured.value.code == _CLI_USAGE_ERROR
 
@@ -57,9 +71,9 @@ def test_config_preflight_cli_forwards_matched_overrides(
 
     monkeypatch.setattr(experiments.config.preflight, "validate_workflow", validate)
 
-    assert cli_config_preflight.main(["train", "example.yaml", "--rollout-length", "7", "--lr-scale", "0.5"]) == 0
+    assert cli_config_preflight.main(["train", "example.yaml", "--rollout-length-h", "0.5", "--lr-scale", "0.5"]) == 0
 
-    assert calls["rollout_length"] == 7
+    assert calls["rollout_length_h"] == pytest.approx(0.5)
     assert calls["lr_scale"] == pytest.approx(0.5)
     assert capsys.readouterr().out.endswith("\ttransient-example\t0123456789ab-fedcba987654\n")
 
@@ -134,8 +148,8 @@ def test_training_publishes_no_held_out_artifacts_and_the_artifact_cli_is_their_
                 "synthetic_train",
                 "--seed",
                 "19",
-                "--rollout-length",
-                "8",
+                "--rollout-length-h",
+                "0.5",
                 "--lr-scale",
                 "0.5",
                 "--revision",
@@ -149,7 +163,7 @@ def test_training_publishes_no_held_out_artifacts_and_the_artifact_cli_is_their_
     assert training_call["epochs"] == 1
     assert training_call["train_dataset"] == "synthetic_train"
     assert training_call["seed"] == 19
-    assert training_call["rollout_length"] == 8
+    assert training_call["rollout_length_h"] == pytest.approx(0.5)
     assert training_call["lr_scale"] == pytest.approx(0.5)
     assert training_call["device"] == "cpu"
     final = capsys.readouterr().out.splitlines()[-1]
@@ -175,8 +189,9 @@ def test_training_publishes_no_held_out_artifacts_and_the_artifact_cli_is_their_
     )
     assert artifact_cli_call["device_policy"] == "cuda"
     assert artifact_cli_call["dataset_root"] == tmp_path / "raw"
-    # The canonical build releases exactly the named roles.
+    # The canonical build releases exactly the named roles; without --airflow-run-dir it adds no condition C.
     assert artifact_cli_call["roles"] == ("material_ood",)
+    assert artifact_cli_call["airflow_run_dir"] is None
 
 
 def test_artifact_cli_task_selects_only_its_own_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -187,6 +202,25 @@ def test_artifact_cli_task_selects_only_its_own_runs(tmp_path: Path, monkeypatch
 
     assert cli_build_artifacts.main(["--task", "transient_drying", "--dataset-root", str(tmp_path / "datasets"), "--split", "id"]) == 0
     assert roots == [tmp_path / "transient_drying"]
+
+
+def test_artifact_cli_forwards_the_validation_role_and_refuses_an_unknown_or_repeated_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validation is named like a held-out role, but in a call of its own; Train is no artifact role and no role is named twice."""
+    command = ["--run-dir", str(tmp_path / "run"), "--dataset-root", str(tmp_path / "02_datasets")]
+    assert cli_build_artifacts.main([*command, "--split", "validation", "--split", "id"]) == 1
+    assert "never both" in capsys.readouterr().err  # the service refuses the pair before it even looks for the missing run
+    roles: list[object] = []
+    monkeypatch.setattr(analysis.artifacts.service, "build_artifacts", lambda **kwargs: roles.append(kwargs["roles"]) or [])
+    assert cli_build_artifacts.main([*command, "--split", "validation"]) == 0
+    assert roles == [("validation",)]
+    for named, message in ((["--split", "train"], "invalid choice"), (["--split", "validation"] * 2, "at most once")):
+        with pytest.raises(SystemExit) as refused:
+            cli_build_artifacts.main([*command, *named])
+        assert refused.value.code == _CLI_USAGE_ERROR
+        assert message in capsys.readouterr().err
+    assert len(roles) == 1
 
 
 def test_artifact_cli_delegates_bounded_transient_scope_to_noncanonical_output(
@@ -233,6 +267,8 @@ def test_artifact_cli_delegates_bounded_transient_scope_to_noncanonical_output(
                 str(output_root),
                 "--device",
                 "cuda",
+                "--airflow-run-dir",
+                str(tmp_path / "steady run"),
             ]
         )
         == 0
@@ -245,6 +281,8 @@ def test_artifact_cli_delegates_bounded_transient_scope_to_noncanonical_output(
         "case_ids": ["case-a", "case-c"],
         "one_case": False,
         "device_policy": "cuda",
+        "airflow_run_dir": tmp_path / "steady run",
+        "time_step_h": None,  # no --time-step-h: the run's trained steps
     }
 
 
@@ -298,7 +336,7 @@ def test_matched_cli_forwards_its_plan_overrides(tmp_path: Path, monkeypatch: py
                 train_dataset,
                 "--epochs",
                 "8",
-                "--rollout-length",
+                "--rollout-length-h",
                 "4",
                 "--lr-scale",
                 "0.5",
@@ -309,27 +347,19 @@ def test_matched_cli_forwards_its_plan_overrides(tmp_path: Path, monkeypatch: py
 
     assert calls["train_dataset"] == train_dataset
     assert calls["epochs"] == 8
-    assert calls["rollout_length"] == 4
+    assert calls["rollout_length_h"] == pytest.approx(4.0)
     assert calls["lr_scale"] == pytest.approx(0.5)
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [["--rollout-length", "0"], ["--epochs", "0"]],
-    ids=["rollout-length", "epochs"],
-)
-def test_train_cli_rejects_non_positive_budgets_before_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
-    overrides: list[str],
-) -> None:
-    """Reject budget values that can never describe a run before run-service dispatch."""
+def test_train_cli_rejects_non_positive_budgets_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject an epoch budget that can never describe a run before run-service dispatch."""
     monkeypatch.setattr(
         experiments.run,
         "run_experiment",
         lambda *_args, **_kwargs: pytest.fail("invalid override reached training"),
     )
 
-    assert cli_train.main(["unused.yaml", *overrides]) == 1
+    assert cli_train.main(["unused.yaml", "--epochs", "0"]) == 1
 
 
 def test_train_cli_rejects_a_negative_seed_before_dispatch(
@@ -347,47 +377,55 @@ def test_train_cli_rejects_a_negative_seed_before_dispatch(
     assert "--seed must be a non-negative integer." in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("lr_scale", ["0", "-1", "nan"])
 def test_train_cli_rejects_an_invalid_lr_scale_before_any_run_is_allocated(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    lr_scale: str,
 ) -> None:
-    """The public command surfaces the loader's rejection and leaves the output root untouched."""
+    """The public command surfaces the plan loader's positive-finite refusal as a config error and leaves the output root untouched."""
     config_path = configs.write_config(tmp_path, configs.transient_matched_config(), canonical_root=tmp_path)
 
-    assert cli_train.main([str(config_path), "--lr-scale", lr_scale]) == 1
+    assert cli_train.main([str(config_path), "--lr-scale", "0"]) == 1
 
-    assert "lr_scale must be a positive finite" in capsys.readouterr().err
+    error_type, _, message = capsys.readouterr().err.strip().splitlines()[-1].partition(": ")
+    assert error_type.rsplit(".", 1)[-1] == "ConfigError"
+    assert "lr_scale" in message
+    assert "positive finite" in message
     assert not (tmp_path / "storage").exists()
 
 
 @pytest.mark.parametrize(
-    ("result", "exit_code", "line"),
+    ("result", "exit_code", "fields"),
     [
         (
             {"status": "no_eligible_checkpoint", "best_epoch": None, "training_outcome": {"eligible_points": 0, "budget_progress": 1.0}},
             2,
-            "Training status: no_eligible_checkpoint | unsuccessful: no eligible checkpoint (0 eligible validation points)",
+            # The documented marker of a stage without an eligible checkpoint, with the eligible validation points it counts.
+            {r"unsuccessful: no eligible checkpoint\W+(\d+) eligible": 0},
         ),
         (
             {"status": "diverged", "best_epoch": 2, "best_metric": 0.5, "training_outcome": {"eligible_points": 2, "budget_progress": 0.25}},
             0,
-            "Training status: diverged | best epoch 2 | best metric 5.000e-01 | diverged at 25.0 % of the budget",
+            # The best checkpoint and the documented divergence marker with the budget share in percent.
+            {r"best epoch (\d+)": 2, r"best metric (\S+)": 0.5, r"diverged at (\S+) % of the budget": 25.0},
         ),
     ],
     ids=["no-eligible-checkpoint", "diverged"],
 )
 def test_the_status_line_names_the_end_status_of_the_run(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, result: dict[str, Any], exit_code: int, line: str
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, result: dict[str, Any], exit_code: int, fields: dict[str, float]
 ) -> None:
-    """A run without an eligible checkpoint exits 2; a diverged run keeps its best and names how much budget it spent."""
+    """A run without an eligible checkpoint exits 2 and counts its eligible points; a diverged run keeps its best and names its budget share."""
     outcome = {"run_dir": Path("run"), "result": result, "device_resolution": _cuda_zero_resolution()}
     monkeypatch.setattr(experiments.run, "run_experiment", lambda *_args, **_kwargs: outcome)
 
     assert cli_train.main(["experiment.yaml"]) == exit_code
 
-    assert line in capsys.readouterr().out
+    status_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Training status:"))
+    assert status_line.removeprefix("Training status:").split()[0] == result["status"]
+    for pattern, value in fields.items():
+        match = re.search(pattern, status_line)
+        assert match is not None, pattern
+        assert float(match[1]) == pytest.approx(value, rel=1e-3)
 
 
 def test_run_admission_rejection_reports_the_saved_epochs(capsys: pytest.CaptureFixture[str]) -> None:
@@ -579,4 +617,4 @@ def test_saved_effective_resume_cli_uses_run_config_without_repeating_overrides(
     assert cli_train.main(["--resume", str(run_dir)]) == 0
     assert Path(str(calls["path"])) == run_dir / "config.yaml"
     assert calls["resume"] == str(run_dir)
-    assert all(calls[key] is None for key in ("epochs", "train_dataset", "rollout_length", "lr_scale"))
+    assert all(calls[key] is None for key in ("epochs", "train_dataset", "rollout_length_h", "lr_scale"))

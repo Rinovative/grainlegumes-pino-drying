@@ -1,11 +1,14 @@
 """Protect the resumable unit sampler that both tasks draw their optimizer updates from.
 
 Responsibilities:
-  - Check that every Train unit is drawn once per epoch in groups of k, the last group shorter
+  - Check that every Train unit is drawn once per epoch in groups of k, the last group shorter, and that a
+    microbatch never mixes model steps or call counts
   - Check the case weights that give every Train case equal total weight per epoch
   - Check that a mid-epoch state reproduces the remaining order exactly and that foreign states are refused
   - Check that a continuation adopts only the generator stream of a mid-epoch state and starts a fresh epoch
   - Check the count of distinct cases the committed units cover, below and at the full Train set
+  - Check that the mirror decisions follow the drawn unit, not the grouping, and continue after a restore, and that a
+    sampler without mirroring saves none
 
 Design principles:
   - Synthetic unit lists only; no Dataset, loader or model
@@ -22,12 +25,22 @@ import torch
 from src.datasets.runtime import dataset_runtime_units as units
 
 
-def _sampler(*, seed: int = 3, memory_batch: int = 2) -> units.UnitSampler:
-    """Return a sampler over seven units of three cases (4, 2 and 1 units) with two keys."""
+def _sampler(*, seed: int = 3, memory_batch: int = 2, units_per_update: int = 3, mirror: bool = False) -> units.UnitSampler:
+    """Return a sampler over seven units of three cases (4, 2 and 1 units) with three ``(time_step_h, calls)`` keys.
+
+    Case 1's windows have case 0's call count at another model step, so only the step separates their keys.
+    """
     cases = (0, 0, 0, 0, 1, 1, 2)
-    keys = (4, 4, 4, 4, 4, 4, 3)
+    keys = ((1.0, 4), (1.0, 4), (1.0, 4), (1.0, 4), (0.25, 4), (0.25, 4), (1.0, 3))
     return units.UnitSampler(
-        unit_kind="window", cases=cases, keys=keys, units_per_update=3, memory_batch=memory_batch, seed=seed, full_set_transitions=sum(keys)
+        unit_kind="window",
+        cases=cases,
+        keys=keys,
+        units_per_update=units_per_update,
+        memory_batch=memory_batch,
+        seed=seed,
+        full_set_transitions=sum(calls for _step, calls in keys),
+        mirror=mirror,
     )
 
 
@@ -101,6 +114,40 @@ def test_a_mid_epoch_state_reproduces_the_remaining_order_and_rejects_foreign_st
         units.validate_state({key: value for key, value in state.items() if key != "generator_state"})
 
 
+def test_mirror_decisions_follow_the_drawn_unit_and_continue_after_a_restore() -> None:
+    """Each epoch draws one fair decision per unit after its order; k and the memory batch never change it, a resume keeps it, and off saves none."""
+
+    def decisions(sampler: units.UnitSampler) -> dict[int, bool]:
+        return {item: flag for group in sampler.groups() for item, flag in zip(group.items, group.mirrored, strict=True)}
+
+    reference = _sampler(mirror=True)
+    reference.begin_epoch(0)
+    first = decisions(reference)
+    stream = torch.Generator().manual_seed(3)
+    order = torch.randperm(7, generator=stream).tolist()
+    assert first == dict(zip(order, (torch.rand(7, generator=stream) < 0.5).tolist(), strict=True))
+    assert set(first.values()) == {True, False}
+    regrouped = _sampler(memory_batch=1, units_per_update=2, mirror=True)
+    regrouped.begin_epoch(0)
+    assert decisions(regrouped) == first
+    group = reference.groups()[0]
+    assert group.mirrored_rows((2, 0)) == [row for row, position in enumerate((2, 0)) if group.mirrored[position]]
+
+    reference.advance(3)
+    state = reference.state_dict()
+    resumed = _sampler(seed=99, mirror=True)
+    resumed.load_state_dict(state)
+    assert decisions(resumed) == decisions(reference)
+    for sampler in (reference, resumed):
+        _drain(sampler)
+        sampler.begin_epoch(1)
+    assert decisions(resumed) == decisions(reference) != first
+
+    with pytest.raises(ValueError, match="one mirror decision per unit"):
+        units.validate_state({**state, "mirrored": state["mirrored"][1:]})
+    assert "mirrored" not in _sampler().state_dict()
+
+
 def test_a_continuation_adopts_the_generator_of_a_mid_epoch_teacher_state_and_starts_a_fresh_epoch() -> None:
     """A B or A1 sampler continues an A0 state selected inside an epoch with that state's generator stream."""
     teacher = _sampler()
@@ -122,13 +169,14 @@ def test_a_continuation_adopts_the_generator_of_a_mid_epoch_teacher_state_and_st
 
 def test_seen_cases_count_the_committed_units_until_an_epoch_covers_the_full_set() -> None:
     """The cases seen come from the epoch order before the cursor, and are all Train cases once an epoch completed, also after a restore."""
-    sampler = _sampler()
+    # Groups of two units cover at most two of the three cases, so after the first group the count is partial for every order.
+    sampler = _sampler(units_per_update=2)
     assert (sampler.case_count, sampler.seen_cases) == (3, 0)
     sampler.begin_epoch(0)
     first = sampler.groups()[0]
     sampler.advance(len(first.items))
     assert sampler.seen_cases == len(set(first.cases)) < sampler.case_count
-    restored = _sampler(seed=99)
+    restored = _sampler(seed=99, units_per_update=2)
     restored.load_state_dict(sampler.state_dict())
     assert restored.seen_cases == sampler.seen_cases
     _drain(sampler)

@@ -33,7 +33,7 @@ The project uses two learning tasks on one shared physical model:
    The operator maps permeability κ, porosity ε and inlet pressure to pressure and velocity, `(κ, ε, p_bc) → (p, u, v)`. Supervised and physics-informed (PINO) variants carry the VP1 methodology into the new data pipeline.
 
 2. **Transient drying**  
-   The operator predicts the increment of the four state fields over one output interval. FNO, U-NO and RNO share one 28-channel input contract.
+   The operator predicts the increment of the four state fields over one output interval. FNO, U-NO, RNO and U-RNO share one input contract, whose channels the config selects.
 
 Transient training compares A0 (teacher forcing), B (autonomous, self-fed rollouts) and A1 (matched teacher forcing), both B and A1 continuing from one A0 checkpoint ([matched comparison](docs/05_training.md#matched-comparison-a0--b-a1)).
 
@@ -44,10 +44,10 @@ Material roles, parameter and material out-of-distribution designs and the reduc
 <details>
 <summary><strong>🧩 Pipeline</strong></summary>
 
-- **Physical simulation:** scrambled Sobol designs, fixed per material and design kind, set material properties, heterogeneous permeability and porosity fields, initial moisture and time-dependent inlet temperature and humidity. COMSOL 6.4 solves the steady airflow and the transient drying model for each case through Slurm. Every case retains its inputs, solver outcome, timing and provenance, including failed attempts. Material parameters carry their literature evidence in versioned configuration.
+- **Physical simulation:** scrambled Sobol designs, fixed per material and design kind (or an authored point list for chosen cases), set material properties, heterogeneous permeability and porosity fields, initial moisture and time-dependent inlet temperature and humidity. COMSOL 6.4 solves the steady airflow and the transient drying model for each case through Slurm. Every case retains its inputs, solver outcome, timing and provenance, including failed attempts. Material parameters carry their literature evidence in versioned configuration.
 - **Datasets:** one Dataset plan requests physical cases, selects successful ones and fixes Train/validation/ID-test membership before any model is trained. Published Datasets are immutable and identified by their content; PyTorch shards provide the tensor representation shared by all architectures. Exact source snapshots allow a Dataset to be inspected and rebuilt.
-- **Neural operators:** **FNO** and **U-NO** for both tasks, built on the `neuraloperator` library; **RNO** (recurrent neural operator) for transient sequences, with hidden state carried through a rollout; **physics-informed losses** for steady flow: dimensionless Darcy–Brinkman residual, cross-section flux-balance and pressure-boundary terms with physical-grid or spectral derivatives.
-- **Training framework:** architecture-first YAML configurations, validated before submission; train-only fitted scaling, reused unchanged for validation, test and inference; matched A0 → {B, A1} comparisons with measured training-time budgets, per-architecture A0 Optuna studies and a symmetric continuation-rate sweep for B and A1; exact checkpoint continuation from saved configuration and state; Optuna studies and Weights & Biases tracking.
+- **Neural operators:** **FNO** and **U-NO** for both tasks, built on the `neuraloperator` library; **RNO** (recurrent neural operator) for transient sequences, with hidden state carried through a rollout; **U-RNO**, the project's U-NO with that memory on its coarsest layers, for transient sequences; **physics-informed losses** for steady flow: dimensionless Darcy–Brinkman residual, cross-section flux-balance and pressure-boundary terms with physical-grid or spectral derivatives.
+- **Training framework:** architecture-first YAML configurations, validated before submission; train-only fitted scaling, reused unchanged for validation, test and inference; matched A0 → {B, A1} comparisons with supervised-transition budgets (optimisation time is reported separately), per-architecture A0 Optuna studies and a symmetric continuation-rate sweep for B and A1; exact checkpoint continuation from saved configuration and state; Optuna studies and Weights & Biases tracking.
 - **Exploration and evaluation:** **EDA notebooks** for Generation inputs and completed cases (fields, schedules, parameter coverage, target attainment and solver timing); a **component-check notebook** with training-free priors from Train reference fields (derivative backend, crop, Fourier modes and padding, training stride, group-weighted loss shares of the scaled increments, and the physics residuals and balances of the references); **evaluation artifacts** with saved reference and predicted sequences for teacher-forced, autonomous and rolling-origin protocols; **evaluation notebooks** for one run or a comparison of compatible runs (physical-time and horizon error, field maps, physical plausibility, target time and surrogate speedup); explicit PDF export of the selected figure.
 
 </details>
@@ -108,7 +108,7 @@ The maintained deployment is the OST ICE cluster: **Python 3.12** with native **
 <details>
 <summary><strong>1. Set up the project</strong></summary>
 
-Create the project root, clone into `repo/`, provision the native environment inside a CPU allocation and probe the environment and the ML container:
+Create the project root, clone into `repo/`, provision the native environment inside a CPU allocation and probe the environment and the ML container. The probe needs the image `runtime/containers/grainlegumes-pino-drying.sif` first: `slurm_ml.sh` refuses to submit without it and no script builds it, so build it from `container/Apptainer.def` or place an existing one there ([image build](docs/01_setup_and_execution.md#environments)):
 
 ```bash
 mkdir -p grainlegumes-pino-drying/{storage,runtime}
@@ -134,18 +134,24 @@ srun --partition standard --cpus-per-task 2 --mem 8G --time 01:00:00 \
   configs/02_datasets/transient_drying/lentil_chickpea__ood_kidney_bean.yaml
 ```
 
-3. Train one architecture on the published Dataset (matched A0, B and A1: A0 trains K passes, B K × N supervised transitions and A1 exactly B's, with K from `training.a0.budget_epochs` or `--epochs`, see [Training](docs/05_training.md#matched-comparison-a0--b-a1)):
+3. Train one architecture on the published Dataset (matched A0, B and A1: A0 trains K passes, B targets K × N supervised transitions and A1 the transitions B committed, exactly for transition-unit A1 and up to one trajectory group more for RNO and U-RNO, with K from `training.a0.budget_epochs` or `--epochs`, see [Training](docs/05_training.md#matched-comparison-a0--b-a1)):
 
 ```bash
 ./scripts/slurm_ml.sh --mode gpu --partition gpu --cpus-per-task 4 \
   --mem 32G --time 04:00:00 --gres gpu:rtx6000ada:1 train \
-  configs/03_learning/transient_drying/experiments/architecture_comparison/fno_m64x80_h64_l3_p0p1__lr-0p000388__a0smp-one-step-transition.yaml \
+  configs/03_learning/transient_drying/experiments/architecture_comparison/fno_m64x80_h64_l3_p0p1__lr-3p9em4__a0smp-one-step-transition.yaml \
   --train-dataset DATASET_ID
 ```
 
 `DATASET_ID` is the computed Dataset name printed by the preview (the directory below `storage/02_datasets/<task>/`). The resource options above are optional and show the GPU defaults; every default of `slurm_ml.sh` is in [ML jobs](docs/01_setup_and_execution.md#ml-jobs), and `--dry-run` of the Dataset command is off by default ([run options](docs/04_datasets.md#small-runs-and-run-options)).
 
-4. Open `notebooks/05_eval_single_model.ipynb` or `notebooks/06_eval_comparison_models.ipynb` on a compute-node kernel.
+4. Build the evaluation artifacts of each completed stage and each held-out role you want to evaluate; training builds none, and the notebooks only read published artifacts ([Build artifacts](docs/06_evaluation.md#build-artifacts)):
+
+```bash
+./scripts/slurm_ml.sh artifacts --run-dir RUN_DIRECTORY --split id --split material_ood
+```
+
+5. Open `notebooks/05_eval_single_model.ipynb` or `notebooks/06_eval_comparison_models.ipynb` on a compute-node kernel.
 
 The [documentation index](docs/README.md) lists all guides in reading order; the [register of scientific decisions](docs/08_scientific_decisions.md) gives every scientific choice with its reason on one page.
 
@@ -164,7 +170,8 @@ The checkout lives in `repo/`. The sibling `storage/` holds physical Sources, Da
 │   ├── README.md                 # Which config you edit for what, and how often
 │   ├── 01_generation/
 │   │   ├── execution.yaml        # Slurm resources, timeouts, retention
-│   │   └── physical_model/       # Grid, parameters, materials, operation, task profiles, bibliography
+│   │   ├── physical_model/       # Grid, parameters, materials, operation, task profiles, bibliography
+│   │   └── transient_drying_corner_test.yaml  # Point-list Source of the transient corner test
 │   ├── 02_datasets/              # Dataset plans per task (materials, roles, design counts, seed)
 │   └── 03_learning/
 │       ├── steady_flow/          # Shared base.yaml, experiments and Optuna searches
@@ -178,7 +185,8 @@ The checkout lives in `repo/`. The sibling `storage/` holds physical Sources, Da
 │   ├── 03_component_checks.ipynb         # Training-free component priors and physics checks of reference fields
 │   ├── 04_training_pipeline.ipynb        # Training plans and saved runs
 │   ├── 05_eval_single_model.ipynb        # One saved run
-│   └── 06_eval_comparison_models.ipynb   # Compatible saved runs
+│   ├── 06_eval_comparison_models.ipynb   # Compatible saved runs
+│   └── xx_plot_standard.ipynb            # Development reference: plot catalog on synthetic inputs
 ├── scripts/
 │   ├── provision_native.sh       # Native environment from uv.lock
 │   ├── generation                # Generation CLI entry point

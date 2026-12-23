@@ -5,12 +5,14 @@ Responsibilities:
     the member seals, the base binding to the published Source cases and the frozen table (stage A's in stage B)
   - Measure each base's replicate envelope: its gate's case.h5 against the published base case on every endpoint and
     every shared window end
+  - Measure every transient pair of Sources, comparison or replicate, on the grid of the frozen table's model step
+    (``endpoints.on_step_grid``), where its entries lie and its names come from; a Source that grid refuses stops the build
   - Decide pairing validity: both seals succeeded, the base gate passed and both retry attempts equal the reference's
   - Measure every comparison with the endpoint code, reduce it to ratios against the frozen tolerances, and look each of
     its verdict endpoints up in its base's replicate envelope at the comparison's own hour or window end; after the
     base's last stored hour, carry the largest finite replicate ratio of the same quantity over the base's window
-  - Apply the verdict rules: remove, keep, unresolved and, for stage-B constant-combination rows, merge; judge the
-    stage-B joint removal test separately and let it gate every stage-B removal
+  - Apply the verdict rules: remove, keep and unresolved; judge the stage-B joint removal test separately and let it gate
+    every stage-B removal
   - Publish ``verdicts.json`` (rows, joint result, replicates and every comparison's measurements), ``verdicts.md`` and
     the summary figure, and admit ``verdicts.json`` for stage B
 
@@ -38,7 +40,6 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
 VERDICTS_SCHEMA_KIND: Final = "field_test_verdicts"
 SCHEMA_VERSION: Final = 1
 VERDICTS_FILENAME: Final = "verdicts.json"
-VERDICTS: Final = ("remove", "keep", "unresolved", "merge")
+VERDICTS: Final = ("remove", "keep", "unresolved")
 REMOVE_MARGIN: Final = 0.5
 KEEP_RATIO: Final = 1.0
 COUPLED_STREAM_ROWS: Final = (
@@ -67,19 +68,14 @@ COUPLED_STREAM_ROWS: Final = (
     "schedule.event_count",
 )
 COUPLED_MIN_BASES: Final = 4
-MERGE_MIN_DISPLACEMENTS: Final = 2
-MERGE_MIN_BASES_PER_MATERIAL: Final = 2
-MERGE_LEVEL: Final = "merge"
-MERGE_ROW_PREFIX: Final = "merge:"
 JOINT_NOT_CLEARED: Final = "joint removal test not cleared"
 UNAVAILABLE: Final = "unavailable"
 PROVISIONAL_INLET_ROWS: Final = ("airflow.superficial_velocity",)
 PROVISIONAL_INLET_PREFIX: Final = "pressure_bc."
 SCOPE: Final = "tested materials and today's template; ID supports only"
-_COLOURS: Final = {"remove": "#2a9d55", "merge": "#3a6fb0", "keep": "#c8423b", "unresolved": "#9a9a9a"}
+_COLOURS: Final = {"remove": "#2a9d55", "keep": "#c8423b", "unresolved": "#9a9a9a"}
 _DISPLAY_FLOOR: Final = 1.0e-3
 _NOTE_NAMES: Final = 3
-_MERGE_PARAMETERS: Final = 2
 # A solver failure counts as an effect only after its identical-input rerun failed too; infrastructure stops never count.
 _REPRODUCED_ATTEMPTS: Final = 2
 # A challenge pairs with its reference only on the same accepted spatial support and schedule draw.
@@ -137,7 +133,7 @@ class _Comparison:
 
 @dataclass(frozen=True, slots=True)
 class _Envelope:
-    """One base's replicate ratio per verdict endpoint, its last stored hour, and the largest finite ratio per hourly quantity."""
+    """One base's replicate ratio per verdict endpoint, its last stored time in h, and the largest finite ratio per time-bound quantity."""
 
     ratios: Mapping[str, float | None]
     last_hour: float | None = None
@@ -241,14 +237,20 @@ def _verified_case(path: Path, expected_sha256: object) -> endpoints.CaseFields 
 
 
 def _replicates(
-    directory: Path, members: Sequence[Mapping[str, Any]], seals: Mapping[str, Any], limits: Mapping[str, float], *, source_root: Path
+    directory: Path,
+    members: Sequence[Mapping[str, Any]],
+    seals: Mapping[str, Any],
+    limits: Mapping[str, float],
+    *,
+    source_root: Path,
+    time_step_h: float | None,
 ) -> tuple[list[dict[str, Any]], dict[str, _Envelope], dict[str, bool]]:
     """
-    Measure each base's gate case against its published base case on the envelope endpoints.
+    Measure each base's gate case against its published base case on the envelope endpoints, on the model step's grid.
 
     Returns the persisted replicate per base, the replicate envelope per base (ratios ``None`` without a finite value or
     tolerance; a base whose gate case cannot be read has no envelope), and whether each base's published case still has
-    its bound digest.
+    its bound digest. ``time_step_h`` is the frozen table's model step (``None`` measures the cases as stored).
     """
     records: list[dict[str, Any]] = []
     envelopes: dict[str, _Envelope] = {}
@@ -269,10 +271,10 @@ def _replicates(
             # Without the replicate the envelope is unknown, so no removal may rest on this base.
             entry["problem"] = "replicate_unavailable"
             continue
-        base_case = endpoints.read_case_fields(published)
+        base_case = endpoints.on_step_grid(endpoints.read_case_fields(published), time_step_h)
         ratios: dict[str, float | None] = {}
         largest: dict[str, float] = {}
-        for name, endpoint in endpoints.envelope_endpoints(base_case, replica).items():
+        for name, endpoint in endpoints.envelope_endpoints(base_case, endpoints.on_step_grid(replica, time_step_h)).items():
             if endpoint.verdict:
                 ratio = ratios[name] = _ratio(name, endpoint, limits)
                 entry["endpoints"][name] = [_persisted(endpoint)[0], ratio]
@@ -305,8 +307,9 @@ def _comparisons(
     *,
     base_ok: Mapping[str, bool],
     envelopes: Mapping[str, _Envelope],
+    time_step_h: float | None,
 ) -> list[_Comparison]:
-    """Validate and measure every challenge and joint member, one reference case in memory at a time."""
+    """Validate and measure every challenge and joint member on the model step's grid, one reference case in memory at a time."""
     tested = sorted(
         (member for member in members if member["role"] in {"challenge", "joint"}),
         key=lambda member: (str(member["reference_member_id"]), member["member_id"]),
@@ -339,7 +342,8 @@ def _comparisons(
             if cached[1] is None or other is None:
                 comparison.problem = "case_h5_digest_mismatch"
             else:
-                _measure(comparison, cached[1], other, limits, envelopes.get(label, _Envelope(ratios={})))
+                reference, variant = endpoints.on_step_grid(cached[1], time_step_h), endpoints.on_step_grid(other, time_step_h)
+                _measure(comparison, reference, variant, limits, envelopes.get(label, _Envelope(ratios={})))
         result.append(comparison)
     return result
 
@@ -375,49 +379,7 @@ def _row_notes(row: str, comparisons: Sequence[_Comparison]) -> list[str]:
     return notes
 
 
-def _merge_rows(members: Sequence[Mapping[str, Any]]) -> set[str]:
-    """
-    Return the merge rows of a roster and refuse a malformed merge confirmation member.
-
-    A merge member is a ``challenge`` at level ``merge`` whose row is ``merge:<a>+<b>`` with sorted parameter names and
-    whose intervention equals its reference's intervention except for exactly those two parameters.
-    """
-    by_id = {member["member_id"]: member for member in members}
-    rows: set[str] = set()
-    for member in members:
-        if member["level"] != MERGE_LEVEL:
-            continue
-        row = str(member["row"])
-        parameters = row.removeprefix(MERGE_ROW_PREFIX).split("+")
-        reference = by_id.get(str(member.get("reference_member_id")))
-        moved, base = member["intervention"], {} if reference is None else reference["intervention"]
-        if (
-            member["role"] != "challenge"
-            or reference is None
-            or not row.startswith(MERGE_ROW_PREFIX)
-            or len(parameters) != _MERGE_PARAMETERS
-            or parameters != sorted(parameters)
-            or {name for name in set(moved) | set(base) if moved.get(name) != base.get(name)} != set(parameters)
-        ):
-            msg = f"Merge member {member['member_id']!r} does not follow the merge:<a>+<b> confirmation convention."
-            raise ValueError(msg)
-        rows.add(row)
-    return rows
-
-
-def _merge_clears(comparisons: Sequence[_Comparison], materials: set[str]) -> bool:
-    """Return whether every merge base has two or more clearing displacements and every material two or more such bases."""
-    clearing = Counter(item.base for item in comparisons if item.clears())
-    bases = {item.base: item.material for item in comparisons}
-    per_material = Counter(bases.values())
-    return all(clearing[base] >= MERGE_MIN_DISPLACEMENTS for base in bases) and all(
-        per_material[material] >= MERGE_MIN_BASES_PER_MATERIAL for material in materials
-    )
-
-
-def _row_verdict(
-    row: str, stage: str, comparisons: Sequence[_Comparison], *, merge_row: bool, materials: set[str], joint_cleared: bool
-) -> dict[str, Any]:
+def _row_verdict(row: str, stage: str, comparisons: Sequence[_Comparison], *, joint_cleared: bool) -> dict[str, Any]:
     """Apply the verdict rules to the comparisons of one row and return its ``verdicts.json`` entry."""
     valid = [item for item in comparisons if item.problem is None]
     broken = [item for item in comparisons if item.problem is not None and not item.infeasible and not item.failure_effect]
@@ -430,8 +392,6 @@ def _row_verdict(
     notes = _row_notes(row, comparisons)
     if any(item.exceeds for item in valid) or any(item.failure_effect for item in comparisons):
         verdict = "keep"
-    elif merge_row:
-        verdict = "merge" if clears and _merge_clears(comparisons, materials) else "unresolved"
     else:
         verdict = "remove" if clears else "unresolved"
     if row in COUPLED_STREAM_ROWS and len(bases) < COUPLED_MIN_BASES:
@@ -541,16 +501,15 @@ def build_verdicts(task: str, test_id: str, *, storage_root: Path | str | None =
     members = generation.field_tests.record.effective_members(directory, roster)
     seals = {member["member_id"]: generation.field_tests.record.read_seal(directory, member["member_id"]) for member in members}
     source_root = common.paths.resolve_generation_campaign_directory(task, roster["base_source"]["campaign_name"], storage_root=storage_root)
-    replicates, envelopes, base_ok = _replicates(directory, members, seals, frozen.tolerances, source_root=source_root)
-    comparisons = _comparisons(directory, members, seals, frozen.tolerances, base_ok=base_ok, envelopes=envelopes)
+    step = frozen.time_step_h
+    replicates, envelopes, base_ok = _replicates(directory, members, seals, frozen.tolerances, source_root=source_root, time_step_h=step)
+    comparisons = _comparisons(directory, members, seals, frozen.tolerances, base_ok=base_ok, envelopes=envelopes, time_step_h=step)
     joints = [item for item in comparisons if item.role == "joint"]
     joint_cleared = bool(joints) and all(item.clears() for item in joints)
     by_row: dict[str, list[_Comparison]] = {}
     for item in comparisons:
         if item.role != "joint":
             by_row.setdefault(str(item.row), []).append(item)
-    merge_rows = _merge_rows(members)
-    materials = {str(member["base"]["material_family"]) for member in members}
     payload = {
         "schema_kind": VERDICTS_SCHEMA_KIND,
         "schema_version": SCHEMA_VERSION,
@@ -561,17 +520,7 @@ def build_verdicts(task: str, test_id: str, *, storage_root: Path | str | None =
         "roster_sha256": roster["roster_sha256"],
         "roster_version": version,
         "tolerances_sha256": frozen.sha256,
-        "rows": [
-            _row_verdict(
-                row,
-                roster["stage"],
-                items,
-                merge_row=roster["stage"] == "B" and row in merge_rows,
-                materials=materials,
-                joint_cleared=joint_cleared,
-            )
-            for row, items in by_row.items()
-        ],
+        "rows": [_row_verdict(row, roster["stage"], items, joint_cleared=joint_cleared) for row, items in by_row.items()],
         "joint": {"cleared": joint_cleared, "member_ids": [item.member_id for item in joints]} if joints else None,
         "replicates": replicates,
         "comparisons": [item.record() for item in comparisons],

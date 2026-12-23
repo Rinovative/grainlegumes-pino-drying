@@ -6,10 +6,14 @@ Responsibilities:
     standardized final state overflows is an incomplete case
   - Check that the teacher-forced state loss equals the group-weighted Train-scaled increment error
   - Check RNO training on consecutive trajectory windows with a rest window, truncated gradients, warm Stage-B starts,
-    and the carried one-step view
+    and, for the U-RNO as well, the one-step view carried across chunks
+  - Check that every physics-loss call receives the stored start times of exactly its transitions, in a later Stage-A
+    window and at per-row Stage-B origins
   - Check that a Stage-B case shorter than the window forms one window with a capped horizon, and that a
     Stage-B update steps alike for any memory split
   - Check that the windows of one RNO Stage-B trajectory weigh equally whatever their drawn horizons
+  - Check that RNO windows convert hours to calls of each unit's step and that a microbatch's dt must match it
+  - Check that validation views carry the trained step of every row
 
 Design principles:
   - Curriculum RNG and budget progress stay unchanged by evaluation preparation
@@ -56,7 +60,6 @@ def _spec() -> TransientTrainingSpec:
         task_contract_sha256=_digest("task"),
         tensorizer_sha256=_digest("tensorizer"),
         model_kind="fno",
-        input_profile="canonical_physics_complete",
     )
     controller = MatchedComputeController(
         arm="B",
@@ -70,6 +73,7 @@ def _spec() -> TransientTrainingSpec:
         controller=controller,
         curriculum=RolloutCurriculum(),
         curriculum_seed=19,
+        time_steps_h=(1.0,),
     )
 
 
@@ -87,7 +91,7 @@ def _batch(length: int = 2) -> TransientBatch:
         state=state,
         next_state=next_state,
         static=torch.zeros(1, 7, 1, 1),
-        boundary=torch.zeros(1, length, 9),
+        boundary=torch.zeros(1, length, 7),
         scalars=torch.zeros(1, 8),
         t_n=torch.zeros(1, length),
         t_n_plus_1=torch.ones(1, length),
@@ -105,26 +109,30 @@ def _adapter_with_fake_tensorizer() -> TransientTrainingAdapter:
     assert spec.curriculum_seed is not None
     adapter.spec = spec
     adapter.curriculum_state = RolloutCurriculumState.create(spec.curriculum, seed=spec.curriculum_seed)
+    adapter.start_noise = None
     adapter._epoch_index = 0
     adapter._optimizer_events = 0
     adapter.tensorizer = SimpleNamespace(
         scaling=SimpleNamespace(device=torch.device("cpu"), encode_state=lambda value: value),
+        nonnegative_water=False,
         tensorize=lambda raw: raw["batch"],
     )
     return adapter
 
 
-def _group(keys: tuple[int, ...]) -> UnitGroup:
-    """Return one update group of equally weighted units with the given transition counts, loaded as one microbatch."""
-    positions = tuple(range(len(keys)))
+def _group(counts: tuple[int, ...], *, step_h: float = 1.0) -> UnitGroup:
+    """Return one update group of equally weighted units of one step with the given transition counts, loaded as one microbatch."""
+    positions = tuple(range(len(counts)))
+    keys = tuple((step_h, count) for count in counts)
     return UnitGroup(items=positions, keys=keys, weights=(1.0,) * len(keys), cases=positions, microbatches=(positions,))
 
 
 class _UnitMSE(torch.nn.Module):
     """Return the mean squared state error of every unit as its total."""
 
-    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Return ``total`` per unit of ``[U, L, C, H, W]`` states."""
+    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor, x: object = None) -> dict[str, torch.Tensor]:
+        """Return ``total`` per unit of ``[U, L, C, H, W]`` states; ``x`` is unused."""
+        del x
         return {"total": (prediction - y).square().flatten(1).mean(dim=1)}
 
 
@@ -179,7 +187,12 @@ def test_a_stage_a_adapter_has_no_curriculum_state_telemetry_or_saved_entry() ->
         adapter.load_state_dict({**copy.deepcopy(state), "curriculum": stage_b_curriculum})
     with pytest.raises(ValueError, match="Exactly Stage B"):
         TransientTrainingSpec(
-            stage="stage_a_teacher_forcing", model_kind="fno", controller=controller, curriculum=RolloutCurriculum(), curriculum_seed=19
+            stage="stage_a_teacher_forcing",
+            model_kind="fno",
+            controller=controller,
+            curriculum=RolloutCurriculum(),
+            curriculum_seed=19,
+            time_steps_h=(1.0,),
         )
 
 
@@ -271,6 +284,7 @@ def test_stage_a_state_loss_is_the_group_weighted_train_scaled_increment_mse() -
     _stage_a(adapter, MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest=_digest("a0-loss")))
     adapter.tensorizer = SimpleNamespace(
         scaling=SimpleNamespace(device=torch.device("cpu"), encode_state=lambda value: (value - _STATE_MEAN) / _STATE_SCALE),
+        nonnegative_water=False,
         reconstruct_next_state=lambda state, delta: state + delta * _STATE_SCALE,
         tensorize=lambda raw: raw["batch"],
     )
@@ -315,7 +329,7 @@ def _stored_batch(stored: torch.Tensor) -> TransientBatch:
         state=stored[:, 0],
         next_state=stored[:, 1:],
         static=torch.zeros(batch_size, 7, 1, 1, dtype=stored.dtype),
-        boundary=torch.zeros(batch_size, length, 9, dtype=stored.dtype),
+        boundary=torch.zeros(batch_size, length, 7, dtype=stored.dtype),
         scalars=scalars,
         t_n=torch.arange(length, dtype=stored.dtype).expand(batch_size, -1),
         t_n_plus_1=torch.arange(1, length + 1, dtype=stored.dtype).expand(batch_size, -1),
@@ -332,28 +346,30 @@ def _trajectory_batch(batch_size: int = 2, length: int = 6, increments: torch.Te
     return _stored_batch(torch.cat((state, steps.cumsum(dim=1)), dim=1))
 
 
-def _rno_adapter(stage: str) -> TransientTrainingAdapter:
-    """Return one RNO adapter on four-step trajectory windows with an identity tensorizer."""
+def _rno_adapter(stage: str, model_kind: str = "rno") -> TransientTrainingAdapter:
+    """Return one adapter of a recurrent kind on four-step trajectory windows with an identity tensorizer."""
     adapter: Any = _adapter_with_fake_tensorizer()
     if stage == "a":
         _stage_a(
             adapter,
             MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest=_digest("rno-a0")),
-            model_kind="rno",
-            trajectory_window=4,
+            model_kind=model_kind,
+            trajectory_window_h=4.0,
         )
     else:
         adapter.spec = TransientTrainingSpec(
             stage="stage_b_self_fed",
-            model_kind="rno",
+            model_kind=model_kind,
             controller=replace(adapter.spec.controller, config_digest=_digest("rno-b")),
-            curriculum=RolloutCurriculum(lengths=(2,), milestone_fractions=(0.0,)),
+            curriculum=RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,)),
             curriculum_seed=19,
-            trajectory_window=4,
+            time_steps_h=(1.0,),
+            trajectory_window_h=4.0,
         )
-        adapter.curriculum_state = RolloutCurriculumState.create(RolloutCurriculum(lengths=(2,), milestone_fractions=(0.0,)), seed=19)
+        adapter.curriculum_state = RolloutCurriculumState.create(RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,)), seed=19)
     adapter.tensorizer = SimpleNamespace(
         scaling=SimpleNamespace(device=torch.device("cpu"), encode_state=lambda value: value, encode_delta=lambda value: value),
+        nonnegative_water=False,
         reconstruct_next_state=lambda state, delta: state + delta,
         reconstruct_next_state_diagnostic=lambda state, delta: (state + delta, delta),
         assemble_step=lambda state, *_args: torch.cat((state, torch.ones_like(state[:, :1])), dim=1),
@@ -362,7 +378,8 @@ def _rno_adapter(stage: str) -> TransientTrainingAdapter:
     return adapter
 
 
-def test_rno_stage_a_trains_consecutive_windows_with_the_carried_state(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("model_kind", ["rno", "urno"])
+def test_recurrent_stage_a_trains_consecutive_windows_with_the_carried_state(model_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Cut a six-step trajectory into a four-step window and a two-step rest window.
 
@@ -372,12 +389,12 @@ def test_rno_stage_a_trains_consecutive_windows_with_the_carried_state(monkeypat
     from src.learning.transient import learning_transient_adapter as adapter_module  # noqa: PLC0415
     from src.learning.transient import learning_transient_rollout as rollout_module  # noqa: PLC0415
 
-    adapter = _rno_adapter("a")
+    adapter = _rno_adapter("a", model_kind)
     model = _StateRNO()
     batch = _trajectory_batch()
     adapter.begin_group(_group((6, 6)), progress=0.0)
     shares = list(adapter.unit_losses(model, {"batch": batch}, _UnitMSE(), positions=(0, 1)))
-    full = rollout_module.teacher_forced_rollout(model, batch, adapter.tensorizer, model_kind="rno")
+    full = rollout_module.teacher_forced_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
 
     assert [share.supervised_transitions for share in shares] == [8, 4]
     for share, (start, length) in zip(shares, ((0, 4), (4, 2)), strict=True):
@@ -386,7 +403,7 @@ def test_rno_stage_a_trains_consecutive_windows_with_the_carried_state(monkeypat
 
     monkeypatch.setattr(adapter_module, "_TEACHER_FORCED_CHUNK", 4)
     views = adapter.evaluation_step(model, batch)
-    autonomous = rollout_module.self_fed_rollout(model, batch, adapter.tensorizer, model_kind="rno")
+    autonomous = rollout_module.self_fed_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
     assert views.sample_count == 2
     assert views.case_complete.tolist() == [True, True]
     assert views.processed_target_transitions == 12
@@ -416,7 +433,10 @@ def test_a_finite_rollout_whose_standardized_final_state_overflows_is_an_incompl
     # The autonomous input flags case 0 (sample number 0) only; the teacher-forced inputs flag every row.
     adapter.tensorizer = SimpleNamespace(
         scaling=SimpleNamespace(device=torch.device("cpu"), encode_state=lambda value: value / scale),
-        assemble_step=lambda state, _static, _boundary, scalars, _time: torch.cat((state / scale, (1.0 - scalars[:, :1]).view(-1, 1, 1, 1)), dim=1),
+        nonnegative_water=False,
+        assemble_step=lambda state, _static, _boundary, scalars, _time, _dt: torch.cat(
+            (state / scale, (1.0 - scalars[:, :1]).view(-1, 1, 1, 1)), dim=1
+        ),
         reconstruct_next_state_diagnostic=lambda state, delta: (state + delta * scale, delta * scale),
         tensorize=lambda raw: raw["batch"],
     )
@@ -492,20 +512,74 @@ def test_rno_stage_b_starts_each_origin_from_its_reference_state(monkeypatch: py
     assert [share.supervised_transitions for share in shares] == [4, 4]
 
 
+class _RecordingPhysicsLoss(torch.nn.Module):
+    """Record the stored start times each physics-loss call receives and return the unit state MSE as its total."""
+
+    physics_enabled = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.start_hours: list[list[list[float]]] = []
+
+    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor, x: Any = None) -> dict[str, torch.Tensor]:
+        """Record ``x.start_hours`` and return ``total`` per unit of ``[U, L, C, H, W]`` states."""
+        self.start_hours.append(x.start_hours.tolist())
+        return {"total": (prediction - y).square().flatten(1).mean(dim=1)}
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        # A0 trains the consecutive windows (0, 4) and (4, 2) of each six-step trajectory.
+        ("a", [[[0.0, 1.0, 2.0, 3.0], [10.0, 11.0, 12.0, 13.0]], [[4.0, 5.0], [14.0, 15.0]]]),
+        # B rolls two calls out of the end-aligned windows (0, 4) and (2, 4) from the drawn origins 1 and 2 (unit 0), 2 and 1 (unit 1).
+        ("b", [[[1.0, 2.0], [12.0, 13.0]], [[4.0, 5.0], [13.0, 14.0]]]),
+    ],
+    ids=["a0-later-window", "b-drawn-origins"],
+)
+def test_every_physics_loss_call_receives_the_stored_start_times_of_its_own_transitions(
+    monkeypatch: pytest.MonkeyPatch, stage: str, expected: list[list[list[float]]]
+) -> None:
+    """A window that starts later in the trajectory and per-row origins hand the loss the t_n of exactly the transitions it evaluates."""
+    adapter = _rno_adapter(stage)
+    batch = _trajectory_batch()
+    # Unit 0 starts at 0 h and unit 1 at 10 h, so every row and every slice carries its own times.
+    times = torch.arange(batch.rollout_length, dtype=batch.t_n.dtype) + 10.0 * torch.arange(batch.batch_size, dtype=batch.t_n.dtype)[:, None]
+    batch = replace(batch, t_n=times, t_n_plus_1=times + 1.0)
+    # One draw per window of each unit, in unit then window order; Stage A draws none.
+    monkeypatch.setattr(RolloutCurriculumState, "draw", lambda _self, **_kwargs: ((2, 1), (2, 2), (2, 2), (2, 1)))
+    adapter.begin_group(_group((6, 6)), progress=0.0)
+    loss = _RecordingPhysicsLoss()
+
+    list(adapter.unit_losses(_StateRNO(), {"batch": batch}, loss, positions=(0, 1)))
+
+    assert loss.start_hours == expected
+
+
+# Every field a stored batch fills; only A0 with noise adds perturbed start states.
+_STORED_FIELDS = tuple(field.name for field in fields(TransientBatch) if field.name != "start_states")
+
+
 def _collate_units(items: list[dict[str, TransientBatch]]) -> dict[str, TransientBatch]:
     """Stack single-unit transient batches into one microbatch."""
     parts = [item["batch"] for item in items]
-    return {"batch": TransientBatch(**{field.name: torch.cat([getattr(part, field.name) for part in parts]) for field in fields(TransientBatch)})}
+    return {"batch": TransientBatch(**{name: torch.cat([getattr(part, name) for part in parts]) for name in _STORED_FIELDS})}
 
 
 def _rno_stage_b_update(memory_batch: int) -> float:
     """Train one Stage-B RNO update of two trajectories split into microbatches of ``memory_batch``; return the new weight."""
     batch = _trajectory_batch(2, 6, torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 1.0, 4.0, 3.0, 6.0, 5.0]]))
     items: Any = [  # A list serves as the map-style dataset of the two trajectories.
-        {"batch": TransientBatch(**{field.name: getattr(batch, field.name)[row : row + 1] for field in fields(TransientBatch)})} for row in range(2)
+        {"batch": TransientBatch(**{name: getattr(batch, name)[row : row + 1] for name in _STORED_FIELDS})} for row in range(2)
     ]
     sampler = UnitSampler(
-        unit_kind="trajectory", cases=(0, 1), keys=(6, 6), units_per_update=2, memory_batch=memory_batch, seed=0, full_set_transitions=12
+        unit_kind="trajectory",
+        cases=(0, 1),
+        keys=((1.0, 6), (1.0, 6)),
+        units_per_update=2,
+        memory_batch=memory_batch,
+        seed=0,
+        full_set_transitions=12,
     )
     sampler.begin_epoch(0)
     adapter: Any = _rno_adapter("b")
@@ -528,15 +602,16 @@ def _rno_stage_b_update(memory_batch: int) -> float:
 class _UnitConstant(torch.nn.Module):
     """Return a loss of one for every unit, so each yielded share is its window weight."""
 
-    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Return ``total`` of one per unit of ``[U, L, C, H, W]`` states."""
+    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor, x: object = None) -> dict[str, torch.Tensor]:
+        """Return ``total`` of one per unit of ``[U, L, C, H, W]`` states; ``x`` is unused."""
+        del x
         return {"total": torch.ones(len(prediction), dtype=prediction.dtype) + 0.0 * (prediction - y).flatten(1).sum(dim=1)}
 
 
 def test_rno_stage_b_weights_every_window_equally_whatever_its_horizon(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two windows of one trajectory with drawn horizons 2 and 32 each carry half of the unit's loss."""
     adapter: Any = _rno_adapter("b")
-    adapter.spec = replace(adapter.spec, trajectory_window=32)
+    adapter.spec = replace(adapter.spec, trajectory_window_h=32.0)
     monkeypatch.setattr(RolloutCurriculumState, "draw", lambda _self, **_kwargs: ((2, 0), (32, 0)))
     adapter.begin_group(_group((64,)), progress=0.0)
     assert adapter._group_windows == (((0, 32), (32, 32)),)
@@ -565,6 +640,33 @@ def test_stage_b_short_case_forms_one_window_with_the_capped_horizon() -> None:
     (share,) = adapter.unit_losses(_StateRNO(), {"batch": short}, _UnitMSE(), positions=(1,))
     assert share.supervised_transitions == 1
     assert torch.isfinite(share.components["total"]).all()
+
+
+def test_rno_windows_are_hours_converted_to_calls_of_each_unit_step() -> None:
+    """A four-hour window spans eight calls of a half-hour chain and four of an hourly one; a microbatch's dt must match its step."""
+    adapter: Any = _rno_adapter("a")
+    adapter.spec = replace(adapter.spec, time_steps_h=(0.5, 1.0))
+    group = UnitGroup(items=(0, 1), keys=((0.5, 12), (1.0, 6)), weights=(1.0, 1.0), cases=(0, 0), microbatches=((0,), (1,)))
+    adapter.begin_group(group, progress=0.0)
+    assert adapter._group_windows == (((0, 8), (8, 4)), ((0, 4), (4, 2)))
+
+    with pytest.raises(ValueError, match=r"dt disagrees with the step 0\.5 h"):
+        list(adapter.unit_losses(_StateRNO(), {"batch": _trajectory_batch(batch_size=1, length=12)}, _UnitMSE(), positions=(0,)))
+    with pytest.raises(ValueError, match="not one of the trained steps"):
+        adapter.begin_group(_group((6,), step_h=0.25), progress=0.0)
+
+
+def test_evaluation_views_carry_the_trained_step_of_every_row() -> None:
+    """Rows of a 0.1 h and an hourly chain report the configured steps, not the float32 dt; a row of another step is refused."""
+    adapter: Any = _rno_adapter("a")
+    adapter.spec = replace(adapter.spec, time_steps_h=(0.1, 1.0))
+    batch = _trajectory_batch(length=4)
+    batch.dt[0] = 0.1
+
+    assert adapter.evaluation_step(_StateRNO(), batch).time_steps_h == (0.1, 1.0)
+    batch.dt[1] = 0.25
+    with pytest.raises(ValueError, match="none of the trained steps"):
+        adapter.evaluation_step(_StateRNO(), batch)
 
 
 def _reference_state(increments: list[float], position: int, weight: float) -> float | None:

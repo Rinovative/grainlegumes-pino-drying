@@ -1,7 +1,8 @@
 """Diagnose water-mass and sorption balances of transient reference trajectories.
 
 Responsibilities:
-  - Close the COMSOL global water balances over every stored output interval
+  - Close the COMSOL global water balances over every stored output interval, the boundary
+    terms from the cumulative vapour masses M_v_in and M_v_out
   - Reconstruct grain water, pore-gas vapour, evaporation, and advective boundary
     fluxes from stored fields and compare them with the COMSOL global series
   - Check the inlet temperature and humidity of the fields against the Dataset schedule
@@ -11,13 +12,15 @@ Responsibilities:
 
 Design principles:
   - Formulas follow the Generation physical-formula contract and domain moisture services
-  - Time integrals use the stored output times only; rule differences bound smooth
-    quadrature error but cannot separate sub-hourly variation from solver error
+  - Time integrals use the stored output times only, whatever the stored interval; rule
+    differences bound smooth quadrature error but cannot separate variation between
+    stored states from solver error
+  - The scheduled inlet values come from the case's stored inlet schedule, not a model step
   - Out-of-range humidity and water values are counted, never silently accepted
 
 This module does NOT:
   - Change Generation formulas, Dataset contracts, or evaluation artifacts
-  - Evaluate the energy balance, diffusive boundary fluxes, or sub-hourly dynamics
+  - Evaluate the energy balance, diffusive boundary fluxes, or dynamics between stored states
   - Read source files itself or render figures
 
 Notes:
@@ -25,10 +28,13 @@ Notes:
     grain:  d(m_w_gr)/dt = -m_dot_evap
     gas:    d(m_v_gas)/dt = m_dot_evap + m_dot_v_in - m_dot_v_out
     total:  d(m_w_gr + m_v_gas)/dt = m_dot_v_in - m_dot_v_out
+  Per stored interval the boundary terms are the changes of the solver-integrated cumulative masses
+  M_v_in and M_v_out (d(M_v_in)/dt = m_dot_v_in, d(M_v_out)/dt = m_dot_v_out); evaporation has no
+  cumulative export and stays a quadrature of the sampled rate.
   Field reconstruction with the case thickness Lz and trapezoidal cell weights:
     m_w_gr = Lz int(f_surf w_surf + (1 - f_surf) w_int)
     m_v_gas = Lz int(eps M_v phi p_sat(T) / (R T)) with the maintained Magnus p_sat
-    m_dot_evap = Lz int(f_surf r_surf max(w_surf - w_eq, 0)), r_surf = r_surf_0
+    m_dot_evap = Lz int(f_surf r_surf (w_surf - w_eq)), r_surf = r_surf_0, signed (two-way sorption)
     boundary flux = Lz int(v M_v phi p_sat(T) / (R T)) dx on the inlet and outlet rows
   Reconstruction limits:
     COMSOL evaluates its own moisture-transport saturation concentration
@@ -156,7 +162,7 @@ def _state(case: TransientReferenceCase, name: str, index: int) -> np.ndarray:
 
 def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarray, int]:
     """
-    Return the local evaporation rate ``m_evap`` at one stored time.
+    Return the signed local evaporation rate ``m_evap`` at one stored time.
 
     Parameters
     ----------
@@ -168,7 +174,8 @@ def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarr
     Returns
     -------
     tuple[numpy.ndarray, int]
-        ``f_surf r_surf_0 max(w_surf - w_eq, 0)`` in kg/(m^3 s) and the number
+        ``f_surf r_surf_0 (w_surf - w_eq)`` in kg/(m^3 s), negative where the
+        surface takes up water (two-way sorption), and the number
         of points whose stored relative humidity lies outside ``[0, 1]``. Such
         values are limited to ``[0, 1]`` before the equilibrium relation, which
         clips them to the recorded ``[phi_clip_min, phi_clip_max]`` anyway.
@@ -186,19 +193,15 @@ def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarr
         clip_bounds=(case.constants["phi_clip_min"], case.constants["phi_clip_max"]),
     )
     w_eq = case.static["rho_bu_dry"] * equilibrium
-    rate = scalars["f_surf"] * scalars["r_surf_0"] * np.maximum(_state(case, "w_surf", index) - w_eq, 0.0)
+    rate = scalars["f_surf"] * scalars["r_surf_0"] * (_state(case, "w_surf", index) - w_eq)
     return rate, outside
 
 
 def _inlet_conditions(case: TransientReferenceCase) -> tuple[np.ndarray, np.ndarray]:
-    """Return scheduled inlet temperature and humidity ratio at every stored time."""
-    boundary = case.boundary
-    temperature = np.append(boundary["T_in_bc_t_n"], boundary["T_in_bc_t_n_plus_1"][-1])
-    humidity_ratio = np.append(boundary["omega_in_bc_t_n"], boundary["omega_in_bc_t_n_plus_1"][-1])
-    if temperature.shape != case.time_hours.shape:
-        msg = "Transient boundary conditioning does not cover every stored time."
-        raise ValueError(msg)
-    return temperature, humidity_ratio
+    """Return the inlet schedule's temperature and humidity ratio at every stored time."""
+    values = case.inlet_schedule.at(case.time_hours)
+    order = datasets.contracts.transient.INLET_SCHEDULE_PRIMITIVES
+    return values[:, order.index("T_in_bc")], values[:, order.index("omega_in_bc")]
 
 
 def field_integrals(case: TransientReferenceCase) -> pd.DataFrame:
@@ -333,36 +336,37 @@ def global_balance(case: TransientReferenceCase) -> pd.DataFrame:
     -------
     pandas.DataFrame
         Per interval between consecutive global rows (including an exact-stop
-        row): start and end time, the storage changes, the trapezoidal and
-        left-endpoint flux integrals, the closure of the grain, gas, and total
-        balance (storage change minus integrated net source, in kg), and the
-        interval mean of COMSOL's ``mt_mass_balance``.
+        row): start and end time, the storage changes, the net boundary inflow
+        ``diff(M_v_in) - diff(M_v_out)`` of the solver-integrated cumulative
+        masses and the total closure it gives (storage change minus net inflow,
+        in kg), per quadrature rule (trapezoidal, left endpoint) the evaporated
+        mass and the grain and gas closures, the total closure from the sampled
+        boundary rates as a labelled comparison (``total_rate_closure_kg_*``),
+        and the interval mean of COMSOL's ``mt_mass_balance``.
 
     """
     frame = _global_frame(case)
     seconds = np.diff(frame["t"].to_numpy()) * SECONDS_PER_HOUR
-    grain = frame["m_w_gr"].to_numpy()
-    gas = frame["m_v_gas"].to_numpy()
-    evaporation = frame["m_dot_evap"].to_numpy()
-    inflow = frame["m_dot_v_in"].to_numpy()
-    outflow = frame["m_dot_v_out"].to_numpy()
+    storage_change = np.diff(frame["m_w_gr"].to_numpy()) + np.diff(frame["m_v_gas"].to_numpy())
+    net_inflow = np.diff(frame["M_v_in"].to_numpy()) - np.diff(frame["M_v_out"].to_numpy())
+    sampled_net_inflow = (frame["m_dot_v_in"] - frame["m_dot_v_out"]).to_numpy()
     result = pd.DataFrame(
         {
             "start_h": frame["t"].to_numpy()[:-1],
             "end_h": frame["t"].to_numpy()[1:],
-            "grain_change_kg": np.diff(grain),
-            "gas_change_kg": np.diff(gas),
+            "grain_change_kg": np.diff(frame["m_w_gr"].to_numpy()),
+            "gas_change_kg": np.diff(frame["m_v_gas"].to_numpy()),
+            "net_inflow_kg": net_inflow,
+            "total_closure_kg": storage_change - net_inflow,
             "mt_mass_balance_kg_per_s": 0.5 * (frame["mt_mass_balance"].to_numpy()[:-1] + frame["mt_mass_balance"].to_numpy()[1:]),
         }
     )
     for rule in ("trapezoid", "left"):
-        evaporated = _integral(evaporation, seconds, rule=rule)
-        net_inflow = _integral(inflow - outflow, seconds, rule=rule)
+        evaporated = _integral(frame["m_dot_evap"].to_numpy(), seconds, rule=rule)
         result[f"evaporated_kg_{rule}"] = evaporated
-        result[f"net_inflow_kg_{rule}"] = net_inflow
         result[f"grain_closure_kg_{rule}"] = result["grain_change_kg"] + evaporated
         result[f"gas_closure_kg_{rule}"] = result["gas_change_kg"] - evaporated - net_inflow
-        result[f"total_closure_kg_{rule}"] = result["grain_change_kg"] + result["gas_change_kg"] - net_inflow
+        result[f"total_rate_closure_kg_{rule}"] = storage_change - _integral(sampled_net_inflow, seconds, rule=rule)
     return result
 
 
@@ -405,11 +409,12 @@ def sorption_residuals(case: TransientReferenceCase) -> pd.DataFrame:
 
     Notes
     -----
-    The fields are stored hourly, so the residual measures consistency up to
-    the quadrature error of the rate integrals and the solver error of the
-    stored states. A residual that shrinks from the left-endpoint to the
-    trapezoidal rule is quadrature-limited; agreement between the rules does
-    not exclude sub-hourly variation, which hourly states cannot resolve.
+    The fields are stored at the Dataset's stored interval, so the residual
+    measures consistency up to the quadrature error of the rate integrals over
+    that interval and the solver error of the stored states. A residual that
+    shrinks from the left-endpoint to the trapezoidal rule is quadrature-limited;
+    agreement between the rules does not exclude variation between stored
+    states, which the stored clock cannot resolve.
 
     """
     scalars = case.scalars
@@ -469,27 +474,34 @@ def summarize_case(
     Returns
     -------
     dict[str, object]
-        Cumulative closures relative to the water removed from the grain
-        (trapezoidal, left-endpoint, and for the grain balance Simpson's rule),
+        The net vapour mass removed through the boundaries (change of
+        ``M_v_out - M_v_in``) and the absolute total closure in kg; summed
+        closures relative to that net removal (the total from the cumulative
+        masses; grain and gas per trapezoidal and left-endpoint rule, the grain
+        also by Simpson's rule; the sampled-rate total as a comparison),
         maximum relative field-versus-COMSOL differences, the largest
         ``mt_mass_balance`` relative to evaporation, inlet deviations, the
         humidity maximum and evaluation-validity counts of the reference, and
-        median relative sorption residuals per rule. Ratios with a zero
-        denominator, e.g. a trajectory that removes no water, are NaN.
+        median relative sorption residuals per rule. Relative closures are NaN
+        when the net removal is not positive, e.g. a trajectory that removes
+        no water or takes up more than it releases.
 
     """
-    removed = float(abs(balance["grain_change_kg"].sum()))
+    removed = -float(balance["net_inflow_kg"].sum())
 
     def relative_to_removed(value: float) -> float:
         return value / removed if removed > 0 else math.nan
 
+    total = float(balance["total_closure_kg"].sum())
     summary: dict[str, object] = {
         "case": case.label,
         "end_h": float(balance["end_h"].iloc[-1]),
-        "water_removed_kg": removed,
+        "net_vapour_removed_kg": removed,
+        "total_closure_kg": total,
+        "total_closure": relative_to_removed(total),
     }
     for rule in ("trapezoid", "left"):
-        for name in ("grain", "gas", "total"):
+        for name in ("grain", "gas", "total_rate"):
             summary[f"{name}_closure_{rule}"] = relative_to_removed(float(balance[f"{name}_closure_kg_{rule}"].sum()))
     seconds = (np.append(balance["start_h"].to_numpy(), balance["end_h"].iloc[-1])) * SECONDS_PER_HOUR
     evaporation = _global_frame(case)["m_dot_evap"].to_numpy()
@@ -583,6 +595,8 @@ def balance_term_availability() -> pd.DataFrame:
         ("pore-gas vapour m_v_gas", "m_v_gas", ("T", "phi", "eps_bed"), "COMSOL saturation concentration not recorded; Magnus used"),
         ("inlet flux m_dot_v_in", "m_dot_v_in", ("v", "T", "phi"), "advective part only; diffusive inlet flux not exported"),
         ("outlet flux m_dot_v_out", "m_dot_v_out", ("v", "T", "phi"), "advective part only"),
+        ("cumulative inlet vapour M_v_in", "M_v_in", (), "solver-integrated; not reconstructable from stored states"),
+        ("cumulative outlet vapour M_v_out", "M_v_out", (), "solver-integrated; not reconstructable from stored states"),
         ("COMSOL balance mt_mass_balance", "mt_mass_balance", (), "not reconstructable"),
     )
     return pd.DataFrame(

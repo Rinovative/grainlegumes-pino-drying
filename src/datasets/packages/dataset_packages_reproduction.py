@@ -4,6 +4,9 @@ Responsibilities:
   - Bind new Dataset publications to retained producing source and environment evidence for the scope of the publication
   - Reuse the admitted, tree-verified snapshot as producing source when running from a frozen source tree
   - Present Source parameters, seeds, model and regeneration boundaries in one inspection
+  - Return the one complete fixed-value mapping all Source campaign plans of a Dataset recorded, read only from plan
+    bytes that match the plan digests its manifest bound, for the transient physics loss, refusing a Source whose
+    recorded evaporation law is not the one the drying equations evaluate
   - Declare the conversion code projection of each Dataset view and bind the converter implementation digest to it;
     pure runtime readers belong to the model projection, not to conversion
 
@@ -50,6 +53,8 @@ _CONVERSION_FILES = (
     "datasets/packages/dataset_packages_generated_batch.py",
     "datasets/packages/dataset_packages_manifest.py",
     "datasets/packages/dataset_packages_planning.py",
+    # Both views include the transient Dataset contract (through the view registry), which uses the shared clock.
+    "domain/domain_time_axis.py",
     "domain/domain_field_sets.py",
     "domain/domain_fields.py",
     "domain/tasks/domain_task_registry.py",
@@ -343,6 +348,76 @@ def _template_report(value: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def dataset_scientific_fixed_values(task: str, dataset_id: str, *, storage_root: Path | str | None = None) -> dict[str, Any]:
+    """
+    Return the one complete ``scientific_fixed_values`` mapping every batch of every Source campaign of a Dataset recorded.
+
+    A campaign plan is read only from the bytes that match the plan digest the Dataset manifest bound at publication
+    (``source_plan_sha256``), and every campaign must contribute at least one batch.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a Source campaign plan is missing.
+    ValueError
+        If a plan differs from its bound digest, a campaign records no batches, a batch records no or another evaporation
+        law than ``EVAPORATION_FORMULA`` of the drying equations, two batches or campaigns record different mappings,
+        or the mapping lacks a value the drying equations need.
+
+    """
+    # The torch-backed drying equations stay off the import path of the Dataset tooling.
+    from src.domain.physics import domain_physics_transient_drying as drying  # noqa: PLC0415
+
+    from . import dataset_packages_manifest as manifests  # noqa: PLC0415 -- avoid producer-validation import cycle
+
+    storage = common.paths.get_storage_root(storage_root=storage_root).resolve()
+    manifest = manifests.load_package_manifest_evidence(task, dataset_id, storage_root=storage)
+    bound: dict[tuple[str, str], str] = {}
+    for entry in manifest["source_case_identities"]:
+        case = common.paths.locate_generation_case_result_file(entry["source"]["case_hdf5_relative"], common.paths.GENERATION_RESULT_HDF5_FILENAME)
+        if bound.setdefault((case.task, case.campaign_name), entry["source"]["source_plan_sha256"]) != entry["source"]["source_plan_sha256"]:
+            message = f"Dataset {dataset_id!r} manifest binds two plan digests to Source campaign {case.campaign_name!r}."
+            raise ValueError(message)
+    recorded: list[Any] = []
+    for location, digest in sorted(bound.items()):
+        campaign_root = common.paths.resolve_generation_campaign_directory(*location, storage_root=storage)
+        common.paths.admit_generation_campaign_record_directory(campaign_root)
+        plan_path = common.paths.resolve_generation_campaign_plan_path(campaign_root)
+        if not plan_path.is_file() or plan_path.is_symlink():
+            message = f"Dataset {dataset_id!r} Source campaign {location[1]!r} has no campaign plan."
+            raise FileNotFoundError(message)
+        mismatch = ValueError(f"Dataset {dataset_id!r} Source campaign {location[1]!r} plan differs from the plan its Dataset manifest bound.")
+        with common.serialization.open_verified_file(plan_path, digest, mismatch) as verified:
+            plan = json.load(verified.stream)
+            verified.require_unchanged()
+        batches = plan.get("batches") if isinstance(plan, dict) else None
+        if not isinstance(batches, list) or not batches:
+            message = f"Dataset {dataset_id!r} Source campaign {location[1]!r} plan records no batches."
+            raise ValueError(message)
+        for batch in batches:
+            values = batch.get("scientific_values") if isinstance(batch, dict) else None
+            values = values if isinstance(values, dict) else {}
+            formulas = values.get("physical_formulas")
+            formula = formulas.get("m_evap") if isinstance(formulas, dict) else None
+            # The equations hold only for the law they evaluate; a Source of another or no recorded law is refused.
+            if formula != drying.EVAPORATION_FORMULA:
+                message = (
+                    f"Dataset {dataset_id!r} Source campaign {location[1]!r} records the evaporation law {formula!r}, "
+                    f"not the {drying.EVAPORATION_FORMULA!r} the transient drying equations evaluate."
+                )
+                raise ValueError(message)
+            recorded.append(values.get("scientific_fixed_values"))
+    if not recorded or not isinstance(recorded[0], dict) or any(values != recorded[0] for values in recorded):
+        message = f"Dataset {dataset_id!r} Source campaigns do not record one common scientific_fixed_values mapping."
+        raise ValueError(message)
+    try:
+        drying.drying_fixed_values(recorded[0])
+    except (TypeError, ValueError) as error:
+        message = f"Dataset {dataset_id!r} Source campaigns do not record complete valid drying fixed values: {error}"
+        raise ValueError(message) from error
+    return dict(recorded[0])
+
+
 def inspect_dataset_reproduction(task: str, dataset_id: str, *, storage_root: Path | str | None = None) -> dict[str, Any]:
     """Inspect Dataset dependencies without tensor loading or scientific execution."""
     from . import dataset_packages_manifest as manifests  # noqa: PLC0415 -- avoid producer-validation import cycle
@@ -452,12 +527,11 @@ def inspect_dataset_reproduction(task: str, dataset_id: str, *, storage_root: Pa
         "effective_request": manifest_selection_request(manifest),
         "channel_contract": manifest["channel_contract"],
         "source_case_count": manifest["source_case_count"],
-        "sample_count": manifest["sample_count"],
+        **{key: manifest[key] for key in manifests.MANIFEST_COUNT_KEYS[manifest["dataset_view"]]},
         "relevant_compatibility": {
             "recorded_implementation_sha256": manifest["builder_identity"]["implementation_sha256"],
             "current_interpreter_admission": "passed manifest validation",
         },
-        "transition_count": manifest["transition_count"],
         "producer": {**manifest["producer_evidence"], "source_recovery": _snapshot_report(storage, manifest["producer_evidence"]["source_snapshot"])},
         "campaigns": campaigns,
         "cases": cases,

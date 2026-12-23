@@ -14,6 +14,7 @@ Design principles:
   - A result that needs at least one decided pair is ``None`` without one, never zero
   - A replacement candidate belongs to no design of the original Sobol sequence and never pairs
   - A campaign that repeats a design key is refused, because a pair would not be unique
+  - A campaign whose candidates are not Sobol designs is refused, so a point list never counts in a paired statistic
 
 This module does NOT:
   - Draw figures, build widgets or read campaigns from storage
@@ -41,6 +42,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 import pandas as pd
 from scipy.stats import binom
+
+from src.generation.cases.generation_cases_sampling import SOBOL_DESIGN_RECIPES
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -157,10 +160,14 @@ def _sample(row: Mapping[str, Any]) -> str | None:
 
 def _primaries(rows: Iterable[Mapping[str, Any]], campaign: Campaign, quantities: Mapping[str, str]) -> pd.DataFrame:
     """Return the primary candidates of ``campaign`` by pairing key with their sampled values, outcome and quantities."""
+    own = [row for row in rows if (row["task"], row["source_name"]) == campaign]
+    if any(row.get("design_recipe") not in SOBOL_DESIGN_RECIPES for row in own):
+        message = f"Campaign {campaign[0]}/{campaign[1]} is not a Sobol design, so its candidates pair with no other campaign."
+        raise ValueError(message)
     records = [
         {**{key: row[key] for key in _KEY}, "sample": _sample(row), "outcome": row["outcome"], **{key: _number(row.get(key)) for key in quantities}}
-        for row in rows
-        if (row["task"], row["source_name"]) == campaign and row["origin"] == _PRIMARY
+        for row in own
+        if row["origin"] == _PRIMARY
     ]
     frame = pd.DataFrame(records, columns=[*_KEY, "sample", "outcome", *quantities])
     if frame.duplicated(_DESIGN).any():

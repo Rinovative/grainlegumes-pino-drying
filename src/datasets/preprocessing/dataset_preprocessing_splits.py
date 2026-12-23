@@ -15,6 +15,7 @@ Design principles:
     the material-OOD cases of the training Dataset and of every configured material-OOD Dataset, ``parameter_ood`` only
     the training Dataset's parameter-OOD cases; an empty role has no parts
   - The shared core binds manifest identity and case membership; one task extension holds only the transient item expansion
+  - A split is step-independent: its sampling durations are hours, and the run binds its own model steps
   - Admission is fail-closed: exact keys, task contract, digests and membership must agree
 
 This module does NOT:
@@ -32,7 +33,7 @@ Notes:
     spatial view).
   A Dataset identity is the manifest binding (``dataset_id``, ``dataset_digest``, ``channel_contract_digest``,
   ordered ``case_ids``) plus the identity its payload format states (steady ``fingerprint`` and ``spatial_shape``;
-  transient ``index_digest`` and ``configured_regular_horizon``).
+  transient case-index ``index_digest`` and ``configured_regular_horizon``).
 
 """
 
@@ -550,7 +551,7 @@ def _admit_dataset_identity(value: Any, *, task: str, label: str) -> dict[str, A
     common.paths.validate_logical_name(value["dataset_id"], label=f"split {label} dataset_id")
     _sha256_text(value["dataset_digest"], label=f"{label} dataset_digest")
     if value["channel_contract_digest"] != views.get_view(task).contract_digest:
-        msg = f"Split {label} Dataset channel contract disagrees with the task's Dataset view."
+        msg = f"Split {label} Dataset channel contract disagrees with the task's Dataset view; {transient_contract.REPUBLISH_GUIDANCE}"
         raise ValueError(msg)
     _case_list(value["case_ids"], label=f"{label} Dataset")
     if task == "steady_flow":

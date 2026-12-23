@@ -64,12 +64,12 @@ _SPEEDUP_BOUNDARIES = {
     ),
     "comsol_process_speedup": (
         "Measured COMSOL process wall time; includes process overhead beyond solver studies",
-        "Measured full airflow-to-drying surrogate pipeline wall time",
+        "Component-composed surrogate pipeline wall time: steady forward plus prepared drying rollout on the predicted airflow",
         "Distinct process and surrogate pipeline boundaries; queue time is excluded",
     ),
     "generation_compute_end_to_end_speedup": (
         "Measured generation compute pipeline wall time, when explicitly available",
-        "Measured full airflow-to-drying surrogate pipeline wall time",
+        "Component-composed surrogate pipeline wall time: steady forward plus prepared drying rollout on the predicted airflow",
         "Distinct generation and surrogate pipeline boundaries; missing timings stay unavailable",
     ),
 }

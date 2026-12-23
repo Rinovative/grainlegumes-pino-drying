@@ -3,9 +3,10 @@
 Responsibilities:
   - Preserve exact sampled, scalar, schedule, spatial, and provenance evidence
   - Derive shared permeability and transient moisture diagnostics canonically
-  - Preserve exact persisted supports and evaluate display-only boundary curves
+  - Preserve exact persisted supports and evaluate display-only boundary curves with the shared schedule function the
+    output samples come from, deriving inlet RH from its interpolated primitives
   - Provide Celsius- and percent-aware A/B comparisons and empirical dataset summaries: relative humidity in % RH,
-    wet-basis targets in % w.b., their startup changes in pp
+    wet-basis targets in % w.b., their startup changes in pp; a comparison table pairs its rows with the case counts of both means
   - Caption Datasets by task, material and sampling regime, and give the case context of prepared inputs in display
     names with its input directory relative to the storage root the inputs were discovered from
 
@@ -27,7 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Real
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, overload
 
 import numpy as np
 import pandas as pd
@@ -35,12 +36,14 @@ import pandas as pd
 from src import domain
 from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.presentation import analysis_field_labels as field_labels
+from src.analysis.presentation import analysis_presentation_tables as presentation_tables
 from src.generation.cases import generation_cases_admission as admission
 from src.generation.cases import generation_cases_schedule as schedule_service
 from src.generation.contracts import generation_contracts_profiles as profiles
 
 from . import generation_input_labels as labels
 from . import generation_input_table_schema as table_schema
+from . import generation_input_tables as tables
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -99,7 +102,6 @@ _ABSOLUTE_TEMPERATURE_DISPLAY_NAMES: Final = frozenset(
 )
 _STARTUP_DELTA: Final = "startup delta"
 _MINIMUM_SCHEDULE_NODES: Final = 2
-_SCHEDULE_TABLE_RANK: Final = 2
 _SPATIAL_DIMENSIONS: Final = 2
 if set(profiles.TRANSIENT_SPATIAL_INPUT_FIELDS).union(
     COMMON_DERIVED_FIELD_NAMES,
@@ -181,11 +183,12 @@ class GenerationInputDiagnostics:
     fields : Mapping[str, numpy.ndarray]
         Read-only raw and canonically derived structured-grid fields.
     schedule : numpy.ndarray | None
-        Exact primitive COMSOL boundary schedule for transient inputs.
+        Exact primitive COMSOL boundary schedule (its knots, startup ramp included) for transient inputs.
     canonical_schedule : numpy.ndarray | None
-        Canonical pre-handoff transient schedule support.
+        Canonical pre-handoff knot rows, on their own knot interval.
     regular_output_schedule : numpy.ndarray | None
-        Configured regular requested state/output schedule.
+        The COMSOL schedule evaluated at the configured regular output times, i.e. the inlet values
+        at the stored states, on the output interval.
     startup : StartupDiagnostics | None
         Transient startup diagnostics, absent for steady-flow inputs.
 
@@ -388,7 +391,13 @@ def _canonical_schedule(
     schedule: np.ndarray,
     handoff: Mapping[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, bool, float]:
-    """Reconstruct exact canonical and output rows from persisted handoff evidence."""
+    """
+    Reconstruct the canonical knot rows and the output samples from persisted handoff evidence.
+
+    The knot rows come from the Generation owner (``canonical_knot_rows``), which also checks the
+    ramp's rejoin; the output samples are the final COMSOL function, ramp included, evaluated on
+    the declared regular output grid, independent of the knot interval.
+    """
     grid = handoff["canonical_regular_grid"]
     start = float(grid["start_h"])
     stop = float(grid["stop_h"])
@@ -401,35 +410,13 @@ def _canonical_schedule(
     if times[-1] != stop:
         msg = "Canonical regular-grid stop does not match its declared node count."
         raise ValueError(msg)
-
     ramp = handoff["startup_ramp"]
     enabled = bool(ramp["enabled"])
     duration_h = float(ramp["duration_h"])
-    expected_rows = node_count + int(enabled)
-    if schedule.shape != (expected_rows, len(profiles.SCHEDULE_FIELDS)):
-        msg = "Final COMSOL schedule row count disagrees with startup-handoff evidence."
-        raise ValueError(msg)
-    if enabled:
-        if schedule[1, 0] != duration_h or not np.array_equal(
-            schedule[1],
-            np.asarray(handoff["rejoin_row"], dtype=np.float64),
-        ):
-            msg = "Final COMSOL schedule does not retain the exact startup rejoin row."
-            raise ValueError(msg)
-        regular_tail = schedule[2:]
-    else:
-        if handoff["rejoin_row"] is not None:
-            msg = "Disabled startup handoff cannot declare a rejoin row."
-            raise ValueError(msg)
-        regular_tail = schedule[1:]
-
-    canonical_start = np.asarray(handoff["canonical_start_row"], dtype=np.float64)
-    canonical = _immutable(np.vstack((canonical_start, regular_tail)))
-    if not np.array_equal(canonical[:, 0], times):
-        msg = "Final COMSOL schedule does not retain the exact canonical regular support."
-        raise ValueError(msg)
+    canonical = schedule_service.canonical_knot_rows(schedule, handoff, knot_times=times, ramp_duration_h=duration_h if enabled else None)
     output_times = schedule_service.regular_output_times(handoff, times)
-    return canonical, _immutable(canonical[: len(output_times)]), enabled, duration_h
+    output = domain.time_axis.PiecewiseLinearSchedule(schedule[:, 0], schedule[:, 1:]).at(output_times)
+    return _immutable(canonical), _immutable(np.column_stack((output_times, output))), enabled, duration_h
 
 
 def _startup_diagnostics(
@@ -601,62 +588,31 @@ def transient_evidence(
     return _require_transient(record)
 
 
-def evaluate_boundary_schedule(
-    schedule: np.ndarray,
-    times_h: np.ndarray,
-    *,
-    pressure: float,
-) -> np.ndarray:
-    """Evaluate primitive interpolation and derive RH at display times."""
-    values = np.asarray(schedule, dtype=np.float64)
-    display_times = np.asarray(times_h, dtype=np.float64)
-    if (
-        values.ndim != _SCHEDULE_TABLE_RANK
-        or values.shape[1] != len(profiles.SCHEDULE_FIELDS)
-        or values.shape[0] < _MINIMUM_SCHEDULE_NODES
-        or not np.isfinite(values).all()
-        or np.any(np.diff(values[:, 0]) <= 0.0)
-    ):
-        msg = "Boundary display evaluation requires a finite ordered primitive schedule."
-        raise ValueError(msg)
-    if (
-        display_times.ndim != 1
-        or not np.isfinite(display_times).all()
-        or np.any(display_times < values[0, 0])
-        or np.any(display_times > values[-1, 0])
-    ):
-        msg = "Boundary display times must be finite and inside persisted support."
-        raise ValueError(msg)
-    temperature = np.interp(display_times, values[:, 0], values[:, 1])
-    humidity_ratio = np.interp(display_times, values[:, 0], values[:, 2])
-    relative_humidity = schedule_service.humidity_ratio_to_relative_humidity(
-        humidity_ratio,
-        temperature,
-        pressure=pressure,
-    )
-    return _immutable(
-        np.column_stack(
-            (
-                display_times,
-                temperature,
-                humidity_ratio,
-                relative_humidity,
-            )
-        )
-    )
-
-
 def case_boundary_schedule(
     record: GenerationInputDiagnostics,
     times_h: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate one case's primitive schedule and derived inlet RH."""
+    """
+    Evaluate one case's final schedule function at display times and derive inlet RH from its interpolated primitives.
+
+    The display evaluates the shared ``PiecewiseLinearSchedule`` the output samples come from, so both paths admit, and
+    clip onto the support, the same times within the shared time tolerance. Columns: time, temperature, humidity ratio, RH.
+
+    Raises
+    ------
+    ValueError
+        If the times are not one finite axis inside the schedule's support.
+
+    """
     schedule, _canonical, _output, _startup = _require_transient(record)
-    return evaluate_boundary_schedule(
-        schedule,
-        times_h,
-        pressure=_fixed_value(record.case.payload, "p_ref"),
-    )
+    display_times = np.asarray(times_h, dtype=np.float64)
+    if display_times.ndim != 1:
+        msg = "Boundary display times must be one-dimensional."
+        raise ValueError(msg)
+    temperature, humidity_ratio = domain.time_axis.PiecewiseLinearSchedule(schedule[:, 0], schedule[:, 1:]).at(display_times).T
+    pressure = _fixed_value(record.case.payload, "p_ref")
+    relative_humidity = schedule_service.humidity_ratio_to_relative_humidity(humidity_ratio, temperature, pressure=pressure)
+    return _immutable(np.column_stack((display_times, temperature, humidity_ratio, relative_humidity)))
 
 
 def dataset_boundary_schedule(
@@ -909,17 +865,19 @@ def display_value(name: str, value: Any, unit: str) -> Any:
     return value
 
 
-def _unit_label(name: str, unit: str) -> str:
-    """Return one canonical row label with its EDA display unit included once."""
+def unit_label(name: str, unit: str) -> str:
+    """Return one canonical row or column label with its EDA display unit included once."""
     return f"{name} [{unit}]" if unit else name
 
 
-def _comparison_frame(
+def _comparison_table(
     rows: Sequence[tuple[tuple[str, str, str], Any, Any, Any, Any]],
+    mean_a: DatasetDiagnostics,
+    mean_b: DatasetDiagnostics,
     *,
     index_name: str,
-) -> pd.DataFrame:
-    """Build the exact four-column comparison table without altering values."""
+) -> tables.InputComparisonTable:
+    """Build the exact four-column comparison table without altering values, paired with the case counts of both means."""
     index = pd.MultiIndex.from_tuples(
         tuple(row[0] for row in rows),
         names=("Section", "Category", index_name),
@@ -932,36 +890,44 @@ def _comparison_frame(
     if tuple(frame.columns) != COMPARISON_COLUMNS:
         msg_0 = "Generation-input comparison columns changed unexpectedly."
         raise RuntimeError(msg_0)
-    return frame
+    return tables.InputComparisonTable(frame, tables.InputComparisonMetadata((mean_a.case_count, mean_b.case_count)))
 
 
-def grouped_table_sections(
-    table: pd.DataFrame,
-) -> tuple[tuple[str, pd.DataFrame], ...]:
-    """Split one presentation-indexed table into stable top-level sections."""
-    if not isinstance(table.index, pd.MultiIndex) or tuple(table.index.names) != (
+def _row_sections(rows: pd.DataFrame) -> tuple[tuple[str, pd.DataFrame], ...]:
+    """Split the rows of one presentation-indexed table into stable top-level sections."""
+    if not isinstance(rows.index, pd.MultiIndex) or tuple(rows.index.names) != (
         "Section",
         "Category",
-        table.index.names[-1],
+        rows.index.names[-1],
     ):
         msg_0 = "Grouped generation-input tables require a Section/Category/item index."
         raise ValueError(msg_0)
-    sections = tuple(dict.fromkeys(str(value) for value in table.index.get_level_values("Section")))
+    sections = tuple(dict.fromkeys(str(value) for value in rows.index.get_level_values("Section")))
     result: list[tuple[str, pd.DataFrame]] = []
     for section in sections:
-        selected = table.xs(section, level="Section", drop_level=True)
+        selected = rows.xs(section, level="Section", drop_level=True)
         if not isinstance(selected, pd.DataFrame):
             msg_0 = f"Grouped table section {section!r} did not preserve a DataFrame."
             raise TypeError(msg_0)
-        subset = selected.copy()
-        subset.attrs = dict(table.attrs)
-        result.append((section, subset))
+        result.append((section, selected.copy()))
     return tuple(result)
 
 
-def _component_weights(values: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Return the exact canonical schedule-component mapping."""
-    value = values.get("schedule.component_weights")
+@overload
+def grouped_table_sections(table: pd.DataFrame) -> tuple[tuple[str, pd.DataFrame], ...]: ...
+@overload
+def grouped_table_sections(table: tables.InputComparisonTable) -> tuple[tuple[str, tables.InputComparisonTable], ...]: ...
+def grouped_table_sections(
+    table: pd.DataFrame | tables.InputComparisonTable,
+) -> tuple[tuple[str, pd.DataFrame], ...] | tuple[tuple[str, tables.InputComparisonTable], ...]:
+    """Split one presentation-indexed table into stable top-level sections; a comparison table's sections share its record."""
+    if isinstance(table, presentation_tables.AnalysisTable):
+        return tuple((section, tables.InputComparisonTable(rows, table.metadata)) for section, rows in _row_sections(table.rows))
+    return _row_sections(table)
+
+
+def component_weights(value: object) -> Mapping[str, Any]:
+    """Return the exact canonical schedule-component mapping ``value``, which the sampled parameter ``schedule.component_weights`` holds."""
     if not isinstance(value, Mapping) or set(value) != set(table_schema.COMPONENT_WEIGHT_NAMES):
         msg_0 = "schedule.component_weights must contain smooth, event, and trend values."
         raise ValueError(msg_0)
@@ -974,11 +940,11 @@ def _expanded_parameter_names(values: Mapping[str, Any]) -> tuple[str, ...]:
     ordered = []
     consumed = set()
     for name in table_schema.PARAMETER_ORDER:
-        if name.startswith("schedule.component_weights."):
-            if "schedule.component_weights" in available:
-                _component_weights(values)
+        if name.startswith(f"{table_schema.COMPONENT_WEIGHTS}."):
+            if table_schema.COMPONENT_WEIGHTS in available:
+                component_weights(values[table_schema.COMPONENT_WEIGHTS])
                 ordered.append(name)
-                consumed.add("schedule.component_weights")
+                consumed.add(table_schema.COMPONENT_WEIGHTS)
         elif name in available:
             ordered.append(name)
             consumed.add(name)
@@ -988,16 +954,15 @@ def _expanded_parameter_names(values: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _parameter_root(name: str) -> str:
     """Return the persisted parameter name owning one displayed row."""
-    prefix = "schedule.component_weights."
-    return "schedule.component_weights" if name.startswith(prefix) else name
+    return table_schema.COMPONENT_WEIGHTS if name.startswith(f"{table_schema.COMPONENT_WEIGHTS}.") else name
 
 
 def _parameter_value(values: Mapping[str, Any], name: str) -> float | str:
     """Return one scalar display value, including an expanded component."""
     root = _parameter_root(name)
-    if root == "schedule.component_weights":
+    if root == table_schema.COMPONENT_WEIGHTS:
         component = name.rsplit(".", maxsplit=1)[-1]
-        numeric = _numeric_parameter(_component_weights(values)[component])
+        numeric = _numeric_parameter(component_weights(values.get(root))[component])
         if numeric is None:
             msg_0 = f"Schedule component weight {component!r} must be finite numeric evidence."
             raise ValueError(msg_0)
@@ -1008,16 +973,16 @@ def _parameter_value(values: Mapping[str, Any], name: str) -> float | str:
 def _parameter_mean(dataset: DatasetDiagnostics, name: str) -> float | str:
     """Return one empirical parameter mean, including an expanded component."""
     root = _parameter_root(name)
-    if root != "schedule.component_weights":
+    if root != table_schema.COMPONENT_WEIGHTS:
         return dataset.parameter_means[root]
     component = name.rsplit(".", maxsplit=1)[-1]
-    return _empirical_mean(tuple(_component_weights(record.case.payload["sampled_values"])[component] for record in dataset.records))
+    return _empirical_mean(tuple(component_weights(record.case.payload["sampled_values"].get(root))[component] for record in dataset.records))
 
 
 def _parameter_row_index(name: str, unit: str) -> tuple[str, str, str]:
     """Return one grouped and EDA-display-unit-bearing parameter index."""
     spec = table_schema.parameter_row_spec(name)
-    return spec.section, spec.category, _unit_label(spec.label, display_unit(name, unit, control=True))
+    return spec.section, spec.category, unit_label(spec.label, display_unit(name, unit, control=True))
 
 
 def _field_row_index(
@@ -1029,14 +994,14 @@ def _field_row_index(
     return (
         spec.section,
         spec.category,
-        _unit_label(spec.label, display_unit(quantity, FIELD_UNITS[quantity], control=True)),
+        unit_label(spec.label, display_unit(quantity, FIELD_UNITS[quantity], control=True)),
     )
 
 
 def _boundary_row_index(name: str, unit: str) -> tuple[str, str, str]:
     """Return one grouped and EDA-display-unit-bearing boundary-summary index."""
     spec = table_schema.boundary_row_spec(name)
-    return spec.section, spec.category, _unit_label(spec.label, display_unit(name, unit, control=True))
+    return spec.section, spec.category, unit_label(spec.label, display_unit(name, unit, control=True))
 
 
 def case_context_table(
@@ -1105,7 +1070,7 @@ def parameter_comparison_table(
     mean_a: DatasetDiagnostics,
     second: GenerationInputDiagnostics,
     mean_b: DatasetDiagnostics,
-) -> pd.DataFrame:
+) -> tables.InputComparisonTable:
     """Return every scalar parameter under the common four-column contract."""
     if first.profile_id != second.profile_id or mean_a.profile_id != mean_b.profile_id:
         msg_0 = "Parameter comparison requires compatible simulation profiles."
@@ -1135,12 +1100,7 @@ def parameter_comparison_table(
                 display_value(name, _parameter_mean(mean_b, name), unit),
             )
         )
-    frame = _comparison_frame(rows, index_name="Parameter")
-    frame.attrs["mean_case_counts"] = (
-        mean_a.case_count,
-        mean_b.case_count,
-    )
-    return frame
+    return _comparison_table(rows, mean_a, mean_b, index_name="Parameter")
 
 
 def field_summary_comparison_table(
@@ -1150,7 +1110,7 @@ def field_summary_comparison_table(
     mean_b: DatasetDiagnostics,
     *,
     quantities: Sequence[str] | None = None,
-) -> pd.DataFrame:
+) -> tables.InputComparisonTable:
     """Return maintained field summaries under the common four-column contract."""
     if first.profile_id != second.profile_id:
         msg_0 = "Field-summary comparison requires one simulation profile."
@@ -1170,12 +1130,7 @@ def field_summary_comparison_table(
         for quantity, statistic in specs
         for unit in (FIELD_UNITS[quantity],)
     ]
-    frame = _comparison_frame(rows, index_name="Field / statistic")
-    frame.attrs["mean_case_counts"] = (
-        mean_a.case_count,
-        mean_b.case_count,
-    )
-    return frame
+    return _comparison_table(rows, mean_a, mean_b, index_name="Field / statistic")
 
 
 def _boundary_case_values(
@@ -1212,7 +1167,7 @@ def boundary_comparison_table(
     mean_a: DatasetDiagnostics,
     second: GenerationInputDiagnostics,
     mean_b: DatasetDiagnostics,
-) -> pd.DataFrame:
+) -> tables.InputComparisonTable:
     """Return stationary and transient boundaries under one table contract."""
     if first.profile_id != second.profile_id:
         msg_0 = "Boundary comparison requires one simulation profile."
@@ -1246,12 +1201,7 @@ def boundary_comparison_table(
         )
         for name in first_values
     ]
-    frame = _comparison_frame(rows, index_name="Boundary / statistic")
-    frame.attrs["mean_case_counts"] = (
-        mean_a.case_count,
-        mean_b.case_count,
-    )
-    return frame
+    return _comparison_table(rows, mean_a, mean_b, index_name="Boundary / statistic")
 
 
 def dataset_parameter_table(dataset: DatasetDiagnostics) -> pd.DataFrame:

@@ -1,7 +1,7 @@
 """Provide compact synthetic transient Evaluation records, frames, and scaling state.
 
 Responsibilities:
-  - Expose the in-memory sequence records, artifact frames and scaling state that the plot catalog owns, for session and artifact tests
+  - Expose the in-memory sequence records, typed transient inputs and scaling state that the plot catalog owns, for session and artifact tests
 
 Design principles:
   - One builder serves the tests and the plot catalog, because ``src`` must never import from ``tests``

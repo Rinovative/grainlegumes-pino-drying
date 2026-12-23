@@ -1,7 +1,9 @@
 """Derive and validate source campaign names from their original designs.
 
 Responsibilities:
-  - Encode ordered material design sizes per design kind, domain profile, root seed and a deviating transient horizon
+  - Encode ordered material design sizes per design kind, domain profile, the units of parameter-OOD designs, root seed and a
+    deviating transient horizon, and own the one token of a Sobol design that Source and Dataset names share
+  - Name an authored point list by its point counts per material, domain profile, a short list digest and its root seed
   - Derive the domain profile from the design kinds and own the short filesystem token of every supported profile
   - Own the revision grammar and the one Source label that a revision derives from a campaign name
   - Validate readable Source labels and their length as one filesystem component
@@ -27,7 +29,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 from src import common
 
@@ -39,6 +41,8 @@ SUPPORTED_DOMAIN_PROFILES: Final[frozenset[str]] = frozenset(_DOMAIN_TOKENS)
 # A material's design kinds take one of these shapes: a test design alone (held-out material) or the ID designs.
 DESIGN_SHAPES: Final = (("test",), ("train", "validation", "test"), DESIGN_KINDS)
 _MAX_COMPONENT_BYTES: Final = 255
+# Leading hex characters of the digest of a point list or of an ordered OOD-unit list in a name.
+LIST_DIGEST_CHARACTERS: Final = 12
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _NAME = re.compile(r"[a-z0-9]+(?:[-_+][a-z0-9]+)*(?:__[a-z0-9]+(?:[-_+][a-z0-9]+)*)*\Z")
 _REVISION = re.compile(r"[a-z0-9]+(?:[-_+][a-z0-9]+)*\Z")
@@ -75,30 +79,34 @@ def deviating_horizon_hours(effective_hours: float, configured_hours: float) -> 
     return None if same else effective_hours
 
 
+def sobol_design_token(root_seed: int, ood_units: Sequence[str]) -> str:
+    """Return the name token of a Sobol design of the second recipe: ``sobol2-seed-<root_seed>``, or ``sobol2-ood-<digest>-seed-<root_seed>``.
+
+    ``<digest>`` holds the first :data:`LIST_DIGEST_CHARACTERS` characters of the digest of the ordered units over which
+    parameter-OOD designs deal their points, so another list or order names another design.
+    """
+    dealt = f"ood-{common.serialization.canonical_json_sha256(list(ood_units))[:LIST_DIGEST_CHARACTERS]}-" if ood_units else ""
+    return f"sobol2-{dealt}seed-{_root_seed(root_seed)}"
+
+
 def canonical_campaign_name(
     designs: Mapping[str, Mapping[str, int]],
     *,
     root_seed: int,
     horizon_hours: float | None,
+    ood_units: Sequence[str] = (),
 ) -> str:
     """Name the full source design, independent of successful selections.
 
     Each material is ``<slug>-<n>...`` with its design sizes in :data:`DESIGN_KINDS` order, one number per kind of its
     shape (:data:`DESIGN_SHAPES`): ``kidney-bean-128`` is a test design alone, ``lentil-512-64-128-128`` the Train,
     validation, test and parameter-OOD designs. Materials follow registry order, then come the derived domain token and
-    ``sobol-seed-<root_seed>``. A horizon from :func:`deviating_horizon_hours` is named as ``__h-<hours>``; ``None``
-    (steady flow or the configured horizon) adds no horizon token.
+    the :func:`sobol_design_token` with the units that parameter-OOD designs deal. A horizon from
+    :func:`deviating_horizon_hours` is named as ``__h-<hours>``; ``None`` (steady flow or the configured horizon) adds no
+    horizon token.
     """
-    token = domain_token(domain_profile(designs))
-    if isinstance(root_seed, bool) or not isinstance(root_seed, int) or not 0 <= root_seed < 2**32:
-        message = "Campaign root_seed must be an unsigned 32-bit integer."
-        raise ValueError(message)
-    ordered = material_registry.ordered_materials(list(designs))
-    if not ordered:
-        message = "Campaign must declare at least one material."
-        raise ValueError(message)
     members: list[str] = []
-    for material in ordered:
+    for material in _ordered_materials(designs):
         kinds = tuple(kind for kind in DESIGN_KINDS if kind in designs[material])
         if kinds not in DESIGN_SHAPES or len(kinds) != len(designs[material]):
             message = f"Design kinds of {material!r} must be one of {[list(shape) for shape in DESIGN_SHAPES]}, got {sorted(designs[material])}."
@@ -108,7 +116,49 @@ def canonical_campaign_name(
             message = f"Original design sizes for {material!r} must be positive integers."
             raise ValueError(message)
         members.append("-".join((material_registry.material_slug(material), *map(str, counts))))
-    components = ["+".join(members), token, f"sobol-seed-{root_seed}"]
+    return _joined_name(members, designs, sobol_design_token(root_seed, ood_units), horizon_hours)
+
+
+def point_list_campaign_name(
+    designs: Mapping[str, Mapping[str, int]],
+    *,
+    root_seed: int,
+    point_list_sha256: str,
+    horizon_hours: float | None,
+) -> str:
+    """Name an authored point list: ``<slug>-<n>`` per material with its point count, the domain token, then ``points-<digest>-seed-<root_seed>``.
+
+    ``<digest>`` is the first :data:`LIST_DIGEST_CHARACTERS` characters of the canonical list digest, so two lists
+    of the same sizes name different Sources; the horizon token follows :func:`canonical_campaign_name`.
+    """
+    if not isinstance(point_list_sha256, str) or _DIGEST.fullmatch(point_list_sha256) is None:
+        message = "Point-list digest must be one lowercase SHA-256 value."
+        raise ValueError(message)
+    members = [f"{material_registry.material_slug(material)}-{sum(designs[material].values())}" for material in _ordered_materials(designs)]
+    digest = point_list_sha256[:LIST_DIGEST_CHARACTERS]
+    return _joined_name(members, designs, f"points-{digest}-seed-{_root_seed(root_seed)}", horizon_hours)
+
+
+def _ordered_materials(designs: Mapping[str, Mapping[str, int]]) -> tuple[str, ...]:
+    """Return the design's materials in registry order; an empty design is refused."""
+    ordered = material_registry.ordered_materials(list(designs))
+    if not ordered:
+        message = "Campaign must declare at least one material."
+        raise ValueError(message)
+    return ordered
+
+
+def _root_seed(root_seed: object) -> int:
+    """Return one validated unsigned 32-bit root seed."""
+    if isinstance(root_seed, bool) or not isinstance(root_seed, int) or not 0 <= root_seed < 2**32:
+        message = "Campaign root_seed must be an unsigned 32-bit integer."
+        raise ValueError(message)
+    return root_seed
+
+
+def _joined_name(members: list[str], designs: Mapping[str, Mapping[str, int]], design_component: str, horizon_hours: float | None) -> str:
+    """Join the material members, the derived domain token, the design component and a deviating horizon into one checked name."""
+    components = ["+".join(members), domain_token(domain_profile(designs)), design_component]
     if horizon_hours is not None:
         components.append(horizon_token(horizon_hours))
     name = "__".join(components)

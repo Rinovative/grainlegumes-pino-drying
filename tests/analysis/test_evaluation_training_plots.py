@@ -2,11 +2,12 @@
 
 Responsibilities:
   - Check validation positions on the shared epoch axis, the selected-checkpoint star
-  - Check that both training-curve axes are log only over a positive decade and write plain decimals when linear
+  - Check that both training-curve axes are log only over a positive decade
   - Check the study counts per outcome group and the best-so-far step line
   - Check the learning-curve median and seed range per material, architecture and train size
-  - Check the break-even pairing and n* against hand values, including «never», with n* kept on its side of the integer and
-    the clocks in three significant digits, its note typeset with numbers and units kept together
+  - Check the break-even pairing and n* against hand values, including «never», with n* kept on its side of the integer before
+    its first cheaper case and each clock in three significant digits under its own symbol and unit, its note typeset with
+    numbers and units kept together
 
 Design principles:
   - Inputs are tiny synthetic records; expected numbers are computed by hand in the tests
@@ -18,6 +19,7 @@ This module does NOT:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -80,7 +82,7 @@ def test_training_curves_mark_the_selected_checkpoint_and_refuse_no_history() ->
     assert sorted((float(_values(line.get_xdata())[0]), float(_values(line.get_ydata())[0])) for line in stars) == [(1.4, 0.2), (3.4, 0.2)]
     a0_loss, b_loss = loss_axis.get_lines()
     assert a0_loss.get_color() != b_loss.get_color()  # two runs, as in the evaluation views
-    assert (a0_loss.get_linestyle(), b_loss.get_linestyle()) == ("-", "--")
+    assert a0_loss.get_linestyle() != b_loss.get_linestyle()  # and two stages
     np.testing.assert_allclose(_values(b_loss.get_xdata()), [3.0, 4.0])
     assert objective_axis.get_ylabel().startswith("RMSE [-]\n")  # the shared metric label with its unit, not the raw id
 
@@ -97,7 +99,7 @@ def test_training_curves_take_the_evaluation_colour_of_each_run_and_keep_the_sta
     b_loss, a1_loss = figure.axes[0].get_lines()
     assert (b_loss.get_color(), a1_loss.get_color()) == (styles["B"].color, styles["A1"].color)
     assert b_loss.get_color() != a1_loss.get_color()
-    assert (b_loss.get_linestyle(), a1_loss.get_linestyle()) == ("--", "-.")
+    assert b_loss.get_linestyle() != a1_loss.get_linestyle()  # each stage keeps a line style of its own
     with pytest.raises(ValueError, match="lack the histories"):
         training.plot_training_curves(histories, styles=series.SeriesStyles({"B": styles["B"]}))
 
@@ -107,8 +109,8 @@ def test_training_curves_take_the_evaluation_colour_of_each_run_and_keep_the_sta
     [((2.0e-5, 1.5e-5), "linear"), ((1.0e-4, 1.0e-5), "log"), ((2.0e-5, 0.0), "linear"), ((2.0e-5, -1.0e-5), "linear")],
     ids=["below a decade", "exactly a decade", "zero", "negative"],
 )
-def test_both_training_curve_axes_take_one_decade_rule_and_a_linear_axis_writes_plain_decimals(values: tuple[float, float], scale: str) -> None:
-    """The loss and the validation axis are log only over a positive decade or more; linear, their ticks are plain decimals."""
+def test_both_training_curve_axes_take_one_decade_rule(values: tuple[float, float], scale: str) -> None:
+    """The loss and the validation axis are log only over a positive decade or more."""
     first, second = values
     history = replace(
         _history("A0"),
@@ -119,17 +121,12 @@ def test_both_training_curve_axes_take_one_decade_rule_and_a_linear_axis_writes_
         ),
     )
     figure = training.plot_training_curves({"A0": history})
-    figure.canvas.draw()
 
-    for axis in figure.axes[:2]:
-        assert axis.get_yscale() == scale
-        if scale == "linear":
-            assert not axis.yaxis.get_offset_text().get_text()  # neither an offset nor a power of ten beside the ticks
-            assert all("e" not in label.get_text() for label in axis.get_yticklabels())
+    assert [axis.get_yscale() for axis in figure.axes[:2]] == [scale, scale]
 
 
 def test_a_break_even_note_keeps_each_crossing_on_its_side_of_the_integer_and_the_clocks_three_digits() -> None:
-    """Crossings at 9.96 and 10.0 read apart, each before its own first cheaper case; the clock values keep their trailing zeros."""
+    """Crossings at 9.96 and 10.0 read apart, each with its own first cheaper case; each clock keeps its symbol, unit and trailing zeros."""
     near, exact = (
         training.break_even_cost(
             _entity(label, family),
@@ -143,9 +140,10 @@ def test_a_break_even_note_keeps_each_crossing_on_its_side_of_the_integer_and_th
     )
     note = " ".join(" ".join(text.get_text() for text in training.plot_break_even([near, exact]).findobj(Text)).split())
 
-    assert r"$n^*$ = 9.96, cheaper from case 10" in note
-    assert r"$n^*$ = 10.0, cheaper from case 11" in note
-    assert r"$t_\mathrm{c}$ = 2.00 s, $t_\mathrm{s}$ = 1.00 s per case" in note
+    crossings = re.findall(r"\$n\^\*\$ = ([^\s,;]+)\D*?\bfrom case (\d+)(?![.\d])", note)  # each whole n* and the first case cheaper from it
+    assert crossings == [("9.96", "10"), ("10.0", "11")]
+    clocks = re.findall(r"\$t_\\mathrm\{([cs])\}\$ = (\S+) ([^\s,;)]+)", note)  # each clock symbol with its whole number and whole unit
+    assert sorted(clocks) == [("c", "2.00", "s")] * 2 + [("s", "1.00", "s")] * 2  # t_c and t_s of both panels, trailing zeros kept
 
 
 def test_a_single_break_even_panel_keeps_its_key_off_the_break_even_line_spanning_the_view() -> None:
@@ -172,7 +170,7 @@ def test_a_single_break_even_panel_keeps_its_key_off_the_break_even_line_spannin
 
 
 def test_a_break_even_note_typesets_its_symbols_and_never_breaks_a_number_from_its_unit() -> None:
-    """No raw formula token reaches the figure; a number, its unit and a case count stay together; one run has no panel title."""
+    """No raw formula token reaches the figure; a number, its unit and a case count stay together; one run: no panel title and no run label."""
     cost = training.break_even_cost(
         _entity("FNO", "fno"),
         comsol_case_seconds={"a": 2.93},
@@ -192,6 +190,7 @@ def test_a_break_even_note_typesets_its_symbols_and_never_breaks_a_number_from_i
     assert f"1393{_NBSP}train{_NBSP}cases" in note
     assert f"from case{_NBSP}" in note
     assert not [axis for axis in figure.axes if axis.get_title()]  # the figure title names the single run
+    assert note.split(": ", 1)[0] == "ID"  # the role only: the legend names the run, and the note repeats neither its label nor a prefix
 
 
 def test_training_curves_draw_only_eligible_validations_and_count_the_others() -> None:

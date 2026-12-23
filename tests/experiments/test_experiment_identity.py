@@ -4,6 +4,8 @@ Responsibilities:
   - Check scientific identity, layout paths, and authored-source provenance separation
   - Check that resolution records the producer digests and that saved configs keep that evidence under code drift
   - Check parent-record binding of the matched A0/B/A1 children and of the persisted identity
+  - Check that a parent label above the path-component limit is a label that the record and grouped artifact evidence admit,
+    while a separator stays refused
 
 Design principles:
   - The readable layout binds one scientific content per name while authored presentation remains provenance
@@ -22,6 +24,7 @@ import pytest
 from support import configs, run_state
 
 from src import common, learning
+from src.analysis.evaluation import evaluation_transient_artifact as evaluation_artifact
 from src.experiments.config import experiments_config_loader as config_loader
 
 if TYPE_CHECKING:
@@ -105,6 +108,36 @@ def test_parent_record_uses_content_layout_and_relative_children(tmp_path: Path)
     (path.parent / "b").mkdir()
     with pytest.raises(FileExistsError, match="Matching experiment already exists"):
         identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
+
+
+def test_a_parent_label_above_the_component_limit_is_a_label_the_record_and_its_artifact_evidence_admit(tmp_path: Path) -> None:
+    """A long revision lifts the parent label above 255 bytes while every path component fits; record and artifact evidence admit it.
+
+    The parent label joins family, config and seed group and never names a directory, so only its shape is checked.
+    """
+    raw = config_loader.apply_training_overrides(configs.transient_matched_config(), revision="r" * 210)
+    record = _record(_plan(tmp_path, raw), configs.write_yaml(tmp_path / "plan.yaml", raw))
+    assert len(record["parent_label"].encode()) > 255
+    marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
+    assert identity.validate_transient_experiment_record(json.loads(marker.read_text(encoding="utf-8")))["parent_label"] == record["parent_label"]
+    evidence = {
+        "kind": "grouped",
+        "parent_available": True,
+        "parent_label": record["parent_label"],
+        "parent_identity_sha256": record["parent_identity_sha256"],
+        "source_repository": {"commit": "c" * 40, "dirty": False},
+        "child_source_repository": {"commit": "c" * 40, "dirty": True},
+    }
+    assert evaluation_artifact._validate_parent_experiment_evidence(evidence)["parent_label"] == record["parent_label"]
+
+    # A separator stays refused; the record's digest is recomputed so that only the label check can refuse it.
+    separated = {**record, "parent_label": "a/b"}
+    payload = {key: value for key, value in separated.items() if key not in {"parent_identity_sha256", "source_repository", "authored_config"}}
+    separated["parent_identity_sha256"] = common.serialization.canonical_json_sha256(payload)
+    with pytest.raises(ValueError, match="parent_label must be a single non-empty path component"):
+        identity.validate_transient_experiment_record(separated)
+    with pytest.raises(ValueError, match="parent experiment label must be a single non-empty path component"):
+        evaluation_artifact._validate_parent_experiment_evidence({**evidence, "parent_label": "a/b"})
 
 
 def test_readonly_child_navigation_binds_saved_identity_and_admits_training_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -179,7 +179,14 @@ def test_malformed_entries_fail_closed(tmp_path: Path, mutate: Callable[[dict[st
 
     with pytest.raises(RuntimeError, match="Identity registry entry is invalid"):
         registry.lookup(_DIGEST)
-    entry_path.write_text("{not json", encoding="utf-8")
+
+
+def test_unparsable_entry_fails_closed(tmp_path: Path) -> None:
+    """An entry that is not JSON is an error, never a free slot for a duplicate."""
+    registry = _registry(tmp_path)
+    _bind(registry, tmp_path / "run")
+    common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST).write_text("{not json", encoding="utf-8")
+
     with pytest.raises(RuntimeError, match="not valid JSON"):
         registry.lookup(_DIGEST)
 

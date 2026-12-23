@@ -2,12 +2,16 @@
 
 Responsibilities:
   - Build test-owned campaigns, templates, export mappings, and controllable fake solver processes
+  - Write transient templates as small .mph zips whose dmodel.xml defines the checked formulas in the real COMSOL format
   - Expose plain builders so session-scoped fixtures can reuse the same synthetic inputs
   - Re-encode a stored input container equivalently for identity-independence checks
+  - Build a complete fake-COMSOL lentil Source, once per session for the shared steady template, and copy it per test
   - Register the fake Slurm fixtures that node-mode campaign tests share
 
 Design principles:
   - Generation fixtures isolate Slurm job identity and bind synthetic cases to exact fake commits
+  - A session template is never used in place; every test that reads or writes a Source gets its own copy
+  - A copied Source carries its own fake COMSOL, which its frozen plan names by command name, never by the template's path
 
 This module does NOT:
   - Run licensed COMSOL or validate physical solver accuracy
@@ -17,9 +21,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import shutil
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from xml.sax.saxutils import quoteattr
 
 import h5py
 import numpy as np
@@ -27,11 +35,12 @@ import pytest
 import yaml
 
 from src import common, generation
+from src.generation.cases import generation_cases_config as config_service
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.runtime import generation_runtime_license as license_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 pytest_plugins = ("support.fake_slurm",)
 
@@ -41,6 +50,54 @@ FIXTURE_DESIGN_KIND = "test"  # The design kind of the fixture campaign's single
 _TEST_STEADY_SEED = 41001
 _TEST_TRANSIENT_SEED = 41002
 _TEST_GRID = {"nx": 17, "ny": 11}
+# Test-owned output times in hours, so a change of the maintained horizon never reaches a synthetic campaign; the fake
+# COMSOL writes three states by default, so the 169 output times cost only schedule arrays.
+_TEST_TIME = {"start": 0.0, "stop": 168.0, "interval": 1.0}
+_SOURCE_PROJECT = "project"
+_SOURCE_STORAGE = "scientific-storage"
+_SOURCE_SOLVER = "solver"
+# The real dmodel.xml element and parameter format of a transient template's named expressions and Global Equations.
+_TRANSIENT_DMODEL = """<?xml version="1.0" encoding="UTF-8"?>
+<Model>
+{expressions}
+<PhysicsFeature op="GlobalEquations" tag="ge1" name="Global Equations 1">
+<param T="33" param="name" value="2|1,'M_v_in'|1,'M_v_out'"/>
+<param T="33" param="equation" value="2|1,'M_v_int-m_dot_v_in'|1,'M_v_outt-m_dot_v_out'"/>
+<param T="33" param="initialValueU" value="2|1,'0'|1,'0'"/>
+<param T="33" param="initialValueUt" value="2|1,'0'|1,'0'"/>
+</PhysicsFeature>
+</Model>
+"""
+_ZIP_ENTRY_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def synthetic_transient_dmodel() -> str:
+    """Return a dmodel.xml that defines every checked formula with the table's text, spaces kept, and both cumulative-vapour ODEs."""
+    lines = [
+        f'<expressions T="31" name="{name}" expr={quoteattr(config_service._FINAL_PHYSICAL_FORMULAS[name])} descr="synthetic"/>'
+        for name in sorted(config_service._TEMPLATE_CHECKED_FORMULAS)
+    ]
+    return _TRANSIENT_DMODEL.format(expressions="\n".join(lines))
+
+
+def write_synthetic_template(template_path: Path, *, dmodel: str | None, note: str) -> None:
+    """Write one deterministic .mph zip (with ``dmodel.xml`` unless None) and its adjacent digest sidecar."""
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(template_path, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("fileversion", _ZIP_ENTRY_TIME), note)
+        if dmodel is not None:
+            archive.writestr(zipfile.ZipInfo("dmodel.xml", _ZIP_ENTRY_TIME), dmodel)
+    template_path.with_suffix(".sha256").write_text(f"{hashlib.sha256(template_path.read_bytes()).hexdigest()}\n", encoding="utf-8")
+
+
+def _write_profile_template(template_path: Path, simulation_profile: str, *, note: str) -> None:
+    """Write a passing synthetic transient template or opaque steady template bytes, each with its sidecar."""
+    if simulation_profile == profiles.TRANSIENT_DRYING_PROFILE:
+        write_synthetic_template(template_path, dmodel=synthetic_transient_dmodel(), note=note)
+        return
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_bytes(f"{note}\n".encode())
+    template_path.with_suffix(".sha256").write_text(f"{hashlib.sha256(template_path.read_bytes()).hexdigest()}\n", encoding="utf-8")
 
 
 def _profile_configuration(
@@ -143,13 +200,7 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
     profiles_root.mkdir(parents=True, exist_ok=True)
     for profile_id in profiles.available_profiles():
         template_relative_path = f"templates/catalog_{profile_id}.mph"
-        template_path = project_root / template_relative_path
-        template_path.parent.mkdir(parents=True, exist_ok=True)
-        template_path.write_bytes(f"synthetic catalog template for {profile_id}\n".encode())
-        template_path.with_suffix(".sha256").write_text(
-            f"{hashlib.sha256(template_path.read_bytes()).hexdigest()}\n",
-            encoding="utf-8",
-        )
+        _write_profile_template(project_root / template_relative_path, profile_id, note=f"synthetic catalog template for {profile_id}")
         profile = _profile_configuration(profile_id, repeated_airflow_times=False)
         profile["template"] = template_relative_path
         (profiles_root / f"{profile_id}.yaml").write_text(
@@ -170,6 +221,7 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         natural_count: int = _DEFAULT_CASE_COUNT,
         designs: Mapping[str, int] | None = None,
         parameter_ood_count: int = 0,
+        parameter_ood_units: Sequence[str] = ("airflow.superficial_velocity", "pressure_bc.plateau_width"),
         startup_ramp_enabled: bool = True,
         startup_ramp_duration_h: float = 0.25,
         max_admission_cases: int = 1,
@@ -193,21 +245,15 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
             **_TEST_GRID,
             **({} if grid_overrides is None else dict(grid_overrides)),
         }
+        common["time"] = dict(_TEST_TIME)
         operations = _production_yaml("physical_model/fixed_bed.yaml")
         operations["boundary_schedule"]["startup_ramp"] = {
             "enabled": startup_ramp_enabled,
-            "duration_h": startup_ramp_duration_h,
-            "initial_equilibrium_rh_dry_margin": 0.05,
-            "max_relative_humidity": 0.90,
+            "duration_minutes": 60.0 * startup_ramp_duration_h,
         }
         template_relative_path = f"templates/{simulation_profile}_{campaign_number}.mph"
         template_path = project_root / template_relative_path
-        template_path.parent.mkdir(parents=True, exist_ok=True)
-        template_path.write_bytes(f"synthetic COMSOL template for {simulation_profile} #{campaign_number}\n".encode())
-        template_path.with_suffix(".sha256").write_text(
-            f"{hashlib.sha256(template_path.read_bytes()).hexdigest()}\n",
-            encoding="utf-8",
-        )
+        _write_profile_template(template_path, simulation_profile, note=f"synthetic COMSOL template for {simulation_profile} #{campaign_number}")
         profile = _profile_configuration(simulation_profile, repeated_airflow_times=repeated_airflow_times)
         profile["template"] = template_relative_path
         execution = _production_yaml("execution.yaml")
@@ -236,7 +282,8 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
                 "poll_interval_seconds": poll_interval_seconds,
             }
         )
-        # One case plus the 600 s publication margin and a test-owned reserve must fit into a fresh node job.
+        # The node worker's case start (timeout + 600 s publication margin + 120 s step start wait) plus a test-owned
+        # reserve must fit a fresh node job.
         wall_seconds = max(1, int(float(timeout))) + 900
         derived_wall_time = f"{wall_seconds // 3600:02d}:{(wall_seconds % 3600) // 60:02d}:{wall_seconds % 60:02d}"
         execution["node_job"].update(
@@ -284,7 +331,7 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         campaign_seed = _TEST_STEADY_SEED if simulation_profile == "steady_flow" else _TEST_TRANSIENT_SEED
         # One natural-support design (the test design kind) keeps a single batch of natural_count cases unless designs are given.
         material_designs = {FIXTURE_DESIGN_KIND: natural_count} if designs is None else dict(designs)
-        campaign_name = f"lentil-{'-'.join(map(str, material_designs.values()))}__ref-range__sobol-seed-{campaign_seed}"
+        campaign_name = f"lentil-{'-'.join(map(str, material_designs.values()))}__ref-range__sobol2-seed-{campaign_seed}"
         campaign = {
             "schema_kind": "generation_source_campaign",
             "sources_config": "sources.yaml",
@@ -295,7 +342,11 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
             "profile_config": "profile.yaml",
             "execution_config": "execution.yaml",
             "materials": [_TEST_MATERIAL_FAMILY],
-            "sampling": {"seed_base": campaign_seed, "designs": {_TEST_MATERIAL_FAMILY: material_designs}},
+            "sampling": {
+                "seed_base": campaign_seed,
+                "designs": {_TEST_MATERIAL_FAMILY: material_designs},
+                **({"parameter_ood_units": list(parameter_ood_units)} if "parameter_ood" in material_designs else {}),
+            },
         }
         config_path = directory / f"{campaign_name}.yaml"
         config_path.write_text(yaml.safe_dump(campaign, sort_keys=False), encoding="utf-8")
@@ -397,6 +448,98 @@ def successful_source_case(campaign_name: str, batch: Any, case_index: int, stor
     return provenance
 
 
+@dataclass(frozen=True, slots=True)
+class FakeSource:
+    """A complete fake-COMSOL lentil Source below one root: project in ``project/``, storage in ``scientific-storage/``, solver in ``solver/``."""
+
+    root: Path
+    source_name: str
+
+    @property
+    def project(self) -> Path:
+        """Return the project root that must be ``PROJECT_ROOT`` while the Source is read."""
+        return self.root / _SOURCE_PROJECT
+
+    @property
+    def storage(self) -> Path:
+        """Return the storage root that holds the Source."""
+        return self.root / _SOURCE_STORAGE
+
+    @property
+    def solver_directory(self) -> Path:
+        """Return the directory of the fake COMSOL that the frozen plan names by command name; it leads ``PATH`` for a solve."""
+        return self.root / _SOURCE_SOLVER
+
+
+def build_fake_source(root: Path, *, simulation_profile: str, designs: Mapping[str, int]) -> FakeSource:
+    """Run and decide every case of one lentil Source below ``root`` and write its campaign run record.
+
+    The frozen plan names the fake COMSOL in ``root / "solver"`` by its command name, so every copy that puts its own
+    solver directory first on ``PATH`` solves with its own executable. The caller owns ``PROJECT_ROOT``; it must be
+    ``root / "project"`` while the Source builds.
+    """
+    storage = root / _SOURCE_STORAGE
+    solver = root / _SOURCE_SOLVER
+    solver.mkdir(parents=True)
+    executable = write_fake_comsol(solver)
+    factory = make_generation_config_factory(root / _SOURCE_PROJECT)
+    config_path, _template = factory(simulation_profile=simulation_profile, executable=Path(executable.name), designs=dict(designs))
+    campaign = generation.cases.config.load_campaign_config(config_path)
+    generation.lifecycle.create_campaign(campaign, storage_root=storage)
+    input_sources: dict[str, dict[str, Any]] = {}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("PATH", f"{solver}{os.pathsep}{os.environ['PATH']}")
+        for batch in campaign.batches:
+            inputs = generation.cases.input_generation.generate_input_cases(batch, len(batch.case_indices), storage_root=storage)
+            for case_index in batch.case_indices:
+                successful_source_case(campaign.source_name, batch, case_index, storage, root / "work")
+            input_sources[batch.batch_name] = {
+                "input_generation_id": inputs.input_generation_id,
+                "source_git_commit": "a" * 40,
+                "case_indices": list(batch.case_indices),
+            }
+    run_id = generation.campaign.campaign_run_id(campaign, git_commit="a" * 40)
+    evidence = generation.publication.campaign_evidence
+    run_dir = evidence.campaign_run_directory(run_id, storage_root=storage)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = generation.campaign._new_campaign_manifest(
+        campaign,
+        run_id=run_id,
+        requested_commit="a" * 40,
+        run_directory=run_dir,
+        scheduler_log_directory=root / "logs",
+        storage_root=storage,
+        input_sources=input_sources,
+    )
+    common.serialization.atomic_write_json(evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
+    return FakeSource(root, campaign.source_name)
+
+
+def copy_fake_source(source: FakeSource, root: Path) -> FakeSource:
+    """Copy the project, storage and solver of ``source`` below ``root`` and return the copy.
+
+    Source records locate cases relative to their storage root, configurations relative to ``PROJECT_ROOT`` and the fake
+    COMSOL by command name, so the copy is admitted and solves at its new root, as after a storage restore. The run
+    record keeps the template's absolute storage root as provenance; every reader of a copy passes the copy's storage root.
+    """
+    copied = FakeSource(root, source.source_name)
+    for name in (_SOURCE_PROJECT, _SOURCE_STORAGE, _SOURCE_SOLVER):
+        shutil.copytree(source.root / name, copied.root / name, symlinks=True)
+    return copied
+
+
+@pytest.fixture(scope="session")
+def steady_source_template(tmp_path_factory: pytest.TempPathFactory) -> FakeSource:
+    """Build one steady Source of three Train, one validation and one test case per session; use it only through copies."""
+    root = tmp_path_factory.mktemp("steady-source")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+        monkeypatch.setenv("GENERATION_GIT_COMMIT", "a" * 40)
+        monkeypatch.setenv("STORAGE_ROOT", str(root / "scientific-storage"))
+        monkeypatch.setenv("PROJECT_ROOT", str(root / "project"))
+        return build_fake_source(root, simulation_profile="steady_flow", designs={"train": 3, "validation": 1, "test": 1})
+
+
 @pytest.fixture
 def fake_comsol(tmp_path: Path) -> Path:
     """Return an executable emitting complete synthetic outputs for both profiles."""
@@ -492,7 +635,8 @@ def runtime_scalar_values(arguments, case):
     values = arguments[arguments.index("-plist") + 1].split(",")
     indices = arguments[arguments.index("-pindex") + 1].split(",")
     fixed_names = ["Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max"]
-    expected_names = [entry["name"] for entry in runtime_entries] + fixed_names
+    template_fixed_names = "p_out p_ref cp_w h_fg d_wall k_wall h_ext D_v_air M_v f_wet_dm_max T_flow_ref t_stop_grid".split()
+    expected_names = [entry["name"] for entry in runtime_entries] + fixed_names + template_fixed_names
     expected_indices = [str(index) for index in range(1, len(expected_names) + 1)]
     if names != expected_names or indices != expected_indices or len(values) != len(expected_names):
         raise RuntimeError("fake COMSOL received a misordered or incomplete runtime scalar vector")
@@ -535,8 +679,6 @@ def runtime_scalar_values(arguments, case):
     times = [float(row["t"]) for row in schedule]
     if not times or times[0] != 0 or times[-1] < float(fixed["t_max"][:-3]) - 1e-9:
         raise RuntimeError("fake COMSOL end time exceeds the canonical schedule")
-    if len(times) > 1 and not any(abs((right - left) - float(fixed["dt_out"][:-3])) <= 1e-9 for left, right in zip(times, times[1:])):
-        raise RuntimeError("fake COMSOL output interval disagrees with the canonical schedule")
     return parsed
 
 
@@ -717,6 +859,12 @@ try:
         mapping_export_mode = os.environ.get("FAKE_COMSOL_MAPPING_EXPORT_MODE", "canonical")
         if mapping_export_mode not in {"canonical", "mismatch", "missing"}:
             raise RuntimeError(f"unsupported fake mapping export mode: {mapping_export_mode}")
+        # An incomplete export that still ends with exit 0: one grid node missing from the transient states, the regular
+        # state at 1 h missing from every export before the exact stop, the last stored state missing from the global
+        # series, or the global series a quarter hour off the stored states.
+        export_defect = os.environ.get("FAKE_COMSOL_EXPORT_DEFECT", "none")
+        if export_defect not in {"none", "missing_node", "missing_state", "short_global", "offset_global"}:
+            raise RuntimeError(f"unsupported fake export defect: {export_defect}")
         repeated = os.environ.get("FAKE_COMSOL_REPEAT_AIRFLOW") == "1"
         varying = os.environ.get("FAKE_COMSOL_VARY_AIRFLOW") == "1"
         static_names = ["x", "y", "Kxx", "Kxy", "Kyy", "eps_bed", "p_in_bc"]
@@ -765,10 +913,19 @@ try:
             airflow_path.unlink()
         if transient_profile:
             transient_time_mode = os.environ.get("FAKE_COMSOL_TRANSIENT_TIME_MODE", "exact_stop")
+            reported_final_time = None
+            grid_wet = {}  # f_wet_dm per output time of the stop-grid modes
             if transient_time_mode == "exact_stop":
                 state_times = (0.0, 1.0, 1.5)
             elif transient_time_mode == "short_rollout":
                 state_times = (0.0, 1.0, 2.0, 2.5)
+            elif transient_time_mode == "early_end":
+                # Exit 0 with complete exports at a regular time, the target unreached and the horizon not either.
+                state_times = (0.0, 1.0, 2.0)
+            elif transient_time_mode == "near_horizon_exact_stop":
+                # The 1 h ticks, then an unreached exact stop whose t_final COMSOL reports apart from it; the test sets both times.
+                exact_stop_time, reported_final_time = map(float, os.environ["FAKE_COMSOL_NEAR_HORIZON_STOP"].split(","))
+                state_times = (*map(float, range(math.ceil(exact_stop_time))), exact_stop_time)
             elif transient_time_mode == "configured_horizon":
                 parameter_names = sys.argv[sys.argv.index("-pname") + 1].split(",")
                 parameter_values = sys.argv[sys.argv.index("-plist") + 1].split(",")
@@ -778,8 +935,31 @@ try:
                 state_times = tuple(index * interval for index in range(round(stop / interval) + 1))
             elif transient_time_mode == "post_horizon":
                 state_times = (*map(float, range(169)), 172.2885558527809)
+            elif transient_time_mode == "configured_post_horizon":
+                # The configured output times plus one adaptive state past the configured stop.
+                parameter_names = sys.argv[sys.argv.index("-pname") + 1].split(",")
+                parameter_values = sys.argv[sys.argv.index("-plist") + 1].split(",")
+                controls = dict(zip(parameter_names, parameter_values))
+                stop = float(controls["t_max"][:-3])
+                interval = float(controls["dt_out"][:-3])
+                state_times = (*(index * interval for index in range(round(stop / interval) + 1)), stop + 4.2885558527809)
+            elif transient_time_mode in {"stop_grid", "rewet"}:
+                # FINAL247d's stop: the run ends at the first output time on a t_stop_grid multiple whose f_wet_dm is at or
+                # below f_wet_dm_max, else at the horizon. f_wet_dm falls from 1 to 0.04 at the first output time; "rewet"
+                # rises to 0.08 at the second and stays there, so on a stop grid coarser than the output it never stops.
+                controls = dict(zip(sys.argv[sys.argv.index("-pname") + 1].split(","), sys.argv[sys.argv.index("-plist") + 1].split(",")))
+                stop, interval, grid = (float(controls[name][:-3]) for name in ("t_max", "dt_out", "t_stop_grid"))
+                for index in range(round(stop / interval) + 1):
+                    state_time = index * interval
+                    grid_wet[state_time] = 1.0 if index == 0 else 0.04 if index == 1 or transient_time_mode == "stop_grid" else 0.08
+                    on_grid = abs(state_time / grid - round(state_time / grid)) < 1e-9
+                    if on_grid and grid_wet[state_time] <= float(controls["f_wet_dm_max"]):
+                        break
+                state_times = tuple(grid_wet)
             else:
                 raise RuntimeError(f"unsupported fake transient time mode: {transient_time_mode}")
+            if export_defect == "missing_state":
+                state_times = tuple(state_time for state_time in state_times if state_time != 1.0)
             water_by_time = {state_time: [] for state_time in state_times}
             f_wet_by_time = {
                 state_time: (
@@ -790,11 +970,13 @@ try:
                         transient_time_mode == "exact_stop"
                         or (transient_time_mode == "short_rollout" and state_time == state_times[-1])
                         or (transient_time_mode == "post_horizon" and state_time > 168.0)
+                        or (transient_time_mode == "configured_post_horizon" and state_time == state_times[-1])
                     )
                     else 0.08
                 )
                 for state_time in state_times
             }
+            f_wet_by_time.update(grid_wet)
             with (exports / "transient.csv").open("w", encoding="utf-8", newline="") as stream:
                 logical_units = (
                     ("t", "h"),
@@ -821,7 +1003,7 @@ try:
                         ("Expressions", len(names)),
                     ],
                 )
-                for source, rho in zip(inputs, rho_values):
+                for node_index, (source, rho) in enumerate(zip(inputs, rho_values)):
                     row = []
                     for state_time in state_times:
                         initial_water = rho * float(source["X_0_db_field"])
@@ -840,7 +1022,8 @@ try:
                                 w_int,
                             )
                         )
-                    writer.writerow(row)
+                    if export_defect != "missing_node" or node_index < len(inputs) - 1:
+                        writer.writerow(row)
             with (exports / "globals.csv").open("w", encoding="utf-8", newline="") as stream:
                 names = [
                     "T_amb (K)",
@@ -856,6 +1039,13 @@ try:
                     "mt_mass_balance (kg/s)",
                     "T_out_mean (K)",
                     "phi_out_mean (1)",
+                    "M_v_in (kg)",
+                    "M_v_out (kg)",
+                    "E_bed (J)",
+                    "H_in (W)",
+                    "H_out (W)",
+                    "Q_wall (W)",
+                    "S_w (W)",
                 ]
                 writer = csv.writer(stream, delimiter=";", lineterminator="\n")
                 write_spreadsheet_header(
@@ -863,15 +1053,22 @@ try:
                     names,
                     [("Model", "model.mph"), ("Expressions", len(names))],
                 )
-                for state_time in state_times:
+                initial_storage = None
+                global_times = state_times[:-1] if export_defect == "short_global" else state_times
+                for state_time in global_times:
                     water_values = water_by_time[state_time]
                     weighted_water = sum(water * weight for water, weight in zip(water_values, cell_weights))
                     bulk = weighted_water / (weighted_dry + weighted_water)
+                    # Cumulative masses start at zero and close the total water balance exactly: inflow at the
+                    # exported inlet rate, outflow whatever the storage change leaves.
+                    storage = 0.8 * 9e-6 * weighted_water + 1.0 + 0.1 * state_time
+                    initial_storage = storage if initial_storage is None else initial_storage
+                    vapour_in = 0.02 * 3600.0 * state_time
                     writer.writerow(
                         [
                             scalars["T_amb"],
                             state_time,
-                            state_time,
+                            state_time + (0.25 if export_defect == "offset_global" else 0.0),
                             bulk,
                             f_wet_by_time[state_time],
                             0.8 * 9e-6 * weighted_water,
@@ -882,6 +1079,13 @@ try:
                             0.0,
                             296.0 - 0.1 * state_time,
                             0.5 - 0.01 * state_time,
+                            vapour_in,
+                            vapour_in + initial_storage - storage,
+                            1.0e6 - 10.0 * state_time,
+                            5.0,
+                            4.0,
+                            0.5,
+                            0.1,
                         ]
                     )
             with (exports / "status.csv").open("w", encoding="utf-8", newline="") as stream:
@@ -908,7 +1112,7 @@ try:
                     [
                         scalars["T_amb"],
                         0.0,
-                        final_time,
+                        final_time if reported_final_time is None else reported_final_time,
                         f_wet_by_time[final_time],
                         bulk,
                         maximum,

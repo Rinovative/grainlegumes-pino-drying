@@ -5,6 +5,8 @@ Responsibilities:
   - Show the fresh admissions against the effective admission cap, marking a derived cap as following the plan rates
   - Derive stable state and solver-advancement render signatures
   - Bound automatic active-case output without hiding explicit status detail
+  - Summarize each recorded per-case QA field of the successful cases (median, minimum, maximum, three largest cases),
+    a field without any finite value as n=0
   - Render the driver's live board (one line per case and the counts) at state changes, and one compact line per running case every minute
   - Print one timestamped line for every case that changes its board group, or its detail while it stays failed, with the reason
 
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from datetime import UTC, datetime
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
@@ -38,6 +41,7 @@ _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3_600
 _MAX_ACTIONABLE_DETAILS = 20
 _MAX_RECENT_FAILURES = 3
+_QA_LARGEST_CASES = 3
 _MAX_OLDER_FAILURE_GROUPS = 8
 _MAX_REASON_CHARACTERS = 160
 _MAX_EVIDENCE_PATH_CHARACTERS = 80
@@ -556,6 +560,29 @@ def _grouped_population_rows(cases: Sequence[Mapping[str, Any]]) -> list[str]:
     return [*(f"  {label}: {count}" for label, count in counts.items()), f"  total: {len(cases)}"]
 
 
+def _case_qa_rows(cases: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Return, per QA field the successful cases record, its count, median, minimum, maximum and three largest cases (n=0 without a finite value)."""
+    samples: dict[str, list[tuple[float, str]]] = {}
+    for case in cases:
+        qa = case.get("case_qa")
+        for name, value in qa.items() if isinstance(qa, dict) else ():
+            number = _float_value(value)
+            values = samples.setdefault(str(name), [])
+            if number is not None:
+                values.append((number, f"{_group_label(case)}/{_text(case.get('case_id'))}"))
+    rows = []
+    for name, values in samples.items():
+        numbers = [number for number, _label in values]
+        largest = sorted(values, key=lambda item: (-item[0], item[1]))[:_QA_LARGEST_CASES]
+        rows.append(
+            f"  {name}: n={len(numbers)}  median={statistics.median(numbers):.4g}  min={min(numbers):.4g}  max={max(numbers):.4g}  "
+            f"largest={', '.join(f'{label} {number:.4g}' for number, label in largest)}"
+            if numbers
+            else f"  {name}: n=0  median=unavailable  min=unavailable  max=unavailable  largest=unavailable"
+        )
+    return rows
+
+
 def _actionable_section(
     lines: list[str],
     title: str,
@@ -670,7 +697,7 @@ def format_campaign_status_summary(
         )
     )
     # Rendered whole: the service bounds each stop by the batch count, and truncation would hide the ways out.
-    lines.extend(f"  {stop}" for stop in (status.get("success_rate_stop"), status.get("admission_cap_stop")) if stop is not None)
+    lines.extend(f"  {stop}" for key in ("success_rate_stop", "admission_cap_stop", "point_list_stop") if (stop := status.get(key)) is not None)
     if buckets["failed"] and runnable_work_remains:
         lines.append(f"Failures: {len(buckets['failed'])} terminal, continuing remaining work")
     detail_limit = _MAX_ACTIONABLE_DETAILS if max_active_cases is None else max_active_cases
@@ -700,6 +727,7 @@ def format_campaign_status_summary(
         maximum=None,
         renderer=_completed_case_lines,
     )
+    _append_section(lines, f"Case QA of successful cases ({len(buckets['successful'])})", _case_qa_rows(buckets["successful"]))
     if buckets["not_admitted"]:
         _append_section(
             lines,
@@ -768,6 +796,7 @@ def campaign_monitor_signatures(status: Mapping[str, Any]) -> tuple[str, str]:
     urgent_payload = {
         "campaign_state": status.get("campaign_state"),
         "success_rate_stop": status.get("success_rate_stop"),
+        "point_list_stop": status.get("point_list_stop"),
         "node_jobs": [
             {key: job.get(key) for key in ("seat", "job_id", "state", "draining", "unresolved_dispatches")}
             for job in status.get("node_jobs") or ()

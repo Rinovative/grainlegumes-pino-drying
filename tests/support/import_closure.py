@@ -8,6 +8,8 @@ Responsibilities:
 
 Design principles:
   - Sources are parsed and never imported or executed
+  - A tree caches each file's analysis, so projections that share members parse them once; each projection still
+    collects the package initializers its own members reach
   - TYPE_CHECKING-only references are ignored; every other static reference counts, wherever it appears in the module
   - A package ``__init__`` that a projection only hashes with its package is not scanned as an importer; as an import target it is always classified
   - An import that reaches no file below the source root is not an intra-``src`` import
@@ -21,7 +23,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -94,6 +96,14 @@ class PackageMaps:
 
 
 @dataclass(frozen=True, slots=True)
+class FileAnalysis:
+    """The runtime references of one module file and the package ``__init__`` maps its resolution read."""
+
+    references: tuple[ImportReference, ...]
+    packages: frozenset[Module]
+
+
+@dataclass(frozen=True, slots=True)
 class _Binding:
     kind: str
     target: Module
@@ -102,13 +112,25 @@ class _Binding:
 
 
 class SourceTree:
-    """Module resolution below one source root; package ``__init__`` files win over same-named modules."""
+    """Module resolution below one source root; package ``__init__`` files win over same-named modules.
+
+    Every lookup and file analysis is cached, so one tree serves any number of projections as long as its files do
+    not change; a changed tree needs a new ``SourceTree``.
+    """
 
     def __init__(self, root: Path) -> None:
         """Bind the tree to the directory that plays the role of the ``src`` package."""
         self.root = root
         self._files: dict[Module, Path | None] = {}
         self._maps: dict[Module, PackageMaps] = {}
+        self._analyses: dict[str, FileAnalysis] = {}
+
+    def analysis(self, relative: str) -> FileAnalysis:
+        """Return the runtime references of one source-relative module and the packages its resolution read."""
+        if relative not in self._analyses:
+            scan = _ModuleScan(self, relative)
+            self._analyses[relative] = FileAnalysis(tuple(scan.runtime_references()), frozenset(scan.packages))
+        return self._analyses[relative]
 
     def file_of(self, module: Module) -> Path | None:
         """Return the file that defines ``module``, or ``None`` if the tree has none."""
@@ -142,11 +164,6 @@ class SourceTree:
         if package not in self._maps:
             self._maps[package] = self._read_package_maps(package)
         return self._maps[package]
-
-    def contradictions(self) -> list[ContradictoryAlias]:
-        """Return the contradictory runtime bindings found in every package ``__init__`` read so far, in a stable order."""
-        found = [contradiction for maps in self._maps.values() for contradiction in maps.contradictions]
-        return sorted(found, key=lambda item: (item.initializer, item.lineno, item.name))
 
     def _read_package_maps(self, package: Module) -> PackageMaps:
         init_file = self.file_of(package)
@@ -226,6 +243,7 @@ class _ModuleScan:
         self.syntax = _parse(tree.root / relative)
         self.references: dict[tuple[str, int], bool] = {}
         self.bindings: dict[str, list[tuple[Module | None, bool]]] = defaultdict(list)
+        self.packages: set[Module] = set()
         self._collect_imports()
         self._collect_attribute_uses()
         self._collect_dynamic_imports()
@@ -235,6 +253,11 @@ class _ModuleScan:
         """Return the references that are not TYPE_CHECKING-only, sorted by line."""
         found = [ImportReference(self.relative, lineno, target) for (target, lineno), type_checking in self.references.items() if not type_checking]
         return sorted(found, key=lambda reference: (reference.lineno, reference.target))
+
+    def _package_maps(self, package: Module) -> PackageMaps:
+        """Read a package ``__init__`` map through the tree and remember that this module reached it."""
+        self.packages.add(package)
+        return self.tree.package_maps(package)
 
     def _reference(self, module: Module, lineno: int, *, type_checking: bool) -> None:
         file = self.tree.file_of(module)
@@ -276,7 +299,7 @@ class _ModuleScan:
         if base is None or self.tree.file_of(base) is None:
             return
         self._reference(base, node.lineno, type_checking=type_checking)
-        maps = self.tree.package_maps(base) if self.tree.is_package(base) else PackageMaps({}, {}, ())
+        maps = self._package_maps(base) if self.tree.is_package(base) else PackageMaps({}, {}, ())
         for imported in node.names:
             name = imported.asname or imported.name
             submodule = (*base, imported.name)
@@ -312,7 +335,7 @@ class _ModuleScan:
         for attribute in attributes:
             if not self.tree.is_package(current):
                 return
-            maps = self.tree.package_maps(current)
+            maps = self._package_maps(current)
             submodule = (*current, attribute)
             if attribute in maps.aliases:
                 current = maps.aliases[attribute]
@@ -347,7 +370,7 @@ class _ModuleScan:
 
 def module_references(tree: SourceTree, relative: str) -> list[ImportReference]:
     """Return the runtime static references from one source-relative module to other ``src`` module files."""
-    return _ModuleScan(tree, relative).runtime_references()
+    return list(tree.analysis(relative).references)
 
 
 def flatten(projection: CodeProjection) -> list[CodeProjection]:
@@ -371,21 +394,32 @@ def is_infrastructure(target: str) -> bool:
     return any(directory.is_relative_to(declared) for declared in common.code_identity.INFRASTRUCTURE_DIRECTORIES)
 
 
-def unclassified_imports(projection: CodeProjection, root: Path) -> list[UnclassifiedImport]:
+def unclassified_imports(projection: CodeProjection, tree: SourceTree) -> list[UnclassifiedImport]:
     """Return every static import of a declared member that the projection and the shared rules leave unclassified.
 
     A target is classified when it is a member, a package ``__init__.py`` (it only exposes aliases, which
     this resolver follows to their modules), declared infrastructure, an exemption of the projection or of
-    a projection it includes, or a cross-task module whose path matches an excluded marker. The package
-    initializers a projection only hashes with their members are not scanned as importers.
+    a projection it includes, or a cross-task module whose path matches an excluded marker. A part's marker no longer
+    names cross-task code when another part of the composition declares a member it matches: a composition that
+    includes both tasks' code (the transient analysis with its steady airflow model) must classify every import of
+    either task. The package initializers a projection only hashes with their members are not scanned as importers.
     """
     parts = flatten(projection)
-    members = set(projection.members(root))
+    members = set(projection.members(tree.root))
     exemptions = {name for part in parts for name in part.exemptions}
-    markers = tuple(sorted({marker for part in parts for marker in part.excluded_markers}))
-    tree = SourceTree(root)
+    own = [replace(part, includes=()).declared_members(tree.root) for part in parts]
+    markers = tuple(
+        sorted(
+            {
+                marker
+                for position, part in enumerate(parts)
+                for marker in part.excluded_markers
+                if not any(is_cross_task(member, (marker,)) for other, declared in enumerate(own) if other != position for member in declared)
+            }
+        )
+    )
     found: dict[tuple[str, str], UnclassifiedImport] = {}
-    for member in projection.declared_members(root):
+    for member in projection.declared_members(tree.root):
         for reference in module_references(tree, member):
             target = reference.target
             if (
@@ -401,11 +435,12 @@ def unclassified_imports(projection: CodeProjection, root: Path) -> list[Unclass
     return list(found.values())
 
 
-def contradictory_aliases(projection: CodeProjection, root: Path) -> list[ContradictoryAlias]:
+def contradictory_aliases(projection: CodeProjection, tree: SourceTree) -> list[ContradictoryAlias]:
     """Return every package ``__init__`` name with different runtime bindings that a member or a hashed initializer reaches."""
-    tree = SourceTree(root)
-    for member in projection.members(root):
-        module_references(tree, member)
+    reached: set[Module] = set()
+    for member in projection.members(tree.root):
+        reached |= tree.analysis(member).packages
         if Path(member).name == _PACKAGE_INIT:
-            tree.package_maps(Path(member).parent.parts)
-    return tree.contradictions()
+            reached.add(Path(member).parent.parts)
+    found = [contradiction for package in reached for contradiction in tree.package_maps(package).contradictions]
+    return sorted(found, key=lambda item: (item.initializer, item.lineno, item.name))

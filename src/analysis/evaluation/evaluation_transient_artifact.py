@@ -2,16 +2,25 @@
 
 Responsibilities:
   - Validate variable-length sequence records and exact scientific identities
-  - Stage deduplicated complete-case payloads with explicit resumable work evidence
+  - Own the step-bound protocol: fixed horizons in hours, whole-hour rolling origins and each case's owed record and
+    unavailable inventory
+  - Stage deduplicated complete-case payloads with explicit resumable work evidence; a kept case is reused only when its
+    records, unavailable inventory and resume evidence are the work of the stage's evaluated step and mode on one clock support
   - Bind completed manifests to payload digests and support lazy case loading
   - Keep the required non-identity timing block outside scientific artifact identity
   - Require the recorded analysis producer in scientific identity and expose a partial stage's recorded resume identity
 
 Design principles:
+  - Chain times are the stored clock's times at the positions k * stride, never multiples of the configured step
+  - A record identity binds the evaluated step and mode, its first and last stored positions, its origin and elapsed time
+    in hours; a chain identity binds the step, its mode and the origin position, so the prefixes of one chain share it
+  - Only fixed horizons that are whole multiples of the evaluated step are evaluated; every other slot is recorded
   - Case bundles retain each distinct prediction chain once per origin, without its first state, and explicit horizon prefixes
   - Chain storage is verified before publication to rebuild every record bit for bit; the loader takes first states from the reference
-  - Increments and invalid masks are rederived from persisted states on load (loaded increments are state differences, not decoded model increments)
-  - Prediction IEEE values and validity evidence are preserved without numerical repair
+  - Increments and invalid masks are rederived from persisted states on load (loaded increments are state differences, not decoded model
+    increments), and the negative-water mark of the predicted target evidence must equal the one recomputed from them
+  - Prediction IEEE values and validity evidence are preserved without numerical repair; a stored state must be the
+    reconstruction of its decoded increment under the run's own water bound, which the sequence identity names
   - Payload paths, manifest inventories and persisted identity fail closed
   - Reading validates the recorded producer strictly and never compares it with the running analysis code
 
@@ -36,12 +45,14 @@ from typing import Any, Final, Literal, NoReturn, cast
 import numpy as np
 import pandas as pd
 
-from src import common
+from src import common, domain
 from src.analysis.artifacts import contracts
+from src.analysis.artifacts.analysis_artifact_plan import STEP_MODES
 from src.analysis.evaluation import evaluation_transient_metrics as transient_metrics
 from src.analysis.evaluation import evaluation_transient_validity as transient_validity
 from src.datasets.contracts import dataset_contracts_grid as grid_contract
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
+from src.learning.models import learning_models_factory as model_factory
 
 TRANSIENT_SEQUENCE_SCHEMA_KIND: Final = "evaluation_transient_sequence"
 TRANSIENT_ARTIFACT_KIND: Final = "transient_sequence"
@@ -51,8 +62,16 @@ STATE_UNITS: Final = tuple(field.unit for field in _STEP_CONTRACT.dynamic_state)
 STATIC_ORDER: Final = tuple(field.name for field in _STEP_CONTRACT.static_spatial_conditioning)
 BOUNDARY_ORDER: Final = tuple(field.name for field in _STEP_CONTRACT.step_boundary_conditioning)
 SCALAR_ORDER: Final = tuple(field.name for field in _STEP_CONTRACT.scalar_conditioning)
-FIXED_HORIZONS: Final = (1, 2, 4, 8, 16, 32, 64, 128)
-TARGET_CRITERION: Final = "dry_solid_mass_fraction_with_local_X_wb_above_X_target_wb_le_f_wet_dm_max"
+FIXED_HORIZONS_H: Final = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
+UNAVAILABLE_REASONS: Final = (
+    "origin_not_on_evaluated_chain",
+    "origin_without_future_support",
+    "requested_fixed_horizon_exceeds_case_future_support",
+)
+_TOLERANCE_H: Final = domain.time_axis.TIME_TOLERANCE_H
+# Names the time to target too: the first linearly interpolated crossing, so a record of the former stop or first-sample
+# times is refused at admission.
+TARGET_CRITERION: Final = "first_linear_crossing_of_dry_solid_mass_fraction_with_local_X_wb_above_X_target_wb_to_f_wet_dm_max"
 _MINIMUM_TRAJECTORY_STATES: Final = 2
 _SPATIAL_AXIS_COUNT: Final = 2
 _SPATIAL_STATE_RANK: Final = 4
@@ -62,16 +81,16 @@ _RESUME_DESCRIPTOR_NAME: Final = ".transient-resume.json"
 _CASE_MANIFEST_DIRECTORY_NAME: Final = ".transient-cases"
 
 EvaluationMode = Literal["teacher_forced_one_step", "autonomous_full", "rolling_origin"]
-DatasetRole = Literal["id", "material_ood", "parameter_ood"]
-DATASET_ROLES: Final[tuple[DatasetRole, ...]] = ("id", "material_ood", "parameter_ood")
-RequestedHorizon = int | Literal["full"]
+DatasetRole = Literal["id", "material_ood", "parameter_ood", "validation"]
+DATASET_ROLES: Final[tuple[DatasetRole, ...]] = ("id", "material_ood", "parameter_ood", "validation")
+RequestedHorizon = float | Literal["full"]
 EVALUATION_MODES: Final[tuple[EvaluationMode, ...]] = (
     "teacher_forced_one_step",
     "autonomous_full",
     "rolling_origin",
 )
-ROLLING_ORIGIN_POLICY: Final = "early_middle_late_unique"
-# One-step records and rolling origins start the RNO from the hidden state built
+ROLLING_ORIGIN_POLICY: Final = "whole_hour_early_middle_late_unique"
+# One-step records and rolling origins start a recurrent model from the hidden state built
 # over the case's reference prefix; the autonomous full rollout starts cold.
 RECURRENT_STATE_POLICY: Final = "teacher_forced_reference_prefix"
 
@@ -84,9 +103,9 @@ _IDENTITY_KEYS: Final = {
     "simulation_identity",
     "model_kind",
     "model_parameters",
+    "nonnegative_water",
     "checkpoint_identity",
-    "input_profile",
-    "coordinate_policy",
+    "model_inputs",
     "boundary_representation",
     "scaling_identity",
     "spatial_representation",
@@ -101,7 +120,9 @@ _IDENTITY_KEYS: Final = {
     "pt_payload_identity",
     "evaluation_config_identity",
     "timing_evidence_identity",
+    "evaluation_step",
 }
+_EVALUATION_STEP_KEYS: Final = {"time_step_h", "step_mode", "stored_interval_h"}
 _DATASET_IDENTITY_KEYS: Final = {"artifact_dataset_name", "source_dataset_id", "saved_membership_digests", "source_index_digest"}
 _TARGET_KEYS: Final = {
     "criterion",
@@ -123,6 +144,7 @@ _TARGET_KEYS: Final = {
     "predicted_final_gap",
     "reference_final_time",
     "predicted_final_time",
+    "predicted_negative_water",
 }
 _EXCLUSION_KEYS: Final = {"excluded", "reason"}
 _FULL_GRID_STRIDE: Final = 1
@@ -163,14 +185,124 @@ def _json_copy(value: Mapping[str, Any], *, label: str) -> dict[str, Any]:
     return result
 
 
-def evaluation_protocol_identity(evaluation_config: Mapping[str, Any]) -> str:
-    """Return the exact transient Evaluation configuration and protocol digest."""
+def validate_evaluation_step(value: Any) -> dict[str, Any]:
+    """Admit the evaluated model step, its mode and the stored interval it strides over."""
+    if not isinstance(value, Mapping) or set(value) != _EVALUATION_STEP_KEYS or value["step_mode"] not in STEP_MODES:
+        message = f"Evaluated step evidence must be exactly {sorted(_EVALUATION_STEP_KEYS)} with a step mode of {list(STEP_MODES)}."
+        raise TransientSequenceArtifactError(message)
+    try:
+        step = domain.time_axis.positive_hours(value["time_step_h"], label="evaluated step")
+        interval = domain.time_axis.positive_hours(value["stored_interval_h"], label="stored interval")
+        domain.time_axis.step_stride(step, interval)
+    except ValueError as error:
+        raise TransientSequenceArtifactError(str(error)) from error
+    return {"time_step_h": step, "step_mode": value["step_mode"], "stored_interval_h": interval}
+
+
+def horizon_applies(horizon_h: float, time_step_h: float) -> bool:
+    """Return whether a horizon in hours is a whole multiple of the evaluated step, so that step evaluates it."""
+    try:
+        return domain.time_axis.steps_in(horizon_h, time_step_h) >= 1
+    except ValueError:
+        return False
+
+
+def applicable_horizons_h(time_step_h: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Split the fixed horizons into the whole multiples of the evaluated step and the not applicable rest."""
+    applicable = tuple(h for h in FIXED_HORIZONS_H if horizon_applies(h, time_step_h))
+    return applicable, tuple(h for h in FIXED_HORIZONS_H if h not in applicable)
+
+
+def rolling_origin_times(last_regular_time_h: float) -> tuple[float, ...]:
+    """Return the unique early, middle and late whole-hour origins of a case whose last stored regular time is given."""
+    end = float(last_regular_time_h)
+    if not math.isfinite(end) or end < 0.0:
+        message = "The last stored regular time must be a finite non-negative number of hours."
+        raise ValueError(message)
+    candidates = (0.0, float(math.floor(end / 2.0 + _TOLERANCE_H)), float(math.floor(end + _TOLERANCE_H) - 1))
+    return tuple(sorted({origin for origin in candidates if origin >= 0.0}))
+
+
+def rolling_inventory(
+    *,
+    case_id: str,
+    dataset_role: DatasetRole,
+    evaluation_step: Mapping[str, Any],
+    trajectory_length: int,
+    last_regular_time_h: float,
+) -> tuple[tuple[tuple[int, RequestedHorizon, int], ...], tuple[UnavailableHorizon, ...]]:
+    """
+    Return the rolling-origin slots one case supports at its evaluated step and the unavailable rest.
+
+    Every origin of :func:`rolling_origin_times` paired with every applicable fixed horizon and ``"full"`` is either an
+    available ``(chain ordinal, requested horizon, model calls)`` slot or one :class:`UnavailableHorizon`. The chain's times
+    are the stored clock's regular times at its positions ``k * stride``, never multiples of the evaluated step nor stored
+    times within their tolerated drift, so a build and every later check of its evidence derive the same hours.
+    """
+    step = validate_evaluation_step(evaluation_step)
+    time_step_h = step["time_step_h"]
+    stride = domain.time_axis.step_stride(time_step_h, step["stored_interval_h"])
+    times = np.arange(trajectory_length, dtype=np.int64) * stride * step["stored_interval_h"]
+    applicable, _ = applicable_horizons_h(time_step_h)
+    available: list[tuple[int, RequestedHorizon, int]] = []
+    unavailable: list[UnavailableHorizon] = []
+    for origin_time in rolling_origin_times(last_regular_time_h):
+        matches = np.flatnonzero(np.abs(times - origin_time) <= _TOLERANCE_H)
+        ordinal = int(matches[0]) if matches.size else None
+        remaining = 0 if ordinal is None else times.size - 1 - ordinal
+        origin_reason = "origin_not_on_evaluated_chain" if ordinal is None else "origin_without_future_support" if remaining < 1 else None
+        requested: tuple[RequestedHorizon, ...] = (*applicable, "full")
+        for horizon in requested:
+            calls = remaining if horizon == "full" else domain.time_axis.steps_in(horizon, time_step_h)
+            reason = origin_reason or (None if calls <= remaining else "requested_fixed_horizon_exceeds_case_future_support")
+            if reason is None and ordinal is not None:
+                available.append((ordinal, horizon, calls))
+                continue
+            # The hours left are the stored clock's extent of the remaining calls; an admitted step need not hit it exactly.
+            left = 0.0 if ordinal is None else float(times[-1] - times[ordinal])
+            unavailable.append(UnavailableHorizon(case_id, dataset_role, float(time_step_h), origin_time, horizon, left, remaining, str(reason)))
+    return tuple(available), tuple(unavailable)
+
+
+def case_inventory(
+    *, case_id: str, dataset_role: DatasetRole, evaluation_step: Mapping[str, Any], trajectory_length: int, last_regular_time_h: float
+) -> tuple[frozenset[tuple[str, int, RequestedHorizon, int]], tuple[UnavailableHorizon, ...]]:
+    """
+    Return the ``(mode, origin, requested horizon, calls)`` records and the unavailable rest one case owes at its evaluated step.
+
+    The rolling-origin part is :func:`rolling_inventory`'s, on the chain of the stored clock's regular times.
+    """
+    step = validate_evaluation_step(evaluation_step)
+    available, unavailable = rolling_inventory(
+        case_id=case_id,
+        dataset_role=dataset_role,
+        evaluation_step=step,
+        trajectory_length=trajectory_length,
+        last_regular_time_h=last_regular_time_h,
+    )
+    slots: set[tuple[str, int, RequestedHorizon, int]] = {("autonomous_full", 0, "full", trajectory_length - 1)}
+    slots.update(("teacher_forced_one_step", origin, step["time_step_h"], 1) for origin in range(trajectory_length - 1))
+    slots.update(("rolling_origin", origin, horizon, calls) for origin, horizon, calls in available)
+    return frozenset(slots), unavailable
+
+
+def evaluation_protocol_identity(evaluation_config: Mapping[str, Any], *, evaluation_step: Mapping[str, Any]) -> str:
+    """Return the exact transient Evaluation configuration, evaluated step and mode, and protocol digest."""
     evaluation = _json_copy(evaluation_config, label="transient evaluation configuration")
+    if evaluation_step.get("step_mode") not in STEP_MODES:
+        message = f"The evaluated step mode must be one of {list(STEP_MODES)}."
+        raise TransientSequenceArtifactError(message)
+    step = {
+        "time_step_h": domain.time_axis.positive_hours(evaluation_step.get("time_step_h"), label="evaluated step"),
+        "step_mode": evaluation_step["step_mode"],
+    }
     return common.serialization.canonical_json_sha256(
         {
             "evaluation": evaluation,
+            "evaluation_step": step,
             "modes": list(EVALUATION_MODES),
-            "fixed_horizons": list(FIXED_HORIZONS),
+            "fixed_horizons_h": list(FIXED_HORIZONS_H),
+            "applicable_horizons_h": list(applicable_horizons_h(step["time_step_h"])[0]),
             "rolling_origin_policy": ROLLING_ORIGIN_POLICY,
             "recurrent_state_policy": RECURRENT_STATE_POLICY,
         }
@@ -464,9 +596,9 @@ def validate_sequence_identity(value: Mapping[str, Any], *, case_id: str, datase
     for text in (*digests, *(dataset_identity[key] for key in _DATASET_IDENTITY_KEYS - {"saved_membership_digests"})):
         _nonempty_text(text, label="sequence Dataset identity entry")
     assignment = identity["evaluation_assignment"]
-    if dataset_role == "id":
+    if dataset_role in {"id", "validation"}:
         if assignment is not None:
-            message = "ID-test sequence cannot claim an OOD Evaluation assignment."
+            message = "ID-test or validation sequence cannot claim an OOD Evaluation assignment."
             raise TransientSequenceArtifactError(message)
     elif (
         not isinstance(assignment, dict)
@@ -480,8 +612,11 @@ def validate_sequence_identity(value: Mapping[str, Any], *, case_id: str, datase
     ):
         message = "OOD Evaluation sequence lacks its exact Dataset-declared assignment."
         raise TransientSequenceArtifactError(message)
-    if identity["model_kind"] not in {"fno", "uno", "rno"}:
-        message = "Sequence model kind must be exactly 'fno', 'uno', or 'rno'."
+    if identity["model_kind"] not in model_factory.TRANSIENT_MODEL_KINDS:
+        message = f"Sequence model kind must be one of {sorted(model_factory.TRANSIENT_MODEL_KINDS)}."
+        raise TransientSequenceArtifactError(message)
+    if type(identity["nonnegative_water"]) is not bool:
+        message = "Sequence identity.nonnegative_water must be the run's boolean model.nonnegative_water."
         raise TransientSequenceArtifactError(message)
     if identity["training_airflow_source"] != "comsol_reference":
         message = "Transient Evaluation requires Training airflow source 'comsol_reference'."
@@ -492,8 +627,6 @@ def validate_sequence_identity(value: Mapping[str, Any], *, case_id: str, datase
     required_text = (
         "case_id",
         "material_family",
-        "input_profile",
-        "coordinate_policy",
         "boundary_representation",
         "training_strategy",
         "pt_payload_identity",
@@ -516,12 +649,25 @@ def validate_sequence_identity(value: Mapping[str, Any], *, case_id: str, datase
         if not isinstance(identity[key], dict) or not identity[key]:
             message = f"Sequence identity.{key} must be a non-empty mapping."
             raise TransientSequenceArtifactError(message)
+    # The network inputs a sequence claims are those of the tensorizer its scaling was fitted for.
+    tensorizer = identity["scaling_identity"].get("tensorizer")
+    admit = domain.tasks.transient_drying.ModelInputs.from_mapping
+    try:
+        claimed = admit(identity["model_inputs"])
+        fitted = admit(tensorizer.get("model_inputs") if isinstance(tensorizer, dict) else None)
+    except (TypeError, ValueError) as error:
+        message = f"Sequence identity or its scaling tensorizer states no complete input selection: {error}"
+        raise TransientSequenceArtifactError(message) from error
+    if claimed != fitted:
+        message = f"Sequence identity.model_inputs {claimed.as_dict()} contradict the scaling tensorizer's {fitted.as_dict()}."
+        raise TransientSequenceArtifactError(message)
     # Only Stage B draws rollout horizons: its curriculum identity is a non-empty mapping, a Stage A's is null.
     curriculum = identity["curriculum_identity"]
     if not (isinstance(curriculum, dict) and bool(curriculum) if identity["stage_identity"].get("stage") == "b" else curriculum is None):
         message = "Sequence identity.curriculum_identity must be Stage B's non-empty mapping and null for Stage A."
         raise TransientSequenceArtifactError(message)
     _validate_spatial_representation_identity(identity["spatial_representation"])
+    identity["evaluation_step"] = validate_evaluation_step(identity["evaluation_step"])
     if identity["parent_checkpoint"] != identity["stage_a_handoff"]:
         message = "Sequence parent checkpoint and Stage-A handoff identity disagree."
         raise TransientSequenceArtifactError(message)
@@ -538,7 +684,10 @@ def _validate_target(value: Mapping[str, Any]) -> dict[str, Any]:
         )
         raise TransientSequenceArtifactError(message)
     if target["criterion"] != TARGET_CRITERION:
-        message = "Target evidence must use the canonical transient stopping criterion."
+        message = (
+            f"Target evidence criterion {target['criterion']!r} is not the current {TARGET_CRITERION!r}, whose time to target "
+            "is the first linearly interpolated crossing; rebuild the artifact."
+        )
         raise TransientSequenceArtifactError(message)
     for name, label in (("limit", "limit"), ("target_moisture_wb", "moisture (wet basis)")):
         number = target[name]
@@ -592,6 +741,15 @@ def _validate_target(value: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(gap, bool) or not isinstance(gap, Real) or not math.isfinite(float(gap)):
             message = f"{prefix} final target gap must be finite."
             raise TransientSequenceArtifactError(message)
+        # Reached is the first crossing (D1), so a reached case may end above the limit after becoming wet again; a censored
+        # case never crossed it, so its final wet fraction lies above the limit.
+        if censored and float(gap) <= 0.0:
+            message = f"{prefix} censored target contradicts its signed final gap at or below zero."
+            raise TransientSequenceArtifactError(message)
+    negative_water = target["predicted_negative_water"]
+    if not isinstance(negative_water, bool) or (negative_water and not target["predicted_available"]):
+        message = "The predicted negative-water mark must be boolean, and false for unavailable predicted target evidence."
+        raise TransientSequenceArtifactError(message)
     return target
 
 
@@ -602,11 +760,13 @@ def _validate_record_target_scope(
     mode: EvaluationMode,
     origin_index: int,
     requested_horizon: RequestedHorizon,
+    last_regular_time_h: float,
+    stored_interval_h: float,
 ) -> None:
     """Bind target evidence scopes and endpoints to one exact sequence record."""
     predicted_time = target["predicted_time_to_target"]
-    if predicted_time is not None and not bool(np.any(times == float(predicted_time))):
-        message = "Predicted target time must be one exact physical time in the regular sequence."
+    if predicted_time is not None and not float(times[0]) <= float(predicted_time) <= float(times[-1]):
+        message = "Predicted target time must lie within the physical times of its regular sequence."
         raise TransientSequenceArtifactError(message)
     predicted_final_time = target["predicted_final_time"]
     if target["predicted_available"] and predicted_final_time != float(times[-1]):
@@ -619,26 +779,66 @@ def _validate_record_target_scope(
         if target["reference_evidence_scope"] != "canonical_completed_case" or target["reference_available"] is not True:
             message = "Full-autonomous records require canonical completed-case reference target evidence."
             raise TransientSequenceArtifactError(message)
-        if not isinstance(reference_final_time, Real):
-            message = "Canonical completed-case reference target endpoint must be numeric."
-            raise TransientSequenceArtifactError(message)
-        regular_step = float(times[-1] - times[-2])
-        if float(reference_final_time) < float(times[-1]) or float(reference_final_time) > float(times[-1]) + regular_step + 1.0e-6:
-            message = "Canonical reference target endpoint contradicts the regular/exact-stop interval."
-            raise TransientSequenceArtifactError(message)
-        if target["reference_reached"]:
-            reference_time = target["reference_time_to_target"]
-            if not isinstance(reference_time, Real) or float(reference_time) != float(reference_final_time):
-                message = "Canonical reference target time must equal its completed-case endpoint."
-                raise TransientSequenceArtifactError(message)
-        reference_gap = target["reference_final_gap"]
-        if not isinstance(reference_gap, Real) or bool(target["reference_reached"]) != (float(reference_gap) <= 0.0):
-            message = "Canonical reference target status contradicts its signed final gap."
+        # _validate_target already admitted an available reference's final time as one finite real number.
+        if not last_regular_time_h - _TOLERANCE_H <= float(reference_final_time) <= last_regular_time_h + stored_interval_h + _TOLERANCE_H:
+            message = "Canonical reference target endpoint contradicts the last stored regular time and its exact-stop interval."
             raise TransientSequenceArtifactError(message)
         return
     if target["reference_evidence_scope"] != "unavailable_partial_interval" or target["reference_available"] is not False:
         message = "Partial sequence records must keep completed-case reference target evidence unavailable."
         raise TransientSequenceArtifactError(message)
+
+
+def _record_id(
+    mode: str,
+    case_id: str,
+    dataset_role: str,
+    *,
+    stored_positions: tuple[int, int],
+    origin_time_h: float,
+    elapsed_time_h: float,
+    requested_horizon: RequestedHorizon,
+    identity: Mapping[str, Any],
+) -> str:
+    """
+    Return the semantic record identity: case, evaluated step, requested horizon, model and grid.
+
+    It binds the record's first and last stored positions, its origin time and its elapsed time in hours, so a ``full``
+    record of a chain with another endpoint is another record.
+    """
+    return common.serialization.canonical_json_sha256(
+        {
+            "mode": mode,
+            "case_id": case_id,
+            "dataset_role": dataset_role,
+            "evaluation_step": identity["evaluation_step"],
+            "stored_positions": list(stored_positions),
+            "origin_time_h": origin_time_h,
+            "elapsed_time_h": elapsed_time_h,
+            "requested_horizon": requested_horizon,
+            "inference_airflow_source": identity["inference_airflow_source"],
+            "checkpoint_identity": identity["checkpoint_identity"],
+            "spatial_grid_identity": identity["spatial_representation"]["grid_identity_sha256"],
+        }
+    )
+
+
+def _requested_horizon(value: Any, *, available: int, time_step_h: float, mode: str) -> RequestedHorizon:
+    """Admit ``"full"`` or a fixed horizon in hours that the available model calls represent exactly at the step."""
+    if value == "full":
+        if mode == "teacher_forced_one_step":
+            message = "Teacher-forced records request exactly one evaluated step."
+            raise TransientSequenceArtifactError(message)
+        return "full"
+    try:
+        hours = domain.time_axis.positive_hours(value, label="requested_horizon")
+        calls = domain.time_axis.steps_in(hours, time_step_h, label="requested_horizon")
+    except ValueError as error:
+        raise TransientSequenceArtifactError(str(error)) from error
+    if calls != available or (mode == "teacher_forced_one_step" and calls != 1):
+        message = "Available records for a fixed horizon must retain the exact requested horizon in hours."
+        raise TransientSequenceArtifactError(message)
+    return hours
 
 
 def _validate_exclusion(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -667,8 +867,9 @@ class TransientSequenceRecord:
     requested_horizon: RequestedHorizon
     available_horizon: int
     trajectory_length: int
+    last_regular_time_h: float
     physical_times: np.ndarray
-    transition_indices: np.ndarray
+    stored_positions: np.ndarray
     reference_states: np.ndarray
     predicted_states: np.ndarray
     reference_increments: np.ndarray | None
@@ -690,17 +891,16 @@ class TransientSequenceRecord:
     @property
     def record_id(self) -> str:
         """Return a stable content-independent semantic record identifier."""
-        payload = {
-            "mode": self.mode,
-            "case_id": self.case_id,
-            "dataset_role": self.dataset_role,
-            "origin_index": self.origin_index,
-            "requested_horizon": self.requested_horizon,
-            "inference_airflow_source": self.identity["inference_airflow_source"],
-            "checkpoint_identity": self.identity["checkpoint_identity"],
-            "spatial_grid_identity": self.identity["spatial_representation"]["grid_identity_sha256"],
-        }
-        return common.serialization.canonical_json_sha256(payload)
+        return _record_id(
+            self.mode,
+            self.case_id,
+            self.dataset_role,
+            stored_positions=(int(self.stored_positions[0]), int(self.stored_positions[-1])),
+            origin_time_h=float(self.physical_times[0]),
+            elapsed_time_h=self.elapsed_physical_time,
+            requested_horizon=self.requested_horizon,
+            identity=self.identity,
+        )
 
     @property
     def elapsed_physical_time(self) -> float:
@@ -722,31 +922,30 @@ class TransientSequenceRecord:
         if available < 1 or trajectory_length < _MINIMUM_TRAJECTORY_STATES or origin_index + available >= trajectory_length:
             message = "Origin and available horizon must describe a non-empty interval within the complete trajectory."
             raise TransientSequenceArtifactError(message)
-        requested = self.requested_horizon
-        if requested != "full":
-            requested = _nonnegative_int(requested, label="requested_horizon")
-            if requested < 1 or requested != available:
-                message = "Available records for a fixed horizon must retain the exact requested horizon."
-                raise TransientSequenceArtifactError(message)
-        elif self.mode == "teacher_forced_one_step":
-            message = "Teacher-forced records use the explicit one-step horizon."
+        identity = validate_sequence_identity(self.identity, case_id=case_id, dataset_role=self.dataset_role)
+        step = identity["evaluation_step"]
+        step_h, interval_h = step["time_step_h"], step["stored_interval_h"]
+        stride = domain.time_axis.step_stride(step_h, interval_h)
+        requested = _requested_horizon(self.requested_horizon, available=available, time_step_h=step_h, mode=self.mode)
+        last_regular = float(self.last_regular_time_h)
+        # The chain lies on the stored clock: k * stride intervals, never k configured steps (P0 admits half the tolerance of drift).
+        tail = last_regular - (trajectory_length - 1) * stride * interval_h
+        if not math.isfinite(last_regular) or not -_TOLERANCE_H <= tail <= (stride - 1) * interval_h + _TOLERANCE_H:
+            message = "The chain of the evaluated step must end within one step before the last stored regular time."
             raise TransientSequenceArtifactError(message)
 
         times = _finite_array(self.physical_times, label="physical_times", dtype=np.dtype(np.float64), ndim=1)
-        transitions = np.asarray(self.transition_indices)
-        if transitions.ndim != 1 or transitions.dtype.kind not in {"i", "u"}:
-            message = "transition_indices must be one integer vector."
+        positions = np.asarray(self.stored_positions)
+        if positions.ndim != 1 or positions.dtype.kind not in {"i", "u"}:
+            message = "stored_positions must be one integer vector."
             raise TypeError(message)
-        transitions = np.ascontiguousarray(transitions, dtype=np.int64)
-        if times.shape != (available + 1,) or transitions.shape != (available,):
-            message = "Time/state and transition axes do not match available_horizon."
+        positions = np.ascontiguousarray(positions, dtype=np.int64)
+        if times.shape != (available + 1,) or positions.shape != (available + 1,):
+            message = "Time and stored-position axes do not match available_horizon."
             raise TransientSequenceArtifactError(message)
-        if not np.all(np.diff(times) > 0.0):
-            message = "Physical times must be strictly increasing."
-            raise TransientSequenceArtifactError(message)
-        expected_transitions = np.arange(origin_index, origin_index + available, dtype=np.int64)
-        if not np.array_equal(transitions, expected_transitions):
-            message = "Transition indices must form the exact contiguous chain from rollout origin."
+        expected_positions = (origin_index + np.arange(available + 1, dtype=np.int64)) * stride
+        if not np.array_equal(positions, expected_positions) or not np.allclose(times, positions * interval_h, rtol=0.0, atol=_TOLERANCE_H):
+            message = "Stored positions and physical times must follow the zero-offset chain of the evaluated step from the origin."
             raise TransientSequenceArtifactError(message)
 
         reference = _finite_array(self.reference_states, label="reference_states", dtype=np.dtype(np.float32), ndim=4)
@@ -773,7 +972,7 @@ class TransientSequenceRecord:
             message = "Static conditioning must have [7,Y,X] shape."
             raise TransientSequenceArtifactError(message)
         if boundary.shape != (available, len(BOUNDARY_ORDER)):
-            message = "Boundary conditioning must retain both endpoints and startup evidence as [L,9]."
+            message = f"Boundary conditioning must hold the shared boundary rows as [L,{len(BOUNDARY_ORDER)}]."
             raise TransientSequenceArtifactError(message)
         if scalars.shape != (len(SCALAR_ORDER),):
             message = "Scalar conditioning must contain the exact eight material parameters."
@@ -850,6 +1049,10 @@ class TransientSequenceRecord:
             raise TransientSequenceArtifactError(message)
         with np.errstate(invalid="ignore", over="ignore"):
             reconstructed = predicted[:-1] + predicted_increments
+        if identity["nonnegative_water"]:
+            # The run's own bound: finite negative water becomes zero, a non-finite value stays.
+            water = reconstructed[:, STATE_ORDER.index("w_surf") :]
+            water[np.isfinite(water) & (water < 0.0)] = 0.0
         if not np.allclose(
             reconstructed[prediction_available],
             predicted[1:][prediction_available],
@@ -879,7 +1082,6 @@ class TransientSequenceRecord:
             validity_arguments.pop("decoded_physical_increments")
             prediction_validity = transient_validity.validate_persisted_state_prediction_validity(self.prediction_validity, **validity_arguments)
 
-        identity = validate_sequence_identity(self.identity, case_id=case_id, dataset_role=self.dataset_role)
         _validate_spatial_representation_identity(
             identity["spatial_representation"],
             expected_shape=(height, width),
@@ -891,8 +1093,26 @@ class TransientSequenceRecord:
             times=times,
             mode=self.mode,
             origin_index=origin_index,
-            requested_horizon=cast("RequestedHorizon", requested),
+            requested_horizon=requested,
+            last_regular_time_h=last_regular,
+            stored_interval_h=interval_h,
         )
+        if scaled_outputs is None:
+            # The negative-water mark of a loaded record is state-derived evidence too, recomputed by the rule that set it.
+            from src.analysis.evaluation import evaluation_transient_rollout as transient_rollout  # noqa: PLC0415 -- it imports this module
+
+            derived = transient_rollout.predicted_target_evidence(
+                predicted,
+                times,
+                static=static,
+                scalars=scalars,
+                target_wet_basis=float(target["target_moisture_wb"]),
+                target_fraction_limit=float(target["limit"]),
+                prediction_status=prediction_validity["status"],
+            )
+            if target["predicted_negative_water"] != derived["predicted_negative_water"]:
+                message = "The predicted negative-water mark contradicts the persisted predicted states."
+                raise TransientSequenceArtifactError(message)
         timing = _json_copy(self.timing, label="timing evidence")
         exclusion = _validate_exclusion(self.exclusion)
         if exclusion["excluded"]:
@@ -902,11 +1122,12 @@ class TransientSequenceRecord:
             self,
             case_id=case_id,
             origin_index=origin_index,
-            requested_horizon=cast("RequestedHorizon", requested),
+            requested_horizon=requested,
             available_horizon=available,
             trajectory_length=trajectory_length,
+            last_regular_time_h=last_regular,
             physical_times=times,
-            transition_indices=transitions,
+            stored_positions=positions,
             reference_states=reference,
             predicted_states=predicted,
             reference_increments=reference_increments,
@@ -929,32 +1150,56 @@ class TransientSequenceRecord:
 
 @dataclass(frozen=True, slots=True)
 class UnavailableHorizon:
-    """Describe one requested fixed horizon that a case/origin cannot support."""
+    """Describe one rolling origin and requested horizon that a case cannot support at the evaluated step, in hours and calls."""
 
     case_id: str
     dataset_role: DatasetRole
-    origin_index: int
-    requested_horizon: int
-    available_transitions: int
+    time_step_h: float
+    origin_time_h: float
+    requested_horizon: RequestedHorizon
+    available_horizon_h: float
+    available_calls: int
     reason: str
 
     def as_dict(self) -> dict[str, Any]:
         """Return strict JSON-compatible availability evidence."""
         case_id = _nonempty_text(self.case_id, label="unavailable case_id")
-        origin = _nonnegative_int(self.origin_index, label="unavailable origin_index")
-        requested = _nonnegative_int(self.requested_horizon, label="unavailable requested_horizon")
-        available = _nonnegative_int(self.available_transitions, label="unavailable available_transitions")
-        reason = _nonempty_text(self.reason, label="unavailable reason")
-        if self.dataset_role not in DATASET_ROLES or requested < 1 or available >= requested:
-            message = "Unavailable horizon evidence must identify a genuinely unsupported fixed horizon."
+        available = _nonnegative_int(self.available_calls, label="unavailable available_calls")
+        hours_left = self.available_horizon_h
+        try:
+            step = domain.time_axis.positive_hours(self.time_step_h, label="unavailable time_step_h")
+            requested = None if self.requested_horizon == "full" else domain.time_axis.steps_in(self.requested_horizon, step)
+            origin = float(self.origin_time_h)
+        except (TypeError, ValueError) as error:
+            raise TransientSequenceArtifactError(str(error)) from error
+        genuine = {
+            "origin_not_on_evaluated_chain": available == 0,
+            "origin_without_future_support": available == 0,
+            "requested_fixed_horizon_exceeds_case_future_support": requested is not None and requested > available,
+        }
+        # The hours left are the stored clock's extent of the available calls: each call spans the clock's chain interval,
+        # which an admitted step matches within the time tolerance (domain.time_axis.step_stride), so they agree with the
+        # call count within that tolerance per call.
+        admitted = (
+            self.dataset_role in DATASET_ROLES
+            and math.isfinite(origin)
+            and origin >= 0.0
+            and isinstance(hours_left, Real)
+            and not isinstance(hours_left, bool)
+            and abs(float(hours_left) - available * step) <= available * _TOLERANCE_H
+        )
+        if not admitted or not genuine.get(self.reason):
+            message = "Unavailable horizon evidence must identify a genuinely unsupported origin or fixed horizon at the evaluated step."
             raise TransientSequenceArtifactError(message)
         return {
             "case_id": case_id,
             "dataset_role": self.dataset_role,
-            "origin_index": origin,
-            "requested_horizon": requested,
-            "available_transitions": available,
-            "reason": reason,
+            "time_step_h": step,
+            "origin_time_h": origin,
+            "requested_horizon": self.requested_horizon if self.requested_horizon == "full" else float(self.requested_horizon),
+            "available_horizon_h": float(self.available_horizon_h),
+            "available_calls": available,
+            "reason": self.reason,
         }
 
 
@@ -977,16 +1222,16 @@ def _scientific_identity_document(document: Mapping[str, Any]) -> dict[str, Any]
     return {key: value for key, value in document.items() if key not in {"outputs", "identity_sha256", "runtime", "timing"}}
 
 
-def _chain_id_from_coordinates(*, mode: str, origin_index: int) -> str:
-    """Return one case-local prediction-chain identity from exact coordinates."""
-    return common.serialization.canonical_json_sha256({"mode": mode, "origin_index": origin_index})[:24]
+def _chain_id_from_coordinates(*, mode: str, evaluation_step: Mapping[str, Any], origin_position: int) -> str:
+    """Return one case-local prediction-chain identity from its mode, evaluated step and mode, and origin stored position."""
+    coordinates = {"mode": mode, "evaluation_step": dict(evaluation_step), "origin_position": origin_position}
+    return common.serialization.canonical_json_sha256(coordinates)[:24]
 
 
 def _chain_id(record: TransientSequenceRecord) -> str:
     """Return one case-local prediction-chain coordinate identity independent of fixed prefixes."""
     return _chain_id_from_coordinates(
-        mode=record.mode,
-        origin_index=record.origin_index,
+        mode=record.mode, evaluation_step=record.identity["evaluation_step"], origin_position=int(record.stored_positions[0])
     )
 
 
@@ -1008,9 +1253,12 @@ def _record_row(
         "mode": record.mode,
         "origin_index": record.origin_index,
         "origin_time": float(record.physical_times[0]),
+        "time_step_h": record.identity["evaluation_step"]["time_step_h"],
+        "step_mode": record.identity["evaluation_step"]["step_mode"],
         "requested_horizon": str(record.requested_horizon),
         "available_horizon": record.available_horizon,
         "trajectory_length": record.trajectory_length,
+        "last_regular_time_h": record.last_regular_time_h,
         "elapsed_physical_time": record.elapsed_physical_time,
         "inference_airflow_source": record.identity["inference_airflow_source"],
         "model_kind": record.identity["model_kind"],
@@ -1021,6 +1269,7 @@ def _record_row(
         "predicted_censored": target["predicted_censored"],
         "reference_time_to_target": target["reference_time_to_target"],
         "predicted_time_to_target": target["predicted_time_to_target"],
+        "predicted_negative_water": target["predicted_negative_water"],
         "payload_path": payload_path,
         "payload_sha256": payload_sha256,
         "chain_id": chain_id,
@@ -1090,7 +1339,7 @@ def _validate_parent_experiment_evidence(value: Any) -> dict[str, Any]:
         if set(evidence) != required or evidence["parent_available"] is not True:
             message = "Grouped parent experiment evidence is incomplete."
             raise TransientSequenceArtifactError(message)
-        common.paths.validate_logical_name(
+        common.paths.validate_logical_label(
             evidence["parent_label"],
             label="parent experiment label",
         )
@@ -1113,7 +1362,7 @@ def _validate_parent_experiment_evidence(value: Any) -> dict[str, Any]:
         if layout["stage"] not in {"a0", "single"}:
             message = "Independent identity requires a shared A0 or single run."
             raise TransientSequenceArtifactError(message)
-        common.paths.validate_logical_name(evidence["run_name"], label="independent run name")
+        common.paths.validate_logical_label(evidence["run_name"], label="independent run name")
         digest = evidence["semantic_config_sha256"]
         if not isinstance(digest, str) or len(digest) != _SHA256_HEX_LENGTH or any(character not in "0123456789abcdef" for character in digest):
             message = "Independent semantic config identity is invalid."
@@ -1167,6 +1416,7 @@ def _write_case_bundle(path: Path, records: Sequence[TransientSequenceRecord]) -
     exemplar = records[0]
     trajectory_length = exemplar.trajectory_length
     shared_times = np.empty(trajectory_length, dtype=np.float64)
+    shared_positions = np.empty(trajectory_length, dtype=np.int64)
     shared_reference = np.empty((trajectory_length, *exemplar.reference_states.shape[1:]), dtype=np.float32)
     shared_temporal = np.empty(trajectory_length, dtype=bool)
     shared_boundary = np.empty((trajectory_length - 1, *exemplar.boundary_conditioning.shape[1:]), dtype=np.float32)
@@ -1187,6 +1437,8 @@ def _write_case_bundle(path: Path, records: Sequence[TransientSequenceRecord]) -
         if (
             record.case_id != exemplar.case_id
             or record.trajectory_length != trajectory_length
+            or record.last_regular_time_h != exemplar.last_regular_time_h
+            or record.identity["evaluation_step"] != exemplar.identity["evaluation_step"]
             or not np.array_equal(record.static_conditioning, exemplar.static_conditioning)
             or not np.array_equal(record.scalar_conditioning, exemplar.scalar_conditioning)
         ):
@@ -1209,6 +1461,7 @@ def _write_case_bundle(path: Path, records: Sequence[TransientSequenceRecord]) -
             message = "Case records contradict shared boundary evidence."
             raise TransientSequenceArtifactError(message)
         shared_times[start:stop] = record.physical_times
+        shared_positions[start:stop] = record.stored_positions
         shared_reference[start:stop] = record.reference_states
         shared_temporal[start:stop] = record.temporal_mask
         shared_boundary[start:transition_stop] = record.boundary_conditioning
@@ -1241,6 +1494,7 @@ def _write_case_bundle(path: Path, records: Sequence[TransientSequenceRecord]) -
     payload.update(
         {
             "physical_times": shared_times,
+            "stored_positions": shared_positions,
             "reference_states": shared_reference,
             "temporal_mask": shared_temporal,
             "boundary_conditioning": shared_boundary,
@@ -1466,6 +1720,8 @@ class TransientSequenceArtifactStager:
         ]
         if any(item.get("case_id") != case_id or item.get("dataset_role") != self.dataset_role for item in unavailable_copy):
             fail("unavailable horizons are corrupt")
+        if (detail := self._kept_case_step_conflict(case_id, summaries, unavailable_copy, evidence)) is not None:
+            fail(detail)
         if case_id in self._case_payloads or self._record_ids.intersection(record_ids):
             fail("manifests conflict")
         self._case_payloads[case_id] = (relative, digest)
@@ -1473,6 +1729,39 @@ class TransientSequenceArtifactStager:
         self._record_ids.update(record_ids)
         self._rows.extend(cast("list[dict[str, Any]]", rows))
         self._unavailable.extend(unavailable_copy)
+
+    def _kept_case_step_conflict(
+        self,
+        case_id: str,
+        summaries: Sequence[TransientSequenceRecordSummary],
+        unavailable: Sequence[Mapping[str, Any]],
+        evidence: Mapping[str, Any],
+    ) -> str | None:
+        """Return why a kept case is not the work of the stage's evaluated step and mode on one clock support, or None."""
+        stage_step = cast("Mapping[str, Any]", self._resume_identity).get("evaluation_step")
+        first = summaries[0]
+        digest = common.serialization.canonical_json_sha256
+        supports = {(summary.trajectory_length, summary.last_regular_time_h, digest(summary.identity)) for summary in summaries}
+        if (
+            not isinstance(stage_step, Mapping)
+            or len(supports) != 1
+            or (first.time_step_h, first.step_mode) != (stage_step.get("time_step_h"), stage_step.get("step_mode"))
+        ):
+            return "records contradict the stage's evaluated step and mode or one clock support"
+        _slots, owed = case_inventory(
+            case_id=case_id,
+            dataset_role=self.dataset_role,
+            evaluation_step=first.identity["evaluation_step"],
+            trajectory_length=first.trajectory_length,
+            last_regular_time_h=first.last_regular_time_h,
+        )
+        if sorted(map(digest, unavailable)) != sorted(digest(item.as_dict()) for item in owed):
+            return "unavailable horizons contradict the stage's evaluated step and the case's clock support"
+        try:
+            claimed = validate_sequence_identity(evidence.get("identity", {}), case_id=case_id, dataset_role=self.dataset_role)
+        except (TypeError, ValueError):
+            claimed = None
+        return None if claimed == first.identity else "evidence names another sequence identity than its records"
 
     def write_case(
         self,
@@ -1849,6 +2138,7 @@ def _record_from_row(row: Mapping[str, Any], payload: _TransientCasePayload) -> 
     """Reconstruct one exact row record from its selected case bundle prefix."""
     required_common = {
         "physical_times",
+        "stored_positions",
         "reference_states",
         "temporal_mask",
         "boundary_conditioning",
@@ -1881,25 +2171,27 @@ def _record_from_row(row: Mapping[str, Any], payload: _TransientCasePayload) -> 
         message = "Transient case bundle lacks the selected prediction chain."
         raise TransientSequenceArtifactError(message)
     available = int(row["available_horizon"])
+    origin = int(row["origin_index"])
     state_count = available + 1
-    reference_states = payload["reference_states"][int(row["origin_index"]) : int(row["origin_index"]) + state_count]
-    predicted_states = payload.chain_states(chain, int(row["origin_index"]))[:state_count]
+    reference_states = payload["reference_states"][origin : origin + state_count]
+    predicted_states = payload.chain_states(chain, origin)[:state_count]
     prediction_available = payload[f"{prefix}prediction_available"][:available]
     computed_mask = prediction_available[:, None, None, None]
     with np.errstate(invalid="ignore", over="ignore"):
         predicted_increments = predicted_states[1:] - predicted_states[:-1]
     try:
-        requested: RequestedHorizon = "full" if row["requested_horizon"] == "full" else int(row["requested_horizon"])
+        requested: RequestedHorizon = "full" if row["requested_horizon"] == "full" else float(row["requested_horizon"])
         record = TransientSequenceRecord(
             mode=cast("EvaluationMode", row["mode"]),
             case_id=str(row["case_id"]),
             dataset_role=cast("DatasetRole", row["dataset_role"]),
-            origin_index=int(row["origin_index"]),
+            origin_index=origin,
             requested_horizon=requested,
             available_horizon=available,
             trajectory_length=int(row["trajectory_length"]),
-            physical_times=payload["physical_times"][int(row["origin_index"]) : int(row["origin_index"]) + state_count],
-            transition_indices=np.arange(int(row["origin_index"]), int(row["origin_index"]) + available, dtype=np.int64),
+            last_regular_time_h=float(row["last_regular_time_h"]),
+            physical_times=payload["physical_times"][origin : origin + state_count],
+            stored_positions=payload["stored_positions"][origin : origin + state_count],
             reference_states=reference_states,
             predicted_states=predicted_states,
             reference_increments=np.diff(reference_states, axis=0),
@@ -1909,9 +2201,9 @@ def _record_from_row(row: Mapping[str, Any], payload: _TransientCasePayload) -> 
             prediction_nonfinite_mask=(~np.isfinite(predicted_states[1:])) & computed_mask,
             prediction_physical_invalid_mask=transient_validity.prediction_physical_invalid_mask(predicted_states[1:]) & computed_mask,
             prediction_validity=json.loads(str(row["prediction_validity_json"])),
-            temporal_mask=payload["temporal_mask"][int(row["origin_index"]) : int(row["origin_index"]) + state_count],
+            temporal_mask=payload["temporal_mask"][origin : origin + state_count],
             static_conditioning=payload["static_conditioning"],
-            boundary_conditioning=payload["boundary_conditioning"][int(row["origin_index"]) : int(row["origin_index"]) + available],
+            boundary_conditioning=payload["boundary_conditioning"][origin : origin + available],
             scalar_conditioning=payload["scalar_conditioning"],
             identity=json.loads(str(row["identity_json"])),
             target=json.loads(str(row["target_json"])),
@@ -1940,6 +2232,9 @@ class TransientSequenceRecordSummary:
     available_horizon: int
     trajectory_length: int
     origin_time: float
+    time_step_h: float
+    step_mode: str
+    last_regular_time_h: float
     elapsed_physical_time: float
     payload_path: str
     payload_sha256: str
@@ -2053,9 +2348,12 @@ _SUMMARY_COLUMNS = frozenset(
         "mode",
         "origin_index",
         "origin_time",
+        "time_step_h",
+        "step_mode",
         "requested_horizon",
         "available_horizon",
         "trajectory_length",
+        "last_regular_time_h",
         "elapsed_physical_time",
         "inference_airflow_source",
         "model_kind",
@@ -2066,6 +2364,7 @@ _SUMMARY_COLUMNS = frozenset(
         "predicted_censored",
         "reference_time_to_target",
         "predicted_time_to_target",
+        "predicted_negative_water",
         "payload_path",
         "payload_sha256",
         "chain_id",
@@ -2084,7 +2383,7 @@ def _summary_from_row(  # noqa: C901
 ) -> TransientSequenceRecordSummary:
     """Validate one compact record row without decompressing its case bundle."""
     if set(row) != _SUMMARY_COLUMNS:
-        message = "Transient sequence summary columns do not match the current schema."
+        message = "Transient sequence summary columns do not match the current schema; rebuild this artifact role with --rebuild."
         raise TransientSequenceArtifactError(message)
     if row["schema_kind"] != TRANSIENT_SEQUENCE_SCHEMA_KIND or row["dataset_role"] != dataset_role:
         message = "Transient sequence summary schema kind or Dataset role is incompatible."
@@ -2097,18 +2396,6 @@ def _summary_from_row(  # noqa: C901
     origin = _nonnegative_int(row["origin_index"], label="summary origin_index")
     available = _nonnegative_int(row["available_horizon"], label="summary available_horizon")
     trajectory_length = _nonnegative_int(row["trajectory_length"], label="summary trajectory_length")
-    requested: RequestedHorizon = (
-        "full" if row["requested_horizon"] == "full" else _nonnegative_int(int(row["requested_horizon"]), label="summary requested_horizon")
-    )
-    if (
-        available < 1
-        or trajectory_length < _MINIMUM_TRAJECTORY_STATES
-        or origin + available >= trajectory_length
-        or requested not in ("full", available)
-        or (mode == "teacher_forced_one_step" and requested != 1)
-    ):
-        message = "Transient sequence summary horizon evidence is contradictory."
-        raise TransientSequenceArtifactError(message)
     _require_relative_payload(root, row["payload_path"])
     payload_digest = _nonempty_text(
         row["payload_sha256"],
@@ -2120,34 +2407,50 @@ def _summary_from_row(  # noqa: C901
         timing = _json_copy(json.loads(str(row["timing_json"])), label="sequence timing")
         exclusion = _validate_exclusion(json.loads(str(row["exclusion_json"])))
         prediction_validity = transient_validity.validate_prediction_validity_document(json.loads(str(row["prediction_validity_json"])))
+        step = identity["evaluation_step"]
+        requested = _requested_horizon(
+            "full" if row["requested_horizon"] == "full" else float(row["requested_horizon"]),
+            available=available,
+            time_step_h=step["time_step_h"],
+            mode=mode,
+        )
     except (TypeError, ValueError, json.JSONDecodeError) as error:
         message = f"Transient sequence summary JSON is invalid: {error}"
         raise TransientSequenceArtifactError(message) from error
+    origin_time = float(row["origin_time"])
+    stride = domain.time_axis.step_stride(step["time_step_h"], step["stored_interval_h"])
+    if (
+        available < 1
+        or trajectory_length < _MINIMUM_TRAJECTORY_STATES
+        or origin + available >= trajectory_length
+        or (row["time_step_h"], row["step_mode"]) != (step["time_step_h"], step["step_mode"])
+        or abs(origin_time - origin * stride * step["stored_interval_h"]) > _TOLERANCE_H
+    ):
+        message = "Transient sequence summary horizon or evaluated-step evidence is contradictory."
+        raise TransientSequenceArtifactError(message)
     record_id = _nonempty_text(row["record_id"], label="summary record_id")
-    expected = common.serialization.canonical_json_sha256(
-        {
-            "mode": mode,
-            "case_id": case_id,
-            "dataset_role": dataset_role,
-            "origin_index": origin,
-            "requested_horizon": requested,
-            "inference_airflow_source": identity["inference_airflow_source"],
-            "checkpoint_identity": identity["checkpoint_identity"],
-            "spatial_grid_identity": identity["spatial_representation"]["grid_identity_sha256"],
-        }
-    )
-    if record_id != expected:
+    if record_id != _record_id(
+        mode,
+        case_id,
+        dataset_role,
+        stored_positions=(origin * stride, (origin + available) * stride),
+        origin_time_h=origin_time,
+        elapsed_time_h=float(row["elapsed_physical_time"]),
+        requested_horizon=requested,
+        identity=identity,
+    ):
         message = "Transient sequence summary record identity is invalid."
         raise TransientSequenceArtifactError(message)
     if (
         row["inference_airflow_source"] != identity["inference_airflow_source"]
         or row["model_kind"] != identity["model_kind"]
+        or row["predicted_negative_water"] != target["predicted_negative_water"]
         or row["prediction_validity_status"] != prediction_validity["status"]
         or prediction_validity["mode"] != mode
         or prediction_validity["origin_index"] != origin
         or prediction_validity["requested_step_count"] != available
     ):
-        message = "Transient sequence summary duplicates contradict identity or prediction-validity JSON."
+        message = "Transient sequence summary duplicates contradict identity, target or prediction-validity JSON."
         raise TransientSequenceArtifactError(message)
     chain_id = _nonempty_text(row["chain_id"], label="summary chain_id")
     raw_statistics = row["metric_statistics_json"]
@@ -2262,7 +2565,10 @@ def _summary_from_row(  # noqa: C901
         requested_horizon=requested,
         available_horizon=available,
         trajectory_length=trajectory_length,
-        origin_time=float(row["origin_time"]),
+        origin_time=origin_time,
+        time_step_h=step["time_step_h"],
+        step_mode=step["step_mode"],
+        last_regular_time_h=float(row["last_regular_time_h"]),
         elapsed_physical_time=float(row["elapsed_physical_time"]),
         payload_path=str(row["payload_path"]),
         payload_sha256=payload_digest,
@@ -2283,7 +2589,10 @@ def _validate_chain_storage(summaries: Sequence[TransientSequenceRecordSummary])
     longest: dict[tuple[str, str], int] = {}
     contradictory = False
     for summary in summaries:
-        key = (summary.case_id, _chain_id_from_coordinates(mode=summary.mode, origin_index=summary.origin_index))
+        step = summary.identity["evaluation_step"]
+        origin_position = summary.origin_index * domain.time_axis.step_stride(step["time_step_h"], step["stored_interval_h"])
+        chain = _chain_id_from_coordinates(mode=summary.mode, evaluation_step=step, origin_position=origin_position)
+        key = (summary.case_id, chain)
         contradictory |= stored.setdefault(key, summary.chain_id) != summary.chain_id
         origin[key] = summary.origin_index
         longest[key] = max(longest.get(key, 0), summary.available_horizon)
@@ -2304,6 +2613,7 @@ def validate_transient_sequence_payload_inventory(
         raise TypeError(message)
     common_fields = {
         "physical_times",
+        "stored_positions",
         "reference_states",
         "temporal_mask",
         "boundary_conditioning",
@@ -2443,17 +2753,11 @@ def _index_from_admitted_frame(
     ):
         message = "Transient artifact availability counts contradict payload contents."
         raise TransientSequenceArtifactError(message)
-    validated_unavailable = tuple(
-        UnavailableHorizon(
-            case_id=item["case_id"],
-            dataset_role=item["dataset_role"],
-            origin_index=item["origin_index"],
-            requested_horizon=item["requested_horizon"],
-            available_transitions=item["available_transitions"],
-            reason=item["reason"],
-        ).as_dict()
-        for item in unavailable
-    )
+    try:
+        validated_unavailable = tuple(UnavailableHorizon(**item).as_dict() for item in unavailable)
+    except TypeError as error:
+        message = f"Transient unavailable-horizon evidence does not match the current schema; rebuild this artifact role with --rebuild: {error}"
+        raise TransientSequenceArtifactError(message) from error
     return TransientSequenceArtifactIndex(
         artifact_root,
         dataset_name,

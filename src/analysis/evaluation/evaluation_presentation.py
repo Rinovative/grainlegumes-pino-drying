@@ -42,6 +42,7 @@ from . import evaluation_transient_artifact as transient_artifact
 
 if TYPE_CHECKING:
     from .evaluation_case import EvaluationCase
+    from .evaluation_tables import SteadyTable, TransientTable
 
 _FIELD_LABELS: Mapping[str, str] = {
     "p": "p",
@@ -110,11 +111,10 @@ class TransientChannelResolution:
 _PARAMETER_PRESENTATION = (
     # gen_structure_field: correlated background, then multiscale combination.
     ParameterPresentation("parameters_bed.structure.coarse_len_rel", "Coarse correlation length", "Spatial background", 10),
-    ParameterPresentation("parameters_bed.structure.fine_len_rel", "Fine correlation length", "Spatial background", 20),
+    ParameterPresentation("parameters_bed.structure.fine_len_x_rel", "Fine correlation length x", "Spatial background", 20),
+    ParameterPresentation("parameters_bed.structure.fine_len_y_rel", "Fine correlation length y", "Spatial background", 25),
     ParameterPresentation("parameters_bed.structure.coarse_weight", "Coarse-scale weight", "Spatial background", 30),
     ParameterPresentation("parameters_bed.structure.fine_weight", "Fine-scale weight", "Spatial background", 40),
-    ParameterPresentation("parameters_bed.structure.fine_ani_x", "Fine anisotropy x", "Spatial background", 50),
-    ParameterPresentation("parameters_bed.structure.fine_ani_y", "Fine anisotropy y", "Spatial background", 60),
     ParameterPresentation("parameters_bed.structure.cross_scale_corr", "Cross-scale correlation", "Spatial background", 70),
     # Localized structures are applied after the background field.
     ParameterPresentation("parameters_bed.perturbations.amplitude", "Perturbation amplitude", "Structures and texture", 110),
@@ -123,22 +123,24 @@ _PARAMETER_PRESENTATION = (
     # Permeability mapping/tensor construction precedes porosity construction.
     ParameterPresentation("parameters_kappa_mean", "Permeability scale", "Material and properties", 210, "m²"),
     ParameterPresentation("parameters_kappa_cv", "Relative permeability variation", "Material and properties", 220),
-    ParameterPresentation("parameters_permeability.anisotropy.max_ratio", "Anisotropy ratio cap", "Material and properties", 230),
+    ParameterPresentation("parameters_permeability.anisotropy.ratio_excess", "Anisotropy ratio excess", "Material and properties", 230),
     ParameterPresentation("parameters_permeability.anisotropy.exponent", "Anisotropy exponent", "Material and properties", 240),
-    ParameterPresentation("parameters_permeability.anisotropy.strength", "Tensor strength", "Material and properties", 250),
     ParameterPresentation("parameters_permeability.orientation.smooth_len_rel", "Orientation smoothing length", "Material and properties", 260),
     ParameterPresentation("parameters_permeability.orientation.jitter", "Orientation jitter", "Material and properties", 270),
     ParameterPresentation("parameters_porosity.smooth_len_rel", "Porosity smoothing length", "Material and properties", 280),
     ParameterPresentation("parameters_porosity.texture_amp", "Porosity texture amplitude", "Material and properties", 290),
-    # The inlet profile builds its shape terms in this order, then scales them by the base pressure derived from the target velocity.
-    ParameterPresentation("parameters_pressure_bc.sin_amp", "Inlet sinusoid amplitude", "Boundary conditions", 410),
-    ParameterPresentation("parameters_pressure_bc.sin_freq", "Inlet sinusoid frequency", "Boundary conditions", 420),
-    ParameterPresentation("parameters_pressure_bc.sin_phase", "Inlet sinusoid phase", "Boundary conditions", 430, "rad"),
-    ParameterPresentation("parameters_pressure_bc.gauss_count", "Inlet Gaussian count", "Boundary conditions", 440),
-    ParameterPresentation("parameters_pressure_bc.gauss_amp", "Inlet Gaussian amplitude", "Boundary conditions", 450),
-    ParameterPresentation("parameters_pressure_bc.gauss_width", "Inlet Gaussian width", "Boundary conditions", 460),
-    ParameterPresentation("parameters_pressure_bc.gauss_jitter", "Inlet Gaussian jitter", "Boundary conditions", 470),
-    ParameterPresentation("parameters_pressure_bc.linear_amp", "Inlet linear-gradient amplitude", "Boundary conditions", 480),
+    # The inlet profile mixes its shape terms in this order, solves their scale to the drawn steepness, adds the tilt,
+    # and normalises the row mean to the base pressure derived from the target velocity.
+    ParameterPresentation("parameters_pressure_bc.steepness", "Inlet steepness", "Boundary conditions", 400, "1/m"),
+    ParameterPresentation("parameters_pressure_bc.cos_share", "Inlet cosine share", "Boundary conditions", 405),
+    ParameterPresentation("parameters_pressure_bc.cos_half_waves", "Inlet cosine half waves", "Boundary conditions", 410),
+    ParameterPresentation("parameters_pressure_bc.feature_count", "Inlet feature count", "Boundary conditions", 420),
+    ParameterPresentation("parameters_pressure_bc.feature_sigma", "Inlet feature width", "Boundary conditions", 430, "m"),
+    ParameterPresentation("parameters_pressure_bc.feature_offset", "Inlet feature offset", "Boundary conditions", 440),
+    ParameterPresentation("parameters_pressure_bc.feature_bump", "Inlet bumps", "Boundary conditions", 450),
+    ParameterPresentation("parameters_pressure_bc.plateau_width", "Inlet plateau width", "Boundary conditions", 460, "m"),
+    ParameterPresentation("parameters_pressure_bc.plateau_flank_max", "Inlet plateau flank cap", "Boundary conditions", 470, "m"),
+    ParameterPresentation("parameters_pressure_bc.linear_amp", "Inlet linear tilt", "Boundary conditions", 480),
     ParameterPresentation("parameters_airflow.superficial_velocity", "Target superficial velocity", "Boundary conditions", 490, "m/s"),
 )
 _PARAMETER_BY_COLUMN = {spec.column: spec for spec in _PARAMETER_PRESENTATION}
@@ -175,15 +177,15 @@ class DisplayField:
         return metric_label(metric, self._table_key, mathtext=True)
 
 
-def _field_units(frame: pd.DataFrame) -> dict[str, str]:
+def _field_units(frame: SteadyTable) -> dict[str, str]:
     """Return the validated canonical output-field unit mapping."""
     return dataframe.field_units(frame)
 
 
-def display_fields(frame: pd.DataFrame) -> tuple[DisplayField, ...]:
+def display_fields(frame: SteadyTable) -> tuple[DisplayField, ...]:
     """Return learned outputs followed by supported TaskSpec group magnitudes."""
     units = _field_units(frame)
-    fields = tuple(frame.attrs["output_fields"])
+    fields = frame.metadata.output_fields
     result = [
         DisplayField(
             key=field,
@@ -194,8 +196,7 @@ def display_fields(frame: pd.DataFrame) -> tuple[DisplayField, ...]:
         )
         for field in fields
     ]
-    raw_groups = frame.attrs.get("output_groups", ())
-    for group_id, group_fields_value in raw_groups:
+    for group_id, group_fields_value in frame.metadata.output_groups or ():
         group_fields = tuple(group_fields_value)
         if group_id not in _GROUP_LABELS or len(group_fields) < _MINIMUM_MAGNITUDE_COMPONENTS:
             continue
@@ -207,7 +208,7 @@ def display_fields(frame: pd.DataFrame) -> tuple[DisplayField, ...]:
             message = f"Output group {group_id!r} cannot form a magnitude across unlike physical units."
             raise dataframe.ComparisonCompatibilityError(message)
         metric_column = f"normalized_{group_id}_vector_rmse"
-        if metric_column not in frame.columns:
+        if metric_column not in frame.rows.columns:
             continue
         result.append(
             DisplayField(
@@ -221,7 +222,7 @@ def display_fields(frame: pd.DataFrame) -> tuple[DisplayField, ...]:
     return tuple(result)
 
 
-def shared_display_fields(frames: Sequence[pd.DataFrame]) -> tuple[DisplayField, ...]:
+def shared_display_fields(frames: Sequence[SteadyTable]) -> tuple[DisplayField, ...]:
     """Return identical display-field semantics shared by every supplied frame."""
     if not frames:
         msg = "At least one evaluation frame is required."
@@ -293,7 +294,7 @@ def _finite_variable(frame: pd.DataFrame, column: str, *, max_cases: int | None)
 
 
 def metadata_parameter_selection(
-    frames: Sequence[pd.DataFrame],
+    frames: Sequence[SteadyTable],
     *,
     max_cases: int | None = None,
 ) -> ParameterSelection:
@@ -324,7 +325,7 @@ def metadata_parameter_selection(
             continue
         reasons = []
         for frame in frames:
-            variable, reason = _finite_variable(frame, column, max_cases=max_cases)
+            variable, reason = _finite_variable(frame.rows, column, max_cases=max_cases)
             if not variable:
                 reasons.append(reason)
         if reasons:
@@ -336,7 +337,7 @@ def metadata_parameter_selection(
 
 
 def metadata_parameters(
-    frames: Sequence[pd.DataFrame],
+    frames: Sequence[SteadyTable],
     *,
     max_cases: int | None = None,
 ) -> tuple[str, ...]:
@@ -355,12 +356,12 @@ def metadata_label(column: str) -> str:
     return column
 
 
-def reference_case_position(frame: pd.DataFrame, parameters: Sequence[str] | None = None) -> int:
+def reference_case_position(frame: SteadyTable, parameters: Sequence[str] | None = None) -> int:
     """Return the saved row position nearest the standardized parameter median."""
     columns = tuple(parameters) if parameters is not None else metadata_parameters((frame,))
     if not columns:
-        return len(frame) // 2
-    values = frame.loc[:, list(columns)].apply(pd.to_numeric, errors="raise").to_numpy(dtype=float)
+        return len(frame.rows) // 2
+    values = frame.rows.loc[:, list(columns)].apply(pd.to_numeric, errors="raise").to_numpy(dtype=float)
     if not np.isfinite(values).all():
         msg = "Reference-case metadata must be finite."
         raise ValueError(msg)
@@ -384,20 +385,17 @@ def case_number(frame: pd.DataFrame, row_position: int) -> int:
 
 
 def _transient_field_declarations(
-    frame: pd.DataFrame,
+    frame: TransientTable,
 ) -> tuple[tuple[str, ...], Mapping[str, Mapping[str, object]], Mapping[str, object]]:
-    """Read stored channel names and optional metadata from admitted artifact evidence."""
-    provenance = frame.attrs.get("artifact_provenance")
-    evaluation_value = provenance.get("evaluation") if isinstance(provenance, Mapping) else None
+    """Read stored channel names and optional metadata from the record, else from admitted artifact evidence."""
+    record = frame.metadata
+    evaluation_value = record.artifact_provenance.get("evaluation")
     evaluation = evaluation_value if isinstance(evaluation_value, Mapping) else {}
     objective_value = evaluation.get("objective")
     objective = objective_value if isinstance(objective_value, Mapping) else {}
-    declared = frame.attrs.get("output_fields", objective.get("fields"))
+    declared = record.output_fields if record.output_fields is not None else objective.get("fields")
     if declared is None:
-        if frame.attrs.get("artifact_kind") != transient_artifact.TRANSIENT_ARTIFACT_KIND:
-            msg = "Transient channel resolution requires an admitted sequence artifact."
-            raise ValueError(msg)
-        fields = transient_artifact.STATE_ORDER
+        fields = transient_artifact.STATE_ORDER  # the record type identifies an admitted sequence artifact
     else:
         if isinstance(declared, (str, bytes)) or not isinstance(declared, Sequence):
             msg = "Transient artifact output fields must be an ordered sequence."
@@ -407,13 +405,13 @@ def _transient_field_declarations(
             msg = "Transient artifact output fields must be unique non-empty text."
             raise ValueError(msg)
 
-    metadata_value = frame.attrs.get("field_metadata", evaluation.get("field_metadata", {}))
+    metadata_value = record.field_metadata if record.field_metadata is not None else evaluation.get("field_metadata", {})
     if not isinstance(metadata_value, Mapping):
         msg = "Transient field metadata must be a mapping when supplied."
         raise TypeError(msg)
     metadata = {key: value for key, value in metadata_value.items() if isinstance(key, str) and isinstance(value, Mapping)}
 
-    units_value = frame.attrs.get("field_units", evaluation.get("field_units", {}))
+    units_value = record.field_units if record.field_units is not None else evaluation.get("field_units", {})
     if not isinstance(units_value, Mapping):
         msg = "Transient field units must be a mapping when supplied."
         raise TypeError(msg)
@@ -421,7 +419,7 @@ def _transient_field_declarations(
     return fields, metadata, units
 
 
-def _transient_frame_channels(frame: pd.DataFrame) -> TransientChannelResolution:
+def _transient_frame_channels(frame: TransientTable) -> TransientChannelResolution:
     """Resolve one frame without inventing a label, unit, or derived quantity."""
     fields, metadata, declared_units = _transient_field_declarations(frame)
     contract_units = dict(zip(transient_artifact.STATE_ORDER, transient_artifact.STATE_UNITS, strict=True))
@@ -466,8 +464,7 @@ def _transient_frame_channels(frame: pd.DataFrame) -> TransientChannelResolution
             )
         )
 
-    provenance = frame.attrs.get("artifact_provenance")
-    evaluation_value = provenance.get("evaluation") if isinstance(provenance, Mapping) else None
+    evaluation_value = frame.metadata.artifact_provenance.get("evaluation")
     evaluation = evaluation_value if isinstance(evaluation_value, Mapping) else {}
     policy_value = evaluation.get("process_diagnostic_policy")
     policy = policy_value if isinstance(policy_value, Mapping) else {}
@@ -498,7 +495,7 @@ def _transient_frame_channels(frame: pd.DataFrame) -> TransientChannelResolution
 
 
 def transient_channel_resolution(
-    frames: Sequence[pd.DataFrame],
+    frames: Sequence[TransientTable],
 ) -> TransientChannelResolution:
     """Return the scientifically compatible channel intersection for frames."""
     if not frames:

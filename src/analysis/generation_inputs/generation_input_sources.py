@@ -8,6 +8,8 @@ Responsibilities:
   - Rate campaign candidates per material, declared sampling role (else domain profile) and origin, listed by material in
     the display order of the campaign's frozen plan (ID materials, then held-out test-only ones, each by display label) and
     then by role in the design order, and name the campaign of a Dataset from its batch locator
+  - Carry each candidate's design recipe and list a point-list Source's candidates under the ``point_list`` label, without a
+    design and outside every Sobol design size; label a point-list input batch and its means the same way
 
 Design principles:
   - Dataset identity is independent of storage location
@@ -31,7 +33,8 @@ from __future__ import annotations
 import json
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import numpy as np
@@ -42,12 +45,14 @@ from src.analysis.presentation import analysis_dataset_selection as dataset_sele
 from src.analysis.presentation import analysis_display_labels as display_labels
 from src.generation.cases import generation_cases_admission as admission
 from src.generation.cases import generation_cases_case as case_service
+from src.generation.cases.generation_cases_sampling import SOBOL_DESIGN_RECIPES
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.contracts import generation_contracts_vocabulary as vocabulary
 from src.generation.publication import generation_publication_catalog as campaign_catalog
 
 from . import generation_input_diagnostics as diagnostics
 from . import generation_input_labels as labels
+from . import generation_input_tables as tables
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -59,7 +64,17 @@ CaseKey: TypeAlias = tuple[str, str, str]  # noqa: UP040 -- public runtime alias
 DEFAULT_MAX_CACHED_CASES: Final = 24
 DEFAULT_MAX_CACHED_DATASETS: Final = 2
 CASE_KEY_PARTS: Final = 3
-_CANDIDATE_COLUMNS: Final = ("material_family", "domain_profile", "case_id", "origin", "outcome", "selected", "design_key", "duration_seconds")
+_CANDIDATE_COLUMNS: Final = (
+    "material_family",
+    "sampling_regime",
+    "domain_profile",
+    "case_id",
+    "origin",
+    "outcome",
+    "selected",
+    "design_key",
+    "duration_seconds",
+)
 # Candidate rates group by material, declared sampling role (else domain profile) and origin, never by the exact design: one
 # design is one candidate.
 _RATE_KEYS: Final = ("material_family", "sampling_regime", "origin")
@@ -241,13 +256,15 @@ def _build_dataset(
     if not cases:
         msg = "A generation-input dataset has no input-generated cases."
         raise ValueError(msg)
+    # A point list's support batches (``test``, ``parameter_ood``) are bookkeeping, not Sobol regimes: its datasets carry one label.
+    regime = contract[5] if first.design_recipe in SOBOL_DESIGN_RECIPES else display_labels.POINT_LIST_REGIME
     return GenerationInputDataset(
         profile_id=contract[0],
         batch_id=contract[1],
         batch_storage_name=contract[2],
         batch_identity=contract[3],
         material_family=contract[4],
-        sampling_regime=contract[5],
+        sampling_regime=regime,
         campaign_purpose=contract[6],
         publications=publications,
         cases=cases,
@@ -439,7 +456,8 @@ class GenerationInputDatasetCatalog:
         if cached is not None:
             self._dataset_cache[key] = cached
             return cached
-        summary = diagnostics.build_dataset_diagnostics(self.load_dataset(key))
+        # The means carry their dataset's label, which names a point list instead of the support regime its cases record.
+        summary = replace(diagnostics.build_dataset_diagnostics(self.load_dataset(key)), sampling_regime=self.dataset(key).sampling_regime)
         self._dataset_cache[key] = summary
         while len(self._dataset_cache) > self._max_cached_datasets:
             self._dataset_cache.popitem(last=False)
@@ -502,14 +520,19 @@ def discover_campaign_outcomes(storage_root: Path, discovery: admission.InputSou
             continue
         for campaign in campaigns:
             name = campaign["source_name"]
-            designs[task, name] = campaign["original_design_sizes"]
+            # Design sizes, the held-out inference and the rates by regime describe Sobol designs only; a point list is listed per case.
+            sobol = campaign["design_recipe"] in SOBOL_DESIGN_RECIPES
+            if sobol:
+                designs[task, name] = campaign["original_design_sizes"]
             try:
                 candidates = campaign_catalog.list_campaign_cases(task, name, storage_root=storage_root)
             except (OSError, ValueError, TypeError, KeyError) as error:
                 issues.append(f"{task}/{name}: {error}")
                 continue
             for candidate in candidates:
-                row = dict(candidate)
+                row = dict(candidate) | {"design_recipe": campaign["design_recipe"]}
+                if not sobol:
+                    row["sampling_regime"] = display_labels.POINT_LIST_REGIME
                 input_locator = row.get("input_case_relative")
                 reference = references.get(input_locator) if isinstance(input_locator, str) else None
                 if reference is not None:
@@ -542,15 +565,30 @@ def query_campaign_outcomes(
     return tuple(row for row in catalog.rows if all(value is None or row.get(key) == value for key, value in filters.items()))
 
 
-def campaign_outcome_table(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
-    """Project attempts and scientific outcomes separately for human inspection, then every sampled parameter as its own column."""
+def campaign_outcome_table(rows: Iterable[Mapping[str, Any]]) -> tables.CampaignOutcomeTable:
+    """
+    Project attempts and scientific outcomes separately for human inspection, then every sampled parameter as its own column.
+
+    The table's ``metadata.parameter_units`` holds, as a read-only mapping, the persisted unit of each sampled parameter, for the
+    display headers. A column carries one unit: candidates that record one parameter in different units, or without a unit beside
+    one, raise ``ValueError``.
+    """
     records = []
+    units: dict[str, str] = {}
     for row in rows:
         failure = row.get("failure") or {}
         parameters = row.get("parameters")
+        recorded = row.get("parameter_units")
+        for name in parameters if isinstance(parameters, Mapping) else ():
+            unit = str(recorded.get(name, "")) if isinstance(recorded, Mapping) else ""
+            if units.setdefault(str(name), unit) != unit:
+                message = f"Sampled parameter {name!r} is recorded in the units {units[str(name)]!r} and {unit!r}; a candidate column takes one unit."
+                raise ValueError(message)
         records.append(
             {
                 **{key: row.get(key) for key in _CANDIDATE_COLUMNS},
+                # A point list has no Sobol design: the key of its support batch (``test:3``) would read as one.
+                **({} if row.get("design_recipe") in SOBOL_DESIGN_RECIPES else {"design_key": None}),
                 "attempts": len(row.get("attempts", ())),
                 "failure_stage": failure.get("stage"),
                 "failure_class": failure.get("class"),
@@ -559,7 +597,7 @@ def campaign_outcome_table(rows: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
                 **(dict(parameters) if isinstance(parameters, Mapping) else {}),
             }
         )
-    return pd.DataFrame(records)
+    return tables.CampaignOutcomeTable(pd.DataFrame(records), tables.CampaignOutcomeMetadata(MappingProxyType(units)))
 
 
 def dataset_campaign(dataset: GenerationInputDataset) -> tuple[str, str]:

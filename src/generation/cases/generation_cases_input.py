@@ -851,7 +851,7 @@ def generate_input_cases(
                         campaign_name,
                         material,
                         origin="replacement" if replacement else "primary",
-                        design_key=str(replacement_design["candidate_id"]) if replacement else f"{regime}:{case_index}",
+                        design_key=str(replacement_design["candidate_id"]) if replacement else lifecycle.primary_design_key(regime, case_index),
                         candidate_position=case_index,
                         target_slot=int(replacement_design["target_slot"]) if replacement else case_index,
                         sample={

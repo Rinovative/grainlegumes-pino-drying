@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Check study persistence, resume, pruning at eligible points, signatures, and transient trial placement
-  - Check that a reopened study continues its sampler reproducibly instead of repeating its first draws, and that a
-    second invocation of a running study is refused before it opens the study
+  - Check that a reopened study optimizes with a sampler reseeded from its stored trial count, reproducibly, instead of
+    repeating its first stream, and that a second invocation of a running study is refused before it opens the study
   - Check that a reopened study fails the trials a hard abort left running, refuses another device model or sampler, and
     runs only what is left of its allocation, its configured base first
   - Check that one trial driver publishes the same terminal record, Optuna attribute and trial line for both tasks, and
@@ -589,38 +589,53 @@ def test_sqlite_study_persists_states_and_resumes_new_trials(
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
-def test_a_reopened_study_continues_its_sampler_and_the_same_invocations_reproduce_its_trials(
+def test_a_reopened_study_reseeds_its_sampler_from_its_stored_trials_and_the_same_invocations_reproduce_its_seeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reopening during TPE's random startup repeats no earlier trial's parameters; the same invocations draw the same trials.
+    """A reopened study samples with a sampler reseeded from its stored trials, repeating no earlier stream; equal invocations reseed equally.
 
-    Every invocation hands its trials the seed its sampler derives from the stored trial count.
+    Every invocation optimizes with the SDK sampler built with, and hands its trials, the seed derived from the study seed and the stored
+    trial count.
     """
     trial_seeds: list[int] = []
+    # Every sampler the SDK constructor built, with its seed; kept alive, so their identities stay unique.
+    built: list[tuple[int | None, optuna.samplers.BaseSampler]] = []
+    optimized_with: list[optuna.samplers.BaseSampler] = []
 
-    def suggesting_factory(config: optuna_runtime.OptunaStudyConfig, *, sampler_seed: int, **_invocation: Any) -> Callable[[Any], float]:
+    class RecordingSampler(optuna.samplers.TPESampler):
+        """The SDK's TPE sampler, recording each instance with the seed it is constructed with."""
+
+        def __init__(self, *, seed: int | None = None, **settings: Any) -> None:
+            super().__init__(seed=seed, **settings)
+            built.append((seed, self))
+
+    def recording_factory(config: optuna_runtime.OptunaStudyConfig, *, sampler_seed: int, **_invocation: Any) -> Callable[[Any], float]:
         trial_seeds.append(sampler_seed)
 
         def objective(trial: Any) -> float:
+            optimized_with.append(trial.study.sampler)
+            # The study's best experiment config names the sampled parameters; which values TPE draws is not asserted.
             experiments.tuning.search_space.suggest_trial_overrides(trial, config.search_space)
             return 1.0
 
         return objective
 
-    monkeypatch.setattr(optuna_runtime, "create_objective", suggesting_factory)
+    monkeypatch.setattr(optuna.samplers, "TPESampler", RecordingSampler)
+    monkeypatch.setattr(optuna_runtime, "create_objective", recording_factory)
+    for root in ("first", "second"):
+        loaded, _environment, _implementation = _stored_study(tmp_path / root, monkeypatch)
+        for _ in range(2):
+            optuna_runtime.run_optuna_study(loaded, n_trials=1)
 
-    def two_invocations(root: Path) -> list[dict[str, Any]]:
-        loaded, _environment, _implementation = _stored_study(root, monkeypatch)
-        optuna_runtime.run_optuna_study(loaded, n_trials=1)
-        return [trial.params for trial in optuna_runtime.run_optuna_study(loaded, n_trials=1).trials]
-
-    first = two_invocations(tmp_path / "first")
-    assert len(first) == 2
-    assert first[1] != first[0]
     seed = _load(tmp_path).study["seed"]
-    assert trial_seeds == [common.random.derive_subseed(seed, f"optuna_sampler_after_{stored}_trials") % 2**32 for stored in (0, 1)]
-    assert two_invocations(tmp_path / "second") == first
+    derived = [common.random.derive_subseed(seed, f"optuna_sampler_after_{stored}_trials") % 2**32 for stored in (0, 1)]
+    assert derived[0] != derived[1]
+    assert trial_seeds == derived * 2
+    # Each invocation's trial is sampled by the very instance the SDK constructor built with that invocation's seed: the
+    # reopened study's reseeded sampler, not one its creation or its load built and discarded.
+    seeds = {id(sampler): sampler_seed for sampler_seed, sampler in built}
+    assert [seeds.get(id(sampler), "not built by the SDK constructor") for sampler in optimized_with] == derived * 2
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
@@ -779,12 +794,12 @@ def test_a_trial_that_resolves_another_device_than_its_invocation_admitted_is_re
     def train(**_kwargs: Any) -> dict[str, Any]:
         pytest.fail("a trial on another device than the admitted one trained")
 
-    _install_trial_harness("steady_flow", monkeypatch, train)
+    run_dirs = _install_trial_harness("steady_flow", monkeypatch, train)
     gpu = {"device": "cuda:0", "device_model": "NVIDIA RTX 6000 Ada Generation"}
     with pytest.raises(RuntimeError, match="not the device its invocation admitted"):
         optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=gpu)
 
-    assert not _trial_run_dir(study).exists()
+    assert not run_dirs[-1].exists()
 
 
 class _AnyScalingState(dict[str, Any]):
@@ -810,14 +825,25 @@ def _trial_study(task: str, tmp_path: Path) -> optuna_runtime.OptunaStudyConfig:
     return optuna_trials.with_configured_identities(optuna_runtime.with_runtime_overrides(loaded, device="cpu", output_root=tmp_path / "outputs"))
 
 
-def _trial_run_dir(study: optuna_runtime.OptunaStudyConfig) -> Path:
-    """Return the directory of trial 0, whose suggestions the fake trial fixes."""
-    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(), sampler_seed=_SAMPLER_SEED)
-    return common.paths.resolve_config_run_dir(config)
+def _capture_run_dirs(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Return the list the real trial preparation appends each prepared trial's run directory to."""
+    prepare = optuna_runtime._prepare_trial_config
+    run_dirs: list[Path] = []
+
+    def capturing(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        config, context = prepare(*args, **kwargs)
+        run_dirs.append(common.paths.resolve_config_run_dir(config))
+        return config, context
+
+    monkeypatch.setattr(optuna_runtime, "_prepare_trial_config", capturing)
+    return run_dirs
 
 
-def _install_trial_harness(task: str, monkeypatch: pytest.MonkeyPatch, train: Callable[..., dict[str, Any]]) -> None:
-    """Replace data, model and training boundaries; the trial driver and the shared run lifecycle stay real."""
+def _install_trial_harness(task: str, monkeypatch: pytest.MonkeyPatch, train: Callable[..., dict[str, Any]]) -> list[Path]:
+    """Replace data, model and training boundaries; the trial driver and the shared run lifecycle stay real.
+
+    Returns the run directories the trial driver prepares, in order.
+    """
     channels = 3 if task == "steady_flow" else 4
     scaling = SimpleNamespace(
         state_dict=_AnyScalingState,
@@ -865,6 +891,7 @@ def _install_trial_harness(task: str, monkeypatch: pytest.MonkeyPatch, train: Ca
         "evaluate_selected_checkpoint",
         lambda **_kwargs: {"selected_epoch": 1, "selected_metrics": {}, "terminal_epoch": 1, "terminal_metrics": {}},
     )
+    return _capture_run_dirs(monkeypatch)
 
 
 def _report(kwargs: Mapping[str, Any], point: int, value: float | None, *, epoch: int = 1, ends_epoch: bool = False) -> None:
@@ -972,17 +999,20 @@ def _trial_lines(capsys: pytest.CaptureFixture[str]) -> list[str]:
     return [line for line in "\n".join(capsys.readouterr()).splitlines() if line.startswith("trial ")]
 
 
-@pytest.mark.parametrize("task", _TASKS)
+# The terminal publication is the shared trial driver; each outcome runs once, and the tasks alternate so that both task
+# entry points reach it.
 @pytest.mark.parametrize(
-    ("scenario", "expected_status", "expected_error", "best_epoch", "reported_epoch", "recorded_epochs"),
+    ("task", "scenario", "expected_status", "expected_error", "best_epoch", "reported_epoch", "recorded_epochs"),
     [
-        pytest.param(None, "oom_pruned", optuna.TrialPruned, None, None, 0, id="host-oom-before-running"),
-        pytest.param(_pruned, "pruned", optuna.TrialPruned, 1, 1, 1, id="pruned-after-an-epoch"),
-        pytest.param(_nonfinite, "nonfinite_pruned", optuna.TrialPruned, None, None, 0, id="nonfinite"),
-        pytest.param(_allocator_oom, "oom_pruned", optuna.TrialPruned, 1, 1, 1, id="oom-after-an-epoch"),
-        pytest.param(_allocator_oom_before_any_record, "oom_pruned", optuna.TrialPruned, None, None, 0, id="oom-before-any-record"),
-        pytest.param(_system_exit, "interrupted", SystemExit, None, None, 0, id="interrupted"),
-        pytest.param(_failure_after_an_unreported_best, "failed", RuntimeError, 2, 1, 0, id="failed-after-an-unreported-best"),
+        pytest.param("transient_drying", None, "oom_pruned", optuna.TrialPruned, None, None, 0, id="host-oom-before-running"),
+        pytest.param("steady_flow", _pruned, "pruned", optuna.TrialPruned, 1, 1, 1, id="pruned-after-an-epoch"),
+        pytest.param("transient_drying", _nonfinite, "nonfinite_pruned", optuna.TrialPruned, None, None, 0, id="nonfinite"),
+        pytest.param("steady_flow", _allocator_oom, "oom_pruned", optuna.TrialPruned, 1, 1, 1, id="oom-after-an-epoch"),
+        pytest.param(
+            "transient_drying", _allocator_oom_before_any_record, "oom_pruned", optuna.TrialPruned, None, None, 0, id="oom-before-any-record"
+        ),
+        pytest.param("steady_flow", _system_exit, "interrupted", SystemExit, None, None, 0, id="interrupted"),
+        pytest.param("transient_drying", _failure_after_an_unreported_best, "failed", RuntimeError, 2, 1, 0, id="failed-after-an-unreported-best"),
     ],
 )
 def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
@@ -1000,7 +1030,7 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     """Both tasks map an outcome to one status, bind the best evidence before the best goes, keep their history and print one trial line."""
     study = _trial_study(task, tmp_path)
     digests: list[str] = []
-    _install_trial_harness(task, monkeypatch, functools.partial(scenario or _never_trains, digests))
+    run_dirs = _install_trial_harness(task, monkeypatch, functools.partial(scenario or _never_trains, digests))
     if scenario is None:
         monkeypatch.setattr(experiments.run, "build_seed_plan", _exhaust_host_memory)
 
@@ -1012,7 +1042,7 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     with pytest.raises(expected_error) as raised:
         optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
 
-    run_dir = _trial_run_dir(study)
+    (run_dir,) = run_dirs
     summary = experiments.run.read_run_summary(run_dir)
     assert summary["status"] == trial.attrs["terminal_status"] == expected_status
     assert summary["error_type"] == summary["failure_context"]["error_type"]
@@ -1046,12 +1076,11 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     assert ("reopens the study" in printed) is (expected_status == "interrupted")
 
 
-@pytest.mark.parametrize("task", _TASKS)
 def test_a_refused_sample_still_ends_with_a_status_and_one_trial_line(
-    task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Trial setup runs inside the guarded attempt, so a refused sample is a failed trial with its one line."""
-    study = _trial_study(task, tmp_path)
+    study = _trial_study("transient_drying", tmp_path)
 
     def refuse(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         message = "synthetic refused sample"
@@ -1068,42 +1097,40 @@ def test_a_refused_sample_still_ends_with_a_status_and_one_trial_line(
     assert lines[0].startswith("trial   4  failed")
 
 
-@pytest.mark.parametrize("task", _TASKS)
 def test_a_pruned_trial_prints_the_notes_of_its_lifecycle_record(
-    task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A pruned outcome prints no traceback, so a lifecycle violation noted while recording it still reaches stderr."""
-    study = _trial_study(task, tmp_path)
+    study = _trial_study("steady_flow", tmp_path)
 
     def train(**kwargs: Any) -> dict[str, Any]:
         _report(kwargs, 1, 0.5)
         message = "synthetic prune"
         raise optuna.TrialPruned(message)
 
-    _install_trial_harness(task, monkeypatch, train)
+    _install_trial_harness("steady_flow", monkeypatch, train)
     with pytest.raises(optuna.TrialPruned):
         optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
 
     assert any(line.startswith("note: ") and "durable best checkpoint" in line for line in capsys.readouterr().err.splitlines())
 
 
-@pytest.mark.parametrize("task", _TASKS)
-def test_a_failing_evidence_record_never_replaces_the_primary_error(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failing_evidence_record_never_replaces_the_primary_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A reported best without its best file is a lifecycle violation that is noted on the primary error, which still propagates."""
-    study = _trial_study(task, tmp_path)
+    study = _trial_study("transient_drying", tmp_path)
     primary = RuntimeError("synthetic primary failure")
 
     def train(**kwargs: Any) -> dict[str, Any]:
         _report(kwargs, 1, 0.5)
         raise primary
 
-    _install_trial_harness(task, monkeypatch, train)
+    run_dirs = _install_trial_harness("transient_drying", monkeypatch, train)
     with pytest.raises(RuntimeError) as raised:
         optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
 
     assert raised.value is primary
     assert any("durable best checkpoint" in note for note in getattr(primary, "__notes__", ()))
-    assert experiments.run.read_run_summary(_trial_run_dir(study))["status"] == "failed"
+    assert experiments.run.read_run_summary(run_dirs[-1])["status"] == "failed"
 
 
 @pytest.mark.parametrize("task", _TASKS)
@@ -1113,16 +1140,36 @@ def test_completed_trial_summary_keeps_its_best_digest_while_the_file_goes_and_n
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A trial is never resumed and writes no last, so its summary keeps only the best digest while the best file is deleted."""
+    """A trial is never resumed and writes no last, so its summary keeps only the best digest while the best file is deleted.
+
+    Training and the selected-checkpoint evaluation get only Train and validation, and the summary names no held-out role.
+    """
     study = _trial_study(task, tmp_path)
     digests: list[str] = []
     epochs = int(study.base_config["training"]["budget_epochs"])
-    _install_trial_harness(task, monkeypatch, functools.partial(_completes, digests))
+    received: dict[str, Mapping[str, Any]] = {}
+
+    def train(**kwargs: Any) -> dict[str, Any]:
+        received["train"] = kwargs
+        return _completes(digests, **kwargs)
+
+    run_dirs = _install_trial_harness(task, monkeypatch, train)
+    select = learning.training.loop.evaluate_selected_checkpoint
+
+    def capture_selection(**kwargs: Any) -> dict[str, Any]:
+        received["selected"] = kwargs
+        return select(**kwargs)
+
+    monkeypatch.setattr(learning.training.loop, "evaluate_selected_checkpoint", capture_selection)
     trial = _Trial()
 
     assert optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
 
-    run_dir = _trial_run_dir(study)
+    (run_dir,) = run_dirs
+    assert "ood_loaders" not in received["train"]
+    assert "ood_loaders" not in received["selected"]
+    summary_text = common.paths.resolve_run_summary_path(run_dir).read_text(encoding="utf-8")
+    assert not any(f"{role}/" in summary_text for role in ("id_test", "material_ood", "parameter_ood"))
     summary = experiments.run.read_run_summary(run_dir)
     assert summary["status"] == trial.attrs["terminal_status"] == "completed"
     assert summary["best_checkpoint_sha256"] == digests[-1]
@@ -1145,39 +1192,6 @@ def test_completed_trial_summary_keeps_its_best_digest_while_the_file_goes_and_n
     lines = _trial_lines(capsys)
     assert len(lines) == 1
     assert "completed" in lines[0]
-
-
-@pytest.mark.parametrize("task", _TASKS)
-def test_a_trial_trains_and_selects_without_any_held_out_role(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Training and the selected-checkpoint evaluation get only Train and validation; W&B and the summary name no held-out role."""
-    study = _trial_study(task, tmp_path)
-    received: dict[str, Mapping[str, Any]] = {}
-
-    def train(**kwargs: Any) -> dict[str, Any]:
-        received["train"] = kwargs
-        return _completes([], **kwargs)
-
-    _install_trial_harness(task, monkeypatch, train)
-    select = learning.training.loop.evaluate_selected_checkpoint
-    initialize = experiments.tracking.initialize_wandb
-
-    def capture_selection(**kwargs: Any) -> dict[str, Any]:
-        received["selected"] = kwargs
-        return select(**kwargs)
-
-    def capture_tracking(*args: Any, **kwargs: Any) -> Any:
-        received["tracking"] = kwargs
-        return initialize(*args, **kwargs)
-
-    monkeypatch.setattr(learning.training.loop, "evaluate_selected_checkpoint", capture_selection)
-    monkeypatch.setattr(experiments.tracking, "initialize_wandb", capture_tracking)
-
-    assert optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
-
-    assert "ood_loaders" not in received["train"]
-    assert "ood_loaders" not in received["selected"]
-    summary = common.paths.resolve_run_summary_path(_trial_run_dir(study)).read_text(encoding="utf-8")
-    assert not any(f"{role}/" in summary for role in ("id_test", "material_ood", "parameter_ood"))
 
 
 def _ends_early(outcome: str, value: float | None, digests: list[str], **kwargs: Any) -> dict[str, Any]:
@@ -1209,7 +1223,7 @@ def _ends_early(outcome: str, value: float | None, digests: list[str], **kwargs:
     }
 
 
-# The suggestions of the fake trial, so an Optuna trial of the in-memory study trains in the directory ``_trial_run_dir`` names.
+# The suggestions of the fake trial, so an Optuna trial of the in-memory study samples what the fake trial would.
 _FIRST_CHOICES = {"hidden_channels": 8, "learning_rate": 1.0e-4}
 
 
@@ -1225,13 +1239,13 @@ def _optimize_one(study_config: optuna_runtime.OptunaStudyConfig, study: optuna.
     return study.trials[-1]
 
 
-@pytest.mark.parametrize("task", _TASKS)
+# The outcome mapping is the shared trial driver: each outcome runs once, the tasks alternate.
 @pytest.mark.parametrize(
-    ("outcome", "value", "lifecycle"),
+    ("task", "outcome", "value", "lifecycle"),
     [
-        pytest.param("diverged", 0.4, "completed", id="diverged-after-an-eligible-point"),
-        pytest.param("diverged", None, "unsuccessful", id="diverged-without-an-eligible-point"),
-        pytest.param("no_eligible_checkpoint", None, "unsuccessful", id="no-eligible-point"),
+        pytest.param("steady_flow", "diverged", 0.4, "completed", id="diverged-after-an-eligible-point"),
+        pytest.param("transient_drying", "diverged", None, "unsuccessful", id="diverged-without-an-eligible-point"),
+        pytest.param("steady_flow", "no_eligible_checkpoint", None, "unsuccessful", id="no-eligible-point"),
     ],
 )
 def test_a_diverged_or_ineligible_trial_is_pruned_under_its_own_status(
@@ -1245,19 +1259,20 @@ def test_a_diverged_or_ineligible_trial_is_pruned_under_its_own_status(
 ) -> None:
     """A diverged trial is pruned with a violated constraint and an ineligible one without a value; both keep the run's own end state."""
     study_config = _trial_study(task, tmp_path)
-    _install_trial_harness(task, monkeypatch, functools.partial(_ends_early, outcome, value, []))
+    run_dirs = _install_trial_harness(task, monkeypatch, functools.partial(_ends_early, outcome, value, []))
 
     stored = _optimize_one(study_config, optuna.create_study(direction="minimize"))
+    (run_dir,) = run_dirs
 
     assert stored.state == optuna.trial.TrialState.PRUNED
     assert stored.user_attrs["terminal_status"] == outcome
     assert stored.constraints == ({"diverged": 1.0} if outcome == "diverged" else {})
     assert list(stored.intermediate_values.values()) == ([] if value is None else [value])
     assert stored.user_attrs["work"]["units_per_update"] == study_config.base_config["training"]["units_per_update"]
-    summary = experiments.run.read_run_summary(_trial_run_dir(study_config))
+    summary = experiments.run.read_run_summary(run_dir)
     assert (summary["status"], summary["training_outcome"]["status"]) == (lifecycle, outcome)
     # The stage's end, a divergence included, recorded its one validation point and its epoch.
-    persisted = json.loads(learning.training.history.history_path(_trial_run_dir(study_config)).read_text(encoding="utf-8"))
+    persisted = json.loads(learning.training.history.history_path(run_dir).read_text(encoding="utf-8"))
     assert [record["validation/point"] for record in persisted["validations"]] == [float(summary["terminal_budget"]["validated_point"])]
     assert [record["epoch"] for record in persisted["epochs"]] == [1.0]
     # Both are normal study outcomes: one line on stdout.
@@ -1272,6 +1287,7 @@ def test_tpe_ranks_a_diverged_trial_behind_every_feasible_trial(tmp_path: Path, 
     _install_trial_harness("steady_flow", monkeypatch, functools.partial(_ends_early, "diverged", 0.01, []))
     study = optuna.create_study(direction="minimize")
     diverged = _optimize_one(study_config, study)
+    assert diverged.constraints == {"diverged": 1.0}  # the persisted constraint the ranking consumes
     for completed in (0.5, 0.6):
         study.add_trial(optuna.trial.create_trial(params=diverged.params, distributions=diverged.distributions, value=completed))
     study.add_trial(
@@ -1410,8 +1426,8 @@ def test_parameter_importance_reads_only_the_trials_that_trained(monkeypatch: py
     assert [(trial.value, trial.params) for trial in view.trials] == trained
 
 
-@pytest.mark.parametrize("task", _TASKS)
-@pytest.mark.parametrize("secondary_type", [OSError, SystemExit])
+# The evidence path is the shared trial driver: each secondary failure runs once, the tasks alternate.
+@pytest.mark.parametrize(("task", "secondary_type"), [("steady_flow", OSError), ("transient_drying", SystemExit)])
 def test_a_trial_whose_failure_evidence_is_lost_keeps_its_best_and_its_primary_error(
     task: str, secondary_type: type[BaseException], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1429,13 +1445,13 @@ def test_a_trial_whose_failure_evidence_is_lost_keeps_its_best_and_its_primary_e
         message = "synthetic unreadable best checkpoint"
         raise secondary_type(message)
 
-    _install_trial_harness(task, monkeypatch, train)
+    run_dirs = _install_trial_harness(task, monkeypatch, train)
     monkeypatch.setattr(optuna_runtime, "_checkpoint_progress", lose_evidence)
     trial = _Trial()
     with pytest.raises(RuntimeError) as raised:
         optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
 
-    run_dir = _trial_run_dir(study)
+    (run_dir,) = run_dirs
     summary = experiments.run.read_run_summary(run_dir)
     assert raised.value is primary
     assert summary["status"] == trial.attrs["terminal_status"] == "failed"
@@ -1459,10 +1475,10 @@ def test_an_interrupt_while_preserving_a_failure_becomes_a_note_on_the_primary_e
     assert all("SystemExit" in note for note in notes)
 
 
-@pytest.mark.parametrize("task", _TASKS)
-def test_a_host_oom_while_preparing_a_trial_run_publishes_the_trial_status(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_host_oom_while_preparing_a_trial_run_publishes_the_trial_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fresh-run preparation classifies its failure with the trial's resolver, so the summary and Optuna agree."""
-    study = _trial_study(task, tmp_path)
+    study = _trial_study("steady_flow", tmp_path)
+    run_dirs = _capture_run_dirs(monkeypatch)
 
     def exhaust_host_memory(*_args: Any) -> None:
         message = "synthetic host allocation failure while saving the run config"
@@ -1473,16 +1489,16 @@ def test_a_host_oom_while_preparing_a_trial_run_publishes_the_trial_status(task:
     with pytest.raises(optuna.TrialPruned):
         optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
 
-    assert experiments.run.read_run_summary(_trial_run_dir(study))["status"] == trial.attrs["terminal_status"] == "oom_pruned"
+    (run_dir,) = run_dirs
+    assert experiments.run.read_run_summary(run_dir)["status"] == trial.attrs["terminal_status"] == "oom_pruned"
 
 
-@pytest.mark.parametrize("task", _TASKS)
 def test_a_tracking_finish_failure_after_a_completed_trial_only_warns(
-    task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Tracking never decides local validity: the completed run and trial keep their end state and the console warns."""
-    study = _trial_study(task, tmp_path)
-    _install_trial_harness(task, monkeypatch, functools.partial(_completes, []))
+    study = _trial_study("transient_drying", tmp_path)
+    run_dirs = _install_trial_harness("transient_drying", monkeypatch, functools.partial(_completes, []))
 
     def finish(**_kwargs: Any) -> None:
         message = "synthetic W&B finish failure"
@@ -1493,7 +1509,8 @@ def test_a_tracking_finish_failure_after_a_completed_trial_only_warns(
 
     assert optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
 
-    assert experiments.run.read_run_summary(_trial_run_dir(study))["status"] == trial.attrs["terminal_status"] == "completed"
+    (run_dir,) = run_dirs
+    assert experiments.run.read_run_summary(run_dir)["status"] == trial.attrs["terminal_status"] == "completed"
     captured = capsys.readouterr()
     assert "synthetic W&B finish failure" in captured.err
     assert [line.split()[2] for line in (captured.out + captured.err).splitlines() if line.startswith("trial ")] == ["completed"]

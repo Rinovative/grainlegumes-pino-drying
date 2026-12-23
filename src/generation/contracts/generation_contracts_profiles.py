@@ -130,10 +130,17 @@ GLOBAL_FIELD_NAMES: Final = (
     "m_dot_v_in",
     "m_dot_v_out",
     "mt_mass_balance",
+    "E_bed",
+    "H_in",
+    "H_out",
+    "Q_wall",
+    "S_w",
     "T_out_mean",
     "phi_out_mean",
+    "M_v_in",
+    "M_v_out",
 )
-GLOBAL_FIELD_UNITS: Final = ("h", "1", "1", "kg", "kg", "kg/s", "kg/s", "kg/s", "kg/s", "K", "1")
+GLOBAL_FIELD_UNITS: Final = ("h", "1", "1", "kg", "kg", "kg/s", "kg/s", "kg/s", "kg/s", "J", "W", "W", "W", "W", "K", "1", "kg", "kg")
 FINAL_STATUS_FIELDS: Final = (
     "t_final",
     "f_wet_dm_final",

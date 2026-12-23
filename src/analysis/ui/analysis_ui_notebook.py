@@ -3,7 +3,8 @@
 Responsibilities:
   - Assemble plot functions into view sections whose first view renders when its tab first opens
   - Build collapsible tabbed notebook panels with one header row and persistent panel-owned control rows
-  - Keep tab and view-selector widths equal over every panel of one notebook
+  - Keep tab and view-selector widths equal over every panel of one notebook, and forget a closed panel's tabs and selectors
+  - Expose the views a panel or section shows only in turn, so closing reaches the one not shown
   - Manage Matplotlib figure export state and write exports to the notebooks folder
   - Show a failing view in place while the other views keep working
 
@@ -300,6 +301,13 @@ class WidthScope:
             self._selectors.pop(id(dropdown), None)
         self.register_selectors(dropdowns, titles)
 
+    def release(self, tab: widgets.Tab, dropdowns: Sequence[widgets.Dropdown]) -> None:
+        """Drop the tab set and view selectors of a closed panel, so the scope neither keeps them nor widens for their titles."""
+        self._tabs.pop(id(tab), None)
+        for dropdown in dropdowns:
+            self._selectors.pop(id(dropdown), None)
+        self._apply()
+
     def _apply(self) -> None:
         width = self.tab_width_ch
         if width is not None:
@@ -351,6 +359,11 @@ class ViewSection(widgets.VBox):
     def status(self) -> ui_controls.StatusLine:
         """Return the status line of the view shown now."""
         return self._current.status
+
+    @property
+    def own_view(self) -> panel.ViewPanel:
+        """Return the view that shows every result but a view panel; while a view panel is shown it is no child, so closing must reach it."""
+        return self._plain
 
     def activate(self) -> None:
         """
@@ -501,6 +514,11 @@ class LazyPanel:
     def sections(self) -> tuple[ViewSection, ...]:
         """Return the current view sections in tab order."""
         return tuple(self._sections)
+
+    @property
+    def views(self) -> tuple[widgets.VBox, widgets.VBox]:
+        """Return the expanded and the collapsed view; only the shown one is a child of ``widget``, so closing must reach both."""
+        return self._expanded_view, self._collapsed_view
 
     @property
     def status(self) -> ui_controls.StatusLine:

@@ -14,6 +14,7 @@ Design principles:
   - Every continuation is reconstructed from persisted service evidence
   - Finalization follows exact source validation gates
   - A source failure stops the driver only after it persisted through reconciliations for a settle window
+  - Node jobs that a blocked campaign drains get the same bound as those after completion; the campaign keeps its state
   - Printing reads no extra evidence and never changes a decision, a call, or an exit status
 
 This module does NOT:
@@ -366,6 +367,23 @@ def _unsettled_failure(run_id: str, status: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _blocked_drain_since(run_id: str, state: object, status: Mapping[str, Any], since: float | None) -> float | None:
+    """Return when the blocked drain that ``status`` shows began, ``None`` without one; stop it after _NODE_JOB_SETTLE_SECONDS.
+
+    A blocked campaign keeps its state until the scheduler shows its node jobs ended, so the wait gets the completion's
+    bound; the campaign keeps its state for a later run to settle once they have.
+    """
+    draining = status.get("blocked_drain_job_ids")
+    if not draining:
+        return None
+    if since is None:
+        return time.monotonic()
+    if time.monotonic() - since >= _NODE_JOB_SETTLE_SECONDS:
+        jobs = ", ".join(map(str, draining))
+        _fail(f"Campaign {run_id} is blocked, but node jobs {jobs} did not end within {_NODE_JOB_SETTLE_SECONDS} s; it keeps state {state!r}")
+    return since
+
+
 class GenerationController:
     """Sequence existing Generation services using their persisted state."""
 
@@ -636,6 +654,7 @@ class GenerationController:
             if manifest.get("campaign_run_id") != run_id:
                 _fail("Canonical campaign continuation identity changed")
         unsettled_since: float | None = None
+        drain_since: float | None = None
         board = status_service.CampaignBoard(started=self.clock(), verify_seconds=_FAILURE_SETTLE_SECONDS)
         while manifest.get("state") != "complete":
             state = manifest.get("state")
@@ -659,12 +678,14 @@ class GenerationController:
             if status.get("campaign_run_id") != run_id:
                 _fail("Canonical campaign status identity changed")
             self._show_board(board, status)
+            drain_since = _blocked_drain_since(run_id, state, status, drain_since)
             unsettled: str | None = None
             if (
                 status.get("campaign_state") in {"staged", "completed_with_failures"}
                 and status.get("pending_jobs") == 0
                 and status.get("running_jobs") == 0
                 and not status.get("open_node_jobs")
+                and not status.get("blocked_drain_job_ids")  # a live queue row can outlast the worker's exit receipt; only the drain bound stops it
                 and status.get("submission_unknown") is False
             ):
                 unsettled = _unsettled_failure(run_id, status)
@@ -693,10 +714,10 @@ class GenerationController:
         return result
 
     def _require_continuable(self, run_id: str, state: object) -> None:
-        """Stop on every state the controller does not continue by itself; a blocked campaign names its stopped batches or its cap."""
+        """Stop on every state the controller does not continue by itself; a blocked campaign names what holds it."""
         if state == "blocked":
             status = self.json("campaign-status", run_id, *self._storage())
-            stops = [stop for stop in (status.get("success_rate_stop"), status.get("admission_cap_stop")) if isinstance(stop, str)]
+            stops = [stop for key in ("success_rate_stop", "admission_cap_stop", "point_list_stop") if isinstance(stop := status.get(key), str)]
             if stops:
                 _fail(f"Canonical campaign is blocked. {' '.join(stops)}")
         _require_continuable_state(run_id, state)

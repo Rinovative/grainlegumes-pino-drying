@@ -11,6 +11,7 @@ Responsibilities:
   - Check that every validly published case gets exactly one success decision, from its worker or else from the feeder
   - Check that the feeder's decision for a finished step is the step's bytes and that immutable evidence is never replaced
   - Check that the feeder's automatic failure decision skips every ineligible attempt, dispatch, and pending intent
+  - Check that a conflicting automatic failure decision yields only at its own decision path and only to a failed decision of it written meanwhile
 
 Design principles:
   - Fake sbatch, squeue, sacct, sinfo, and scancel executables precede every real Slurm command on PATH
@@ -640,7 +641,8 @@ def test_node_job_that_dies_with_started_and_unstarted_tickets_restarts_both_cas
     _age_node_job(campaign, world)
     recovered = feed(campaign, world)
     assert [item["status"] for item in recovered["submissions"][:2]] == ["dispatched", "not_started"]
-    assert recovered["submissions"][1]["error"] == "the node job ended before the step started"
+    # The sibling reasons name an unpublished ticket or a finished receipt without step accounting.
+    assert "before the step started" in recovered["submissions"][1]["error"]
     interrupted_case, restarted_case = recovered["submissions"][2:]
     assert (interrupted_case["case"], interrupted_case["mode"], interrupted_case["attempt_index"]) == (started["case"], "resume", 2)
     assert (restarted_case["case"], restarted_case["mode"], restarted_case["attempt_index"]) == (unstarted["case"], "restart", 1)
@@ -1077,11 +1079,19 @@ def test_status_lists_every_node_job_and_counts_dispatches(generation_config_fac
     assert (second["seat"], second["job_id"], second["state"], second["node"], second["unresolved_dispatches"]) == (2, "7002", "RUNNING", "hpc9", 2)
     assert (status["open_node_jobs"], status["pending_jobs"], status["running_jobs"], status["node_job_intent"]) == (2, 6, 0, None)
     text = status_formatting.format_campaign_status_summary(status)
-    assert "Node job: seat=1  job=7001  state=PENDING  unresolved=4" in text
-    assert "Node job: seat=2  job=7002  state=RUNNING  node=hpc9  unresolved=2" in text
+
+    def fields(prefix: str) -> list[dict[str, str]]:
+        """Parse the ``key=value`` fields of every summary line that starts with ``prefix``, independent of their spacing."""
+        lines = [line.removeprefix(prefix) for line in text.splitlines() if line.startswith(prefix)]
+        return [dict(pair.split("=", 1) for pair in line.split() if "=" in pair) for line in lines]
+
+    assert fields("Node job:") == [
+        {"seat": "1", "job": "7001", "state": "PENDING", "unresolved": "4"},
+        {"seat": "2", "job": "7002", "state": "RUNNING", "node": "hpc9", "unresolved": "2"},
+    ]
     # The live campaign's active resources, its explicit cap 8 and its six fresh admissions are all known to the service.
-    assert "Resources: cores_per_case=1  node_jobs=2  concurrent_cases_per_node=2  max_admission_cases=8" in text
-    assert "Admission: 6/8" in text
+    assert fields("Resources:") == [{"cores_per_case": "1", "node_jobs": "2", "concurrent_cases_per_node": "2", "max_admission_cases": "8"}]
+    assert [line for line in text.splitlines() if line.startswith("Admission:")] == ["Admission: 6/8"]
     assert "unavailable" not in text.split("Node job:")[0]
 
 
@@ -1367,8 +1377,10 @@ def test_immutable_evidence_never_replaces_a_record_that_this_node_does_not_see_
     monkeypatch.setattr(Path, "exists", lambda self, **kwargs: self != path and real_exists(self, **kwargs))
     monkeypatch.setattr(Path, "is_file", lambda self, **kwargs: self != path and real_is_file(self, **kwargs))
     lifecycle._write_new_json(root, path, {"outcome": "successful"})
-    with pytest.raises(FileExistsError, match="conflicts"):
+    # The feeder tolerates exactly this typed conflict at a candidate's decision path; it stays a FileExistsError.
+    with pytest.raises(lifecycle.ImmutableRecordConflictError, match="conflicts") as conflict:
         lifecycle._write_new_json(root, path, {"outcome": "failed"})
+    assert conflict.value.path == path
     assert path.read_bytes() == published
     assert [item.name for item in path.parent.iterdir()] == ["decision.json"]
 
@@ -1501,6 +1513,7 @@ def test_repeated_feed_leaves_the_success_decision_of_the_feeder_unchanged(
         ({"node_job_intent": {"seat": 1}}, False),
         ({"reason_code": lifecycle.UNCLASSIFIED_SOLVER_REASON}, False),
         ({"class": "validation", "reason_code": "negative_water_state"}, True),
+        ({"class": "validation", "reason_code": "transient_early_end"}, True),
         ({"class": "validation", "reason_code": "CaseExecutionError"}, False),
         ({"class": "solver", "reason_code": "negative_water_state"}, False),
     ],
@@ -1512,15 +1525,17 @@ def test_repeated_feed_leaves_the_success_decision_of_the_feeder_unchanged(
         "node_job_intent",
         "unclassified",
         "negative_water_state",
+        "transient_early_end",
         "other_validation",
         "reason_of_another_class",
     ],
 )
 def test_the_feeder_decides_only_the_latest_terminal_runtime_stop(monkeypatch: pytest.MonkeyPatch, change: dict[str, Any], recorded: bool) -> None:
-    """Only a non-retryable typed stop or negative water state of the latest accounted dispatch is decided, never while an intent is pending."""
+    """Only a non-retryable typed stop, negative water state or early end of the latest accounted dispatch is decided, never with a pending intent."""
     decisions: list[str] = []
     monkeypatch.setattr(lifecycle, "execution_batch", lambda _campaign, _reservation: SimpleNamespace(batch_id="batch"))
-    monkeypatch.setattr(generation.campaign, "_record_failure_decision", lambda *_a, **kwargs: decisions.append(kwargs["reason_code"]))
+    monkeypatch.setattr(generation.campaign, "_failure_decision_arguments", lambda *_a, **kwargs: {"reason_code": kwargs["reason_code"]})
+    monkeypatch.setattr(lifecycle, "decide_candidate", lambda **kwargs: decisions.append(kwargs["reason_code"]))
     dispatches = [
         {"status": "dispatched", "job_id": "7001", "submission_index": index, "case": {"case_id": "case_0001", "batch_id": "batch"}}
         for index in (1, 2)
@@ -1535,6 +1550,139 @@ def test_the_feeder_decides_only_the_latest_terminal_runtime_stop(monkeypatch: p
     }
     records = ({"reservation": {"case_id": "case_0001"}, "decision": None, "attempts": [attempt]},)
     scheduler = {"active": {}, "accounted": {"7001-1": {}, "7001-2": {}}}
-    campaign: Any = SimpleNamespace()  # only the stubbed execution batch reads it
+    campaign: Any = SimpleNamespace(point_list=None)  # a Sobol campaign: the stubbed execution batch reads nothing else
     assert generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None) is recorded
     assert decisions == ([change.get("reason_code", "stalled")] if recorded else [])
+
+
+_MANUAL_FAILURE = {"schema_kind": "generation_candidate_decision", "case_id": "case_0001", "outcome": "failed", "terminal": True}
+
+
+def _raising(error: Exception) -> Callable[..., Any]:
+    """Return a stand-in that raises ``error`` whenever it is called."""
+
+    def raise_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    return raise_error
+
+
+def _runtime_stops(monkeypatch: pytest.MonkeyPatch, count: int) -> tuple[dict[str, Any], Any, tuple[dict[str, Any], ...], dict[str, Any]]:
+    """Return run record, campaign, candidate rows, and scheduler view of ``count`` runtime-stopped candidates of one stubbed batch."""
+    case_ids = [f"case_{index:04d}" for index in range(1, count + 1)]
+    batch = SimpleNamespace(batch_id="batch", case_indices=tuple(range(1, count + 1)), case_id=lambda index: case_ids[index - 1])
+    monkeypatch.setattr(lifecycle, "execution_batch", lambda _campaign, _reservation: batch)
+    manifest = {
+        "git_commit": COMMIT,
+        "submissions": [
+            {"status": "dispatched", "job_id": "7001", "submission_index": index, "case": {"case_id": case_id, "batch_id": "batch"}}
+            for index, case_id in enumerate(case_ids, start=1)
+        ],
+        "submission_intent": None,
+        "node_job_intent": None,
+    }
+    records = tuple(
+        {
+            "reservation": {"material_family": "faba", "case_id": case_id},
+            "decision": None,
+            "attempts": [
+                {"class": "solver", "retryable": False, "reason_code": "stalled", "detail": "stalled", "evidence": {"dispatch_key": f"7001-{index}"}}
+            ],
+            "case_directory": Path("faba") / case_id,
+        }
+        for index, case_id in enumerate(case_ids, start=1)
+    )
+    scheduler = {"active": {}, "accounted": {f"7001-{index}": {} for index in range(1, count + 1)}}
+    return manifest, SimpleNamespace(profile=SimpleNamespace(id="transient"), source_name="source", point_list=None), records, scheduler
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "count", "conflict_at", "tolerated"),
+    [
+        (_MANUAL_FAILURE, 2, "case_0001", True),
+        (_MANUAL_FAILURE, 1, "case_0001", True),
+        (_MANUAL_FAILURE, 2, "case_0002", False),
+        (None, 2, "case_0001", False),
+        ({**_MANUAL_FAILURE, "outcome": "successful"}, 2, "case_0001", False),
+        ({**_MANUAL_FAILURE, "case_id": "case_0002"}, 2, "case_0001", False),
+        ({**_MANUAL_FAILURE, "terminal": 1}, 2, "case_0001", False),
+        ({**_MANUAL_FAILURE, "schema_kind": "generation_candidate_reservation"}, 2, "case_0001", False),
+    ],
+    ids=[
+        "manual_failure",
+        "manual_failure_of_the_only_candidate",
+        "conflict_at_another_candidates_decision",
+        "no_decision",
+        "successful_decision",
+        "decision_of_another_case",
+        "terminal_not_true",
+        "other_record_kind",
+    ],
+)
+def test_the_feeder_yields_to_a_manual_failure_decision_written_meanwhile(
+    monkeypatch: pytest.MonkeyPatch, meanwhile: dict[str, Any] | None, count: int, conflict_at: str, tolerated: bool
+) -> None:
+    """Only a conflict at the candidate's decision path yields, and only to a failed decision of it written meanwhile; later ones still run."""
+    decisions: list[str] = []
+    manifest, campaign, records, scheduler = _runtime_stops(monkeypatch, count)
+    directories = {row["reservation"]["case_id"]: row["case_directory"] for row in records}
+
+    def decide(**arguments: Any) -> None:
+        if arguments["case_id"] == "case_0001":
+            message = "Immutable campaign evidence conflicts."
+            raise lifecycle.ImmutableRecordConflictError(message, path=common.paths.resolve_generation_case_decision_path(directories[conflict_at]))
+        decisions.append(arguments["case_id"])
+
+    monkeypatch.setattr(generation.campaign, "_failure_decision_arguments", lambda _m, _c, row, **_k: {"case_id": row["reservation"]["case_id"]})
+    monkeypatch.setattr(lifecycle, "decide_candidate", decide)
+    current = tuple({"reservation": dict(row["reservation"]), "decision": meanwhile if index == 0 else None} for index, row in enumerate(records))
+    monkeypatch.setattr(lifecycle, "candidate_records", lambda *_a, **_k: current)
+    if tolerated:
+        assert generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None) is True
+        assert decisions == [row["reservation"]["case_id"] for row in records[1:]]
+    else:
+        with pytest.raises(FileExistsError, match="Immutable campaign evidence conflicts"):
+            generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None)
+        assert decisions == []
+
+
+def test_an_input_evidence_conflict_before_the_decision_write_stays_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the decision write may meet a manual decision: a conflict while admitting the inputs propagates although one now exists."""
+    manifest, campaign, records, scheduler = _runtime_stops(monkeypatch, 1)
+    monkeypatch.setattr(generation.campaign.input_service, "admit_configured_input_references", _raising(FileExistsError("Conflicting inputs.")))
+    reread = ({"reservation": dict(records[0]["reservation"]), "decision": _MANUAL_FAILURE},)
+    monkeypatch.setattr(lifecycle, "candidate_records", lambda *_a, **_k: reread)
+    with pytest.raises(FileExistsError, match="Conflicting inputs"):
+        generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None)
+
+
+def test_a_file_exists_error_other_than_the_decision_publication_conflict_stays_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain FileExistsError of the decision write, as mkdir raises one, propagates although a failed decision of the candidate now exists."""
+    manifest, campaign, records, scheduler = _runtime_stops(monkeypatch, 1)
+    unrelated = FileExistsError("File exists: record-staging")
+    monkeypatch.setattr(generation.campaign, "_failure_decision_arguments", lambda *_a, **_k: {})
+    monkeypatch.setattr(lifecycle, "decide_candidate", _raising(unrelated))
+    reread = ({"reservation": dict(records[0]["reservation"]), "decision": _MANUAL_FAILURE},)
+    monkeypatch.setattr(lifecycle, "candidate_records", lambda *_a, **_k: reread)
+    with pytest.raises(FileExistsError) as caught:
+        generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None)
+    assert caught.value is unrelated
+
+
+@pytest.mark.parametrize(
+    "reread_error",
+    [FileNotFoundError("Required campaign evidence is missing or unsafe."), ValueError("Campaign evidence must contain one JSON object.")],
+    ids=["unsafe_decision", "malformed_decision"],
+)
+def test_a_conflict_whose_candidates_cannot_be_reread_propagates_unchanged(monkeypatch: pytest.MonkeyPatch, reread_error: Exception) -> None:
+    """When the candidates cannot be re-read after a conflicting write, the original conflict propagates with the read error as its cause."""
+    manifest, campaign, records, scheduler = _runtime_stops(monkeypatch, 1)
+    path = common.paths.resolve_generation_case_decision_path(records[0]["case_directory"])
+    conflict = lifecycle.ImmutableRecordConflictError("Immutable campaign evidence conflicts.", path=path)
+    monkeypatch.setattr(generation.campaign, "_failure_decision_arguments", lambda *_a, **_k: {})
+    monkeypatch.setattr(lifecycle, "decide_candidate", _raising(conflict))
+    monkeypatch.setattr(lifecycle, "candidate_records", _raising(reread_error))
+    with pytest.raises(FileExistsError) as caught:
+        generation.campaign._reconcile_runtime_failure_decisions(manifest, campaign, records, scheduler, storage_root=None)
+    assert caught.value is conflict
+    assert caught.value.__cause__ is reread_error

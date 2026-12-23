@@ -61,10 +61,9 @@ def _step_button(text: str, tooltip: str) -> widgets.Button:
 
 def _compound(first: widgets.DOMWidget, buttons: Sequence[widgets.Button]) -> widgets.HBox:
     """Return the field and its step buttons as one grid-rounded row element."""
-    box = widgets.HBox((first, *buttons))
-    box.add_class("glp-step")
     total = controls.element_width(first) + len(buttons) * (style.BUTTON_PX + style.STEP_GAP_PX)
-    box.layout = widgets.Layout(width=f"{total}px", flex="0 0 auto")
+    box = widgets.HBox((first, *buttons), layout=widgets.Layout(width=f"{total}px", flex="0 0 auto"))  # a replaced default would stay registered
+    box.add_class("glp-step")
     controls.fit_element(box)
     return box
 

@@ -64,6 +64,7 @@ def feeder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         campaign_name="fixture",
         source_name="fixture__" + "a" * 16,
         producer_identity={"source_implementation_sha256": source_service.GENERATION_SOURCE_PROJECTION.sha256()},
+        point_list=None,
     )
     manifest = {
         "campaign_run_id": _RUN,
@@ -379,7 +380,8 @@ def test_cli_resume_prints_one_summary_line_with_the_fields_the_controller_reads
     assert (summary["campaign_run_id"], summary["state"], summary["continuation_requires_compute"]) == (_RUN, "active", True)
     assert summary["continuation_reason"] == "replacement_input_generation"
     assert summary["submissions"] == {"not_started": 2}
-    assert summary["reclassified"] == ["case_0002: the node job ended before the ticket was published"]
+    # Only the dispatch this resume reclassified, with its own recorded reason.
+    assert [tuple(entry.split(": ", 1)) for entry in summary["reclassified"]] == [("case_0002", manifest["submissions"][1]["error"])]
     assert datetime.fromisoformat(summary["at"]).utcoffset() is not None
     assert summary["record"].endswith("_record/execution/run.json")
     assert "node_jobs" not in summary
@@ -395,6 +397,8 @@ def test_cli_resume_claims_only_the_reclassifications_of_its_own_feed(
     ]
     persisted = copy.deepcopy(feeder.manifest)
     lock = common.locking.exclusive_file_lock
+    # One reason per way a feed reclassifies: an interrupted dispatch whose ticket was never published, a dispatch proven unstarted.
+    unpublished, ended = "the node job ended before the ticket was published", "the node job ended"
 
     @contextlib.contextmanager
     def after_another_feed(*args: Any, **kwargs: Any) -> Iterator[Path]:
@@ -403,11 +407,11 @@ def test_cli_resume_claims_only_the_reclassifications_of_its_own_feed(
             yield path
 
     def recover_interrupted_dispatch(manifest: Any, *_a: Any, **_k: Any) -> None:
-        manifest["submissions"][2].update(status="not_started", error="the node job ended before the ticket was published")
+        manifest["submissions"][2].update(status="not_started", error=unpublished)
 
     def evidence(manifest: Any, scheduler: Any, **_k: Any) -> dict[str, Any]:
         unstarted = [record for record in manifest["submissions"] if record["status"] == "dispatched" and record["case"]["case_id"] == "case_0002"]
-        return {**scheduler, "active": {}, "accounted": {}, "not_started": [(record, "the node job ended") for record in unstarted]}
+        return {**scheduler, "active": {}, "accounted": {}, "not_started": [(record, ended) for record in unstarted]}
 
     monkeypatch.setattr(service.campaign_evidence, "load_campaign_run", lambda *_a, **_k: copy.deepcopy(persisted))
     monkeypatch.setattr(common.locking, "exclusive_file_lock", after_another_feed)
@@ -418,7 +422,8 @@ def test_cli_resume_claims_only_the_reclassifications_of_its_own_feed(
     assert cli_generation.main(["resume-campaign", _RUN, "--storage-root", str(tmp_path)]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["submissions"] == {"not_started": 3}
-    assert summary["reclassified"] == ["case_0002: the node job ended", "case_0003: the node job ended before the ticket was published"]
+    # Each dispatch with the reason its own way recorded; the dispatch another feed reclassified is not claimed.
+    assert [tuple(entry.split(": ", 1)) for entry in summary["reclassified"]] == [("case_0002", ended), ("case_0003", unpublished)]
 
 
 def test_fresh_metadata_submission_requires_explicit_prepared_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

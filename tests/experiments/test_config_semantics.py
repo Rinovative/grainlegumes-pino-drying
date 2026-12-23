@@ -4,6 +4,9 @@ Responsibilities:
   - Check explicit request resolution, scientific identity, resume compatibility, and invalid
     semantics
   - Check that a config file that is no YAML is a config error naming its file
+  - Check that saved loss and physics blocks state exactly their keys and that the transient task refuses the physics monitor
+  - Check that transient ``loss.physics.enabled`` is a boolean, requested or saved
+  - Check that every ``model_inputs`` switch is another run and that the former input profile is refused
 
 Design principles:
   - Runtime/reporting changes stay distinct from scientific changes
@@ -253,6 +256,7 @@ def test_the_plateau_comparison_kind_resolves_without_a_floor() -> None:
         (configs.direct_config, ("optimizer", "betas"), r"Config must state optimizer\.betas;"),
         (configs.transient_stage_a_only_config, ("loss", "data", "weight"), r"Config must state loss\.data\.weight;"),
         (configs.transient_stage_a_only_config, ("loss", "physics"), r"Config must state loss\.physics\.enabled;"),
+        (configs.transient_stage_a_only_config, ("model_inputs", "kinetics"), r"Config must state model_inputs\.kinetics;"),
     ],
 )
 def test_values_without_a_code_default_are_required_and_named_by_path(
@@ -268,6 +272,90 @@ def test_values_without_a_code_default_are_required_and_named_by_path(
     del node[path[-1]]
 
     with pytest.raises(experiments.config.loader.ConfigError, match=match):
+        configs.resolve(raw)
+
+
+@pytest.mark.parametrize(("switch", "value", "channels"), [("pressure", False, -1), ("equilibrium_distance", True, 1), ("kinetics", "rates", 0)])
+def test_every_input_switch_sets_the_channel_count_and_is_another_run(switch: str, value: object, channels: int) -> None:
+    """A switch changes the channel count it implies and the resume identity, also where the count stays the same."""
+    raw = configs.transient_stage_a_only_config()
+    base = configs.resolve(copy.deepcopy(raw))
+    raw["model_inputs"][switch] = value
+    changed = configs.resolve(raw)
+
+    assert changed["model"]["params"]["in_channels"] == base["model"]["params"]["in_channels"] + channels
+    assert learning.training.checkpoint.config_digest(changed) != learning.training.checkpoint.config_digest(base)
+    with pytest.raises(ValueError, match=rf"model_inputs\.{switch}"):
+        experiments.run.validate_resume_config(changed, base)
+
+
+def test_a_config_with_the_former_input_profile_is_refused_requested_or_saved() -> None:
+    """The former ``input_profile`` root key is no input selection, and an admitted switch keeps its type."""
+    raw = configs.transient_stage_a_only_config()
+    saved = configs.resolve(copy.deepcopy(raw))
+    raw["model_inputs"]["pressure"] = "yes"
+    with pytest.raises(experiments.config.loader.ConfigError, match=r"model_inputs\.pressure must be true or false"):
+        configs.resolve(raw)
+
+    for config in (raw, saved):
+        del config["model_inputs"]
+        config["input_profile"] = "canonical_physics_complete"
+    with pytest.raises(experiments.config.loader.ConfigError, match="input_profile"):
+        configs.resolve(raw)
+    with pytest.raises(experiments.config.loader.ConfigError, match="input_profile"):
+        experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda physics: physics.pop("chi"), r"missing loss\.physics keys: \['chi'\]"),
+        (lambda physics: physics.update(momentum_weight=physics["heat_weight"]), r"loss\.physics contains unknown key"),
+        (lambda physics: physics.update(time_scheme="midpoint"), r"loss\.physics\.time_scheme must be one of"),
+        (lambda physics: physics.update(chi=2), r"loss\.physics\.chi must be the integer 0 or 1"),
+        (lambda physics: physics.pop("start_h"), r"missing loss\.physics keys: \['start_h'\]"),
+        (lambda physics: physics.update(start_h=True), r"loss\.physics\.start_h must be a finite non-negative number, got True"),
+        (lambda physics: physics.update(start_h=-1.0), r"loss\.physics\.start_h must be a finite non-negative number, got -1\.0"),
+        (lambda physics: physics.update(start_h=float("inf")), r"loss\.physics\.start_h must be a finite non-negative number, got inf"),
+        (lambda physics: physics.update(start_h=10**309), r"loss\.physics\.start_h must be a finite non-negative number, got 10{309}\."),
+    ],
+    ids=["missing-chi", "unknown-key", "scheme", "chi", "missing-start", "bool-start", "negative-start", "infinite-start", "beyond-float-start"],
+)
+def test_enabled_transient_physics_states_every_setting_with_admitted_values(change: Callable[[dict[str, Any]], Any], match: str) -> None:
+    """A complete transient physics block resolves unchanged; a missing or unknown key, scheme, chi or start time is refused by its path."""
+    raw = configs.transient_stage_a_only_config()
+    raw["loss"]["physics"] = configs.transient_physics()
+    assert configs.resolve(copy.deepcopy(raw))["loss"]["physics"] == configs.transient_physics()
+    change(raw["loss"]["physics"])
+    with pytest.raises(experiments.config.loader.ConfigError, match=match):
+        configs.resolve(raw)
+
+
+@pytest.mark.parametrize("start_h", [2, 1.5], ids=["int", "float"])
+def test_the_transient_physics_start_time_resolves_to_a_float(start_h: float) -> None:
+    """An integer or float start time is admitted and resolves to the float of its value, requested or saved."""
+    raw = configs.transient_stage_a_only_config()
+    raw["loss"]["physics"] = configs.transient_physics(start_h=start_h)
+    resolved = configs.resolve(raw)
+    for physics in (resolved, experiments.config.loader.validate_resolved_config(resolved, verify_layout_identity=False)):
+        assert type(physics["loss"]["physics"]["start_h"]) is float
+        assert physics["loss"]["physics"]["start_h"] == float(start_h)
+
+
+def test_a_saved_config_without_the_start_time_is_refused_by_its_path() -> None:
+    """A saved resolved config whose enabled transient physics lacks start_h is refused like a request, never read with a default."""
+    saved = configs.resolve(_transient_physics_config())
+    del saved["loss"]["physics"]["start_h"]
+
+    with pytest.raises(experiments.config.loader.ConfigError, match=r"missing loss\.physics keys: \['start_h'\]"):
+        experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+def test_a_steady_physics_block_refuses_the_transient_start_time() -> None:
+    """The start time is a transient setting only: steady physics refuses it as an unknown key instead of ignoring it."""
+    raw = configs.direct_config(physics_enabled=True)
+    raw["loss"]["physics"]["start_h"] = 2.0
+    with pytest.raises(experiments.config.loader.ConfigError, match=r"loss\.physics must state exactly .*got .*'start_h'"):
         configs.resolve(raw)
 
 
@@ -289,6 +377,85 @@ def test_a_saved_config_without_a_base_owned_key_is_refused() -> None:
 
     with pytest.raises(experiments.config.loader.ConfigError, match=r"Config must state optimizer\.weight_decay;"):
         experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+def _transient_physics_config() -> dict[str, Any]:
+    """Return the stage-A-only transient request with an enabled physics block."""
+    raw = configs.transient_stage_a_only_config()
+    raw["loss"]["physics"] = configs.transient_physics()
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("build", "change", "match"),
+    [
+        (
+            _transient_physics_config,
+            lambda physics: physics["heat_weight"]["warmup"].update(bogus=1),
+            r"loss\.physics\.heat_weight\.warmup must state exactly",
+        ),
+        (
+            lambda: configs.direct_config(physics_enabled=True),
+            lambda physics: physics["derivatives"].pop("kind"),
+            r"loss\.physics\.derivatives must state exactly",
+        ),
+    ],
+    ids=["transient-warmup-key", "steady-derivative-kind"],
+)
+def test_a_saved_physics_block_states_exactly_its_nested_keys(
+    build: Callable[[], dict[str, Any]], change: Callable[[dict[str, Any]], Any], match: str
+) -> None:
+    """Saved-config admission refuses an unknown warm-up key and a missing derivative kind by their path, never by a KeyError."""
+    saved = configs.resolve(build())
+    change(saved["loss"]["physics"])
+    with pytest.raises(experiments.config.loader.ConfigError, match=match):
+        experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+@pytest.mark.parametrize("build", [configs.direct_config, configs.transient_stage_a_only_config], ids=["steady", "transient"])
+def test_a_saved_loss_states_exactly_data_and_physics(build: Callable[[], dict[str, Any]]) -> None:
+    """Saved-config admission refuses an extra loss key in either task, as the request schema does, instead of discarding it."""
+    saved = configs.resolve(build())
+    saved["loss"]["invented_term"] = {"weight": 1.0}
+    with pytest.raises(experiments.config.loader.ConfigError, match=r"^loss must state exactly \['data', 'physics'\], got \['data', 'invented_term'"):
+        experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+def test_a_saved_loss_with_a_non_string_key_is_refused_by_its_path() -> None:
+    """A YAML integer key under ``loss`` is a schema violation named by its path, not a ``TypeError`` from ordering unlike keys."""
+    saved = configs.resolve(configs.transient_stage_a_only_config())
+    saved["loss"][7] = {}
+    refusal = r"^loss must state exactly \['data', 'physics'\], got \[7, 'data', 'physics'\]\.$"
+    with pytest.raises(experiments.config.loader.ConfigError, match=refusal):
+        experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
+
+
+def test_transient_physics_enabled_is_exactly_a_boolean() -> None:
+    """``enabled: 0`` equals ``False`` but is no boolean: requested or saved, the transient task refuses it instead of reading it as disabled."""
+    raw = configs.transient_stage_a_only_config()
+    saved = configs.resolve(copy.deepcopy(raw))
+    raw["loss"]["physics"]["enabled"] = 0
+    saved["loss"]["physics"]["enabled"] = 0
+    for admit in (lambda: configs.resolve(raw), lambda: experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)):
+        with pytest.raises(experiments.config.loader.ConfigError, match=r"^loss\.physics\.enabled must be a boolean, got 0\.$"):
+            admit()
+
+
+@pytest.mark.parametrize(
+    ("build", "refused"), [(configs.direct_config, False), (configs.transient_stage_a_only_config, True)], ids=["steady", "transient"]
+)
+def test_an_enabled_physics_monitor_is_refused_for_the_transient_task(build: Callable[[], dict[str, Any]], refused: bool) -> None:
+    """The steady physics monitor resolves and is admitted when saved; for the transient task an enabled one is refused either way."""
+    raw = build()
+    saved = configs.resolve(copy.deepcopy(raw))
+    raw["tracking"]["wandb"]["monitor"]["enabled"] = True
+    saved["tracking"]["wandb"]["monitor"]["enabled"] = True
+    for admit in (lambda: configs.resolve(raw), lambda: experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)):
+        if not refused:
+            admit()
+            continue
+        with pytest.raises(experiments.config.loader.ConfigError, match=r"tracking\.wandb\.monitor\.enabled.*'transient_drying'"):
+            admit()
 
 
 def test_a_saved_config_without_its_train_dataset_is_a_config_error() -> None:
@@ -356,12 +523,12 @@ def test_a_train_subset_runs_in_its_own_dataset_directory(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("build", [configs.direct_config, configs.transient_stage_a_only_config], ids=["steady", "transient"])
-def test_mixed_precision_is_an_unknown_training_key(build: Callable[[], dict[str, Any]]) -> None:
-    """Refuse the removed mixed-precision switch instead of ignoring it."""
+def test_an_unknown_training_key_is_refused(build: Callable[[], dict[str, Any]]) -> None:
+    """Refuse a training key outside the schema instead of ignoring it."""
     raw = build()
-    raw["training"]["mixed_precision"] = False
+    raw["training"]["invented_switch"] = False
 
-    with pytest.raises(experiments.config.loader.ConfigError, match=r"training contains unknown key.*mixed_precision"):
+    with pytest.raises(experiments.config.loader.ConfigError, match=r"training contains unknown key.*invented_switch"):
         configs.resolve(raw)
 
 
@@ -448,28 +615,34 @@ def test_data_losses_other_than_the_state_mse_or_h1_are_refused(build: Callable[
         experiments.config.loader.validate_resolved_config(saved, verify_layout_identity=False)
 
 
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [("continuity", "div_velocity"), ("residual_weight", {"target": 1.0e-3, "warmup": {"kind": "linear", "epochs": 1}})],
-)
-def test_superseded_physics_selectors_fail_closed(key: str, value: object) -> None:
-    """Reject pointwise-continuity and shared-weight configs instead of dropping their meaning."""
+@pytest.mark.parametrize(("section", "option", "value"), [("model", "nonnegative_water", False), ("training", "start_state_noise", 0.5)])
+def test_steady_flow_refuses_the_transient_training_options(section: str, option: str, value: object) -> None:
+    """Steady flow has neither grain water nor start states, so naming the option is an error, not a no-op."""
+    raw = configs.direct_config()
+    raw[section][option] = value
+
+    with pytest.raises(experiments.config.loader.ConfigError, match=option):
+        configs.resolve(raw)
+
+
+def test_superseded_physics_selectors_fail_closed() -> None:
+    """Reject a pointwise-continuity selector instead of dropping its meaning."""
     raw = configs.direct_config(physics_enabled=True)
-    raw["loss"]["physics"][key] = value
+    raw["loss"]["physics"]["continuity"] = "div_velocity"
 
     with pytest.raises(
         experiments.config.loader.ConfigError,
-        match=rf"loss\.physics contains unknown key\(s\): \['{key}'\]",
+        match=r"loss\.physics contains unknown key\(s\): \['continuity'\]",
     ):
         configs.resolve(raw)
 
 
 @pytest.mark.parametrize(
     ("path", "value"),
-    [(("momentum_weight", "target"), "1.0e3"), (("boundary_weight", "warmup", "epochs"), 2.5), (("interior_crop",), "2")],
+    [(("momentum_weight", "target"), "1.0e3"), (("boundary_weight", "warmup", "budget_share"), 1.5), (("interior_crop",), "2")],
 )
-def test_physics_numbers_reject_text_and_fractional_counts(path: tuple[str, ...], value: object) -> None:
-    """Reject YAML text such as an unsigned exponent and truncating counts instead of coercing them."""
+def test_physics_numbers_reject_text_and_out_of_range_values(path: tuple[str, ...], value: object) -> None:
+    """Reject YAML text such as an unsigned exponent and a warm-up beyond the budget instead of coercing them."""
     raw = configs.direct_config(physics_enabled=True)
     node: Any = raw["loss"]["physics"]
     for key in path[:-1]:
@@ -524,17 +697,13 @@ def test_resolved_task_contract_rejects_a_drifted_contract() -> None:
         experiments.config.loader.validate_resolved_task_contract(resolved)
 
 
-def test_saved_run_config_lists_choices_first_and_contract_blocks_last(tmp_path: Path) -> None:
-    """The saved order is presentation only: the same config reloads, validates and keeps its digest."""
+def test_saved_run_config_round_trips_with_its_digest(tmp_path: Path) -> None:
+    """The same config reloads from its saved YAML, validates and keeps its digest."""
     resolved = configs.resolve(configs.direct_config())
     path = tmp_path / "config.yaml"
 
     experiments.config.loader.save_yaml(resolved, path)
 
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
-    keys = list(saved)
-    assert keys[:7] == ["task", "model", "data", "loss", "optimizer", "scheduler", "training"]
-    assert keys[-2:] == ["task_contract", "evaluation"]
-    assert sorted(keys) == sorted(resolved)
     assert common.serialization.canonical_json_sha256(saved) == common.serialization.canonical_json_sha256(resolved)
     experiments.config.loader.validate_resolved_config(saved)

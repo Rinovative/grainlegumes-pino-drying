@@ -51,10 +51,30 @@ grid_provenance:
     source_refs:
     - pino_airflow_project
 # Physical output horizon and sampling interval in hours: saved output times, not internal (adaptive) solver steps.
+# The inlet schedule knots use this clock too; an optional schedule_time block (start 0, own interval, stop covering
+# this horizon, with schedule_time_provenance) gives the knots their own clock. The startup ramp in fixed_bed.yaml
+# is a third, independent setting.
 time:
   start: 0.0
   stop: 168.0
+  interval: 0.25
+schedule_time:
+  start: 0.0
+  stop: 168.0
   interval: 1.0
+schedule_time_provenance:
+  start:
+    evidence: project_baseline
+    source_refs:
+    - transient_comsol_model_report
+  stop:
+    evidence: synthetic_design
+    source_refs:
+    - transient_comsol_model_report
+  interval:
+    evidence: synthetic_design
+    source_refs:
+    - transient_comsol_model_report
 time_provenance:
   start:
     evidence: project_baseline
@@ -121,13 +141,11 @@ scientific_fixed_values:
     value: 0.0025
     unit: kg/kg
     provenance:
-      evidence: engineering_estimate
+      evidence: synthetic_design
       source_refs:
       - transient_comsol_model_report
-    boundary:
-      boundary_kind: engineering_source_air_envelope
-      boundary_basis: source_air_dew_point_range
-      hard_boundary: true
+      - harvest_climate_meteoswiss_swissmetnet
+      note: Stress bound (dew point -5.5 degC at p_ref) below every observed harvest day (driest July-September daily mean 1991-2020 at three MeteoSwiss stations 0.0042 kg/kg, dew point 1.5 degC); not an observed harvest condition.
   # Upper hard bound on inlet humidity ratio, in kg water/kg dry air.
   omega_max:
     value: 0.0145
@@ -136,10 +154,8 @@ scientific_fixed_values:
       evidence: engineering_estimate
       source_refs:
       - transient_comsol_model_report
-    boundary:
-      boundary_kind: engineering_source_air_envelope
-      boundary_basis: source_air_dew_point_range
-      hard_boundary: true
+      - harvest_climate_meteoswiss_swissmetnet
+      method: Envelope just above the wettest July-September daily mean humidity ratio 1991-2020 at three MeteoSwiss stations (0.0137 kg/kg at p_ref, dew point 18.9 degC); 0.0145 kg/kg is a dew point of 19.8 degC at p_ref.
   # Physical operating lower bound for relative humidity.
   phi_operational_min:
     value: 0.05
@@ -194,14 +210,14 @@ scientific_fixed_values:
         general: representative near 35 degC; deterministic T function is optional later, not sampled
   # Water-vapour diffusivity in air at the stated reference state.
   D_v_air:
-    value: 2.811e-05
+    value: 2.592e-05
     unit: m^2/s
     provenance:
-      evidence: project_baseline
+      evidence: literature_direct
       source_refs:
-      - transient_comsol_model_report
+      - vapour_diffusivity_hellmann_harvey_2020
       applicability:
-        general: representative at T_flow_ref and p_ref; deterministic T,p function is optional later
+        general: value at T_flow_ref (300.65 K) and 1 atm; Marrero & Mason (1972) give 2.55e-05 at the same state; deterministic T,p function is optional later
   # Water-vapour molar mass used in gas-property conversions.
   M_v:
     value: 0.01801528
@@ -253,6 +269,15 @@ scientific_fixed_values:
       evidence: synthetic_design
       source_refs:
       - transient_comsol_model_report
+  # Time grid on which the template's wet-fraction stopping criterion may end a transient run.
+  t_stop_grid:
+    value: 1.0
+    unit: h
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: A transient run stops at the first multiple of this grid at which the wet-fraction criterion holds, so the time to target is visible to model steps up to this grid; owner decision 250 (7) b of 2026-12-12; measured 2026-12-13 on two cases, the extra simulated stretch costs 10 to 15 s.
   # Interpolation rule for the persisted inlet schedule between its tabulated times.
   schedule_interpolation:
     value: linear

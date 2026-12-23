@@ -7,13 +7,15 @@ Responsibilities:
     while an uncopied runtime file is only noted
   - Check that resume leaves a live or ambiguous submission alone, settles a committed outcome after a crash, and that
     the stage-A and stage-B builders are deterministic
-  - Check base admission per material, the material quota, and the replacement of a failed base by a new roster version
+  - Check base admission per material, the material quota, that a base Source of another design recipe or of none is
+    refused, and the replacement of a failed base by a new roster version
   - Check the node-job resources (current node values, the Source's case values) and one node job per seat over a
     near-equal share, whose never-started tickets resume redispatches
 
 Design principles:
   - Steps run in-process through the real runner; only sbatch and the queue are a test-owned scheduler
   - Plan sizes are shrunk through the planning module's base counts, so a three-case Source suffices
+  - The Source is solved once per session; every test works on its own copy of project, storage and fake COMSOL
 
 This module does NOT:
   - Run licensed COMSOL, a Slurm node worker, or the analysis build
@@ -25,6 +27,9 @@ import copy
 import dataclasses
 import errno
 import json
+import os
+import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,7 +39,7 @@ import numpy as np
 import pytest
 import yaml
 from support import field_test_fixtures
-from support.generation_fixtures import make_generation_config_factory, successful_source_case, write_fake_comsol
+from support.generation_fixtures import FakeSource, build_fake_source, copy_fake_source
 
 from src import common, generation
 from src.analysis import field_tests as analysis_field_tests
@@ -56,7 +61,6 @@ pytestmark = pytest.mark.integration
 
 TASK = "steady_flow"
 _SELECTOR_KEYS = ("campaign_name", "campaign_digest", "material_family", "case_id", "case_input_id", "simulation_case_id", "case_hdf5_sha256")
-_MERGE = "merge:permeability.anisotropy.max_ratio+permeability.anisotropy.strength"
 
 
 @dataclass
@@ -86,52 +90,27 @@ class _Queue:
 
 
 @pytest.fixture
-def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _World:
-    """Build the Source with Train, validation, and test cases."""
-    return _build_world(tmp_path, monkeypatch, {"train": 3, "validation": 1, "test": 1})
+def world(steady_source_template: FakeSource, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _World:
+    """Return a private copy of the session-built Source with Train, validation, and test cases."""
+    return _enter_world(copy_fake_source(steady_source_template, tmp_path), monkeypatch)
 
 
-def _build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, designs: dict[str, int]) -> _World:
-    """Build the Source and its frozen run record, and shrink the plan to one base per stage."""
-    project = tmp_path / "project"
-    monkeypatch.setenv("PROJECT_ROOT", str(project))
-    factory = make_generation_config_factory(project)
-    config_path, _ = factory(simulation_profile=TASK, executable=write_fake_comsol(tmp_path), designs=designs)
-    campaign = generation.cases.config.load_campaign_config(config_path)
-    storage = tmp_path / "scientific-storage"
-    generation.lifecycle.create_campaign(campaign, storage_root=storage)
-    input_sources: dict[str, dict[str, Any]] = {}
-    for batch in campaign.batches:
-        inputs = generation.cases.input_generation.generate_input_cases(batch, len(batch.case_indices), storage_root=storage)
-        for case_index in batch.case_indices:
-            successful_source_case(campaign.source_name, batch, case_index, storage, tmp_path / "work")
-        input_sources[batch.batch_name] = {
-            "input_generation_id": inputs.input_generation_id,
-            "source_git_commit": "a" * 40,
-            "case_indices": list(batch.case_indices),
-        }
-    run_id = generation.campaign.campaign_run_id(campaign, git_commit="a" * 40)
-    run_dir = generation.publication.campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = generation.campaign._new_campaign_manifest(
-        campaign,
-        run_id=run_id,
-        requested_commit="a" * 40,
-        run_directory=run_dir,
-        scheduler_log_directory=tmp_path / "logs",
-        storage_root=storage,
-        input_sources=input_sources,
-    )
-    common.serialization.atomic_write_json(
-        generation.publication.campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest
-    )
+def _enter_world(source: FakeSource, monkeypatch: pytest.MonkeyPatch) -> _World:
+    """Point this test at one Source, its project and its fake COMSOL, and shrink the plan to one base per stage."""
+    monkeypatch.setenv("PROJECT_ROOT", str(source.project))
+    monkeypatch.setenv("PATH", f"{source.solver_directory}{os.pathsep}{os.environ['PATH']}")
+    # A member solve runs the executable the frozen plan names: it must resolve inside this Source, never in a template.
+    plan = generation.lifecycle.load_campaign_plan(TASK, source.source_name, storage_root=source.storage)
+    solver = shutil.which(plan["execution_values"]["runtime"]["executable"])
+    assert solver is not None
+    assert Path(solver).is_relative_to(source.root)
     # The admitted-source bindings a frozen launcher tree would export; sbatch itself is the test-owned scheduler.
     monkeypatch.setenv("GENERATION_SOURCE_SHA256", "b" * 64)
     monkeypatch.setenv("GENERATION_NATIVE_VENV", str(common.paths.get_runtime_root().resolve() / "venvs" / "native"))
     monkeypatch.setattr(planning, "_BASES_PER_MATERIAL", {TASK: 1})
     monkeypatch.setattr(planning, "_FRESH_JOINT_BASES", 1)
     monkeypatch.setattr(planning, "_FRESH_CHALLENGE_BASES", 1)
-    return _World(storage=storage, work=tmp_path / "work", source_name=campaign.source_name)
+    return _World(storage=source.storage, work=source.root / "work", source_name=source.source_name)
 
 
 def _stage_a(world: _World, test_id: str = "screen") -> dict[str, Any]:
@@ -590,11 +569,12 @@ def test_verdicts_and_stage_b_use_the_replaced_roster_version(world: _World, mon
     assert [(row["row"], row["verdict"], row["missing_or_broken"]) for row in verdicts["rows"]] == [(row, "remove", 0) for row in sorted(challenged)]
     stage_b, evidence = planning.build_stage_b(TASK, "confirm", "screen", storage_root=world.storage)
     assert stage_b["derived_from"]["roster_sha256"] == second["roster_sha256"]
-    assert evidence["removals"] or evidence["merges"]
+    assert evidence["removals"]
 
 
 def test_a_material_without_train_cases_takes_bases_of_any_design_kind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    test_only = _build_world(tmp_path, monkeypatch, {"test": 2})
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path / "project"))
+    test_only = _enter_world(build_fake_source(tmp_path, simulation_profile=TASK, designs={"test": 2}), monkeypatch)
     roster, evidence = planning.build_stage_a(TASK, "anykind", test_only.source_name, storage_root=test_only.storage)
     assert {item["base"]["design_kind"] for item in roster["members"]} == {"test"}
     assert evidence["excluded"] == []
@@ -606,14 +586,54 @@ def test_a_material_with_train_cases_takes_only_train_bases(world: _World) -> No
     assert len(evidence["excluded"]) == 2
 
 
+@pytest.mark.parametrize(
+    ("recipe", "refusal"),
+    [("authored_point_list", "has design recipe 'authored_point_list'"), (None, "records no supported design recipe: None")],
+    ids=["other_recipe", "no_recipe"],
+)
+def test_a_base_source_without_the_sobol_recipe_is_refused_by_planning_and_roster_replay(
+    world: _World, monkeypatch: pytest.MonkeyPatch, recipe: str | None, refusal: str
+) -> None:
+    """Another recipe, test-owned and injected into the read plan, and a persisted plan that records none both raise BaseBindingError."""
+    base_source = {"campaign_name": world.source_name, "plan_sha256": roster_service.plan_sha256(TASK, world.source_name, storage_root=world.storage)}
+    assert roster_service.load_base_campaign(TASK, base_source, storage_root=world.storage).batches
+
+    if recipe is None:  # the frozen reader itself refuses this plan, which the roster binds as persisted
+        directory = roster_service.source_directory(TASK, base_source, storage_root=world.storage)
+        plan_path = common.paths.resolve_generation_campaign_plan_path(directory)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan_path.write_text(json.dumps({key: value for key, value in plan.items() if key != "design_recipe"}), encoding="utf-8")
+        base_source["plan_sha256"] = roster_service.plan_sha256(TASK, world.source_name, storage_root=world.storage)
+    else:
+        load_plan, other = generation.lifecycle.load_campaign_plan, {"design_recipe": recipe}
+        monkeypatch.setattr(generation.lifecycle, "load_campaign_plan", lambda *args, **kwargs: load_plan(*args, **kwargs) | other)
+    with pytest.raises(roster_service.BaseBindingError, match=refusal):
+        roster_service.load_base_campaign(TASK, base_source, storage_root=world.storage)
+    with pytest.raises(roster_service.BaseBindingError, match=refusal):
+        planning.build_stage_a(TASK, "pointlist", world.source_name, storage_root=world.storage)
+    assert not common.paths.resolve_field_test_dir(TASK, "pointlist", storage_root=world.storage).exists()
+
+
+def test_a_base_source_of_the_former_recipe_is_read_but_not_planned_on(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The effects analysis keeps reading such a Source; planning, which samples its cases again, refuses it by name."""
+    base_source = {"campaign_name": world.source_name, "plan_sha256": roster_service.plan_sha256(TASK, world.source_name, storage_root=world.storage)}
+    monkeypatch.setattr(sampling, "DESIGN_RECIPE", "a_later_recipe")
+    assert roster_service.read_base_campaign(TASK, base_source, storage_root=world.storage).batches
+    with pytest.raises(roster_service.BaseBindingError, match="former design recipe"):
+        planning.build_stage_a(TASK, "former", world.source_name, storage_root=world.storage)
+
+
 def test_a_design_material_without_admitted_bases_refuses_the_roster(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
     def excluded(*_args: Any, **_kwargs: Any) -> Any:
         message = "excluded by the test"
         raise ValueError(message)
 
     monkeypatch.setattr(planning, "_admit", excluded)
-    with pytest.raises(ValueError, match="'lentil' has 0 unused admitted bases"):
+    with pytest.raises(ValueError, match="unused admitted bases") as refused:
         planning.build_stage_a(TASK, "nobases", world.source_name, storage_root=world.storage)
+    # The refusal binds the material to the count of its unused admitted bases: none.
+    assert re.findall(r"'([^']+)'[^'\d]*\b(\d+) unused admitted bases\b", str(refused.value)) == [("lentil", "0")]
+    assert not common.paths.resolve_field_test_dir(TASK, "nobases", storage_root=world.storage).exists()
 
 
 def test_an_intervention_outside_its_support_is_sealed_infeasible(world: _World) -> None:
@@ -739,7 +759,7 @@ def test_resume_redispatches_the_tickets_a_node_job_never_started(world: _World)
     assert {attempt for job in resumed["node_jobs"] for _member, attempt in job["members"]} == {2}
 
 
-def test_stage_a_is_deterministic_feasible_and_challenges_the_phase_at_three_levels(world: _World) -> None:
+def test_stage_a_is_deterministic_feasible_and_pairs_every_row_with_its_reference(world: _World) -> None:
     first, second = _stage_a(world, "a1"), _stage_a(world, "a2")
     # The plan is a pure function of the Source; the roster digest also binds the test id, so only the members compare.
     assert first["members"] == second["members"]
@@ -758,13 +778,15 @@ def test_stage_a_is_deterministic_feasible_and_challenges_the_phase_at_three_lev
         assert row in rows
         paired = {roster_service.member(first, item["reference_member_id"])["reference_kind"] for item in first["members"] if item["row"] == row}
         assert paired == kinds
-    phase = "pressure_bc.sin_phase"
-    if phase in rows:
-        assert {item["level"] for item in first["members"] if item["row"] == phase} == {"phase_minus", "phase_plus", "phase_zero"}
-        assert any(item["reference_kind"] == "R_sin" for item in first["members"] if item["role"] == "reference")
+    # The inlet shape rows act at the positive nominal steepness, so they pair with R0 only.
+    inlet_rows = [row for row in rows if row.startswith("pressure_bc.")]
+    assert "pressure_bc.steepness" in inlet_rows
+    for row in inlet_rows:
+        paired = {roster_service.member(first, item["reference_member_id"])["reference_kind"] for item in first["members"] if item["row"] == row}
+        assert paired == {"R0"}
 
 
-def test_stage_b_reads_the_verdicts_and_confirms_removals_jointly_and_merges_at_a_constant_combination(world: _World) -> None:
+def test_stage_b_reads_the_verdicts_and_confirms_removals_jointly(world: _World) -> None:
     stage_a = _stage_a(world, "screen")
     directory_a = common.paths.resolve_field_test_dir(TASK, "screen", storage_root=world.storage)
     roster_service.write_roster(directory_a, stage_a)
@@ -783,8 +805,6 @@ def test_stage_b_reads_the_verdicts_and_confirms_removals_jointly_and_merges_at_
     (directory_a / "analysis" / "verdicts.json").write_text(json.dumps(verdicts), encoding="utf-8")
     roster, evidence = planning.build_stage_b(TASK, "confirm", "screen", storage_root=world.storage)
     assert evidence["removals"] == [removed]
-    # The prespecified merge is confirmed because stage A tested both of its rows; stage A emits no merge verdict.
-    assert evidence["merges"] == [_MERGE]
     assert roster == planning.build_stage_b(TASK, "confirm", "screen", storage_root=world.storage)[0]
     assert (roster["derived_from"]["roster_sha256"], roster["derived_from"]["tolerances_sha256"]) == (stage_a["roster_sha256"], "0" * 64)
     bases_a = {item["base"]["case_id"] for item in stage_a["members"]}
@@ -794,17 +814,7 @@ def test_stage_b_reads_the_verdicts_and_confirms_removals_jointly_and_merges_at_
     joint = [item for item in roster["members"] if item["role"] == "joint"]
     assert len(joint) == 1
     assert set(joint[0]["intervention"]) == {removed}
-    merges = [item for item in roster["members"] if item["level"] == "merge"]
-    assert len(merges) == 2
-    reference = roster_service.member(roster, merges[0]["reference_member_id"])
-    assert reference["reference_kind"] == "R0"
-    strength, ratio = "permeability.anisotropy.strength", "permeability.anisotropy.max_ratio"
-    combination = reference["intervention"][strength] * (reference["intervention"][ratio] - 1.0)
-    for item in merges:
-        assert item["row"] == _MERGE
-        assert item["intervention"][strength] * (item["intervention"][ratio] - 1.0) == pytest.approx(combination, rel=1e-12)
-        assert {name for name, value in item["intervention"].items() if value != reference["intervention"][name]} == {strength, ratio}
-    merge_verdict = {**verdicts, "rows": [*verdicts["rows"], {"row": _MERGE, "verdict": "merge"}]}
-    (directory_a / "analysis" / "verdicts.json").write_text(json.dumps(merge_verdict), encoding="utf-8")
-    with pytest.raises(ValueError, match="carry a merge verdict"):
+    kept = {**verdicts, "rows": [{"row": removed, "verdict": "keep"}]}
+    (directory_a / "analysis" / "verdicts.json").write_text(json.dumps(kept), encoding="utf-8")
+    with pytest.raises(ValueError, match="nothing to confirm"):
         planning.build_stage_b(TASK, "confirm2", "screen", storage_root=world.storage)

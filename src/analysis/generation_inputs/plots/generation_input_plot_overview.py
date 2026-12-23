@@ -81,9 +81,10 @@ def parameters(
         second,
         mean_b,
     )
+    count_a, count_b = table.metadata.mean_case_counts
     return tables.grouped_styled_dataframes(
-        diagnostics.grouped_table_sections(table),
-        title=(f"Parameters — Mean A n = {mean_a.case_count}; Mean B n = {mean_b.case_count}"),
+        [(name, section.rows) for name, section in diagnostics.grouped_table_sections(table)],
+        title=f"Parameters — Mean A n = {count_a}; Mean B n = {count_b}",
         columns=2,
     )
 
@@ -101,9 +102,10 @@ def field_summaries(
         second,
         mean_b,
     )
+    count_a, count_b = table.metadata.mean_case_counts
     return tables.grouped_styled_dataframes(
-        diagnostics.grouped_table_sections(table),
-        title=(f"Field summaries — Mean A n = {mean_a.case_count}; Mean B n = {mean_b.case_count}"),
+        [(name, section.rows) for name, section in diagnostics.grouped_table_sections(table)],
+        title=f"Field summaries — Mean A n = {count_a}; Mean B n = {count_b}",
         columns=2,
     )
 

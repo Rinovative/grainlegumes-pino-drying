@@ -7,7 +7,8 @@ Responsibilities:
   - Extract the complete transient time-stepping history of a finished solver log
 
 Design principles:
-  - Observability never controls solver, publication, or admission behavior
+  - Progress receipts never control solver, publication, or admission behavior; the batch runtime's stall stop reads the
+    simulated time through the same parser
   - Persisted identities fail closed against unsafe or conflicting records
   - Parser evidence reports only values explicitly emitted by COMSOL
 
@@ -100,6 +101,7 @@ _TRANSIENT_COLUMNS: Final = (
     "LinErr",
     "LinRes",
 )
+_OUTPUT_STEP_MARKER: Final = "out"
 _STATIONARY_COLUMNS: Final = (
     "Iter",
     "SolEst",
@@ -293,7 +295,12 @@ TRANSIENT_STEP_HISTORY_COLUMNS: Final = (
 
 
 def _transient_row(tokens: list[str]) -> tuple[int | float, ...] | None:
-    """Parse one complete numeric time-stepping row in COMSOL column order (times in seconds)."""
+    """Parse one complete numeric time-stepping row in COMSOL column order (times in seconds).
+
+    COMSOL marks a step that stores an output time with ``out`` right after the step size; the marker carries no value.
+    """
+    if len(tokens) == len(_TRANSIENT_COLUMNS) + 1 and tokens[3] == _OUTPUT_STEP_MARKER:
+        tokens = [*tokens[:3], *tokens[4:]]
     if len(tokens) != len(_TRANSIENT_COLUMNS):
         return None
     values = [_parse_float(token) if index in {1, 2, 9, 10} else _parse_integer(token) for index, token in enumerate(tokens)]

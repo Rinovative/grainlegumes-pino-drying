@@ -2,15 +2,18 @@
 
 Responsibilities:
   - Build provenance-backed run, runtime and architecture summary tables
-  - Build the work table of completed stages from their summaries and their artifacts' inference times
+  - Build the work table of completed stages from their summaries and their artifacts' inference times, a run once or, where a
+    view names them (``runs``), once per evaluated Δt
   - Read normalized_group_macro_rmse only from validated aggregate evidence
   - Plot comparison-set-relative task and output-group diagnostics
   - Compare exact trainable capacity with authoritative aggregate accuracy
-  - Plot accuracy against each separately named physical diagnostic, with a marker key per model, one per material shape, and
-    padded axes
+  - Plot accuracy against each separately named physical diagnostic, with a marker key per model, one for the filled or open
+    marker of the loss in a shape no material uses, one per material shape, and padded axes
   - Show the tables of both tasks with display headings and names (``display_table``); the builders keep raw keys and tokens
-  - Show the configuration with one spectral-modes row, tokens as names and an absent value as a dash or no row, and the work
-    counts as whole numbers
+  - Show the configuration with one spectral-modes row, every setting under its group in one notation across its runs, tokens
+    as names and an absent value as a dash or no row, the work counts as whole numbers, its seconds as measured whatever their
+    stored type, and the speed-ups with three significant digits and the multiplication sign
+  - Show the role column of a summary or runtime table only where a row label does not name the role
 
 Design principles:
   - Per-case quantiles remain secondary and never reconstruct the objective
@@ -38,25 +41,31 @@ from typing import TYPE_CHECKING, Any, Final
 import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 from src.analysis.evaluation import evaluation_dataframe as dataframe
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 from src.analysis.evaluation import evaluation_run_discovery as run_discovery
+from src.analysis.evaluation import evaluation_tables as table_records
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_layout as layout
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
 from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.presentation import analysis_field_labels as field_labels
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
+from src.analysis.ui import analysis_ui_plot_layout as shared_layout
 from src.analysis.ui import analysis_ui_tables as tables
 
 if TYPE_CHECKING:
     import ipywidgets as widgets
+    from matplotlib.artist import Artist
     from matplotlib.figure import Figure
 
     from src.analysis.evaluation import evaluation_datasets as dataset_cuts
     from src.analysis.evaluation import evaluation_transient_timing as transient_timing
+    from src.analysis.evaluation.evaluation_session import EvaluationSession
+    from src.analysis.evaluation.evaluation_tables import SteadyTable, TransientTable
 
 _PHYSICS_LABELS = {
     "momentum_residual_mse": (r"momentum mean($R_x^2+R_y^2$)", "1"),
@@ -67,6 +76,7 @@ _PHYSICS_TITLES = {"momentum_residual_mse": "Momentum residual", "flux_balance_m
 _MODE_AXES: Final = frozenset({"modes_x", "modes_y"})  # sorted, they give the x and then the y modes
 _PARETO_ERROR_TICKS = 4
 _PARETO_PAD = 0.12  # of each axis's (transformed) range on each side, so no point sits on the frame
+_LOSS_KEY_MARKER: Final = "h"  # the Pareto's filled or open loss key: a hexagon, which no material marker (``MATERIAL_MARKERS``) is
 _MINIMUM_SCOREBOARD_MODELS = 2
 _SPATIAL_PAIR_LENGTH = 2
 _FAMILY_LABELS: Final = {spec.family: spec.label for spec in visual_semantics.ARCHITECTURES}
@@ -91,13 +101,23 @@ _VALUE_NAMES: Final[Mapping[str, Callable[[str], str]]] = {
         ("budget_unit", "device", "stage", "unit_kind", "status", "time_coverage", *_CONFIGURATION_TOKENS), display_labels.token_display_label
     ),
 }
+_CONFIGURATION_GROUPS: Final = ("Architecture", "Data", "Optimization", "Physics-informed loss", "Runtime/evidence")  # a configuration row's prefix
 _CHANNEL_FIELDS: Final = (("in_channels", "Data · Input channels"), ("out_channels", "Data · Output channels"))
 _ERROR_PREFIXES: Final = ("normalized_", "physical_", *dataframe.STEADY_PHYSICS_METRICS)  # the summary's error columns, lower is better
 
 
-def _provenance(frame: pd.DataFrame) -> Mapping[str, Any]:
+def _provenance(frame: SteadyTable) -> Mapping[str, Any]:
     """Return validated comparison provenance."""
     return dataframe.require_complete_provenance(frame)
+
+
+def _objective(frame: SteadyTable) -> Mapping[str, Any]:
+    """Return the table's normalized group macro objective, which every admitted table carries."""
+    aggregate = frame.metadata.normalized_group_macro_rmse
+    if aggregate is None:
+        msg = "Evaluation table carries no normalized_group_macro_rmse objective."
+        raise dataframe.ComparisonCompatibilityError(msg)
+    return aggregate
 
 
 def _finite_quantile(frame: pd.DataFrame, column: str, quantile: float) -> float:
@@ -136,15 +156,17 @@ def display_table(table: pd.DataFrame, *, absent: str = "") -> pd.DataFrame:
     return shown.rename(columns=lambda column: display_labels.table_heading(str(column)))
 
 
-def build_run_summary_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+def build_run_summary_table(datasets: Mapping[str, SteadyTable], *, session: EvaluationSession | None = None) -> pd.DataFrame:
     """
     Build one combined run summary from authoritative artifact evidence.
 
     Parameters
     ----------
-    datasets : Mapping[str, pandas.DataFrame]
+    datasets : Mapping[str, SteadyTable]
         Labelled current artifacts. Runs inside each ID/OOD role must pass the
         shared comparison contract.
+    session : EvaluationSession | None, optional
+        Session that binds ``datasets`` and serves their exact-grid proofs; without it the grids are proven anew.
 
     Returns
     -------
@@ -165,28 +187,29 @@ def build_run_summary_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFram
     and physics enablement without deriving a score.
 
     """
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     rows: list[dict[str, Any]] = []
     for label, frame in datasets.items():
         provenance = _provenance(frame)
         run = provenance["run"]
         dataset = provenance["dataset"]
-        aggregate = frame.attrs["normalized_group_macro_rmse"]
+        aggregate = _objective(frame)
         unavailable = None if aggregate["available"] else validity_contract.unavailable_text(aggregate)
-        fields = tuple(frame.attrs["output_fields"])
+        fields = frame.metadata.output_fields
         units = dataframe.field_units(frame)
         family, trainable, physics_enabled = series.model_metadata(frame)
+        rows_of = frame.rows
         row: dict[str, Any] = {
             "label": label,
             "dataset_role": dataframe.dataset_role(frame),
-            "task_id": frame.attrs["task_id"],
+            "task_id": frame.metadata.task_id,
             "run_name": run["name"],
             "architecture_family": _family_token(family, physics_enabled=physics_enabled),
             "trainable_parameters": trainable,
             "physics_enabled": physics_enabled,
             "normalized_group_macro_rmse": unavailable or float(aggregate["value"]),
             "dataset_name": dataset["name"],
-            "sample_count": len(frame),
+            "sample_count": len(rows_of),
             "config_digest": str(run["effective_config_digest"]),
             "checkpoint_digest": str(run["best_checkpoint_sha256"]),
         }
@@ -194,39 +217,54 @@ def build_run_summary_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFram
         for field in fields:
             row[f"normalized_rmse_{field}"] = unavailable or float(field_metrics[f"normalized_rmse_{field}"])
             row[f"physical_mae_{field} [{units[field]}]"] = unavailable or float(field_metrics[f"physical_mae_{field}"])
-            row[f"physical_rmse_{field}_median [{units[field]}]"] = _finite_quantile(frame, f"physical_rmse_{field}", 0.5)
-            row[f"physical_rmse_{field}_q90 [{units[field]}]"] = _finite_quantile(frame, f"physical_rmse_{field}", 0.9)
+            row[f"physical_rmse_{field}_median [{units[field]}]"] = _finite_quantile(rows_of, f"physical_rmse_{field}", 0.5)
+            row[f"physical_rmse_{field}_q90 [{units[field]}]"] = _finite_quantile(rows_of, f"physical_rmse_{field}", 0.9)
         # A relative norm is unavailable, never zero, when a material has no case whose reference reaches the floor.
         for norm in ("l2", "h1"):
             for metric_id in (f"physical_relative_{norm}", *(f"physical_relative_{norm}_{field}" for field in fields)):
                 row[metric_id] = unavailable or _optional_value(field_metrics[metric_id])
                 row[f"{metric_id}_unavailable_cases"] = unavailable or int(unavailable_cases[metric_id])
-        for group_id, group_fields in frame.attrs["output_groups"]:
+        for group_id, group_fields in frame.metadata.output_groups or ():
             (group_unit,) = {units[field] for field in group_fields}  # a group error is one quantity: its fields share one unit
             for space, key in (("normalized", group_id), ("physical", f"{group_id} [{group_unit}]")):
                 row[f"{space}_group_rmse_{key}"] = unavailable or float(aggregate["group_statistics"][group_id][f"{space}_rmse"])
-        if "physical_rmse_speed_magnitude" in frame.columns:
+        if "physical_rmse_speed_magnitude" in rows_of.columns:
             row["physical_rmse_speed_magnitude_median [m/s]"] = _finite_quantile(
-                frame,
+                rows_of,
                 "physical_rmse_speed_magnitude",
                 0.5,
             )
             row["physical_rmse_speed_magnitude_q90 [m/s]"] = _finite_quantile(
-                frame,
+                rows_of,
                 "physical_rmse_speed_magnitude",
                 0.9,
             )
         for metric in dataframe.STEADY_PHYSICS_METRICS:
-            if metric in frame.columns:
+            if metric in rows_of.columns:
                 unit = field_labels.display_unit(_PHYSICS_LABELS[metric][1])
-                row[f"{metric}_median [{unit}]"] = _finite_quantile(frame, metric, 0.5)
+                row[f"{metric}_median [{unit}]"] = _finite_quantile(rows_of, metric, 0.5)
         rows.append(row)
     return pd.DataFrame(rows).set_index("label")
 
 
-def plot_run_summary_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def _without_repeated_role(table: pd.DataFrame, *, named: np.ndarray) -> pd.DataFrame:
+    """Return ``table`` without its role column when every row label already names the role (``named``), else with that repeat blanked."""
+    if named.all():
+        return table.drop(columns="dataset_role")
+    table = table.copy()
+    table["dataset_role"] = table["dataset_role"].astype(object).where(~named, None)  # a blank cell, not a repeat
+    return table
+
+
+def _label_names_role(table: pd.DataFrame) -> np.ndarray:
+    """Return per row whether its label is the role's display name or a dataset label ending in it («Chickpea, ID»)."""
+    pairs = zip(table.index.astype(str), table["dataset_role"].astype(str), strict=True)
+    return np.array([label == role or label.endswith(f", {role}") for label, role in pairs])
+
+
+def plot_run_summary_table(*, datasets: Mapping[str, SteadyTable], session: EvaluationSession | None = None) -> widgets.VBox:
     """Show current authoritative metrics, each error column shaded against its own values (lower is better), identities and counts unshaded."""
-    summary = build_run_summary_table(datasets)
+    summary = build_run_summary_table(datasets, session=session)
     hidden_identity = {
         "task_id",
         "run_name",
@@ -242,6 +280,7 @@ def plot_run_summary_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.V
         "Global summary",
         layout.effective_case_counts(datasets),
     )
+    visible = _without_repeated_role(visible, named=_label_names_role(visible))
     if any(count_headings.values()):
         visible = visible.rename(index={label: count_headings[label] for label in datasets})
     errors = [str(column) for column in visible.columns if str(column).startswith(_ERROR_PREFIXES) and not str(column).endswith("_cases")]
@@ -257,7 +296,7 @@ def runtime_hardware(report: Mapping[str, Any]) -> tuple[str, str]:
     return surrogate, solver
 
 
-def build_runtime_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+def build_runtime_table(datasets: Mapping[str, SteadyTable]) -> pd.DataFrame:
     """
     Build one row per labelled steady artifact from its admitted runtime comparison.
 
@@ -285,14 +324,13 @@ def build_runtime_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("label")
 
 
-def plot_runtime_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def plot_runtime_table(*, datasets: Mapping[str, SteadyTable]) -> widgets.VBox:
     """Show the steady speed-ups with their paired and unavailable case counts, batch size and hardware, the role only where a label lacks it."""
     runtime = build_runtime_table(datasets)
-    named = runtime["dataset_role"].to_numpy() == runtime.index.to_numpy()  # the row label is already the role's display name
-    if named.all():
-        runtime = runtime.drop(columns="dataset_role")
-    else:
-        runtime["dataset_role"] = runtime["dataset_role"].astype(object).where(~named, None)  # a blank cell, not a repeat
+    runtime = _without_repeated_role(runtime, named=_label_names_role(runtime))
+    for column in runtime.columns:
+        if str(column).endswith(f" [{field_labels.display_unit('1')}]"):  # a speed-up: three digits and its sign, whatever its column's notation
+            runtime[column] = runtime[column].map(lambda ratio: shared_layout.speedup_text(float(ratio)) if isinstance(ratio, Real) else ratio)
     return tables.styled_dataframe(display_table(runtime), title="Runtime and speed-up (ratio of sums over paired cases)")
 
 
@@ -316,60 +354,71 @@ def build_work_table(stages: Mapping[str, tuple[Mapping[str, Any], float | None]
     return pd.DataFrame.from_records(rows).set_index("label")
 
 
-def build_frame_work_table(frames: Mapping[str, pd.DataFrame], inference: Callable[[str, pd.DataFrame], float | None]) -> pd.DataFrame:
+def build_frame_work_table[T: (SteadyTable, TransientTable)](
+    frames: Mapping[str, T], inference: Callable[[str, T], float | None], runs: Mapping[str, Mapping[str, Any]] | None = None
+) -> pd.DataFrame:
     """
-    Build one work row per completed run of the labelled frames, named by its first frame.
+    Build one work row per completed run of the labelled tables, named by its first table.
 
-    The frames of one run (its roles) carry the summary the loader attached; the row takes the
-    inference seconds per case of that first frame's artifact. The model family of a run whose complete provenance records a
-    physics-informed model is its ``pi-`` token.
+    The tables of one run (its roles) carry the summary the loader recorded; the row takes the
+    inference seconds per case of that first table's artifact. The model family of a run whose complete provenance records a
+    physics-informed model is its ``pi-`` token. ``runs`` (the completed-run summary of each run by its first table) replaces
+    ``run_discovery.distinct_runs(frames)`` where a view takes a run once per evaluated Δt.
     """
-    table = build_work_table({label: (summary, inference(label, frames[label])) for label, summary in run_discovery.distinct_runs(frames).items()})
+    shown = run_discovery.distinct_runs(frames) if runs is None else runs
+    table = build_work_table({label: (summary, inference(label, frames[label])) for label, summary in shown.items()})
     for label, kind in table["model_kind"].items():
         if kind != run_discovery.UNAVAILABLE and _physics_informed(frames[str(label)]):
             table.loc[label, "model_kind"] = _family_token(str(kind), physics_enabled=True)
     return table
 
 
-def _physics_informed(frame: pd.DataFrame) -> bool:
-    """Return whether the complete provenance of ``frame`` records a physics-informed model; a frame without provenance is not."""
-    provenance = frame.attrs.get("artifact_provenance") if frame.attrs.get("provenance_complete") is True else None
+def _physics_informed(frame: SteadyTable | TransientTable) -> bool:
+    """Return whether the complete provenance of ``frame`` records a physics-informed model; a steady table without complete provenance is not."""
+    record = frame.metadata
+    # A transient record is admitted together with its provenance; a steady one may be table-only.
+    complete = not isinstance(record, table_records.SteadyEvaluationMetadata) or record.provenance_complete
+    provenance = record.artifact_provenance if complete else None
     model = provenance.get("model") if isinstance(provenance, Mapping) else None
     return isinstance(model, Mapping) and model.get("physics_enabled") is True
 
 
-def _steady_inference_seconds(_label: str, frame: pd.DataFrame) -> float:
+def _steady_inference_seconds(_label: str, frame: SteadyTable) -> float:
     """Return the mean batch-amortized forward seconds per case of a steady artifact."""
     cases = _provenance(frame)["timing"]["report"]["cases"]
     return float(np.mean([case["batch_amortized_neural_operator_forward_s"] for case in cases]))
 
 
-def plot_work_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def plot_work_table(*, datasets: Mapping[str, SteadyTable]) -> widgets.VBox:
     """Show the work quantities of every steady run, one column per run, with its mean batch-amortized forward seconds per case."""
     return show_work_table(build_frame_work_table(datasets, _steady_inference_seconds))
 
 
 def show_work_table(table: pd.DataFrame) -> widgets.VBox:
     """Show a work table (``build_work_table``) of both tasks transposed: a column per run, a row per quantity, so no row runs wide."""
-    counts = table.copy()
-    for column in counts.columns:
-        if "seconds" not in str(column):  # every other number is a count, which the generic cell format would write as 2.497e+05
-            counts[column] = counts[column].map(_whole_number)
-    return tables.styled_dataframe(display_table(counts).transpose(), title="Work per stage")
+    typed = table.copy()
+    for column in typed.columns:
+        # Seconds are measured and every other number is a count, each read alike whether the record stored it whole or not.
+        typed[column] = typed[column].map(_measured if "seconds" in str(column) else _whole_count)
+    written = tables.written_table(display_table(typed), by_row=False)  # per quantity, before the transpose mixes the runs
+    return tables.styled_dataframe(written.transpose(), title="Work per stage")
 
 
-def _whole_number(value: object) -> object:
-    """Return an integer-valued number as grouped whole-number text (``249,700``), any other value as it is."""
-    if isinstance(value, Integral) and not isinstance(value, bool):  # exact, without a float round trip
-        return f"{int(value):,}"
-    if isinstance(value, Real) and float(value).is_integer():  # false for NaN and infinity
-        return f"{int(float(value)):,}"
-    return value
+def _whole_count(value: object) -> object:
+    """Return an integer-valued number as an exact integer, any other value as it is."""
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return int(value)
+    return int(float(value)) if isinstance(value, Real) and float(value).is_integer() else value  # false for NaN and infinity
 
 
-def _diagnostics(frame: pd.DataFrame, group_ids: tuple[str, ...]) -> list[float]:
-    """Return the task macro and the group values of one frame's aggregate, all NaN (never zero) when it is unavailable."""
-    aggregate = frame.attrs["normalized_group_macro_rmse"]
+def _measured(value: object) -> object:
+    """Return a number as a float, so a measurement stored whole takes three digits like any other (4321 as 4320), any other value as it is."""
+    return float(value) if isinstance(value, Real) and not isinstance(value, bool) else value
+
+
+def _diagnostics(frame: SteadyTable, group_ids: tuple[str, ...]) -> list[float]:
+    """Return the task macro and the group values of one table's aggregate, all NaN (never zero) when it is unavailable."""
+    aggregate = _objective(frame)
     if not aggregate["available"]:
         return [np.nan] * (1 + len(group_ids))
     statistics = aggregate["group_statistics"]
@@ -386,7 +435,7 @@ def _relative_to_best(values: np.ndarray, best: np.ndarray) -> np.ndarray:
     return np.where(best == 0.0, np.where(values == 0.0, 1.0, np.nan), ratios)
 
 
-def plot_relative_comparison_scoreboard(*, datasets: dataset_cuts.DisplayFrames) -> Figure:
+def plot_relative_comparison_scoreboard(*, datasets: dataset_cuts.DisplayFrames, session: EvaluationSession | None = None) -> Figure:
     """
     Plot each current normalized aggregate relative to its displayed best: a panel per dataset, the diagnostics as groups of one bar per model.
 
@@ -394,19 +443,20 @@ def plot_relative_comparison_scoreboard(*, datasets: dataset_cuts.DisplayFrames)
     (``series.material_mean``), relative to the best of those means, with each material's own value as a small marker on the same scale.
     The materials of a pooled series must share one exact grid (``dataframe.validate_pooled_grids``). Where a diagnostic's displayed
     best is zero (only exact zeros rank, at 1) or unavailable, a finite value has no ratio: the note says so and lists it as a raw value.
+    ``session``, the session binding the cuts, serves their exact-grid proofs.
     """
-    dataframe.validate_comparison(datasets)
+    dataframe.validate_comparison(datasets, session=session)
     groups = series.panel_series(datasets.labels)
     pools = [keys for models in groups.values() for keys in models.values() if len(keys) > 1]
-    dataframe.validate_pooled_grids(datasets, pools)
+    dataframe.validate_pooled_grids(datasets, pools, session=session)
     styles, material_styles = series.series_styles(datasets, pools), series.series_styles(datasets)
     if not groups or any(len(models) < _MINIMUM_SCOREBOARD_MODELS for models in groups.values()):
         msg = "Relative comparison scoreboard requires at least two models per dataset."
         raise ValueError(msg)
     figure_title, count_headings = layout.dataset_title_context(
-        "Comparison-relative normalized error", datasets, {key: len(frame) for key, frame in datasets.items()}
+        "Comparison-relative normalized error", datasets, {key: len(frame.rows) for key, frame in datasets.items()}
     )
-    group_ids = tuple(str(group_id) for group_id, _fields in datasets[next(iter(datasets))].attrs["output_groups"])
+    group_ids = tuple(str(group_id) for group_id, _fields in datasets[next(iter(datasets))].metadata.output_groups or ())
     diagnostic_labels = ("Task macro", *(f"Group: {group_id}" for group_id in group_ids))
     figure, axes = figure_layout.panel_figure(1, len(groups), sharey="row")
     positions = np.arange(len(diagnostic_labels), dtype=float)
@@ -423,7 +473,7 @@ def plot_relative_comparison_scoreboard(*, datasets: dataset_cuts.DisplayFrames)
             raw[row], values = series.material_mean(keys, lambda key: _diagnostics(datasets[key], group_ids))
             per_material.append(values)
             for key in keys:
-                aggregate = datasets[key].attrs["normalized_group_macro_rmse"]
+                aggregate = _objective(datasets[key])
                 if not aggregate["available"]:
                     unavailable.append(f"{model} on {dataset}{suffix[key]}: {validity_contract.unavailable_text(aggregate)}")
         available = np.isfinite(raw)
@@ -520,14 +570,6 @@ def _configuration_float(value: object, *, label: str) -> float:
     return numeric
 
 
-def _configuration_integer(value: object, *, label: str) -> int:
-    """Require one non-negative integer completed-run configuration value."""
-    if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < 0:
-        msg = f"{label} must be a non-negative integer."
-        raise dataframe.ComparisonCompatibilityError(msg)
-    return int(value)
-
-
 def _weight_display(value: object) -> object:
     """Disclose zero-weight terms as disabled and retain active exact targets."""
     numeric = _configuration_float(value, label="physics target weight")
@@ -543,12 +585,12 @@ def _warmup_display(weight: Mapping[str, Any]) -> str:
         msg = "Physics warmup kind must be non-empty text."
         raise dataframe.ComparisonCompatibilityError(msg)
     kind = kind_value
-    epochs = _configuration_integer(warmup.get("epochs"), label="physics warmup epochs")
+    share = _configuration_float(warmup.get("budget_share"), label="physics warmup budget share")
     if target == 0.0:
         return "disabled (target weight 0)"
-    if epochs == 0:
+    if share == 0.0:
         return f"{kind}: target active from epoch 0"
-    return f"{kind}: 0 → target over {epochs} epochs; target thereafter"
+    return f"{kind}: 0 → target over {100 * share:.3g} % of the budget; target thereafter"
 
 
 def architecture_items(architecture: Mapping[str, Any]) -> list[tuple[str, object]]:
@@ -687,7 +729,11 @@ def _add_physics_configuration(
     if not physics_enabled:
         return
     derivatives = _config_mapping(physics.get("derivatives"), label="loss.physics.derivatives")
-    for term, title in (("momentum", "Momentum residual"), ("continuity", "Flux-balance continuity"), ("boundary", "Pressure-boundary")):
+    steady = (("momentum", "Momentum residual"), ("continuity", "Flux-balance continuity"), ("boundary", "Pressure-boundary"))
+    # A transient PI config names its own six terms; each `<term>_weight` key becomes one row pair in config order.
+    terms = [key.removesuffix("_weight") for key in physics if key.endswith("_weight")]
+    transient = tuple((term, term.replace("_", " ").capitalize()) for term in terms)
+    for term, title in transient if config.get("task") == "transient_drying" else steady:
         weight = _config_mapping(physics.get(f"{term}_weight"), label=f"loss.physics.{term}_weight")
         row[f"Physics-informed loss · {title} weight"] = _weight_display(weight.get("target"))
         row[f"Physics-informed loss · {title} schedule"] = _warmup_display(weight)
@@ -733,7 +779,7 @@ def _add_runtime_configuration(
     row["Runtime/evidence · Checkpoint digest"] = run.get("best_checkpoint_sha256")
 
 
-def _configuration_row(label: str, frame: pd.DataFrame) -> dict[str, Any]:
+def _configuration_row(label: str, frame: SteadyTable) -> dict[str, Any]:
     """Build one compact grouped model/run configuration row."""
     provenance = _provenance(frame)
     model = _config_mapping(provenance.get("model"), label="artifact model provenance")
@@ -745,7 +791,7 @@ def _configuration_row(label: str, frame: pd.DataFrame) -> dict[str, Any]:
         msg = "Model configuration requires typed model kind and physics enablement."
         raise dataframe.ComparisonCompatibilityError(msg)
 
-    config_value = frame.attrs.get(dataframe.COMPLETED_RUN_CONFIG_ATTR)
+    config_value: object = frame.metadata.completed_run_config
     if config_value is None:
         config_value = {
             "model": {"kind": kind, "params": architecture},
@@ -772,9 +818,9 @@ def _configuration_row(label: str, frame: pd.DataFrame) -> dict[str, Any]:
     return row
 
 
-def build_architecture_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
-    """Build one grouped, family-specific configuration row per completed run."""
-    dataframe.validate_comparison(datasets)
+def build_architecture_table(datasets: Mapping[str, SteadyTable], *, session: EvaluationSession | None = None) -> pd.DataFrame:
+    """Build one grouped, family-specific configuration row per completed run; ``session``, binding the tables, serves their grid proofs."""
+    dataframe.validate_comparison(datasets, session=session)
     rows: list[dict[str, Any]] = []
     seen_runs: set[tuple[object, object]] = set()
     for label, frame in datasets.items():
@@ -788,23 +834,41 @@ def build_architecture_table(datasets: Mapping[str, pd.DataFrame]) -> pd.DataFra
     if not rows:
         msg = "Architecture overview requires at least one completed-run configuration."
         raise ValueError(msg)
-    table = pd.DataFrame(rows)
+    table = pd.DataFrame(rows, dtype=object)  # each setting as stored: an integer a run lacks stays an integer, never 2.0
     ordered_columns = ["label", *(column for row in rows for column in row if column != "label")]
     ordered_columns = list(dict.fromkeys(ordered_columns))
     return table.reindex(columns=ordered_columns).set_index("label")
 
 
-def plot_architecture_table(*, datasets: Mapping[str, pd.DataFrame]) -> widgets.VBox:
+def plot_architecture_table(*, datasets: Mapping[str, SteadyTable], session: EvaluationSession | None = None) -> widgets.VBox:
     """Show compact grouped architecture, optimization, and PI evidence."""
-    return tables.styled_dataframe(display_configuration_table(build_architecture_table(datasets)), title="Model-family configuration")
+    return tables.styled_dataframe(
+        display_configuration_table(build_architecture_table(datasets, session=session)), title="Model-family configuration"
+    )
+
+
+def _grouped_columns(columns: pd.Index) -> list[Any]:
+    """Return the ``columns`` with every ``<Group> · <setting>`` under its group, the groups in ``_CONFIGURATION_GROUPS`` order, else as given."""
+    ranks: list[int] = []
+    for column in columns:
+        group = str(column).partition(" · ")[0]
+        known = group in _CONFIGURATION_GROUPS
+        ranks.append(_CONFIGURATION_GROUPS.index(group) if known else (ranks[-1] if ranks else 0))  # a lone name keeps its place
+    return [columns[position] for position in sorted(range(len(ranks)), key=ranks.__getitem__)]
 
 
 def display_configuration_table(table: pd.DataFrame) -> pd.DataFrame:
-    """Return a configuration table (a row per run) as shown, a row per setting: one no run has is left out, a value some lack is a dash."""
-    return display_table(table.dropna(axis="columns", how="all"), absent="\N{EN DASH}").transpose()
+    """
+    Return a configuration table (a row per run) as shown, a row per setting, each setting written in one notation across its runs.
+
+    A setting stands in its group whichever run first recorded it. One no run has is left out, a value some lack is a dash. The
+    settings are written before the transpose (``tables.written_table``), so a run's unrelated settings never share a notation.
+    """
+    shown = display_table(table[_grouped_columns(table.columns)].dropna(axis="columns", how="all"), absent="\N{EN DASH}")
+    return tables.written_table(shown, by_row=False).transpose()
 
 
-def plot_accuracy_physics_pareto(*, datasets: dataset_cuts.DisplayFrames) -> Figure:
+def plot_accuracy_physics_pareto(*, datasets: dataset_cuts.DisplayFrames, session: EvaluationSession | None = None) -> Figure:
     """
     Plot authoritative accuracy against four separate physics diagnostics.
 
@@ -812,6 +876,8 @@ def plot_accuracy_physics_pareto(*, datasets: dataset_cuts.DisplayFrames) -> Fig
     ----------
     datasets : DisplayFrames
         Compatible steady-flow frames with exact aggregate and residual evidence, labelled with their dataset and model.
+    session : EvaluationSession | None, optional
+        Session binding the tables, which serves their exact-grid proofs.
 
     Returns
     -------
@@ -828,48 +894,55 @@ def plot_accuracy_physics_pareto(*, datasets: dataset_cuts.DisplayFrames) -> Fig
     Notes
     -----
     Axes remain separate because diagnostic units/meanings differ. Filled markers
-    disclose physics-enabled models. The marker is the material where a run spans several. No
+    disclose physics-enabled models, which the legend's Loss group keys. The marker is the material where a run spans several, and
+    a run whose drawn points carry several markers is a colour swatch in the Model key, its fill left to the Loss group. No
     composite Pareto rank or parameter-efficiency score is calculated.
 
     """
-    dataframe.validate_comparison(datasets, require_physics=True)
+    dataframe.validate_comparison(datasets, require_physics=True, session=session)
     groups, styles = series.panel_groups(datasets.labels), series.series_styles(datasets)
     figure_title, count_headings = layout.dataset_title_context(
-        "Accuracy versus physical consistency", datasets, {key: len(frame) for key, frame in datasets.items()}
+        "Accuracy versus physical consistency", datasets, {key: len(frame.rows) for key, frame in datasets.items()}
     )
     figure, axes = figure_layout.panel_figure(
         len(groups), len(dataframe.STEADY_PHYSICS_METRICS), panel_in=(4.2, 3.6)
     )  # taller for the long diagnostic labels
     unavailable: list[str] = []
     handles: dict[str, Line2D] = {}  # one entry per model in its colour, filled when physics-informed, as the points
-    model_markers: dict[str, set[str]] = {}  # the markers of each model's points
+    model_markers: dict[str, set[str]] = {}  # the markers of each model's drawn points
     shapes: dict[str, Line2D] = {}  # one hollow black marker per material whose points take its shape
+    losses: set[bool] = set()  # whether runs with a drawn point train with the physics loss, which fills their points
     for row, (dataset, models) in enumerate(groups.items()):
         for model, key in models.items():
             _family, _count, physics_enabled = series.model_metadata(datasets[key])
             style = styles[key]
             fill = style.color if physics_enabled else "none"
             handles.setdefault(model, Line2D([], [], linestyle="none", markersize=8, markerfacecolor=fill, markeredgecolor=style.color))
-            model_markers.setdefault(model, set()).add(style.marker or "o")
-            if style.marker:
-                (material,) = _provenance(datasets[key])["selection"]["material_families"]
-                shapes.setdefault(
-                    display_labels.material_display_label(str(material)),
-                    Line2D([], [], marker=style.marker, linestyle="none", markersize=8, markerfacecolor="none", markeredgecolor="black"),
-                )
-            aggregate = datasets[key].attrs["normalized_group_macro_rmse"]
+            model_markers.setdefault(model, set())
+            aggregate = _objective(datasets[key])
             if not aggregate["available"]:
                 unavailable.append(f"{model} on {dataset}: {validity_contract.unavailable_text(aggregate)}")
                 continue
             primary = float(aggregate["value"])
             marker = style.marker or "o"
             for axis, metric in zip(axes[row], dataframe.STEADY_PHYSICS_METRICS, strict=True):
-                physics_value = _finite_quantile(datasets[key], metric, 0.5)
+                physics_value = _finite_quantile(datasets[key].rows, metric, 0.5)
                 if primary < 0.0 or physics_value < 0.0:
                     msg = f"Pareto metrics must be non-negative. {key!r} supplied {primary}, {physics_value}."
                     raise ValueError(msg)
                 if np.isnan(physics_value):
                     unavailable.append(f"{model} on {dataset}: no finite {metric}")
+                elif physics_value == 0.0:  # the logarithmic physics axis cannot show a zero median
+                    unavailable.append(f"{model} on {dataset}: {metric} median 0, not shown on the log axis")
+                else:
+                    losses.add(physics_enabled)  # the Loss and Material keys name a kind or material only where one of its points is drawn
+                    model_markers[model].add(marker)  # and a model's entry counts only the markers it draws
+                    if style.marker:
+                        (material,) = _provenance(datasets[key])["selection"]["material_families"]
+                        shapes.setdefault(
+                            display_labels.material_display_label(str(material)),
+                            Line2D([], [], marker=style.marker, linestyle="none", markersize=8, markerfacecolor="none", markeredgecolor="black"),
+                        )
                 axis.scatter(
                     primary,
                     physics_value,
@@ -889,17 +962,27 @@ def plot_accuracy_physics_pareto(*, datasets: dataset_cuts.DisplayFrames) -> Fig
             axis.grid(True, which="both", linestyle="--", alpha=0.3)
             if row == 0:
                 figure_layout.set_panel_title(axis, _PHYSICS_TITLES[metric])
-    for model, handle in handles.items():  # the marker a model's points share, a neutral circle where they carry several
-        handle.set_marker(next(iter(model_markers[model])) if len(model_markers[model]) == 1 else "o")
+    entries: dict[str, Artist] = dict(handles)  # a colour swatch where a model's drawn points carry several markers
+    for model, handle in handles.items():
+        if len(model_markers[model]) > 1:
+            entries[model] = Patch(facecolor=handle.get_markeredgecolor(), edgecolor="none")
+        else:  # the one marker they share, a neutral circle where none is drawn
+            handle.set_marker(next(iter(model_markers[model]), "o"))
     figure_layout.set_row_headers(figure, axes, [count_headings[dataset] or dataset for dataset in groups])
+    fills = {  # one black hexagon per kind of loss with a drawn point, filled as those points are; no material uses its shape
+        label: Line2D(
+            [], [], marker=_LOSS_KEY_MARKER, linestyle="none", markersize=8, markerfacecolor="black" if physics else "none", markeredgecolor="black"
+        )
+        for physics, label in ((True, "Physics-informed loss"), (False, "Data loss only"))
+        if physics in losses
+    }
     figure_layout.add_legend(  # the panel row names the dataset and so its role; a model named like a material keeps its own entry
         figure,
         axes,
-        [*handles.values(), *shapes.values()],
-        [*handles, *shapes],
-        groups={"Model": list(handles.values()), "Material": list(shapes.values())} if shapes else None,
+        [*entries.values(), *fills.values(), *shapes.values()],
+        [*entries, *fills, *shapes],
+        groups={"Model": list(entries.values()), "Loss": list(fills.values()), **({"Material": list(shapes.values())} if shapes else {})},
     )
-    markers = "Filled marker: physics-informed loss, hollow: data loss only" + ("; marker shape: material" if shapes else "")
     not_plotted = "Not plotted: " + "; ".join(unavailable) if unavailable else None
-    figure_layout.set_figure_title(figure, axes, figure_title, note=layout.series_note(styles, markers, not_plotted))
+    figure_layout.set_figure_title(figure, axes, figure_title, note=layout.series_note(styles, not_plotted))
     return figure

@@ -34,21 +34,50 @@ parameter_values:
       source_refs:
       - pino_airflow_project
       note: Partly coupled to coarse weight.
-  bed.structure.fine_len_rel:
-    lower: 0.02
-    upper: 0.07
+  # The two fine bed correlation lengths are the products L*a_x and L*a_y of one common length L (first factor) and one
+  # multiplier per axis (second factor), each log-uniform. Two coordinates draw them with exactly that joint distribution:
+  # x from its marginal, y from its distribution given x. An OOD case of one axis draws the other from its marginal.
+  bed.structure.fine_len_x_rel:
+    lower: 0.013
+    upper: 0.1085
+    factors:
+    - lower: 0.02
+      upper: 0.07
+    - lower: 0.65
+      upper: 1.55
     ood:
-    - lower: 0.009
-      upper: 0.014
-    - lower: 0.09
-      upper: 0.13
+    - lower: 0.0055
+      upper: 0.0094
+    - lower: 0.15
+      upper: 0.26
     nominal: 0.04
-    distribution: uniform_in_log_transform_space
+    distribution: product_of_factors_uniform_in_log_transform_space
     provenance:
-      evidence: project_baseline
+      evidence: synthetic_design
       source_refs:
       - pino_airflow_project
-      note: Partly coupled to perturbation granularity.
+      note: Exact merge of the former common length and its x multiplier, which the generator read only as their product; partly
+        coupled to perturbation granularity. The lower tail ends at about two grid cells.
+  bed.structure.fine_len_y_rel:
+    lower: 0.013
+    upper: 0.1085
+    factors:
+    - lower: 0.02
+      upper: 0.07
+    - lower: 0.65
+      upper: 1.55
+    ood:
+    - lower: 0.0055
+      upper: 0.0094
+    - lower: 0.15
+      upper: 0.26
+    nominal: 0.04
+    distribution: product_of_factors_uniform_in_log_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - pino_airflow_project
+      note: Exact merge of the former common length and its y multiplier; the ratio of the two lengths is the aspect of the fine texture.
   # Independent coarse contribution; the fine contribution is derived as its complement.
   bed.structure.coarse_weight:
     lower: 0.35
@@ -65,36 +94,6 @@ parameter_values:
       source_refs:
       - pino_airflow_project
       note: Strongly redundant if fine weight were independently sampled; complement prevents that.
-  bed.structure.fine_ani_x:
-    lower: 0.65
-    upper: 1.55
-    ood:
-    - lower: 0.4
-      upper: 0.55
-    - lower: 1.85
-      upper: 2.4
-    nominal: 1.0
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      note: Together with y multiplier only their ratio controls aspect while product controls area.
-  bed.structure.fine_ani_y:
-    lower: 0.65
-    upper: 1.55
-    ood:
-    - lower: 0.4
-      upper: 0.55
-    - lower: 1.85
-      upper: 2.4
-    nominal: 1.0
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      note: Same scale/aspect coupling as fine_ani_x; candidate for later reparameterization.
   bed.structure.cross_scale_corr:
     lower: 0.25
     upper: 0.7
@@ -139,7 +138,7 @@ parameter_values:
       evidence: project_baseline
       source_refs:
       - pino_airflow_project
-      note: Partly overlaps fine_len_rel.
+      note: Partly overlaps the fine bed correlation lengths.
   bed.perturbations.sign_bias:
     lower: 0.35
     upper: 0.65
@@ -155,22 +154,28 @@ parameter_values:
       source_refs:
       - pino_airflow_project
       note: May be visually weak after normalization; sentinel field test required.
-  # Principal-permeability ratio at unit strength: local r = 1 + strength*(max_ratio - 1)*|b|^exponent, |b| <= 1; k1 = kappa*sqrt(r), k2 = kappa/sqrt(r), k1/k2 = r.
-  permeability.anisotropy.max_ratio:
-    lower: 1.2
-    upper: 2.2
+  # Largest principal-permeability ratio minus one: local r = 1 + ratio_excess*|b|^exponent, |b| <= 1; k1 = kappa*sqrt(r), k2 = kappa/sqrt(r), k1/k2 = r.
+  # It is the product of a strength (first factor) and a ratio at unit strength minus one (second factor), each uniform.
+  permeability.anisotropy.ratio_excess:
+    lower: 0.08
+    upper: 1.2
+    factors:
+    - lower: 0.4
+      upper: 1.0
+    - lower: 0.2
+      upper: 1.2
     ood:
-    - lower: 2.6
-      upper: 3.2
-    nominal: 1.6
-    distribution: uniform_in_registry_transform_space
+    - lower: 1.4
+      upper: 2.0
+    nominal: 0.42
+    distribution: product_of_factors_uniform_in_registry_transform_space
     provenance:
       evidence: literature_transfer
       source_refs:
       - lentil_airflow_resistance_sokhansanj
       - corn_airflow_anisotropy_kay
       - grain_bed_anisotropy_khatchatourian
-      note: Measured directional airflow resistance of lentil beds (horizontal about half of vertical, ratio about 2) and shelled corn (horizontal 45-58 % of vertical, ratio about 1.7-2.2); the anisotropy grows as grains become less spherical; the cited evidence gives no directional ratios for chickpea or kidney bean, so the range is transferred across the legume materials; the OOD band exceeds the measured ratios; interacts with strength and exponent.
+      note: Measured directional airflow resistance of lentil beds (horizontal about half of vertical, ratio about 2) and shelled corn (horizontal 45-58 % of vertical, ratio about 1.7-2.2); the anisotropy grows as grains become less spherical; the cited evidence gives no directional ratios for chickpea or kidney bean, so the range is transferred across the legume materials; the strength factor 0.4-1.0 is a synthetic design value. The OOD band gives largest ratios of 2.4-3.0, above the measured ones; a low tail is impossible, because the gap rule would place it below zero. Exact merge of the former strength and maximum ratio, which the generator read only as strength*(max_ratio - 1); interacts with the exponent.
   # Exponent mapping bed structure magnitude to permeability anisotropy.
   permeability.anisotropy.exponent:
     lower: 0.8
@@ -184,21 +189,7 @@ parameter_values:
       evidence: project_baseline
       source_refs:
       - pino_airflow_project
-      note: Interacts with max ratio and strength; the low tail is rejected because it is too narrow relative to the ID support.
-  # Strength of the permeability anisotropy mapping.
-  permeability.anisotropy.strength:
-    lower: 0.4
-    upper: 1.0
-    ood:
-    - lower: 0.1
-      upper: 0.25
-    nominal: 0.7
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      note: High interaction with max ratio; values above one rejected as outside VP1 formula semantics.
+      note: Interacts with the ratio excess; the low tail is rejected because it is too narrow relative to the ID support.
   # Small orientation perturbation used before spatial smoothing.
   permeability.orientation.jitter:
     lower: 0.005
@@ -278,119 +269,129 @@ parameter_values:
       note: Owner decision of 2026-11-15 (item 199) replaces the sampled base inlet pressure, which gave physically
         impossible velocities for permeable materials. One synthetic OOD tail above the fan's reach; no low tail. The base
         pressure is neither capped nor used to reject cases.
-  # Amplitude of the sinusoidal inlet-pressure component; sin_freq and sin_phase define its shape.
-  pressure_bc.sin_amp:
-    lower: -0.02
-    upper: 0.02
-    ood:
-    - lower: -0.05
-      upper: -0.03
-    - lower: 0.03
-      upper: 0.05
-    nominal: 0.0
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - pino_airflow_project
-      note: Can overlap Gaussian and linear shapes; field-level orthogonality monitor recommended.
-  pressure_bc.sin_freq:
-    lower: 0.5
-    upper: 1.5
-    ood:
-    - lower: 2.0
-      upper: 3.0
-    nominal: 1.0
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - pino_airflow_project
-      note: Low when sinusoidal amplitude is near zero; conditional sensitivity. The short low-frequency tail is rejected
-        by the tail-width rule.
-  pressure_bc.sin_phase:
+  # Inlet-pressure shape (decision D10, 2026-12-11): the steepness g is drawn and the shape scale solved to it on the whole
+  # inlet node row; the shape mixes a wall-flat cosine and a wall-mirrored comb of dips or bumps; no redraw. The only inlet
+  # OOD unit is the smoothed plateau of pressure_bc.plateau_width (decision D3A, 2026-12-11).
+  pressure_bc.steepness:
     lower: 0.0
-    upper: 6.283185307179586
-    nominal: 3.141592653589793
-    distribution: circular_uniform_on_[0,2*pi)
+    upper: 0.6
+    nominal: 0.3
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D10 (2026-12-11). Template tests T31, T31b and T31c on the final transient template put the onset
+        of the first inlet backflow pocket at g of about 0.60 1/m in the worst tested case (chickpea case_0050, a 10 mm
+        dip over the most permeable inlet spot); every wall-flat shape ran without a stall below 0.9 1/m.
+      note: No OOD tail; the plateau OOD unit draws g from this same range.
+  pressure_bc.cos_share:
+    lower: 0.0
+    upper: 1.0
+    nominal: 0.5
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D10 (2026-12-11); both components are scaled to unit maximum slope before mixing, so w is the
+        cosine's share of the shape steepness.
+  pressure_bc.cos_half_waves:
+    lower: 1
+    upper: 6
+    nominal: 3
+    distribution: discrete_uniform_inclusive
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D10 (2026-12-11); 0.5 to 3 full waves of cos(pi*n*x/L_x), flat at both side walls. T31b ran n = 2
+        and 6 at g 0.9 without a stall, where the wall-steep sine stalled at 0.7.
+  pressure_bc.feature_count:
+    lower: 1
+    upper: 5
+    nominal: 3
+    distribution: discrete_uniform_inclusive
     provenance:
       evidence: synthetic_design
       source_refs:
       - pino_airflow_project
-      note: No disjoint physical tail exists on a complete circle.
-  # Number of Gaussian inlet-pressure features; amplitude, width, and jitter control their shape.
-  pressure_bc.gauss_count:
-    lower: 1
-    upper: 5
-    ood:
-    - lower: 7.0
-      upper: 9.0
-    nominal: 3
+      method: Decision D10 (2026-12-11); the feature count range of the former Gaussian inlet terms.
+  pressure_bc.feature_sigma:
+    lower: 0.01
+    upper: 0.12
+    nominal: 0.05
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D10 (2026-12-11), dips 10 to 120 mm wide, drawn uniformly; T31 tested 10, 40 and 120 mm dips.
+  pressure_bc.feature_offset:
+    lower: 0.0
+    upper: 1.0
+    nominal: 0.5
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - pino_airflow_project
+      method: Decision D10 (2026-12-11), feature positions independent of their count; the equally spaced comb is shifted
+        cyclically by this fraction of its spacing.
+  pressure_bc.feature_bump:
+    lower: 0
+    upper: 1
+    nominal: 0
     distribution: discrete_uniform_inclusive
     provenance:
-      evidence: project_baseline
+      evidence: synthetic_design
       source_refs:
-      - pino_airflow_project
-      note: Interacts with Gaussian width/amplitude.
-  pressure_bc.gauss_amp:
-    lower: -0.06
-    upper: 0.06
-    ood:
-    - lower: -0.14
-      upper: -0.09
-    - lower: 0.09
-      upper: 0.14
-    nominal: 0.0
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - pino_airflow_project
-      note: Interacts with count and width.
-  pressure_bc.gauss_width:
-    lower: 0.02
-    upper: 0.1
-    ood:
-    - lower: 0.008
-      upper: 0.014
-    - lower: 0.14
-      upper: 0.22
-    nominal: 0.05
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - pino_airflow_project
-      note: Count-width interaction; below-grid supports rejected.
-  pressure_bc.gauss_jitter:
-    lower: 0.1
-    upper: 0.5
-    ood:
-    - lower: 0.65
-      upper: 0.85
-    nominal: 0.3
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - pino_airflow_project
-      note: Potentially weak after component aggregation; the narrow near-zero tail is rejected.
-  # Amplitude of the linear inlet-pressure trend along x on the inlet edge.
+      - transient_comsol_model_report
+      method: Decision D10 (2026-12-11), dips and bumps both kept, one sign per case.
+  # Relative linear tilt of the inlet pressure along x, separate from the solved shape.
   pressure_bc.linear_amp:
     lower: -0.03
     upper: 0.03
-    ood:
-    - lower: -0.08
-      upper: -0.05
-    - lower: 0.05
-      upper: 0.08
     nominal: 0.0
     distribution: uniform_in_registry_transform_space
     provenance:
       evidence: project_baseline
       source_refs:
       - pino_airflow_project
-      note: Distinct first-order mode but can correlate with broad Gaussian terms.
+      note: Decision D10 (2026-12-11) keeps the tilt as a separate small parameter of +-3 %; decision D3A removes its OOD
+        tails. Decision 250 (5) (2026-12-12) bounds it per case to |a| <= b = min(0.03, g*L_x/4) for the drawn steepness g,
+        mapping the same coordinate onto [-b, b] without redraw, so the tilt's slope is at most g/2; from g = 0.10 1/m on
+        (L_x = 1.2 m) it keeps the full +-3 %.
+  pressure_bc.plateau_width:
+    choices:
+    - 0.0
+    ood_choices:
+    - 0.1
+    - 0.125
+    - 0.15
+    - 0.175
+    - 0.2
+    - 0.225
+    - 0.25
+    - 0.275
+    - 0.3
+    nominal: 0.0
+    distribution: uniform_over_choices
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D3A (2026-12-11), one inlet OOD unit of unknown functional form at valid steepness, a smoothed
+        top-hat 100 to 300 mm wide; T31 ran a 200 mm plateau at g 0.9 without a backflow pocket. The width is drawn from a
+        25 mm grid by the categorical selection stream, so the unit adds no design dimension.
+  pressure_bc.plateau_flank_max:
+    value: 0.06
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: Decision D3A (2026-12-11), plateau flanks with Gaussian sigma 10 to 60 mm; the lower end is the
+        feature_sigma lower bound.
   # Relative coarse correlation length of the initial-moisture field.
   initial_moisture.structure.coarse_len_rel:
     lower: 0.08
@@ -407,21 +408,49 @@ parameter_values:
       source_refs:
       - pino_airflow_project
       note: Interacts with coarse weight.
-  initial_moisture.structure.fine_len_rel:
-    lower: 0.025
-    upper: 0.08
+  # The two fine initial-moisture correlation lengths are merged like those of the bed above: a common length (first factor)
+  # times one multiplier per axis (second factor), each log-uniform, with exactly that joint distribution.
+  initial_moisture.structure.fine_len_x_rel:
+    lower: 0.0175
+    upper: 0.112
+    factors:
+    - lower: 0.025
+      upper: 0.08
+    - lower: 0.7
+      upper: 1.4
     ood:
-    - lower: 0.01
-      upper: 0.016
-    - lower: 0.11
-      upper: 0.16
+    - lower: 0.008
+      upper: 0.013
+    - lower: 0.15
+      upper: 0.24
     nominal: 0.045
-    distribution: uniform_in_log_transform_space
+    distribution: product_of_factors_uniform_in_log_transform_space
     provenance:
       evidence: synthetic_design
       source_refs:
       - pino_airflow_project
-      note: Field can be diffusion-smoothed rapidly; pilot sensitivity needed.
+      note: Exact merge of the former common length and its x multiplier, which the generator read only as their product. Field can be
+        diffusion-smoothed rapidly; pilot sensitivity needed. The lower tail ends at about three grid cells.
+  initial_moisture.structure.fine_len_y_rel:
+    lower: 0.0175
+    upper: 0.112
+    factors:
+    - lower: 0.025
+      upper: 0.08
+    - lower: 0.7
+      upper: 1.4
+    ood:
+    - lower: 0.008
+      upper: 0.013
+    - lower: 0.15
+      upper: 0.24
+    nominal: 0.045
+    distribution: product_of_factors_uniform_in_log_transform_space
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - pino_airflow_project
+      note: Exact merge of the former common length and its y multiplier; the ratio of the two lengths is the aspect of the fine texture.
   # Independent coarse contribution to initial-moisture structure; the fine contribution is complementary.
   initial_moisture.structure.coarse_weight:
     lower: 0.4
@@ -438,36 +467,6 @@ parameter_values:
       source_refs:
       - pino_airflow_project
       note: Complement removes exact redundancy.
-  initial_moisture.structure.fine_ani_x:
-    lower: 0.7
-    upper: 1.4
-    ood:
-    - lower: 0.4
-      upper: 0.55
-    - lower: 1.75
-      upper: 2.2
-    nominal: 1.0
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      note: Area/aspect coupling with y multiplier.
-  initial_moisture.structure.fine_ani_y:
-    lower: 0.7
-    upper: 1.4
-    ood:
-    - lower: 0.4
-      upper: 0.55
-    - lower: 1.75
-      upper: 2.2
-    nominal: 1.0
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      note: Area/aspect coupling with x multiplier.
   initial_moisture.structure.cross_scale_corr:
     lower: 0.25
     upper: 0.7

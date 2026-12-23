@@ -1,10 +1,12 @@
 """Draw resumable groups of Train units, one group per optimizer update, for both tasks.
 
 Responsibilities:
-  - Shuffle every Train unit once per epoch with one persisted generator
+  - Shuffle every Train unit once per epoch with one persisted generator and, with mirroring, decide by the same generator
+    which drawn units are mirrored left to right
   - Cut the epoch order into groups of ``units_per_update`` units, the last group of an epoch shorter, and the group
     that reaches a stage's exact end (a matched A1's) cut there
   - Split every group into memory microbatches of at most ``memory_batch`` units that share one collation key
+    (a transient unit's model step and model calls)
   - Weight every unit by (mean units per Train case) / (units of its case), so every case counts equally per epoch
   - Persist and restore the epoch order and the committed group position exactly
   - Count the distinct cases the committed units cover, from the epoch, its order and the cursor
@@ -47,6 +49,7 @@ class UnitGroup:
     ``items`` are the Dataset indices of the update's units in drawn order; ``keys``,
     ``weights`` and ``cases`` follow that order. ``microbatches`` hold positions into
     ``items``; every microbatch shares one key and holds at most ``memory_batch`` units.
+    ``mirrored`` marks the units the task reflects left to right, empty without mirroring.
     """
 
     items: tuple[int, ...]
@@ -54,6 +57,11 @@ class UnitGroup:
     weights: tuple[float, ...]
     cases: tuple[Hashable, ...]
     microbatches: tuple[tuple[int, ...], ...]
+    mirrored: tuple[bool, ...] = ()
+
+    def mirrored_rows(self, positions: Sequence[int]) -> list[int]:
+        """Return the rows of the microbatch whose units sit at ``positions`` that are mirrored."""
+        return [row for row, position in enumerate(positions) if self.mirrored and self.mirrored[position]]
 
     @property
     def distinct_cases(self) -> int:
@@ -126,6 +134,8 @@ class UnitSampler(Sampler[list[int]]):
         Case of every Train item, in Dataset order.
     keys : Sequence[Hashable] | None
         Collation key of every item (items of different keys never share a microbatch); ``None`` for one key.
+        A transient unit's key is ``(time_step_h, transition_count)``, so a microbatch holds one model step
+        and one effective length.
     units_per_update : int
         ``training.units_per_update`` (k): units of one optimizer update.
     memory_batch : int
@@ -136,10 +146,14 @@ class UnitSampler(Sampler[list[int]]):
         Units of the full Train role when the sampler draws from a Train subset (learning curve);
         ``None`` when it draws from the full role. A stage budget in epochs counts these units.
     full_set_transitions : int | None, optional
-        Supervised transitions N of the full Train role, the sum of its trajectories' transitions,
-        which a budget in supervised transitions counts (B: K x N). ``None`` only where one unit is
-        one supervised prediction (a steady case, a one-step transition), so N is the full-set units;
-        window and trajectory units require it.
+        Supervised transitions N of the full Train role, for a transient Dataset its pairs
+        ``(case, step, start)`` over every model step before any window overlap, which a budget in
+        supervised transitions counts (B: K x N). ``None`` only where one unit is one supervised
+        prediction (a steady case, a one-step pair), so N is the full-set units; window and
+        trajectory units require it.
+    mirror : bool, optional
+        ``data.mirror``: mark each drawn unit as mirrored with probability one half, drawn right after its
+        epoch order, so the decision depends on neither ``units_per_update`` nor ``memory_batch``.
 
     """
 
@@ -154,6 +168,7 @@ class UnitSampler(Sampler[list[int]]):
         seed: int,
         full_set_units: int | None = None,
         full_set_transitions: int | None = None,
+        mirror: bool = False,
     ) -> None:
         """Bind the units, their case weights and the update grouping."""
         if unit_kind not in UNIT_KINDS:
@@ -190,6 +205,9 @@ class UnitSampler(Sampler[list[int]]):
         self.generator = torch.Generator().manual_seed(seed)
         self.epoch = -1
         self.permutation: list[int] = []
+        self.mirror = mirror
+        # One decision per position of the epoch order; stays empty without mirroring, which then draws nothing.
+        self.mirrored: list[bool] = []
         self.cursor = 0
         # The epoch position after which the stage commits no unit (end_after); None while it ends at a group boundary.
         self.stop: int | None = None
@@ -215,6 +233,8 @@ class UnitSampler(Sampler[list[int]]):
             message = "Unit sampler epoch progression conflicts with its committed cursor."
             raise ValueError(message)
         self.permutation = torch.randperm(self.size, generator=self.generator).tolist()
+        if self.mirror:
+            self.mirrored = (torch.rand(self.size, generator=self.generator) < 0.5).tolist()  # noqa: PLR2004 -- a fair coin
         self.cursor = 0
         self.epoch = epoch
 
@@ -229,6 +249,7 @@ class UnitSampler(Sampler[list[int]]):
             message = "Unit sampler has no epoch order; call begin_epoch first."
             raise RuntimeError(message)
         remaining = self.permutation[self.cursor : self.stop]
+        mirrored = self.mirrored[self.cursor : self.stop]
         groups: list[UnitGroup] = []
         for start in range(0, len(remaining), self.units_per_update):
             items = tuple(remaining[start : start + self.units_per_update])
@@ -241,6 +262,7 @@ class UnitSampler(Sampler[list[int]]):
                     weights=tuple(self.weights[item] for item in items),
                     cases=tuple(self._cases[item] for item in items),
                     microbatches=tuple(tuple(batch) for batch in microbatches),
+                    mirrored=tuple(mirrored[start : start + self.units_per_update]),
                 )
             )
         return tuple(groups)
@@ -291,6 +313,7 @@ class UnitSampler(Sampler[list[int]]):
             "generator_state": self.generator.get_state().tolist(),
             # Only a sampler with an exact stage end (a matched A1 of transition units) carries it.
             **({} if self.stop is None else {"stop": self.stop}),
+            **({"mirrored": list(self.mirrored)} if self.mirror else {}),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -302,6 +325,7 @@ class UnitSampler(Sampler[list[int]]):
         self.generator.set_state(torch.tensor(state["generator_state"], dtype=torch.uint8))
         self.epoch = state["epoch"]
         self.permutation = list(state["permutation"])
+        self.mirrored = list(state.get("mirrored", ()))
         self.cursor = state["cursor"]
         self.stop = state.get("stop")
 
@@ -317,6 +341,7 @@ class UnitSampler(Sampler[list[int]]):
         self.generator.set_state(torch.tensor(state["generator_state"], dtype=torch.uint8))
         self.epoch = -1
         self.permutation = []
+        self.mirrored = []
         self.cursor = 0
         self.stop = None
 
@@ -328,14 +353,17 @@ def validate_state(state: Mapping[str, Any]) -> None:
     Raises
     ------
     ValueError
-        If keys, the unit kind, the order, the epoch, the stop (only a transition sampler's) or the
-        cursor are invalid, or the cursor lies neither on an update-group boundary nor at the epoch
+        If keys, the unit kind, the order, the mirror decisions, the epoch, the stop (only a transition
+        sampler's) or the cursor are invalid, or the cursor lies neither on an update-group boundary nor at the epoch
         end or the stage's stop. Whether a stop belongs to a matched A1 and fits its remaining budget
         is the checkpoint validation's check.
 
     """
-    if not isinstance(state, Mapping) or set(state) - {"stop"} != _STATE_KEYS:
-        message = f"Unit sampler state keys must be exactly {sorted(_STATE_KEYS)}, a transition sampler's with an exact end also stop."
+    if not isinstance(state, Mapping) or set(state) - {"stop", "mirrored"} != _STATE_KEYS:
+        message = (
+            f"Unit sampler state keys must be exactly {sorted(_STATE_KEYS)}, a transition sampler's with an exact end also stop, "
+            "a mirroring sampler's also mirrored."
+        )
         raise ValueError(message)
     size, epoch, cursor, permutation = state["size"], state["epoch"], state["cursor"], state["permutation"]
     units_per_update = _positive_int(state["units_per_update"], label="units_per_update")
@@ -344,6 +372,10 @@ def validate_state(state: Mapping[str, Any]) -> None:
         raise ValueError(message)
     if not isinstance(permutation, list) or (permutation and sorted(permutation) != list(range(size))) or (epoch >= 0) != bool(permutation):
         message = "Unit sampler state order is not one permutation of its units for its epoch."
+        raise ValueError(message)
+    mirrored = state.get("mirrored", [False] * len(permutation))
+    if not isinstance(mirrored, list) or len(mirrored) != len(permutation) or any(type(flag) is not bool for flag in mirrored):
+        message = "Unit sampler state must hold one mirror decision per unit of its epoch order."
         raise ValueError(message)
     stop = state.get("stop")
     if "stop" in state and (state["unit_kind"] != "transition" or type(stop) is not int or not 0 < stop < len(permutation)):

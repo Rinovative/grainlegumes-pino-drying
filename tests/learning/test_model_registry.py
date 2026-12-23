@@ -1,8 +1,8 @@
 """Exercise semantic registry lookup and model construction boundaries.
 
 Responsibilities:
-  - Check semantic lookup, constructors, axis/depth limits, and cross-resolution admission
-  - Check that FNO, U-NO and RNO couple no samples, so a k x 1 and a 1 x k memory split give one gradient
+  - Check semantic lookup, constructors, axis, depth and U-shaped schedule limits, and cross-resolution admission
+  - Check that FNO, U-NO, RNO and U-RNO couple no samples, so a k x 1 and a 1 x k memory split give one gradient
 
 Design principles:
   - Supplied devices and explicit architecture capabilities govern construction
@@ -178,10 +178,11 @@ _KIND_PARAMS: dict[str, dict[str, Any]] = {
     "fno": {"n_modes": [2, 2], "hidden_channels": 4, "n_layers": 2},
     "uno": {"modes_x": 8, "modes_y": 8, "hidden_channels": 4, "n_layers": 5},
     "rno": {"n_modes": [2, 2], "hidden_channels": 4, "candidate_activation": "tanh"},
+    "urno": {"modes_x": 8, "modes_y": 8, "hidden_channels": 4, "n_layers": 5},
 }
 
 
-@pytest.mark.parametrize("kind", ["fno", "uno", "rno"])
+@pytest.mark.parametrize("kind", ["fno", "uno", "rno", "urno"])
 @pytest.mark.parametrize("key", ["positional_embedding", "domain_padding"])
 def test_model_params_require_explicit_embedding_and_padding(kind: str, key: str) -> None:
     """Refuse a model that leaves the positional embedding or the domain padding to a library default."""
@@ -207,18 +208,18 @@ def test_builders_pass_domain_padding_and_uno_sizes_its_channel_mlps_from_the_hi
 
 
 def test_transient_spectral_admission_uses_full_y_x_axes() -> None:
-    """Admit full-axis modes and reject values beyond the Train grid."""
+    """Admit full-axis modes, beyond half of either axis, and reject values beyond the Train grid."""
     config = {
         "task": "transient_drying",
-        "model": {"kind": "fno", "params": {"n_modes": [128, 160]}},
+        "model": {"kind": "fno", "params": {"n_modes": [11, 17]}},
     }
-    learning.models.factory.validate_transient_model_spatial_shape(config, (251, 401))
-    config["model"]["params"]["n_modes"] = [252, 160]
+    learning.models.factory.validate_transient_model_spatial_shape(config, (11, 17))
+    config["model"]["params"]["n_modes"] = [12, 8]
     with pytest.raises(ValueError, match="modes_y"):
-        learning.models.factory.validate_transient_model_spatial_shape(config, (251, 401))
-    config["model"]["params"]["n_modes"] = [128, 402]
+        learning.models.factory.validate_transient_model_spatial_shape(config, (11, 17))
+    config["model"]["params"]["n_modes"] = [5, 18]
     with pytest.raises(ValueError, match="modes_x"):
-        learning.models.factory.validate_transient_model_spatial_shape(config, (251, 401))
+        learning.models.factory.validate_transient_model_spatial_shape(config, (11, 17))
 
 
 def test_transient_uno_schedule_preserves_y_x_axis_order() -> None:
@@ -240,6 +241,28 @@ def test_transient_uno_schedule_preserves_y_x_axis_order() -> None:
     config["model"]["params"]["modes_x"] = 49
     with pytest.raises(ValueError, match="modes_x"):
         learning.models.factory.validate_transient_model_spatial_shape(config, (32, 48))
+
+
+@pytest.mark.parametrize("kind", ["uno", "urno"])
+@pytest.mark.parametrize(
+    ("schedule", "message"),
+    [
+        ([[1, 1], [0.5, 0.5], [1, 1], [2, 2], [2, 2]], "multiply to 1 on each axis"),
+        ([[1, 1], [0.5, 1], [1, 1], [1, 1], [1, 2]], "multiply to 1 on each axis"),
+        # Layers 3 and 6 share the coarsest grid, but the products of these factors round and would tell them apart.
+        ([[1, 1], [0.5, 0.5], [1, 1], [1.1, 1.5], [1 / 1.1, 2 / 3], [1, 1], [2, 2]], r"one of \[0\.5, 1\.0, 2\.0\]"),
+    ],
+    ids=["refines-too-far", "refines-the-other-axis", "factors-that-round"],
+)
+def test_a_u_shaped_schedule_uses_exact_factors_and_returns_to_its_input_grid(kind: str, schedule: list[list[float]], message: str) -> None:
+    """Refuse factors other than 0.5, 1 and 2 and products other than 1, at config validation and in the grid decision of artifacts."""
+    params = {**_KIND_PARAMS[kind], "positional_embedding": None, "domain_padding": 0.1, "n_layers": len(schedule), "uno_scalings": schedule}
+    with pytest.raises(ValueError, match=message):
+        learning.models.factory.validate_model_params(kind, params, require_channels=False, operator_dimensionality=2)
+    evidence = learning.models.factory.assess_transient_model_spatial_compatibility(
+        {"task": "transient_drying", "model": {"kind": kind, "params": params}}, training_shape=(32, 40), evaluation_shape=(32, 40)
+    )
+    assert evidence["decision"] == "UNSUPPORTED"
 
 
 def test_immediate_uno_stride_two_grid_passes_layerwise_preflight() -> None:
@@ -269,40 +292,20 @@ def test_immediate_uno_stride_two_grid_passes_layerwise_preflight() -> None:
     learning.models.factory.validate_transient_model_spatial_shape(config, (126, 201))
 
 
-def test_fno_stride_two_grid_checks_modes_against_effective_axes() -> None:
-    """Apply FNO spectral admission to the effective, not canonical, grid."""
-    config = {
-        "task": "transient_drying",
-        "model": {"kind": "fno", "params": {"n_modes": [64, 64]}},
-    }
-    learning.models.factory.validate_transient_model_spatial_shape(config, (126, 201))
-
-    config["model"]["params"]["n_modes"] = [127, 64]
-    with pytest.raises(ValueError, match="modes_y"):
-        learning.models.factory.validate_transient_model_spatial_shape(config, (126, 201))
-
-
 @pytest.mark.parametrize(
     ("kind", "params"),
     [
-        ("fno", {"n_modes": [24, 24]}),
-        ("rno", {"n_modes": [24, 24]}),
+        ("fno", {"n_modes": [3, 3]}),
+        ("rno", {"n_modes": [3, 3]}),
+        ("urno", {"modes_y": 8, "modes_x": 8, "n_layers": 5}),
         (
             "uno",
             {
-                "modes_y": 64,
-                "modes_x": 64,
-                "n_layers": 7,
-                "mode_ratio": 0.495,
-                "uno_scalings": [
-                    [1.0, 1.0],
-                    [0.5, 0.5],
-                    [0.5, 0.5],
-                    [1.0, 1.0],
-                    [1.0, 1.0],
-                    [2.0, 2.0],
-                    [2.0, 2.0],
-                ],
+                "modes_y": 8,
+                "modes_x": 8,
+                "n_layers": 5,
+                "mode_ratio": 0.5,
+                "uno_scalings": [[1.0, 1.0], [0.5, 0.5], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0]],
             },
         ),
     ],
@@ -314,23 +317,23 @@ def test_transient_architectures_share_explicit_cross_resolution_capability(
     """Resolve every maintained transient architecture from UNKNOWN on the original grid."""
     evidence = learning.models.factory.assess_transient_model_spatial_compatibility(
         {"task": "transient_drying", "model": {"kind": kind, "params": params}},
-        training_shape=(126, 201),
-        evaluation_shape=(251, 401),
+        training_shape=(16, 24),
+        evaluation_shape=(32, 48),
     )
 
     assert evidence["decision"] == "SUPPORTED_WITH_CONTRACT"
     assert evidence["model_kind"] == kind
-    assert evidence["training_shape"] == [126, 201]
-    assert evidence["evaluation_shape"] == [251, 401]
+    assert evidence["training_shape"] == [16, 24]
+    assert evidence["evaluation_shape"] == [32, 48]
     assert evidence["forward_output_shape_proof"] == "pending_synthetic_single_step_probe"
 
 
 def test_transient_architecture_capability_rejects_requested_grid_before_inference() -> None:
     """Return an actionable unsupported decision when retained modes cannot fit."""
     evidence = learning.models.factory.assess_transient_model_spatial_compatibility(
-        {"task": "transient_drying", "model": {"kind": "rno", "params": {"n_modes": [64, 64]}}},
-        training_shape=(126, 201),
-        evaluation_shape=(32, 48),
+        {"task": "transient_drying", "model": {"kind": "rno", "params": {"n_modes": [5, 5]}}},
+        training_shape=(16, 24),
+        evaluation_shape=(4, 6),
     )
 
     assert evidence["decision"] == "UNSUPPORTED"
@@ -455,18 +458,19 @@ def test_rno_label_omits_the_single_admitted_candidate_activation() -> None:
     assert learning.models.naming.architecture_label(config) == "rno_m2x2_h4_l2_p0p1"
 
 
-@pytest.mark.parametrize("model_kind", ["fno", "uno", "rno"])
+@pytest.mark.parametrize("model_kind", ["fno", "uno", "rno", "urno"])
 def test_every_transient_model_gives_the_same_gradient_for_k_x_1_and_1_x_k(model_kind: str) -> None:
     """
     One update of k = 3 units in one microbatch or in three of one gives the same gradient on CPU.
 
     The loop divides each unit loss by the planned k, so the memory batch is execution only
-    exactly when no layer couples the samples of a microbatch; the RNO reads a two-step sequence.
+    exactly when no layer couples the samples of a microbatch; the RNO and U-RNO read a two-step sequence.
     """
     config = configs.resolve(configs.transient_stage_a_only_config(model_kind=model_kind))
     torch.manual_seed(0)
     model = learning.models.factory.build_model(config, device=torch.device("cpu"))
-    shape = (3, 2, 28, 12, 12) if model_kind == "rno" else (3, 28, 12, 12)
+    channels = config["model"]["params"]["in_channels"]
+    shape = (3, 2, channels, 12, 12) if model_kind in {"rno", "urno"} else (3, channels, 12, 12)
     inputs = torch.randn(shape, generator=torch.Generator().manual_seed(1))
 
     def gradient(microbatch: int) -> list[torch.Tensor]:

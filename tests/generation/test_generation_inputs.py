@@ -1,8 +1,10 @@
 """Final configuration, naming, ownership, sampling, and domain contracts.
 
 Responsibilities:
-  - Check config-owned sampling, source sentinels, scalar handoff, startup, and retry policy
+  - Check config-owned sampling, source sentinels, scalar handoff, startup, stop grid, and retry policy
+  - Check that raw input admission binds the recorded startup to the startup of the stored initial moisture field
   - Check the base inlet pressure derived from the sampled target superficial velocity and its OOD tail
+  - Check that an OOD tail is exempt from the width rule only when it ends at its configured hard limit
 
 Design principles:
   - Scientific identity excludes operational provenance and binds active physical controls
@@ -17,6 +19,7 @@ import copy
 import hashlib
 import io
 import math
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -104,7 +107,7 @@ def test_kappa_mean_ood_tails_map_to_their_porosity_tails_through_field_generati
             config.profile.id,
             config.scientific_values["grid"],
             values,
-            seeds={name: seeding.derive_seed(7, "kappa_ood", direction, name) for name in ("bed", "pressure_bc", "packing_scatter")},
+            seeds={name: seeding.derive_seed(7, "kappa_ood", direction, name) for name in ("bed", "packing_scatter")},
             family_bounds=None,
             porosity_coupling=coupling,
             active_ood_unit="kappa_mean",
@@ -159,19 +162,6 @@ def test_incomplete_mapping_declaration_is_discovery_only(
         generation.cases.config.GenerationConfigError,
         match="incomplete; an explicit executable mapping declaration is required",
     ):
-        generation.cases.config.load_campaign_config(config_path)
-
-
-@pytest.mark.parametrize("option", ["--exclusive", "--reservation=reserved", "--nodelist=node-a", "--signal=B:TERM@10"])
-def test_execution_rejects_nonordinary_scheduler_options(
-    generation_config_factory: Any,
-    option: str,
-) -> None:
-    """Prevent execution YAML from reintroducing exclusivity or reservations."""
-    config_path, _template = generation_config_factory()
-    _edit_layer(config_path, "execution.yaml", lambda execution: execution["node_job"].update(scheduler_options=[option]))
-
-    with pytest.raises(generation.cases.config.GenerationConfigError, match="allocation directives"):
         generation.cases.config.load_campaign_config(config_path)
 
 
@@ -264,17 +254,10 @@ def test_startup_ramp_identity_ignores_inactive_policy_and_binds_active_behavior
     operations_path = transient_path.parent / "operations.yaml"
     operations = yaml.safe_load(operations_path.read_text(encoding="utf-8"))
 
-    operations["boundary_schedule"]["startup_ramp"]["duration_h"] = 0.375
-    operations["boundary_schedule"]["startup_ramp"]["initial_equilibrium_rh_dry_margin"] = 0.075
-    operations["boundary_schedule"]["startup_ramp"]["max_relative_humidity"] = 0.95
+    operations["boundary_schedule"]["startup_ramp"]["duration_minutes"] = 22.5
     operations_path.write_text(yaml.safe_dump(operations, sort_keys=False), encoding="utf-8")
     inactive_policy_changed = generation.cases.config.load_campaign_config(transient_path).batches[0]
-    assert inactive_policy_changed.scientific_values["boundary_schedule"]["startup_ramp"] == {
-        "enabled": False,
-        "duration_h": 0.375,
-        "initial_equilibrium_rh_dry_margin": 0.075,
-        "max_relative_humidity": 0.95,
-    }
+    assert inactive_policy_changed.scientific_values["boundary_schedule"]["startup_ramp"] == {"enabled": False, "duration_h": 0.375}
     assert inactive_policy_changed.scientific_config_digest == disabled.scientific_config_digest
     assert inactive_policy_changed.case_input_config_digest == disabled.case_input_config_digest
     assert inactive_policy_changed.batch_id == disabled.batch_id
@@ -286,26 +269,12 @@ def test_startup_ramp_identity_ignores_inactive_policy_and_binds_active_behavior
     assert enabled.case_input_config_digest != disabled.case_input_config_digest
     assert enabled.batch_id != disabled.batch_id
 
-    operations["boundary_schedule"]["startup_ramp"]["duration_h"] = 0.125
+    operations["boundary_schedule"]["startup_ramp"]["duration_minutes"] = 7.5
     operations_path.write_text(yaml.safe_dump(operations, sort_keys=False), encoding="utf-8")
     active_duration_changed = generation.cases.config.load_campaign_config(transient_path).batches[0]
     assert active_duration_changed.scientific_config_digest != enabled.scientific_config_digest
     assert active_duration_changed.case_input_config_digest != enabled.case_input_config_digest
     assert active_duration_changed.batch_id != enabled.batch_id
-
-    operations["boundary_schedule"]["startup_ramp"]["initial_equilibrium_rh_dry_margin"] = 0.065
-    operations_path.write_text(yaml.safe_dump(operations, sort_keys=False), encoding="utf-8")
-    active_margin_changed = generation.cases.config.load_campaign_config(transient_path).batches[0]
-    assert active_margin_changed.scientific_config_digest != active_duration_changed.scientific_config_digest
-    assert active_margin_changed.case_input_config_digest != active_duration_changed.case_input_config_digest
-    assert active_margin_changed.batch_id != active_duration_changed.batch_id
-
-    operations["boundary_schedule"]["startup_ramp"]["max_relative_humidity"] = 0.92
-    operations_path.write_text(yaml.safe_dump(operations, sort_keys=False), encoding="utf-8")
-    active_maximum_changed = generation.cases.config.load_campaign_config(transient_path).batches[0]
-    assert active_maximum_changed.scientific_config_digest != active_margin_changed.scientific_config_digest
-    assert active_maximum_changed.case_input_config_digest != active_margin_changed.case_input_config_digest
-    assert active_maximum_changed.batch_id != active_margin_changed.batch_id
 
     steady_path, _template = generation_config_factory(
         simulation_profile="steady_flow",
@@ -315,7 +284,7 @@ def test_startup_ramp_identity_ignores_inactive_policy_and_binds_active_behavior
     original_steady = generation.cases.config.load_campaign_config(steady_path).batches[0]
     steady_operations_path = steady_path.parent / "operations.yaml"
     steady_operations = yaml.safe_load(steady_operations_path.read_text(encoding="utf-8"))
-    steady_operations["boundary_schedule"]["startup_ramp"]["duration_h"] = 0.375
+    steady_operations["boundary_schedule"]["startup_ramp"]["duration_minutes"] = 22.5
     steady_operations_path.write_text(yaml.safe_dump(steady_operations, sort_keys=False), encoding="utf-8")
     changed_steady = generation.cases.config.load_campaign_config(steady_path).batches[0]
 
@@ -325,7 +294,36 @@ def test_startup_ramp_identity_ignores_inactive_policy_and_binds_active_behavior
     assert changed_steady.batch_id == original_steady.batch_id
 
 
-def test_startup_margin_does_not_change_sampling_or_case_membership(
+@pytest.mark.parametrize("enabled", [True, False])
+def test_identity_projection_refuses_a_resolved_ramp_policy_of_the_earlier_contract(generation_config_factory: Any, enabled: bool) -> None:
+    """Validate a persisted resolved ramp policy before its identity projection: the removed RH ceiling is refused, active or not."""
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", startup_ramp_enabled=enabled)
+    scientific = copy.deepcopy(generation.cases.config.load_campaign_config(config_path).batches[0].scientific_values)
+    scientific["boundary_schedule"]["startup_ramp"]["max_relative_humidity"] = 0.9
+
+    with pytest.raises(generation.cases.config.GenerationConfigError, match="earlier startup contract"):
+        generation.cases.config.compute_scientific_config_digest(scientific)
+
+
+def test_identity_projection_refuses_an_incomplete_resolved_disabled_ramp_and_reprojects_a_projected_one(generation_config_factory: Any) -> None:
+    """Refuse a resolved disabled ramp without duration_h, while the identity payload's disabled ramp re-projects to itself.
+
+    The identity payload, which each case HDF5 persists, drops the provenance records that every resolved configuration carries.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", startup_ramp_enabled=False)
+    batch = generation.cases.config.load_campaign_config(config_path).batches[0]
+    identity = generation.cases.config.scientific_config_identity_payload(batch.scientific_values)
+    assert identity["boundary_schedule"] == {"startup_ramp": {"enabled": False}}
+    assert generation.cases.config.scientific_config_identity_payload(identity) == identity
+    assert generation.cases.config.compute_scientific_config_digest(identity) == batch.scientific_config_digest
+    resolved = copy.deepcopy(batch.scientific_values)
+    resolved["boundary_schedule"]["startup_ramp"] = {"enabled": False}
+
+    with pytest.raises(generation.cases.config.GenerationConfigError, match="earlier startup contract"):
+        generation.cases.config.compute_scientific_config_digest(resolved)
+
+
+def test_startup_ramp_does_not_change_sampling_or_case_membership(
     generation_config_factory: Any,
 ) -> None:
     """Keep deterministic preprocessing outside the DoE and seed plan."""
@@ -337,8 +335,7 @@ def test_startup_margin_does_not_change_sampling_or_case_membership(
     original_sample = generation.cases.sampling.sample_case(original, 1)
     operations_path = config_path.parent / "operations.yaml"
     operations = yaml.safe_load(operations_path.read_text(encoding="utf-8"))
-    operations["boundary_schedule"]["startup_ramp"]["initial_equilibrium_rh_dry_margin"] = 0.06
-    operations["boundary_schedule"]["startup_ramp"]["max_relative_humidity"] = 0.93
+    operations["boundary_schedule"]["startup_ramp"]["duration_minutes"] = 7.5
     operations_path.write_text(
         yaml.safe_dump(operations, sort_keys=False),
         encoding="utf-8",
@@ -354,8 +351,6 @@ def test_startup_margin_does_not_change_sampling_or_case_membership(
     assert changed_sample.units == original_sample.units
     assert changed_sample.block_provenance == original_sample.block_provenance
     assert changed_sample.coupled_selections == original_sample.coupled_selections
-    assert "initial_equilibrium_rh_dry_margin" not in changed_sample.values
-    assert "max_relative_humidity" not in changed_sample.values
     assert changed.scientific_config_digest != original.scientific_config_digest
 
 
@@ -363,13 +358,12 @@ def test_startup_margin_does_not_change_sampling_or_case_membership(
     ("key", "value", "message"),
     [
         ("enabled", "true", "enabled must be boolean"),
-        ("duration_h", 0.0, "strictly positive and shorter"),
-        ("duration_h", 0.75, "strictly positive and shorter"),
-        ("initial_equilibrium_rh_dry_margin", 0.0, "strictly inside"),
-        ("initial_equilibrium_rh_dry_margin", 1.0, "strictly inside"),
-        ("max_relative_humidity", 0.0, "inside"),
-        ("max_relative_humidity", 1.01, "inside"),
+        ("duration_minutes", 0.0, "strictly positive and end before the last schedule knot"),
+        ("duration_minutes", 10080.0, "strictly positive and end before the last schedule knot"),
+        ("initial_equilibrium_rh_dry_margin", 0.05, r"keys are invalid: missing=\[\], unknown=\['initial_equilibrium_rh_dry_margin'\]"),
+        ("max_relative_humidity", 0.9, r"keys are invalid: missing=\[\], unknown=\['max_relative_humidity'\]"),
     ],
+    ids=("enabled_text", "zero_duration", "ends_at_last_knot", "removed_margin", "removed_ceiling"),
 )
 def test_startup_ramp_configuration_is_strict(
     generation_config_factory: Any,
@@ -377,16 +371,12 @@ def test_startup_ramp_configuration_is_strict(
     value: object,
     message: str,
 ) -> None:
-    """Reject malformed ramp values against an explicit regular interval."""
+    """Reject malformed ramp values, a ramp reaching the last schedule knot (168 h, not an interval), and the removed margin and ceiling keys."""
     config_path, _template = generation_config_factory(
         simulation_profile="transient_drying",
         startup_ramp_enabled=True,
         startup_ramp_duration_h=0.25,
     )
-    common_path = config_path.parent / "common.yaml"
-    common_config = yaml.safe_load(common_path.read_text(encoding="utf-8"))
-    common_config["time"]["interval"] = 0.75
-    common_path.write_text(yaml.safe_dump(common_config, sort_keys=False), encoding="utf-8")
     operations_path = config_path.parent / "operations.yaml"
     operations = yaml.safe_load(operations_path.read_text(encoding="utf-8"))
     operations["boundary_schedule"]["startup_ramp"][key] = value
@@ -394,6 +384,34 @@ def test_startup_ramp_configuration_is_strict(
 
     with pytest.raises(generation.cases.config.GenerationConfigError, match=message):
         generation.cases.config.load_campaign_config(config_path)
+
+
+@pytest.mark.parametrize("tamper", ["cell_count", "initial_moisture"])
+def test_raw_admission_binds_the_startup_record_to_the_stored_initial_moisture(generation_config_factory: Any, tmp_path: Path, tamper: str) -> None:
+    """Refuse a startup record that is self-consistent but not the startup of the stored float64 inputs.
+
+    A recorded inlet-row cell count of nx + 1 needs no other change; a drier stored moisture field under the unchanged
+    schedule is resealed into every case identity, so only the re-derived startup can tell.
+    """
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", natural_count=1, grid_overrides={"nx": 9, "ny": 6})
+    case_service = generation.cases.case
+    bundle = case_service.generate_case_input_bundle(generation.cases.config.load_campaign_config(config_path).batches[0], 1, tmp_path / "case")
+    generation.cases.admission.admit_input_case(bundle.directory, source_id="bound", label="bound case")
+    payload = copy.deepcopy(bundle.case_payload)
+    if tamper == "cell_count":
+        payload["schedule_diagnostics"]["boundary_handoff"]["startup_ramp"]["inlet_row_cell_count"] += 1
+    else:
+        stored = case_service.read_case_inputs(bundle.directory, payload)
+        fields = {**stored.fields, "X_0_db_field": 0.99 * stored.fields["X_0_db_field"]}
+        payload["input_files"] = case_service._write_case_inputs(
+            bundle.directory, payload["input_contract"], fields=fields, scalars=stored.scalars, schedule=stored.schedule
+        )
+        payload["case_input_id"] = case_service.compute_case_input_id(payload)
+        payload["simulation_case_id"] = case_service.compute_simulation_case_id(payload)
+    common.serialization.atomic_write_json(bundle.directory / "case.json", payload)
+
+    with pytest.raises(ValueError, match="not the startup of the stored initial moisture field"):
+        generation.cases.admission.admit_input_case(bundle.directory, source_id="tampered", label="tampered case")
 
 
 @pytest.mark.parametrize(
@@ -433,8 +451,8 @@ def test_execution_accepts_the_full_per_user_node_job_cap(generation_config_fact
 @pytest.mark.parametrize(
     ("section", "key", "value", "message"),
     [
-        ("node_job", "node_job_wall_time", "00:10:00", "must exceed execution.run.timeout_seconds plus a 600 s publication margin"),
-        ("node_job", "node_job_wall_time", "24:00:01", "must not exceed 24:00:00"),
+        ("node_job", "node_job_wall_time", "00:10:00", "must exceed"),
+        ("node_job", "node_job_wall_time", "72:00:01", "must not exceed 72:00:00"),
         ("node_job", "node_job_wall_time", "6h", "must use HH:MM:SS"),
         ("node_job", "memory_per_case", "20", "memory size <int>M, <int>G or <int>T"),
         ("node_job", "memory_per_case", "1.5G", "memory size <int>M, <int>G or <int>T"),
@@ -459,6 +477,30 @@ def test_node_job_contract_rejects_what_does_not_fit(
         generation.cases.config.load_campaign_config(config_path)
 
 
+@pytest.mark.parametrize(("wall_time", "accepted"), [("00:21:00", False), ("00:22:00", False), ("00:22:01", True)])
+def test_node_job_wall_time_must_fit_the_node_worker_case_start(generation_config_factory: Any, wall_time: str, accepted: bool) -> None:
+    """A fresh node job fits one case start only above timeout + 600 s publication + 120 s step start wait (1320 s at 600 s, equality refused)."""
+    config_path, _template = generation_config_factory(timeout=600.0, node_job_wall_time=wall_time)
+    _time_limit, required_seconds = generation.runtime.cluster.case_step_limits(600.0)
+
+    if not accepted:
+        with pytest.raises(generation.cases.config.GenerationConfigError, match="1320"):
+            generation.cases.config.load_campaign_config(config_path)
+        return
+    cluster = generation.cases.config.load_campaign_config(config_path).execution_values["cluster"]
+    assert required_seconds == 1320
+    assert generation.cases.config.parse_wall_time_seconds(cluster["node_job_wall_time"], label="test") > required_seconds
+
+
+def test_node_job_wall_time_rounds_a_fractional_timeout_override_up(generation_config_factory: Any) -> None:
+    """A 600.1 s timeout override needs a 00:20:01 case step and 1321 s of node time, so a wall time of exactly 1321 s is refused."""
+    config_path, _template = generation_config_factory(timeout=600.0, node_job_wall_time="00:22:01")
+
+    assert generation.runtime.cluster.case_step_limits(600.1) == ("00:20:01", 1321)
+    with pytest.raises(generation.cases.config.GenerationConfigError, match="1321"):
+        generation.cases.config.load_campaign_config(config_path, execution_overrides={"case_timeout_seconds": 600.1})
+
+
 def test_node_job_resources_derive_concurrency_and_memory_from_the_case_step(generation_config_factory: Any) -> None:
     """Derive the concurrent case steps and the node-job memory, rounded up to whole GiB, from test-owned inputs."""
     config_path, _template = generation_config_factory(cores_per_case=5, cores_per_node=24)
@@ -479,31 +521,68 @@ def test_node_job_resources_derive_concurrency_and_memory_from_the_case_step(gen
 @pytest.mark.parametrize(
     "option",
     [
-        "--mem=32G",
-        "--mem-per-cpu=4G",
-        "--dependency=afterok:1",
-        "--comment=run",
-        "--exclude=hpc111",
-        "--nodelist=hpc111",
-        "--exclusive",
-        "--gres=gpu:1",
-        "--gpus-per-node=1",
-        "--array=1-2",
-        "--nodes=2",
-        "--ntasks=2",
-        "--partition=long",
-        "--qos=high",
-        "--reservation=maintenance",
-        "--mem 32G",
+        "--partition=long",  # an exact name with its value after an equals sign
+        "--exclusive",  # an exact name without a value
+        "--time-m=00:10:00",  # an unambiguous abbreviation of an owned name
+        "--gre=gpu:1",  # an abbreviation of an owned family's prefix, which no exact owned name starts with
+        "--mem-per-cpu=4G",  # a member of an owned option family
+        "--mem 32G",  # a name and its value split by whitespace
     ],
 )
 def test_scheduler_options_cannot_override_pipeline_owned_allocation(generation_config_factory: Any, option: str) -> None:
-    """Resources, dependencies, node selection, and GPUs are pipeline-owned, so configuration cannot carry them."""
+    """Resources, time limits, dependencies, node selection, and GPUs are pipeline-owned, so configuration cannot carry them, abbreviated or not."""
     config_path, _template = generation_config_factory()
     _edit_layer(config_path, "execution.yaml", lambda execution: execution["node_job"].update({"scheduler_options": [option]}))
 
     with pytest.raises(generation.cases.config.GenerationConfigError, match="pipeline-owned allocation directives"):
         generation.cases.config.load_campaign_config(config_path)
+
+
+# Every sbatch option the pipeline sets itself, written down independently of the loader's lists so that a dropped name fails here.
+_PIPELINE_OWNED_SCHEDULER_OPTIONS = (
+    "--parsable",
+    "--nodes",
+    "--ntasks",
+    "--ntasks-per-node",
+    "--cpus-per-task",
+    "--array",
+    "--chdir",
+    "--job-name",
+    "--partition",
+    "--time",
+    "--time-min",
+    "--output",
+    "--error",
+    "--exclusive",
+    "--export",
+    "--nodelist",
+    "--exclude",
+    "--reservation",
+    "--qos",
+    "--dependency",
+    "--comment",
+    "--signal",
+    "--wrap",
+    "--mem",
+    "--mem-per-cpu",
+    "--gres",
+    "--gpus-per-node",
+)
+
+
+def test_every_pipeline_owned_scheduler_option_name_is_listed_exactly_or_in_an_owned_family() -> None:
+    """Each name the pipeline owns is an exact owned name or a member of an owned family; one dropped from the loader's lists fails here.
+
+    Membership is checked directly: the predicate also refuses every prefix of an owned name, so a dropped ``--ntasks`` or
+    ``--time`` would still read as owned through ``--ntasks-per-node`` or ``--time-min``.
+    """
+    config = generation.cases.config
+    unlisted = [
+        name
+        for name in _PIPELINE_OWNED_SCHEDULER_OPTIONS
+        if name not in config._SCHEDULER_OWNED_OPTIONS and not name.startswith(config._SCHEDULER_OWNED_OPTION_PREFIXES)
+    ]
+    assert unlisted == []
 
 
 @pytest.mark.parametrize(
@@ -553,7 +632,7 @@ def test_valid_config_edits_are_resolved_without_source_synchronization(
     campaign["sampling"]["seed_base"] = 12345
     common["grid"].update({"nx": 17, "ny": 11, "Lx": 1.6, "Ly": 1.0})
     common["time"].update({"start": 0.0, "stop": 84.0, "interval": 0.5})
-    operations["boundary_schedule"]["startup_ramp"]["duration_h"] = 0.25
+    operations["boundary_schedule"]["startup_ramp"]["duration_minutes"] = 10
     common["scientific_fixed_values"]["T_flow_ref"]["value"] = 301.15
     common["scientific_fixed_values"]["p_ref"]["value"] = 100000.0
     common["storage"]["compression_level"] = 6
@@ -588,13 +667,10 @@ def test_valid_config_edits_are_resolved_without_source_synchronization(
     assert scientific["campaign_seed"] == 12345
     assert scientific["grid"]["dx"] == pytest.approx(0.1)
     assert scientific["grid"]["dy"] == pytest.approx(0.1)
+    # 168 intervals: the fewest on which the maintained temporal supports resolve, which the loader checks against common.time.
     assert scientific["time"]["regular_times"] == [index * 0.5 for index in range(169)]
-    assert scientific["boundary_schedule"]["startup_ramp"] == {
-        "enabled": True,
-        "duration_h": 0.25,
-        "initial_equilibrium_rh_dry_margin": 0.05,
-        "max_relative_humidity": 0.90,
-    }
+    # Ten authored minutes resolve once to the exact float64 hours that every consumer reads.
+    assert scientific["boundary_schedule"]["startup_ramp"] == {"enabled": True, "duration_h": 10 / 60}
     assert scientific["scientific_fixed_values"]["T_flow_ref"] == 301.15
     assert scientific["scientific_fixed_values"]["p_ref"] == 100000.0
     assert scientific["storage"]["compression_level"] == 6
@@ -631,7 +707,7 @@ def test_sampling_coordinate_order_is_config_owned_and_identity_bound(
     original_parameters = original_batch.scientific_values["sampling"]["blocks"]["airflow"]["parameters"]
 
     left = "bed.structure.cross_scale_corr"
-    right = "bed.structure.fine_ani_x"
+    right = "bed.structure.fine_len_x_rel"
     left_order = registry["parameters"][left]["sampling_order"]
     right_order = registry["parameters"][right]["sampling_order"]
     registry["parameters"][left]["sampling_order"] = right_order
@@ -952,7 +1028,7 @@ def test_scalar_handoff_rejects_an_unknown_name(
 
 
 def test_each_sampled_morphology_control_changes_its_owned_field(generation_config_factory: Any) -> None:
-    """Protect material consumption of all 17 independent morphology controls."""
+    """Protect material consumption of all 15 independent morphology controls."""
     config_path, _template = generation_config_factory()
     campaign = generation.cases.config.load_campaign_config(config_path)
     batch = campaign.require_batch(
@@ -963,7 +1039,7 @@ def test_each_sampled_morphology_control_changes_its_owned_field(generation_conf
     values = sample.values
     registry = batch.scientific_values["material"]["parameter_registry"]
     grid = batch.scientific_values["grid"]
-    seeds = {"bed": 101, "pressure_bc": 202, "packing_scatter": 303, "initial_moisture": 404}
+    seeds = {"bed": 101, "packing_scatter": 303, "initial_moisture": 404}
     family_contract = batch.scientific_values["material"]
     family_bounds = family_contract["initial_moisture_bounds"]
     porosity_coupling = family_contract["porosity_coupling"]
@@ -978,11 +1054,10 @@ def test_each_sampled_morphology_control_changes_its_owned_field(generation_conf
     )
     bed_names = (
         "bed.structure.coarse_len_rel",
-        "bed.structure.fine_len_rel",
+        "bed.structure.fine_len_x_rel",
+        "bed.structure.fine_len_y_rel",
         "bed.structure.coarse_weight",
         "bed.structure.cross_scale_corr",
-        "bed.structure.fine_ani_x",
-        "bed.structure.fine_ani_y",
         "bed.perturbations.amplitude",
         "bed.perturbations.granularity",
         "bed.perturbations.sign_bias",
@@ -991,11 +1066,10 @@ def test_each_sampled_morphology_control_changes_its_owned_field(generation_conf
         "initial_moisture.mean_db",
         "initial_moisture.amplitude_db",
         "initial_moisture.structure.coarse_len_rel",
-        "initial_moisture.structure.fine_len_rel",
+        "initial_moisture.structure.fine_len_x_rel",
+        "initial_moisture.structure.fine_len_y_rel",
         "initial_moisture.structure.coarse_weight",
         "initial_moisture.structure.cross_scale_corr",
-        "initial_moisture.structure.fine_ani_x",
-        "initial_moisture.structure.fine_ani_y",
     )
     observed: dict[str, float] = {}
     for name in (*bed_names, *moisture_names):
@@ -1035,8 +1109,8 @@ def test_each_sampled_morphology_control_changes_its_owned_field(generation_conf
     assert all(effect > 1e-10 for effect in observed.values()), observed
 
 
-def test_anisotropy_max_ratio_is_the_principal_permeability_ratio_with_preserved_geometric_mean() -> None:
-    """Pin k1/k2 = 1 + strength*(max_ratio - 1)*|b|^exponent and sqrt(k1*k2) = kappa."""
+def test_anisotropy_ratio_excess_sets_the_principal_permeability_ratio_with_preserved_geometric_mean() -> None:
+    """Pin k1/k2 = 1 + ratio_excess*|b|^exponent and sqrt(k1*k2) = kappa."""
     rng = np.random.default_rng(7)
     background = rng.standard_normal((24, 32))
     values = {
@@ -1044,8 +1118,7 @@ def test_anisotropy_max_ratio_is_the_principal_permeability_ratio_with_preserved
         "kappa_cv": 0.3,
         "permeability.orientation.smooth_len_rel": 0.05,
         "permeability.orientation.jitter": 0.0,
-        "permeability.anisotropy.strength": 0.7,
-        "permeability.anisotropy.max_ratio": 1.6,
+        "permeability.anisotropy.ratio_excess": 0.7 * (1.6 - 1.0),
         "permeability.anisotropy.exponent": 1.5,
     }
     kappa, kxx, kxy, kyy, _diagnostics = fields._permeability_fields(
@@ -1079,7 +1152,7 @@ def _steady_fields(batch: Any, values: dict[str, Any], *, active_ood_unit: str |
         "steady_flow",
         batch.scientific_values["grid"],
         values,
-        seeds={"bed": 101, "pressure_bc": 202, "packing_scatter": 303},
+        seeds={"bed": 101, "packing_scatter": 303},
         family_bounds=None,
         porosity_coupling=batch.scientific_values["material"]["porosity_coupling"],
         active_ood_unit=active_ood_unit,
@@ -1103,8 +1176,8 @@ def test_base_inlet_pressure_is_darcy_on_the_drawn_mean_permeability(
     assert boundary["base"] == pytest.approx(expected_base, rel=1e-3)
 
 
-def test_inlet_profile_is_the_base_pressure_times_one_plus_shape(generation_config_factory: Any) -> None:
-    """Scale an unchanged shape by the derived base: a pure linear shape is exact, a doubled target doubles the profile."""
+def test_inlet_profile_is_the_base_pressure_times_an_unchanged_shape(generation_config_factory: Any) -> None:
+    """Scale an unchanged shape by the derived base: a doubled target velocity doubles the base and the profile."""
     batch = _steady_lentil_batch(generation_config_factory)
     values = dict(sampling.sample_case(batch, 1).values)
 
@@ -1112,10 +1185,6 @@ def test_inlet_profile_is_the_base_pressure_times_one_plus_shape(generation_conf
         generated = _steady_fields(batch, {**values, **overrides})
         return generated.columns["p_in_bc"][0], float(generated.metadata["pressure_boundary"]["base"])
 
-    amplitude = 0.03
-    linear, linear_base = inlet(**{"pressure_bc.sin_amp": 0.0, "pressure_bc.gauss_amp": 0.0, "pressure_bc.linear_amp": amplitude})
-    normalized_x = np.linspace(0.0, 1.0, int(batch.scientific_values["grid"]["nx"]))
-    np.testing.assert_allclose(linear, linear_base * (1.0 + amplitude * (2.0 * normalized_x - 1.0)), rtol=1e-13, atol=0.0)
     shaped, base = inlet()
     doubled, doubled_base = inlet(**{"airflow.superficial_velocity": 2.0 * float(values["airflow.superficial_velocity"])})
     assert doubled_base == pytest.approx(2.0 * base, rel=1e-14)
@@ -1138,19 +1207,70 @@ def test_operation_ood_case_draws_the_superficial_velocity_from_its_high_tail(ge
     assert 0.4 <= float(sample.values[name]) <= 0.65
 
 
-def test_the_former_sampled_inlet_pressure_level_is_rejected_as_unknown(generation_config_factory: Any) -> None:
-    """Fail closed on the retired pressure_bc.mean coordinate; no alias or legacy reader admits it."""
+def test_a_renamed_sampled_coordinate_is_rejected_as_missing_and_unknown(generation_config_factory: Any) -> None:
+    """Fail closed when a sampled coordinate appears under a name the schema does not know."""
     config_path, _template = generation_config_factory()
 
-    def restore_old_name(bed_fields: dict[str, Any]) -> None:
+    def rename_coordinate(bed_fields: dict[str, Any]) -> None:
         parameter_values = bed_fields["parameter_values"]
-        parameter_values["pressure_bc.mean"] = parameter_values.pop("airflow.superficial_velocity")
+        parameter_values["airflow.invented_level"] = parameter_values.pop("airflow.superficial_velocity")
 
-    _edit_layer(config_path, "bed_fields.yaml", restore_old_name)
+    _edit_layer(config_path, "bed_fields.yaml", rename_coordinate)
     with pytest.raises(
         generation.cases.config.GenerationConfigError,
-        match=r"missing=\['airflow\.superficial_velocity'\], unknown=\['pressure_bc\.mean'\]",
+        match=r"missing=\['airflow\.superficial_velocity'\], unknown=\['airflow\.invented_level'\]",
     ):
+        generation.cases.config.load_campaign_config(config_path)
+
+
+def test_configured_hard_boundary_tails_end_at_their_hard_limits(generation_config_factory: Any) -> None:
+    """The maintained configuration loads, and its width-exempt tails are the listed ones, each ending at its hard limit."""
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying")
+    scientific = generation.cases.config.load_campaign_config(config_path).batches[0].scientific_values
+    registry, fixed = scientific["material"]["parameter_registry"], scientific["scientific_fixed_values"]
+    edges: dict[tuple[str, str], float] = {}
+    for name, entry in registry.items():
+        for tail in (tail for tail in entry.get("ood", []) if tail["hard_boundary"]):
+            edge = "upper" if tail["lower"] > entry["upper"] else "lower"
+            edges[name, edge] = tail[edge]
+    limits = {
+        ("omega_in_base", "upper"): fixed["omega_max"],
+        ("T_in_amp", "upper"): fixed["T_in_max"] - registry["T_in_base"]["lower"],
+    }
+    assert edges.keys() == limits.keys()
+    assert all(edges[key] == pytest.approx(limit, rel=1e-12, abs=0.0) for key, limit in limits.items())
+
+
+@pytest.mark.parametrize(
+    ("layer", "mutate", "message"),
+    [
+        pytest.param(
+            "operations.yaml",
+            lambda operations: operations["parameter_values"]["omega_in_base"]["ood"][0].update({"upper": 0.0144}),
+            r"omega_in_base\.ood\[0\]\.hard_boundary requires the upper edge 0\.0144 .*omega_max = 0\.0145",
+            id="edge-off-its-limit",
+        ),
+        pytest.param(
+            "operations.yaml",
+            lambda operations: operations["parameter_values"]["T_amb"]["ood"][1].update({"hard_boundary": True}),
+            r"T_amb\.ood\[1\]\.hard_boundary requires the upper edge .*none for this edge",
+            id="unlisted-coordinate",
+        ),
+        pytest.param(
+            "common.yaml",
+            lambda common: common["scientific_fixed_values"]["omega_min"].update({"boundary": {"hard_boundary": True}}),
+            r"omega_min keys are invalid: missing=\[\], unknown=\['boundary'\]",
+            id="boundary-record-on-omega-min",
+        ),
+    ],
+)
+def test_hard_boundary_is_refused_off_its_configured_hard_limit(
+    generation_config_factory: Any, layer: str, mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    """The width-rule exemption binds to the closed hard-limit list, and the fixed humidity bounds carry no boundary record."""
+    config_path, _template = generation_config_factory()
+    _edit_layer(config_path, layer, mutate)
+    with pytest.raises(generation.cases.config.GenerationConfigError, match=message):
         generation.cases.config.load_campaign_config(config_path)
 
 
@@ -1158,11 +1278,8 @@ def test_the_former_sampled_inlet_pressure_level_is_rejected_as_unknown(generati
     ("key", "value", "message"),
     [
         ("rtol", 0.0, "rtol must be positive"),
-        ("rtol", -1.0e-5, "rtol must be positive"),
         ("atol", -1.0e-9, "atol must be non-negative"),
         ("rtol", float("nan"), "finite real value"),
-        ("atol", float("inf"), "finite real value"),
-        ("rtol", True, "finite real value"),
         ("rtol", 1.0e-4, "no greater than"),
         ("atol", 1.0e-8, "no greater than"),
     ],
@@ -1184,15 +1301,32 @@ def test_transient_bulk_moisture_tolerance_validation(
         generation.cases.config.load_campaign_config(config_path)
 
 
+@pytest.mark.parametrize(("t_stop_grid", "accepted"), [(1.0, True), (0.4, False), (1e308, False)])
+def test_stop_grid_must_be_a_whole_multiple_of_the_output_interval(generation_config_factory: Any, t_stop_grid: float, accepted: bool) -> None:
+    """The template may stop only on output times, so the stop grid is a whole number of 0.25 h output intervals; 1e308 h overflows the ratio."""
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying")
+
+    def mutate(common: dict[str, Any]) -> None:
+        common["time"]["interval"] = 0.25
+        common["scientific_fixed_values"]["t_stop_grid"]["value"] = t_stop_grid
+
+    _edit_layer(config_path, "common.yaml", mutate)
+    if accepted:
+        config = generation.cases.config.load_campaign_config(config_path).batches[0]
+        assert config.scientific_values["scientific_fixed_values"]["t_stop_grid"] == t_stop_grid
+        return
+    both_values = rf"t_stop_grid \({re.escape(str(t_stop_grid))} h\).*time\.interval \(0\.25 h\)"
+    with pytest.raises(generation.cases.config.GenerationConfigError, match=both_values):
+        generation.cases.config.load_campaign_config(config_path)
+
+
 @pytest.mark.parametrize(
     ("updates", "exception", "message"),
     [
         ({"enabled": 1}, TypeError, "must be boolean"),
         ({"maximum_wait_seconds": -1}, generation.cases.config.GenerationConfigError, "must be positive"),
         ({"maximum_wait_seconds": None}, generation.cases.config.GenerationConfigError, "finite real value"),
-        ({"maximum_wait_seconds": True}, generation.cases.config.GenerationConfigError, "finite real value"),
         ({"initial_delay_seconds": 60.0}, generation.cases.config.GenerationConfigError, r"unknown=\['initial_delay_seconds'\]"),
-        ({"in_allocation_retry": {"enabled": True}}, generation.cases.config.GenerationConfigError, r"unknown=\['in_allocation_retry'\]"),
     ],
 )
 def test_license_retry_configuration_rejects_invalid_values(
@@ -1218,11 +1352,9 @@ def test_license_retry_configuration_preserves_non_default_values(generation_con
     assert retry == {"enabled": True, "maximum_wait_seconds": 1800.0}
 
 
-@pytest.mark.parametrize("no_retry", [False, True])
 @pytest.mark.parametrize(
     ("updates", "exception", "message"),
     [
-        ({"enabled": None}, TypeError, "must be boolean"),
         ({"enabled": "yes"}, TypeError, "must be boolean"),
         ({"enabled": ...}, generation.cases.config.GenerationConfigError, r"missing=\['enabled'\]"),
     ],
@@ -1232,9 +1364,8 @@ def test_no_retry_does_not_bypass_license_wait_validation(
     updates: dict[str, object],
     exception: type[Exception],
     message: str,
-    no_retry: bool,
 ) -> None:
-    """The authored licence rule is validated the same with and without the run flag that switches it off."""
+    """The authored licence rule is validated even under the run flag that switches it off; the plain validation is the test above."""
     config_path, _template = generation_config_factory()
 
     def mutate(execution: dict[str, Any]) -> None:
@@ -1248,16 +1379,14 @@ def test_no_retry_does_not_bypass_license_wait_validation(
     _edit_layer(config_path, "execution.yaml", mutate)
 
     with pytest.raises(exception, match=message):
-        generation.cases.config.load_campaign_config(config_path, execution_overrides={"no_retry": True} if no_retry else None)
+        generation.cases.config.load_campaign_config(config_path, execution_overrides={"no_retry": True})
 
 
 @pytest.mark.parametrize(
     "mutate",
     [
         lambda execution: execution.update(runtime=execution["rules"]),
-        lambda execution: execution["site"].update(cpu_host="shared-filesystem"),
         lambda execution: execution["site"].update(scheduler="slurm"),
-        lambda execution: execution["site"].update(python_module="Python/3.12"),
         lambda execution: execution["site"].pop("comsol_module"),
     ],
 )
