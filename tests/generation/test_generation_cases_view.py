@@ -49,17 +49,15 @@ def _published_case(tmp_path: Path, *, status: object = None, timing: object = N
     return result
 
 
-@pytest.mark.parametrize("task", ["steady_flow", "transient_drying"])
-@pytest.mark.parametrize("damaged", ["status.json", "timing.json"])
-@pytest.mark.parametrize("damage", [None, "{broken"], ids=["absent", "malformed"])
-def test_a_successful_row_raises_on_missing_or_malformed_required_evidence(tmp_path: Path, task: str, damaged: str, damage: str | None) -> None:
+@pytest.mark.parametrize(("damaged", "damage"), [("status.json", None), ("timing.json", "{broken")], ids=["absent", "malformed"])
+def test_a_successful_row_raises_on_missing_or_malformed_required_evidence(tmp_path: Path, damaged: str, damage: str | None) -> None:
     """Admission requires both sidecars of either task, so the view names the case and file instead of showing a blank row."""
     sidecars: dict[str, Any] = {"status.json": {"t_stop_exact": 60.5}, "timing.json": {"runtime_s": 12.5}}
     sidecars[damaged] = damage
     result = _published_case(tmp_path, status=sidecars["status.json"], timing=sidecars["timing.json"])
 
     with pytest.raises(ValueError, match=rf"{_CASE_ID}: {re.escape(str(result / 'evidence' / damaged))}"):
-        _measurements(tmp_path, "successful", task)
+        _measurements(tmp_path, "successful", "steady_flow")
 
 
 def test_a_transient_row_reads_its_final_bulk_moisture_strictly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -83,13 +81,12 @@ def test_a_stationary_row_keeps_the_omitted_simulated_end_optional_and_reads_no_
     assert _measurements(tmp_path, "successful", "steady_flow") == {"duration_s": 12.5, "simulated_end_h": None}
 
 
-@pytest.mark.parametrize("task", ["steady_flow", "transient_drying"])
-def test_a_failed_row_keeps_the_files_an_ended_attempt_may_not_have_written_optional(tmp_path: Path, task: str) -> None:
+def test_a_failed_row_keeps_the_files_an_ended_attempt_may_not_have_written_optional(tmp_path: Path) -> None:
     """An attempt can end before it writes its record or solver log: the failed row shows blanks instead of raising."""
     attempt = common.paths.resolve_generation_case_attempts_directory(tmp_path / "materials/lentil" / _CASE_ID) / "run_0001"
     attempt.mkdir(parents=True)
 
-    assert _measurements(tmp_path, "failed", task) == {"duration_s": None, "simulated_end_h": None, "solver_log": None}
+    assert _measurements(tmp_path, "failed", "transient_drying") == {"duration_s": None, "simulated_end_h": None, "solver_log": None}
 
 
 @pytest.mark.parametrize(

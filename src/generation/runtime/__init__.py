@@ -2,35 +2,30 @@
 Native solver, workspace, cluster, and single-batch execution services.
 
 Provides:
-- batch: single-case execution and terminal batch admission
+- batch: single-case execution, publication, and admission
 - cluster: scheduler planning and submission
 - host: admitted host processes and scheduled service commands
-- license: bounded temporary floating-license retry evidence
+- license: floating-license capacity classification and licence-wait record
 - comsol: fixed COMSOL command and workspace-name conventions
 - comsol_timing: structural COMSOL scientific solver timing
 - dispatch_identity: campaign case dispatch-key syntax and step-environment identity
-- preflight: executable runtime preflight validation
 - preparation: isolated model and case-workspace preparation
 - progress: non-authoritative case runtime progress parsing and persistence
 - timing: admitted completed-case runtime and physical-duration timing evidence
 - stop: controlled COMSOL status-file stop and force escalation
 - workspace: bounded scratch and publication staging
 - CASE_FAILURE_SCHEMA_KIND: canonical persisted case-failure schema kind
-- CaseCleanupError: post-publication scratch-cleanup failure
 - CaseExecutionError: structured case-execution failure
 - CaseInterruptedError: cooperative case-cancellation failure
 - CollectedExport: validated raw export identity
 - ExecutionResult: successful solver and conversion result
 - CaseRunOutcome: completed or reused case outcome
 - ArtifactEvidence: hash-validated terminal artifact evidence
-- HDF5IdentityEvidence: admitted canonical HDF5 identity evidence
 - TerminalCaseEvidence: admitted terminal case evidence
-- TerminalBatchEvidence: admitted terminal batch evidence
 - CasePreparationError: isolated case-preparation failure
 - PreparedCase: prepared isolated case workspace
 - reset_runtime_cancellation: clear worker cancellation state
 - runtime_cancellation_requested: inspect worker cancellation state
-- runtime_force_cancellation_requested: inspect forced worker cancellation state
 - request_runtime_cancellation: gracefully stop active worker solvers
 - case_lock_path: persistent case-lock path resolution
 - raw_case_directory: canonical input directory of a case (the raw publication stage)
@@ -49,9 +44,6 @@ Provides:
 - completed_case_is_valid: completed-case validity inspection
 - publish_completed_case: atomic completed-case publication
 - run_case: one-case execution and terminal publication
-- finalize_batch: terminal batch-manifest publication
-- admit_terminal_batch: config-independent terminal batch admission
-- validate_terminal_batch: config-bound terminal batch validation
 """
 
 from __future__ import annotations
@@ -67,7 +59,6 @@ if TYPE_CHECKING:
     from . import generation_runtime_dispatch_identity as dispatch_identity
     from . import generation_runtime_host as host
     from . import generation_runtime_license as license  # noqa: A004 -- public service name
-    from . import generation_runtime_preflight as preflight
     from . import generation_runtime_preparation as preparation
     from . import generation_runtime_progress as progress
     from . import generation_runtime_stop as stop
@@ -76,24 +67,19 @@ if TYPE_CHECKING:
     from .generation_runtime_batch import (
         CASE_FAILURE_SCHEMA_KIND,
         ArtifactEvidence,
-        CaseCleanupError,
         CaseExecutionError,
         CaseInterruptedError,
         CaseRunOutcome,
         CollectedExport,
         ExecutionResult,
-        HDF5IdentityEvidence,
-        TerminalBatchEvidence,
         TerminalCaseEvidence,
         admit_completed_case,
-        admit_terminal_batch,
         batch_meta_directory,
         case_failure_is_recorded,
         case_lock_path,
         collect_exports,
         completed_case_is_valid,
         execute_prepared_case,
-        finalize_batch,
         initialize_batch_metadata,
         processed_case_directory,
         publish_completed_case,
@@ -103,9 +89,7 @@ if TYPE_CHECKING:
         reset_runtime_cancellation,
         run_case,
         runtime_cancellation_requested,
-        runtime_force_cancellation_requested,
         validate_completed_case,
-        validate_terminal_batch,
     )
     from .generation_runtime_comsol import build_comsol_command, resolve_comsol_executable
     from .generation_runtime_preparation import (
@@ -122,7 +106,6 @@ _MODULES = {
     "dispatch_identity": "generation_runtime_dispatch_identity",
     "host": "generation_runtime_host",
     "license": "generation_runtime_license",
-    "preflight": "generation_runtime_preflight",
     "preparation": "generation_runtime_preparation",
     "progress": "generation_runtime_progress",
     "timing": "generation_runtime_timing",
@@ -133,24 +116,19 @@ _BATCH_EXPORTS = frozenset(
     {
         "CASE_FAILURE_SCHEMA_KIND",
         "ArtifactEvidence",
-        "CaseCleanupError",
         "CaseExecutionError",
         "CaseInterruptedError",
         "CaseRunOutcome",
         "CollectedExport",
         "ExecutionResult",
-        "HDF5IdentityEvidence",
-        "TerminalBatchEvidence",
         "TerminalCaseEvidence",
         "admit_completed_case",
-        "admit_terminal_batch",
         "batch_meta_directory",
         "case_failure_is_recorded",
         "case_lock_path",
         "collect_exports",
         "completed_case_is_valid",
         "execute_prepared_case",
-        "finalize_batch",
         "initialize_batch_metadata",
         "processed_case_directory",
         "publish_completed_case",
@@ -160,9 +138,7 @@ _BATCH_EXPORTS = frozenset(
         "reset_runtime_cancellation",
         "run_case",
         "runtime_cancellation_requested",
-        "runtime_force_cancellation_requested",
         "validate_completed_case",
-        "validate_terminal_batch",
     }
 )
 _COMSOL_EXPORTS = frozenset({"build_comsol_command", "resolve_comsol_executable"})
@@ -176,19 +152,15 @@ _PREPARATION_EXPORTS = frozenset(
 __all__ = [
     "CASE_FAILURE_SCHEMA_KIND",
     "ArtifactEvidence",
-    "CaseCleanupError",
     "CaseExecutionError",
     "CaseInterruptedError",
     "CasePreparationError",
     "CaseRunOutcome",
     "CollectedExport",
     "ExecutionResult",
-    "HDF5IdentityEvidence",
     "PreparedCase",
-    "TerminalBatchEvidence",
     "TerminalCaseEvidence",
     "admit_completed_case",
-    "admit_terminal_batch",
     "batch",
     "batch_meta_directory",
     "build_comsol_command",
@@ -201,11 +173,9 @@ __all__ = [
     "comsol_timing",
     "dispatch_identity",
     "execute_prepared_case",
-    "finalize_batch",
     "host",
     "initialize_batch_metadata",
     "license",
-    "preflight",
     "preparation",
     "prepare_case_work_directory",
     "processed_case_directory",
@@ -218,11 +188,9 @@ __all__ = [
     "resolve_comsol_executable",
     "run_case",
     "runtime_cancellation_requested",
-    "runtime_force_cancellation_requested",
     "stop",
     "timing",
     "validate_completed_case",
-    "validate_terminal_batch",
     "workspace",
 ]
 

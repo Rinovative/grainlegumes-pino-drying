@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Describe canonical profile fields and units without exposing module layout
-  - Expose supported profile, regime, and membership vocabulary
+  - Expose supported profile and membership vocabulary
 
 Design principles:
   - Descriptors are derived from the authoritative Generation schema owners
@@ -23,7 +23,6 @@ from . import generation_contracts_profiles as profiles
 from . import generation_contracts_vocabulary as vocabulary
 
 IdMembership: TypeAlias = vocabulary.IdMembership  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
-EvaluationRegime: TypeAlias = vocabulary.EvaluationRegime  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,11 +110,6 @@ def get_profile_contract(profile_id: str) -> ProfileContract:
 def available_profile_ids() -> tuple[str, ...]:
     """Return the supported simulation-profile identifiers."""
     return profiles.available_profiles()
-
-
-def evaluation_regimes() -> tuple[str, ...]:
-    """Return the canonical package evaluation-regime vocabulary."""
-    return vocabulary.EVALUATION_REGIMES
 
 
 def id_memberships() -> tuple[str, ...]:

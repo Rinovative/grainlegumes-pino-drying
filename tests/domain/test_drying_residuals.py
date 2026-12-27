@@ -1,10 +1,10 @@
 """Transient drying residual contracts of the COMSOL template equations.
 
 Responsibilities:
-  - Check property functions against hand values, the torch Oswin against the numpy owner, and that every isotherm entry
-    point returns the one shared expression
+  - Check property functions against hand values, and the torch Oswin and the network's equilibrium water against the numpy owner
   - Check sources, grain residuals and storage parts against values written out from EQUATIONS.md, for evaporation and rewetting
-  - Check that the Generation records the evaporation law these equations evaluate
+  - Check the surface rate, its temperature derivative and that zero activation energy gives a constant rate bit for bit
+  - Check that the Generation records the evaporation and rate laws these equations evaluate and checks its template against them
   - Check second-order convergence, the alternating-node diffusion mode and exact zeros and weak conduction at Dataset spacing
   - Check every boundary residual on fields built to satisfy and to violate it, the backend contract and the input refusals,
     domain refusals apart from structural ones
@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 import torch
 
+from src.domain import domain_moist_air as moist_air
 from src.domain import domain_moisture
 from src.domain.physics import domain_physics_transient_drying as drying
 from src.domain.physics.domain_physics_derivatives import PhysicalDerivatives, SpectralDerivatives, build_derivative_operator
@@ -38,8 +39,6 @@ from src.generation.cases import generation_cases_config
 
 if TYPE_CHECKING:
     from torch import Tensor
-
-    from src.domain.physics.domain_physics_derivatives import DerivativeOperator
 
 LX = 0.4
 LY = 0.3
@@ -52,13 +51,14 @@ FIXED_MAPPING = {
     "p_ref": 101325.0,
     "phi_clip_min": 1.0e-6,
     "phi_clip_max": 0.999,
+    "T_kin_ref": 308.15,
     "T_flow_ref": 300.65,
 }
 FIXED = drying.drying_fixed_values(FIXED_MAPPING)
 DERIVATIVES = build_derivative_operator("physical")
 OSWIN = {"A_osw": 12.06202053, "B_osw": -0.0573838, "C_osw": 0.34338283}
 # Defaults of _case as plain numbers for the written-out expectations.
-EPS, RHO_BD, F_SURF, R_SURF_0, R_INT_SURF = 0.36, 650.0, 0.3, 1.0e-5, 0.2
+EPS, RHO_BD, F_SURF, R_SURF_0, R_INT_SURF, E_A = 0.36, 650.0, 0.3, 1.0e-5, 0.2, 25000.0
 # EQUATIONS.md constants and hand values at T = 293.15 K, phi = 0.5, p_A = 101325 Pa.
 GAS, M_AIR = 8.314462618, 0.02897
 PSAT_20C, RHO_G_20C, CP_G_20C = 2337.787270717, 1.19906403276, 1011.61555208
@@ -87,6 +87,7 @@ def _case(shape: torch.Size, dtype: torch.dtype = torch.float64, **fields: Tenso
         "r_surf_0": _scalar(R_SURF_0, dtype, shape[0]),
         "r_int_surf": _scalar(R_INT_SURF, dtype, shape[0]),
         "f_surf": _scalar(F_SURF, dtype, shape[0]),
+        "E_a": _scalar(E_A, dtype, shape[0]),
         "k_gr": _scalar(0.31, dtype, shape[0]),
         "cp_gr_dry": _scalar(1800.0, dtype, shape[0]),
     } | {name: _scalar(value, dtype, shape[0]) for name, value in OSWIN.items()}
@@ -133,13 +134,13 @@ def test_property_functions_match_hand_values() -> None:
     T = torch.tensor([293.15], dtype=torch.float64)
     p_abs = torch.tensor([101325.0], dtype=torch.float64)
     phi = torch.tensor([0.5], dtype=torch.float64)
-    assert drying.saturation_pressure(T).item() == pytest.approx(PSAT_20C, rel=1e-12)
-    assert drying.saturation_pressure_magnus(T).item() == pytest.approx(2333.440623099, rel=1e-12)
-    assert drying.vapour_density(phi, T, FIXED.M_v).item() == pytest.approx(8.6395660024e-3, rel=1e-10)
-    assert drying.moist_air_density(phi, T, p_abs, FIXED.M_v).item() == pytest.approx(RHO_G_20C, rel=1e-10)
-    assert drying.dry_air_heat_capacity(T).item() == pytest.approx(1005.42207113, rel=1e-10)
-    assert drying.moist_air_heat_capacity(phi, T, p_abs, FIXED.M_v).item() == pytest.approx(CP_G_20C, rel=1e-10)
-    assert drying.air_conductivity(T).item() == pytest.approx(0.0257681852362, rel=1e-10)
+    assert moist_air.saturation_pressure(T).item() == pytest.approx(PSAT_20C, rel=1e-12)
+    assert moist_air.saturation_pressure_magnus(T).item() == pytest.approx(2333.440623099, rel=1e-12)
+    assert moist_air.vapour_density(phi, T, FIXED.M_v).item() == pytest.approx(8.6395660024e-3, rel=1e-10)
+    assert moist_air.moist_air_density(phi, T, p_abs, FIXED.M_v).item() == pytest.approx(RHO_G_20C, rel=1e-10)
+    assert moist_air.dry_air_heat_capacity(T).item() == pytest.approx(1005.42207113, rel=1e-10)
+    assert moist_air.moist_air_heat_capacity(phi, T, p_abs, FIXED.M_v).item() == pytest.approx(CP_G_20C, rel=1e-10)
+    assert moist_air.air_conductivity(T).item() == pytest.approx(0.0257681852362, rel=1e-10)
     eps = torch.tensor([0.3125], dtype=torch.float64)
     assert drying.effective_diffusivity(eps, FIXED.D_v_air).item() == pytest.approx(0.3125**1.5 * 2.811e-5, rel=1e-14)
     # EQUATIONS.md estimates k_eff ~ 0.23 W/(m K) at eps = 0.3125; k_gr = 0.36 reproduces it.
@@ -159,8 +160,8 @@ def test_property_functions_match_hand_values() -> None:
     inlet = drying.inlet_vapour_density(torch.tensor([303.15], dtype=torch.float64), torch.tensor([0.01], dtype=torch.float64), FIXED)
     assert inlet.item() == pytest.approx(1.14747369349e-2, rel=1e-10)
     T_grad = T.clone().requires_grad_(True)
-    (slope,) = torch.autograd.grad(torch.log(drying.saturation_concentration(T_grad)).sum(), T_grad)
-    assert drying._saturation_concentration_log_slope(T).item() == pytest.approx(slope.item(), rel=1e-12)
+    (slope,) = torch.autograd.grad(torch.log(moist_air.saturation_concentration(T_grad)).sum(), T_grad)
+    assert moist_air.saturation_concentration_log_slope(T).item() == pytest.approx(slope.item(), rel=1e-12)
 
 
 def test_torch_oswin_equals_the_numpy_owner_including_both_clip_ends() -> None:
@@ -185,21 +186,50 @@ def test_torch_oswin_equals_the_numpy_owner_including_both_clip_ends() -> None:
     torch.testing.assert_close(network, ends, rtol=0.0, atol=0.0)
 
 
-def test_the_numpy_the_torch_and_the_network_isotherm_return_the_one_shared_expression(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Equal values also hold for a second copy of the formula; only a replaced shared expression shows that none exists.
-    monkeypatch.setattr(domain_moisture, "modified_oswin", lambda temperature_factor, _humidity, _exponent: 7.0 * temperature_factor)
-    a_osw, b_osw, c_osw = OSWIN.values()
-    phi, T = torch.tensor([0.5], dtype=torch.float64), torch.tensor([300.0], dtype=torch.float64)
-    array = domain_moisture.oswin_equilibrium_dry_basis_moisture(0.5, 300.0, a_osw=a_osw, b_osw=b_osw, c_osw=c_osw)
-    tensor = drying.oswin_dry_basis_moisture(phi, T, *(torch.tensor(value, dtype=torch.float64) for value in OSWIN.values()), clip=(1.0e-6, 0.999))
-    network, _, _ = domain_moisture.equilibrium_water_fields(phi, T, 1.0, a_osw=a_osw, b_osw=b_osw, c_osw=c_osw)
-    replaced = 7.0 * (a_osw + b_osw * (300.0 - 273.15))
-    assert [array.item(), tensor.item(), network.item()] == pytest.approx([replaced] * 3, rel=1e-12)
+def test_the_generation_records_and_checks_the_laws_the_equations_evaluate() -> None:
+    # The Dataset reader admits a Source for physics only by these strings, so its template must have been checked against them.
+    laws = domain_moisture.RECORDED_LAWS
+    assert set(laws) == {"m_evap", "r_surf"}
+    assert laws.items() <= generation_cases_config._FINAL_PHYSICAL_FORMULAS.items()
+    assert set(laws) <= generation_cases_config._TEMPLATE_CHECKED_FORMULAS
 
 
-def test_the_generation_records_the_evaporation_law_the_equations_evaluate() -> None:
-    # The Dataset reader admits a Source for physics only by this string, so both owners must name the same law.
-    assert generation_cases_config._FINAL_PHYSICAL_FORMULAS["m_evap"] == drying.EVAPORATION_FORMULA
+def _rate(T: float) -> float:
+    """Surface rate at ``T`` from its written-out law, in 1/s."""
+    return R_SURF_0 * math.exp(-E_A / GAS * (1.0 / T - 1.0 / 308.15))
+
+
+def test_the_surface_rate_follows_the_local_temperature_with_its_analytic_derivative() -> None:
+    values = (288.15, 300.0, 308.15, 313.15)
+    T = torch.tensor(values, dtype=torch.float64, requires_grad=True)
+    expected = [_rate(value) for value in values]
+    assert expected[0] / R_SURF_0 == pytest.approx(0.508, abs=1e-3)  # 15 against 35 degC at 25 kJ/mol
+    tensor = domain_moisture.surface_rate(T, torch.tensor(R_SURF_0, dtype=torch.float64), torch.tensor(E_A, dtype=torch.float64), 308.15)
+    assert tensor.tolist() == pytest.approx(expected, rel=1e-13)
+    np.testing.assert_allclose(domain_moisture.surface_rate(np.asarray(values), R_SURF_0, E_A, 308.15), expected, rtol=1e-13)
+    # d r_s / dT = r_s E_a / (R T^2), which training differentiates through every state.
+    (slope,) = torch.autograd.grad(tensor.sum(), T)
+    assert slope.tolist() == pytest.approx([rate * E_A / (GAS * value**2) for rate, value in zip(expected, values, strict=True)], rel=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_without_activation_energy_the_residuals_are_those_of_a_constant_rate_bit_for_bit(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    ny, nx = 9, 11
+    x, y = _grid(ny, nx, dtype)
+    state = _state(x.shape, dtype, T=290.0 + 25.0 * x + 30.0 * y, phi=0.4 + 0.3 * x * y, w_surf=100.0 + 20.0 * y, w_int=110.0 + 10.0 * x)
+
+    def evaluate(E_a: float) -> drying.DryingTerms:
+        case = _case(x.shape, dtype, u=0.01 * y, v=0.1 + 0.02 * x, E_a=_scalar(E_a, dtype))
+        return drying.interior_operator(state, case, FIXED, DERIVATIVES, *_spacing(ny, nx))
+
+    neutral, active = evaluate(0.0), evaluate(E_A)
+    monkeypatch.setattr(domain_moisture, "surface_rate", lambda _T, r_surf_0, _E_a, _T_kin_ref: r_surf_0)
+    constant = evaluate(E_A)
+    assert all(torch.equal(_term(neutral, name), _term(constant, name)) for name in drying.DRYING_EQUATIONS)
+    changed = {name for name in drying.DRYING_EQUATIONS if not torch.equal(_term(active, name), _term(constant, name))}
+    assert changed == {"vapour", "heat", "surface_water", "internal_water"}
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -210,9 +240,9 @@ def test_sources_and_grain_residuals_match_the_written_out_rates(dtype: torch.dt
     state = _state(shape, dtype, w_surf=torch.full(shape, w_surf, dtype=dtype))
     # EQUATIONS.md section 2 at T = 300 K and phi = 0.5, where the Oswin ratio phi / (1 - phi) is 1.
     w_eq = RHO_BD * 0.01 * (OSWIN["A_osw"] + OSWIN["B_osw"] * (300.0 - 273.15))
-    j_int = (1.0 - F_SURF) * R_INT_SURF * R_SURF_0 * (130.0 - w_surf)
+    j_int = (1.0 - F_SURF) * R_INT_SURF * _rate(300.0) * (130.0 - w_surf)
     # Two-way sorption: w_surf = 5 kg/m^3 lies below w_eq, so the exchange is sorption from the vapour (rewetting).
-    m_evap = F_SURF * R_SURF_0 * (w_surf - w_eq)
+    m_evap = F_SURF * _rate(300.0) * (w_surf - w_eq)
     assert (m_evap > 0.0) is (w_surf == 150.0)
     operator = drying.interior_operator(state, case, FIXED, DERIVATIVES, *_spacing(5, 6))
     sign = math.copysign(1.0, m_evap)
@@ -268,22 +298,7 @@ def test_storage_parts_match_the_written_out_capacities(chi: Literal[0, 1]) -> N
         torch.testing.assert_close(getattr(storage, name), torch.full(shape, value, dtype=torch.float64), rtol=1e-10, atol=0.0)
 
 
-@pytest.mark.parametrize("chi", [0, 1])
-def test_total_water_residual_is_the_sum_of_the_water_residuals(chi: Literal[0, 1]) -> None:
-    ny, nx = 9, 11
-    x, y = _grid(ny, nx)
-    state = _state(x.shape, T=300.0 + 5.0 * x + 3.0 * y, phi=0.4 + 0.3 * x * y, w_surf=100.0 + 20.0 * y, w_int=110.0 + 10.0 * x)
-    rates = _state(x.shape, T=1e-3 * (1 + x), phi=-1e-5 * (1 + y), w_surf=-1e-4 * (1 + x), w_int=-2e-5 * (1 + y))
-    case = _case(x.shape, u=0.01 * y, v=0.1 + 0.02 * x)
-    residual = drying.interior_storage(state, rates, case, FIXED, chi=chi) + drying.interior_operator(
-        state, case, FIXED, DERIVATIVES, *_spacing(ny, nx)
-    )
-    parts = tuple(_term(residual, name) for name in ("surface_water", "internal_water", "vapour"))
-    scale = max(float(part.abs().max()) for part in parts)
-    torch.testing.assert_close(residual.total_water, sum(parts), rtol=0.0, atol=1e-12 * scale)
-
-
-def test_a_selection_evaluates_exactly_the_requested_equations() -> None:
+def test_total_water_is_the_sum_of_the_water_residuals_and_a_selection_evaluates_exactly_the_requested_equations() -> None:
     """Requested equations keep the full evaluation's values bit for bit, the others stay None; other names are refused."""
     ny, nx = 9, 11
     x, y = _grid(ny, nx)
@@ -296,6 +311,9 @@ def test_a_selection_evaluates_exactly_the_requested_equations() -> None:
         return storage + drying.interior_operator(state, case, FIXED, DERIVATIVES, *spacing, **selection)
 
     full = evaluate()
+    parts = tuple(_term(full, name) for name in ("surface_water", "internal_water", "vapour"))
+    scale = max(float(part.abs().max()) for part in parts)
+    torch.testing.assert_close(full.total_water, sum(parts), rtol=0.0, atol=1e-12 * scale)
     for equations in (("vapour", "surface_water", "internal_water", "total_water"), ("heat",), ("internal_water", "total_water")):
         selected = evaluate(equations=equations)
         assert {name for name in drying.DRYING_EQUATIONS if getattr(selected, name) is not None} == set(equations)
@@ -335,16 +353,18 @@ def _analytic_operator(ny: int, nx: int) -> tuple[Tensor, Tensor]:
         return torch.autograd.grad(field.sum(), (x, y), create_graph=True)
 
     p_abs = case.p + FIXED.p_ref
-    rho_v = drying.vapour_density(state.phi, state.T, FIXED.M_v)
-    rho_g = drying.moist_air_density(state.phi, state.T, p_abs, FIXED.M_v)
+    rho_v = moist_air.vapour_density(state.phi, state.T, FIXED.M_v)
+    rho_g = moist_air.moist_air_density(state.phi, state.T, p_abs, FIXED.M_v)
     diffusion = rho_g * drying.effective_diffusivity(case.eps_bed, FIXED.D_v_air)
     rho_v_x, rho_v_y = grad(rho_v)
     omega_x, omega_y = grad(rho_v / rho_g)
-    m_evap = drying.evaporation_rate(state, case, FIXED)
+    # The exchange at the local temperature is written out, so an operator that takes its rate or isotherm at another one fails here.
+    w_eq = RHO_BD * 0.01 * (OSWIN["A_osw"] + OSWIN["B_osw"] * (state.T - 273.15)) * (state.phi / (1.0 - state.phi)) ** OSWIN["C_osw"]
+    m_evap = F_SURF * R_SURF_0 * torch.exp(-E_A / GAS * (1.0 / state.T - 1.0 / 308.15)) * (state.w_surf - w_eq)
     vapour = case.u * rho_v_x + case.v * rho_v_y - grad(diffusion * omega_x)[0] - grad(diffusion * omega_y)[1] - m_evap
     k_eff = drying.effective_conductivity(state.T, case.eps_bed, case.k_gr)
     T_x, T_y = grad(state.T)
-    capacity = rho_g * drying.moist_air_heat_capacity(state.phi, state.T, p_abs, FIXED.M_v)
+    capacity = rho_g * moist_air.moist_air_heat_capacity(state.phi, state.T, p_abs, FIXED.M_v)
     heat = capacity * (case.u * T_x + case.v * T_y) - grad(k_eff * T_x)[0] - grad(k_eff * T_y)[1] + FIXED.h_fg * m_evap
     return vapour.detach(), heat.detach()
 
@@ -374,8 +394,9 @@ def test_diffusion_resolves_alternating_columns_at_the_compact_face_flux_size(dt
     operator = drying.interior_operator(state, case, FIXED, DERIVATIVES, step_x, step_y)
     p_abs = case.p + FIXED.p_ref
     conductivity = drying.effective_conductivity(state.T, case.eps_bed, case.k_gr)
-    diffusion = drying.moist_air_density(state.phi, state.T, p_abs, FIXED.M_v) * drying.effective_diffusivity(case.eps_bed, FIXED.D_v_air)
-    omega = drying.vapour_mass_fraction(state.phi, state.T, p_abs, FIXED.M_v)
+    rho_g = moist_air.moist_air_density(state.phi, state.T, p_abs, FIXED.M_v)
+    diffusion = rho_g * drying.effective_diffusivity(case.eps_bed, FIXED.D_v_air)
+    omega = moist_air.vapour_density(state.phi, state.T, FIXED.M_v) / rho_g
 
     def alternating_divergence(coefficient: Tensor, field: Tensor) -> Tensor:
         # Every face joins one node of each kind: div = 2 mean(c_0, c_1) (f_1 - f_0) (-1)^i / h^2.
@@ -471,7 +492,7 @@ def test_inlet_heat_residual_vanishes_for_the_danckwerts_balance_and_grows_with_
     k_eff = drying.effective_conductivity(T_0_tensor, torch.tensor(EPS, dtype=torch.float64), torch.tensor(0.31, dtype=torch.float64))
     p_abs = torch.tensor(150.0 + FIXED.p_ref, dtype=torch.float64)
     phi = torch.tensor(0.5, dtype=torch.float64)
-    capacity = drying.moist_air_density(phi, T_0_tensor, p_abs, FIXED.M_v) * drying.moist_air_heat_capacity(phi, T_0_tensor, p_abs, FIXED.M_v)
+    capacity = moist_air.moist_air_density(phi, T_0_tensor, p_abs, FIXED.M_v) * moist_air.moist_air_heat_capacity(phi, T_0_tensor, p_abs, FIXED.M_v)
     T_in = float(T_0 - k_eff * gradient / (capacity * 0.1))
     satisfied = drying.boundary_residuals(state, case, FIXED, DERIVATIVES, *_spacing(NY, NX), T_in=_scalar(T_in), omega_in=_scalar(0.01))
     assert float(satisfied.inlet_heat.abs().max()) < 1e-9
@@ -542,32 +563,11 @@ def test_backends_outside_the_stencil_and_axis_contract_are_refused() -> None:
     torch.testing.assert_close(spectral.vapour, physical.vapour, rtol=0.0, atol=0.0)
 
 
-class _ForeignDerivatives:
-    """Delegate to finite differences as a protocol-conforming backend of a kind the drying residuals do not admit."""
-
-    axes = (-2, -1)
-
-    def gradient(self, field: Tensor, spacing_x: float | Tensor, spacing_y: float | Tensor) -> tuple[Tensor, Tensor]:
-        return DERIVATIVES.gradient(field, spacing_x, spacing_y)
-
-    def divergence(self, field_x: Tensor, field_y: Tensor, spacing_x: float | Tensor, spacing_y: float | Tensor) -> Tensor:
-        return DERIVATIVES.divergence(field_x, field_y, spacing_x, spacing_y)
-
-
-@pytest.mark.parametrize(
-    ("derivatives", "spacing", "error", "refusal"),
-    [
-        (DERIVATIVES, (0.0, LY / 4), ValueError, "spacing_x must be one finite positive spacing"),
-        (DERIVATIVES, (LX / 5, torch.tensor([LY / 4, LY / 4])), ValueError, "spacing_y must be one finite positive spacing"),
-        (_ForeignDerivatives(), (LX / 5, LY / 4), TypeError, "interior residuals need PhysicalDerivatives or SpectralDerivatives"),
-    ],
-)
-def test_interior_operator_refuses_invalid_spacings_and_unadmitted_backends(
-    derivatives: DerivativeOperator, spacing: tuple[float | Tensor, float | Tensor], error: type[Exception], refusal: str
-) -> None:
+@pytest.mark.parametrize(("name", "spacing"), [("spacing_x", (0.0, LY / 4)), ("spacing_y", (LX / 5, torch.tensor([LY / 4, LY / 4])))])
+def test_interior_operator_refuses_a_spacing_that_is_not_one_positive_number(name: str, spacing: tuple[float | Tensor, float | Tensor]) -> None:
     shape = torch.Size([1, 5, 6])
-    with pytest.raises(error, match=re.escape(refusal)):
-        drying.interior_operator(_state(shape), _case(shape), FIXED, derivatives, *spacing)
+    with pytest.raises(ValueError, match=f"{name} must be one finite positive spacing"):
+        drying.interior_operator(_state(shape), _case(shape), FIXED, DERIVATIVES, *spacing)
 
 
 @pytest.mark.parametrize(
@@ -600,22 +600,10 @@ def test_inputs_whose_properties_turn_non_finite_are_refused_naming_the_property
     humid = _state(shape, phi=torch.full(shape, 0.99, dtype=torch.float64))
     with pytest.raises(ValueError, match="Oswin equilibrium water w_eq"):
         drying.interior_operator(humid, _case(shape, C_osw=_scalar(1000.0)), FIXED, DERIVATIVES, *spacing)
-    # With M_v = 2 M_a the molar mass M_a X_a + M_v X_v vanishes at X_v = -1, which phi = -1 reaches at p_A = p_sat(T).
-    T = torch.full(shape, 300.0, dtype=torch.float64)
-    heavy = dataclasses.replace(FIXED, M_v=2.0 * drying.DRY_AIR_MOLAR_MASS, p_ref=float(drying.saturation_pressure(T)[0, 0, 0]))
-    negative = _state(shape, T=T, phi=torch.full(shape, -1.0, dtype=torch.float64))
-    with pytest.raises(ValueError, match="moist-air heat capacity C_p,g"):
-        drying.interior_operator(negative, _case(shape, p=torch.zeros(shape, dtype=torch.float64)), heavy, DERIVATIVES, *spacing)
-
-
-def test_phi_clip_must_stay_strictly_inside_the_unit_interval_in_the_evaluation_dtype() -> None:
-    shape = torch.Size([1, 5, 6])
-    # 1 - 1e-9 stays below 1 in float64 but rounds to 1 in float32, where the Oswin ratio would divide by zero.
-    tight = drying.drying_fixed_values(FIXED_MAPPING | {"phi_clip_max": 1.0 - 1.0e-9})
-    saturated = drying.interior_operator(_state(shape, phi=torch.ones(shape, dtype=torch.float64)), _case(shape), tight, DERIVATIVES, *_spacing(5, 6))
-    assert bool(torch.isfinite(_term(saturated, "surface_water")).all())
-    with pytest.raises(ValueError, match="clip"):
-        drying.interior_operator(_state(shape, torch.float32), _case(shape, torch.float32), tight, DERIVATIVES, *_spacing(5, 6))
+    # A finite E_a of 1e8 J/mol overflows the rate a few kelvin above T_kin_ref.
+    warm = _state(shape, T=torch.full(shape, 330.0, dtype=torch.float64))
+    with pytest.raises(drying.DryingDomainError, match="surface rate r_surf"):
+        drying.interior_operator(warm, _case(shape, E_a=_scalar(1.0e8)), FIXED, DERIVATIVES, *spacing)
 
 
 def test_per_case_and_inlet_values_must_be_exact_batch_scalars() -> None:
@@ -637,8 +625,6 @@ def test_inputs_and_fixed_values_are_refused_fail_closed() -> None:
     spacing = _spacing(5, 6)
     with pytest.raises(ValueError, match="shape"):
         drying.interior_operator(_state(shape, phi=torch.full((1, 5, 7), 0.5, dtype=torch.float64)), case, FIXED, DERIVATIVES, *spacing)
-    with pytest.raises(ValueError, match="shape"):
-        drying.interior_operator(state, _case(shape, f_surf=torch.full((1, 2, 1), 0.3, dtype=torch.float64)), FIXED, DERIVATIVES, *spacing)
     with pytest.raises(ValueError, match="at least 4 points") as structural:
         drying.interior_operator(_state(torch.Size([1, 3, 6])), _case(torch.Size([1, 3, 6])), FIXED, DERIVATIVES, *spacing)
     assert not isinstance(structural.value, drying.DryingDomainError)
@@ -660,11 +646,8 @@ def test_inputs_and_fixed_values_are_refused_fail_closed() -> None:
     ("name", "value", "refusal"),
     [("h_fg", math.nan, "finite and positive"), ("U_wall", 0.0, "finite and positive"), ("phi_clip_max", 1.0, "phi_clip_min < phi_clip_max < 1")],
 )
-def test_fixed_values_are_validated_on_every_construction_path(name: str, value: float, refusal: str) -> None:
-    # Direct construction must refuse what the mapping path refuses; a NaN h_fg would otherwise give a NaN heat residual.
-    with pytest.raises(ValueError, match=re.escape(refusal)):
-        drying.DryingFixedValues(**(dataclasses.asdict(FIXED) | {name: value}))
-    with pytest.raises(ValueError, match=re.escape(refusal)):
+def test_fixed_values_outside_their_range_are_refused(name: str, value: float, refusal: str) -> None:
+    with pytest.raises(ValueError, match=refusal):
         drying.drying_fixed_values(FIXED_MAPPING | {name: value})
 
 

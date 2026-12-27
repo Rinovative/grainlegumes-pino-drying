@@ -90,7 +90,8 @@ def pressure_boundary_masks(
         Finite floating physical y-coordinate field, normally shaped
         ``[batch, y, x]`` and measured in the same length unit as ``spacing_y``.
     spacing_y : float or torch.Tensor
-        Finite positive scalar grid spacing along y.
+        Positive grid spacing along y, one scalar or one value per sample that broadcasts against the
+        coordinates. It is not checked here; a positive spacing gives every sample inlet and outlet cells.
     spatial_axes : tuple[int, int], optional
         Axes spanning the structured spatial domain.
 
@@ -104,8 +105,7 @@ def pressure_boundary_masks(
     TypeError
         If ``y_coordinate`` is not floating point.
     ValueError
-        If spatial axes are invalid, spacing is not one finite positive scalar,
-        or either extremal boundary mask is empty.
+        If spatial axes are invalid.
 
     """
     if not y_coordinate.is_floating_point():
@@ -113,17 +113,12 @@ def pressure_boundary_masks(
         raise TypeError(msg)
     axes = normalize_spatial_axes(y_coordinate.ndim, spatial_axes)
     dy = torch.as_tensor(spacing_y, dtype=y_coordinate.dtype, device=y_coordinate.device)
-    if dy.numel() != 1 or not bool(torch.isfinite(dy).item()) or not bool((dy > 0).item()):
-        msg = "spacing_y must be a finite positive scalar."
-        raise ValueError(msg)
     minimum = y_coordinate.amin(dim=axes, keepdim=True)
     maximum = y_coordinate.amax(dim=axes, keepdim=True)
-    inlet = (y_coordinate - minimum).abs() <= 0.5 * dy
-    outlet = (y_coordinate - maximum).abs() <= 0.5 * dy
-    if not bool(inlet.any().item()) or not bool(outlet.any().item()):
-        msg = "Pressure boundary masks must contain at least one inlet and outlet cell."
-        raise ValueError(msg)
-    return PressureBoundaryMasks(inlet=inlet, outlet=outlet)
+    return PressureBoundaryMasks(
+        inlet=(y_coordinate - minimum).abs() <= 0.5 * dy,
+        outlet=(y_coordinate - maximum).abs() <= 0.5 * dy,
+    )
 
 
 def pressure_boundary_residuals(
@@ -161,8 +156,7 @@ def pressure_boundary_residuals(
     TypeError
         If the coordinate field is not floating point.
     ValueError
-        If field shapes, axes, spacing, masks, or per-sample boundary membership
-        violate the structured-grid boundary contract.
+        If field shapes differ or spatial axes are invalid.
 
     """
     if pressure.shape != prescribed_pressure.shape or pressure.shape != y_coordinate.shape:
@@ -178,13 +172,8 @@ def pressure_boundary_residuals(
     )
     axes = normalize_spatial_axes(pressure.ndim, spatial_axes)
     inlet_difference = pressure - prescribed_pressure
-    inlet_count = masks.inlet.sum(dim=axes)
-    outlet_count = masks.outlet.sum(dim=axes)
-    if bool((inlet_count == 0).any().item()) or bool((outlet_count == 0).any().item()):
-        msg = "Every sample must contain at least one inlet and outlet cell."
-        raise ValueError(msg)
-    inlet_sample_mse = (inlet_difference.square() * masks.inlet).sum(dim=axes) / inlet_count
-    outlet_sample_mean = (pressure * masks.outlet).sum(dim=axes) / outlet_count
+    inlet_sample_mse = (inlet_difference.square() * masks.inlet).sum(dim=axes) / masks.inlet.sum(dim=axes)
+    outlet_sample_mean = (pressure * masks.outlet).sum(dim=axes) / masks.outlet.sum(dim=axes)
     return PressureBoundaryResiduals(
         inlet_sample_mse=inlet_sample_mse,
         outlet_sample_mean=outlet_sample_mean,

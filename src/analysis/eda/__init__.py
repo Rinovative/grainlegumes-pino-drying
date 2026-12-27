@@ -5,6 +5,7 @@ Provides:
 - capabilities: authoritative field and view capability resolution
 - controls: shared dataset, scope, case, channel, and scale widget bindings
 - dataframe: generated-batch materialization for analysis
+- gate: numbers of a published Dataset beside the limits of the gate before the production set
 - panel: adaptive exploratory-analysis notebook panel
 - plots: scientific generated-data visualizations
 - selection: lazy profile-native views and shared selection state
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from . import eda_capabilities as capabilities
     from . import eda_controls as controls
     from . import eda_dataframe as dataframe
+    from . import eda_gate as gate
     from . import eda_panel as panel
     from . import eda_selection as selection
     from . import eda_sources as sources
@@ -37,6 +39,7 @@ _MODULES = {
     "capabilities": "eda_capabilities",
     "controls": "eda_controls",
     "dataframe": "eda_dataframe",
+    "gate": "eda_gate",
     "panel": "eda_panel",
     "plots": "plots",
     "selection": "eda_selection",
@@ -50,6 +53,7 @@ __all__ = [
     "capabilities",
     "controls",
     "dataframe",
+    "gate",
     "panel",
     "plots",
     "selection",

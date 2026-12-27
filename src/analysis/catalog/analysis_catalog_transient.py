@@ -78,15 +78,15 @@ def scaling_state(*, membership_digest: str = "a" * 64) -> dict[str, object]:
     tensorizer = transient_contracts.TransientTensorizerSpec.from_mapping(
         {"model_inputs": _MODEL_INPUTS, "temporal_conditioning": {"kind": "none"}}
     ).as_dict()
+    preprocessing = normalization.preprocessing_spec(task.id, spatial_view=view, tensorizer=tensorizer)
     groups = {}
-    for name, names in normalization.expected_groups(task.id, tensorizer).items():
+    for name, names in normalization.expected_groups(task.id, preprocessing).items():
         std = 2.0 if name in {"state", "physical_state"} else 1.0
         groups[name] = normalization.ChannelStatistics(names=names, mean=torch.zeros(len(names)), std=torch.full((len(names),), std))
     return normalization.TrainScaling(
         task=task.id,
         task_contract_digest=task.contract_digest,
-        data_contract_digest=task.data_contract_digest,
-        preprocessing=normalization.preprocessing_spec(task.id, spatial_view=view, tensorizer=tensorizer),
+        preprocessing=preprocessing,
         dataset_identity={"synthetic": "session"},
         train_membership_digest=membership_digest,
         train_case_count=1,
@@ -119,6 +119,7 @@ def sequence_record(
     prediction = reference.copy()
     prediction[1:] = offset
     full_reference = mode == "autonomous_full" and horizon == "full"
+    course = {"time_hours": [0.0, float(length - 1)], "outside_bounds_time": None, "invalid_state_count": 0, "expected_state_count": length - 1}
     target = {
         # A wet-fraction limit that keeps the persisted gaps below physical fractions: 0.4 predicted, 0.7 reference.
         "limit": 0.5,
@@ -130,6 +131,8 @@ def sequence_record(
         "predicted_time_to_target": 1.0,
         "predicted_final_gap": -0.1,
         "predicted_final_time": float(length - 1),
+        "predicted_course": course if full_reference else None,
+        "wet_tail_error_points": 0.5 if full_reference else None,
         "reference_evidence_scope": ("canonical_completed_case" if full_reference else "unavailable_partial_interval"),
         "reference_available": full_reference,
         "reference_unavailable_reason": (None if full_reference else "canonical_completed_case_target_unavailable_for_partial_interval"),
@@ -147,7 +150,7 @@ def sequence_record(
         reference_states=reference,
         predicted_states=prediction,
         static_conditioning=static_conditioning(),
-        scalar_conditioning=np.asarray([0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        scalar_conditioning=np.asarray([0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
         identity={
             "material_family": material_family,
             "model_inputs": dict(_MODEL_INPUTS),
@@ -218,7 +221,7 @@ def production_frame(
             "name": dataset_name,
             "role": dataset_role,
             "source_dataset_ids": [dataset_name],
-            "source_identities": [{"dataset_id": dataset_name}],
+            "source_identities": [{"dataset_id": dataset_name, "dataset_digest": "f" * 64}],
             "case_ids_by_source": [[record.case_id for record in records]],
             "membership_digests": ["e" * 64],
             "evaluation_assignments": [],
@@ -236,7 +239,7 @@ def production_frame(
             },
         },
         "timing": {
-            "report": json.loads(json.dumps(asdict(report))),
+            "report": json.loads(json.dumps({"cases": [asdict(case) for case in report.cases]})),
             "component_availability": {
                 "case": {"dataset_materialization_seconds": 0.005},
             },
@@ -359,8 +362,6 @@ def _eda_case(position: int, shift: float) -> dict[str, object]:
         "scalar_conditioning": {},
         "time": {
             "regular_state_hours": hours,
-            "valid_state_mask": np.ones(len(hours), dtype=bool),
-            "trajectory_length": len(hours),
             "stored_interval_hours": _EDA_INTERVAL_HOURS,
             "configured_horizon_hours": 48.0,
             "classification_tolerance_hours": 1.0e-9,

@@ -3,6 +3,7 @@
 Responsibilities:
   - Check modified-Oswin forward/inverse round trips and explicit clipping
   - Check the equilibrium-water slopes of the network inputs against automatic differentiation and outside the clip
+  - Check that the isotherm record of the kidney bean returns the intact-bean values measured by its source
   - Check that granular water rejects unphysical states except for model-output evaluation
 
 Design principles:
@@ -17,8 +18,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
+import yaml
 
-from src import domain
+from src import common, domain
 
 
 def test_modified_oswin_forward_inverse_round_trip() -> None:
@@ -41,6 +43,21 @@ def test_modified_oswin_forward_inverse_round_trip() -> None:
     )
 
     np.testing.assert_allclose(reconstructed, relative_humidity, rtol=2.0e-15, atol=2.0e-15)
+
+
+def test_the_kidney_bean_isotherm_returns_the_measured_equilibrium_of_intact_beans() -> None:
+    """The record meets Campos et al. (2016, Table 1, control) at 20 degC and 0.5 and 0.7; their damaged-bean fit misses both."""
+    path = common.paths.get_project_root() / "configs/01_generation/physical_model/materials/kidney_bean.yaml"
+    record = yaml.safe_load(path.read_text(encoding="utf-8"))["oswin"]["components"]
+    equilibrium = domain.moisture.oswin_equilibrium_dry_basis_moisture(
+        np.asarray([0.5, 0.7]),
+        293.15,
+        a_osw=record["A_osw_ref"],
+        b_osw=record["B_osw_ref"],
+        c_osw=record["C_osw"],
+    )
+
+    np.testing.assert_allclose(equilibrium, [0.1320, 0.1926], rtol=0.0, atol=0.003)
 
 
 def test_modified_oswin_clipping_is_explicit() -> None:

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, get_args
@@ -51,10 +50,6 @@ OptimizationDirection = Literal["minimize", "maximize"]
 _SUPPORTED_TENSOR_LAYOUT = ("batch", "channel", "y", "x")
 _SUPPORTED_OPERATOR_AXES = (2, 3)
 _SUPPORTED_NORMALIZATION_AXES = (0, 2, 3)
-_FIELD_ROLES = frozenset(get_args(FieldRole))
-_METRIC_SPACES = frozenset(get_args(MetricSpace))
-_METRIC_REDUCTIONS = frozenset(get_args(MetricReduction))
-_OPTIMIZATION_DIRECTIONS = frozenset(get_args(OptimizationDirection))
 
 
 def _canonical_sha256(payload: dict[str, object]) -> str:
@@ -80,30 +75,12 @@ class FieldSpec:
         Stored/model representation distinct from the physical unit; one that ends in
         ``_before_train_normalization`` names a transform of ``TRAIN_TRANSFORMS``.
 
-    Raises
-    ------
-    ValueError
-        If names, units, or representations are empty, or the role or a named transform is unsupported.
-
     """
 
     name: str
     role: FieldRole
     unit: str
     representation: str
-
-    def __post_init__(self) -> None:
-        """Reject empty names/units/representations and unsupported runtime roles."""
-        for label, value in (("name", self.name), ("unit", self.unit), ("representation", self.representation)):
-            if not isinstance(value, str) or not value:
-                msg = f"Field {label} must be a non-empty string."
-                raise ValueError(msg)
-        if self.role not in _FIELD_ROLES:
-            msg = f"Field {self.name!r} has unsupported role {self.role!r}."
-            raise ValueError(msg)
-        if self.representation.endswith(_TRANSFORM_SUFFIX) and self.representation not in TRAIN_TRANSFORMS:
-            msg = f"Field {self.name!r} names an unsupported transform {self.representation!r}; supported are {sorted(TRAIN_TRANSFORMS)}."
-            raise ValueError(msg)
 
     def as_dict(self) -> dict[str, str]:
         """
@@ -133,29 +110,14 @@ class PreprocessingSpec:
     normalization : str
         The one scaling of inputs and states, shared by every task:
         ``TRAIN_SCALING_KIND``.
-    fit_split : str
+    fit_split : Literal["train"]
         Dataset split used to fit preprocessing statistics. Only ``"train"`` is
         supported so evaluation membership cannot influence fitted state.
 
-    Raises
-    ------
-    ValueError
-        If ``normalization`` is not ``TRAIN_SCALING_KIND`` or ``fit_split`` is
-        not exactly ``"train"``.
-
     """
 
-    normalization: str
-    fit_split: str
-
-    def __post_init__(self) -> None:
-        """Require the shared Train-only scaling."""
-        if self.normalization != TRAIN_SCALING_KIND:
-            msg = f"Task normalization must be the shared {TRAIN_SCALING_KIND!r}, got {self.normalization!r}."
-            raise ValueError(msg)
-        if self.fit_split != "train":
-            msg = f"Normalizer fit_split must be 'train', got {self.fit_split!r}."
-            raise ValueError(msg)
+    normalization: Literal["case_equal_train_channel_scaling"]
+    fit_split: Literal["train"]
 
     def as_dict(self) -> dict[str, str]:
         """
@@ -185,33 +147,11 @@ class OutputGroupSpec:
         Whether the fields are the components of one vector, whose error is one
         Euclidean quantity; otherwise every field is a separate compartment.
 
-    Raises
-    ------
-    ValueError
-        If the identifier is empty or fields are empty or duplicated.
-
     """
 
     id: str
     fields: tuple[str, ...]
     vector: bool = False
-
-    def __post_init__(self) -> None:
-        """Reject empty identifiers and ambiguous field membership."""
-        if not isinstance(self.id, str) or not self.id:
-            msg = "Output group id must be a non-empty string."
-            raise ValueError(msg)
-        if (
-            not isinstance(self.fields, tuple)
-            or not self.fields
-            or any(not isinstance(field, str) or not field for field in self.fields)
-            or len(set(self.fields)) != len(self.fields)
-        ):
-            msg = f"Output group {self.id!r} fields must be a unique non-empty tuple of strings."
-            raise ValueError(msg)
-        if not isinstance(self.vector, bool):
-            msg = f"Output group {self.id!r} vector must be a boolean."
-            raise TypeError(msg)
 
     def as_dict(self) -> dict[str, object]:
         """
@@ -308,12 +248,6 @@ class MetricSpec:
     direction : OptimizationDirection
         Objective optimization direction.
 
-    Raises
-    ------
-    ValueError
-        If identifiers or fields are empty/duplicated, or a runtime literal is
-        outside the supported metric space, reduction, or direction sets.
-
     """
 
     id: str
@@ -322,27 +256,6 @@ class MetricSpec:
     fields: tuple[str, ...]
     reduction: MetricReduction
     direction: OptimizationDirection
-
-    def __post_init__(self) -> None:
-        """Reject invalid runtime literals and ambiguous metric declarations."""
-        if not isinstance(self.id, str) or not self.id or not isinstance(self.kind, str) or not self.kind:
-            msg = "Metric id and kind must be non-empty strings."
-            raise ValueError(msg)
-        if self.space not in _METRIC_SPACES:
-            msg = f"Metric {self.id!r} has unsupported space {self.space!r}."
-            raise ValueError(msg)
-        if not isinstance(self.fields, tuple) or not self.fields or any(not isinstance(field, str) or not field for field in self.fields):
-            msg = f"Metric {self.id!r} fields must be a non-empty tuple of strings."
-            raise ValueError(msg)
-        if len(set(self.fields)) != len(self.fields):
-            msg = f"Metric {self.id!r} contains duplicate fields."
-            raise ValueError(msg)
-        if self.reduction not in _METRIC_REDUCTIONS:
-            msg = f"Metric {self.id!r} has unsupported reduction {self.reduction!r}."
-            raise ValueError(msg)
-        if self.direction not in _OPTIMIZATION_DIRECTIONS:
-            msg = f"Metric {self.id!r} has unsupported direction {self.direction!r}."
-            raise ValueError(msg)
 
     def as_dict(self, *, all_fields: tuple[str, ...]) -> dict[str, object]:
         """
@@ -417,24 +330,10 @@ class ReferenceFloorSpec:
         falls below it has no relative value for that field: it is counted as unavailable,
         never set to zero or stabilized.
 
-    Raises
-    ------
-    ValueError
-        If the field is empty or the floor is not positive and finite.
-
     """
 
     field: str
     rms: float
-
-    def __post_init__(self) -> None:
-        """Reject empty fields and non-positive or non-finite floors."""
-        if not isinstance(self.field, str) or not self.field:
-            msg = "Reference floor field must be a non-empty string."
-            raise ValueError(msg)
-        if isinstance(self.rms, bool) or not isinstance(self.rms, float) or not math.isfinite(self.rms) or self.rms <= 0.0:
-            msg = f"Reference floor of {self.field!r} must be a positive finite float."
-            raise ValueError(msg)
 
     def as_dict(self) -> dict[str, object]:
         """Return the JSON-serializable floor declaration."""
@@ -457,24 +356,12 @@ class PhysicsSpec:
     boundary : str
         Task-owned boundary-formulation identifier.
 
-    Raises
-    ------
-    ValueError
-        If any selector is empty.
-
     """
 
     kind: str
     equation_set: str
     continuity: str
     boundary: str
-
-    def __post_init__(self) -> None:
-        """Require explicit semantic physics selectors."""
-        values = (self.kind, self.equation_set, self.continuity, self.boundary)
-        if any(not isinstance(value, str) or not value for value in values):
-            msg = "Physics kind, equation_set, continuity, and boundary must be non-empty strings."
-            raise ValueError(msg)
 
     def as_dict(self) -> dict[str, object]:
         """
@@ -542,12 +429,9 @@ class TaskSpec:
 
     Raises
     ------
-    TypeError
-        If nested dataset, preprocessing, or physics declarations have the
-        wrong runtime type.
     ValueError
-        If identifiers, fields, axes, losses, or metrics violate the current
-        immutable task schema, including duplicate or unknown metric fields.
+        If the axes are not the current 2D layout, names repeat, a metric names an unknown field, or the
+        reference floors or output groups do not hold every metric field once in order.
 
     Notes
     -----
@@ -576,123 +460,31 @@ class TaskSpec:
     training_airflow_source: str | None = None
 
     def __post_init__(self) -> None:
-        """Reject structurally ambiguous task declarations."""
-        self._validate_identity_and_axes()
-        self._validate_field_and_nested_contracts()
-        self._validate_metrics_and_losses()
-        self._validate_temporal_contract()
-        self._validate_output_groups_and_metric_references()
-
-    def _validate_identity_and_axes(self) -> None:
-        """Validate the task identifier and fixed 2D axes."""
-        if not isinstance(self.id, str) or not self.id:
-            msg = "Task id must be a non-empty string."
+        """Refuse a declaration off the 2D layout, with repeated names, or whose metrics, floors or groups do not fit its metric fields."""
+        axes = (self.tensor_layout, self.operator_axes, self.normalization_axes)
+        if axes != (_SUPPORTED_TENSOR_LAYOUT, _SUPPORTED_OPERATOR_AXES, _SUPPORTED_NORMALIZATION_AXES):
+            msg = f"Task {self.id!r} must use the current 2D layout with its operator and normalization axes, got {axes!r}."
             raise ValueError(msg)
-        if self.tensor_layout != _SUPPORTED_TENSOR_LAYOUT:
-            msg = f"Task {self.id!r} tensor_layout must be the current 2D layout {_SUPPORTED_TENSOR_LAYOUT!r}."
-            raise ValueError(msg)
-        if self.operator_axes != _SUPPORTED_OPERATOR_AXES or self.normalization_axes != _SUPPORTED_NORMALIZATION_AXES:
-            msg = (
-                f"Task {self.id!r} axes must match current 2D operator/normalizer support: "
-                f"operator={_SUPPORTED_OPERATOR_AXES!r}, normalization={_SUPPORTED_NORMALIZATION_AXES!r}."
-            )
-            raise ValueError(msg)
-
-    def _validate_field_and_nested_contracts(self) -> None:
-        """Validate field tuples and required nested declarations."""
-        valid_fields = (
-            isinstance(self.inputs, tuple)
-            and self.inputs
-            and all(isinstance(field, FieldSpec) for field in self.inputs)
-            and isinstance(self.outputs, tuple)
-            and self.outputs
-            and all(isinstance(field, FieldSpec) for field in self.outputs)
-        )
-        if not valid_fields:
-            msg = f"Task {self.id!r} must declare non-empty FieldSpec input/output tuples."
-            raise ValueError(msg)
-        for value, expected, label in (
-            (self.preprocessing, PreprocessingSpec, "preprocessing"),
-            (self.physics, PhysicsSpec, "physics"),
+        for label, names in (
+            ("field names", tuple(field.name for field in (*self.inputs, *self.input_alternatives, *self.outputs))),
+            ("metric field names", self.metric_names),
+            ("metric ids", tuple(metric.id for metric in self.default_metrics)),
+            ("output group ids", tuple(group.id for group in self.output_groups)),
         ):
-            if not isinstance(value, expected):
-                msg = f"Task {self.id!r} {label} must be a {expected.__name__} declaration."
-                raise TypeError(msg)
-        if not isinstance(self.output_groups, tuple) or not all(isinstance(group, OutputGroupSpec) for group in self.output_groups):
-            msg = f"Task {self.id!r} output_groups must be an OutputGroupSpec tuple."
-            raise TypeError(msg)
-        for label, fields in (("metric_fields", self.metric_fields), ("input_alternatives", self.input_alternatives)):
-            if not isinstance(fields, tuple) or not all(isinstance(field, FieldSpec) for field in fields):
-                msg = f"Task {self.id!r} {label} must be a FieldSpec tuple."
-                raise TypeError(msg)
-        names = tuple(field.name for field in (*self.inputs, *self.input_alternatives, *self.outputs))
-        if len(names) != len(set(names)):
-            msg = f"Task {self.id!r} contains duplicate field names: {names!r}."
-            raise ValueError(msg)
-        if len(self.metric_names) != len(set(self.metric_names)):
-            msg = f"Task {self.id!r} contains duplicate metric field names: {self.metric_names!r}."
-            raise ValueError(msg)
-
-    def _validate_metrics_and_losses(self) -> None:
-        """Validate task-owned data losses and metric declarations."""
-        if not isinstance(self.data_losses, tuple) or not self.data_losses:
-            msg = f"Task {self.id!r} must declare at least one semantic data loss."
-            raise ValueError(msg)
-        if not all(isinstance(loss, str) and loss for loss in self.data_losses) or len(set(self.data_losses)) != len(self.data_losses):
-            msg = f"Task {self.id!r} data_losses must be unique non-empty strings."
-            raise ValueError(msg)
-        valid_metrics = (
-            isinstance(self.default_metrics, tuple)
-            and self.default_metrics
-            and all(isinstance(metric, MetricSpec) for metric in self.default_metrics)
-        )
-        if not valid_metrics:
-            msg = f"Task {self.id!r} must declare a non-empty MetricSpec tuple."
-            raise ValueError(msg)
-        metric_ids = tuple(metric.id for metric in self.default_metrics)
-        if len(metric_ids) != len(set(metric_ids)):
-            msg = f"Task {self.id!r} contains duplicate default metric ids: {metric_ids!r}."
-            raise ValueError(msg)
+            if len(names) != len(set(names)):
+                msg = f"Task {self.id!r} contains duplicate {label}: {names!r}."
+                raise ValueError(msg)
         unknown = sorted({field for metric in self.default_metrics for field in metric.fields if field not in self.metric_names})
         if unknown:
             msg = f"Task {self.id!r} metrics reference unknown output fields: {unknown!r}."
             raise ValueError(msg)
-
-    def _validate_temporal_contract(self) -> None:
-        """Validate optional temporal conditioning and airflow provenance declarations."""
-        valid_temporal = (
-            isinstance(self.temporal_conditioning_kinds, tuple)
-            and all(isinstance(kind, str) and kind for kind in self.temporal_conditioning_kinds)
-            and len(set(self.temporal_conditioning_kinds)) == len(self.temporal_conditioning_kinds)
-        )
-        if not valid_temporal:
-            msg = f"Task {self.id!r} temporal_conditioning_kinds must be a unique tuple of non-empty strings."
-            raise ValueError(msg)
-        if self.training_airflow_source is not None and (not isinstance(self.training_airflow_source, str) or not self.training_airflow_source):
-            msg = f"Task {self.id!r} training_airflow_source must be None or a non-empty string."
-            raise ValueError(msg)
-
-    def _validate_output_groups_and_metric_references(self) -> None:
-        """Validate that optional output groups partition and reference floors cover the metric fields exactly."""
-        if not isinstance(self.reference_floors, tuple) or not all(isinstance(floor, ReferenceFloorSpec) for floor in self.reference_floors):
-            msg = f"Task {self.id!r} reference_floors must be a ReferenceFloorSpec tuple."
-            raise TypeError(msg)
-        if self.reference_floors and tuple(floor.field for floor in self.reference_floors) != self.metric_names:
-            msg = f"Task {self.id!r} reference floors must name every metric field once in declared order: {self.metric_names!r}."
-            raise ValueError(msg)
-        if not self.output_groups:
-            return
-        group_ids = tuple(group.id for group in self.output_groups)
-        if len(group_ids) != len(set(group_ids)):
-            msg = f"Task {self.id!r} contains duplicate output group ids: {group_ids!r}."
-            raise ValueError(msg)
-        grouped_fields = tuple(field for group in self.output_groups for field in group.fields)
-        if grouped_fields != self.metric_names:
-            msg = (
-                f"Task {self.id!r} output groups must partition metric fields in declared order: "
-                f"expected {self.metric_names!r}, got {grouped_fields!r}."
-            )
-            raise ValueError(msg)
+        for label, fields in (
+            ("reference floors", tuple(floor.field for floor in self.reference_floors)),
+            ("output groups", tuple(field for group in self.output_groups for field in group.fields)),
+        ):
+            if fields and fields != self.metric_names:
+                msg = f"Task {self.id!r} {label} must hold every metric field once in declared order {self.metric_names!r}, got {fields!r}."
+                raise ValueError(msg)
 
     @property
     def input_names(self) -> tuple[str, ...]:

@@ -151,13 +151,14 @@ packing_porosity_mean_support:
     evidence: coupled_record
     source_refs:
     - sunflower_density_isik_izli_2007
-    method: Select the complete rho-eps pair atomically. Never combine density and
-      porosity from different source states.
+    - sunflower_density_santalla_mascheroni_2003
+    method: The band and the reference record come from Isik and Izli (2007); Santalla and Mascheroni (2003) only mark the limitation below. Select the complete rho-eps pair atomically. Never combine density and porosity from different source states.
     verification: mathematically_reproduced
     applicability:
       packing: Isik and Izli whole-seed record at 10.06% db; measured bulk mass density
         divided by 1+X_db while porosity remains unchanged under the paired bulk/true-density
         conversion.
+      limitation: Isik and Izli name no cultivar, while the sorption and kinetics records are measured on high-oleic seed; Santalla and Mascheroni (2003, abstract) measured a porosity of 41.2 to 47.1 % for high-oleic seeds at 4 to 26 % db, below this band.
 # Dry bulk-density calibration and paired bed porosity define the material reference used for packing/density consistency. OOD records are complete alternatives selected atomically.
 density_calibration:
   record_id: sunflower_seed_density_calibration_v1
@@ -199,16 +200,16 @@ density_calibration:
       (15 percent gap plus 25 percent width) above and below that band, and their dry
       bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
-# Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
+# Coupled Oswin equilibrium-isotherm coefficients (A_osw and B_osw of a case are the reference values times its isotherm factor); preserve each material record and its stated units/evidence as one parameter set.
 oswin:
   record_id: sunflower_seed_production_oswin_v1
   components:
-    A_osw: 4.8
-    B_osw: -0.0158
+    A_osw_ref: 4.8
+    B_osw_ref: -0.0158
     C_osw: 0.622278
   units:
-    A_osw: '1'
-    B_osw: 1/K
+    A_osw_ref: '1'
+    B_osw_ref: 1/K
     C_osw: '1'
   equation: X_eq_db=0.01*(A_osw+B_osw*(T-273.15[K]))*(phi_eff/(1-phi_eff))^C_osw
   temperature_variable: T_C=T_K-273.15 K; numerical B is per kelvin or per degree
@@ -273,4 +274,33 @@ two_compartment_kinetics:
     source_refs: []
     method: Complete slow and fast records follow the common nominal-multiplier kinetics
       stress design equation.
+    verification: mathematically_reproduced
+# Activation energy E_a of the surface rate in J/mol: r_surf = r_surf_0*exp(-E_a/R*(1/T-1/T_kin_ref)), T_kin_ref in common.yaml; r_int follows r_surf.
+activation_energy:
+  nominal: 30000.0
+  support:
+    lower: 20000.0
+    upper: 45000.0
+  transform: linear
+  distribution: uniform
+  ood_supports:
+  - lower: 10000.0
+    upper: 16250.0
+  - lower: 48750.0
+    upper: 55000.0
+  provenance:
+    evidence: engineering_estimate
+    source_refs:
+    - sunflower_drying_smaniotto_2017
+    - sunflower_sorption_drying_munder_2019
+    - rapeseed_drying_lee_2016
+    - canola_drying
+    method: One range for the two oilseeds. Activation energies in kJ/mol computed in this project from published drying data are 29 for sunflower (Smaniotto et al. 2017, drying times at 35 to 95 degC) and 20 to 35 for rapeseed (Lee et al. 2016 and Costa et al. 2020). The nominal follows Smaniotto.
+    applicability:
+      limitation: The diffusion coefficients of Munder et al. (2019, 30 to 90 degC) give 46 to 55 kJ/mol, above the support and mostly inside the high OOD tail. No drying data below 30 degC; cooler air extrapolates.
+  ood_provenance:
+    evidence: synthetic_design
+    source_refs: []
+    method: Explicit synthetic stress intervals admitted by the registry-wide transformed
+      gap and width policy.
     verification: mathematically_reproduced

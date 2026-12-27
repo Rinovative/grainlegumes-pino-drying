@@ -47,7 +47,6 @@ class EDAMetadata:
     total_discovered_case_count: int | None = None
     failed_case_count: int | None = None
     incomplete_case_count: int | None = None
-    invalid_case_count: int | None = None
     exclusion_reasons: Mapping[str, int] | None = None
     generated_batch_identity: Mapping[str, Any] | None = None
     source_manifest_sha256: str | None = None

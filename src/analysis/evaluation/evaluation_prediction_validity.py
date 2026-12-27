@@ -4,7 +4,7 @@ Responsibilities:
   - Define statuses and exact per-channel value counts
   - Classify one steady-flow field prediction as VALID or NONFINITE and admit its document
   - Summarize field documents as metric support counts and role-level status counts, also from a steady artifact table
-  - Print the invalid-prediction warnings and the ``valid k of n`` note for both tasks
+  - Print the invalid-prediction warnings for both tasks
   - Format an unavailable metric with its support counts and drop non-finite cases from per-case values
 
 Design principles:
@@ -224,11 +224,3 @@ def report_invalid_predictions(prediction_validity: Mapping[str, Any]) -> None:
         )
         line = f"[WARNING] invalid prediction case | case={case_id} | status={case['status']} | channels={','.join(affected)} | {location}"
         print(line, flush=True)
-
-
-def invalid_prediction_note(provenances: Iterable[Mapping[str, Any]]) -> str | None:
-    """Return ``valid V of N`` summed over role provenances when any prediction is invalid, else ``None``."""
-    evidence = [provenance["evaluation"]["prediction_validity"] for provenance in provenances]
-    valid = sum(item["status_counts"][VALID] for item in evidence)
-    total = sum(item["case_count"] for item in evidence)
-    return f"valid {valid} of {total}" if valid < total else None

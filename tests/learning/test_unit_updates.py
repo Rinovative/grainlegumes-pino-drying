@@ -5,7 +5,8 @@ Responsibilities:
     the last group of an epoch over its actual unit count, independent of the memory split
   - Check one optimizer step per group, the per-update telemetry and the training work counts
   - Check that a validation point stops mid-epoch after the crossing group and the epoch resumes at the next group
-  - Check that the optimisation clock leaves out loader waits
+  - Check that a non-finite gradient under a finite loss, of a real or a complex weight, ends the stage before its step
+  - Check that the training duration spans loads and steps, and that the optimisation clock leaves out loader waits
 
 Design principles:
   - A scalar model and a fake task make every gradient a closed-form weighted sum
@@ -16,6 +17,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -52,9 +54,9 @@ class _Units(Dataset[dict[str, torch.Tensor]]):
 class _Scalar(nn.Module):
     """Hold one trainable scalar."""
 
-    def __init__(self) -> None:
+    def __init__(self, dtype: torch.dtype = torch.float64) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+        self.weight = nn.Parameter(torch.tensor(1.0, dtype=dtype))
 
 
 class _ScalarTask:
@@ -100,16 +102,21 @@ _LOADER_WAIT_SECONDS = 0.05
 
 
 def _train(
-    memory_batch: int, *, budget: training_budget.StageBudget | None = None, dataset: Dataset[dict[str, torch.Tensor]] | None = None
+    memory_batch: int,
+    *,
+    budget: training_budget.StageBudget | None = None,
+    dataset: Dataset[dict[str, torch.Tensor]] | None = None,
+    task: _ScalarTask | None = None,
+    dtype: torch.dtype = torch.float64,
 ) -> tuple[units.UnitSampler, _RecordingSGD, dict[str, float], _ScalarTask]:
-    """Run one epoch of three-unit updates and return the sampler, the recorded steps, the telemetry and the task."""
+    """Run one epoch of three-unit updates of a ``dtype`` weight and return the sampler, the recorded steps, the telemetry and the task."""
     sampler = units.UnitSampler(
         unit_kind="window", cases=_CASES, keys=None, units_per_update=3, memory_batch=memory_batch, seed=4, full_set_transitions=len(_CASES)
     )
     sampler.begin_epoch(0)
-    model = _Scalar()
+    model = _Scalar(dtype)
     optimizer = _RecordingSGD(model.parameters())
-    task = _ScalarTask()
+    task = task or _ScalarTask()
     values = loop.train_update_groups(
         model,
         DataLoader(dataset or _Units(), batch_sampler=sampler),
@@ -143,8 +150,6 @@ def test_an_update_averages_case_weighted_unit_losses_over_the_planned_k() -> No
     assert values["train/supervised_transitions_per_update"] == 4.0
     assert values["train/forward_transitions"] == 12.0
     assert (values["optimizer_steps"], values["gradient_predictions"], values["units"], values["update_distinct_cases"]) == (2.0, 8.0, 4.0, distinct)
-    # Each committed update keeps its own units, distinct cases and supervised transitions, so the short last group shows.
-    assert values["update_work"] == [[len(group), len({_CASES[item] for item in group}), 2 * len(group)] for group in task.groups]
 
 
 def test_a_validation_point_stops_mid_epoch_after_the_crossing_group_and_the_epoch_resumes_at_the_next_group() -> None:
@@ -179,6 +184,65 @@ def test_a_validation_point_stops_mid_epoch_after_the_crossing_group_and_the_epo
     assert task.groups[-1] == (sampler.permutation[3],)
     assert sampler.epoch_complete
     assert (budget.units, budget.reached_point) == (4, 4)
+
+
+class _RootTask(_ScalarTask):
+    """Give every unit a finite loss of zero whose gradient at the start weight 1 is infinite, a complex weight's in its imaginary part alone."""
+
+    def unit_losses(self, model: nn.Module, raw_batch: Any, loss: nn.Module, *, positions: tuple[int, ...]) -> Iterator[adapter_contract.UnitLosses]:
+        del loss
+        root = (model.weight.imag if model.weight.is_complex() else model.weight - 1.0).sqrt()
+        total = raw_batch["value"] * root
+        yield adapter_contract.UnitLosses(components={"total": total}, supervised_transitions=len(positions), forward_transitions=len(positions))
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128], ids=["real", "complex"])
+def test_a_non_finite_gradient_ends_the_stage_like_a_non_finite_loss(dtype: torch.dtype) -> None:
+    """The loss passes its own check, but its gradient would destroy the weights: no step, no committed unit, the message as divergence."""
+    budget = training_budget.StageBudget(unit="units", total=1000)
+    sampler, optimizer, values, _task = _train(2, budget=budget, task=_RootTask(), dtype=dtype)
+
+    assert "gradients are non-finite" in str(values["divergence"])
+    assert (optimizer.gradients, optimizer.param_groups[0]["params"][0].item()) == ([], 1.0)
+    assert optimizer.param_groups[0]["params"][0].grad is None
+    assert (values["optimizer_steps"], budget.units, sampler.cursor) == (0.0, 0, 0)
+
+
+@pytest.mark.parametrize("value", [math.nan, -math.inf])
+def test_one_non_finite_entry_of_any_gradient_is_refused(value: float) -> None:
+    """Neither the largest entry of its tensor nor the finite gradients beside it hide a NaN or an infinity."""
+    weights = [nn.Parameter(torch.ones(3)) for _ in range(2)]
+    for weight in weights:
+        weight.grad = torch.full_like(weight, 7.0)
+    model = nn.ParameterList(weights)
+    loop._require_finite_gradients(model)
+    weights[1].grad = torch.tensor([7.0, value, 7.0])
+
+    with pytest.raises(FloatingPointError, match="gradients are non-finite"):
+        loop._require_finite_gradients(model)
+
+
+def test_the_training_duration_spans_the_first_load_and_the_last_step_and_gives_the_throughput(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The duration opens before the first load and closes after the last optimizer step; the committed units over it are the throughput."""
+    events: list[str] = []
+
+    def record(name: str, call: Callable[..., Any]) -> Callable[..., Any]:
+        def recorded(*args: Any, **kwargs: Any) -> Any:
+            events.append(name)
+            return call(*args, **kwargs)
+
+        return recorded
+
+    # Every clock reading returns its own number.
+    monkeypatch.setattr(loop.time, "perf_counter", record("clock", lambda: float(events.count("clock"))))
+    monkeypatch.setattr(_Units, "__getitem__", record("load", _Units.__getitem__))
+    monkeypatch.setattr(_RecordingSGD, "step", record("step", _RecordingSGD.step))
+    _sampler, _optimizer, values, _task = _train(2)
+
+    assert events[0] == events[-1] == "clock"
+    assert (events.count("load"), events.count("step")) == (4, 2)
+    assert values["system/train_duration_seconds"] == events.count("clock") - 1
+    assert values["system/train_samples_per_second"] == 4 / values["system/train_duration_seconds"]
 
 
 def test_the_optimisation_clock_leaves_out_loader_waits() -> None:

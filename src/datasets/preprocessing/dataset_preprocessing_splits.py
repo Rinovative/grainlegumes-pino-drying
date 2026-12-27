@@ -16,7 +16,8 @@ Design principles:
     the training Dataset's parameter-OOD cases; an empty role has no parts
   - The shared core binds manifest identity and case membership; one task extension holds only the transient item expansion
   - A split is step-independent: its sampling durations are hours, and the run binds its own model steps
-  - Admission is fail-closed: exact keys, task contract, digests and membership must agree
+  - Admission checks the schema, the task and channel contract, disjoint roles against the partition, membership digests and the
+    OOD rules; a resume compares the whole saved split with the rebuilt one, and a finished run binds the file's digest
 
 This module does NOT:
   - Fit preprocessing or construct DataLoaders
@@ -42,9 +43,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import pickle
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -54,7 +53,6 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from src import common, domain
-from src.datasets.contracts import dataset_contracts_grid as grid_contract
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_partition as partition_contract
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
@@ -84,16 +82,6 @@ _SPLIT_KEYS: Final = frozenset(
         "extension",
     }
 )
-_CORE_IDENTITY_KEYS: Final = frozenset({"dataset_id", "dataset_digest", "channel_contract_digest", "case_ids"})
-_PAYLOAD_IDENTITY_KEYS: Final = {
-    "steady_flow": frozenset({"fingerprint", "spatial_shape"}),
-    "transient_drying": frozenset({"index_digest", "configured_regular_horizon"}),
-}
-_TRANSIENT_EXTENSION_KEYS: Final = frozenset({"tensorizer", "sampling", "evaluation_sampling", "spatial_view"})
-_SPATIAL_VIEW_KEYS: Final = ("spatial_stride", "canonical_ny", "canonical_nx", "effective_ny", "effective_nx")
-_SHA256: Final = re.compile(r"[0-9a-f]{64}")
-_MINIMUM_SPATIAL_AXIS_LENGTH: Final = 2
-_SPATIAL_RANK: Final = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,7 +413,7 @@ def resolved_event(split: SplitContract, *, items: int, grid: Sequence[int]) -> 
     }
 
 
-def _membership_digest(role: str, dataset: Mapping[str, Any], case_ids: Sequence[str]) -> str:
+def membership_digest(role: str, dataset: Mapping[str, Any], case_ids: Sequence[str]) -> str:
     """Bind one ordered case membership to its role and source manifest digest."""
     return common.serialization.canonical_json_sha256({"role": role, "dataset_digest": dataset["dataset_digest"], "case_ids": list(case_ids)})
 
@@ -470,7 +458,7 @@ def build_split(
     registered = domain.tasks.registry.get_task(task)
 
     def membership(role: str, dataset: Mapping[str, Any], case_ids: Sequence[str]) -> dict[str, Any]:
-        return {"case_ids": list(case_ids), "membership_digest": _membership_digest(role, dataset, case_ids)}
+        return {"case_ids": list(case_ids), "membership_digest": membership_digest(role, dataset, case_ids)}
 
     members = {
         **{role: case_partition[role] for role in ID_SPLIT_ROLES},
@@ -518,170 +506,32 @@ def read_saved_split(run_dir: Path | str) -> SplitContract:
 
 
 def resolve_split(rebuilt: SplitContract, saved: Mapping[str, Any] | None) -> SplitContract:
-    """Return the rebuilt split, or the admitted saved split when it equals the rebuilt one exactly."""
-    if saved is None:
-        return rebuilt
-    admitted = admit_split(saved)
-    if admitted != rebuilt:
+    """Return the rebuilt split after refusing a saved split that does not equal it exactly."""
+    if saved is not None and admit_split(saved) != rebuilt:
         msg = "Saved split does not match the current Dataset manifests, partition, evaluation membership or item expansion."
         raise ValueError(msg)
-    return admitted
+    return rebuilt
 
 
-def _sha256_text(value: Any, *, label: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        msg = f"Split {label} must be a lowercase SHA-256 digest."
-        raise ValueError(msg)
-    return value
-
-
-def _case_list(value: Any, *, label: str) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value or any(not isinstance(item, str) or not item for item in value) or len(set(value)) != len(value):
-        msg = f"Split {label} case IDs must be a non-empty list of unique non-empty strings."
-        raise ValueError(msg)
-    return tuple(value)
-
-
-def _admit_dataset_identity(value: Any, *, task: str, label: str) -> dict[str, Any]:
-    """Admit one Dataset identity: manifest binding plus the task's payload-format identity."""
-    expected_keys = _CORE_IDENTITY_KEYS | _PAYLOAD_IDENTITY_KEYS[task]
-    if not isinstance(value, Mapping) or set(value) != expected_keys:
-        msg = f"Split {label} Dataset identity keys must be exactly {sorted(expected_keys)}."
-        raise ValueError(msg)
-    common.paths.validate_logical_name(value["dataset_id"], label=f"split {label} dataset_id")
-    _sha256_text(value["dataset_digest"], label=f"{label} dataset_digest")
-    if value["channel_contract_digest"] != views.get_view(task).contract_digest:
+def _admit_part(value: Mapping[str, Any], *, role: SplitRole, dataset: Mapping[str, Any], task: str, label: str) -> SplitRoleEvidence:
+    """Bind one ordered case membership to its source identity and the task's channel contract."""
+    if dataset["channel_contract_digest"] != views.get_view(task).contract_digest:
         msg = f"Split {label} Dataset channel contract disagrees with the task's Dataset view; {transient_contract.REPUBLISH_GUIDANCE}"
         raise ValueError(msg)
-    _case_list(value["case_ids"], label=f"{label} Dataset")
-    if task == "steady_flow":
-        _sha256_text(value["fingerprint"], label=f"{label} fingerprint")
-        shape = value["spatial_shape"]
-        if (
-            not isinstance(shape, list)
-            or len(shape) != _SPATIAL_RANK
-            or any(isinstance(axis, bool) or not isinstance(axis, int) or axis < _MINIMUM_SPATIAL_AXIS_LENGTH for axis in shape)
-        ):
-            msg = f"Split {label} spatial_shape must be two integer axis lengths of at least {_MINIMUM_SPATIAL_AXIS_LENGTH}."
-            raise ValueError(msg)
-    else:
-        _sha256_text(value["index_digest"], label=f"{label} index_digest")
-        temporal = transient_contract.TRANSIENT_STEP_CONTRACT
-        horizon = value["configured_regular_horizon"]
-        if (
-            not isinstance(horizon, Mapping)
-            or set(horizon) != {"value", "unit", "source"}
-            or isinstance(horizon["value"], bool)
-            or not isinstance(horizon["value"], (int, float))
-            or not math.isfinite(horizon["value"])
-            or horizon["value"] <= 0
-            or [horizon["unit"], horizon["source"]] != [temporal.time_unit, temporal.temporal.configured_horizon_source]
-        ):
-            msg = f"Split {label} configured_regular_horizon must be the positive horizon of the transient contract."
-            raise ValueError(msg)
-    return copy.deepcopy(dict(value))
-
-
-def _admit_membership(value: Any, *, role: SplitRole, dataset: Mapping[str, Any], label: str) -> SplitRoleEvidence:
-    """Admit one ordered case membership against its source identity and digest."""
-    if not isinstance(value, Mapping) or set(value) != {"case_ids", "membership_digest"}:
-        msg = f"Split {label} membership must contain exactly case_ids and membership_digest."
-        raise ValueError(msg)
-    case_ids = _case_list(value["case_ids"], label=label)
-    if not set(case_ids) <= set(dataset["case_ids"]):
-        msg = f"Split {label} references cases that {dataset['dataset_id']!r} does not contain."
-        raise ValueError(msg)
-    if value["membership_digest"] != _membership_digest(role, dataset, case_ids):
+    if value["membership_digest"] != membership_digest(role, dataset, value["case_ids"]):
         msg = f"Split {label} membership digest mismatch."
         raise ValueError(msg)
-    return SplitRoleEvidence(name=role, dataset=dataset, case_ids=case_ids, membership_digest=value["membership_digest"])
-
-
-def _admit_assignment(value: Any, *, dataset_id: str, role: OodRole, label: str) -> dict[str, Any]:
-    """Admit one explicit evaluation assignment without inferring roles from Dataset names."""
-    if not isinstance(value, Mapping) or set(value) != {"dataset_id", "role", "relation", "assumptions"}:
-        msg = f"Split evaluation assignment {label} has invalid keys."
-        raise ValueError(msg)
-    if value["dataset_id"] != dataset_id or value["role"] != role:
-        msg = f"Split evaluation assignment {label} disagrees with its OOD Evaluation source."
-        raise ValueError(msg)
-    if not isinstance(value["relation"], str) or not value["relation"].strip():
-        msg = "Split evaluation relation must explain the declared comparison."
-        raise ValueError(msg)
-    assumptions = value["assumptions"]
-    if not isinstance(assumptions, list) or any(not isinstance(item, str) or not item.strip() for item in assumptions):
-        msg = "Split evaluation assumptions must be a list of non-empty statements."
-        raise ValueError(msg)
-    return copy.deepcopy(dict(value))
-
-
-def _admit_spatial_view(value: Any) -> dict[str, int]:
-    """Admit one boundary-preserving canonical and effective spatial view."""
-    if not isinstance(value, Mapping) or set(value) != set(_SPATIAL_VIEW_KEYS):
-        msg = "Transient split spatial_view has unexpected fields."
-        raise ValueError(msg)
-    stride = grid_contract.validate_spatial_stride(value["spatial_stride"])
-    axes = tuple(value[key] for key in _SPATIAL_VIEW_KEYS[1:])
-    if any(isinstance(axis, bool) or not isinstance(axis, int) or axis < _MINIMUM_SPATIAL_AXIS_LENGTH for axis in axes):
-        msg = "Transient split spatial-view axes must be integers >= 2."
-        raise ValueError(msg)
-    if grid_contract.resolve_spatial_view((axes[0], axes[1]), stride) != (axes[2], axes[3]):
-        msg = "Transient split effective grid does not match its canonical grid and stride."
-        raise ValueError(msg)
-    return dict(value)
-
-
-def _admit_extension(value: Any, *, task: str) -> dict[str, Any] | None:
-    """Admit the task extension: none for steady flow, the exact transient item expansion otherwise."""
-    if task == "steady_flow":
-        if value is not None:
-            msg = "A steady split carries no task extension."
-            raise ValueError(msg)
-        return None
-    from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec  # noqa: PLC0415 -- learning imports datasets
-
-    if not isinstance(value, Mapping) or set(value) != _TRANSIENT_EXTENSION_KEYS:
-        msg = f"Transient split extension keys must be exactly {sorted(_TRANSIENT_EXTENSION_KEYS)}."
-        raise ValueError(msg)
-    canonical = {
-        "tensorizer": TransientTensorizerSpec.from_mapping(value["tensorizer"]).selection_dict(),
-        "sampling": transient_contract.TransientSamplingSpec.from_mapping(value["sampling"]).as_dict(),
-        "evaluation_sampling": transient_contract.TransientSamplingSpec.from_mapping(value["evaluation_sampling"]).as_dict(),
-        "spatial_view": _admit_spatial_view(value["spatial_view"]),
-    }
-    if canonical != dict(value):
-        msg = "Transient split extension is not in canonical form."
-        raise ValueError(msg)
-    if canonical["evaluation_sampling"] != transient_contract.EVALUATION_SAMPLING.as_dict():
-        msg = "Transient split evaluation_sampling must be whole-trajectory evaluation."
-        raise ValueError(msg)
-    return copy.deepcopy(canonical)
+    return SplitRoleEvidence(name=role, dataset=dataset, case_ids=tuple(value["case_ids"]), membership_digest=value["membership_digest"])
 
 
 def _admit_ood_role(
-    value: Mapping[str, Any], *, role: OodRole, task: str, train_dataset: Mapping[str, Any], partition: Mapping[str, Any]
-) -> tuple[tuple[SplitRoleEvidence, ...], tuple[dict[str, Any], ...]]:
-    """Admit the aligned identities, memberships and assignments of one OOD Evaluation role."""
-    raw_identities = value["dataset_identity"][role]
-    raw_role = value["roles"][role]
-    raw_parts = raw_role.get("parts") if isinstance(raw_role, Mapping) else None
-    raw_assignments = value["evaluation_assignments"][role]
-    if (
-        not isinstance(raw_identities, list)
-        or not isinstance(raw_parts, list)
-        or set(raw_role) != {"parts"}
-        or not isinstance(raw_assignments, list)
-        or not len(raw_identities) == len(raw_parts) == len(raw_assignments)
-    ):
-        msg = f"Split {role} identities, memberships and assignments must be aligned lists."
-        raise ValueError(msg)
-    parts: list[SplitRoleEvidence] = []
-    assignments: list[dict[str, Any]] = []
-    for index, (raw_identity, raw_part, raw_assignment) in enumerate(zip(raw_identities, raw_parts, raw_assignments, strict=True)):
-        label = f"{role}[{index}]"
-        dataset = _admit_dataset_identity(raw_identity, task=task, label=label)
-        parts.append(_admit_membership(raw_part, role=role, dataset=dataset, label=label))
-        assignments.append(_admit_assignment(raw_assignment, dataset_id=dataset["dataset_id"], role=role, label=label))
+    value: Mapping[str, Any], *, role: OodRole, train_dataset: Mapping[str, Any], partition: Mapping[str, Any]
+) -> tuple[SplitRoleEvidence, ...]:
+    """Admit the ordered sources of one OOD Evaluation role."""
+    parts = tuple(
+        _admit_part(part, role=role, dataset=dataset, task=value["task"], label=f"{role}[{index}]")
+        for index, (dataset, part) in enumerate(zip(value["dataset_identity"][role], value["roles"][role]["parts"], strict=True))
+    )
     if len({part.dataset_id for part in parts}) != len(parts):
         msg = f"split_indices.pt {role} parts must come from distinct Datasets."
         raise ValueError(msg)
@@ -695,7 +545,7 @@ def _admit_ood_role(
     if role == "parameter_ood" and [part.dataset_id for part in parts] != ([train_id] if declared else []):
         msg = "split_indices.pt parameter_ood must be exactly the training Dataset's declared parameter-OOD cases."
         raise ValueError(msg)
-    return tuple(parts), tuple(assignments)
+    return parts
 
 
 def admit_split(value: Mapping[str, Any]) -> SplitContract:
@@ -714,52 +564,23 @@ def admit_split(value: Mapping[str, Any]) -> SplitContract:
 
     Raises
     ------
-    TypeError
-        If the payload is not a mapping.
     ValueError
-        If schema, task contract, Dataset identities, partition, memberships, assignments or the task extension
-        disagree with the current contract.
+        If the schema, the task or channel contract, the partition or a membership disagrees with the current contract.
 
     """
-    if not isinstance(value, Mapping):
-        msg = "split_indices.pt must contain a mapping."
-        raise TypeError(msg)
     if set(value) != _SPLIT_KEYS or value["schema_kind"] != SPLIT_SCHEMA_KIND:
         msg = f"split_indices.pt does not match the current {SPLIT_SCHEMA_KIND!r} schema."
         raise ValueError(msg)
-    task = value["task"]
-    if task not in _PAYLOAD_IDENTITY_KEYS:
-        msg = f"Split task must be one of {sorted(_PAYLOAD_IDENTITY_KEYS)}."
-        raise ValueError(msg)
+    value = copy.deepcopy(dict(value))
+    task, train_subset, partition = value["task"], value["train_subset"], value["case_partition"]
     if value["task_contract_digest"] != domain.tasks.registry.get_task(task).contract_digest:
         msg = f"split_indices.pt task_contract_digest does not match the current registered task {task!r}."
-        raise ValueError(msg)
-    train_subset = value["train_subset"]
-    if train_subset is not None and (
-        isinstance(train_subset, bool) or not isinstance(train_subset, int) or train_subset < 1 or train_subset & (train_subset - 1)
-    ):
-        msg = f"split_indices.pt train_subset must be null or a power of two >= 1, got {train_subset!r}."
-        raise ValueError(msg)
-    partition = value["case_partition"]
-    if not isinstance(partition, Mapping) or not set(partition_contract.CASE_ROLES) <= set(partition):
-        msg = "split_indices.pt case_partition is not a Dataset fixed partition."
         raise ValueError(msg)
     if value["case_partition_digest"] != partition_contract.partition_digest(partition):
         msg = "split_indices.pt case partition digest mismatch."
         raise ValueError(msg)
-    datasets_value = value["dataset_identity"]
-    roles = value["roles"]
-    if not isinstance(datasets_value, Mapping) or set(datasets_value) != {"train", *OOD_SPLIT_ROLES}:
-        msg = "Split dataset_identity must contain exactly train, material_ood and parameter_ood."
-        raise ValueError(msg)
-    if not isinstance(roles, Mapping) or set(roles) != {*ID_SPLIT_ROLES, *OOD_SPLIT_ROLES}:
-        msg = "Split roles must contain exactly train, validation, id_test, material_ood and parameter_ood."
-        raise ValueError(msg)
-    if not isinstance(value["evaluation_assignments"], Mapping) or set(value["evaluation_assignments"]) != set(OOD_SPLIT_ROLES):
-        msg = "Split evaluation_assignments must contain exactly material_ood and parameter_ood."
-        raise ValueError(msg)
-    train_dataset = _admit_dataset_identity(datasets_value["train"], task=task, label="train")
-    evidence = {role: _admit_membership(roles[role], role=role, dataset=train_dataset, label=role) for role in ID_SPLIT_ROLES}
+    train_dataset = value["dataset_identity"]["train"]
+    evidence = {role: _admit_part(value["roles"][role], role=role, dataset=train_dataset, task=task, label=role) for role in ID_SPLIT_ROLES}
     partition_contract.require_disjoint_roles(partition)
     saved_train = set(evidence["train"].case_ids)
     # Without per-case materials only order and containment of a Train subset are checkable here; the training rebuild and every
@@ -772,18 +593,17 @@ def admit_split(value: Mapping[str, Any]) -> SplitContract:
         if list(evidence[role].case_ids) != expected[role]:
             msg = f"split_indices.pt {role} membership disagrees with the Dataset case partition."
             raise ValueError(msg)
-    ood = {role: _admit_ood_role(value, role=role, task=task, train_dataset=train_dataset, partition=partition) for role in OOD_SPLIT_ROLES}
     return SplitContract(
         task=task,
         task_contract_digest=value["task_contract_digest"],
         train_subset=train_subset,
-        case_partition=copy.deepcopy(dict(partition)),
+        case_partition=partition,
         case_partition_digest=value["case_partition_digest"],
         train=evidence["train"],
         validation=evidence["validation"],
         id_test=evidence["id_test"],
-        material_ood=ood["material_ood"][0],
-        parameter_ood=ood["parameter_ood"][0],
-        evaluation_assignments={role: ood[role][1] for role in OOD_SPLIT_ROLES},
-        extension=_admit_extension(value["extension"], task=task),
+        material_ood=_admit_ood_role(value, role="material_ood", train_dataset=train_dataset, partition=partition),
+        parameter_ood=_admit_ood_role(value, role="parameter_ood", train_dataset=train_dataset, partition=partition),
+        evaluation_assignments={role: tuple(value["evaluation_assignments"][role]) for role in OOD_SPLIT_ROLES},
+        extension=value["extension"],
     )

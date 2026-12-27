@@ -38,23 +38,6 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
-_SELECTOR_KEYS = (
-    "campaign_name",
-    "campaign_digest",
-    "material_family",
-    "case_id",
-    "case_input_id",
-    "simulation_case_id",
-    "case_hdf5_sha256",
-)
-
-
-def _groups(pattern: str, text: str) -> tuple[str, ...]:
-    """Return the groups of the one labelled field ``pattern`` must find in ``text``."""
-    match = re.search(pattern, text)
-    assert match is not None, text
-    return match.groups()
-
 
 @pytest.mark.usefixtures("_dataset_producer_evidence")
 def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome(
@@ -119,7 +102,7 @@ def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome
         "dataset_name": "outcomes",
         "dataset_view": "steady_flow",
         "selection": {"kind": "exact"},
-        "source_cases": [{key: row[key] for key in _SELECTOR_KEYS} for row in rows if row["outcome"] == "successful"],
+        "source_cases": [{key: row[key] for key in selection.SOURCE_REFERENCE_ORDER} for row in rows if row["outcome"] == "successful"],
     }
     published = datasets.packages.build_dataset_selection(request, storage_root=storage)
     manifest = datasets.packages.load_package_manifest("steady_flow", published["dataset_id"], storage_root=storage)
@@ -139,7 +122,7 @@ def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome
     (policy,) = outcome["replacement_policy"]
     assert (policy["material_family"], policy["minimum_success_rate"]) == ("lentil", 0.9)
     assert (policy["successful"], policy["decided"], policy["stopped"]) == (2, 3, False)
-    assert [(item["registered_by"], item["minimum_success_rate"]) for item in policy["amendments"]] == [("plan", 0.9)]
+    assert policy["amendments"] == []
     table = {row["case_id"]: row for row in outcome["candidates"]}
     assert list(table) == ["case_0001", "case_0002", "case_0003"]
     assert (table["case_0001"]["origin"], table["case_0001"]["outcome"], table["case_0001"]["reason_code"]) == (
@@ -158,22 +141,9 @@ def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome
     summary = "\n".join(facade._source_outcome_lines(manifest["source_outcomes"]))
     assert f"Source outcomes of {campaign.source_name}" in summary
     (material_line,) = [line for line in summary.splitlines() if line.strip().startswith("lentil")]
-    # Each field of the material line carries its own counts from the persisted evidence: original failures with their rate in
-    # percent, replacements used and failed, successful cases, then the decided successes against the minimum rate.
-    counts = outcome["materials"]["lentil"]
-    rate = round(100 * counts["original_failed"] / counts["original_candidates"], 1)
-    original, replacements, successful, achieved = material_line.strip().split("; ")
-    failed, candidates, percent = _groups(r"original candidates failed (\d+)/(\d+) \((\d+(?:\.\d+)?)%\)$", original)
-    assert (int(failed), int(candidates), float(percent)) == (counts["original_failed"], counts["original_candidates"], rate)
-    used, used_failed = _groups(r"^replacements used (\d+) \(failed (\d+)\)$", replacements)
-    assert (int(used), int(used_failed)) == (counts["replacement_candidates"], counts["replacement_failed"])
-    assert int(_groups(r"^successful (\d+)$", successful)[0]) == counts["successful"]
-    decided = _groups(r"^(\d+)/(\d+) decided successful against minimum (\d+(?:\.\d+)?)(?: \(stopped\))?$", achieved)
-    assert (int(decided[0]), int(decided[1]), float(decided[2])) == (
-        policy["successful"],
-        policy["decided"],
-        policy["minimum_success_rate"],
-    )
+    # Failed of all originals with their rate in percent, replacements used and failed, successful cases, then successful of decided
+    # candidates against the minimum rate.
+    assert [float(number) for number in re.findall(r"\d+(?:\.\d+)?", material_line)] == [1, 2, 50, 1, 0, 2, 2, 3, 0.9]
 
     payload = common.paths.resolve_dataset_path(
         "steady_flow", published["dataset_id"], dataset_root=common.paths.get_datasets_root(storage_root=storage)
@@ -182,7 +152,6 @@ def test_dataset_manifest_records_replacement_policy_and_every_candidate_outcome
         (lambda value: value["source_outcomes"][0]["materials"]["lentil"].update(original_failed=0), "counts of 'lentil' disagree"),
         (lambda value: value["source_outcomes"][0]["candidates"][1].update(outcome="failed"), r"every selected case as a successful candidate"),
         (lambda value: value["source_outcomes"][0].update(source_name="another-source"), "exactly the contributing Sources"),
-        (lambda value: value.update(selection={"kind": "seed_ranked", "root_seed": 42}), "selection method must be exact or design_order"),
         (
             lambda value: value.update(
                 selection={

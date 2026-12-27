@@ -42,11 +42,13 @@ _FIXED = {
     "p_ref": 101325.0,
     "phi_clip_min": 1e-06,
     "phi_clip_max": 0.999,
+    "T_kin_ref": 308.15,
 }
 _CASE_CONSTANTS = {
     "r_surf_0": 1e-4,
     "r_int_surf": 0.2,
     "f_surf": 0.3,
+    "E_a": 25000.0,
     "A_osw": 10.0,
     "B_osw": -0.05,
     "C_osw": 0.4,
@@ -221,7 +223,7 @@ def test_a_marked_steady_case_reaches_the_loss_mirrored_and_an_unmarked_one_unch
 def test_a_marked_trajectory_is_mirrored_over_all_its_steps_and_its_airflow() -> None:
     """State, every next state and the static fields flip together; boundary and scalar evidence without an x profile stays."""
     generator = torch.Generator().manual_seed(5)
-    shapes = {"state": (2, 4, 3, 5), "next_state": (2, 6, 4, 3, 5), "static": (2, 7, 3, 5), "boundary": (2, 6, 7), "scalars": (2, 8)}
+    shapes = {"state": (2, 4, 3, 5), "next_state": (2, 6, 4, 3, 5), "static": (2, 7, 3, 5), "boundary": (2, 6, 7), "scalars": (2, 9)}
     raw = {key: torch.randn(shape, generator=generator) for key, shape in shapes.items()}
     seen: list[dict[str, torch.Tensor]] = []
 

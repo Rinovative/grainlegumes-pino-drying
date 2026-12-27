@@ -11,7 +11,6 @@ Responsibilities:
 Design principles:
   - Scientific, execution, and storage choices remain explicit command inputs
   - Validation and lifecycle authority stay in the responsible source services
-  - Destructive cleanup requires the service-owned identity and confirmation gates
 
 This module does NOT:
   - Define scientific values, sampling behavior, COMSOL mappings, or data schemas
@@ -24,7 +23,6 @@ import argparse
 import collections
 import copy
 import json
-import os
 import shlex
 import signal
 import sys
@@ -34,10 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 from src import common
 from src.generation import generation_campaign as campaign_runtime
-from src.generation import generation_campaign_status as campaign_status_service
-from src.generation import generation_readiness as readiness_service
 from src.generation import generation_run as run_service
-from src.generation.cases import generation_cases_case as case_service
 from src.generation.cases import generation_cases_config as config_service
 from src.generation.cases import generation_cases_input as input_service
 from src.generation.contracts import generation_contracts_vocabulary as vocabulary
@@ -46,9 +41,6 @@ from src.generation.runtime import generation_runtime_batch as runtime_service
 from src.generation.runtime import generation_runtime_cluster as cluster_service
 from src.generation.runtime import generation_runtime_host as host_service
 from src.generation.runtime import generation_runtime_node as node_service
-from src.generation.runtime import generation_runtime_preflight as preflight_service
-from src.generation.runtime import generation_runtime_workspace as workspace_service
-from src.generation.validation import generation_validation_sentinels as sentinel_service
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -73,12 +65,12 @@ def _case_end_line(args: argparse.Namespace, status: str, reason: str | None = N
 def _resume_summary(manifest: Mapping[str, Any], *, reclassified: Sequence[Mapping[str, Any]], storage_root: Path | None) -> dict[str, Any]:
     """Return the one-line outcome of a campaign resume; the full manifest stays in the campaign's execution record.
 
-    The controller reads the identity, the state and the compute request with its reason from this line. Each dispatch
-    record that this resume's feed ``reclassified`` as not started, collected inside its feeder lock, shows up with its
-    reason instead of the whole record list.
+    The controller reads the identity and the state from this line. Each dispatch record that this resume's feed
+    ``reclassified`` as not started, collected inside its feeder lock, shows up with its reason instead of the whole
+    record list.
     """
     run_directory = campaign_evidence.campaign_run_directory(manifest["campaign_run_id"], storage_root=storage_root)
-    summary: dict[str, Any] = {
+    return {
         "at": common.console.format_timestamp(),
         "campaign_run_id": manifest["campaign_run_id"],
         "state": manifest["state"],
@@ -86,10 +78,6 @@ def _resume_summary(manifest: Mapping[str, Any], *, reclassified: Sequence[Mappi
         "reclassified": [f"{record['case']['case_id']}: {record['error']}" for record in reclassified],
         "record": str(common.paths.resolve_generation_run_manifest_path(common.paths.resolve_generation_execution_directory(run_directory))),
     }
-    if manifest.get("continuation_requires_compute") is True:
-        summary["continuation_requires_compute"] = True
-        summary["continuation_reason"] = manifest["continuation_reason"]
-    return summary
 
 
 def _add_storage_arguments(parser: argparse.ArgumentParser, *, include_work: bool = False) -> None:
@@ -155,9 +143,9 @@ def _print_workflow_progress(event: Mapping[str, Any]) -> None:
     )
 
 
-def _add_batch_selection(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
-    """Add selection of one predeclared campaign batch."""
-    parser.add_argument("--only-batch", required=required)
+def _add_batch_selection(parser: argparse.ArgumentParser) -> None:
+    """Add the optional selection of one predeclared campaign batch."""
+    parser.add_argument("--only-batch")
 
 
 def _add_scientific_overrides(parser: argparse.ArgumentParser) -> None:
@@ -197,14 +185,14 @@ def _add_campaign_execution_arguments(parser: argparse.ArgumentParser) -> None:
     """Add exact campaign selection and source-identity arguments."""
     parser.add_argument("config", type=Path)
     parser.add_argument("--authored-value-json", type=json.loads)
-    _add_batch_selection(parser, required=False)
+    _add_batch_selection(parser)
     parser.add_argument("--git-commit", required=True)
     _add_scientific_overrides(parser)
     _add_execution_overrides(parser)
     _add_storage_arguments(parser)
 
 
-def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centralized thin CLI parser
+def _build_parser() -> argparse.ArgumentParser:
     """Build the complete generation command parser."""
     parser = argparse.ArgumentParser(description="Generate and run isolated profile-qualified COMSOL cases")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -216,53 +204,15 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
     resolve_run.add_argument("config", type=Path)
     resolve_run.add_argument("--authored-value-json", type=json.loads)
     resolve_run.add_argument("--git-commit", required=True)
-    resolve_run.add_argument("--allow-incomplete", action="store_true")
     _add_scientific_overrides(resolve_run)
     _add_execution_overrides(resolve_run)
 
     validate = subparsers.add_parser("validate-config", help="validate one generation configuration")
     validate.add_argument("config", type=Path)
     validate.add_argument("--authored-value-json", type=json.loads)
-    _add_batch_selection(validate, required=False)
+    _add_batch_selection(validate)
     _add_scientific_overrides(validate)
     _add_execution_overrides(validate)
-    validate.add_argument(
-        "--allow-incomplete",
-        action="store_true",
-        help="validate structure and report unresolved launch gates without executing",
-    )
-
-    preflight = subparsers.add_parser(
-        "preflight",
-        help="audit the native CPU environment without a production solve",
-    )
-    preflight.add_argument("config", type=Path)
-    _add_batch_selection(preflight, required=False)
-    preflight.add_argument("--storage-root", type=Path, required=True)
-    preflight.add_argument("--work-root", type=Path, required=True)
-    preflight.add_argument("--venv-path", type=Path, required=True)
-
-    worker_init = subparsers.add_parser(
-        "initialize-worker-workspace",
-        help="mark one mktemp-created Slurm worker root",
-    )
-    worker_init.add_argument("directory", type=Path)
-    worker_init.add_argument("--campaign-run-id", required=True)
-    worker_init.add_argument("--storage-root", type=Path, required=True)
-
-    worker_cleanup = subparsers.add_parser(
-        "cleanup-worker-workspace",
-        help="guard and remove one current Slurm worker root",
-    )
-    worker_cleanup.add_argument("directory", type=Path)
-    worker_cleanup.add_argument("--campaign-run-id", required=True)
-    worker_cleanup.add_argument("--storage-root", type=Path, required=True)
-
-    generate = subparsers.add_parser("generate-case", help="generate one case input bundle")
-    generate.add_argument("config", type=Path)
-    _add_batch_selection(generate, required=True)
-    generate.add_argument("case_index", type=int)
-    generate.add_argument("destination", type=Path)
 
     input_cases = subparsers.add_parser(
         "generate-input-cases",
@@ -277,18 +227,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
     input_cases.add_argument("--git-commit", required=True)
     input_cases.add_argument("--storage-root", type=Path, required=True)
 
-    prepare = subparsers.add_parser("prepare-case", help="prepare one isolated case work directory")
-    prepare.add_argument("config", type=Path)
-    _add_batch_selection(prepare, required=True)
-    prepare.add_argument("case_index", type=int)
-    _add_storage_arguments(prepare, include_work=True)
-
-    validate_case = subparsers.add_parser("validate-case", help="validate one completed case")
-    validate_case.add_argument("config", type=Path)
-    _add_batch_selection(validate_case, required=True)
-    validate_case.add_argument("case_index", type=int)
-    _add_storage_arguments(validate_case)
-
     campaign_case = subparsers.add_parser(
         "run-campaign-case",
         help="run one exact campaign case in its persisted Slurm job",
@@ -297,12 +235,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
     campaign_case.add_argument("batch_name")
     campaign_case.add_argument("case_index", type=int)
     _add_storage_arguments(campaign_case, include_work=True)
-
-    campaign_plan = subparsers.add_parser(
-        "plan-campaign",
-        help="resolve paths and Slurm arguments without mutation",
-    )
-    _add_campaign_execution_arguments(campaign_plan)
 
     prepare_campaign_inputs = subparsers.add_parser(
         "prepare-campaign-inputs",
@@ -315,7 +247,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
         help="submit and persist one exact-commit campaign run",
     )
     _add_campaign_execution_arguments(submit_campaign)
-    submit_campaign.add_argument("--metadata-only", action="store_true", help="feed prepared metadata and report compute-required before heavy work")
     submit_campaign.add_argument(
         "--inputs-prepared",
         action="store_true",
@@ -324,17 +255,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
 
     campaign_status = subparsers.add_parser("campaign-status", help="reconstruct persistent campaign and scheduler status")
     campaign_status.add_argument("campaign_run_id")
-    campaign_status.add_argument("--no-scheduler", action="store_true")
-    campaign_status.add_argument("--format", choices=("json", "state", "summary", "monitor"), default="json")
-    campaign_status.add_argument("--max-active-cases", type=int)
     _add_storage_arguments(campaign_status)
-
-    accounting = subparsers.add_parser(
-        "campaign-accounting",
-        help="print exact squeue and sacct evidence",
-    )
-    accounting.add_argument("campaign_run_id")
-    _add_storage_arguments(accounting)
 
     cancel = subparsers.add_parser(
         "cancel-campaign",
@@ -343,13 +264,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
     cancel.add_argument("campaign_run_id")
     cancel.add_argument("--force", action="store_true")
     _add_storage_arguments(cancel)
-
-    feed = subparsers.add_parser(
-        "feed-campaign",
-        help="reconcile node jobs and dispatches and dispatch pending cases into node jobs",
-    )
-    feed.add_argument("campaign_run_id")
-    _add_storage_arguments(feed)
 
     declare_failure = subparsers.add_parser(
         "declare-candidate-failure",
@@ -377,7 +291,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
         help="advance one case through the campaign resume matrix",
     )
     resume.add_argument("campaign_run_id")
-    resume.add_argument("--metadata-only", action="store_true", help="defer input generation or batch admission and report compute-required")
     _add_storage_arguments(resume)
 
     interruption = subparsers.add_parser(
@@ -397,15 +310,6 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 -- one centrali
     node_worker.add_argument("--cores", type=int, required=True)
 
     return parser
-
-
-def _load(args: argparse.Namespace) -> config_service.GenerationConfig:
-    """Load one predeclared batch referenced by a parsed command."""
-    return config_service.load_generation_config(
-        args.config,
-        require_executable=not getattr(args, "allow_incomplete", False),
-        only_batch=args.only_batch,
-    )
 
 
 def _summary(config: config_service.GenerationConfig) -> dict[str, Any]:
@@ -482,15 +386,11 @@ def _parameter_ood_summary(campaign: config_service.CampaignConfig) -> dict[str,
     }
 
 
-def _campaign_summary(
-    campaign: config_service.CampaignConfig,
-    *,
-    unresolved_gates: dict[str, list[str]],
-) -> dict[str, Any]:
+def _campaign_summary(campaign: config_service.CampaignConfig) -> dict[str, Any]:
     """Return the complete resolved campaign inspection view."""
     case_counts = _campaign_case_counts(campaign)
     material_inventory = list(campaign.material_inventory)
-    summary: dict[str, Any] = {
+    return {
         "campaign_name": campaign.campaign_name,
         "source_name": campaign.source_name,
         "campaign_id": campaign.campaign_id,
@@ -523,99 +423,32 @@ def _campaign_summary(
             "cluster": campaign.execution_values["cluster"],
             "retention_policy": campaign.execution_values["retention_policy"],
         },
-        "unresolved_readiness_gates": unresolved_gates,
-        "executable": not any(unresolved_gates.values()),
-        "static_sentinel_workload": None,
     }
-    if campaign.campaign_purpose == "source_generation":
-        summary["static_sentinel_workload"] = sentinel_service.inspect_sentinel_workload(campaign)
-    return summary
 
 
-def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 -- thin CLI command dispatch
+def _dispatch(args: argparse.Namespace) -> int:  # noqa: PLR0911 -- thin CLI command dispatch
     """Dispatch one parsed command to its authoritative service."""
     if args.command == "resolve-generation-run":
         run_plan = run_service.resolve_generation_run(
             args.config,
             authored_value=args.authored_value_json,
             source_commit=args.git_commit,
-            require_executable=not args.allow_incomplete,
             scientific_overrides=_scientific_overrides(args),
             execution_overrides=_execution_overrides(args),
         )
         print(json.dumps(run_plan.to_payload(), sort_keys=True))
         return 0
-    if args.command == "preflight":
-        report = preflight_service.run_cpu_preflight(
-            args.config,
-            only_batch=args.only_batch,
-            storage_root=args.storage_root,
-            work_root=args.work_root,
-            venv_path=args.venv_path,
-        )
-        print(json.dumps(report, sort_keys=True))
-        return 0 if report["production_configuration_ready"] else 2
-    if args.command == "initialize-worker-workspace":
-        marker = workspace_service.initialize_worker_workspace(
-            args.directory,
-            run_id=args.campaign_run_id,
-            storage_root=args.storage_root,
-        )
-        print(marker)
-        return 0
-    if args.command == "cleanup-worker-workspace":
-        workspace_service.cleanup_worker_workspace(
-            args.directory,
-            run_id=args.campaign_run_id,
-            storage_root=args.storage_root,
-            allow_active_job_id=os.environ.get("SLURM_JOB_ID"),
-        )
-        return 0
     if args.command == "validate-config" and args.only_batch is None:
         campaign = config_service.load_campaign_config(
             args.config,
             authored_value=args.authored_value_json,
-            require_executable=not args.allow_incomplete,
             scientific_overrides=_scientific_overrides(args),
             execution_overrides=_execution_overrides(args),
         )
-        gates = readiness_service.campaign_unresolved_gates(args.config, authored_value=args.authored_value_json)
-        print(json.dumps(_campaign_summary(campaign, unresolved_gates=gates), sort_keys=True))
+        print(json.dumps(_campaign_summary(campaign), sort_keys=True))
         return 0
     if args.command == "campaign-status":
-        status = campaign_runtime.campaign_status(
-            args.campaign_run_id,
-            storage_root=args.storage_root,
-            query_scheduler=not args.no_scheduler,
-        )
-        if args.max_active_cases is not None and args.format not in {"summary", "monitor"}:
-            message = "--max-active-cases requires --format summary or monitor."
-            raise ValueError(message)
-        if args.format == "state":
-            print(status["campaign_state"])
-        elif args.format == "summary":
-            print(
-                campaign_status_service.format_campaign_status_summary(
-                    status,
-                    max_active_cases=args.max_active_cases,
-                )
-            )
-        elif args.format == "monitor":
-            print(
-                campaign_status_service.format_campaign_monitor(
-                    status,
-                    max_active_cases=(8 if args.max_active_cases is None else args.max_active_cases),
-                )
-            )
-        else:
-            print(json.dumps(status, sort_keys=True))
-        return 0
-    if args.command == "campaign-accounting":
-        accounting = campaign_runtime.campaign_accounting(
-            args.campaign_run_id,
-            storage_root=args.storage_root,
-        )
-        print(json.dumps(accounting, sort_keys=True))
+        print(json.dumps(campaign_runtime.campaign_status(args.campaign_run_id, storage_root=args.storage_root), sort_keys=True))
         return 0
     if args.command == "cancel-campaign":
         receipt = campaign_runtime.cancel_campaign(
@@ -624,13 +457,6 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
             force=args.force,
         )
         print(json.dumps(receipt, sort_keys=True))
-        return 0
-    if args.command == "feed-campaign":
-        manifest = campaign_runtime.feed_campaign(
-            args.campaign_run_id,
-            storage_root=args.storage_root,
-        )
-        print(json.dumps(manifest, sort_keys=True))
         return 0
     if args.command == "declare-candidate-failure":
         path = campaign_runtime.declare_candidate_failure(
@@ -658,7 +484,6 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
         manifest = campaign_runtime.resume_campaign(
             args.campaign_run_id,
             storage_root=args.storage_root,
-            metadata_only=args.metadata_only,
             reclassified=reclassified,
         )
         print(json.dumps(_resume_summary(manifest, reclassified=reclassified, storage_root=args.storage_root), sort_keys=True))
@@ -687,7 +512,7 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
         )
         print(_case_end_line(args, outcome.status))
         return 0
-    if args.command in {"plan-campaign", "prepare-campaign-inputs", "submit-campaign"}:
+    if args.command in {"prepare-campaign-inputs", "submit-campaign"}:
         campaign = config_service.load_campaign_config(
             args.config,
             authored_value=args.authored_value_json,
@@ -695,14 +520,6 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
             execution_overrides=_execution_overrides(args),
         )
         campaign = campaign.select_batches(None if args.only_batch is None else (args.only_batch,))
-        if args.command == "plan-campaign":
-            campaign_plan = campaign_runtime.plan_campaign(
-                campaign,
-                git_commit=args.git_commit,
-                storage_root=args.storage_root,
-            )
-            print(json.dumps(campaign_plan, sort_keys=True))
-            return 0
         if args.command == "prepare-campaign-inputs":
             readiness = input_service.prepare_campaign_inputs(
                 campaign,
@@ -719,7 +536,6 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
             progress=_print_workflow_progress,
             inputs_prepared=args.inputs_prepared,
             max_admission_cases=args.max_admission_cases,
-            metadata_only=args.metadata_only,
         )
         print(json.dumps(manifest, sort_keys=True))
         return 0
@@ -739,35 +555,9 @@ def _dispatch(args: argparse.Namespace) -> int:  # noqa: C901, PLR0911, PLR0912 
         )
         print(json.dumps(response, sort_keys=True))
         return 0
-    config = _load(args)
     if args.command == "validate-config":
+        config = config_service.load_generation_config(args.config, only_batch=args.only_batch)
         print(json.dumps(_summary(config), sort_keys=True))
-        return 0
-    if args.command == "generate-case":
-        bundle = case_service.generate_case_input_bundle(config, args.case_index, args.destination)
-        print(bundle.directory)
-        return 0
-    if args.command == "prepare-case":
-        prepared = runtime_service.prepare_case_work_directory(
-            config,
-            args.case_index,
-            storage_root=args.storage_root,
-            work_root=args.work_root,
-        )
-        print(prepared.work_directory)
-        return 0
-    if args.command == "validate-case":
-        provenance = runtime_service.validate_completed_case(config, args.case_index, storage_root=args.storage_root)
-        print(
-            json.dumps(
-                {
-                    "status": "valid",
-                    "case_id": provenance["case_id"],
-                    "simulation_case_id": provenance["simulation_case_id"],
-                },
-                sort_keys=True,
-            )
-        )
         return 0
     message = f"Unsupported generation command: {args.command!r}."
     raise ValueError(message)
@@ -835,27 +625,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(args)
     except Exception as error:  # noqa: BLE001 -- CLI boundary reports actionable domain errors
-        if args.command == "validate-config":
-            details = config_service.validation_error_details(args.config, error)
-            print(json.dumps(details, sort_keys=True), file=sys.stderr)
-        else:
-            classified = False
-            if args.command == "run-campaign-case":
-                # Nothing parses this step's output. The reason is stated in words, and a stop the runtime classified itself
-                # (stall, timeout, solver error) is fully stated by that line and gets no JSON error event.
-                reason = str(error).splitlines()[0] if str(error) else type(error).__name__
-                print(f"{_case_label(args)} stopped: {reason}", file=sys.stderr)
-                print(_case_end_line(args, "failed", reason))
-                classified = getattr(error, "runtime_reason", None) is not None
-            if not classified:
-                print(
-                    json.dumps(
-                        _cli_error_payload(args, error),
-                        ensure_ascii=True,
-                        sort_keys=True,
-                    ),
-                    file=sys.stderr,
-                )
+        classified = False
+        if args.command == "run-campaign-case":
+            # Nothing parses this step's output. The reason is stated in words, and a stop the runtime classified itself
+            # (stall, timeout, solver error) is fully stated by that line and gets no JSON error event.
+            reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+            print(f"{_case_label(args)} stopped: {reason}", file=sys.stderr)
+            print(_case_end_line(args, "interrupted" if isinstance(error, runtime_service.CaseInterruptedError) else "failed", reason))
+            classified = getattr(error, "runtime_reason", None) is not None
+        if not classified:
+            print(
+                json.dumps(
+                    _cli_error_payload(args, error),
+                    ensure_ascii=True,
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
         return 2
     finally:
         if args.command == "run-node-worker":

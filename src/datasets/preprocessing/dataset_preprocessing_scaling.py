@@ -25,10 +25,8 @@ from __future__ import annotations
 
 import copy
 import pickle
-import re
 import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Final
 
 import torch
@@ -41,8 +39,7 @@ if TYPE_CHECKING:
     from src.datasets.preprocessing import dataset_preprocessing_splits as splits
 
 SCALING_ARTIFACT_SCHEMA_KIND: Final = "train_scaling_artifact"
-_ARTIFACT_KEYS: Final = frozenset({"schema_kind", "identity", "identity_sha256", "producer", "state"})
-_SHA256_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
+_ARTIFACT_KEYS: Final = frozenset({"schema_kind", "identity", "producer", "state"})
 StartupCallback = Callable[[str, Mapping[str, Any]], None]
 
 
@@ -64,7 +61,6 @@ def build_scaling_artifact(identity: Mapping[str, Any], state: Mapping[str, Any]
     return {
         "schema_kind": SCALING_ARTIFACT_SCHEMA_KIND,
         "identity": copy.deepcopy(dict(identity)),
-        "identity_sha256": common.serialization.canonical_json_sha256(dict(identity)),
         "producer": {"model_sha256": model_sha256},
         "state": dict(state),
     }
@@ -75,13 +71,13 @@ def _cache_key(identity: Mapping[str, Any], producer: Mapping[str, Any]) -> str:
     return common.serialization.canonical_json_sha256({"identity": dict(identity), "producer": dict(producer)})
 
 
-def admit_scaling_artifact(value: Any, *, identity: Mapping[str, Any]) -> dict[str, Any]:
+def admit_scaling_artifact(value: Mapping[str, Any], *, identity: Mapping[str, Any]) -> dict[str, Any]:
     """
     Admit one persisted or cached scaling artifact under its exact expected identity.
 
     Parameters
     ----------
-    value : Any
+    value : Mapping[str, Any]
         Loaded artifact envelope.
     identity : Mapping[str, Any]
         Expected scaling identity (:func:`scaling_identity`).
@@ -89,27 +85,16 @@ def admit_scaling_artifact(value: Any, *, identity: Mapping[str, Any]) -> dict[s
     Returns
     -------
     dict[str, Any]
-        The task-fitted state; the task reconstructs and validates it.
+        The task-fitted state, which ``normalization`` rebuilds.
 
     Raises
     ------
     ValueError
-        If the envelope schema, its identity digest, its recorded producer evidence or its identity differ from the
-        expectation. The recorded model digest is evidence and is never compared with the running code here.
+        If the envelope schema or its identity differs from the expectation. The recorded model digest is evidence and
+        is never compared with the running code here.
 
     """
-    if (
-        not isinstance(value, dict)
-        or set(value) != _ARTIFACT_KEYS
-        or value["schema_kind"] != SCALING_ARTIFACT_SCHEMA_KIND
-        or not isinstance(value["identity"], dict)
-        or value["identity_sha256"] != common.serialization.canonical_json_sha256(value["identity"])
-        or not isinstance(value["producer"], dict)
-        or set(value["producer"]) != {"model_sha256"}
-        or not isinstance(value["producer"]["model_sha256"], str)
-        or _SHA256_PATTERN.fullmatch(value["producer"]["model_sha256"]) is None
-        or not isinstance(value["state"], dict)
-    ):
+    if set(value) != _ARTIFACT_KEYS or value["schema_kind"] != SCALING_ARTIFACT_SCHEMA_KIND:
         msg = "Scaling artifact does not match the current train_scaling_artifact schema."
         raise ValueError(msg)
     if value["identity"] != dict(identity):
@@ -179,7 +164,7 @@ def fit_or_load_scaling(
     restored : Mapping[str, Any] | None, optional
         Artifact of a resumed run or stage handoff; admitted under ``identity`` instead of the cache.
     startup_callback : Callable or None, optional
-        Receives ``scaler_cache`` events (``hit``, ``miss`` or ``unavailable``) and the fit phase.
+        Receives ``scaler_cache`` events (``hit`` or ``miss``) and the fit phase.
 
     Returns
     -------
@@ -200,18 +185,8 @@ def fit_or_load_scaling(
     key = _cache_key(identity, {"model_sha256": model_sha256})
     cache_root = common.paths.get_scaling_cache_root(storage_root=storage_root)
     path = cache_root / f"{key}.pt"
-    stack = ExitStack()
-    try:
-        stack.enter_context(common.locking.exclusive_file_lock(cache_root / "locks" / f"{key}.lock", blocking=True))
-    except OSError as error:
-        stack.close()
-        _emit(startup_callback, "scaler_cache", state="unavailable", reason=type(error).__name__)
-        return _fit(identity, fit, startup_callback, model_sha256=model_sha256)
-    with stack:
-        if path.exists() or path.is_symlink():
-            if path.is_symlink() or not path.is_file():
-                msg = f"Scaling cache entry is unsafe: {path}."
-                raise ValueError(msg)
+    with common.locking.exclusive_file_lock(cache_root / "locks" / f"{key}.lock", blocking=True):
+        if path.exists():
             cached = read_scaling_artifact(path)
             admit_scaling_artifact(cached, identity=identity)
             if _cache_key(cached["identity"], cached["producer"]) != key:
@@ -221,8 +196,5 @@ def fit_or_load_scaling(
             return cached
         _emit(startup_callback, "scaler_cache", state="miss", key=key)
         artifact = _fit(identity, fit, startup_callback, model_sha256=model_sha256)
-        try:
-            common.serialization.atomic_torch_save(artifact, path)
-        except OSError as error:
-            _emit(startup_callback, "scaler_cache", state="unavailable", reason=type(error).__name__)
+        common.serialization.atomic_torch_save(artifact, path)
         return artifact

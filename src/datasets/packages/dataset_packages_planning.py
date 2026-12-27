@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Resolve exact successful source references through Generation admission
-  - Reject repeated physical cases and incompatible grid or view evidence
+  - Reject incompatible grid, view or steady-conditioning evidence
   - Preserve complete source design provenance and selected membership
   - Bind each contributing Source's replacement policy and all candidate outcomes to the selection
 
@@ -27,7 +27,6 @@ import h5py
 import numpy as np
 
 from src import common
-from src.datasets.contracts import dataset_contracts_views as views
 from src.generation.publication import generation_publication_catalog as catalog
 
 from . import dataset_packages_selection as selection
@@ -88,33 +87,19 @@ def prepare_dataset_selection(
     dataset_view = authored["dataset_view"]
     cases: list[catalog.AdmittedRawCase] = []
     identities: list[dict[str, Any]] = []
-    physical_inputs: set[str] = set()
-    simulations: set[str] = set()
     package_ids: set[str] = set()
     first_grid: dict[str, Any] | None = None
     steady_conditioning_digest: str | None = None
     designs = [(reference["campaign_name"], reference["campaign_digest"]) for reference in authored["source_cases"]]
-    # An ordered request's declared Source is checked with its references, so a request that came with them is refused before any read.
-    declared = authored["selection"]["source_names"] if authored["selection"]["kind"] == "design_order" else ()
-    selection.require_sobol_sources(source_task, source_names=declared, designs=designs, storage_root=storage_root)
+    selection.require_sobol_sources(source_task, designs=designs, storage_root=storage_root)
     # One call reads each Source's campaign evidence once; every case keeps its own admission checks.
     admissions = catalog.resolve_raw_case_references(source_task, authored["source_cases"], storage_root=storage_root)
-    for reference, admitted in zip(authored["source_cases"], admissions, strict=True):
+    for admitted in admissions:
         identity = admitted.source_identity
         design = admitted.design_provenance
-        if any(identity.get(key) != expected for key, expected in reference.items()):
-            msg = "Generation admitted case differs from the exact Dataset source reference."
-            raise ValueError(msg)
-        if identity.get("task") != source_task or not isinstance(design, dict):
-            msg = "Generation admitted case lacks its source task or design provenance."
-            raise ValueError(msg)
-        views.validate_view_for_profile(dataset_view, source_task)
         payload = admitted.case.metadata_payload()
         if dataset_view not in payload["available_learning_views"]:
             msg = f"Source case does not provide Dataset view {dataset_view!r}."
-            raise ValueError(msg)
-        if payload.get("material_role") is not None or payload.get("evaluation_regime") is not None:
-            msg = "Source case carries a material role or evaluation regime; physical Sources are role-free."
             raise ValueError(msg)
         if dataset_view == "steady_flow":
             conditioning = payload.get("steady_flow_conditioning")
@@ -127,13 +112,6 @@ def prepare_dataset_selection(
             elif declared_digest != steady_conditioning_digest:
                 msg = "Steady Dataset sources have incompatible package-fixed stationary conditioning."
                 raise ValueError(msg)
-        case_input_id = str(identity["case_input_id"])
-        simulation_case_id = str(identity["simulation_case_id"])
-        if case_input_id in physical_inputs or simulation_case_id in simulations:
-            msg = "Dataset selection repeats a physical source input or simulation through an alias."
-            raise ValueError(msg)
-        physical_inputs.add(case_input_id)
-        simulations.add(simulation_case_id)
         package_id = _package_case_id(identity)
         if package_id in package_ids:
             msg = "Dataset source case IDs collide."

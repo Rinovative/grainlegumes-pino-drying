@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check the run start block, the event line, the end line, the startup line and the Optuna lines
-  - Check that only an interrupted run is advised the rerun that continues it
+  - Check that every failed or interrupted run is advised the rerun of the same command
   - Check that paths are relative to the storage root and credentials never reach diagnostics
 
 Design principles:
@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 from support import configs
 
-from src import common, experiments
+from src import experiments
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -95,11 +95,12 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     # A controlled clock: training starts 4 s after the reporter, whatever this test's own setup took.
     monkeypatch.setattr(experiments.console.time, "perf_counter", lambda: reporter._started + 4.0)
     reporter.startup_phase("training_start", {"updates_per_epoch": 1})
+    # A matched stage ends on its supervised transitions; the line shows them, not the units, against the budget.
     budget = {
-        "unit": "units",
+        "unit": "supervised_transitions",
         "total": 40,
-        "units": 40,
-        "supervised_transitions": 40,
+        "units": 2,
+        "supervised_transitions": 42,
         "train_seconds": 9.5,
         "validated_point": 20,
         "skipped_points": [],
@@ -120,7 +121,7 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     assert "[" not in evaluated  # a single loss term is not repeated as a component
     assert end.split()[0] == "completed"
     assert _field(end, r"\b(\d+) epochs\b") == ("3",)
-    assert _field(end, r"\b(\d+) of (\d+) (\w+)") == ("40", "40", "units")
+    assert _field(end, r"\b(\d+) of (\d+) (\w+)") == ("42", "40", "supervised_transitions")
     assert _seconds(_field(end, rf"({_DURATION}) optimisation")[0]) == pytest.approx(budget["train_seconds"], abs=0.5)
     assert _field(end, r"\bbest epoch (\d+)") == ("2",)
     assert float(_field(end, rf"\b{re.escape(reporter.objective_id)} (\S+)")[0]) == pytest.approx(0.01234, rel=1e-3)
@@ -140,32 +141,6 @@ def test_start_block_names_the_loader_workers_that_actually_run(
     reporter.startup(resolved_device="cpu")
     data_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("data "))
     assert data_line.endswith("| workers 4")
-
-
-def test_end_line_names_a_supervised_transition_budget_and_reports_the_optimisation_seconds(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A matched stage ends on its supervised transitions; the line shows them against the budget and the measured seconds beside."""
-    reporter = _reporter(tmp_path, monkeypatch)
-    budget = {
-        "unit": "supervised_transitions",
-        "total": 40,
-        "units": 2,
-        "supervised_transitions": 42,
-        "train_seconds": 10.2,
-        "validated_point": 20,
-        "skipped_points": [],
-    }
-
-    reporter.final({"best_epoch": 3, "completed_epoch": 3, "best_metric": 0.5, "budget": budget}, total_wall_seconds=30.0)
-
-    end = capsys.readouterr().out
-    assert end.split()[0] == "completed"
-    assert _field(end, r"\b(\d+) epochs\b") == ("3",)
-    assert _field(end, r"\b(\d+) of (\d+) (\w+)") == ("42", "40", "supervised_transitions")
-    assert _seconds(_field(end, rf"({_DURATION}) optimisation")[0]) == pytest.approx(budget["train_seconds"], abs=0.5)
 
 
 def test_loss_components_share_the_epoch_line_only_when_several_remain(
@@ -205,25 +180,21 @@ def test_startup_phases_print_one_line_and_failures_name_the_last_phase(
         assert expected in line
 
 
-def test_only_an_interrupted_run_is_advised_the_rerun_that_continues_it(
+def test_a_failed_and_an_interrupted_run_are_advised_the_same_rerun(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failed run never continues, also beside its last checkpoint, so its next step advises no rerun; an interrupted one keeps it."""
+    """The rerun of the same command decides whether the run continues, restarts or is refused, so every end advises it."""
     reporter = _reporter(tmp_path, monkeypatch)
-    last = common.paths.resolve_last_checkpoint_file(reporter.run_dir)
-    last.parent.mkdir(parents=True)
-    last.write_bytes(b"")
 
     reporter.failure(RuntimeError("boom"), status="failed")
-    failed = capsys.readouterr().err
+    failed = capsys.readouterr().err.splitlines()[-1]
     reporter.failure(KeyboardInterrupt(), status="interrupted")
-    interrupted = capsys.readouterr().err
+    interrupted = capsys.readouterr().err.splitlines()[-1]
 
-    assert "next:" in failed
-    assert "rerun" not in failed.lower()
-    assert "rerun" in interrupted
+    assert "rerun the same command" in failed
+    assert failed == interrupted
 
 
 def test_console_failure_does_not_disclose_secrets(

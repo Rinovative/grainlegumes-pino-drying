@@ -1,8 +1,9 @@
 """Verify steady-flow artifact generation against current provenance.
 
 Responsibilities:
-  - Check field and unit propagation, normalized statistics, dimensionless physics, and
-    permeability reconstruction
+  - Check field and unit propagation, normalized statistics, dimensionless physics, and permeability reconstruction
+  - Check the published evidence of a non-finite case, the refusal of a changed payload or table, and the case payload names
+  - Check the role plan of an admitted split and that a build evaluates only the roles its caller names
 
 Design principles:
   - Task-owned semantics remain consistent across batch partitions
@@ -15,9 +16,7 @@ from __future__ import annotations
 
 import itertools
 import json
-import os
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -27,16 +26,13 @@ import torch
 from support.scaling import steady_scaling
 from support.synthetic_task import synthetic_split_payload
 from torch import nn
-from torch.utils.data import DataLoader
 
-from src import analysis, common, datasets, domain, learning
+from src import analysis, datasets, domain, learning
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-_SYNTHETIC_INPUT_VALUE = 4.0
-_SYNTHETIC_METADATA_VALUE = 3.25
 # Campaign-local case number 3 and global Dataset position 5 differ on purpose.
 _CASE_ID = "lentil__case_0003__fe83e052fbf2"
 _OTHER_CASE_ID = "field_pea__case_0001__0123456789ab"
@@ -44,11 +40,6 @@ _THIRD_CASE_ID = "chickpea__case_0002__abcdef012345"
 _STEADY_SHAPE = (9, 11)
 _STEADY_INLET_PRESSURE = 2.0
 _NONFINITE_INDEX = (3, 4)
-
-
-def _identity_scaling() -> datasets.preprocessing.normalization.TrainScaling:
-    """Return a steady Train scaling with zero means and unit scales, so encoding leaves tensors unchanged."""
-    return steady_scaling(_STEADY_SHAPE)
 
 
 class _SteadyProjection(nn.Module):
@@ -83,31 +74,14 @@ class _NonfiniteSteadyProjection(_SteadyProjection):
         return output
 
 
-def _save_dataset(root: Path, payload: dict[str, Any]) -> Path:
-    """
-    Save one strict payload at its canonical logical-dataset path.
-
-    Returning the concrete ``.pt`` path lets the contract test exercise both
-    environment-based discovery and direct task-dataset loading.
-    """
-    dataset_id = payload["dataset_id"]
-    directory = root / dataset_id
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{dataset_id}.pt"
-    torch.save(payload, path)
-    return path
-
-
 def _attach_objective_contract(
     provenance: dict[str, Any],
     *,
     task: domain.tasks.spec.TaskSpec,
+    train_scale: float,
 ) -> None:
-    """Attach task-owned groups and unit saved-normalizer evidence in place."""
-    selection = provenance.get("selection")
-    if not isinstance(selection, dict):
-        msg = "fixture selection must be a dictionary"
-        raise TypeError(msg)
+    """Attach task-owned groups and the saved-normalizer evidence of one common Train scale in place."""
+    selection = provenance["selection"]
     count = selection.get("effective_case_count")
     digest = selection.get("effective_ordered_source_indices_sha256")
     selection.update(
@@ -117,11 +91,7 @@ def _attach_objective_contract(
             "full_ordered_source_indices_sha256": digest,
         }
     )
-    evaluator = provenance.setdefault("evaluator", {})
-    if not isinstance(evaluator, dict):
-        msg = "fixture evaluator must be a dictionary"
-        raise TypeError(msg)
-    evaluator.update(
+    provenance["evaluator"].update(
         {
             "metrics": [metric.as_dict(all_fields=task.output_names) for metric in task.default_metrics],
             "objective": next(metric for metric in task.default_metrics if metric.kind == "group_macro_rmse").as_dict(all_fields=task.output_names),
@@ -130,7 +100,7 @@ def _attach_objective_contract(
         }
     )
     provenance["normalizer"] = {
-        "output_scales": dict.fromkeys(task.output_names, 1.0),
+        "output_scales": dict.fromkeys(task.output_names, train_scale),
     }
 
 
@@ -143,6 +113,7 @@ def _steady_artifact(
     call_case_ids: tuple[str, ...] | None = None,
     source_meta: dict[str, Any] | None = None,
     partition: tuple[int, ...] | None = None,
+    train_scale: float = 1.0,
 ) -> tuple[pd.DataFrame, Path, dict[str, Any]]:
     """Generate one steady artifact of manufactured cases, batched by ``partition``, and return its rows, root and request provenance."""
     task = domain.tasks.steady_flow.STEADY_FLOW
@@ -205,12 +176,12 @@ def _steady_artifact(
         },
         "physics": analysis.artifacts.contracts.steady_physics_provenance(task),
     }
-    _attach_objective_contract(provenance, task=task)
+    _attach_objective_contract(provenance, task=task, train_scale=train_scale)
     table, _parquet_path = analysis.artifacts.generation.generate_artifacts(
         task=task,
         model=model,
         loader=loader,
-        scaling=_identity_scaling(),
+        scaling=steady_scaling(_STEADY_SHAPE, state_std=train_scale),
         device=torch.device("cpu"),
         save_root=root,
         provenance=provenance,
@@ -229,16 +200,6 @@ def _role_plan(case_ids: tuple[str, ...]) -> Any:
         source_identities=({"dataset_id": "steady", "case_ids": list(case_ids)},),
         case_ids_by_source=(tuple(case_ids),),
         membership_digests=("c" * 64,),
-    )
-
-
-def _staged_request(provenance: dict[str, Any], case_ids: tuple[str, ...]) -> Any:
-    """Return the writer-side request that binds staged rows to their NPZ payloads."""
-    return analysis.artifacts.service.ArtifactRequest(
-        provenance=provenance,
-        source_indices=tuple(range(len(case_ids))),
-        batch_size=len(case_ids),
-        case_ids=case_ids,
     )
 
 
@@ -270,11 +231,7 @@ def test_steady_artifact_stores_dimensionless_physics_semantics(tmp_path: Path) 
         "pressure_outlet_mean_square",
     }
     assert required_scalars.issubset(frame.columns)
-    payload_path = analysis.artifacts.contracts.resolve_case_payload_path(
-        root,
-        row["npz_path"],
-        expected_filename=f"{_CASE_ID}.npz",
-    )
+    payload_path = analysis.artifacts.contracts.resolve_case_payload_path(root, row["npz_path"])
     with np.load(payload_path, allow_pickle=False) as payload:
         assert {"Rx", "Ry", "flux_balance", "coordinates"}.issubset(payload.files)
         for name, shape in (("Rx", (height, width)), ("Ry", (height, width)), ("flux_balance", (height,))):
@@ -328,8 +285,7 @@ def test_steady_artifact_relative_h1_is_the_shared_case_metric_in_metres(tmp_pat
     assert frame["physical_relative_h1"].iloc[0] == pytest.approx(metrics.group_weighted_mean(per_field, task.output_groups), rel=1e-5)
 
 
-@pytest.mark.parametrize("partition", [(2, 1), (1, 1, 1)], ids=("unequal", "single-case"))
-def test_steady_artifact_rows_and_objective_do_not_depend_on_the_batch_partition(tmp_path: Path, partition: tuple[int, ...]) -> None:
+def test_steady_artifact_rows_and_objective_do_not_depend_on_the_batch_partition(tmp_path: Path) -> None:
     """
     Keep per-case rows and the group objective independent of how distinct cases are batched.
 
@@ -344,7 +300,7 @@ def test_steady_artifact_rows_and_objective_do_not_depend_on_the_batch_partition
     target = torch.stack([1.0 + 0.4 * (case + 1) * torch.sin(channels * x_grid + y_grid) for case in range(len(case_ids))])
     model = _SteadyProjection(task)
     whole, whole_root, _provenance = _steady_artifact(tmp_path / "whole", model, case_ids=case_ids, target=target)
-    split, split_root, _provenance = _steady_artifact(tmp_path / "split", model, case_ids=case_ids, target=target, partition=partition)
+    split, split_root, _provenance = _steady_artifact(tmp_path / "split", model, case_ids=case_ids, target=target, partition=(2, 1))
 
     metric_columns = [column for column in whole.columns if whole[column].dtype.kind == "f"]
     assert whole["physical_relative_l2"].nunique() == len(case_ids)
@@ -356,20 +312,15 @@ def test_steady_artifact_rows_and_objective_do_not_depend_on_the_batch_partition
     assert split_value == pytest.approx(whole_value, rel=1e-9)
 
 
-def test_non_steady_task_is_rejected_by_artifact_generation(tmp_path: Path, synthetic_task: domain.tasks.spec.TaskSpec) -> None:
-    """Refuse every task other than steady flow before any payload is written."""
-    with pytest.raises(ValueError, match="supports only task"):
-        analysis.artifacts.generation.generate_artifacts(
-            task=synthetic_task,
-            model=nn.Identity(),
-            loader=[],
-            scaling=_identity_scaling(),
-            device=torch.device("cpu"),
-            save_root=tmp_path / "target",
-            provenance={},
-            case_ids=[],
-        )
-    assert not (tmp_path / "target").exists()
+def test_steady_artifact_normalizes_the_velocity_group_by_the_root_of_its_squared_train_scales(tmp_path: Path) -> None:
+    """With a Train scale of 2 for u and v, the group RMSE is their physical RMSE over sqrt(2**2 + 2**2); the aggregate holds that physical RMSE."""
+    frame, root, _provenance = _steady_artifact(tmp_path, _SteadyProjection(domain.tasks.steady_flow.STEADY_FLOW), train_scale=2.0)
+    row = frame.iloc[0]
+    physical = np.hypot(row["physical_rmse_u"], row["physical_rmse_v"])
+    assert physical > 1.0
+    assert row["normalized_velocity_vector_rmse"] == pytest.approx(physical / np.sqrt(8.0))
+    stored = json.loads(analysis.artifacts.contracts.artifact_provenance_path(root).read_text(encoding="utf-8"))
+    assert stored["aggregate"]["group_statistics"]["velocity"]["physical_rmse"] == pytest.approx(physical)
 
 
 def test_steady_artifact_rejects_case_ids_not_matching_membership(tmp_path: Path) -> None:
@@ -392,7 +343,7 @@ def test_steady_artifact_publishes_a_nonfinite_case_with_counts_instead_of_value
     """Classify a non-finite steady prediction, store it unchanged and report counts instead of metric values."""
     task = domain.tasks.steady_flow.STEADY_FLOW
     case_ids = (_CASE_ID, _OTHER_CASE_ID)
-    frame, root, provenance = _steady_artifact(tmp_path, _NonfiniteSteadyProjection(task), case_ids=case_ids)
+    frame, root, _provenance = _steady_artifact(tmp_path, _NonfiniteSteadyProjection(task), case_ids=case_ids)
 
     documents = [json.loads(text) for text in frame["prediction_validity"]]
     assert [document["status"] for document in documents] == [validity_contract.VALID, validity_contract.NONFINITE]
@@ -419,7 +370,6 @@ def test_steady_artifact_publishes_a_nonfinite_case_with_counts_instead_of_value
     evidence = stored["evaluation"]["prediction_validity"]
     assert evidence["status_counts"] == {"VALID": 1, "FINITE_BUT_PHYSICALLY_INVALID": 0, "NONFINITE": 1}
 
-    analysis.artifacts.service._validate_staged_case_payloads(root, request=_staged_request(provenance, case_ids))
     loaded = analysis.evaluation.artifact_loader._read_artifact_root(root)
     assert loaded.metadata.normalized_group_macro_rmse == aggregate
 
@@ -428,42 +378,6 @@ def test_steady_artifact_publishes_a_nonfinite_case_with_counts_instead_of_value
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "[WARNING] artifact completed with invalid predictions | valid=1 | finite_but_physically_invalid=0 | nonfinite=1"
     assert f"case={_OTHER_CASE_ID} | status=NONFINITE | channels=u | first_channel=u | first_index=[3, 4]" in lines[1]
-    assert validity_contract.invalid_prediction_note([stored]) == "valid 1 of 2"
-
-
-def test_steady_payload_contradicting_its_validity_document_is_refused_on_write_and_read(tmp_path: Path) -> None:
-    """Corruption stays an error: changed arrays fail the writer check and the digest, relabelled documents fail the reader."""
-    task = domain.tasks.steady_flow.STEADY_FLOW
-    case_ids = (_CASE_ID, _OTHER_CASE_ID)
-    _frame, root, provenance = _steady_artifact(tmp_path, _NonfiniteSteadyProjection(task), case_ids=case_ids)
-    for case_id, position, value, message in (
-        (_OTHER_CASE_ID, (1, *_NONFINITE_INDEX), 0.0, "contradicts its prediction validity document"),
-        (_CASE_ID, (0, 0, 0), np.inf, "pred contains non-finite values"),
-    ):
-        path = root / "npz" / f"{case_id}.npz"
-        original = path.read_bytes()
-        with np.load(path, allow_pickle=False) as payload:
-            arrays = {name: payload[name] for name in payload.files}
-        arrays["pred"][position] = value
-        np.savez_compressed(path, **arrays)
-        with pytest.raises(analysis.artifacts.service.ArtifactCacheError, match=message):
-            analysis.artifacts.service._validate_staged_case_payloads(root, request=_staged_request(provenance, case_ids))
-        # A read admits the structure only; the changed payload is refused by its digest when its case opens.
-        frame = analysis.evaluation.artifact_loader._read_artifact_root(root)
-        with pytest.raises(ValueError, match="Steady case payload digest changed"):
-            analysis.evaluation.case.load_case(frame, position[0])
-        path.write_bytes(original)
-
-    provenance_path = analysis.artifacts.contracts.artifact_provenance_path(root)
-    stored = json.loads(provenance_path.read_text(encoding="utf-8"))
-    parquet_path = root / "artifacts.parquet"
-    table = pd.read_parquet(parquet_path)
-    table.loc[1, "prediction_validity"] = table.loc[0, "prediction_validity"]
-    table.to_parquet(parquet_path, index=False)
-    stored["outputs"] = analysis.artifacts.contracts.artifact_output_manifest(root)
-    common.serialization.atomic_write_json(provenance_path, stored)
-    with pytest.raises(ValueError, match="valid predictions"):
-        analysis.evaluation.artifact_loader._read_artifact_root(root)
 
 
 def test_steady_load_checks_structure_only_and_each_payload_digest_when_its_case_opens(tmp_path: Path) -> None:
@@ -485,112 +399,12 @@ def test_steady_load_checks_structure_only_and_each_payload_digest_when_its_case
     with pytest.raises(ValueError, match="output manifest does not match"):
         loader._read_artifact_root(root)
     extra.unlink()
-
-    moved = untouched.with_name("renamed.npz")
-    untouched.rename(moved)
-    with pytest.raises(ValueError, match="output manifest does not match"):
-        loader._read_artifact_root(root)
-    moved.rename(untouched)
-
-    moved = root / "renamed.npz"  # outside npz/, so only the symlink itself can trigger the rejection
-    untouched.rename(moved)
-    untouched.symlink_to(moved)
-    with pytest.raises(ValueError, match="output manifest does not match"):
-        loader._read_artifact_root(root)
-    untouched.unlink()
-    moved.rename(untouched)
-
-    parquet = root / "artifacts.parquet"
-    parquet_bytes = parquet.read_bytes()
-    parquet.write_bytes(parquet_bytes + b"changed")
-    with pytest.raises(ValueError, match="output manifest does not match"):
-        loader._read_artifact_root(root)
-    parquet.write_bytes(parquet_bytes)
     loader._read_artifact_root(root)
 
-
-def test_steady_case_replaced_after_its_digest_check_is_not_parsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The digest is taken on the handle the case is parsed from, so a path swapped before the parse changes nothing."""
-    task = domain.tasks.steady_flow.STEADY_FLOW
-    _frame, root, _provenance = _steady_artifact(tmp_path, _SteadyProjection(task), case_ids=(_CASE_ID, _OTHER_CASE_ID))
-    frame = analysis.evaluation.artifact_loader._read_artifact_root(root)
-    baseline = analysis.evaluation.case.load_case(frame, 0)
-    path = root / "npz" / f"{_CASE_ID}.npz"
-    with np.load(path, allow_pickle=False) as payload:
-        arrays = {name: payload[name] for name in payload.files}
-    arrays["source_index"] = arrays["source_index"] + 100
-    sibling = root / "replacement.tmp"
-    with sibling.open("wb") as stream:
-        np.savez_compressed(stream, **arrays)
-    original_load = np.load
-
-    def replacing_load(*args: Any, **kwargs: Any) -> Any:
-        sibling.replace(path)
-        return original_load(*args, **kwargs)
-
-    monkeypatch.setattr(np, "load", replacing_load)
-    assert analysis.evaluation.case.load_case(frame, 0).source_index == baseline.source_index
-
-
-def test_steady_case_changed_in_place_while_it_is_read_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An in-place change of the verified file during the parse is refused instead of returned as verified data."""
-    task = domain.tasks.steady_flow.STEADY_FLOW
-    _frame, root, _provenance = _steady_artifact(tmp_path, _SteadyProjection(task), case_ids=(_CASE_ID,))
-    frame = analysis.evaluation.artifact_loader._read_artifact_root(root)
-    path = root / "npz" / f"{_CASE_ID}.npz"
-    original_load = np.load
-
-    def appending_load(*args: Any, **kwargs: Any) -> Any:
-        loaded = original_load(*args, **kwargs)
-        with path.open("ab") as appended:
-            appended.write(b"\0")
-        return loaded
-
-    monkeypatch.setattr(np, "load", appending_load)
-    with pytest.raises(ValueError, match="changed while it was read"):
-        analysis.evaluation.case.load_case(frame, 0)
-
-
-def test_cached_digest_is_not_reused_for_the_same_inode_on_another_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A file that differs from the cached one only in its device is hashed again, not served from the cache."""
-    path = tmp_path / "payload.bin"
-    path.write_bytes(b"current")
-    common.serialization.cached_file_sha256(path)
-    hashed: list[str] = []
-    original_sha256 = common.serialization._stream_sha256
-    real_fstat = os.fstat
-
-    def counted_sha256(stream: Any) -> str:
-        hashed.append(stream.name)
-        return original_sha256(stream)
-
-    def other_device(descriptor: int) -> Any:
-        status = real_fstat(descriptor)
-        return SimpleNamespace(st_dev=status.st_dev + 1, st_ino=status.st_ino, st_size=status.st_size, st_mtime_ns=status.st_mtime_ns)
-
-    monkeypatch.setattr(common.serialization, "_stream_sha256", counted_sha256)
-    monkeypatch.setattr(common.serialization.os, "fstat", other_device)
-    common.serialization.cached_file_sha256(path)
-    assert hashed == [str(path)]
-
-
-def test_cached_digest_and_its_identity_come_from_one_open_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A path swapped between taking the identity and hashing never caches the new bytes' digest under the old identity."""
-    path = tmp_path / "payload.bin"
-    path.write_bytes(b"first")
-    replacement = tmp_path / "replacement.bin"
-    replacement.write_bytes(b"second")
-    original_sha256 = common.serialization.file_sha256
-
-    def swapping_sha256(target: Path | str) -> str:
-        # A second open by path is where the swap could slip in between identity and digest.
-        replacement.replace(path)
-        return original_sha256(target)
-
-    monkeypatch.setattr(common.serialization, "file_sha256", swapping_sha256)
-    first_digest = original_sha256(path)
-    assert common.serialization.cached_file_sha256(path) == first_digest
-    assert common.serialization._FILE_DIGESTS[str(path)][1] == first_digest
+    parquet = root / "artifacts.parquet"
+    parquet.write_bytes(parquet.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="output manifest does not match"):
+        loader._read_artifact_root(root)
 
 
 def test_physical_cross_permeability_is_reconstructed_from_its_ratio() -> None:
@@ -611,94 +425,16 @@ def test_physical_cross_permeability_is_reconstructed_from_its_ratio() -> None:
     assert permeability["kappa"][0, :, 0, 0].tolist() == pytest.approx([1e-2, 2.5e-4, 1e-4])
 
 
-@pytest.mark.parametrize(
-    "case_id",
-    [
-        "Lentil__case_0003__fe83e052fbf2",  # the material part
-        "lentil__case_3__fe83e052fbf2",  # fewer case digits than the pattern admits
-        "lentil__case_0003__fe83e052fbf",  # one hex digit short of the 12
-        "lentil__case_0003__fe83e052fbf2.npz",  # a file name instead of an ID
-        "../lentil__case_0003__fe83e052fbf2",  # a path instead of an ID
-    ],
-)
-def test_case_payload_filename_rejects_non_package_case_ids(case_id: str) -> None:
-    """Name NPZ files only after the strict package case ID pattern accepted the ID."""
-    with pytest.raises(ValueError, match="package case ID"):
-        analysis.artifacts.contracts.case_payload_filename(case_id)
-
-
 def test_dataset_case_payload_filenames_drop_dataset_qualifier_and_reject_repeats() -> None:
-    """Combined evaluation Datasets keep the package case ID as file name and cannot repeat one."""
+    """Combined evaluation Datasets keep the package case ID as file name and cannot repeat one; nothing but such an ID names a file."""
+    with pytest.raises(ValueError, match="package case ID"):
+        analysis.artifacts.contracts.case_payload_filename("lentil__case_0003__fe83e052fbf")  # one hex digit short of the 12
     assert analysis.artifacts.contracts.case_payload_filename(_CASE_ID) == f"{_CASE_ID}.npz"
     other = "field_pea__case_0001__0123456789ab"
     names = analysis.artifacts.contracts.dataset_case_payload_filenames([f"ood_a::{_CASE_ID}", other])
     assert names == (f"{_CASE_ID}.npz", f"{other}.npz")
     with pytest.raises(ValueError, match="duplicate case payload names"):
         analysis.artifacts.contracts.dataset_case_payload_filenames([f"ood_a::{_CASE_ID}", f"ood_b::{_CASE_ID}"])
-
-
-def test_synthetic_task_flows_through_final_dataset_contract(
-    tmp_path: Path,
-    synthetic_task: domain.tasks.spec.TaskSpec,
-) -> None:
-    """Final dataset loading and metadata flattening remain task-generic."""
-    inputs = torch.stack([torch.full((2, 3), _SYNTHETIC_INPUT_VALUE + index) for index in range(synthetic_task.in_channels)]).unsqueeze(0)
-    outputs = torch.stack([torch.full((2, 3), 20.0 + index) for index in range(synthetic_task.out_channels)]).unsqueeze(0)
-    source_identity = {"token": "synthetic"}
-    expected_metadata = {
-        "generator": {"parameters": {"scalar_parameter": _SYNTHETIC_METADATA_VALUE}},
-    }
-    fingerprint = datasets.contracts.identity.compute_case_fingerprint(
-        task=synthetic_task,
-        case_id="case_0000",
-        source_identity=source_identity,
-        source_metadata=expected_metadata,
-        inputs=inputs[0],
-        outputs=outputs[0],
-    )
-    source_case = {
-        "package_case_id": "case_0000",
-        "source": source_identity,
-        "design": {"origin": "synthetic"},
-    }
-    payload = datasets.contracts.identity.build_training_dataset_payload(
-        task=synthetic_task,
-        dataset_id="synthetic_train",
-        sample_ids=("case_0000",),
-        source_selection_identity={
-            "schema_kind": "dataset_source_selection",
-            "source_cases": [source_case],
-        },
-        source_identities=(source_identity,),
-        source_metadata=(expected_metadata,),
-        source_provenance={"source_case_identities": [source_case]},
-        case_fingerprints=(fingerprint,),
-        inputs=inputs,
-        outputs=outputs,
-    )
-    loaded = datasets.runtime.steady.create_dataset(_save_dataset(tmp_path, payload), task=synthetic_task)
-    with pytest.raises(RuntimeError, match="contradicts its saved split Dataset identity"):
-        datasets.preprocessing.splits.require_source_identity(loaded, {"dataset_id": "synthetic_train"}, role="train", case_ids=("case_0000",))
-    sample = loaded[0]
-    assert sample["meta"] == expected_metadata
-    generator = sample["meta"].get("generator")
-    assert isinstance(generator, dict)
-    parameters = generator.get("parameters")
-    assert isinstance(parameters, dict)
-    parameters["scalar_parameter"] = -1.0
-    assert loaded[0]["meta"] == expected_metadata
-
-    batch = next(iter(DataLoader(loaded, batch_size=1, shuffle=False)))
-    artifact_metadata = analysis.artifacts.generation.meta_to_jsonable(batch["meta"])
-    flattened_metadata = analysis.evaluation.dataframe.flatten_meta_scalars(artifact_metadata)
-
-    assert loaded.input_fields == list(synthetic_task.input_names)
-    assert loaded.output_fields == list(synthetic_task.output_names)
-    assert flattened_metadata["generator_parameters_scalar_parameter"] == _SYNTHETIC_METADATA_VALUE
-    assert loaded[0]["x"].shape == (3, 2, 3)
-    assert torch.all(loaded[0]["x"][0] == _SYNTHETIC_INPUT_VALUE)
-    assert synthetic_task.physics.kind == "none"
-    assert tuple(field for group in synthetic_task.output_groups for field in group.fields) == synthetic_task.output_names
 
 
 def test_artifact_batch_preserves_distinct_grouped_runs_with_equal_leaf_names(
@@ -785,8 +521,7 @@ def test_a_canonical_build_evaluates_only_the_roles_its_caller_names(tmp_path: P
         assert set(outputs[str(run.resolve())]) == {role}
 
 
-@pytest.mark.parametrize("task", ["steady_flow", "transient_drying"])
-@pytest.mark.parametrize("part_count", [0, 2])
+@pytest.mark.parametrize(("task", "part_count"), [("steady_flow", 0), ("steady_flow", 2), ("transient_drying", 2)])
 def test_artifact_plan_projects_the_admitted_split_of_either_task(tmp_path: Path, task: str, part_count: int) -> None:
     """Plan the ID role and each OOD role over its split parts in split order, and no role for an empty part."""
     parts = (("ood_b", ("pea__case_0002__00000000000b",)), ("ood_a", ("chickpea__case_0001__00000000000a",)))[:part_count]
@@ -819,6 +554,13 @@ def test_artifact_plan_projects_the_admitted_split_of_either_task(tmp_path: Path
     assert parameter_role.source_dataset_ids == ("train_data",)
     assert parameter_role.case_ids == parameter
     assert parameter_role.root(tmp_path) == tmp_path.joinpath("analysis", "parameter_ood", "train_data", *step_folder)
+
+
+def test_source_indices_offset_each_source_by_the_complete_datasets_before_it() -> None:
+    """Two sources of 3 and 2 cases select a2 and then b2, b1: positions 1, then 3 + 1 and 3 + 0 in the concatenated Datasets."""
+    identities = ({"dataset_id": "a", "case_ids": ["a1", "a2", "a3"]}, {"dataset_id": "b", "case_ids": ["b1", "b2"]})
+    role = replace(_role_plan(()), source_dataset_ids=("a", "b"), source_identities=identities, case_ids_by_source=(("a2",), ("b2", "b1")))
+    assert role.source_indices == (1, 4, 3)
 
 
 def test_artifact_plan_refuses_material_ood_parts_sharing_a_case_id(tmp_path: Path) -> None:

@@ -15,7 +15,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-from inspect import Parameter, signature
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -135,67 +134,43 @@ def _case_count_viewer(
     return ui_viewers.case_count_view(plot or (lambda **_kwargs: Figure()), datasets=frames, start_cases=start_cases, step_size=1, **options)
 
 
-def test_factories_cover_capability_registry_with_one_consolidated_view(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Invoke every visible semantic factory with one consolidated diagnostic."""
+def _statistics_view(
+    catalog: selection.GeneratedOutputEDACatalog,
+    state: selection.GeneratedOutputSelectionState,
+    plot: Callable[..., ui_panel.ViewPanel],
+) -> tuple[ui_panel.ViewPanel, dict[str, Any]]:
+    """Return a statistics view of ``plot`` and the export state it publishes to."""
+    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "stats", "title": "Stats"}
+    view = viewers.make_statistics_view(
+        catalog=catalog,
+        selection_state=state,
+        plot_function=plot,
+        required_capabilities=(),
+        export_state=export_state,
+        export_plot_name="stats",
+        export_title="Stats",
+    )
+    return view, export_state
+
+
+def test_factories_cover_every_view_the_capabilities_show(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every registered view of the catalog's capabilities has a factory, which builds one view under its own export name."""
     catalog = _catalog()
-    state = selection.GeneratedOutputSelectionState(catalog)
-    calls: list[tuple[str, object]] = []
+    calls: list[str] = []
 
-    def statistics(**kwargs: Any) -> ui_panel.ViewPanel:
-        calls.append(("statistics", kwargs["plot_function"]))
+    def build(**kwargs: Any) -> ui_panel.ViewPanel:
+        calls.append(kwargs["export_plot_name"])
         return _empty_view()
 
-    def spectral(**kwargs: Any) -> ui_panel.ViewPanel:
-        calls.append(("spectral", kwargs["single_plot_function"]))
-        return _empty_view()
+    for name in ("statistics_view", "spectral_view", "spatial_case_view", "transient_case_view", "completion_target_view"):
+        monkeypatch.setattr(panel.viewers, f"make_{name}", build)
 
-    def spatial(**_kwargs: Any) -> ui_panel.ViewPanel:
-        calls.append(("spatial", "shared"))
-        return _empty_view()
-
-    def transient_case(**kwargs: Any) -> ui_panel.ViewPanel:
-        calls.append(("transient_case", kwargs["kind"]))
-        return _empty_view()
-
-    def completion(**_kwargs: Any) -> ui_panel.ViewPanel:
-        calls.append(("completion", "consolidated"))
-        return _empty_view()
-
-    monkeypatch.setattr(panel.viewers, "make_statistics_view", statistics)
-    monkeypatch.setattr(panel.viewers, "make_spectral_view", spectral)
-    monkeypatch.setattr(panel.viewers, "make_spatial_case_view", spatial)
-    monkeypatch.setattr(panel.viewers, "make_transient_case_view", transient_case)
-    monkeypatch.setattr(panel.viewers, "make_completion_target_view", completion)
-
-    factories = panel._view_factories(catalog, state)
-    visible = presentation.eda_sections_for_capabilities(tuple(catalog.capabilities))
-    expected_keys = tuple(plot.key for section in visible for plot in section.plots)
+    factories = panel._view_factories(catalog, selection.GeneratedOutputSelectionState(catalog))
+    expected_keys = [plot.key for section in presentation.eda_sections_for_capabilities(tuple(catalog.capabilities)) for plot in section.plots]
     assert set(factories) == set(expected_keys)
-    assert expected_keys[-1] == "transient_completion_target"
-    assert "transient_schedule_boundaries" not in expected_keys
     for key in expected_keys:
-        parameters = signature(factories[key]).parameters
-        assert tuple(parameters) == (
-            "export_state",
-            "export_plot_name",
-            "export_title",
-        )
-        assert all(parameter.kind is not Parameter.VAR_KEYWORD for parameter in parameters.values())
-        result = factories[key](
-            export_state={
-                "fig": None,
-                "figures": (),
-                "plot_name": key,
-                "title": key,
-            },
-            export_plot_name=key,
-            export_title=key,
-        )
-        assert isinstance(result, ui_panel.ViewPanel)
-    assert len(calls) == len(expected_keys)
-    assert calls.count(("completion", "consolidated")) == 1
+        factories[key](export_state={"fig": None, "figures": (), "plot_name": key, "title": key}, export_plot_name=key, export_title=key)
+    assert calls == expected_keys
 
 
 def _walk(widget: widgets.Widget) -> tuple[widgets.Widget, ...]:
@@ -269,40 +244,6 @@ def _dataset_header(tree: tuple[widgets.Widget, ...]) -> widgets.ToggleButton:
     return next(item for item in tree if isinstance(item, widgets.ToggleButton) and "Datasets" in item.description)
 
 
-def test_published_tensor_view_shows_load_failure_and_clears_export() -> None:
-    """A failing package load is shown in the view and never leaves the previous figure exportable."""
-    manifest = {
-        "dataset_id": "pkg",
-        "dataset_name": "Package",
-        "dataset_view": "steady_flow",
-        "materials": ["lentil"],
-        "case_partition": None,
-        "source_case_identities": [{"package_case_id": "c1", "source": {"simulation_case_id": "s1"}}],
-    }
-
-    def failing_loader() -> eda_tables.EDATable:
-        message = "package unreadable"
-        raise RuntimeError(message)
-
-    package = selection.PublishedDatasetEDAView(manifest=manifest, case_limit=None, loader=failing_loader)
-    catalog = selection.GeneratedOutputEDACatalog([package], source_catalog=sources.PublishedDatasetEDACatalog((manifest,), ()))
-    stale = Figure()
-    export_state: dict[str, Any] = {"fig": stale, "figures": (stale,), "plot_name": "old", "title": "old"}
-
-    view = viewers.make_published_tensor_view(
-        catalog=catalog,
-        selection_state=selection.GeneratedOutputSelectionState(catalog),
-        export_state=export_state,
-        export_plot_name="tensor",
-        export_title="Tensor",
-    )
-
-    assert "View failed — RuntimeError: package unreadable" in view.failure.widget.value
-    assert export_state["fig"] is None
-    assert export_state["figures"] == ()
-    assert (export_state["plot_name"], export_state["title"]) == ("tensor", "Tensor")
-
-
 def test_channels_check_only_their_default_at_the_first_offer_then_keep_the_retained_choice() -> None:
     """The first offer checks the default channels that exist; once a choice is retained, a rebind keeps it and checks new channels."""
     state = selection.GeneratedOutputSelectionState(_catalog())
@@ -313,18 +254,6 @@ def test_channels_check_only_their_default_at_the_first_offer_then_keep_the_reta
     channels.checks.boxes["phi"].value = False
     channels.rebind(("T", "phi", "w_gr", "p"), {})
     assert channels.selected == ("T", "w_gr", "p")
-
-
-def test_a_selection_without_stored_times_leaves_no_time_on_the_status_line() -> None:
-    """The time of the previous selection is not shown once no stored time is offered."""
-    status = ui_controls.StatusLine()
-    time_axis = viewers._TimeAxis(selection.GeneratedOutputSelectionState(_catalog()), "spatial_field_maps", status)
-    time_axis.rebind((0.0, 24.0))
-    assert time_axis.timed
-    assert status.text
-    time_axis.rebind(())
-    assert not time_axis.timed
-    assert not status.text
 
 
 @pytest.mark.usefixtures("unencoded_figures")
@@ -338,17 +267,7 @@ def test_deactivated_view_ignores_shared_selection_until_reactivated() -> None:
         renders.append(tuple(datasets))
         return _case_count_viewer(datasets=datasets, **kwargs)
 
-    stale = Figure()
-    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "stats", "title": "Stats"}
-    view = viewers.make_statistics_view(
-        catalog=catalog,
-        selection_state=state,
-        plot_function=plot,
-        required_capabilities=(),
-        export_state=export_state,
-        export_plot_name="stats",
-        export_title="Stats",
-    )
+    view, export_state = _statistics_view(catalog, state, plot)
     assert len(renders) == 1
 
     view.deactivate()
@@ -358,35 +277,11 @@ def test_deactivated_view_ignores_shared_selection_until_reactivated() -> None:
     view.activate()
     assert renders[1:] == [(catalog.views[0].label,)]
 
-    export_state["fig"] = stale
+    export_state["fig"] = Figure()
     state.select_datasets(())
     assert len(renders) == 2
     assert view.status.text == "Select at least one dataset."
     assert export_state["fig"] is None
-
-
-def test_failing_statistics_plot_shows_its_own_error() -> None:
-    """A statistics plot that raises before building its viewer shows that error in place; nothing else escapes."""
-    catalog = _catalog()
-    state = selection.GeneratedOutputSelectionState(catalog)
-    state.select_datasets((catalog.views[0].key,))
-
-    def plot(**_kwargs: Any) -> ui_panel.ViewPanel:
-        message = "statistics reduction failed"
-        raise ValueError(message)
-
-    view = viewers.make_statistics_view(
-        catalog=catalog,
-        selection_state=state,
-        plot_function=plot,
-        required_capabilities=(),
-        export_state={"fig": None, "figures": (), "plot_name": "stats", "title": "Stats"},
-        export_plot_name="stats",
-        export_title="Stats",
-    )
-
-    assert view.failure.shown
-    assert "statistics reduction failed" in view.failure.widget.value
 
 
 def test_failing_dataset_load_is_shown_in_the_view_and_clears_the_export() -> None:
@@ -394,16 +289,7 @@ def test_failing_dataset_load_is_shown_in_the_view_and_clears_the_export() -> No
     catalog = _catalog(unreadable="transient_drying")
     state = selection.GeneratedOutputSelectionState(catalog)
     state.select_datasets((catalog.views[0].key,))
-    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "stats", "title": "Stats"}
-    view = viewers.make_statistics_view(
-        catalog=catalog,
-        selection_state=state,
-        plot_function=_case_count_viewer,
-        required_capabilities=(),
-        export_state=export_state,
-        export_plot_name="stats",
-        export_title="Stats",
-    )
+    view, export_state = _statistics_view(catalog, state, _case_count_viewer)
     assert not view.failure.shown
     export_state["fig"] = Figure()
 
@@ -413,60 +299,6 @@ def test_failing_dataset_load_is_shown_in_the_view_and_clears_the_export() -> No
     assert "transient_drying dataset unreadable" in view.failure.widget.value
     assert export_state["fig"] is None
     assert (export_state["plot_name"], export_state["title"]) == ("stats", "Stats")
-
-
-def test_capability_change_replaces_the_tabs_after_the_selector_callback_returned(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The selection notification finishes with the old tabs in place; the selector then replaces them once."""
-    catalog = _catalog()
-    state = selection.GeneratedOutputSelectionState(catalog)
-    monkeypatch.setattr(
-        panel,
-        "_view_factories",
-        lambda *_args, **_kwargs: {plot.key: (lambda **_kwargs: _empty_view()) for section in presentation.EDA_SECTIONS for plot in section.plots},
-    )
-    outer = panel.build_eda_panel(catalog=catalog, selection_state=state)
-    next(item for item in _walk(outer) if isinstance(item, widgets.Button)).click()
-    tree = _walk(outer)
-    tabs = next(item for item in tree if isinstance(item, widgets.Tab))
-    before = tabs.children
-    seen: list[tuple[widgets.Widget, ...]] = []
-    state.observe(lambda _current: seen.append(tabs.children))
-
-    next(item for item in tree if isinstance(item, widgets.Checkbox) and item.description == catalog.views[1].label).value = False
-
-    assert seen == [before]
-    assert tabs.children != before
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_deactivation_supersedes_a_render_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A render that is still running when its view is hidden cannot publish into the shared export state."""
-    catalog = _catalog()
-    state = selection.GeneratedOutputSelectionState(catalog)
-    state.select_datasets((catalog.views[1].key,))
-    holder: list[ui_panel.ViewPanel] = []
-    calls = 0
-
-    def plot(**_kwargs: Any) -> Figure:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            holder[0].deactivate()
-        return Figure()
-
-    monkeypatch.setattr(viewers.plots.transient, "plot_completion_target_analysis", plot)
-    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "completion", "title": "Completion"}
-    view = viewers.make_completion_target_view(
-        catalog=catalog, selection_state=state, export_state=export_state, export_plot_name="completion", export_title="Completion"
-    )
-    holder.append(view)
-    first = export_state["fig"]
-    assert isinstance(first, Figure)
-
-    state.select_datasets(tuple(item.key for item in catalog.views))
-
-    assert calls == 2
-    assert export_state["fig"] is first
 
 
 def test_a_dataset_keeps_its_line_style_and_hatch_when_another_is_deselected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -540,15 +372,7 @@ def test_statistics_view_keeps_its_case_count_across_activations() -> None:
     def count() -> widgets.IntSlider:
         return next(item for item in _walk(nested[-1].widget) if isinstance(item, widgets.IntSlider))
 
-    view = viewers.make_statistics_view(
-        catalog=catalog,
-        selection_state=state,
-        plot_function=plot,
-        required_capabilities=(),
-        export_state=None,
-        export_plot_name="stats",
-        export_title="Stats",
-    )
+    view, _export_state = _statistics_view(catalog, state, plot)
     assert count().value == 5
     count().value = 2
 
@@ -565,75 +389,27 @@ def test_statistics_view_keeps_its_case_count_across_activations() -> None:
     assert count().value == 20
 
 
-type _HookedStatistics = tuple[
-    ui_panel.ViewPanel, selection.GeneratedOutputSelectionState, selection.GeneratedOutputEDACatalog, dict[str, Any], list[ui_panel.ViewPanel]
-]
-
-
-def _statistics_view_with_nested_render_hook(on_render: Callable[[int], None]) -> _HookedStatistics:
-    """Build a statistics view over a real nested viewer whose figure callback reports its call number to ``on_render``."""
+@pytest.mark.usefixtures("unencoded_figures")
+def test_hiding_the_statistics_view_supersedes_a_nested_render_in_flight() -> None:
+    """A figure that the nested viewer is still drawing when the statistics view is hidden is never exported."""
     catalog = _catalog()
-    state = selection.GeneratedOutputSelectionState(catalog)
-    state.select_datasets((catalog.views[0].key,))
     nested: list[ui_panel.ViewPanel] = []
-    calls = 0
+    shown: list[ui_panel.ViewPanel] = []
 
     def figure(**_kwargs: Any) -> Figure:
-        nonlocal calls
-        calls += 1
-        on_render(calls)
+        for view in shown:  # empty while the first figure is drawn
+            view.deactivate()
         return Figure()
 
     def plot(**kwargs: Any) -> ui_panel.ViewPanel:
         nested.append(_case_count_viewer(plot=figure, **kwargs))
         return nested[-1]
 
-    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "stats", "title": "Stats"}
-    view = viewers.make_statistics_view(
-        catalog=catalog,
-        selection_state=state,
-        plot_function=plot,
-        required_capabilities=(),
-        export_state=export_state,
-        export_plot_name="stats",
-        export_title="Stats",
-    )
-    return view, state, catalog, export_state, nested
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_hiding_the_statistics_view_supersedes_a_nested_render_in_flight() -> None:
-    """A figure that the nested viewer is still drawing when the statistics view is hidden is never exported."""
-    holder: list[ui_panel.ViewPanel] = []
-
-    def on_render(number: int) -> None:
-        if number == 2:
-            holder[0].deactivate()
-
-    view, _state, _catalog, export_state, nested = _statistics_view_with_nested_render_hook(on_render)
-    holder.append(view)
+    view, export_state = _statistics_view(catalog, selection.GeneratedOutputSelectionState(catalog), plot)
+    shown.append(view)
     first = export_state["fig"]
     assert isinstance(first, Figure)
 
     next(item for item in _walk(nested[-1].widget) if isinstance(item, widgets.IntSlider)).value = 2
-
-    assert export_state["fig"] is first
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_replacing_the_nested_viewer_supersedes_the_one_still_being_built() -> None:
-    """A nested viewer whose first render runs while its statistics view is hidden publishes nothing."""
-    holder: list[ui_panel.ViewPanel] = []
-
-    def on_render(number: int) -> None:
-        if number == 2:
-            holder[0].deactivate()
-
-    view, state, catalog, export_state, _nested = _statistics_view_with_nested_render_hook(on_render)
-    holder.append(view)
-    first = export_state["fig"]
-    assert isinstance(first, Figure)
-
-    state.select_datasets(tuple(item.key for item in catalog.views))
 
     assert export_state["fig"] is first

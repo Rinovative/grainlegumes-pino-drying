@@ -42,9 +42,16 @@ _RSS_KIB_PER_MIB: Final = 1024.0
 
 
 def _loss_step(
-    inputs: Tensor, outputs: Tensor, *, input_fields: Sequence[str], output_fields: Sequence[str], backend: DerivativeBackend, crop: int
+    inputs: Tensor,
+    outputs: Tensor,
+    *,
+    input_fields: Sequence[str],
+    output_fields: Sequence[str],
+    backend: DerivativeBackend,
+    crop: int,
+    grid_spacing: tuple[float, float],
 ) -> None:
-    """Run forward and backward of the summed dimensionless loss terms once."""
+    """Run forward and backward of the summed dimensionless loss terms once, on the grid spacing the training passes once."""
     prediction = outputs.detach().clone().requires_grad_()
     terms = domain.physics.brinkman.evaluate_steady_2d_brinkman(
         inputs,
@@ -54,6 +61,7 @@ def _loss_step(
         derivatives=backend.build(),
         boundary=domain.physics.contracts.PRESSURE_BOUNDARY_KIND,
         interior_crop=crop,
+        grid_spacing=grid_spacing,
     )
     (terms.momentum_mse + terms.continuity_mse + terms.pressure_inlet_mse + terms.pressure_outlet_mean_square).backward()
 
@@ -104,6 +112,8 @@ def time_physics_loss(
 
     """
     rows: list[dict[str, object]] = []
+    spacing_x, spacing_y = domain.physics.derivatives.infer_uniform_spacing(inputs[:, input_fields.index("x")], inputs[:, input_fields.index("y")])
+    grid_spacing = (float(spacing_y), float(spacing_x))
     tf32 = f"matmul={torch.backends.cuda.matmul.allow_tf32}, cudnn={torch.backends.cudnn.allow_tf32}"
     for name in ("cpu", "cuda"):
         common = {"device": name, "threads": torch.get_num_threads(), "tf32": tf32, "batch_shape": tuple(outputs.shape)}
@@ -115,7 +125,14 @@ def time_physics_loss(
         batch_inputs, batch_outputs = inputs.to(device), outputs.to(device)
         for backend in backends:
             step = functools.partial(
-                _loss_step, batch_inputs, batch_outputs, input_fields=input_fields, output_fields=output_fields, backend=backend, crop=crop
+                _loss_step,
+                batch_inputs,
+                batch_outputs,
+                input_fields=input_fields,
+                output_fields=output_fields,
+                backend=backend,
+                crop=crop,
+                grid_spacing=grid_spacing,
             )
             rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             for _ in range(warmups):

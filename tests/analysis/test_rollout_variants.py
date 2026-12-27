@@ -9,7 +9,13 @@ Responsibilities:
     branch ends the step doubling
   - Check the plan of a variant on a case clock and the refusals of malformed or unfit schedules, untrained steps and a memory
     length of a network without memory
-  - Check the medians the command prints
+  - Check that a variant slower than its case dries as on a longer case, also in steps that only follow the case, names a target it
+    never reaches or a non-finite end, keeps a drying time it had before that end, hands the network the chain's external airflow and
+    never steps past the schedule or the network's horizon
+  - Check that a continued call takes the inlet of its own interval, and that a bed that reached the target on the reference is not
+    continued
+  - Check the moisture error of the wettest grain and the count of invalid states, those of windows that never start included
+  - Check the medians with their numbers of cases, the case counts and the pooled share of invalid states the command prints
 
 Design principles:
   - The synthetic network answers with a known increment per step, so every expected state follows by hand
@@ -21,6 +27,7 @@ This module does NOT:
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -38,6 +45,7 @@ from src.learning.transient.learning_transient_tensorizer import STEP_CHANNEL, T
 
 _INTERVAL_H = 0.5
 _EXTENT_H = 7.5
+_HORIZON_H = 24.0
 _SHAPE = (5, 5)  # the corner blocks of the physical bounds leave a cross of cells
 _STATE_SCALE = 2.0
 _START = (300.0, 0.5, 60.0, 60.0)
@@ -73,11 +81,16 @@ class _DryingModel(nn.Module):
 
 
 def _context(
-    model_kind: str = "rno", *, trained: tuple[float, ...] = (1.0, 2.0, 4.0), relax: float = 0.0, blow_up_at: int | None = None
+    model_kind: str = "rno",
+    *,
+    trained: tuple[float, ...] = (1.0, 2.0, 4.0),
+    relax: float = 0.0,
+    blow_up_at: int | None = None,
+    horizon: float = _HORIZON_H,
 ) -> inference.TransientInferenceContext:
     """Return an inference context of the synthetic network trained at 1, 2 and 4 h, or without 2 h, where no step is doubled."""
     spec = tensorizer_spec()
-    scaling = transient_scaling(spatial_view(_SHAPE), state_std=_STATE_SCALE)
+    scaling = transient_scaling(spatial_view(_SHAPE), state_std=_STATE_SCALE, horizon=horizon)
     return inference.TransientInferenceContext(
         model=_DryingModel(spec.model_channel_names.index(STEP_CHANNEL), relax=relax, blow_up_at=blow_up_at),
         tensorizer=TransientTensorizer(spec, scaling),
@@ -93,16 +106,18 @@ def _context(
     )
 
 
-def _stored(*, water: float = _START[2], drift: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)) -> datasets.contracts.transient.StoredTransientCase:
-    """Return one stored half-hour case to 7.5 h whose reference moves by ``drift`` per hour and whose inlet bends every hour."""
-    times = np.arange(round(_EXTENT_H / _INTERVAL_H) + 1, dtype=np.float64) * _INTERVAL_H
+def _stored(
+    *, water: float = _START[2], drift: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0), extent_h: float = _EXTENT_H, interval_h: float = _INTERVAL_H
+) -> datasets.contracts.transient.StoredTransientCase:
+    """Return one stored case whose reference moves by ``drift`` per hour and whose inlet, planned to 24 h, bends every hour."""
+    times = np.arange(round(extent_h / interval_h) + 1, dtype=np.float64) * interval_h
     states = np.asarray((*_START[:2], water, water)) + times[:, None] * np.asarray(drift)
-    knots = np.arange(9, dtype=np.float64)
+    knots = np.arange(_HORIZON_H + 1.0)
     return datasets.contracts.transient.StoredTransientCase(
         package_case_id="case",
         states=np.broadcast_to(states[:, :, None, None], (*states.shape, *_SHAPE)).astype(np.float32),
         state_time=times,
-        stored_interval_h=_INTERVAL_H,
+        stored_interval_h=interval_h,
         static=np.full((7, *_SHAPE), 100.0, dtype=np.float32),
         scalars=np.asarray(STORED_SCALARS, dtype=np.float32),
         T_amb=290.0,
@@ -112,21 +127,42 @@ def _stored(*, water: float = _START[2], drift: tuple[float, ...] = (0.0, 0.0, 0
     )
 
 
-def _plan(text: str, hours: float = _EXTENT_H, *, model_kind: str = "rno") -> tuple[variants.RolloutWindow, ...]:
-    """Return the plan of a variant for a run trained at 1, 2, 3 and 4 h on a half-hour case of ``hours``."""
+def _plan(
+    text: str, hours: float = _EXTENT_H, *, model_kind: str = "rno"
+) -> tuple[tuple[variants.RolloutWindow, ...], tuple[variants.RolloutWindow, ...]]:
+    """Return the plan of a variant, on a half-hour case of ``hours`` and after it to 24 h, for a run trained at 1, 2, 3 and 4 h."""
     completed = {"config": {"data": {"time_steps_h": [1.0, 2.0, 3.0, 4.0]}, "model": {"kind": model_kind}}}
-    return variants.plan_variant(completed, text, domain.time_axis.RegularClock(_INTERVAL_H, round(hours / _INTERVAL_H) + 1))
+    return variants.plan_variant(completed, text, domain.time_axis.RegularClock(_INTERVAL_H, round(hours / _INTERVAL_H) + 1), _HORIZON_H)
 
 
 def _roll(context: inference.TransientInferenceContext, text: str) -> rollout.FullAutonomousRollout:
-    windows = _plan(text)
+    windows, _beyond = _plan(text)
     return variants.rollout_variant(variants.prepare_steps(context, _stored(), {window.step_h for window in windows}), windows)
+
+
+def _conditions(stored: datasets.contracts.transient.StoredTransientCase) -> domain.drying_measures.CaseConditions:
+    """Return the stored inlet over source air of 290 K, 0.1 m³/s at 100 Pa, which a fan moves with 0.025 kW, and the bed of the case."""
+    T_in, omega_in = stored.schedule.values.T
+    return domain.drying_measures.CaseConditions(
+        hours=stored.schedule.times_h,
+        T_in=T_in,
+        omega_in=omega_in,
+        T_source=np.full(T_in.size, 290.0),
+        volume_flow=0.1,
+        gauge_pressure=100.0,
+        p_ref=101325.0,
+        rho_bu_dry=stored.static[-1].astype(np.float64),
+        cell_weights=np.ones(_SHAPE),
+        f_surf=float(stored.scalars[2]),
+    )
 
 
 def _rows(context: inference.TransientInferenceContext, *texts: str, **reference: Any) -> list[dict[str, Any]]:
     """Return the table rows of the synthetic case, whose reference reaches 30 % wet basis on half of its dry mass at 3 h."""
     completion = {"target_wet_fraction_limit": 0.5, "target_moisture_wb": 0.3, "time_to_target_hours": 3.0}
-    return list(variants.case_rows(context, _stored(**reference), {text: _plan(text) for text in texts}, completion))
+    stored = _stored(**reference)
+    plans = {text: _plan(text, stored.clock.extent_h) for text in texts}
+    return list(variants.case_rows(context, stored, plans, completion, _conditions(stored)))
 
 
 @pytest.mark.parametrize("text", ["1", "1:3,1"])
@@ -142,8 +178,8 @@ def test_the_plain_hourly_variant_repeats_the_canonical_rollout_bit_for_bit(text
     assert result.timing.model_calls == canonical.timing.model_calls == 7
 
 
-def test_a_coarse_schedule_with_a_fine_end_visits_each_time_with_the_inlet_of_its_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    """4 h steps ending in 1 h steps call the network at 0, 4, 5 and 6 h, each with its own interval's boundary row and all calls remembered."""
+def _seen_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, float, np.ndarray]]:
+    """Return a list that records the start, the step and the boundary row of every later network call."""
     seen: list[tuple[float, float, np.ndarray]] = []
     assemble = TransientTensorizer.assemble_step
 
@@ -152,12 +188,22 @@ def test_a_coarse_schedule_with_a_fine_end_visits_each_time_with_the_inlet_of_it
         return assemble(self, state, static, boundary, scalars, t_n, dt)
 
     monkeypatch.setattr(TransientTensorizer, "assemble_step", spy)
-    result = _roll(_context(), "4,end=1")
-    assert [(start, step) for start, step, _boundary in seen] == [(0.0, 4.0), (4.0, 1.0), (5.0, 1.0), (6.0, 1.0)]
-    stored = _stored()
+    return seen
+
+
+def _assert_own_inlet(stored: datasets.contracts.transient.StoredTransientCase, seen: list[tuple[float, float, np.ndarray]]) -> None:
+    """Require at every recorded call the row the stored schedule gives for the interval of that call."""
     for start, step, boundary in seen:
         expected = datasets.contracts.transient.boundary_rows(stored.schedule, start, start + step, T_amb=stored.T_amb)
         np.testing.assert_array_equal(boundary, expected.astype(np.float32))
+
+
+def test_a_coarse_schedule_with_a_fine_end_visits_each_time_with_the_inlet_of_its_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """4 h steps ending in 1 h steps call the network at 0, 4, 5 and 6 h, each with its own interval's boundary row and all calls remembered."""
+    seen = _seen_calls(monkeypatch)
+    result = _roll(_context(), "4,end=1")
+    assert [(start, step) for start, step, _boundary in seen] == [(0.0, 4.0), (4.0, 1.0), (5.0, 1.0), (6.0, 1.0)]
+    _assert_own_inlet(_stored(), seen)
     temperature = np.cumsum([_STATE_SCALE * _RATES[0] * step * (1.0 + 0.1 * step) * (1.0 + 0.1 * calls) for calls, (_, step, _) in enumerate(seen)])
     np.testing.assert_allclose(result.predicted[1:, 0, 0, 0], _START[0] + temperature, rtol=1e-6)
 
@@ -181,7 +227,8 @@ def test_rows_compare_every_variant_on_the_common_full_hours_with_its_own_drying
     """
     The plain 4 h variant leaves 4 h as the only common hour; errors, drying times and the step-doubling difference follow by hand.
 
-    The grain is dry below 42.9 kg/m³ water: with 1 h steps (-4.4 per step) at 4 h, with 4 h steps (-22.4 per step) after one step.
+    The grain is dry below 42.9 kg/m³ water: with 1 h steps (-4.4 per step) at 4 h, with 4 h steps (-22.4 per step) after one step. So the
+    whole bed holds 42.4 and 37.6 kg/m³ at the common hour, 29.78 and 27.33 % against the 37.5 % of the reference at 60 kg/m³.
     """
     hourly, coarse, fine_end = _rows(_context("fno"), "1", "4", "4,end=1")
     assert [row["variant"] for row in (hourly, coarse, fine_end)] == ["1", "4", "4,end=1"]
@@ -190,6 +237,8 @@ def test_rows_compare_every_variant_on_the_common_full_hours_with_its_own_drying
     assert hourly["normalized_rmse_w_surf"] == pytest.approx(4 * 2.0 * 1.1, rel=1e-5)
     assert coarse["normalized_rmse_w_surf"] == fine_end["normalized_rmse_w_surf"] == pytest.approx(4 * 2.0 * 1.4, rel=1e-5)
     assert hourly["normalized_rmse_phi"] == 0.0
+    assert [row["wet_tail_error_points"] for row in (hourly, coarse, fine_end)] == pytest.approx([-7.7247, -10.1744, -10.1744], rel=1e-4)
+    assert [(row["invalid_state_count"], row["expected_state_count"]) for row in (hourly, coarse, fine_end)] == [(0, 7), (0, 1), (0, 4)]
     assert (hourly["drying_time_h"], coarse["drying_time_h"]) == pytest.approx((3.5, 2.0))
     assert (hourly["drying_time_error_h"], coarse["drying_time_error_h"]) == pytest.approx((0.5, -1.0))
     assert [(row["physically_valid"], row["invalid_since_h"]) for row in (hourly, coarse)] == [(True, None)] * 2
@@ -252,18 +301,183 @@ def test_a_non_finite_variant_stops_with_its_row_and_an_invalid_one_names_its_fi
 
 
 @pytest.mark.parametrize(
-    ("text", "hours", "windows"),
+    ("text", "hours", "windows", "beyond"),
     [
-        ("1.0000004", 4.0, [(1.0, 0, 4, True)]),  # the trained step, however it is spelled within the time tolerance
-        ("4,end=1", 3.0, [(1.0, 0, 3, True)]),  # a case shorter than the coarse step
-        ("1:8,4,end=1", 3.0, [(1.0, 0, 3, True)]),  # a case that ends inside the first entry
-        ("4:8,end=1", 7.0, [(4.0, 0, 1, True), (1.0, 4, 3, False)]),  # whose remainder the end covers
-        ("1:2,2,memory=4", 7.0, [(1.0, 0, 2, True), (2.0, 1, 1, False), (2.0, 2, 1, True)]),
+        # a case shorter than the coarse step
+        ("4,end=1", 3.0, [(1.0, 0, 3, True)], [(1.0, 3, 21, False)]),
+        # a case that ends inside the first entry, which goes on to its hour before the last one takes over
+        ("1:8,4,end=1", 3.0, [(1.0, 0, 3, True)], [(1.0, 3, 5, False), (1.0, 8, 16, False)]),
+        # its 4 h steps follow the case alone, whose hours leave their chain
+        ("1:8,4", 3.5, [(1.0, 0, 3, True)], [(1.0, 3, 5, False), (4.0, 2, 4, False)]),
+        # whose remainder the end covers and continues, off the chain of the coarse step
+        ("4:8,end=1", 7.0, [(4.0, 0, 1, True), (1.0, 4, 3, False)], [(1.0, 7, 17, False)]),
+        (
+            "1:2,2,memory=4",
+            7.0,
+            [(1.0, 0, 2, True), (2.0, 1, 1, False), (2.0, 2, 1, True)],
+            [(2.0, 3, 1, False), (2.0, 4, 2, True), (2.0, 6, 2, True), (2.0, 8, 2, True), (2.0, 10, 2, True)],
+        ),
     ],
 )
-def test_a_variant_is_planned_on_the_case_clock(text: str, hours: float, windows: list[tuple[float, int, int, bool]]) -> None:
-    """A plan cuts at the hours a step ends and the memory is erased, and only the latter drops the hidden state."""
-    assert _plan(text, hours) == tuple(variants.RolloutWindow(*window) for window in windows)
+def test_a_variant_is_planned_on_the_case_clock_and_on_to_the_horizon(
+    text: str, hours: float, windows: list[tuple[float, int, int, bool]], beyond: list[tuple[float, int, int, bool]]
+) -> None:
+    """A plan cuts at the hours a step ends and the memory is erased, and only the latter drops the hidden state; it ends at 24 h."""
+    assert _plan(text, hours) == tuple(tuple(variants.RolloutWindow(*window) for window in part) for part in (windows, beyond))
+
+
+@pytest.mark.parametrize(("text", "hours"), [("1", 7.0), ("1:8,4", 3.5), ("1,memory=4", 7.0)])
+def test_a_variant_that_dries_after_its_case_dries_as_on_a_longer_case(text: str, hours: float) -> None:
+    """
+    A network slower than COMSOL gets a positive drying-time error, the one it has where the reference covers its drying time.
+
+    From 100 kg/m³ the grain is dry after losing 57.1 kg/m³, long after the reference at 3 h and after the end of the case, which a 3.5 h
+    case of `1:8,4` covers in 1 h steps to 3 h, the 4 h steps following it alone. The practical measures are those on the longer case too;
+    the calls, errors and validity on the case itself stay those of the case.
+    """
+    (short,) = _rows(_context(), text, water=100.0, extent_h=hours)
+    (long,) = _rows(_context(), text, water=100.0, extent_h=20.0)
+    assert short["drying_time_h"] == long["drying_time_h"] > hours
+    assert short["drying_time_error_h"] == short["drying_time_h"] - 3.0
+    assert (short["drying_status"], short["drying_status_h"]) == ("reached", short["drying_time_h"])
+    assert (short["model_calls"], long["continued_calls"]) == (hours // float(text[0]), 0)
+    assert short["continued_calls"] > 0
+    assert [short[name] for name in domain.drying_measures.MEASURES] == [long[name] for name in domain.drying_measures.MEASURES]
+    assert (short["end_h"], short["fan_kwh"]) == pytest.approx((short["drying_time_h"], 0.025 * short["drying_time_h"]))
+
+
+def test_a_doubled_step_that_only_follows_the_case_gives_no_step_doubling_difference() -> None:
+    """A 1 h case takes the 2 h steps of `1:2,2` after its end alone, so no pair of branches starts on it."""
+    (row,) = _rows(_context(), "1:2,2", water=100.0, extent_h=1.0)
+    assert (row["step_doubling_difference"], row["model_calls"], row["drying_status"]) == (None, 1, "reached")
+
+
+def _continued(
+    full: rollout.FullAutonomousRollout,
+    prepared: rollout.PreparedTransientEvaluationCase,
+    stored: datasets.contracts.transient.StoredTransientCase,
+    *,
+    limit: float = 0.5,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Continue a rollout over the reference with the steps of its own chain, as the Evaluation does; the target is 30 % wet basis."""
+    case = prepared.case
+    return rollout.predict_to_target(
+        full,
+        case.physical_times,
+        ((prepared, index, False) for index in range(case.transition_count, prepared.horizon_request.length)),
+        static=stored.static,
+        scalars=stored.scalars,
+        target_wet_basis=0.3,
+        target_fraction_limit=limit,
+        conditions=_conditions(stored),
+    )
+
+
+@pytest.mark.parametrize(("interval_h", "step_h"), [(0.25, 0.25), (1.0, 4.0)])
+def test_every_continued_call_takes_the_inlet_of_its_own_interval(monkeypatch: pytest.MonkeyPatch, interval_h: float, step_h: float) -> None:
+    """After a 7 h reference stored every 15 min or hour, the calls of a wet bed follow the stored inlet schedule to 24 h."""
+    seen = _seen_calls(monkeypatch)
+    stored = _stored(water=300.0, extent_h=7.0, interval_h=interval_h)
+    context = _context("fno", trained=(step_h,))
+    prepared = variants.prepare_steps(context, stored, (step_h,))[step_h]
+    full = rollout.rollout_full_autonomous(context, prepared)
+    on_reference = len(seen)
+    target, _measures = _continued(full, prepared, stored)
+    assert target["predicted_censored"] is True
+    assert [start for start, _step, _row in seen[on_reference:]] == list(np.arange(7.0 // step_h * step_h, _HORIZON_H, step_h))
+    _assert_own_inlet(stored, seen[on_reference:])
+
+
+@pytest.mark.parametrize(
+    ("wet_columns", "time_h", "final_gap"),
+    [
+        pytest.param((1, 5, 5, 5), 0.0, 0.625, id="dry-at-the-start"),
+        pytest.param((5, 5, 5, 2), 3.0, 0.0, id="at-the-limit-when-the-reference-ends"),
+        pytest.param((5, 1, 5, 5), 0.625 / 0.875, 0.625, id="dried-and-wet-again"),
+    ],
+)
+def test_a_prediction_that_reached_the_target_on_the_reference_is_not_continued(
+    wet_columns: tuple[int, ...], time_h: float, final_gap: float
+) -> None:
+    """Two of five wet columns hold the limit of 0.375 of the dry mass; no call follows a crossing on the 3 h reference, wet again or not."""
+    stored = _stored(extent_h=3.0)
+    context = _context("fno", trained=(1.0,))
+    prepared = variants.prepare_steps(context, stored, (1.0,))[1.0]
+    full = rollout.rollout_full_autonomous(context, prepared)
+    for state, count in zip(full.predicted, wet_columns, strict=True):
+        state[2:] = np.where(np.arange(_SHAPE[1]) < count, 100.0, 10.0)
+    calls = context.model.calls
+    target, measures = _continued(full, prepared, stored, limit=0.375)
+    assert context.model.calls == calls
+    assert target["predicted_course"]["time_hours"] == [0.0, 1.0, 2.0, 3.0]
+    assert (target["predicted_time_to_target"], target["predicted_final_gap"]) == pytest.approx((time_h, final_gap))
+    assert measures is not None
+    assert measures["end_h"] == target["predicted_time_to_target"]
+
+
+def test_the_row_of_a_variant_names_why_it_has_no_drying_time() -> None:
+    """A wet bed is not dry at the 24 h horizon; a network that turns non-finite in its second call after the case is so at 9 h."""
+    (wet,) = _rows(_context("fno"), "4", water=300.0)
+    assert (wet["drying_time_h"], wet["drying_time_error_h"], wet["model_calls"], wet["continued_calls"]) == (None, None, 1, 5)
+    assert (wet["drying_status"], wet["drying_status_h"], wet["physically_valid"]) == ("not_reached", 24.0, True)
+    assert (wet["end_h"], wet["fan_kwh"]) == pytest.approx((24.0, 0.025 * 24.0))
+    (broken,) = _rows(_context("fno", trained=(1.0,), blow_up_at=9), "1", water=300.0)
+    assert (broken["drying_time_h"], broken["drying_status"], broken["drying_status_h"]) == (None, "nonfinite", 9.0)
+    assert (broken["physically_valid"], broken["model_calls"], broken["continued_calls"]) == (True, 7, 2)
+    assert broken["normalized_rmse_T"] is not None
+    assert {broken[name] for name in domain.drying_measures.MEASURES} == {None}
+
+
+def test_a_variant_lost_after_its_drying_time_keeps_it_with_its_measures() -> None:
+    """The 1 h variant is dry at 3.5 h and infinite in its sixth call: only its errors are missing, its row is invalid since 6 h."""
+    (row,) = _rows(_context("fno", trained=(1.0,), blow_up_at=6), "1")
+    assert (row["drying_status"], row["drying_status_h"], row["drying_time_error_h"]) == ("reached", pytest.approx(3.5), pytest.approx(0.5))
+    assert (row["end_h"], row["fan_kwh"]) == pytest.approx((3.5, 0.025 * 3.5))
+    assert (row["physically_valid"], row["invalid_since_h"], row["model_calls"], row["continued_calls"]) == (False, 6.0, 6, 0)
+    assert (row["normalized_rmse_T"], row["wet_tail_error_points"]) == (None, None)
+    assert (row["invalid_state_count"], row["expected_state_count"]) == (2, 7)
+
+
+def test_a_variant_lost_after_the_last_common_hour_keeps_its_wet_end_there() -> None:
+    """4 h is the only common hour: the 1 h variant is finite there and lost at 6 h, the 4 h variant is lost at 4 h itself."""
+    hourly, coarse = _rows(_context("fno", trained=(1.0, 4.0), blow_up_at=6), "1", "4")
+    assert (hourly["invalid_since_h"], coarse["invalid_since_h"]) == (6.0, 4.0)
+    assert (hourly["normalized_rmse_T"], coarse["normalized_rmse_T"]) == (None, None)
+    assert (hourly["wet_tail_error_points"], coarse["wet_tail_error_points"]) == (pytest.approx(-7.7247, rel=1e-4), None)
+
+
+def test_the_windows_a_variant_never_starts_count_their_states_as_invalid() -> None:
+    """Infinite in its second call, `1:3,1` stops within its window to 3 h: that state, the one at 3 h and the four of the next window."""
+    (row,) = _rows(_context("fno", trained=(1.0,), blow_up_at=2), "1:3,1")
+    assert (row["model_calls"], row["invalid_state_count"], row["expected_state_count"]) == (2, 6, 7)
+
+
+def test_a_continued_call_takes_the_external_airflow_and_none_passes_the_schedule_or_the_network_horizon() -> None:
+    """
+    A wet 37 h case at 4 h steps ends at 36 h and goes on to 40 h, the last step that fits into a 42 h schedule and a 47 h network horizon.
+
+    The network receives the external airflow in that call as in the nine before it, never that of COMSOL; scaled for 39 h, it gets no such call.
+    """
+    knots = np.asarray([0.0, 42.0])
+    schedule = domain.time_axis.PiecewiseLinearSchedule(knots, np.column_stack((300.0 + knots, 0.01 + 0.001 * knots)))
+    stored = replace(_stored(water=300.0, extent_h=20.0), schedule=schedule)
+    count = round(37.0 / _INTERVAL_H) + 1
+    stored = replace(stored, states=np.repeat(stored.states[:1], count, axis=0), state_time=np.arange(count) * _INTERVAL_H)
+    case = rollout.assemble_transient_evaluation_case(stored, time_step_h=4.0, step_mode="trained_step", dataset_role="id", metadata={})
+    assert (case.physical_times[-1], case.horizon_times.tolist()) == (36.0, list(np.arange(0.0, 41.0, 4.0)))
+    airflow = np.arange(3 * 25, dtype=np.float32).reshape(3, *_SHAPE)
+    channels = [tensorizer_spec().model_channel_names.index(name) for name in ("u", "v", "p")]
+    received: list[np.ndarray] = []
+    for horizon_h, last in ((47.0, 40.0), (39.0, 36.0)):
+        received.clear()
+        context = _context("fno", horizon=horizon_h)
+        context.model.register_forward_pre_hook(lambda _model, inputs: received.append(inputs[0][0, channels].numpy()))
+        prepared = rollout.prepare_transient_evaluation_case(context, case, airflow_source="external", external_airflow=airflow)
+        full = rollout.rollout_full_autonomous(context, prepared)
+        assert len(received) == 9
+        target, _measures = _continued(full, prepared, stored)
+        assert (target["predicted_censored"], target["predicted_course"]["time_hours"][-1]) == (True, last)
+        np.testing.assert_array_equal(received, np.stack([airflow] * round(last / 4.0)))
 
 
 @pytest.mark.parametrize(
@@ -276,25 +490,53 @@ def test_a_variant_is_planned_on_the_case_clock(text: str, hours: float, windows
         ("4,memory=1", 11.0, "rno", "chain of its 4 h step"),
         ("1:8,2:6", 11.0, "rno", "chain of its 2 h step"),
         ("4:6,1", 11.0, "rno", "chain of its 4 h step"),
-        ("1:5,4,end=1", 9.0, "rno", "chain of its 4 h step"),
-        ("1:5,4,end=1", 8.0, "rno", "chain of its 4 h step"),  # also where the case leaves no room for the entry
-        ("1:5,4,end=1", 3.0, "rno", "chain of its 4 h step"),  # or ends before it
-        ("4:12,3", 10.0, "rno", "chain of its 3 h step"),  # also where less than one step is left at 8 h
-        ("4:12,3", 11.0, "rno", "chain of its 3 h step"),  # the case ends inside the first entry, at 8 h on its chain
+        ("1:5,4,end=1", 3.0, "rno", "chain of its 4 h step"),  # also where the case ends before the entry
+        ("4:12,3", 11.0, "rno", "chain of its 3 h step"),  # where the case, ending inside the first entry, leaves room for it at 8 h
         ("4", 3.0, "rno", "before one step"),
     ],
 )
 def test_a_variant_the_run_or_the_case_cannot_follow_is_refused(text: str, hours: float, model_kind: str, message: str) -> None:
-    """Every step is trained and starts and stops on its chain, a recurrent network's memory ends between two calls, and one call fits."""
+    """Every step is trained and starts and stops on its chain, a step on the case too, a memory ends between two calls, and one call fits."""
     with pytest.raises(ValueError, match=message):
         _plan(text, hours, model_kind=model_kind)
 
 
 def test_the_command_prints_each_variant_with_its_medians_over_the_cases(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    """One line per variant in the order of the call holds the medians, a missing value left out, and the path follows."""
-    errors = {"4": (1.0, 2.0, 9.0), "1": (None, 0.5, 1.5)}
-    rows = [{"variant": text, "case_id": f"case-{case}", "drying_time_error_h": values[case]} for case in range(3) for text, values in errors.items()]
+    """
+    Each value has one line with the median of every variant, in the order of the call, and the number of its cases, also a value no case has.
+
+    The case counts below them name why a case has no drying-time error. The share of invalid states pools the cases, 7 of 40 states
+    where the median case has 1 of 10, and the path follows.
+    """
+    errors = {"4": (1.0, 2.0, 9.0), "1": (None, 0.5, None)}
+    statuses = {"4": ("reached",) * 3, "1": ("not_reached", "reached", "nonfinite")}
+    invalid, expected = {"4": (0, 0, 0), "1": (1, 0, 6)}, (10, 10, 20)
+    rows = [
+        {
+            "variant": text,
+            "case_id": f"case-{case}",
+            "reference_drying_time_h": 5.0,
+            "drying_time_error_h": values[case],
+            "drying_status": statuses[text][case],
+            "step_doubling_difference": None,
+            "invalid_state_count": invalid[text][case],
+            "expected_state_count": expected[case],
+        }
+        for case in range(3)
+        for text, values in errors.items()
+    ]
     monkeypatch.setattr(variants, "build_rollout_variants", lambda *_args, **_kwargs: ("4__1.json", rows))
     assert cli_rollout_variants.main(["--run-dir", "run", "--variant", "4", "--variant", "1"]) == 0
-    *_header, coarse, hourly, path = capsys.readouterr().out.splitlines()
-    assert (coarse.split(), hourly.split(), path) == (["4", "2.0"], ["1", "1.0"], "rollout variants done: 4__1.json")
+    lines = [line.split() for line in capsys.readouterr().out.splitlines()]
+    assert lines[:5] == [
+        ["4", "1"],
+        ["median", "count"] * 2,
+        ["reference_drying_time_h", "5.0", "3", "5.0", "3"],
+        ["drying_time_error_h", "2.0", "3", "0.5", "1"],
+        ["step_doubling_difference", "NaN", "0", "NaN", "0"],
+    ]
+    counts = {line[0]: line[1:] for line in lines[5:] if len(line) == 3}
+    assert (counts["cases"], counts["prediction_not_reached"], counts["prediction_nonfinite"]) == (["3", "3"], ["0", "1"], ["0", "1"])
+    assert counts["reference_not_reached"] == ["0", "0"]
+    assert counts["invalid_state_share"] == ["0.0", "0.175"]
+    assert lines[-1] == ["rollout", "variants", "done:", "4__1.json"]

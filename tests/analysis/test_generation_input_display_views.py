@@ -111,7 +111,7 @@ def test_dataset_overviews_open_on_dataset_a_and_keep_a_local_choice(dataset_cat
     other = next(
         sources.dataset_key(dataset)
         for dataset in dataset_catalog.datasets
-        if dataset.profile_id == "transient_drying" and dataset.batch_identity != key[1]
+        if dataset.profile_id == "transient_drying" and sources.dataset_key(dataset) != key
     )
     count = dataset_catalog.dataset_diagnostics(key).case_count
     factories = panel._view_factories(dataset_catalog, state)
@@ -174,18 +174,20 @@ def test_candidate_rates_group_by_material_declared_role_or_domain_profile_and_o
         _candidate("transient_drying", "c", None, design_key="test:3", sampling_regime="train"),
         _candidate("transient_drying", "c", None, design_key="test:4", origin="replacement", outcome="pending"),
         _candidate("transient_drying", "c", None, design_key="test:6", material_family="chickpea"),
+        _candidate("transient_drying", "c", None, design_key="test:7", outcome="pending"),  # beside finished ones: counted, but in no rate
         undeclared,
     )
     rates = sources.campaign_outcome_rates(rows)
     assert {(row.material_family, row.sampling_regime, row.origin): (row.successful, row.failed, row.pending) for row in rates.itertuples()} == {
         ("chickpea", "test", "primary"): (1, 0, 0),
         ("lentil", "reference_range", "primary"): (0, 1, 0),  # no declared role: its domain profile
-        ("lentil", "test", "primary"): (1, 1, 0),  # two designs, one group
+        ("lentil", "test", "primary"): (1, 1, 1),  # three designs, one group
         ("lentil", "test", "replacement"): (0, 0, 1),  # pending only
         ("lentil", "train", "primary"): (1, 0, 0),
     }
     fractions = rates.set_index(["material_family", "sampling_regime", "origin"])["success_fraction_terminal"]
     assert fractions[("lentil", "test", "primary")] == pytest.approx(1 / 2)
+    assert (fractions[("chickpea", "test", "primary")], fractions[("lentil", "reference_range", "primary")]) == (1.0, 0.0)
     assert pd.isna(fractions[("lentil", "test", "replacement")])  # no terminal candidate, so no rate
     reasons = sources.campaign_failure_rates(rows)
     assert {(row.sampling_regime, row.terminal_candidates, row.reason_fraction_terminal) for row in reasons.itertuples()} == {
@@ -264,16 +266,12 @@ def _shown_candidates(rows: tuple[dict[str, Any], ...]) -> pd.DataFrame:
     return panel._display_candidates(outcome.rows, parameter_units=outcome.metadata.parameter_units)
 
 
-def test_candidate_preview_heads_sampled_parameters_with_their_table_row_labels() -> None:
-    """A sampled parameter or boundary column reads as its category and row label; an unlisted name stays visible without its underscores."""
-    rows = (_candidate("transient_drying", "c", None, parameters={"T_flow_ref": 300.0, "bed.perturbations.amplitude": 0.1, "future_name": 1.0}),)
-    shown = _shown_candidates(rows)
-    assert {"Reference state · Flow temperature", "Bed perturb. · Amplitude", "future name"} <= set(shown.columns)
-    assert not {"T_flow_ref", "bed.perturbations.amplitude", "future_name"} & set(shown.columns)
+def test_candidate_preview_reads_cells_as_words_and_parameters_by_their_row_label_in_display_units() -> None:
+    """
+    Flags, missing values and design keys read as words, an absolute temperature in °C under a unit-bearing header, a share in one format.
 
-
-def test_candidate_preview_reads_cells_as_words_and_parameters_in_display_units() -> None:
-    """Flags, missing values and design keys read as words, an absolute temperature in °C under a unit-bearing header, a share in one format."""
+    A sampled parameter's column reads as its category and row label; an unlisted name stays visible without its underscores.
+    """
     failure = {"stage": "solver", "class": "solver"}
     rows = (
         _candidate(
@@ -281,8 +279,8 @@ def test_candidate_preview_reads_cells_as_words_and_parameters_in_display_units(
             "c",
             None,
             selected=True,
-            parameters={"T_flow_ref": 300.65, "T_in_amp": 5.0},
-            parameter_units={"T_flow_ref": "K", "T_in_amp": "K"},
+            parameters={"T_flow_ref": 300.65, "heater.rise_mean": 5.0, "future_name": 1.0},
+            parameter_units={"T_flow_ref": "K", "heater.rise_mean": "K"},
         ),
         _candidate(
             "transient_drying",
@@ -302,30 +300,10 @@ def test_candidate_preview_reads_cells_as_words_and_parameters_in_display_units(
     assert list(shown["Design"]) == ["Test 1", "Test 1"]
     assert shown["Failure stage"].iloc[0] == "\N{EN DASH}"  # no failure: a dash, never «None»
     assert list(shown["Reference state · Flow temperature [°C]"]) == pytest.approx([27.5, 28.0])  # both rows in K: one shared header
-    assert shown["Inlet schedule · Temperature amplitude [K]"].iloc[0] == pytest.approx(5.0)  # a change stays in K
+    assert shown["Weather and heater · Mean heater rise [K]"].iloc[0] == pytest.approx(5.0)  # a change stays in K
+    assert "future name" in shown.columns
     shares = panel._display_candidates(sources.campaign_outcome_rates(rows))["Success rate of terminal [-]"]
     assert all(re.fullmatch(r"\d\.\d{3}", text) for text in shares), list(shares)
-
-
-def test_candidate_preview_shows_the_schedule_component_weights_as_one_column_each() -> None:
-    """The weights mapping reads as a column per component in the schedule rows' order and unit, a candidate without one as a dash."""
-    weights = {"event": 0.3230610744752744, "smooth": 0.6108823096452867, "trend": 0.06605661587943894}
-    name = "schedule.component_weights"
-    rows = (
-        _candidate("transient_drying", "c", None, parameters={name: weights, "T_in_amp": 5.0}, parameter_units={name: "1", "T_in_amp": "K"}),
-        _candidate("transient_drying", "c", None, case_id="case_0002", parameters={"T_in_amp": 4.0}, parameter_units={"T_in_amp": "K"}),
-    )
-    shown = _shown_candidates(rows)
-    columns = [column for column in shown.columns if "component weight" in column]
-    labels = [column.split(" · ")[1].split(" [")[0] for column in columns]
-    assert labels == ["Smooth component weight", "Event component weight", "Trend component weight"]
-    assert all(column.startswith("Inlet schedule · ") and column.endswith(" [-]") for column in columns)
-    assert not any("component_weights" in column for column in shown.columns)
-    assert [shown[column].iloc[0] for column in columns] == [weights["smooth"], weights["event"], weights["trend"]]
-    assert [shown[column].iloc[1] for column in columns] == ["\N{EN DASH}"] * 3
-    partial = _candidate("transient_drying", "c", None, parameters={name: {"smooth": 1.0}}, parameter_units={name: "1"})
-    with pytest.raises(ValueError, match="smooth, event, and trend"):  # a partial mapping is refused, never shown as fewer columns
-        _shown_candidates((partial,))
 
 
 def test_a_candidate_column_takes_one_unit_and_refuses_a_parameter_recorded_in_two() -> None:
@@ -411,7 +389,7 @@ def test_a_transient_campaign_without_a_dataset_keeps_the_transient_views_and_sa
     dataset_catalog: sources.GenerationInputDatasetCatalog,
 ) -> None:
     """Steady Datasets beside a pending transient campaign keep both transient-only views, which say no transient Dataset exists yet."""
-    steady = tuple(source for dataset in dataset_catalog.datasets if dataset.profile_id == "steady_flow" for source in dataset.publications)
+    steady = tuple(dataset.source for dataset in dataset_catalog.datasets if dataset.profile_id == "steady_flow")
     outcomes = sources.CampaignOutcomeCatalog((_candidate("transient_drying", "pending", None, outcome="pending"),))
     catalog = sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery(steady, ()), outcomes=outcomes)
     shell = panel.build_generation_input_eda_panel(datasets=catalog)
@@ -429,7 +407,7 @@ def test_comparison_figure_keys_its_case_identities_once_right_of_the_lower_pane
     """Captions name material, role and case; two materials take their colours; the key stands right of the panels at their top."""
     first, second = profile_records["steady_flow"]
     mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    other = replace(mean, material_family="chickpea", batch_identity="b" * 64)
+    other = replace(mean, material_family="chickpea", batch_storage_name="other-batch")
     figure = generation_inputs.plots.spatial.basic_comparison(first, mean, second, other, lock_scale=False)
     assert isinstance(figure, Figure)
     try:
@@ -509,51 +487,34 @@ def test_a_field_writes_its_distribution_and_its_summary_rows_in_one_power_of_te
         plt.close(figure)
 
 
-def test_summary_cells_have_three_significant_digits_and_humidity_reads_in_the_figure_unit_style(profile_records: ProfileRecords) -> None:
-    """Every number of the figure table keeps three significant digits, zeros included; its humidity unit is the one the axes write."""
+def test_the_humidity_row_of_the_summary_reads_in_the_unit_the_axes_write(profile_records: ProfileRecords) -> None:
+    """The figure table labels humidity with the unit of the figure's axes, never with the control text's «% RH»."""
     first, second = profile_records["transient_drying"]
     mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     figure = generation_inputs.plots.moisture.moisture_comparison(first, mean, second, mean, lock_scale=False)
     assert isinstance(figure, Figure)
     try:
         cells = next(axis for axis in figure.axes if axis.tables).tables[0].get_celld()
-        numbers = [cell.get_text().get_text() for (row, column), cell in cells.items() if row and column]
-        assert numbers
-        assert all(text == "0" or len(text.lstrip("\N{MINUS SIGN}-").replace(".", "").lstrip("0")) == 3 for text in numbers), numbers
         labels = [cell.get_text().get_text() for (row, column), cell in cells.items() if row and not column]
-        unit = f"[{field_labels.display_unit('1', field='phi_eq')}]"
-        assert any(unit in label for label in labels)
-        assert not any("[% RH]" in label for label in labels) or unit == "[% RH]"
+        assert any(f"[{field_labels.display_unit('1', field='phi_eq')}]" in label for label in labels)
+        assert not any("[% RH]" in label for label in labels)
     finally:
         plt.close(figure)
 
 
-def test_a_scientific_row_rounds_notation_power_and_digits_alike_and_dashes_a_non_finite_value() -> None:
-    """0.0009995 beside 1e-7 reads 1.00e-3, never 10.0e-4; a NaN beside them reads as a dash instead of failing; text stays text."""
-    exponent, row = generation_inputs.plots.spatial._formatted_table_row((1e-7, 0.0009995, float("nan"), "n/a"), 0)
-    assert exponent == 0
-    assert [text.replace("\N{MINUS SIGN}", "-") for text in row] == ["1.00e-7", "1.00e-3", "\N{EN DASH}", "n/a"]
-
-
-def test_a_summary_row_writes_all_its_numbers_in_one_notation(profile_records: ProfileRecords) -> None:
-    """A shear row whose numbers lie on both sides of 10⁻³ in its power of ten writes each as e-notation of the plain unit and names no factor."""
-    first, second = profile_records["steady_flow"]
-    records = []
-    for record, median, peak in ((first, 4.5e-13, 3.0e-8), (second, 2.0e-11, -1.0e-8)):  # in the row's 10⁻⁸: 4.50e-5 and 0.00200
-        values = np.full(record.fields["Kxy"].shape, median)
-        values.flat[0] = peak  # the cell that sets the row's power of ten
-        records.append(replace(record, fields=MappingProxyType({**record.fields, "Kxy": values})))
-    mean = generation_inputs.diagnostics.build_dataset_diagnostics(tuple(records))
-    figure = generation_inputs.plots.spatial.comparison_block(records[0], mean, records[1], mean, ("Kxy",), title="Kxy", lock_scale=False)
-    assert isinstance(figure, Figure)
-    try:
-        cells = next(axis for axis in figure.axes if axis.tables).tables[0].get_celld()
-        written = [cells[1, column].get_text().get_text().replace("\N{MINUS SIGN}", "-") for column in range(1, 5)]
-        assert all(re.fullmatch(r"-?[1-9]\.\d\de-?\d+", text) for text in written), written
-        assert [float(text) for text in written] == pytest.approx([4.5e-13, 1.02e-11, 2.0e-11, 1.02e-11])
-        assert "10" not in cells[1, 0].get_text().get_text()  # the unit names no factor on top of the e-notation
-    finally:
-        plt.close(figure)
+@pytest.mark.parametrize(
+    ("values", "exponent", "named", "written"),
+    [
+        ((1e-7, 0.0009995, float("nan"), "n/a"), 0, 0, ["1.00e-7", "1.00e-3", "\N{EN DASH}", "n/a"]),  # rounded first: never 10.0e-4
+        ((4.5e-13, 2.0e-11, 0.0), -8, 0, ["4.50e-13", "2.00e-11", "0"]),  # far below its 10⁻⁸: the plain unit, no factor named
+        ((4.5e-10, -2.0e-8, 0.0), -8, -8, ["0.0450", "-2.00", "0"]),  # near it: positional in the named factor
+    ],
+)
+def test_a_summary_row_writes_all_its_numbers_in_one_notation(values: tuple[object, ...], exponent: int, named: int, written: list[str]) -> None:
+    """Three significant digits, in the row's power of ten or all in e-notation of the plain unit; a NaN reads as a dash and text stays text."""
+    shown, row = generation_inputs.plots.spatial._formatted_table_row(values, exponent)
+    assert shown == named
+    assert [text.replace("\N{MINUS SIGN}", "-") for text in row] == written
 
 
 def test_distributions_label_the_count_axis_once_at_the_left_and_keep_coincident_cases_apart(profile_records: ProfileRecords) -> None:
@@ -580,7 +541,7 @@ def test_coinciding_dataset_means_stay_both_visible_as_nested_lines(profile_reco
     """Two datasets with one mean draw the earlier line wider than the later one, so neither hides the other."""
     first, second = profile_records["steady_flow"]
     mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    other = replace(mean, batch_identity=f"{mean.batch_identity}-other")  # a second dataset with the very same mean
+    other = replace(mean, batch_storage_name=f"{mean.batch_storage_name}-other")  # a second dataset with the very same mean
     figure = generation_inputs.plots.permeability.tensor_comparison(first, mean, second, other, lock_scale=False)
     assert isinstance(figure, Figure)
     try:

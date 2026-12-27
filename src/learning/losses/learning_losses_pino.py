@@ -31,8 +31,6 @@ from .learning_losses_state import StateErrorLoss, StateScaling
 if TYPE_CHECKING:
     from .learning_losses_warmup import LinearWarmup
 
-PHYSICS_TERMS = ("momentum", "continuity", "boundary")
-
 
 class PhysicalScaling(StateScaling, Protocol):
     """Define the Train-scaling surface that the data and physics terms need."""
@@ -74,6 +72,8 @@ class SemanticComposedLoss(nn.Module):
         Explicit numerical derivative backend.
     momentum_weight, continuity_weight, boundary_weight : LinearWarmup
         Deterministic schedules of the three physics terms.
+    grid_spacing : tuple[float, float] | None
+        The run's checked physical grid spacing in m along rows and columns; ``None`` only without physics.
     interior_crop : int
         Interior crop applied by the domain momentum reduction.
 
@@ -93,6 +93,7 @@ class SemanticComposedLoss(nn.Module):
         momentum_weight: LinearWarmup,
         continuity_weight: LinearWarmup,
         boundary_weight: LinearWarmup,
+        grid_spacing: tuple[float, float] | None,
         interior_crop: int,
     ) -> None:
         """
@@ -121,6 +122,7 @@ class SemanticComposedLoss(nn.Module):
         self.derivatives = derivatives
         self.schedules = {"momentum": momentum_weight, "continuity": continuity_weight, "boundary": boundary_weight}
         self.interior_crop = int(interior_crop)
+        self.grid_spacing = grid_spacing
         self._physics_evaluator = domain.physics.brinkman.resolve_physics_evaluator(physics_kind)
         self.scaling: PhysicalScaling | None = None
         self.register_buffer("current_epoch", torch.zeros((), dtype=torch.float64), persistent=True)
@@ -128,14 +130,14 @@ class SemanticComposedLoss(nn.Module):
     @property
     def physics_terms(self) -> tuple[str, ...]:
         """Return the ordered names of the weighted physics components."""
-        return PHYSICS_TERMS
+        return tuple(self.schedules)
 
     @property
     def component_names(self) -> tuple[str, ...]:
         """Return the exact ordered named loss-component interface."""
         terms = self.data_loss.terms
         shares = [field for term in terms if len(term.fields) > 1 for field in term.fields]
-        return ("total", "data", *(f"data_{term.id}" for term in terms), *(f"data_{field}" for field in shares), *PHYSICS_TERMS)
+        return ("total", "data", *(f"data_{term.id}" for term in terms), *(f"data_{field}" for field in shares), *self.physics_terms)
 
     def set_scaling(self, scaling: PhysicalScaling) -> None:
         """
@@ -175,7 +177,7 @@ class SemanticComposedLoss(nn.Module):
         """
         position = self._position(epoch)
         weights = {"data": self.data_weight}
-        for term in PHYSICS_TERMS:
+        for term in self.physics_terms:
             weights[term] = self.schedules[term].value(position) if self.physics_enabled else 0.0
         return weights
 
@@ -189,7 +191,7 @@ class SemanticComposedLoss(nn.Module):
             return {}
         position = self._position(epoch)
         telemetry: dict[str, float] = {}
-        for term in PHYSICS_TERMS:
+        for term in self.physics_terms:
             telemetry[f"weight_{term}"] = self.schedules[term].value(position)
             telemetry[f"warmup_{term}_fraction"] = self.schedules[term].fraction(position)
         return telemetry
@@ -211,7 +213,7 @@ class SemanticComposedLoss(nn.Module):
         x : torch.Tensor
             Normalized model inputs.
         reference : torch.Tensor or None, optional
-            Per-case reference ``[B]`` the batch was encoded with; the steady scaling requires it.
+            Per-case reference (``state_reference`` of the scaling) the batch was encoded with; the steady scaling requires it.
 
         Returns
         -------
@@ -232,6 +234,7 @@ class SemanticComposedLoss(nn.Module):
             derivatives=self.derivatives,
             boundary=self.boundary,
             interior_crop=self.interior_crop,
+            grid_spacing=self.grid_spacing,
         )
 
     def unit_components(
@@ -255,7 +258,7 @@ class SemanticComposedLoss(nn.Module):
         y : torch.Tensor
             Normalized supervised target tensor.
         reference : torch.Tensor or None, optional
-            Per-case reference ``[U]`` of the batch's encoding, used only to decode for the physics terms.
+            Per-case reference of the batch's encoding, used only to decode for the physics terms.
         epoch : float or None, optional
             Explicit warmup position in passes. Defaults to ``current_epoch``.
 
@@ -279,7 +282,7 @@ class SemanticComposedLoss(nn.Module):
         components |= {f"data_{name}": weights["data"] * value for name, value in data_terms.items()}
         components |= {f"data_{field}": weights["data"] * share for shares in data_shares.values() for field, share in shares.items()}
         units = pred.shape[0]
-        terms = dict.fromkeys(PHYSICS_TERMS, pred.new_zeros(units))
+        terms = dict.fromkeys(self.physics_terms, pred.new_zeros(units))
         if self.physics_enabled:
             if x is None:
                 msg = "Physics-informed loss requires the normalized input tensor x."
@@ -290,7 +293,7 @@ class SemanticComposedLoss(nn.Module):
                 "continuity": diagnostics.continuity_mse.expand(units),
                 "boundary": diagnostics.boundary_mse.expand(units),
             }
-        for term in PHYSICS_TERMS:
+        for term in self.physics_terms:
             components[term] = weights[term] * terms[term]
         total = components["data"] + components["momentum"] + components["continuity"] + components["boundary"]
         return {"total": total, **components}

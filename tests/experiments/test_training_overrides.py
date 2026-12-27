@@ -4,7 +4,7 @@ Responsibilities:
   - Check which budget a matched plan, a stage-A-only A0, and a steady run receive from --epochs
   - Check that B rollout window and continuation scale reach exactly their stages
   - Check that matched-only overrides are rejected for every other configuration kind
-  - Check that only a non-negative integer is admitted as the replicate seed
+  - Check that a non-positive epoch budget and a negative replicate seed are refused
 
 Design principles:
   - Overrides copy the authored request and the result must still resolve through its loader
@@ -71,15 +71,10 @@ def test_steady_epochs_override_changes_only_the_epoch_budget() -> None:
     assert {key: value for key, value in changed.items() if key != "training"} == {key: value for key, value in raw.items() if key != "training"}
 
 
-@pytest.mark.parametrize("epochs", [0, True])
-def test_epochs_override_must_be_a_positive_integer(epochs: object) -> None:
-    """Reject a non-positive budget and a non-integer type (a boolean is no epoch count)."""
+def test_epochs_must_be_positive_and_the_seed_non_negative() -> None:
+    """Reject a non-positive budget and a negative replicate seed before any layout or seed plan derives from it."""
     with pytest.raises(loader.ConfigError, match="--epochs must be a positive integer"):
-        loader.apply_epoch_budget(configs.transient_matched_config(), epochs)  # type: ignore[arg-type]
-
-
-def test_seed_override_must_be_a_non_negative_integer() -> None:
-    """Reject a negative replicate seed before any layout or seed plan derives from it."""
+        loader.apply_epoch_budget(configs.transient_matched_config(), 0)
     with pytest.raises(loader.ConfigError, match="--seed must be a non-negative integer"):
         loader.apply_training_overrides(configs.direct_config(), seed=-1)
 
@@ -148,8 +143,9 @@ def test_fractional_rollout_override_must_be_whole_calls_of_every_step() -> None
     assert datasets.contracts.transient.TransientSamplingSpec.from_mapping(plan.b["temporal"]["sampling"]).counts(0.25).rollout_length == 2
     with pytest.raises(loader.ConfigError, match=r"not a whole multiple of the step 0\.75 h"):
         configs.resolve_plan(loader.apply_training_overrides(uneven, rollout_length_h=0.5))
-    with pytest.raises(loader.ConfigError, match="positive finite duration in hours"):
-        loader.apply_training_overrides(quarter, rollout_length_h=0.0)
+    for hours in (0.0, float("nan")):
+        with pytest.raises(loader.ConfigError, match="positive finite duration in hours"):
+            loader.apply_training_overrides(quarter, rollout_length_h=hours)
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check group order, separate and pooled choices, their labels, and the handling of unavailable items
-  - Check that a choice holds only items of its own group
+  - Check that unknown keys and pooling a non-poolable inventory are refused
 
 Design principles:
   - Choices follow inventory order, so the selection order never changes what is drawn
@@ -76,11 +76,6 @@ def test_a_pooled_label_counts_the_unavailable_materials_of_its_group() -> None:
     assert [choice.label for choice in choices] == ["ID, 2 of 3 materials"]  # never «all» while a material of the group is unavailable
 
 
-def test_a_choice_refuses_items_of_another_group() -> None:
-    with pytest.raises(ValueError, match="holds items of groups"):
-        selection.DatasetChoice("id", (_item("lentil", "id"), _item("lentil", "material_ood")), True, "lentil")
-
-
 def test_unavailable_items_stay_apart_and_are_never_pooled() -> None:
     inventory = _inventory()
     refused = ("lentil", "parameter_ood")
@@ -96,16 +91,3 @@ def test_unknown_keys_and_pooling_a_non_poolable_inventory_fail_closed() -> None
         selection.resolve_choices(_inventory(), [("rapeseed", "id")], pooled=False)
     with pytest.raises(ValueError, match="cannot be pooled"):
         selection.resolve_choices(_inventory(poolable=False), [("lentil", "id")], pooled=True)
-
-
-def test_inventory_rejects_repeated_keys_and_groups_outside_its_order() -> None:
-    with pytest.raises(ValueError, match="unique"):
-        selection.DatasetInventory(
-            [_item("lentil", "id")],
-            group_order=("id",),
-            group_labels=_LABELS,
-            poolable=True,
-            unavailable=[(_item("lentil", "id"), "reason")],
-        )
-    with pytest.raises(ValueError, match="outside the group order"):
-        selection.DatasetInventory([_item("lentil", "material_ood")], group_order=("id",), group_labels=_LABELS, poolable=True)

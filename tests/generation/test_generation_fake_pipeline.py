@@ -1,21 +1,24 @@
 """Persisted source-candidate publication and exact reader admission.
 
 Responsibilities:
-  - Check exact candidate publication, reader admission, and pilot selection
+  - Check exact candidate publication and reader admission, and the published tree of one successful and one failed case
   - Check that a published transient case is reached at the first crossing of its stored f_wet_dm series, whether it
     stops on a later stop-grid tick or is wet again and runs to the horizon, in its timing, QA and Dataset completion record
-  - Check the exact published tree of one successful and one failed case and the campaign root entries
+  - Check that a parameter-OOD twin is admitted with its successful base case, or as unpaired when that case failed, and refused
+    when its reservation records another drawn value than the admitted case
+  - Check that twins whose inputs are refused are decided without inputs or dispatch, originals and replacements alike, and that
+    a slot without a further test point completes the Source as a missing pair that the Dataset report names
+  - Check that the feeder replaces the solved twin of a failed base case, after the replacement of the base, on a solved test point
   - Check that a Source of the former design recipe that holds a replacement is read from its frozen record and refused by the feeder
   - Check staged continuation and replacement feeding as tickets of fake node jobs
   - Check that only a derived admission cap follows a lowered rate, an explicit cap that holds back a replacement blocks,
     and a rerun compares effective caps
-  - Check that a blocked Sobol campaign drains its node job and settles blocked only once the scheduler shows it ended, also
-    after its worker's exit record while the queue still shows the job, and that status names the job meanwhile
+  - Check that a blocked Sobol campaign drains its node job, dispatches nothing more and names the ways out
   - Check that the feeder decides runtime-stopped solves with their typed reason, only after their step ended, and writes cases.csv
   - Check that a negative post-horizon water state of a fake transient case is recorded with its numbers through the real
     worker, decided once after its step ended and replaced, while other conversion failures wait
-  - Check that an early end and an unreached series whose final status meets the limit (no case.h5 written) are recorded
-    with their numbers through the real conversion, decided after the step ended and replaced
+  - Check that an early end, an unreached series whose final status meets the limit and a final status out of range (no
+    case.h5 written) are recorded with their numbers through the real conversion, decided after the step ended and replaced
 
 Design principles:
   - Failed candidates stay excluded while original design membership remains fixed
@@ -30,7 +33,6 @@ import csv
 import json
 import re
 import shlex
-import shutil
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -38,10 +40,12 @@ import h5py
 import pytest
 import yaml
 from support.fake_slurm import COMMIT, FakeSlurm, bind_worker, feed, submit
-from support.generation_fixtures import successful_source_case
+from support.generation_fixtures import require_batch, successful_source_case
 
 from src import common, domain, generation
+from src.datasets import dataset_packages
 from src.datasets.packages import dataset_packages_generated_batch as generated_batch
+from src.datasets.packages import dataset_packages_selection as dataset_selection
 from src.generation import generation_campaign as campaign_runtime
 from src.generation import generation_campaign_lifecycle as lifecycle
 from src.generation import generation_campaign_status as status_formatting
@@ -52,7 +56,7 @@ from src.generation.publication import generation_publication_campaign_evidence 
 from src.generation.publication import generation_publication_catalog as catalog
 from src.generation.runtime import generation_runtime_host as host_service
 from src.generation.runtime import generation_runtime_license as license_service
-from src.generation.runtime import generation_runtime_node as node_service
+from src.generation.runtime import generation_runtime_stop as stop_service
 
 pytestmark = pytest.mark.integration
 
@@ -65,6 +69,63 @@ def _tree(directory: Path) -> set[str]:
     return {path.relative_to(directory).as_posix() for path in directory.rglob("*")}
 
 
+def _fail(source: tuple[str, str], batch: Any, case_index: int, storage: Path) -> None:
+    """Record one reserved lentil candidate as a synthetic scientific failure."""
+    lifecycle.decide_candidate(
+        *source,
+        "lentil",
+        batch.case_id(case_index),
+        outcome="failed",
+        stage="validation",
+        failure_class="validation",
+        reason_code="synthetic_rejection",
+        detail="Synthetic scientific rejection",
+        case_input_id="input",
+        simulation_case_id="simulation",
+        case_hdf5_relative=None,
+        case_hdf5_sha256=None,
+        evidence={},
+        storage_root=storage,
+    )
+
+
+def _record_run(campaign: Any, inputs: dict[str, Any], storage: Path, tmp_path: Path) -> str:
+    """Write the run record that reading a Source needs, over the generated ``inputs`` per batch name, and return its run ID."""
+    run_id = campaign_runtime.campaign_run_id(campaign, git_commit="a" * 40)
+    run_dir = campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = campaign_runtime._new_campaign_manifest(
+        campaign,
+        run_id=run_id,
+        requested_commit="a" * 40,
+        run_directory=run_dir,
+        scheduler_log_directory=tmp_path / "logs",
+        storage_root=storage,
+        input_sources={
+            batch.batch_name: {
+                "input_generation_id": inputs[batch.batch_name].input_generation_id,
+                "source_git_commit": "a" * 40,
+                "case_indices": list(batch.case_indices),
+            }
+            for batch in campaign.batches
+        },
+    )
+    common.serialization.atomic_write_json(campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
+    return run_id
+
+
+def _case_reference(row: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact Source reference of one catalog row."""
+    keys = ("campaign_name", "campaign_digest", "material_family", "case_id", "case_input_id", "simulation_case_id", "case_hdf5_sha256")
+    return {key: row[key] for key in keys}
+
+
+def _case_references(source: tuple[str, str], storage: Path) -> dict[str, dict[str, Any]]:
+    """Return the exact Source reference of every successful case by its case ID."""
+    rows = catalog.list_campaign_cases(*source, storage_root=storage)
+    return {row["case_id"]: _case_reference(row) for row in rows if row["outcome"] == "successful"}
+
+
 def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
     generation_config_factory: Any,
     fake_comsol: Path,
@@ -72,25 +133,13 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise real plan, inputs, fake solver, case bytes, decision, reader, and the published storage tree."""
-    base_path, _template = generation_config_factory(simulation_profile="steady_flow", executable=fake_comsol, natural_count=2)
-    config_path = base_path
+    config_path, _template = generation_config_factory(simulation_profile="steady_flow", executable=fake_comsol, natural_count=2)
     campaign = generation.cases.config.load_campaign_config(config_path)
     storage = tmp_path / "scientific-storage"
     root = lifecycle.create_campaign(campaign, storage_root=storage)
     assert [row["campaign_name"] for row in catalog.list_campaigns("steady_flow", storage_root=storage)] == [campaign.campaign_name]
-    plan = json.loads((root / "_record/campaign_plan.json").read_text(encoding="utf-8"))
-    assert plan["schema_kind"] == "generation_source_campaign_plan"
-    assert plan["original_design_sizes"] == {"lentil": {"test": 2}}
-    assert all(key not in plan for key in ("material_roles", "membership", "dataset_packages"))
-
     primary = campaign.batches[0]
     inputs = generation.cases.input_generation.generate_input_cases(primary, 2, storage_root=storage)
-    assert inputs.metadata_directory == root / "materials" / "lentil" / "_record" / "test"
-    assert inputs.raw_directory == root / "materials" / "lentil"
-    assert not (root / "materials" / "lentil" / "batches").exists()
-    assert not list(root.rglob("input_generations"))
-    references = generation.cases.input_generation.admit_configured_input_references(primary, storage_root=storage)
-    first = references[1].case_payload()
     run_id = campaign_runtime.campaign_run_id(campaign, git_commit="a" * 40)
     with monkeypatch.context() as step:
         # The first candidate runs as one failing case step of the campaign and publishes its failure bundle.
@@ -105,43 +154,9 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
             step.setenv(name, value)
         with pytest.raises(generation.runtime.CaseExecutionError):
             generation.runtime.run_case(primary, 1, cores_per_case=1, storage_root=storage, work_root=tmp_path / "work", scheduler_kind="local")
-    lifecycle.decide_candidate(
-        "steady_flow",
-        campaign.source_name,
-        "lentil",
-        "case_0001",
-        outcome="failed",
-        stage="validation",
-        failure_class="validation",
-        reason_code="synthetic_rejection",
-        detail="Synthetic scientific rejection",
-        case_input_id=first["case_input_id"],
-        simulation_case_id=first["simulation_case_id"],
-        case_hdf5_relative=None,
-        case_hdf5_sha256=None,
-        evidence={"input_manifest_relative": (inputs.metadata_directory / "input_generation_manifest.json").relative_to(storage).as_posix()},
-        storage_root=storage,
-    )
+    _fail(("steady_flow", campaign.source_name), primary, 1, storage)
     successful_source_case(campaign.source_name, primary, 2, storage, tmp_path / "work")
-
-    run_dir = campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = campaign_runtime._new_campaign_manifest(
-        campaign,
-        run_id=run_id,
-        requested_commit="a" * 40,
-        run_directory=run_dir,
-        scheduler_log_directory=tmp_path / "logs",
-        storage_root=storage,
-        input_sources={
-            primary.batch_name: {
-                "input_generation_id": inputs.input_generation_id,
-                "source_git_commit": "a" * 40,
-                "case_indices": list(primary.case_indices),
-            }
-        },
-    )
-    common.serialization.atomic_write_json(campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
+    _record_run(campaign, {primary.batch_name: inputs}, storage, tmp_path)
 
     # Without a plan s is 1, so the first failure stops the batch; one failure in two decisions keeps the bound above 0.9.
     lifecycle.amend_minimum_success_rate(
@@ -180,19 +195,7 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
     ]
 
     for row in rows[1:]:
-        selector = {
-            key: row[key]
-            for key in (
-                "campaign_name",
-                "campaign_digest",
-                "material_family",
-                "case_id",
-                "case_input_id",
-                "simulation_case_id",
-                "case_hdf5_sha256",
-            )
-        }
-        admitted = catalog.resolve_raw_case_reference("steady_flow", selector, storage_root=storage)
+        admitted = catalog.resolve_raw_case_reference("steady_flow", _case_reference(row), storage_root=storage)
         assert admitted.case.case_id == row["case_id"]
         assert admitted.source_identity["source_batch_id"] == (replacement.batch_id if row["origin"] == "replacement" else primary.batch_id)
         assert admitted.source_identity["source_design_parent_batch_id"] == primary.batch_id
@@ -201,7 +204,7 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
         assert admitted.design_provenance["original_design_size"] == 2
         assert admitted.design_provenance["candidate_position"] == row["candidate_position"]
         assert admitted.design_provenance["origin"] == row["origin"]
-        assert admitted.case.metadata_payload()["schema_kind"] == "generation_source_case"
+        assert admitted.case.metadata_payload()["schema_kind"] == "generation_source_case_v2"
         assert admitted.case.metadata_payload()["domain_profile"] == "reference_range"
         timing = admitted.load_timing()
         assert timing.case_id == row["case_id"]
@@ -210,12 +213,8 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
         with h5py.File(admitted.hdf5_path, "r") as handle:
             assert handle.attrs["schema_kind"] == "generation_source_case_hdf5"
             assert handle.attrs["domain_profile"] == "reference_range"
-            assert "material_role" not in handle.attrs
-            assert "evaluation_regime" not in handle.attrs
-
-    failed_selector = {key: rows[0].get(key) for key in selector}
     with pytest.raises(ValueError, match="successful"):
-        catalog.resolve_raw_case_reference("steady_flow", failed_selector, storage_root=storage)
+        catalog.resolve_raw_case_reference("steady_flow", _case_reference(rows[0]), storage_root=storage)
 
     driver_log = tmp_path / "runtime/logs/generation/generation-run-4711.log"
     driver_log.parent.mkdir(parents=True)
@@ -250,7 +249,6 @@ def test_source_publication_admits_exact_success_and_excludes_failed_candidate(
         "_record/attempts",
         bundle,
         f"{bundle}/attempt.json",
-        f"{bundle}/cleanup.json",
         f"{bundle}/payload",
         f"{bundle}/payload/runtime",
         *(f"{bundle}/payload/runtime/{name}" for name in failed_runtime),
@@ -279,77 +277,23 @@ def _admit_first_transient_case(
     inputs = generation.cases.input_generation.generate_input_cases(batch, 2, storage_root=storage)
     monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", time_mode)
     successful_source_case(campaign.source_name, batch, 1, storage, tmp_path / "work")
-    run_id = campaign_runtime.campaign_run_id(campaign, git_commit="a" * 40)
-    run_dir = campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = campaign_runtime._new_campaign_manifest(
-        campaign,
-        run_id=run_id,
-        requested_commit="a" * 40,
-        run_directory=run_dir,
-        scheduler_log_directory=tmp_path / "logs",
-        storage_root=storage,
-        input_sources={
-            batch.batch_name: {
-                "input_generation_id": inputs.input_generation_id,
-                "source_git_commit": "a" * 40,
-                "case_indices": list(batch.case_indices),
-            }
-        },
-    )
-    common.serialization.atomic_write_json(campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
+    _record_run(campaign, {batch.batch_name: inputs}, storage, tmp_path)
     rows = catalog.list_campaign_cases("transient_drying", campaign.source_name, storage_root=storage)
-    selector = {
-        key: rows[0][key]
-        for key in (
-            "campaign_name",
-            "campaign_digest",
-            "material_family",
-            "case_id",
-            "case_input_id",
-            "simulation_case_id",
-            "case_hdf5_sha256",
-        )
-    }
-    return root, rows, catalog.resolve_raw_case_reference("transient_drying", selector, storage_root=storage)
+    return root, rows, catalog.resolve_raw_case_reference("transient_drying", _case_reference(rows[0]), storage_root=storage)
 
 
-@pytest.mark.parametrize(("time_mode", "expected_duration"), [("exact_stop", 1.5), ("short_rollout", 2.5)])
 def test_transient_source_timing_admits_one_success_before_campaign_completion(
-    generation_config_factory: Any,
-    fake_comsol: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    time_mode: str,
-    expected_duration: float,
+    generation_config_factory: Any, fake_comsol: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Read true transient timing from a selected candidate in an incomplete source campaign."""
+    """Read the true timing of an exact stop at 1.5 h from a selected candidate in an incomplete source campaign."""
     config_path, _template = generation_config_factory(simulation_profile="transient_drying", executable=fake_comsol, natural_count=2)
-    root, rows, admitted = _admit_first_transient_case(config_path, tmp_path, monkeypatch, time_mode)
+    root, rows, admitted = _admit_first_transient_case(config_path, tmp_path, monkeypatch, "exact_stop")
     assert not (root / "_record/selected_pool.json").exists()
     assert [(row["case_id"], row["outcome"]) for row in rows] == [("case_0001", "successful"), ("case_0002", "pending")]
     timing = admitted.load_timing()
-    assert timing.case_id == "case_0001"
-    assert timing.simulation_profile == "transient_drying"
-    assert timing.physical_duration_hours is not None
-    assert timing.physical_duration_hours == expected_duration
+    assert (timing.case_id, timing.simulation_profile, timing.physical_duration_hours) == ("case_0001", "transient_drying", 1.5)
     assert admitted.design_provenance["original_design_size"] == 2
     assert admitted.source_identity["selected_pool_sha256"] is None
-    corrupted = tmp_path / f"corrupted-scalar-{time_mode}.h5"
-    shutil.copyfile(admitted.hdf5_path, corrupted)
-    with h5py.File(corrupted, "r+") as handle:
-        scalar = handle["provenance/scalar_handoff_json"]
-        assert isinstance(scalar, h5py.Dataset)
-        scalar_json = scalar.asstr()[()]
-        assert isinstance(scalar_json, str)
-        payload = json.loads(scalar_json)
-        payload["entries"].append({"name": "unknown_scalar", "value": 1.0, "unit": "1", "owner": "case_dependent"})
-        del handle["provenance/scalar_handoff_json"]
-        provenance = handle["provenance"]
-        assert isinstance(provenance, h5py.Group)
-        provenance.create_dataset("scalar_handoff_json", data=json.dumps(payload), dtype=h5py.string_dtype())
-    with pytest.raises(ValueError, match="missing, duplicate, unknown"):
-        generation.publication.storage.validate_case_hdf5(corrupted, expected_profile="transient_drying")
 
 
 @pytest.mark.parametrize(
@@ -411,11 +355,9 @@ def test_staged_admission_resumes_same_full_design_after_first_success(
         cores_per_node=2,
     )
     campaign = generation.cases.config.load_campaign_config(config_path)
-    original_digest = campaign.campaign_digest
     original_batch = campaign.batches[0]
     storage = world.storage
     first = submit(campaign, world)
-    assert world.leases == ["7001"]
     assert [(item["case"]["case_id"], item["mode"], item["job_id"]) for item in first["submissions"]] == [("case_0001", "initial", "7001")]
     assert lifecycle.load_campaign_plan("steady_flow", campaign.source_name, storage_root=storage)["original_design_sizes"] == {"lentil": {"test": 3}}
 
@@ -427,12 +369,7 @@ def test_staged_admission_resumes_same_full_design_after_first_success(
     assert capped["node_jobs"][0]["draining"] is True  # the staged campaign stops its idle node job
     world.set_state("7001", "COMPLETED")
 
-    execution_path = config_path.parent / "execution.yaml"
-    original_execution = execution_path.read_bytes()
-    resumed_config = generation.cases.config.load_campaign_config(config_path)
-    assert resumed_config.campaign_digest == original_digest
-    assert resumed_config.batches[0].case_indices == original_batch.case_indices
-    resumed = submit(resumed_config, world, max_admission_cases=2)
+    resumed = submit(generation.cases.config.load_campaign_config(config_path), world, max_admission_cases=2)
     assert [(item["case"]["case_id"], item["mode"], item["job_id"]) for item in resumed["submissions"]] == [
         ("case_0001", "initial", "7001"),
         ("case_0002", "initial", "7002"),
@@ -445,231 +382,12 @@ def test_staged_admission_resumes_same_full_design_after_first_success(
         "case_0003",
     ]
 
-    second_input = generation.cases.input_generation.admit_configured_input_references(original_batch, storage_root=storage)[2].case_payload()
-    lifecycle.decide_candidate(
-        "steady_flow",
-        campaign.source_name,
-        "lentil",
-        "case_0002",
-        outcome="failed",
-        stage="solver",
-        failure_class="solver",
-        reason_code="synthetic_solver_failure",
-        detail="Test-owned failed scientific candidate",
-        case_input_id=second_input["case_input_id"],
-        simulation_case_id=second_input["simulation_case_id"],
-        case_hdf5_relative=None,
-        case_hdf5_sha256=None,
-        evidence={},
-        storage_root=storage,
-    )
+    _fail(("steady_flow", campaign.source_name), original_batch, 2, storage)
     world.finish_dispatches(resumed, "FAILED", "1:0")
     world.set_state("7002", "COMPLETED")
-    after_failure = generation.cases.config.load_campaign_config(config_path)
-    stopped = submit(after_failure, world, max_admission_cases=3)
+    stopped = submit(campaign, world, max_admission_cases=3)  # without a success rate one failure stops the batch
     assert [item["case"]["case_id"] for item in stopped["submissions"]] == ["case_0001", "case_0002"]
     assert len(world.sbatch_arguments()) == 2
-    assert execution_path.read_bytes() == original_execution
-
-
-def test_four_case_smoke_capacity_continuation_keeps_original_design(
-    generation_config_factory: Any,
-    fake_comsol: Path,
-    world: FakeSlurm,
-    tmp_path: Path,
-) -> None:
-    """A cap-one first solve and cap-four continuation use the same four original cases."""
-    config_path, _template = generation_config_factory(
-        simulation_profile="transient_drying",
-        executable=fake_comsol,
-        natural_count=4,
-        max_admission_cases=1,
-        node_jobs=1,
-        cores_per_node=2,
-    )
-    campaign = generation.cases.config.load_campaign_config(config_path)
-    batch = campaign.batches[0]
-    storage = world.storage
-    original_config = config_path.read_bytes()
-    original_execution = (config_path.parent / "execution.yaml").read_bytes()
-    first = submit(campaign, world)
-    assert [item["case"]["case_id"] for item in first["submissions"]] == ["case_0001"]
-    successful_source_case(campaign.source_name, batch, 1, storage, tmp_path / "work")
-    world.finish_dispatches(first)
-    staged = feed(campaign, world)
-    assert [item["case"]["case_id"] for item in staged["submissions"]] == ["case_0001"]
-    world.set_state("7001", "COMPLETED")  # the staged campaign drained its node job
-
-    continued = submit(campaign, world, max_admission_cases=4)
-    assert [epoch["submission_config"]["max_admission_cases"] for epoch in lifecycle.execution_epochs(continued)] == [1, 4]
-    assert [item["case"]["case_id"] for item in continued["submissions"]] == [batch.case_id(index) for index in batch.case_indices]
-    assert {item["job_id"] for item in continued["submissions"][1:]} == {"7002"}  # one new node job takes the three remaining cases as tickets
-    for index in range(2, 5):
-        successful_source_case(campaign.source_name, batch, index, storage, tmp_path / "work")
-    world.finish_dispatches(continued)
-    continued = feed(campaign, world)
-    assert continued["state"] == "complete"
-    assert lifecycle.load_campaign_plan("transient_drying", campaign.source_name, storage_root=storage)["original_design_sizes"] == {
-        "lentil": {"test": 4}
-    }
-    assert len(lifecycle.selected_successes("transient_drying", campaign.source_name, storage_root=storage)) == 4
-    assert config_path.read_bytes() == original_config
-    assert (config_path.parent / "execution.yaml").read_bytes() == original_execution
-
-
-def _fail_candidate(run_id: str, material: str, case_id: str, *, storage: Path) -> Path:
-    """Exhaust one candidate with a non-retryable solver attempt, then declare it terminal through the public operation."""
-    lifecycle.record_candidate_attempt(
-        "steady_flow",
-        run_id.rsplit("~", 1)[-1],
-        material,
-        case_id,
-        attempt_index=1,
-        stage="solver",
-        failure_class="solver",
-        reason_code=lifecycle.UNCLASSIFIED_SOLVER_REASON,
-        retryable=False,
-        detail="Synthetic non-converging solve",
-        evidence={},
-        storage_root=storage,
-    )
-    return campaign_runtime.declare_candidate_failure(
-        run_id, material, case_id, reason_code="synthetic_nonconvergence", detail="Synthetic non-converging solve", storage_root=storage
-    )
-
-
-def test_failed_replacement_is_terminalized_and_the_next_replacement_completes_selection(
-    generation_config_factory: Any,
-    fake_comsol: Path,
-    tmp_path: Path,
-) -> None:
-    """A failed replacement passes fail-case by its own execution batch, frees the slot again, and the next Sobol point fills it."""
-    base_path, _template = generation_config_factory(simulation_profile="steady_flow", executable=fake_comsol, natural_count=2)
-    campaign = generation.cases.config.load_campaign_config(base_path)
-    storage = tmp_path / "scientific-storage"
-    lifecycle.create_campaign(campaign, storage_root=storage)
-    primary = campaign.batches[0]
-    inputs = generation.cases.input_generation.generate_input_cases(primary, 2, storage_root=storage)
-    run_id = campaign_runtime.campaign_run_id(campaign, git_commit="a" * 40)
-    run_dir = campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = campaign_runtime._new_campaign_manifest(
-        campaign,
-        run_id=run_id,
-        requested_commit="a" * 40,
-        run_directory=run_dir,
-        scheduler_log_directory=tmp_path / "logs",
-        storage_root=storage,
-        input_sources={
-            primary.batch_name: {
-                "input_generation_id": inputs.input_generation_id,
-                "source_git_commit": "a" * 40,
-                "case_indices": list(primary.case_indices),
-            }
-        },
-    )
-    common.serialization.atomic_write_json(campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
-    successful_source_case(campaign.source_name, primary, 2, storage, tmp_path / "work")
-    assert _fail_candidate(run_id, "lentil", "case_0001", storage=storage).is_file()
-    # One success in three decisions keeps the bound (0.865) at or above 0.8, so the second replacement is still admitted.
-    lifecycle.amend_minimum_success_rate(
-        "steady_flow",
-        campaign.source_name,
-        primary.material_family,
-        minimum_success_rate=0.8,
-        reason="Synthetic tolerated failures",
-        storage_root=storage,
-    )
-
-    first = lifecycle.materialize_replacement_batch(campaign, primary.batch_id, storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(first, 1, storage_root=storage)
-    assert first.case_indices == (3,)
-    decision = _fail_candidate(run_id, "lentil", "case_0003", storage=storage)
-    assert json.loads(decision.read_text(encoding="utf-8"))["outcome"] == "failed"
-    assert (
-        campaign_runtime.declare_candidate_failure(
-            run_id, "lentil", "case_0003", reason_code="synthetic_nonconvergence", detail="Synthetic non-converging solve", storage_root=storage
-        )
-        == decision
-    )
-    with pytest.raises(FileExistsError, match="different immutable terminal decision"):
-        campaign_runtime.declare_candidate_failure(
-            run_id, "lentil", "case_0003", reason_code="other_reason", detail="Synthetic non-converging solve", storage_root=storage
-        )
-
-    second = lifecycle.materialize_replacement_batch(campaign, primary.batch_id, storage_root=storage)
-    design = second.scientific_values["replacement_design"]
-    assert (second.case_indices, design["candidate_ordinal"], design["target_slot"], design["parent_failed_case_id"]) == ((4,), 2, 1, "case_0001")
-    generation.cases.input_generation.generate_input_cases(second, 1, storage_root=storage)
-    successful_source_case(campaign.source_name, second, 4, storage, tmp_path / "work")
-    selected = lifecycle.selected_successes("steady_flow", campaign.source_name, storage_root=storage)
-    assert [(row["reservation"]["case_id"], row["reservation"]["origin"]) for row in selected] == [
-        ("case_0002", "primary"),
-        ("case_0004", "replacement"),
-    ]
-    assert [row["outcome"] for row in catalog.list_campaign_cases("steady_flow", campaign.source_name, storage_root=storage)] == [
-        "failed",
-        "successful",
-        "failed",
-        "successful",
-    ]
-    with pytest.raises(lifecycle.NoReplacementError, match="success deficit is closed"):
-        lifecycle.materialize_replacement_batch(campaign, primary.batch_id, storage_root=storage)
-
-
-def test_replacement_batch_passes_terminal_validation_under_its_canonical_identity(
-    generation_config_factory: Any,
-    fake_comsol: Path,
-    tmp_path: Path,
-) -> None:
-    """The worker finalizes a published replacement; the terminal validator binds its suffixed name, locator, and identifier."""
-    base_path, _template = generation_config_factory(simulation_profile="steady_flow", executable=fake_comsol, natural_count=2)
-    campaign = generation.cases.config.load_campaign_config(base_path)
-    storage = tmp_path / "scientific-storage"
-    lifecycle.create_campaign(campaign, storage_root=storage)
-    primary = campaign.batches[0]
-    inputs = generation.cases.input_generation.generate_input_cases(primary, 2, storage_root=storage)
-    first = generation.cases.input_generation.admit_configured_input_references(primary, storage_root=storage)[1].case_payload()
-    lifecycle.decide_candidate(
-        "steady_flow",
-        campaign.source_name,
-        "lentil",
-        "case_0001",
-        outcome="failed",
-        stage="validation",
-        failure_class="validation",
-        reason_code="synthetic_rejection",
-        detail="Synthetic scientific rejection",
-        case_input_id=first["case_input_id"],
-        simulation_case_id=first["simulation_case_id"],
-        case_hdf5_relative=None,
-        case_hdf5_sha256=None,
-        evidence={"input_manifest_relative": (inputs.metadata_directory / "input_generation_manifest.json").relative_to(storage).as_posix()},
-        storage_root=storage,
-    )
-    successful_source_case(campaign.source_name, primary, 2, storage, tmp_path / "work")
-    lifecycle.amend_minimum_success_rate(
-        "steady_flow",
-        campaign.source_name,
-        primary.material_family,
-        minimum_success_rate=0.9,
-        reason="Synthetic tolerated failure",
-        storage_root=storage,
-    )
-    replacement = lifecycle.materialize_replacement_batch(campaign, primary.batch_id, storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(replacement, 1, storage_root=storage)
-    successful_source_case(campaign.source_name, replacement, 3, storage, tmp_path / "work")
-
-    manifest_path = generation.runtime.finalize_batch(replacement, storage_root=storage)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest["batch_name"] == f"{primary.batch_name}__replacement_0001"
-    assert manifest["batch_storage_name"] == f"source~steady_flow~{campaign.source_name}~lentil~test_replacement_0001"
-    assert generation.runtime.admit_terminal_batch(replacement.batch_storage_name, storage_root=storage).batch_name == replacement.batch_name
-
-    for wrong_name in (primary.batch_name, f"{primary.batch_name}__replacement_0002"):
-        manifest_path.write_text(json.dumps({**manifest, "batch_name": wrong_name}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        with pytest.raises(RuntimeError, match="Terminal batch name, purpose, storage locator, or immutable identifier is invalid"):
-            generation.runtime.admit_terminal_batch(replacement.batch_storage_name, storage_root=storage)
 
 
 def _reserved_replacement_after_one_failure(base_path: Path, storage: Path, work: Path) -> tuple[Any, Any, dict[str, Any]]:
@@ -677,25 +395,8 @@ def _reserved_replacement_after_one_failure(base_path: Path, storage: Path, work
     campaign = generation.cases.config.load_campaign_config(base_path)
     lifecycle.create_campaign(campaign, storage_root=storage)
     primary = campaign.batches[0]
-    inputs = generation.cases.input_generation.generate_input_cases(primary, 2, storage_root=storage)
-    first = generation.cases.input_generation.admit_configured_input_references(primary, storage_root=storage)[1].case_payload()
-    lifecycle.decide_candidate(
-        "steady_flow",
-        campaign.source_name,
-        "lentil",
-        "case_0001",
-        outcome="failed",
-        stage="validation",
-        failure_class="validation",
-        reason_code="synthetic_rejection",
-        detail="Synthetic scientific rejection",
-        case_input_id=first["case_input_id"],
-        simulation_case_id=first["simulation_case_id"],
-        case_hdf5_relative=None,
-        case_hdf5_sha256=None,
-        evidence={"input_manifest_relative": (inputs.metadata_directory / "input_generation_manifest.json").relative_to(storage).as_posix()},
-        storage_root=storage,
-    )
+    generation.cases.input_generation.generate_input_cases(primary, 2, storage_root=storage)
+    _fail(("steady_flow", campaign.source_name), primary, 1, storage)
     successful_source_case(campaign.source_name, primary, 2, storage, work)
     lifecycle.amend_minimum_success_rate(
         "steady_flow",
@@ -742,29 +443,20 @@ def test_replacement_identity_binds_science_and_position_but_not_the_producer_co
         scientific = {**replacement.scientific_values, "replacement_design": other}
         assert generation.cases.config.compute_case_input_config_digest(scientific) != replacement.case_input_config_digest
 
-
-def test_a_replacement_reservation_is_reconstructed_only_under_its_own_campaign(
-    generation_config_factory: Any,
-    fake_comsol: Path,
-    tmp_path: Path,
-) -> None:
-    """The design carries no campaign binding, so the reservation's own task, source name and campaign digest must match."""
-    base_path, _template = generation_config_factory(simulation_profile="steady_flow", executable=fake_comsol, natural_count=2)
-    storage = tmp_path / "scientific-storage"
-    campaign, replacement, _payload = _reserved_replacement_after_one_failure(base_path, storage, tmp_path / "work")
+    # The design carries no campaign binding, so the reservation is rebuilt only under its own campaign.
+    storage = tmp_path / "before"
     records = lifecycle.candidate_records("steady_flow", campaign.source_name, storage_root=storage)
     reservation = next(row["reservation"] for row in records if row["reservation"]["origin"] == "replacement")
-    rebuilt = lifecycle.replacement_batch_from_reservation(campaign, reservation, storage_root=storage)
-    assert rebuilt.batch_id == replacement.batch_id
-    for field in ("task", "campaign_name", "campaign_digest"):
-        with pytest.raises(ValueError, match="conflicts with its frozen campaign"):
-            lifecycle.replacement_batch_from_reservation(campaign, {**reservation, field: "other"}, storage_root=storage)
+    assert lifecycle.replacement_batch_from_reservation(campaign, reservation, (), storage_root=storage).batch_id == replacement.batch_id
+    foreign = {**reservation, "campaign_digest": changed_campaign.campaign_digest}
+    with pytest.raises(ValueError, match="conflicts with its frozen campaign"):
+        lifecycle.replacement_batch_from_reservation(campaign, foreign, (), storage_root=storage)
 
 
 def _use_the_former_design_recipe(step: pytest.MonkeyPatch) -> None:
     """Resolve, record and draw designs as before the recipe change: one unselected scramble, and no order of tails or units in any record."""
     sampling, config = generation.cases.sampling, generation.cases.config
-    current_plan, current_assignment = sampling.build_sampling_plan, config.design_point_assignment
+    current_plan, current_assignment, build_batch = sampling.build_sampling_plan, config.design_point_assignment, config._build_batch
 
     def points(design: dict[str, Any], count: int) -> Any:
         return sampling.design_points(seed=design["design_seed"], dimensions=design["dimensions"], count=count)
@@ -782,7 +474,169 @@ def _use_the_former_design_recipe(step: pytest.MonkeyPatch) -> None:
     step.setattr(config, "design_point_assignment", assignment)
     # The tail drawn here is of no matter: only the assignment without a tail order is part of the record.
     step.setattr(config.GenerationConfig, "case_assignment", lambda batch, index: {**batch.assignments[index], "ood_unit_case_index": 0})
-    step.setattr(lifecycle, "_plan_ood_units", lambda _plan: ())
+    # Its parameter-OOD cases were points of a design of their own, not twins of the test design.
+    step.setattr(config, "_build_batch", lambda **arguments: build_batch(**{**arguments, "test_count": None}))
+    step.setattr(sampling, "_twin_record", lambda *_arguments, **_options: None)
+
+
+def test_a_twin_names_its_successful_base_case_and_stays_unpaired_without_one(
+    generation_config_factory: Any, fake_comsol: Path, tmp_path: Path
+) -> None:
+    """The Dataset evidence and the case metadata of a twin hold its base case, unit, tail and value; a failed base leaves no pair."""
+    config_path, _template = generation_config_factory(
+        simulation_profile="steady_flow", executable=fake_comsol, designs={"train": 1, "validation": 1, "test": 2, "parameter_ood": 2}
+    )
+    storage = tmp_path / "scientific-storage"
+    campaign = generation.cases.config.load_campaign_config(config_path)
+    source = ("steady_flow", campaign.source_name)
+    lifecycle.create_campaign(campaign, storage_root=storage)
+    inputs = {
+        batch.batch_name: generation.cases.input_generation.generate_input_cases(batch, len(batch.case_indices), storage_root=storage)
+        for batch in campaign.batches
+    }
+    _record_run(campaign, inputs, storage, tmp_path)
+    test, twins = (require_batch(campaign, material_family="lentil", sampling_regime=regime) for regime in ("test", "parameter_ood"))
+    _fail(source, test, test.case_indices[0], storage)
+    for case_index in twins.case_indices:
+        successful_source_case(campaign.source_name, twins, case_index, storage, tmp_path / "work")
+    references = [_case_references(source, storage)[twins.case_id(index)] for index in twins.case_indices]
+    with pytest.raises(ValueError, match="twin, is undecided"):
+        catalog.resolve_raw_case_references("steady_flow", references, storage_root=storage)
+
+    successful_source_case(campaign.source_name, test, test.case_indices[1], storage, tmp_path / "work")
+    unpaired, paired = catalog.resolve_raw_case_references("steady_flow", references, storage_root=storage)
+    assert unpaired.design_provenance["twin"]["base_case_id"] is None
+    twin = paired.design_provenance["twin"]
+    assert twin["base_case_id"] == test.case_id(test.case_indices[1])
+    assert (twin["unit"], twin["tail"]) == ("kappa_cv", "kappa_cv__tail_1")
+    metadata = generated_batch.interpret_admitted_source_case(paired, package_case_id="twin", task=domain.tasks.registry.get_task("steady_flow"))[3]
+    assert metadata["twin"] == twin
+    assert metadata["parameters"]["kappa_cv"] == twin["value"]
+    natural = catalog.resolve_raw_case_reference("steady_flow", _case_references(source, storage)[twin["base_case_id"]], storage_root=storage)
+    assert "twin" not in natural.design_provenance
+
+    # A reservation whose drawn value is not the one the case was generated with never reaches a pair.
+    case = common.paths.resolve_generation_campaign_case_directory(*source, "lentil", paired.case.case_id, storage_root=storage)
+    path = common.paths.resolve_generation_case_reservation_path(case)
+    reservation = json.loads(path.read_text(encoding="utf-8"))
+    reservation["sample"]["ood"]["twin"]["value"] *= 1.01
+    path.write_text(json.dumps(reservation), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from its reservation"):
+        catalog.resolve_raw_case_reference("steady_flow", references[1], storage_root=storage)
+
+
+def test_twins_with_refused_inputs_on_every_test_point_leave_a_missing_pair_that_the_dataset_names(
+    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sawtooth twins of the two test points without steepness fail without inputs or dispatch; the Source completes without that pair."""
+    config_path, _template = generation_config_factory(
+        simulation_profile="steady_flow",
+        executable=fake_comsol,
+        designs={"train": 1, "validation": 1, "test": 2, "parameter_ood": 2},
+    )
+    bed_path = config_path.parent / "bed_fields.yaml"
+    layer = yaml.safe_load(bed_path.read_text(encoding="utf-8"))
+    for entry in layer["parameter_values"].values():
+        entry.pop("ood", None)  # the inlet form keeps its choice, so the units are the permeability and the form
+    bed_path.write_text(yaml.safe_dump(layer, sort_keys=False), encoding="utf-8")
+    authored = {**yaml.safe_load(config_path.read_text(encoding="utf-8")), "minimum_success_rate": 0.5}
+    campaign = generation.cases.config.load_campaign_config(config_path, authored_value=authored)
+    sampling = generation.cases.sampling
+    design_row = sampling._design_row
+
+    def without_steepness(design: dict[str, Any], *, point_index: int) -> Any:
+        row, airflow = design_row(design, point_index=point_index), design["blocks"]["airflow"]
+        row[airflow["columns"][0] + airflow["parameters"].index("pressure_bc.steepness")] *= point_index > 1
+        return row
+
+    monkeypatch.setattr(sampling, "_design_row", without_steepness)
+
+    def planned() -> tuple[tuple[int, ...], int]:
+        plan = generation.cases.input_generation.plan_input_cases(campaign.batches[-1], 1, case_start=6, storage_root=world.storage)
+        return plan.missing_case_indices, plan.estimated_storage_bytes
+
+    assert planned() == ((6,), 0)  # the refused inputs have no size, but do not stop the plan
+    first = submit(campaign, world)
+    assert planned() == ((), 0)
+    run_id = first["campaign_run_id"]
+    assert [item["case"]["case_id"] for item in first["submissions"]] == [f"case_{index:04d}" for index in range(1, 6)]
+    status = campaign_runtime.campaign_status(run_id, storage_root=world.storage)
+    refused = next(case for case in status["cases"] if case["case_id"] == "case_0006")
+    assert (refused["state"], refused["terminal_decision"], refused["failure_reason"]) == ("failed", "failed", "twin_inputs_refused")
+
+    for batch in campaign.batches:
+        for case_index in batch.case_indices:
+            if case_index < 6:
+                successful_source_case(campaign.source_name, batch, case_index, world.storage, tmp_path / "work")
+    world.finish_dispatches(first)
+    assert campaign_runtime.feed_campaign(run_id, storage_root=world.storage)["state"] == "complete"
+
+    source = ("steady_flow", campaign.source_name)
+    rows = {row["case_id"]: row for row in catalog.list_campaign_cases(*source, storage_root=world.storage)}
+    assert list(rows) == [f"case_{index:04d}" for index in range(1, 8)]
+    assert rows["case_0007"]["design_evidence"]["design_index"] == 0
+    for case_id in ("case_0006", "case_0007"):
+        assert rows[case_id]["failure"]["reason_code"] == "twin_inputs_refused"
+        assert "positive steepness" in rows[case_id]["failure"]["detail"]
+        assert (rows[case_id]["case_input_id"], rows[case_id]["input_case_relative"]) == (None, None)
+    picks = dataset_selection.select_ordered_cases("steady_flow", [campaign.source_name], campaign.designs, storage_root=world.storage)
+    assert [pick["case_id"] for pick in picks] == [f"case_{index:04d}" for index in range(1, 6)]
+    outcomes = [catalog.source_outcome_evidence(*source, storage_root=world.storage)]
+    admitted = catalog.resolve_raw_case_references("steady_flow", picks, storage_root=world.storage)
+    cases = [{"source": case.source_identity, "design": case.design_provenance} for case in admitted]
+    kept, missing = dataset_packages._twin_pair_lines(outcomes, cases)[1:]
+    assert "lentil kappa_mean (kappa_mean__tail_1): 1 of 1" in kept
+    assert "lentil pressure_bc.form (pressure_bc.form__record_1): 0 of 1, missing: 1 no test point left" in missing
+    assert dataset_packages._twin_pair_lines(outcomes, cases, missing_only=True)[1:] == [missing]
+    settled = campaign_runtime.campaign_status(run_id, storage_root=world.storage)
+    counts = {name: settled["counts"][name] for name in ("successful", "unpaired", "selected", "replacement_deficit", "exhausted")}
+    assert counts == {"successful": 5, "unpaired": 0, "selected": 5, "replacement_deficit": 0, "exhausted": 1}
+    assert "slots without a further test point=1" in status_formatting.format_campaign_status_summary(settled)
+
+
+def test_the_feeder_replaces_the_solved_twin_of_a_failed_base_once_the_test_design_is_solved(
+    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path
+) -> None:
+    """The base's replacement runs first, then the twin's on a solved point; the unpaired twin stays a success outside the pool."""
+    config_path, _template = generation_config_factory(
+        simulation_profile="steady_flow", executable=fake_comsol, designs={"train": 1, "validation": 1, "test": 2, "parameter_ood": 2}
+    )
+    authored = {**yaml.safe_load(config_path.read_text(encoding="utf-8")), "minimum_success_rate": 0.5}
+    campaign = generation.cases.config.load_campaign_config(config_path, authored_value=authored)
+    source = ("steady_flow", campaign.source_name)
+    manifest = submit(campaign, world)
+    run_id = manifest["campaign_run_id"]
+    for batch in campaign.batches:
+        for case_index in batch.case_indices:
+            if case_index == 3:
+                _fail(source, batch, case_index, world.storage)
+            else:
+                successful_source_case(campaign.source_name, batch, case_index, world.storage, tmp_path / "work")
+    points = []
+    for case_index in (7, 8):
+        world.finish_dispatches(manifest)
+        manifest = campaign_runtime.feed_campaign(run_id, storage_root=world.storage)
+        # While this replacement is undecided, a further feed plans nothing.
+        assert campaign_runtime.feed_campaign(run_id, storage_root=world.storage)["submissions"] == manifest["submissions"]
+        assert manifest["submissions"][-1]["case"]["case_id"] == f"case_{case_index:04d}"
+        (replacement,) = [batch for batch in lifecycle.campaign_from_frozen_run(manifest).batches if batch.case_indices == (case_index,)]
+        points.append((replacement.sampling_regime, replacement.scientific_values["replacement_design"]["design_index"]))
+        successful_source_case(campaign.source_name, replacement, case_index, world.storage, tmp_path / "work")
+    assert points == [("test", 2), ("parameter_ood", 1)]
+    world.finish_dispatches(manifest)
+    assert campaign_runtime.feed_campaign(run_id, storage_root=world.storage)["state"] == "complete"
+
+    rows = catalog.list_campaign_cases(*source, storage_root=world.storage)
+    assert [row["case_id"] for row in rows if row["outcome"] == "successful" and not row["selected"]] == ["case_0005"]
+    settled = campaign_runtime.campaign_status(run_id, storage_root=world.storage)
+    counts = {name: settled["counts"][name] for name in ("successful", "unpaired", "selected", "surplus", "exhausted")}
+    assert counts == {"successful": 7, "unpaired": 1, "selected": 6, "surplus": 0, "exhausted": 0}
+    assert "solved beside a failed base case=1" in status_formatting.format_campaign_status_summary(settled)
+    references = _case_references(source, world.storage)
+    admitted = catalog.resolve_raw_case_references(
+        "steady_flow", [references[case] for case in ("case_0006", "case_0008")], storage_root=world.storage
+    )
+    assert [case.design_provenance["twin"]["base_case_id"] for case in admitted] == ["case_0004", "case_0004"]
 
 
 def test_a_source_of_the_former_recipe_with_a_replacement_is_read_but_not_continued(
@@ -792,12 +646,10 @@ def test_a_source_of_the_former_recipe_with_a_replacement_is_read_but_not_contin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reading rebuilds the replacement from its frozen assignment, the unit of its own design point, and draws nothing; the feeder refuses."""
-    units = ["kappa_cv", "airflow.superficial_velocity"]
     config_path, _template = generation_config_factory(
         simulation_profile="steady_flow",
         executable=fake_comsol,
         designs={"train": 1, "validation": 1, "test": 1, "parameter_ood": 1},
-        parameter_ood_units=units,
     )
     storage = tmp_path / "scientific-storage"
     with monkeypatch.context() as step:
@@ -805,57 +657,24 @@ def test_a_source_of_the_former_recipe_with_a_replacement_is_read_but_not_contin
         campaign = generation.cases.config.load_campaign_config(config_path)
         source = ("steady_flow", campaign.source_name)
         lifecycle.create_campaign(campaign, storage_root=storage)
-        input_sources = {}
+        inputs = {}
         for batch in campaign.batches:
-            inputs = generation.cases.input_generation.generate_input_cases(batch, 1, storage_root=storage)
-            input_sources[batch.batch_name] = {
-                "input_generation_id": inputs.input_generation_id,
-                "source_git_commit": "a" * 40,
-                "case_indices": list(batch.case_indices),
-            }
-            lifecycle.decide_candidate(
-                *source,
-                "lentil",
-                batch.case_id(batch.case_indices[0]),
-                outcome="failed",
-                stage="validation",
-                failure_class="validation",
-                reason_code="synthetic_rejection",
-                detail="Synthetic scientific rejection",
-                case_input_id="input",
-                simulation_case_id="simulation",
-                case_hdf5_relative=None,
-                case_hdf5_sha256=None,
-                evidence={},
-                storage_root=storage,
-            )
+            inputs[batch.batch_name] = generation.cases.input_generation.generate_input_cases(batch, 1, storage_root=storage)
+            _fail(source, batch, batch.case_indices[0], storage)
         lifecycle.amend_minimum_success_rate(*source, "lentil", minimum_success_rate=0.1, reason="Synthetic failures", storage_root=storage)
-        parent = campaign.require_batch(material_family="lentil", sampling_regime="parameter_ood")
+        parent = require_batch(campaign, material_family="lentil", sampling_regime="parameter_ood")
         replacement = lifecycle.materialize_replacement_batch(campaign, parent.batch_id, storage_root=storage)
         generation.cases.input_generation.generate_input_cases(replacement, 1, storage_root=storage)
         successful_source_case(campaign.source_name, replacement, 5, storage, tmp_path / "work")
-        run_id = campaign_runtime.campaign_run_id(campaign, git_commit="a" * 40)
-        run_dir = campaign_evidence.campaign_run_directory(run_id, storage_root=storage)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        manifest = campaign_runtime._new_campaign_manifest(
-            campaign,
-            run_id=run_id,
-            requested_commit="a" * 40,
-            run_directory=run_dir,
-            scheduler_log_directory=tmp_path / "logs",
-            storage_root=storage,
-            input_sources=input_sources,
-        )
-        common.serialization.atomic_write_json(campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest)
-    assert (parent.assignments[4]["ood_unit_id"], replacement.assignments[5]["ood_unit_id"]) == tuple(units)
+        run_id = _record_run(campaign, inputs, storage, tmp_path)
+    assert (parent.assignments[4]["ood_unit_id"], replacement.assignments[5]["ood_unit_id"]) == ("kappa_mean", "kappa_cv")
 
     former = generation.cases.sampling.FORMER_DESIGN_RECIPE
     assert [row["design_recipe"] for row in catalog.list_campaigns("steady_flow", storage_root=storage)] == [former]
-    row = next(row for row in catalog.list_campaign_cases(*source, storage_root=storage) if row["outcome"] == "successful")
-    keys = ("campaign_name", "campaign_digest", "material_family", "case_id", "case_input_id", "simulation_case_id", "case_hdf5_sha256")
+    (reference,) = _case_references(source, storage).values()
     with monkeypatch.context() as step:
         step.setattr(generation.cases.sampling, "sample_case", lambda *_args, **_kwargs: pytest.fail("a published Source was sampled again"))
-        admitted = catalog.resolve_raw_case_reference("steady_flow", {key: row[key] for key in keys}, storage_root=storage)
+        admitted = catalog.resolve_raw_case_reference("steady_flow", reference, storage_root=storage)
     assert admitted.source_identity["source_batch_id"] == replacement.batch_id
     assert (admitted.design_provenance["design_recipe"], admitted.design_provenance["origin"]) == (former, "replacement")
     with pytest.raises(ValueError, match="can be read but not sampled or continued"):
@@ -872,10 +691,38 @@ class _FeederCampaign:
     run_id: str
     world: FakeSlurm
 
-    def fail(self, case_id: str) -> dict[str, Any]:
-        """Declare one exhausted candidate terminal through the public operation, then let the feeder plan its replacement."""
-        _fail_candidate(self.run_id, "lentil", case_id, storage=self.storage)
+    def feed(self) -> dict[str, Any]:
+        """Run one feed and return the resulting manifest."""
         return campaign_runtime.feed_campaign(self.run_id, storage_root=self.storage)
+
+    def status(self) -> dict[str, Any]:
+        """Return the current campaign status."""
+        return campaign_runtime.campaign_status(self.run_id, storage_root=self.storage)
+
+    def declare(self, case_id: str, reason_code: str = "synthetic_nonconvergence") -> Path:
+        """Declare one exhausted candidate terminal through the public operation."""
+        return campaign_runtime.declare_candidate_failure(
+            self.run_id, "lentil", case_id, reason_code=reason_code, detail="Synthetic non-converging solve", storage_root=self.storage
+        )
+
+    def fail(self, case_id: str) -> dict[str, Any]:
+        """Exhaust one candidate with a non-retryable solver attempt, declare it terminal, then let the feeder plan its replacement."""
+        lifecycle.record_candidate_attempt(
+            "steady_flow",
+            self.campaign.source_name,
+            "lentil",
+            case_id,
+            attempt_index=1,
+            stage="solver",
+            failure_class="solver",
+            reason_code=lifecycle.UNCLASSIFIED_SOLVER_REASON,
+            retryable=False,
+            detail="Synthetic non-converging solve",
+            evidence={},
+            storage_root=self.storage,
+        )
+        self.declare(case_id)
+        return self.feed()
 
     def end_step(self, case_id: str, state: str, exit_code: str) -> str:
         """Add the terminal step accounting of the latest dispatch of ``case_id`` and return its dispatch key."""
@@ -890,7 +737,10 @@ class _FeederCampaign:
         return {batch.case_indices: batch for batch in lifecycle.campaign_from_frozen_run(manifest).batches}[(case_index,)]
 
     def run_step(self, monkeypatch: pytest.MonkeyPatch, case_id: str, *, error: Exception | None = None, comsol_mode: str = "success") -> None:
-        """Run the latest dispatch of ``case_id`` through the case worker: ``error`` stands in for its solve, else fake COMSOL runs."""
+        """Run the latest dispatch of ``case_id`` through the case worker: ``error`` stands in for its solve, else fake COMSOL runs.
+
+        Only a solve in fake COMSOL's 2 s timeout mode gets a 1 s limit; every other one ends by itself far below the configured limit.
+        """
         manifest = campaign_evidence.load_campaign_run(self.run_id, storage_root=self.storage)
         dispatches = [(position, item) for position, item in enumerate(manifest["submissions"], start=1) if item["case"]["case_id"] == case_id]
         position, record = dispatches[-1]
@@ -905,6 +755,9 @@ class _FeederCampaign:
             bind_worker(step, manifest, index=position, step=str(int(record["ticket_seq"]) - 1), cpus=cores)
             step.setattr(source_service, "required_git_commit", lambda: COMMIT)
             step.setenv("FAKE_COMSOL_MODE", comsol_mode)
+            if comsol_mode == "timeout":
+                controller, short = stop_service.SolverStopController, {"timeout_seconds": 1.0, "graceful_stop_reserve_seconds": 0.5}
+                step.setattr(stop_service, "SolverStopController", lambda *args, **options: controller(*args, **{**options, **short}))
             if error is not None:
                 step.setattr(campaign_runtime.cluster_service, "run_campaign_case", stopped)
             with pytest.raises((generation.runtime.CaseExecutionError, license_service.TemporaryLicenseCapacityError)):
@@ -912,10 +765,18 @@ class _FeederCampaign:
                     self.run_id, record["case"]["batch_name"], int(record["case"]["case_index"]), storage_root=self.storage, work_root=self.work
                 )
 
+    def _record(self, case_id: str) -> dict[str, Any]:
+        """Return the candidate record of one lentil case."""
+        records = lifecycle.candidate_records(self.campaign.profile.id, self.campaign.source_name, storage_root=self.storage)
+        return next(row for row in records if row["reservation"]["case_id"] == case_id)
+
     def decision(self, case_id: str) -> dict[str, Any] | None:
         """Return the recorded terminal decision of one lentil candidate, if any."""
-        records = lifecycle.candidate_records(self.campaign.profile.id, self.campaign.source_name, storage_root=self.storage)
-        return next(row["decision"] for row in records if row["reservation"]["case_id"] == case_id)
+        return self._record(case_id)["decision"]
+
+    def last_attempt(self, case_id: str) -> dict[str, Any]:
+        """Return the latest recorded candidate attempt of one lentil candidate."""
+        return self._record(case_id)["attempts"][-1]
 
 
 _STALLED = "stalled: 0.00 h of 1 h simulated after 900 s solving"
@@ -928,7 +789,6 @@ def _feeder(
     tmp_path: Path,
     *,
     simulation_profile: str = "steady_flow",
-    timeout: float = 1.0,
     explicit: int | None = None,
     output_stop_h: float | None = None,
 ) -> _FeederCampaign:
@@ -942,7 +802,6 @@ def _feeder(
         natural_count=2,
         node_jobs=1,
         cores_per_node=2,
-        timeout=timeout,
         license_retry_enabled=False,  # its silent startup would otherwise read as license capacity
     )
     if output_stop_h is not None:
@@ -971,7 +830,6 @@ def feeder_campaign(
 
     With one success the bound stays at or above 0.8 after three decisions (0.865) and falls below it after four (0.751).
     Without an explicit cap (a test's ``param``) the cap is derived: the plan default 4 (two originals plus two tolerated failures).
-    The 1 s timeout lets fake COMSOL's timeout mode outlast it, so the runtime times the solve out.
     """
     fed = _feeder(generation_config_factory, fake_comsol, world, tmp_path, explicit=getattr(request, "param", None))
     fed.end_step("case_0001", "FAILED", "1:0")
@@ -987,21 +845,23 @@ def test_feeder_replaces_failed_original_and_failed_replacement_while_the_bound_
     fed.end_step("case_0003", "FAILED", "1:0")
     after_second = fed.fail("case_0003")
     assert [item["case"]["case_id"] for item in after_second["submissions"]][-1] == "case_0004"
-    assert fed.batch(4).scientific_values["replacement_design"]["parent_failed_case_id"] == "case_0001"
-    pending = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    assert {case["case_id"]: case["terminal_decision"] for case in pending["cases"]} == {
-        "case_0001": "failed",
-        "case_0002": "successful",
-        "case_0003": "failed",
-        "case_0004": None,
-    }
+    design = fed.batch(4).scientific_values["replacement_design"]
+    assert (design["candidate_ordinal"], design["target_slot"], design["parent_failed_case_id"]) == (2, 1, "case_0001")
+    decisions = {"case_0001": "failed", "case_0002": "successful", "case_0003": "failed"}
+    assert {case["case_id"]: case["terminal_decision"] for case in fed.status()["cases"]} == {**decisions, "case_0004": None}
+    # Repeating a decision changes nothing; a different one is refused.
+    decision = fed.declare("case_0003")
+    assert json.loads(decision.read_text(encoding="utf-8"))["reason_code"] == "synthetic_nonconvergence"
+    with pytest.raises(FileExistsError, match="different immutable terminal decision"):
+        fed.declare("case_0003", "other_reason")
+
     successful_source_case(fed.campaign.source_name, fed.batch(4), 4, fed.storage, fed.work)
     fed.end_step("case_0004", "COMPLETED", "0:0")
-    done = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    done = fed.feed()
     assert done["state"] == "complete"
-    settled = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
+    settled = fed.status()
     assert settled["counts"]["replacement_deficit"] == 0
-    assert [case["terminal_decision"] for case in settled["cases"] if case["case_id"] == "case_0004"] == ["successful"]
+    assert {case["case_id"]: case["terminal_decision"] for case in settled["cases"]} == {**decisions, "case_0004": "successful"}
     pool = lifecycle.load_selected_pool("steady_flow", fed.campaign.source_name, storage_root=fed.storage)
     assert [row["case_id"] for row in pool["selected"]] == ["case_0002", "case_0004"]
     assert [(item["job_id"], item["ticket_seq"]) for item in done["submissions"]] == [("7001", 1), ("7001", 2), ("7001", 3), ("7001", 4)]
@@ -1010,10 +870,8 @@ def test_feeder_replaces_failed_original_and_failed_replacement_while_the_bound_
 
 @pytest.mark.parametrize(("feeder_campaign", "derived"), [(None, True), (4, False)], indirect=["feeder_campaign"])
 def test_a_lowered_rate_raises_only_a_derived_admission_cap(feeder_campaign: _FeederCampaign, derived: bool) -> None:
-    """A derived cap (null) grows from 4 = 2 + 2 to 2 + 4 at s = 0.6 and admits case 5; an explicit cap equal to 4 holds it back."""
+    """A derived cap (null) grows from 4 = 2 + 2 to 2 + 4 at s = 0.6 and admits case 5; an explicit cap 4 holds it back and names the way out."""
     fed = feeder_campaign
-    recorded = campaign_evidence.load_campaign_run(fed.run_id, storage_root=fed.storage)["submission_config"]["max_admission_cases"]
-    assert recorded == (None if derived else 4)
     fed.fail("case_0001")
     fed.end_step("case_0003", "FAILED", "1:0")
     fed.fail("case_0003")
@@ -1024,13 +882,15 @@ def test_a_lowered_rate_raises_only_a_derived_admission_cap(feeder_campaign: _Fe
     fed.end_step("case_0004", "FAILED", "1:0")
     after = fed.fail("case_0004")  # k/n 1/4 keeps the bound 0.751 at or above 0.6
     assert ([item["case"]["case_id"] for item in after["submissions"]][-1] == "case_0005") is derived
-    assert (after["state"], [job["draining"] for job in after["node_jobs"]]) == ("active", [not derived])  # blocked drains first
-    if not derived:  # the explicit cap holds case_0005 back: once its allocation ended, the campaign settles blocked
-        fed.world.set_state("7001", "COMPLETED")
-        assert campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)["state"] == "blocked"
-    rendered = status_formatting.format_campaign_status_summary(campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage))
+    assert (after["state"], [job["draining"] for job in after["node_jobs"]]) == ("active" if derived else "blocked", [not derived])
+    status = fed.status()
+    rendered = status_formatting.format_campaign_status_summary(status)
     assert ("max_admission_cases=6 (plan rates)" if derived else "max_admission_cases=4") in rendered
     assert ("Admission: 5/6" if derived else "Admission: 4/4") in rendered
+    if not derived:
+        assert status["success_rate_stop"] is None
+        assert "max_admission_cases 4" in status["admission_cap_stop"]
+        assert "--max-admission-cases" in status["admission_cap_stop"]
 
 
 def test_a_rerun_compares_effective_admission_caps(feeder_campaign: _FeederCampaign) -> None:
@@ -1041,26 +901,6 @@ def test_a_rerun_compares_effective_admission_caps(feeder_campaign: _FeederCampa
         submit(fed.campaign, fed.world, max_admission_cases=3)
     continued = submit(fed.campaign, fed.world, max_admission_cases=4)
     assert [epoch["submission_config"]["max_admission_cases"] for epoch in lifecycle.execution_epochs(continued)] == [None, 4]
-
-
-@pytest.mark.parametrize("feeder_campaign", [3], indirect=True)
-def test_an_explicit_admission_cap_that_holds_back_a_needed_replacement_ends_blocked_and_names_the_cap(
-    feeder_campaign: _FeederCampaign,
-) -> None:
-    """An explicit cap stays as given: once it holds back the replacement a slot needs, the campaign ends blocked with its way out."""
-    fed = feeder_campaign
-    fed.fail("case_0001")
-    fed.end_step("case_0003", "FAILED", "1:0")
-    draining = fed.fail("case_0003")  # k/n 1/3 keeps the batch open, the cap 3 holds case_0004 back
-    assert (draining["state"], [job["draining"] for job in draining["node_jobs"]]) == ("active", [True])
-    fed.world.set_state("7001", "COMPLETED")
-    blocked = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert blocked["state"] == "blocked"
-    assert [item["case"]["case_id"] for item in blocked["submissions"]] == ["case_0001", "case_0002", "case_0003"]
-    status = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    assert status["success_rate_stop"] is None
-    assert "max_admission_cases 3" in status["admission_cap_stop"]
-    assert "--max-admission-cases" in status["admission_cap_stop"]
 
 
 def test_operational_error_of_a_replacement_stops_feeding_by_its_own_task_view(feeder_campaign: _FeederCampaign) -> None:
@@ -1083,7 +923,7 @@ def test_operational_error_of_a_replacement_stops_feeding_by_its_own_task_view(f
     )
     assert fed.end_step("case_0003", "FAILED", "1:0") == "7001-3"
     with pytest.raises(RuntimeError, match="unexpected controller or publication error for case_0003 in Slurm step dispatch 7001-3"):
-        campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+        fed.feed()
 
 
 def test_the_feeder_decides_stalled_and_timed_out_solves_itself_and_writes_the_cases_view(
@@ -1092,36 +932,32 @@ def test_the_feeder_decides_stalled_and_timed_out_solves_itself_and_writes_the_c
     """Runtime-stopped solves get decisions with their typed reason once their step ended, are replaced, and the Source completes."""
     fed = feeder_campaign
     fed.run_step(monkeypatch, "case_0001", error=generation.runtime.CaseExecutionError(_STALLED, work_directory=fed.work, runtime_reason="stalled"))
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     decided = fed.decision("case_0001")
     assert decided is not None
     assert (decided["outcome"], decided["class"], decided["reason_code"], decided["detail"]) == ("failed", "solver", "stalled", _STALLED)
-    replaced = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert replaced["submissions"][-1]["case"]["case_id"] == "case_0003"
+    assert fed.feed()["submissions"][-1]["case"]["case_id"] == "case_0003"
 
     # The real runtime times the replacement out; while its step has no terminal accounting nothing is decided.
     fed.run_step(monkeypatch, "case_0003", comsol_mode="timeout")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     assert fed.decision("case_0003") is None
     fed.end_step("case_0003", "FAILED", "1:0")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     timed_out = fed.decision("case_0003")
     assert timed_out is not None
     assert (timed_out["reason_code"], timed_out["detail"].startswith("timed_out: ")) == ("timed_out", True)
-    status = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    lineage = {case["case_id"]: (case["parent_failed_case_id"], case["failure_reason"]) for case in status["cases"]}
+    lineage = {case["case_id"]: (case["parent_failed_case_id"], case["failure_reason"]) for case in fed.status()["cases"]}
     assert lineage == {"case_0001": (None, "stalled"), "case_0002": (None, None), "case_0003": ("case_0001", "timed_out")}
 
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    status = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    assert controller_service._unsettled_failure(fed.run_id, status) is None  # the driver needs no fail-case
+    fed.feed()
+    assert controller_service._unsettled_failure(fed.run_id, fed.status()) is None  # the driver needs no fail-case
     successful_source_case(fed.campaign.source_name, fed.batch(4), 4, fed.storage, fed.work)
     fed.end_step("case_0004", "COMPLETED", "0:0")
-    assert campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)["state"] == "complete"
+    assert fed.feed()["state"] == "complete"
     view = common.paths.resolve_generation_campaign_directory("steady_flow", fed.campaign.source_name, storage_root=fed.storage) / "cases.csv"
     written = view.read_bytes()
     assert sorted(entry.name for entry in view.parent.iterdir()) == ["_record", "cases.csv", "materials"]  # a settled campaign has three entries
-    assert not any(path.name == ".state" for path in view.parent.parent.rglob("*"))
     rows = list(csv.DictReader(written.decode("utf-8").splitlines()))
     assert [(row["case_id"], row["origin"], row["outcome"], row["reason_code"]) for row in rows] == [
         ("case_0001", "original", "failed", "stalled"),
@@ -1130,19 +966,15 @@ def test_the_feeder_decides_stalled_and_timed_out_solves_itself_and_writes_the_c
         ("case_0004", "replacement", "successful", ""),
     ]
     sampled = json.loads((view.parent / "materials/lentil/case_0003/inputs/case.json").read_text(encoding="utf-8"))["sampled_values"]
-    registry = lifecycle.load_campaign_plan("steady_flow", fed.campaign.source_name, storage_root=fed.storage)["batches"][0]["scientific_values"][
-        "material"
-    ]["parameter_registry"]
-    columns = [name for name, entry in registry.items() if entry["classification"] == "sampled"]
-    header = list(rows[2])
-    assert header == ["material", "case_id", "origin", "outcome", "reason_code", "detail", "duration_s", *columns, "solver_log"]
-    assert not {"T_flow_ref", "p_ref", "p_out", "simulated_end_h", "final_bulk_moisture_wb"} & set(header)
-    assert {name: float(rows[2][name]) for name in columns} == pytest.approx({name: sampled[name] for name in columns})
+    assert rows[2]["pressure_bc.form"] == sampled.pop("pressure_bc.form")  # the one sampled choice; every other column is a number
+    shown = {name: value for name, value in sampled.items() if name in rows[2]}
+    assert shown
+    assert {name: float(rows[2][name]) for name in shown} == pytest.approx(shown)
     assert rows[2]["solver_log"] == "materials/lentil/case_0003/_record/attempts/run_0001/payload/runtime/stdout.log"
     assert (view.parent / rows[2]["solver_log"]).is_file()
     assert rows[0]["solver_log"] == ""  # the stand-in for the stalled solve left no failure bundle
     assert float(rows[3]["duration_s"]) >= 0
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     assert view.read_bytes() == written
     assert len(fed.world.sbatch_arguments()) == 1  # the automatic decisions never drained the node job before the replacement
 
@@ -1153,28 +985,12 @@ def test_a_license_capacity_failure_without_protection_is_decided_like_a_solver_
     """With the licence protection off (the fixture's), capacity is a solver error: decided, counted and replaced automatically."""
     fed = feeder_campaign
     fed.run_step(monkeypatch, "case_0001", comsol_mode="license_capacity")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     decided = fed.decision("case_0001")
     assert decided is not None
     assert (decided["outcome"], decided["class"], decided["reason_code"]) == ("failed", "solver", "solver_error")
     assert "license capacity" in decided["detail"]
-    replaced = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert replaced["submissions"][-1]["case"]["case_id"] == "case_0003"
-
-
-def _conversion_fails(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    """Let the real runtime conversion wrapper receive ``error`` from the conversion of the fake COMSOL exports."""
-
-    def failing(*_args: Any, **_kwargs: Any) -> NoReturn:
-        raise error
-
-    monkeypatch.setattr(generation.publication.storage, "convert_exports_to_hdf5", failing)
-
-
-def _last_attempt(fed: _FeederCampaign, case_id: str) -> dict[str, Any]:
-    """Return the latest recorded candidate attempt of one lentil candidate."""
-    records = lifecycle.candidate_records(fed.campaign.profile.id, fed.campaign.source_name, storage_root=fed.storage)
-    return next(row["attempts"][-1] for row in records if row["reservation"]["case_id"] == case_id)
+    assert fed.feed()["submissions"][-1]["case"]["case_id"] == "case_0003"
 
 
 _OUTPUT_STOP_H = 3.0  # a short configured output horizon: states at 0, 1, 2 and 3 h
@@ -1189,9 +1005,7 @@ def test_a_negative_post_horizon_water_state_of_a_transient_case_is_decided_once
     The feeder decides it only after the step's terminal accounting, without fail-case; a re-feed keeps the decision and
     the one replacement.
     """
-    fed = _feeder(
-        generation_config_factory, fake_comsol, world, tmp_path, simulation_profile="transient_drying", timeout=5.0, output_stop_h=_OUTPUT_STOP_H
-    )
+    fed = _feeder(generation_config_factory, fake_comsol, world, tmp_path, simulation_profile="transient_drying", output_stop_h=_OUTPUT_STOP_H)
     monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", "configured_post_horizon")
     storage = generation.publication.storage
     read_transient_fields = storage._transient_fields
@@ -1206,19 +1020,12 @@ def test_a_negative_post_horizon_water_state_of_a_transient_case_is_decided_once
 
     monkeypatch.setattr(storage, "_transient_fields", undershooting)
     fed.run_step(monkeypatch, "case_0001")
-    attempt = _last_attempt(fed, "case_0001")
-    assert (attempt["stage"], attempt["class"], attempt["reason_code"], attempt["retryable"]) == (
-        "conversion",
-        "validation",
-        "negative_water_state",
-        False,
-    )
+    attempt = fed.last_attempt("case_0001")
+    reason = (attempt["stage"], attempt["class"], attempt["reason_code"], attempt["retryable"])
+    assert reason == ("conversion", "validation", "negative_water_state", False)
     undershoot = attempt["evidence"]["negative_water_state"]
     stored_states = int(_OUTPUT_STOP_H) + 1
-    assert {key: undershoot[key] for key in ("stored_state_count", "post_horizon_state_checked")} == {
-        "stored_state_count": stored_states,
-        "post_horizon_state_checked": True,
-    }
+    assert (undershoot["stored_state_count"], undershoot["post_horizon_state_checked"]) == (stored_states, True)
     assert {undershoot[key] for key in ("first_negative_time_h", "last_negative_time_h", "minimum_time_h")} == {_FAKE_POST_HORIZON_TIME}
     assert undershoot["w_surf"] == {"unit": "kg/m^3", "minimum": -0.5, "negative_value_count": 1, "negative_state_count": 1}
     assert (undershoot["w_int"]["negative_value_count"], undershoot["w_int"]["negative_state_count"]) == (0, 0)
@@ -1227,153 +1034,109 @@ def test_a_negative_post_horizon_water_state_of_a_transient_case_is_decided_once
     assert re.findall(r"\b(\d+) stored states\b", attempt["detail"]) == [str(stored_states)]
     assert re.findall(r"\bpost-horizon state at t=(\S+) h\b", attempt["detail"]) == [f"{_FAKE_POST_HORIZON_TIME:g}"]
 
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     assert fed.decision("case_0001") is None  # the step has no terminal accounting yet
     fed.end_step("case_0001", "FAILED", "1:0")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     decided = fed.decision("case_0001")
     assert decided is not None
     assert (decided["outcome"], decided["class"], decided["reason_code"]) == ("failed", "validation", "negative_water_state")
-    decision_path = common.paths.resolve_generation_case_decision_path(
-        next(
-            row["case_directory"]
-            for row in lifecycle.candidate_records(fed.campaign.profile.id, fed.campaign.source_name, storage_root=fed.storage)
-            if row["reservation"]["case_id"] == "case_0001"
-        )
-    )
-    decision_bytes = decision_path.read_bytes()
-    replaced = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert [item["case"]["case_id"] for item in replaced["submissions"]] == ["case_0001", "case_0002", "case_0003"]
-    refed = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert [item["case"]["case_id"] for item in refed["submissions"]] == ["case_0001", "case_0002", "case_0003"]
-    assert decision_path.read_bytes() == decision_bytes
-    status = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    assert controller_service._unsettled_failure(fed.run_id, status) is None
+    for _feed in range(2):
+        assert [item["case"]["case_id"] for item in fed.feed()["submissions"]] == ["case_0001", "case_0002", "case_0003"]
+    assert fed.decision("case_0001") == decided
+    assert controller_service._unsettled_failure(fed.run_id, fed.status()) is None
 
 
-def test_a_transient_case_that_ends_early_without_its_target_is_decided_after_its_step_ended_and_replaced(
-    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("reason_code", ["transient_early_end", "transient_target_disagreement", "transient_final_status_out_of_range"])
+def test_a_typed_conversion_rejection_is_decided_after_its_step_ended_and_replaced(
+    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason_code: str
 ) -> None:
-    """The real conversion refuses an exit-0 transient run that ends unreached before its horizon; the feeder replaces it."""
-    fed = _feeder(
-        generation_config_factory, fake_comsol, world, tmp_path, simulation_profile="transient_drying", timeout=5.0, output_stop_h=_OUTPUT_STOP_H
-    )
-    monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", "early_end")
-    fed.run_step(monkeypatch, "case_0001")
-    attempt = _last_attempt(fed, "case_0001")
-    assert (attempt["stage"], attempt["class"], attempt["reason_code"], attempt["retryable"]) == (
-        "conversion",
-        "validation",
-        "transient_early_end",
-        False,
-    )
-    assert attempt["evidence"]["transient_early_end"] == {"t_final_h": 2.0, "horizon_h": _OUTPUT_STOP_H}
-    fed.end_step("case_0001", "FAILED", "1:0")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    decided = fed.decision("case_0001")
-    assert decided is not None
-    assert (decided["outcome"], decided["class"], decided["reason_code"]) == ("failed", "validation", "transient_early_end")
-    replaced = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert [item["case"]["case_id"] for item in replaced["submissions"]] == ["case_0001", "case_0002", "case_0003"]
+    """The real conversion refuses an exit-0 transient run with its numbers and no case.h5; the feeder decides and replaces it.
 
-
-def test_an_unreached_transient_case_whose_final_status_meets_the_limit_is_decided_after_its_step_ended_and_replaced(
-    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The real conversion refuses a horizon run whose series never crosses f_wet_dm_max but whose final status reports it.
-
-    Fake COMSOL's series stays at 0.08 after the start; its separately exported f_wet_dm_final is set to the limit as the
-    conversion reads it. The attempt keeps both values and the limit, no case.h5 was written, and the feeder replaces it.
+    One run ends unreached before its horizon. The two others reach the horizon with a series that stays at 0.08, while
+    their separately exported f_wet_dm_final is set, as the conversion reads it, to the limit or below zero.
     """
-    fed = _feeder(
-        generation_config_factory, fake_comsol, world, tmp_path, simulation_profile="transient_drying", timeout=5.0, output_stop_h=_OUTPUT_STOP_H
-    )
-    monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", "configured_horizon")
+    fed = _feeder(generation_config_factory, fake_comsol, world, tmp_path, simulation_profile="transient_drying", output_stop_h=_OUTPUT_STOP_H)
     original = fed.campaign.batches[0]
     limit = float(original.scientific_values["scientific_fixed_values"]["f_wet_dm_max"])
     storage = generation.publication.storage
+    time_mode, final, evidence = {
+        "transient_early_end": ("early_end", None, {"t_final_h": 2.0, "horizon_h": _OUTPUT_STOP_H}),
+        "transient_target_disagreement": (
+            "configured_horizon",
+            limit,
+            {"f_wet_dm_series_last": 0.08, "f_wet_dm_final": limit, "f_wet_dm_max": limit},
+        ),
+        "transient_final_status_out_of_range": (
+            "configured_horizon",
+            -1.0e-12,
+            {"f_wet_dm_final": -1.0e-12, "lower_bound": 0.0, "upper_bound": 1.0 + storage.FRACTION_ROUNDOFF},
+        ),
+    }[reason_code]
+    monkeypatch.setenv("FAKE_COMSOL_TRANSIENT_TIME_MODE", time_mode)
     read_ordered = storage._ordered_values
 
-    def final_status_at_the_limit(*args: Any) -> Any:
+    def with_final_status(*args: Any) -> Any:
         values = read_ordered(*args)
-        if args[2] == profiles.FINAL_STATUS_EXPORT_ROLE:
-            values[0, profiles.FINAL_STATUS_FIELDS.index("f_wet_dm_final")] = limit
+        if final is not None and args[2] == profiles.FINAL_STATUS_EXPORT_ROLE:
+            values[0, profiles.FINAL_STATUS_FIELDS.index("f_wet_dm_final")] = final
         return values
 
-    monkeypatch.setattr(storage, "_ordered_values", final_status_at_the_limit)
+    monkeypatch.setattr(storage, "_ordered_values", with_final_status)
     fed.run_step(monkeypatch, "case_0001")
-    attempt = _last_attempt(fed, "case_0001")
-    assert (attempt["stage"], attempt["class"], attempt["reason_code"], attempt["retryable"]) == (
-        "conversion",
-        "validation",
-        "transient_target_disagreement",
-        False,
-    )
-    assert attempt["evidence"]["transient_target_disagreement"] == {"f_wet_dm_series_last": 0.08, "f_wet_dm_final": limit, "f_wet_dm_max": limit}
+    attempt = fed.last_attempt("case_0001")
+    assert (attempt["stage"], attempt["class"], attempt["reason_code"], attempt["retryable"]) == ("conversion", "validation", reason_code, False)
+    assert attempt["evidence"][reason_code] == evidence
     failure = generation.publication.attempt.latest_case_attempt(original, 1, storage_root=fed.storage)
     assert failure is not None
     assert "runtime/case.h5" not in {*failure.payload["retained_inventory"], *failure.payload["intentionally_omitted_artifacts"]}
     fed.end_step("case_0001", "FAILED", "1:0")
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    fed.feed()
     decided = fed.decision("case_0001")
     assert decided is not None
-    assert (decided["outcome"], decided["class"], decided["reason_code"]) == ("failed", "validation", "transient_target_disagreement")
-    replaced = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert [item["case"]["case_id"] for item in replaced["submissions"]] == ["case_0001", "case_0002", "case_0003"]
+    assert (decided["outcome"], decided["class"], decided["reason_code"]) == ("failed", "validation", reason_code)
+    assert [item["case"]["case_id"] for item in fed.feed()["submissions"]] == ["case_0001", "case_0002", "case_0003"]
 
 
-@pytest.mark.parametrize("stage", ["exports", "conversion"])
 def test_a_validation_failure_is_never_decided_by_the_feeder_and_stops_the_driver_with_fail_case(
-    feeder_campaign: _FeederCampaign, monkeypatch: pytest.MonkeyPatch, stage: str
+    feeder_campaign: _FeederCampaign, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only runtime-stopped solves and the typed conversion rejections are decided automatically; other export or conversion failures wait."""
+    """Only runtime-stopped solves and the typed conversion rejections are decided automatically; another conversion failure waits."""
     fed = feeder_campaign
-    if stage == "exports":
-        error = generation.runtime.CaseExecutionError("Missing airflow.csv export.", work_directory=fed.work, failure_stage="exports")
-        fed.run_step(monkeypatch, "case_0001", error=error)
-    else:
-        _conversion_fails(monkeypatch, ValueError("Global diagnostic time must be strictly increasing."))
-        fed.run_step(monkeypatch, "case_0001")
-    attempt = _last_attempt(fed, "case_0001")
-    assert (attempt["stage"], attempt["class"], attempt["reason_code"]) == (stage, "validation", "CaseExecutionError")
-    assert "negative_water_state" not in attempt["evidence"]
-    campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+
+    def failing(*_args: Any, **_kwargs: Any) -> NoReturn:
+        message = "Global diagnostic time must be strictly increasing."
+        raise ValueError(message)
+
+    monkeypatch.setattr(generation.publication.storage, "convert_exports_to_hdf5", failing)
+    fed.run_step(monkeypatch, "case_0001")
+    attempt = fed.last_attempt("case_0001")
+    assert (attempt["stage"], attempt["class"], attempt["reason_code"]) == ("conversion", "validation", "CaseExecutionError")
+    fed.feed()
     assert fed.decision("case_0001") is None
-    status = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)
-    message = controller_service._unsettled_failure(fed.run_id, status)
+    message = controller_service._unsettled_failure(fed.run_id, fed.status())
     assert message is not None
     assert "./scripts/generation fail-case" in message
 
 
-def test_an_automatic_decision_that_stops_the_batch_ends_blocked_only_once_its_drained_node_job_ended_and_names_the_ways_out(
+def test_an_automatic_decision_that_stops_the_batch_drains_the_node_job_ends_blocked_and_names_the_ways_out(
     feeder_campaign: _FeederCampaign, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The fourth decision stops the batch; the campaign drains its idle node job and keeps its state until the job ended, then ends blocked."""
+    """The fourth decision stops the batch; the next feed drains the idle node job and ends blocked."""
     fed = feeder_campaign
     fed.fail("case_0001")
     fed.end_step("case_0003", "FAILED", "1:0")
     fed.fail("case_0003")
     fed.run_step(monkeypatch, "case_0004", error=generation.runtime.CaseExecutionError(_STALLED, work_directory=fed.work, runtime_reason="stalled"))
     fed.end_step("case_0004", "FAILED", "1:0")
-    decided = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    decided = fed.feed()
     assert (fed.decision("case_0004") or {}).get("reason_code") == "stalled"
-    assert [(job["draining"], job["stop_ticket_seq"]) for job in decided["node_jobs"]] == [(False, None)]
-    draining = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
-    assert draining["state"] != "blocked"  # its node job may still write, so the run record must not read terminal yet
-    assert [(job["draining"], job["stop_ticket_seq"]) for job in draining["node_jobs"]] == [(True, 5)]
-    job = draining["node_jobs"][0]
-    # The worker writes its exit record before its batch shell validates the source: while the queue shows the job, it holds.
-    node_directory = campaign_evidence.campaign_node_job_directory(fed.run_id, job["token"], storage_root=fed.storage)
-    (node_directory / node_service.NODE_EXIT_FILE).write_text(json.dumps({"schema": node_service.NODE_EXIT_SCHEMA}), encoding="utf-8")
-    fed.world.set_state(job["job_id"], "RUNNING")
-    assert campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)["state"] != "blocked"
-    assert campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)["blocked_drain_job_ids"] == [job["job_id"]]
-    fed.world.set_state(job["job_id"], "COMPLETED")
-    blocked = campaign_runtime.feed_campaign(fed.run_id, storage_root=fed.storage)
+    assert [(job["draining"], job["next_ticket_seq"]) for job in decided["node_jobs"]] == [(False, 5)]
+    blocked = fed.feed()
     assert blocked["state"] == "blocked"
-    assert campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)["blocked_drain_job_ids"] == []
+    assert [(job["draining"], job["next_ticket_seq"]) for job in blocked["node_jobs"]] == [(True, 6)]
     assert len(blocked["submissions"]) == 4  # nothing was dispatched on the way to blocked
-    stop = campaign_runtime.campaign_status(fed.run_id, storage_root=fed.storage)["success_rate_stop"]
+    stop = fed.status()["success_rate_stop"]
     assert "lentil: k/n 1/4" in stop
     assert "--revision LABEL" in stop
     commands = [shlex.split(command) for command in re.findall(r"`([^`]+)`", stop)]

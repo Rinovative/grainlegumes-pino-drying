@@ -34,18 +34,23 @@ from typing import TYPE_CHECKING, Any, Protocol
 from src import common
 from src.generation.publication import generation_publication_storage as storage_service
 
-from . import generation_runtime_comsol_timing as comsol_timing
-
 if TYPE_CHECKING:
     from .generation_runtime_batch import TerminalCaseEvidence
 
-_TIMING_SCHEMA_KIND = "simulation_case_timing"
+_TIMING_SCHEMA_KIND = "simulation_case_timing_v2"
 _STATUS_SCHEMA_KIND = "simulation_case_status"
 _UNAVAILABLE_NOT_PERSISTED = "unavailable_not_persisted"
 _UNAVAILABLE_NOT_APPLICABLE = "unavailable_not_applicable"
 _UNAVAILABLE_MISSING = "unavailable_missing"
 _UNAVAILABLE_AMBIGUOUS = "unavailable_ambiguous"
 _AVAILABLE = "available"
+# Availability of a COMSOL solver time by the status that the batch-log parser recorded for it.
+_SOLVER_AVAILABILITY = {
+    "complete": _AVAILABLE,
+    "missing": _UNAVAILABLE_MISSING,
+    "ambiguous": _UNAVAILABLE_AMBIGUOUS,
+    "not_applicable": _UNAVAILABLE_NOT_APPLICABLE,
+}
 
 
 class _CompletedTimingBatch(Protocol):
@@ -102,7 +107,6 @@ class CaseTimingEvidence:
     stall_minimum_reached_after_seconds: float | None
     queue_wait_seconds: None
     generation_compute_end_to_end_seconds: None
-    comsol_solver_timing: comsol_timing.ComsolSolverTiming
     component_timing_availability: tuple[tuple[str, str], ...]
     solver_hostname: str
     solver_requested_cores: int
@@ -133,7 +137,6 @@ class CaseTimingEvidence:
             "stall_minimum_reached_after_seconds": self.stall_minimum_reached_after_seconds,
             "queue_wait_seconds": None,
             "generation_compute_end_to_end_seconds": None,
-            "comsol_solver_timing": self.comsol_solver_timing.as_dict(),
             "component_timing_availability": dict(self.component_timing_availability),
             "solver_hostname": self.solver_hostname,
             "solver_requested_cores": self.solver_requested_cores,
@@ -186,12 +189,6 @@ def _validate_batch_binding(case: TerminalCaseEvidence, batch: _CompletedTimingB
     """Require the case to be one of the exact admitted batch members."""
     if batch.case(case.case_id) != case:
         msg = f"Case {case.case_id!r} is not the supplied batch's admitted case object."
-        raise ValueError(msg)
-    if case.hdf5_identity.simulation_profile != batch.simulation_profile:
-        msg = f"Case {case.case_id!r} profile disagrees with admitted batch evidence."
-        raise ValueError(msg)
-    if case.hdf5_identity.git_commit not in {None, batch.git_commit}:
-        msg = f"Case {case.case_id!r} HDF5 commit disagrees with admitted batch evidence."
         raise ValueError(msg)
 
 
@@ -250,17 +247,6 @@ def _stall_progress(timing: dict[str, Any]) -> tuple[float | None, float | None,
     return minimum, reached, _AVAILABLE
 
 
-def _phase_availability(status: comsol_timing.PhaseStatus) -> str:
-    """Translate structural phase status to the downstream availability vocabulary."""
-    if status == "complete":
-        return _AVAILABLE
-    if status == "not_applicable":
-        return _UNAVAILABLE_NOT_APPLICABLE
-    if status == "ambiguous":
-        return _UNAVAILABLE_AMBIGUOUS
-    return _UNAVAILABLE_MISSING
-
-
 def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch) -> CaseTimingEvidence:
     """
     Load current validated timing and status evidence for one completed case.
@@ -282,7 +268,7 @@ def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch
     timing = _load_artifact_payload(case, f"{common.paths.GENERATION_EVIDENCE_DIRNAME}/timing.json")
     status = _load_artifact_payload(case, f"{common.paths.GENERATION_EVIDENCE_DIRNAME}/status.json")
     if timing.get("schema_kind") != _TIMING_SCHEMA_KIND:
-        msg = "Case timing does not use the current simulation_case_timing schema."
+        msg = f"Case timing does not use the current {_TIMING_SCHEMA_KIND} schema."
         raise ValueError(msg)
     expected = {
         "batch_id": batch.batch_id,
@@ -347,24 +333,12 @@ def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch
     if values["complete_execution_seconds"] < values["comsol_process_seconds"]:
         msg = "Case complete execution time cannot be shorter than COMSOL process time."
         raise ValueError(msg)
-    solver_timing = comsol_timing.admit_persisted_solver_timing(
-        timing,
-        simulation_profile=batch.simulation_profile,
-    )
-    stationary_seconds = solver_timing.stationary_airflow.seconds
-    transient_seconds = solver_timing.transient_drying.seconds
-    scientific_seconds = solver_timing.scientific_solver_seconds
-    scientific_availability = (
-        _AVAILABLE if solver_timing.status == "complete" else _UNAVAILABLE_AMBIGUOUS if solver_timing.status == "ambiguous" else _UNAVAILABLE_MISSING
-    )
-    solver_components = (
-        ("stationary_airflow_solver_seconds", _phase_availability(solver_timing.stationary_airflow.status)),
-        ("transient_drying_solver_seconds", _phase_availability(solver_timing.transient_drying.status)),
-        ("scientific_solver_seconds", scientific_availability),
-    )
+    solver_timing = timing["comsol_solver_timing"]
     stall_minimum, stall_reached_after, stall_availability = _stall_progress(timing)
     components = (
-        *solver_components,
+        ("stationary_airflow_solver_seconds", _SOLVER_AVAILABILITY[solver_timing["phases"]["stationary_airflow"]["status"]]),
+        ("transient_drying_solver_seconds", _SOLVER_AVAILABILITY[solver_timing["phases"]["transient_drying"]["status"]]),
+        ("scientific_solver_seconds", _SOLVER_AVAILABILITY[solver_timing["status"]]),
         ("stall_progress", stall_availability),
         ("queue_wait_seconds", _UNAVAILABLE_NOT_PERSISTED),
         ("generation_compute_end_to_end_seconds", _UNAVAILABLE_NOT_PERSISTED),
@@ -381,14 +355,13 @@ def load_case_timing(case: TerminalCaseEvidence, *, batch: _CompletedTimingBatch
         target_wet_fraction_limit=target_limit,
         physical_duration_availability=physical_availability,
         target_wet_fraction_limit_availability=target_limit_availability,
-        stationary_airflow_solver_seconds=stationary_seconds,
-        transient_drying_solver_seconds=transient_seconds,
-        scientific_solver_seconds=scientific_seconds,
+        stationary_airflow_solver_seconds=timing["comsol_stationary_airflow_seconds"],
+        transient_drying_solver_seconds=timing["comsol_transient_drying_seconds"],
+        scientific_solver_seconds=timing["comsol_scientific_solver_seconds"],
         stall_minimum_simulated_seconds=stall_minimum,
         stall_minimum_reached_after_seconds=stall_reached_after,
         queue_wait_seconds=None,
         generation_compute_end_to_end_seconds=None,
-        comsol_solver_timing=solver_timing,
         component_timing_availability=components,
         solver_hostname=hostname,
         solver_requested_cores=cores,

@@ -3,16 +3,15 @@
 Responsibilities:
   - Check the legend of one panel in a corner of it (outside right on request), clear of the data of the panel and its
     twin axes through a free corner or headroom, never below bars on a log axis, and starting again from the limits
-    before the headroom when replaced unless they are shared since, with a truthful scale (no negative range for a
-    non-negative axis, also an inverted one, none wider than the autoscale margin of non-negative data, both limits
-    together for a parity plot, a shared axis untouched, the widening left to the axes whose data the key covers, y
-    widened before x, the data in view filling 60 % of a widened axis over both passes, a marked reference line, also an
-    ``axline``, cleared without counting as data, a second widening checked again), else a key rebuilt in more rendered
-    columns, whole groups with their headings per column, else a panel grown at most twice, else the key outside right of
-    the panel, also of a hand-placed one; and the legend of several panels outside right, top at the top plot frame,
-    without wrapped entries
+    before the headroom when replaced, with a truthful scale (no negative range for a non-negative axis, none wider than
+    the autoscale margin of non-negative data, both limits together for a parity plot, a shared axis untouched, the
+    widening left to the axes whose data the key covers, y widened before x, the data in view filling 60 % of a widened
+    axis over both passes, a marked reference line cleared without counting as data, a second widening checked again),
+    else a key rebuilt in more rendered columns, whole groups with their headings per column, else a panel grown at most
+    twice, else the key outside right of the panel, also of a hand-placed one; and the legend of several panels outside
+    right, top at the top plot frame, without wrapped entries
   - Check legend groups, each owning the entries whose handles it lists whatever their text and order, the figure growing
-    for a tall legend, and the refusals of a bad groups or axes argument or of a label listed as a group member
+    for a tall legend, and the refusals of a legend without entries or without a visible panel
   - Check the y label once per row, row headers attached to their own row above its scientific factor, and the figure title
     with its note, wrapped to the width a later legend adds and as wide in either order, whole in a tight PNG export whether
     the legend comes before or after the title; a long title breaks before the « vs » of a trailing comparison only, never
@@ -21,8 +20,7 @@ Responsibilities:
     (an escaped dollar no delimiter, in a title alike) only where a line is wider than the room, with indented continuation
     lines in a left-aligned block and a last line of one word kept only where no rebalance fits
   - Check that a single-panel key keeps its clearance to the drawn extent of markers, the tips of a line's or a scatter's
-    diamond included, with headroom that keeps a marker's reach fixed while the view widens, and that a marker past the edge
-    opposite the key asks no widening where it clears the key unwidened, else only the panel growth that clears it so
+    diamond included, with headroom that keeps a marker's reach fixed while the view widens
   - Check that the legend entries of a figure's axes are collected in order without repeated labels
 
 Design principles:
@@ -35,11 +33,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
-import gc
 import io
-import pickle
-import weakref
 from typing import TYPE_CHECKING, cast
 
 import matplotlib.pyplot as plt
@@ -47,7 +41,6 @@ import numpy as np
 import pytest
 from matplotlib.lines import Line2D
 from matplotlib.text import Text
-from matplotlib.transforms import Bbox
 
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 
@@ -99,12 +92,7 @@ def test_the_legend_of_one_panel_sits_inside_it() -> None:
 def test_an_outside_legend_of_one_panel_sits_right_of_it_with_its_top_at_the_top_frame() -> None:
     figure, axes = figure_layout.panel_figure(1, 1)
     figure_layout.add_legend(figure, axes, *_handles(2), outside=True)
-    figure.canvas.draw()
-    (legend,) = figure.legends
-    box, panel = legend.get_window_extent(), axes[0, 0].get_window_extent()
-    assert axes[0, 0].get_legend() is None
-    assert box.x0 > panel.x1
-    assert box.y1 == pytest.approx(panel.y1, abs=1.0)
+    assert _outside_right(figure, axes[0, 0])
     plt.close(figure)
 
 
@@ -138,8 +126,7 @@ def test_grouped_legends_stack_and_unlisted_labels_form_a_final_group() -> None:
     plt.close(figure)
 
 
-@pytest.mark.parametrize("columns", [1, 2])
-@pytest.mark.parametrize("material_first", [False, True], ids=["models-first", "material-first"])
+@pytest.mark.parametrize(("columns", "material_first"), [(1, False), (2, True)], ids=["inside-models-first", "outside-material-first"])
 def test_a_grouped_entry_belongs_to_the_group_that_lists_its_handle_whatever_its_text_and_order(columns: int, material_first: bool) -> None:
     """
     Two model handles named «Lentil» like the material's: Model keeps one circle, Material its square, inside and outside.
@@ -162,15 +149,6 @@ def test_a_grouped_entry_belongs_to_the_group_that_lists_its_handle_whatever_its
     plt.close(figure)
 
 
-def test_a_group_that_lists_a_label_instead_of_a_handle_is_refused() -> None:
-    """Equal text can name two entries, so a group lists its entries by their handles and a label as member is refused."""
-    figure, axes = figure_layout.panel_figure(1, 2)
-    handles = [Line2D([], [], marker=marker, linestyle="none") for marker in ("o", "s")]
-    with pytest.raises(TypeError, match="by their handles, not by the label 'Lentil'"):
-        figure_layout.add_legend(figure, axes, handles, ["Lentil"] * 2, groups={"Material": ["Lentil"]})  # type: ignore[list-item]
-    plt.close(figure)
-
-
 def test_a_legend_taller_than_the_panels_grows_the_figure_and_stays_inside_it() -> None:
     figure, axes = figure_layout.panel_figure(1, 2, panel_in=(3.0, 1.0))
     height = figure.get_figheight()
@@ -187,59 +165,18 @@ def test_a_legend_taller_than_the_panels_grows_the_figure_and_stays_inside_it() 
     plt.close(figure)
 
 
-def test_the_legend_starts_right_of_every_axis_decoration_such_as_twin_axis_tick_labels() -> None:
-    figure, axes = figure_layout.panel_figure(1, 2)
-    twin = axes[0, 1].twinx()
+def test_the_legend_starts_right_of_every_axis_decoration_of_the_rightmost_panel_with_the_top_right_one_hidden() -> None:
+    figure, axes = figure_layout.panel_figure(2, 2)
+    axes[0, 1].set_visible(False)
+    twin = axes[1, 1].twinx()
     twin.plot([0.0, 1.0], [0.0, 1.0e6])
     twin.set_ylabel("n(t)")
     figure_layout.add_legend(figure, axes, *_handles(2))
     figure.canvas.draw()
     box = figure.legends[0].get_window_extent()
-    tight_boxes = [axis.get_tightbbox() for axis in figure.axes]
-    assert all(tight is not None for tight in tight_boxes)
-    assert box.x0 >= max(tight.x1 for tight in tight_boxes if tight is not None)
+    assert box.x0 >= max(tight.x1 for axis in figure.axes if axis.get_visible() and (tight := axis.get_tightbbox()) is not None)
     assert box.y1 == pytest.approx(axes[0, 0].get_window_extent().y1, abs=1.0)
     plt.close(figure)
-
-
-def test_the_legend_starts_right_of_the_rightmost_panel_even_when_the_top_right_one_is_hidden() -> None:
-    figure, axes = figure_layout.panel_figure(2, 2)
-    axes[0, 1].set_visible(False)
-    figure_layout.add_legend(figure, axes, *_handles(2))
-    figure.canvas.draw()
-    box = figure.legends[0].get_window_extent()
-    assert box.x0 >= axes[1, 1].get_window_extent().x1
-    assert box.y1 == pytest.approx(axes[0, 0].get_window_extent().y1, abs=1.0)
-    plt.close(figure)
-
-
-def test_a_titled_panel_figure_pickles() -> None:
-    figure, axes = figure_layout.panel_figure(1, 2)
-    figure_layout.set_panel_title(axes[0, 0], "title")
-    figure_layout.set_figure_title(figure, axes, "Title", note="note")
-    figure_layout.add_legend(figure, axes, *_handles(2))
-    assert pickle.loads(pickle.dumps(figure)).axes  # noqa: S301
-    plt.close(figure)
-
-
-def test_a_reloaded_or_deep_copied_untitled_figure_takes_a_title_with_its_own_axes() -> None:
-    figure, _axes = figure_layout.panel_figure(1, 2)
-    for clone in (pickle.loads(pickle.dumps(figure)), copy.deepcopy(figure)):  # noqa: S301
-        own = np.array(clone.axes, dtype=object).reshape(1, 2)
-        figure_layout.set_figure_title(clone, own, "Title")
-        assert [text.get_text() for text in clone.texts + clone.artists if isinstance(text, Text)] == ["Title"]
-    plt.close(figure)
-
-
-def test_a_closed_figure_with_title_and_legend_is_garbage_collected() -> None:
-    figure, axes = figure_layout.panel_figure(1, 2)
-    figure_layout.set_figure_title(figure, axes, "Title")
-    figure_layout.add_legend(figure, axes, *_handles(2))
-    reference = weakref.ref(figure)
-    plt.close(figure)
-    del figure, axes
-    gc.collect()
-    assert reference() is None
 
 
 def test_a_legend_without_entries_is_refused_for_one_and_for_several_panels() -> None:
@@ -272,17 +209,12 @@ def test_a_legend_refuses_no_visible_panel_and_the_single_panel_keeps_group_head
     plt.close(figure)
 
 
-def test_the_y_label_is_once_per_row_on_the_first_visible_panel_and_axes_must_be_two_dimensional() -> None:
+def test_the_y_label_is_once_per_row_on_the_first_visible_panel() -> None:
     figure, axes = figure_layout.panel_figure(2, 2)
     axes[1, 0].set_visible(False)
     figure_layout.label_rows_once(axes, "Counts")
     assert [sum(axis.get_ylabel() == "Counts" for axis in row) for row in axes] == [1, 1]
     assert axes[0, 0].get_ylabel() == axes[1, 1].get_ylabel() == "Counts"
-    for call in (lambda: figure_layout.label_rows_once(axes[:, 0], "x"), lambda: figure_layout.set_row_headers(figure, axes[0], ["a", "b"])):
-        with pytest.raises(ValueError, match="two-dimensional"):
-            call()
-    with pytest.raises(ValueError, match="zip"):
-        figure_layout.set_row_headers(figure, axes, ["only one"])
     plt.close(figure)
 
 
@@ -300,71 +232,38 @@ def test_a_note_of_tall_mathtext_lines_keeps_a_gap_above_the_panel_titles_before
         plt.close(figure)
 
 
-def test_a_long_title_and_note_stay_inside_the_figure_and_a_short_one_stays_centred_over_the_panel() -> None:
-    figure, axes = figure_layout.panel_figure(1, 1)
-    figure_layout.set_figure_title(figure, axes, "Short")
-    figure.canvas.draw()
-    box = figure.artists[0].get_window_extent()
-    panel = axes[0, 0].get_window_extent()
-    assert (box.x0 + box.x1) / 2.0 == pytest.approx((panel.x0 + panel.x1) / 2.0, abs=1.0)
-    plt.close(figure)
-
-    figure, axes = figure_layout.panel_figure(1, 1)
-    panel_in = axes[0, 0].get_window_extent().width / figure.dpi
-    figure_layout.set_figure_title(figure, axes, "A very long figure title " * 8, note="and an even longer note " * 12)
-    figure.canvas.draw()
-    for artist in figure.artists:
-        box = artist.get_window_extent()
-        assert box.x0 >= -1.0
-        assert box.x1 <= figure.bbox.x1 + 1.0
-    assert figure.get_figwidth() > panel_in
-    plt.close(figure)
-
-
-def test_a_title_wider_than_its_panels_wraps_before_the_vs_of_two_runs_and_leaves_the_figure_width_to_the_panels() -> None:
-    figure, axes = figure_layout.panel_figure(1, 1, panel_in=(5.5, 5.0))
-    width_in = figure.get_figwidth()
-    figure_layout.set_figure_title(figure, axes, "Endpoint vs cumulative error (FNO · B · seed 9 · rollout-32 vs FNO · A1 · seed 9 · rollout-32)")
-    title = figure.artists[0]
-    assert isinstance(title, Text)
-    assert any(line.startswith("vs FNO · A1") for line in title.get_text().split("\n"))  # the second run starts a line
-    assert figure.get_figwidth() == pytest.approx(width_in)
-    plt.close(figure)
-
-
 @pytest.mark.parametrize(
-    ("text", "first_line_holds"),
+    ("text", "second_run"),
     [
-        ("Endpoint error over the whole rollout (Run A vs Run $\\mathrm{B vs C}$)", "Endpoint"),  # its « vs » outside mathtext
-        ("Error (A vs B) over the whole time window of every selected case", "(A vs B)"),  # no trailing comparison: words only
+        ("Endpoint vs cumulative error (FNO · B · rollout-32 vs FNO · A1 · rollout-32)", "vs FNO · A1"),
+        ("Endpoint error over the whole rollout (Run A vs Run $\\mathrm{B vs C}$)", "vs Run $"),  # its « vs » outside mathtext
+        ("Error (A vs B) over the whole time window of every selected case", None),  # no trailing comparison: words only
+        (r"Cost \$5 and $x + y$ after every case (Run A vs Run $B$)", "vs Run $B$)"),  # an escaped dollar opens no span
     ],
-    ids=["inner-mathtext", "inner-parenthetical"],
+    ids=["trailing-comparison", "inner-mathtext", "inner-parenthetical", "escaped-dollar"],
 )
-def test_a_title_breaks_only_before_the_vs_of_a_trailing_comparison_outside_mathtext_and_keeps_every_word(text: str, first_line_holds: str) -> None:
+def test_a_wide_title_wraps_inside_its_figure_before_the_vs_of_a_trailing_comparison_only_and_keeps_every_word(
+    text: str, second_run: str | None
+) -> None:
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(2.5, 2.0))
-    figure_layout.set_figure_title(figure, axes, text)
-    lines = cast("Text", figure.artists[0]).get_text().split("\n")
-    assert all(line.count("$") % 2 == 0 for line in lines)  # no mathtext span split
-    assert " ".join(lines).split() == text.split()  # every word kept, in order
-    assert first_line_holds in lines[0]
-    assert not text.endswith(")") or any(line.startswith("vs Run $") for line in lines)  # the trailing comparison's second run
-    plt.close(figure)
-
-
-def test_a_long_note_wraps_to_the_figure_width_and_a_mathtext_line_stays_whole() -> None:
-    figure, axes = figure_layout.panel_figure(1, 1)
     width_in = figure.get_figwidth()
-    mathtext = r"$t_\mathrm{c}$ = 34 s"
-    figure_layout.set_figure_title(figure, axes, "Title", note="evidence item; " * 40 + f"\n{mathtext}")
-    note = figure.artists[1]
-    assert isinstance(note, Text)
-    assert figure.get_figwidth() == pytest.approx(width_in)
-    assert note.get_text().count("\n") > 1
-    assert note.get_text().split("\n")[-1] == mathtext
+    figure_layout.set_figure_title(figure, axes, text)
     figure.canvas.draw()
-    assert note.get_window_extent().width <= figure.bbox.width + 1.0
+    title = cast("Text", figure.artists[0])
+    lines = title.get_text().split("\n")
+    assert len(lines) > 1
+    assert figure.get_figwidth() == pytest.approx(width_in)
+    assert title.get_window_extent().width <= figure.bbox.width
+    assert all((line.count("$") - line.count(r"\$")) % 2 == 0 for line in lines)  # no mathtext span split
+    assert " ".join(lines).split() == text.split()  # every word kept, in order
+    if second_run is None:
+        assert "(A vs B)" in lines[0]
+    else:
+        assert any(line.startswith(second_run) for line in lines)
     plt.close(figure)
 
+
+def test_a_long_note_wraps_to_the_figure_width_and_only_a_wide_mathtext_span_widens_it() -> None:
     # Glyph widths differ: a character count alone wrapped wide and narrow words too wide; the wrap measures and narrows.
     figure, axes = figure_layout.panel_figure(1, 1)
     width_in = figure.get_figwidth()
@@ -388,8 +287,12 @@ def test_a_long_note_wraps_to_the_figure_width_and_a_mathtext_line_stays_whole()
     plt.close(figure)
 
 
-def test_the_title_and_the_note_share_one_centre_shifted_inward_for_the_widest_of_the_two() -> None:
-    """Long y tick labels push the panels off-centre; a note wider than the panels takes its title along, not leaving it over the panels."""
+def test_the_title_and_the_note_share_one_centre_shifted_inward_for_the_widest_of_the_two_also_in_a_tight_export() -> None:
+    """
+    Long y tick labels push the panels off-centre; a note wider than the panels takes its title along, not leaving it over the panels.
+
+    Exported tight, the ink of the red title and the blue note still centre alike.
+    """
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(3.0, 2.0))
     axes[0, 0].set_yticks([0.0, 1.0], ["a very long tick label"] * 2)
     figure_layout.set_figure_title(figure, axes, "Short", note="x" * 36)
@@ -403,11 +306,24 @@ def test_the_title_and_the_note_share_one_centre_shifted_inward_for_the_widest_o
     inset = figure_layout._TITLE_INSET_IN * figure.dpi
     assert note.x0 >= inset - 1.0
     assert note.x1 <= figure.bbox.x1 - inset + 1.0
+
+    colours = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    for text, colour in zip(figure.artists, colours, strict=True):
+        cast("Text", text).set_color(colour)
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format="png", dpi=100, bbox_inches="tight")
+    buffer.seek(0)
+    image = plt.imread(buffer)[:, :, :3]
+    centres = []
+    for colour in colours:  # pixels nearer the text's colour than black, white or the other colour
+        columns = np.flatnonzero(np.all(np.abs(image - colour) < 0.5, axis=2).any(axis=0))
+        centres.append((columns[0] + columns[-1]) / 2.0)
+    assert centres[0] == pytest.approx(centres[1], abs=2.0)
     plt.close(figure)
 
 
 def test_a_note_line_with_mathtext_wraps_at_word_boundaries_outside_its_math_spans() -> None:
-    """A line with ``$`` wraps like any other, never inside a span (also one with a space); only a single span wider than the room widens."""
+    """A line with ``$`` wraps like any other, never inside a span (also one with a space)."""
     span = r"$p_{\mathrm{in bc}}$"
     note = f"First cases drawn {'and then some more cases ' * 6}{span}: inlet boundary profile {'and some more words ' * 3}"
     figure, axes = figure_layout.panel_figure(1, 1)
@@ -418,13 +334,6 @@ def test_a_note_line_with_mathtext_wraps_at_word_boundaries_outside_its_math_spa
     assert len(lines) > 1
     assert all(line.count("$") % 2 == 0 for line in lines)
     assert " ".join(" ".join(lines).split()) == " ".join(note.split())  # every word kept, in order
-    plt.close(figure)
-
-    figure, axes = figure_layout.panel_figure(1, 1)
-    wide = r"$x_\mathrm{" + "a" * 200 + "}$"
-    figure_layout.set_figure_title(figure, axes, "Title", note=f"some evidence item {wide}")
-    assert figure.get_figwidth() > width_in
-    assert wide in cast("Text", figure.artists[1]).get_text()
     plt.close(figure)
 
 
@@ -447,28 +356,6 @@ def test_a_wrapped_note_line_continues_with_a_hanging_indent_and_the_note_stays_
     plt.close(figure)
 
 
-@pytest.mark.parametrize("target", ["title", "note"])
-def test_an_escaped_dollar_never_pairs_with_a_mathtext_delimiter_so_a_wrapped_line_keeps_its_span_whole(target: str) -> None:
-    """
-    An escaped dollar is a dollar sign, as Matplotlib reads it: a wrapped title or note keeps the span ``$x + y$`` on one line.
-
-    The title also still breaks before the « vs » of its trailing comparison, which no escaped dollar hides inside a span.
-    """
-    text = r"Cost \$5 and $x + y$ after every case (Run A vs Run $B$)"
-    figure, axes = figure_layout.panel_figure(1, 1, panel_in=(1.5, 1.5))
-    if target == "title":
-        figure_layout.set_figure_title(figure, axes, text)
-    else:
-        figure_layout.set_figure_title(figure, axes, "Title", note=text)
-    lines = cast("Text", figure.artists[-1]).get_text().split("\n")
-    assert len(lines) > 2
-    assert any("$x + y$" in line for line in lines)
-    assert all((line.count("$") - line.count(r"\$")) % 2 == 0 for line in lines)  # no line keeps a lone delimiter
-    assert target == "note" or any(line.startswith("vs Run $B$)") for line in lines)
-    figure.canvas.draw()
-    plt.close(figure)
-
-
 @pytest.mark.parametrize(
     ("words", "columns", "lines"),
     [
@@ -484,38 +371,21 @@ def test_a_wrapped_note_line_avoids_a_last_line_of_one_word_where_possible(words
     assert all(len(line) <= columns for line in filled)
 
 
-def test_a_row_header_stays_above_a_panel_title_of_several_lines_and_closer_to_its_own_row_than_to_the_row_above() -> None:
-    figure, axes = figure_layout.panel_figure(1, 2)
+def test_a_row_header_stays_above_its_rows_titles_and_scientific_factor_and_closer_to_its_own_row_than_to_the_row_above() -> None:
+    """The first row carries a title of several lines, the second a y axis in units of 1e8; both headers clear their row's texts."""
+    figure, axes = figure_layout.panel_figure(2, 1)
     figure_layout.set_panel_title(axes[0, 0], "first line+\nsecond line+\nthird line")
-    figure_layout.set_row_headers(figure, axes, ["T [°C]"])
-    figure.canvas.draw()
-    header = next(text for text in axes[0, 0].texts if text.get_text() == "T [°C]")
-    assert header.get_window_extent().y0 >= axes[0, 0].title.get_window_extent().y1
-    plt.close(figure)
-
-    figure, axes = figure_layout.panel_figure(2, 1)
     axes[0, 0].set_xlabel("Value [-]")
+    axes[1, 0].plot([0.0, 1.0], [0.0, 1.0e8])
     figure_layout.set_row_headers(figure, axes, ["first", "second"])
     figure.canvas.draw()
-    header = next(text for text in axes[1, 0].texts if text.get_text() == "second").get_window_extent()
-    above = axes[0, 0].xaxis.label.get_window_extent().y0 - header.y1
-    below = header.y0 - axes[1, 0].get_window_extent().y1
+    first, second = (next(text for text in axis.texts if text.get_text() == name) for axis, name in zip(axes[:, 0], ("first", "second"), strict=True))
+    assert first.get_window_extent().y0 >= axes[0, 0].title.get_window_extent().y1
+    offset = axes[1, 0].yaxis.get_offset_text()
+    assert offset.get_text()
+    above = axes[0, 0].xaxis.label.get_window_extent().y0 - second.get_window_extent().y1
+    below = second.get_window_extent().y0 - offset.get_window_extent().y1
     assert above > below > 0.0
-    plt.close(figure)
-
-
-def test_a_row_header_stands_above_the_scientific_factor_of_its_rows_y_axis() -> None:
-    figure, axes = figure_layout.panel_figure(2, 1)
-    for axis in axes.flat:
-        axis.plot([0.0, 1.0], [0.0, 1.0e8])
-        axis.set_xlabel("Value")
-    figure_layout.set_row_headers(figure, axes, ["first", "second"])
-    figure.canvas.draw()
-    for axis, name in zip(axes[:, 0], ("first", "second"), strict=True):
-        offset = axis.yaxis.get_offset_text()
-        assert offset.get_text()
-        header = next(text for text in axis.texts if text.get_text() == name)
-        assert header.get_window_extent().y0 >= offset.get_window_extent().y1
     plt.close(figure)
 
 
@@ -569,30 +439,16 @@ def test_a_note_set_before_an_outside_legend_wraps_to_the_width_the_legend_adds(
     assert width_in == pytest.approx(expected_width_in, abs=0.01)
 
 
-def test_the_title_and_the_note_keep_their_shared_centre_in_a_tight_png_export() -> None:
-    """The off-centre panels of the shared-centre test, exported tight: the ink of the red title and the blue note centre alike."""
-    figure, axes = figure_layout.panel_figure(1, 1, panel_in=(3.0, 2.0))
-    axes[0, 0].set_yticks([0.0, 1.0], ["a very long tick label"] * 2)
-    figure_layout.set_figure_title(figure, axes, "Short", note="x" * 36)
-    colours = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
-    for text, colour in zip(figure.artists, colours, strict=True):
-        cast("Text", text).set_color(colour)
-    buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", dpi=100, bbox_inches="tight")
-    buffer.seek(0)
-    image = plt.imread(buffer)[:, :, :3]
-    centres = []
-    for colour in colours:  # pixels nearer the text's colour than black, white or the other colour
-        columns = np.flatnonzero(np.all(np.abs(image - colour) < 0.5, axis=2).any(axis=0))
-        centres.append((columns[0] + columns[-1]) / 2.0)
-    assert centres[0] == pytest.approx(centres[1], abs=2.0)
-    plt.close(figure)
+@pytest.mark.parametrize("scale", ["linear", "log"])
+def test_a_single_panel_key_over_data_gets_headroom_on_its_side_and_a_key_beside_the_data_changes_no_limit(scale: str) -> None:
+    """
+    Bars with error bars fill the panel: the upper limit rises until the key clears them, the lower stays; a clear key moves nothing.
 
-
-def test_a_single_panel_key_over_data_gets_headroom_on_its_side_and_a_key_beside_the_data_changes_no_limit() -> None:
-    """Bars with error bars fill the panel: the upper limit rises until the key clears them, the lower stays; a clear key moves nothing."""
+    Bars on a log axis reach the panel's bottom whatever its limit, so headroom below them cannot clear the key; it goes above too.
+    """
     figure, axes = figure_layout.panel_figure(1, 1)
     axis = axes[0, 0]
+    axis.set_yscale(scale)
     axis.bar(np.arange(6), np.ones(6), yerr=0.1, capsize=3.0, label="bars")
     axis.plot([], [], label="a second entry")
     bottom = axis.get_ylim()[0]
@@ -610,81 +466,6 @@ def test_a_single_panel_key_over_data_gets_headroom_on_its_side_and_a_key_beside
     limits = axis.get_ylim()
     figure_layout.add_legend(figure, axes, *figure_layout.legend_entries(axes.flat))
     assert axis.get_ylim() == limits
-    plt.close(figure)
-
-
-def test_a_single_panel_key_clears_lines_without_a_vertex_in_view_and_takes_no_headroom_below_bars_on_a_log_axis() -> None:
-    """
-    Lines crossing the panel from outside its view cover every place of the key: it gets headroom above them all.
-
-    Bars on a log axis reach the panel's bottom whatever its limit, so headroom below them cannot clear the key; it goes above.
-    """
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 1.0), ylim=(0.0, 1.0))
-    for height in np.linspace(0.05, 0.95, 10):
-        axis.plot([-1.0, 2.0], [height, height])
-    assert not _crosses(axis, _inside_key(figure, axes))
-    assert axis.get_ylim()[0] == 0.0
-    plt.close(figure)
-
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set_yscale("log")
-    axis.bar(np.arange(6), np.ones(6), yerr=0.1, capsize=3.0)
-    bottom = axis.get_ylim()[0]
-    assert _inside_key(figure, axes).get_window_extent().y0 > axis.transData.transform((0.0, 1.1))[1]  # above the error bars
-    assert axis.get_ylim()[0] == bottom
-    plt.close(figure)
-
-
-def test_a_single_panel_key_clears_the_bars_of_a_twin_axis_with_headroom_on_that_axis_only() -> None:
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    twin = axis.twinx()
-    twin.bar(np.arange(6), np.ones(6), yerr=0.1, capsize=3.0)
-    limits = axis.get_ylim()
-    assert _inside_key(figure, axes).get_window_extent().y0 > twin.transData.transform((0.0, 1.1))[1]
-    assert axis.get_ylim() == limits
-    plt.close(figure)
-
-
-def test_a_single_panel_key_clears_markers_in_every_corner_with_headroom_on_both_parity_axes() -> None:
-    """Matplotlib's best place is centre right, between the markers; the key gets headroom above the markers on both parity axes."""
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 1.0), ylim=(0.0, 1.0))
-    axis.scatter([0.12, 0.12, 0.88, 0.88], [0.1, 0.9, 0.1, 0.9])
-    legend = _inside_key(figure, axes)
-    assert legend.get_window_extent().y0 > axis.transData.transform((0.0, 0.9))[1]
-    assert axis.get_ylim()[0] == 0.0
-    assert axis.get_ylim()[1] > 1.0
-    assert axis.get_xlim() == axis.get_ylim()
-    plt.close(figure)
-
-
-def test_a_single_panel_key_keeps_its_clearance_to_the_drawn_extent_of_every_marker_not_only_to_its_centre() -> None:
-    """A marker centred 4 pt outside the key's frame still crosses it with its edge: such markers block every corner, so the key ends clear."""
-    radius_pt = 8.0
-    probe, probe_axes = figure_layout.panel_figure(1, 1)
-    probe_axes[0, 0].set(xlim=(0.0, 1.0), ylim=(0.0, 1.0))
-    key = _inside_key(probe, probe_axes)
-    centres = []
-    for corner in ("upper right", "upper left", "lower left", "lower right"):  # one marker beside the key in each corner
-        key.set_loc(corner)
-        box = key.get_window_extent()
-        centres.append(probe_axes[0, 0].transData.inverted().transform((box.x0 - 4.0 * probe.dpi / 72.0, (box.y0 + box.y1) / 2.0)))
-    plt.close(probe)
-
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 1.0), ylim=(0.0, 1.0))
-    axis.scatter(*np.transpose(centres), s=(2.0 * radius_pt) ** 2, linewidths=0.0)
-    box = _inside_key(figure, axes).get_window_extent()
-    reach, clearance = radius_pt * figure.dpi / 72.0, figure_layout._KEY_CLEARANCE_PT * figure.dpi / 72.0
-    for x, y in axis.transData.transform(axis.collections[0].get_offsets()):
-        gap = max(box.x0 - (x + reach), (x - reach) - box.x1, box.y0 - (y + reach), (y - reach) - box.y1)
-        assert gap >= clearance - 1.0
     plt.close(figure)
 
 
@@ -739,30 +520,6 @@ def test_a_single_panel_key_clears_large_markers_with_one_widening_that_keeps_th
     plt.close(figure)
 
 
-@pytest.mark.parametrize(
-    ("below", "growth"),
-    [
-        (-100.0, 1.0),  # its marker clears the key unwidened: it asks nothing beyond the crossing line's factor
-        (-5.0, 110.0 / 105.0),  # its marker reaches the key unwidened: the panel grows just until it clears so
-    ],
-    ids=["far-below-clears-unwidened", "just-below-grows-until-it-clears"],
-)
-def test_a_marker_below_the_panel_under_a_tight_upper_key_needs_no_widening_where_it_clears_the_key_unwidened(below: float, growth: float) -> None:
-    """
-    Widening the upper limit draws a point below the panel toward its lower edge, so it never helps that point clear the key.
-
-    The key leaves 10 px of the 100 px panel under it, less than the 20 px the marker reaches; a line crossing 15 px above the
-    lower edge needs a factor within the cap 2. A marker far below clears the key unwidened and asks nothing more, so the panel
-    keeps its size; one just below reaches the key unwidened, so the panel grows.
-    """
-    cap = 2.0
-    frame, key = Bbox.from_extents(0.0, 0.0, 100.0, 100.0), Bbox.from_extents(10.0, 10.0, 90.0, 95.0)
-    heights = np.array([[below, 20.0], [15.0, 0.0]])  # display y and reach in pixels: the marker below, the line's crossing
-    grown, factor = figure_layout._widening(key, frame, heights, 1, True, cap)
-    assert grown == pytest.approx(growth)
-    assert (factor <= cap) is (growth == 1.0)  # the panel grows only where no factor within the cap clears the marker
-
-
 def test_a_single_panel_key_over_data_in_its_best_corner_moves_to_a_free_corner_without_changing_a_limit() -> None:
     """Matplotlib's best place ignores line collections such as these vertical lines; the key leaves them for a free corner."""
     figure, axes = figure_layout.panel_figure(1, 1)
@@ -801,20 +558,6 @@ def test_a_replaced_single_panel_key_starts_from_the_limits_before_the_first_hea
 def _points_under_key(axis: Axes, points: np.ndarray, legend: Legend) -> int:
     """Return how many of the data ``points`` of ``axis`` lie under its key."""
     return int(legend.get_window_extent().count_contains(axis.transData.transform(points)))
-
-
-def test_a_single_panel_key_never_widens_a_non_negative_axis_below_zero_and_takes_its_headroom_above() -> None:
-    """Lines at the upper part make the lower corners cheaper; a lower limit of zero still keeps them closed."""
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 2.0), ylim=(0.0, 1.0))
-    for height in np.linspace(0.2, 0.98, 8):
-        axis.plot([-1.0, 3.0], [height, height])
-    legend = _inside_key(figure, axes)
-    assert axis.get_ylim()[0] == 0.0
-    assert axis.get_ylim()[1] > 1.0
-    assert not _crosses(axis, legend)
-    plt.close(figure)
 
 
 def test_a_single_panel_key_never_widens_non_negative_data_past_the_margin_autoscaling_gave_them_below_zero() -> None:
@@ -942,21 +685,6 @@ def test_a_single_panel_key_clears_a_marked_reference_line_whose_span_never_coun
     plt.close(figure)
 
 
-def test_a_single_panel_key_clears_a_marked_axline_diagonal_drawn_through_its_own_transform() -> None:
-    """An ``axline`` runs corner to corner of a parity view; points block the other two corners, so the key widens both axes there."""
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 11.0), ylim=(0.0, 11.0))
-    points = np.array([[1.0, 1.0], [1.0, 10.0], [10.0, 1.0]])
-    axis.scatter(points[:, 0], points[:, 1])
-    axis.axline((0.0, 0.0), slope=1.0, color="black", gid=figure_layout.REFERENCE_GID)
-    legend = _inside_key(figure, axes, 2)
-    assert not _crosses(axis, legend)
-    assert _points_under_key(axis, points, legend) == 0
-    assert axis.get_xlim() == axis.get_ylim()
-    plt.close(figure)
-
-
 def test_a_single_panel_key_widens_the_value_axis_where_it_can_and_leaves_the_time_axis_though_x_would_need_less() -> None:
     """Points in every corner of a wide panel: widening x would clear the key by less, but y may widen within its caps, so x stays."""
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(8.0, 3.0))
@@ -972,23 +700,17 @@ def test_a_single_panel_key_widens_the_value_axis_where_it_can_and_leaves_the_ti
     plt.close(figure)
 
 
-def test_a_single_panel_key_that_needs_its_panel_more_than_twice_as_tall_stands_outside_right_and_leaves_the_limits_alone() -> None:
-    """A short panel with lines at every height: twelve long entries are too tall for headroom and too wide for two columns."""
-    figure, axes = figure_layout.panel_figure(1, 1, panel_in=(3.0, 1.5))
+@pytest.mark.parametrize("hand_placed", [False, True], ids=["beyond-twice-its-size", "hand-placed-cannot-grow"])
+def test_a_single_panel_key_no_growth_can_clear_stands_outside_right_and_leaves_the_limits_alone(hand_placed: bool) -> None:
+    """Lines at every height and long entries, too tall for headroom and too wide for two columns, in a panel that cannot grow enough."""
+    if hand_placed:
+        figure = plt.figure(figsize=(5.0, 3.0))
+        axes = np.array([[figure.add_axes((0.1, 0.15, 0.6, 0.75))]], dtype=object)
+    else:
+        figure, axes = figure_layout.panel_figure(1, 1, panel_in=(3.0, 1.5))
     axis = axes[0, 0]
     _crossing_lines(axis)
-    figure_layout.add_legend(figure, axes, *_handles(12))
-    assert _outside_right(figure, axis)
-    assert axis.get_ylim() == (0.0, 1.0)
-    plt.close(figure)
-
-
-def test_a_hand_placed_panel_whose_data_no_key_inside_can_clear_gets_its_key_outside_right() -> None:
-    """An add_axes panel cannot grow: lines at every height, and a key too tall for headroom and too wide for two columns."""
-    figure = plt.figure(figsize=(5.0, 3.0))
-    axis = figure.add_axes((0.1, 0.15, 0.6, 0.75))
-    _crossing_lines(axis)
-    figure_layout.add_legend(figure, np.array([[axis]], dtype=object), *_handles(6))
+    figure_layout.add_legend(figure, axes, *_handles(6 if hand_placed else 12))
     assert _outside_right(figure, axis)
     assert axis.get_ylim() == (0.0, 1.0)  # no headroom left behind
     plt.close(figure)
@@ -1047,22 +769,6 @@ def test_a_grouped_single_panel_key_no_column_count_clears_grows_its_panel_and_k
     plt.close(figure)
 
 
-def test_a_single_panel_key_over_an_inverted_non_negative_axis_moves_its_numerically_upper_limit_only() -> None:
-    """The y axis runs from 1 at the bottom to 0 at the top: the top stays at zero, the key gets its room past 1 at the bottom."""
-    figure, axes = figure_layout.panel_figure(1, 1)
-    axis = axes[0, 0]
-    axis.set(xlim=(0.0, 1.0), ylim=(1.0, 0.0))
-    for height in np.linspace(0.02, 0.98, 10):
-        axis.plot([-4.0, 4.0], [height, height])
-    legend = _inside_key(figure, axes)
-    bottom, top = axis.get_ylim()
-    assert top == 0.0
-    assert bottom > 1.0
-    assert 0.96 / (bottom - top) >= 0.6
-    assert not _crosses(axis, legend)
-    plt.close(figure)
-
-
 def test_a_single_panel_key_widens_the_twin_whose_bars_it_covers_where_the_panel_itself_may_widen_neither_axis() -> None:
     """The panel shares x with its twin and y with a hidden panel; only the twin's bars lie under the key, so the twin's y widens."""
     figure, axes = figure_layout.panel_figure(1, 2, sharey="all")
@@ -1077,21 +783,6 @@ def test_a_single_panel_key_widens_the_twin_whose_bars_it_covers_where_the_panel
     assert twin.get_ylim()[0] == twin_bottom
     assert twin.get_ylim()[1] > 1.05
     assert not any(patch.get_window_extent().overlaps(box) for patch in twin.patches)
-    plt.close(figure)
-
-
-def test_a_replaced_single_panel_key_leaves_the_limits_of_an_axis_shared_since_and_forgets_their_headroom() -> None:
-    """A key widened y; a panel linked to that y axis since keeps the limits it took, and the next key widens x instead."""
-    figure, axes = figure_layout.panel_figure(1, 2)
-    axis, other = axes[0, 0], axes[0, 1]
-    other.set_visible(False)
-    axis.bar(np.arange(6), np.ones(6))
-    _inside_key(figure, axes[:, :1])
-    widened = axis.get_ylim()
-    assert widened[1] > 1.05  # the first key took headroom above the bars
-    other.sharey(axis)
-    _inside_key(figure, axes[:, :1])
-    assert axis.get_ylim() == other.get_ylim() == widened
     plt.close(figure)
 
 

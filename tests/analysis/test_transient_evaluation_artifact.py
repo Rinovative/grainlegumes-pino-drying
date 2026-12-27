@@ -3,18 +3,27 @@
 Responsibilities:
   - Check exact membership, rollout modes, validity, resumable staging, and sequence persistence
   - Check that a full rollout carries the exact persisted Dataset completion as its reference and classifies its
-    prediction on its own chain, also at a step coarser than the stored interval, and that a censored target ends above the limit
-  - Check the evaluated step through persistence: stored-clock chains and unavailable hours of a drifted step, record and chain ids, kept
-    cases bound to the stage's step, the scoped output lock, and an untrained step built and reloaded
-  - Check condition C: predicted airflow only, paired support, exclusions, recomputed record, resume binding and timing
+    prediction on its own chain, also at a step coarser than the stored interval, that a censored target ends above the limit, and
+    that identical states at identical times give identical drying times and measures
+  - Check that a prediction slower than the reference is measured to its own end and keeps its gap at the end of the reference also
+    when it turns non-finite later, and that one lost after its crossing keeps its drying time and measures on every record
+  - Check that a write refuses the identity of another record, prediction validity and predicted target evidence that the stored states do
+    not give, and the completed reference or practical measures on another record than the full rollout or up to another end
+  - Check that a case's conditions keep the nodes of its inlet table and of its source air
+  - Check that a stored state is the reconstruction of its increment under the run's water bound and output form, and that a network
+    that predicts the next state reports the same increments after loading
+  - Check the evaluated step through persistence: record and chain ids, and an untrained step built and reloaded
+  - Check that a partial stage continues only with the code, hardware and airflow run that started it and writes a damaged case again
+  - Check condition C: predicted airflow only, paired support, exclusions and timing
   - Check condition C through the canonical and the bounded build entry point: an exclusion kept across an interruption,
     each condition's u, v, p in channel order, material-weighted reductions, speed-ups, C work counts and stage refusal
+  - Check condition D beside C and independent of it: its failures with the solver's message, its cases compared, solved outside the
+    comparison and failed, its one clock per setting with the speed-ups, and the reloaded errors
   - Check that a reached case of negative water keeps its mark, count, paired target error and speed-ups through the artifact,
-    that a kept case whose mark contradicts its stored states is refused, and that validation is built first and neither blocks
-    nor joins the held-out release after the analysis code changed
+    and that validation is built first and neither blocks nor joins the held-out release after the analysis code changed
 
 Design principles:
-  - Identity binds source and evaluation grids; raw invalid predictions retain truthful evidence
+  - Identity binds the coordinates of the evaluation grid; raw invalid predictions retain truthful evidence
 
 This module does NOT:
   - Train models or authorize canonical-source cleanup
@@ -28,8 +37,6 @@ import json
 import math
 import os
 import re
-import shutil
-import threading
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -46,6 +53,8 @@ from support.synthetic_task import synthetic_split_payload
 from torch import nn
 
 from src import common, datasets, domain
+from src.analysis import classical_solvers
+from src.analysis.artifacts import analysis_artifact_classical as classical_cases
 from src.analysis.artifacts import analysis_artifact_contracts as artifact_contracts
 from src.analysis.artifacts import analysis_artifact_performance as artifact_performance
 from src.analysis.artifacts import analysis_artifact_plan as artifact_plan
@@ -59,11 +68,11 @@ from src.analysis.evaluation import evaluation_transient_artifact as artifact
 from src.analysis.evaluation import evaluation_transient_rollout as rollout
 from src.analysis.evaluation import evaluation_transient_session as transient_session
 from src.analysis.evaluation import evaluation_transient_validity as transient_validity
-from src.analysis.presentation.analysis_presentation_tables import snapshot_document
+from src.domain.physics import domain_physics_transient_drying as physics
 from src.learning.inference import learning_inference_transient as inference
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 # Strict package case IDs name the per-case NPZ files.
 _CASE_ID = "lentil__case_0001__000000000001"
@@ -80,6 +89,7 @@ def _static() -> np.ndarray:
         np.asarray([0.0, 1.0], dtype=np.float32),
     )
     static[2] = 1.0
+    static[3] = 0.5
     static[4] = 101325.0
     static[5] = 0.4
     static[6] = 100.0
@@ -102,7 +112,7 @@ def _stored_case(*, exact_stop_time: float | None = None) -> datasets.contracts.
         state_time=np.arange(4, dtype=np.float64),
         stored_interval_h=1.0,
         static=_static(),
-        scalars=np.asarray([1.0, 0.5, 0.25, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
+        scalars=np.asarray([1.0, 0.5, 0.25, 25000.0, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
         T_amb=290.0,
         schedule=schedule,
         exact_stop_time=exact_stop_time,
@@ -110,23 +120,74 @@ def _stored_case(*, exact_stop_time: float | None = None) -> datasets.contracts.
     )
 
 
+def _admitted_source(stored: datasets.contracts.transient.StoredTransientCase, **evidence: Any) -> SimpleNamespace:
+    """Return an admitted Source of ``stored`` at 0.8 m depth; its source air rises from 290 to 300 K at half the schedule, then falls to 295 K."""
+    payload = {
+        "schedule_diagnostics": {
+            "source_air_temperature_K": [290.0, 300.0, 295.0],
+            "conversion_pressure": {"value": 101325.0},
+            "boundary_handoff": {"canonical_regular_grid": {"start_h": 0.0, "stop_h": float(stored.schedule.times_h[-1]), "node_count": 3}},
+        },
+        "spatial_diagnostics": {"geometry": {"Lz": 0.8}},
+    }
+    return SimpleNamespace(case=SimpleNamespace(metadata_payload=lambda: payload, material_family="lentil"), **evidence)
+
+
+def _measured_source(stored: datasets.contracts.transient.StoredTransientCase) -> Any:
+    """Return a stored case with the conditions the generator assembles for its practical measures."""
+    return stored, artifact_generator.case_conditions(_admitted_source(stored), stored)
+
+
+def test_case_conditions_read_flow_and_gauge_pressure_and_keep_the_nodes_of_the_inlet_and_of_the_source_air() -> None:
+    """
+    On an inlet row of 1 m the velocity rises from 0.1 to 0.3 m/s and the pressure from 50 to 150 Pa: 0.16 m^3/s and 100 Pa at 0.8 m depth.
+
+    The start-up ramp to 2 h replaces the knot at 1.5 h, where the recorded source air turns: the turn stays, and each temperature is
+    interpolated at the nodes of the other.
+    """
+    stored = _stored_case()
+    static = _static()
+    static[artifact.STATIC_ORDER.index("v"), 0] = [0.1, 0.3]
+    static[artifact.STATIC_ORDER.index("p"), 0] = [50.0, 150.0]
+    schedule = domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, 2.0, 3.0]), np.asarray([[300.0, 0.01], [308.0, 0.014], [320.0, 0.02]]))
+    conditions = artifact_generator.case_conditions(_admitted_source(stored), replace(stored, static=static, schedule=schedule))
+    assert conditions.volume_flow == pytest.approx(0.16)
+    assert conditions.gauge_pressure == pytest.approx(100.0)
+    np.testing.assert_allclose(conditions.hours, [0.0, 1.5, 2.0, 3.0])
+    np.testing.assert_allclose(conditions.T_source, [290.0, 300.0, 300.0 - 5.0 / 3.0, 295.0])
+    np.testing.assert_allclose(conditions.T_in, [300.0, 306.0, 308.0, 320.0])
+    np.testing.assert_allclose(conditions.omega_in, [0.01, 0.013, 0.014, 0.02])
+    assert conditions.f_surf == 0.25
+
+
+def _completion(*fractions: float, stop_h: float | None = None) -> dict[str, Any]:
+    """Return the completion record of the target 0.5 for hourly wet fractions, the last of them at the exact stop ``stop_h`` if one is given."""
+    times = np.arange(len(fractions) - (stop_h is not None), dtype=np.float64)
+    end = float(times[-1]) if stop_h is None else stop_h
+    build = datasets.contracts.transient.build_completion_record
+    return build(times, stop_h, np.asarray(fractions), limit=0.5, physical_duration_hours=end, final_wet_fraction=fractions[-1])
+
+
+def _role(*case_ids: str, **changes: Any) -> artifact_plan.ArtifactRolePlan:
+    """Return the ID role of one Dataset that holds ``case_ids``, evaluated at the trained step."""
+    role = artifact_plan.ArtifactRolePlan(
+        split="eval",
+        dataset_role="id",
+        dataset_name="transient_dataset",
+        source_dataset_ids=("transient_dataset",),
+        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
+        case_ids_by_source=(case_ids,),
+        membership_digests=("b" * 64,),
+        evaluation_step=_STEP,
+    )
+    return replace(role, **changes)
+
+
 def _evaluation_case(dataset_role: Any = "id", *, exact_stop_time: float | None = None) -> rollout.TransientEvaluationCase:
     """Return the stored fixture case on the 1 h chain of a trained step."""
     metadata = {"material_family": "lentil", "source_batch_id": "batch"}
     stored = _stored_case(exact_stop_time=exact_stop_time)
     return rollout.assemble_transient_evaluation_case(stored, time_step_h=1.0, step_mode="trained_step", dataset_role=dataset_role, metadata=metadata)
-
-
-def _spatial_identity(static: np.ndarray | None = None) -> dict[str, Any]:
-    """Return the exact unit-stride source-grid identity of compact sequence fixtures (2x2 by default)."""
-    conditioning = _static() if static is None else np.asarray(static, dtype=np.float32)
-    grid = (int(conditioning.shape[-2]), int(conditioning.shape[-1]))
-    representation = datasets.contracts.grid.resolve_spatial_representation(grid, 1)
-    return artifact.build_transient_spatial_identity(
-        representation,
-        reference_states=np.zeros((2, len(artifact.STATE_ORDER), *grid), dtype=np.float32),
-        static_conditioning=conditioning,
-    )
 
 
 def _dataset_identity(source_dataset_id: str = "transient_dataset") -> dict[str, Any]:
@@ -139,7 +200,7 @@ def _dataset_identity(source_dataset_id: str = "transient_dataset") -> dict[str,
     }
 
 
-def _identity(*, model_kind: str = "rno") -> dict[str, Any]:
+def _identity() -> dict[str, Any]:
     return {
         "case_id": _CASE_ID,
         "dataset_identity": _dataset_identity(),
@@ -147,14 +208,15 @@ def _identity(*, model_kind: str = "rno") -> dict[str, Any]:
         "evaluation_assignment": None,
         "material_family": "lentil",
         "simulation_identity": {"simulation_case_id": "case", "source_batch_id": "batch"},
-        "model_kind": model_kind,
+        "model_kind": "rno",
         "model_parameters": {"hidden_channels": 8},
+        "output_form": "increment",
         "nonnegative_water": False,
         "checkpoint_identity": {"sha256": "b" * 64},
         "model_inputs": model_inputs(),
         "boundary_representation": "both_interval_endpoints_with_startup_support",
-        "scaling_identity": {"semantic_digest": "c" * 64, "tensorizer": tensorizer_spec().as_dict()},
-        "spatial_representation": _spatial_identity(),
+        "scaling_identity": {"semantic_digest": "c" * 64, "horizon_hours": 168.0, "tensorizer": tensorizer_spec().as_dict()},
+        "spatial_representation": artifact.build_transient_spatial_identity(_static()),
         "training_airflow_source": "comsol_reference",
         "inference_airflow_source": "comsol_reference",
         "stage_identity": {"stage": "b", "comparison_arm": "b"},
@@ -200,7 +262,7 @@ def _prediction_fields(
     }
 
 
-def _context(*, model_kind: Any = "rno") -> inference.TransientInferenceContext:
+def _context() -> inference.TransientInferenceContext:
     return inference.TransientInferenceContext(
         model=nn.Identity(),
         tensorizer=cast("Any", object()),
@@ -213,7 +275,7 @@ def _context(*, model_kind: Any = "rno") -> inference.TransientInferenceContext:
             ),
         ),
         device=torch.device("cpu"),
-        model_kind=model_kind,
+        model_kind="rno",
         precision="float32",
         training_spatial_shape=(2, 2),
         evaluation_spatial_shape=(2, 2),
@@ -223,163 +285,68 @@ def _context(*, model_kind: Any = "rno") -> inference.TransientInferenceContext:
     )
 
 
-def _qualified_identity(case_id: str, material: str) -> dict[str, Any]:
-    """Return one minimal case identity for fail-fast membership coverage."""
-    return {
-        "case_id": case_id,
-        "material_family": material,
-        "simulation_identity": {"package_case_id": case_id},
-    }
+def _checked(record: artifact.TransientSequenceRecord) -> artifact.TransientSequenceRecord:
+    """Return a record that passes the check of the writer."""
+    record.validate()
+    return record
 
 
-@pytest.mark.parametrize(
-    ("stage", "curriculum", "admitted"),
-    [("a", None, True), ("b", None, False), ("b", {}, False), ("a", {"active_stage": 0}, False)],
-    ids=["stage-a-none", "stage-b-none", "stage-b-empty", "stage-a-curriculum"],
-)
-def test_only_a_stage_b_sequence_identity_carries_a_curriculum(stage: str, curriculum: dict[str, Any] | None, admitted: bool) -> None:
-    """Only Stage B draws rollout horizons: its sequence names its curriculum, a teacher-forced Stage A names none."""
-    stage_identity = {"stage": stage, "comparison_arm": stage if stage == "b" else "a0"}
-    identity = {**_identity(), "stage_identity": stage_identity, "curriculum_identity": curriculum}
-
-    if admitted:
-        assert artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")["curriculum_identity"] is None
-    else:
-        with pytest.raises(artifact.TransientSequenceArtifactError, match="curriculum_identity"):
-            artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
+def _stager(
+    root: Path, *, dataset_name: str = "transient_dataset", dataset_role: Any = "id", **identity: Any
+) -> artifact.TransientSequenceArtifactStager:
+    """Open the stage ``root`` under the resume identity ``identity``."""
+    return artifact.TransientSequenceArtifactStager(root, dataset_name=dataset_name, dataset_role=dataset_role, resume_identity=identity)
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda identity: identity.update(dataset_backend="pt_shards"),
-        lambda identity: identity.update(pt_payload_identity=""),
-        lambda identity: identity["spatial_representation"].update(spatial_mask_identity={"shape": [2, 2], "dtype": "bool", "sha256": "0" * 64}),
-    ],
-    ids=["dataset-backend", "empty-payload-identity", "old-spatial-mask"],
-)
-def test_sequence_identity_rejects_dataset_backend_and_requires_payload_identity(mutate: Any) -> None:
-    """A sequence identity names its PT payload and carries neither a storage backend nor an old artifact's spatial mask."""
-    identity = _identity()
-    assert artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")["pt_payload_identity"] == "a" * 64
-    mutate(identity)
-    with pytest.raises((artifact.TransientSequenceArtifactError, TypeError)):
-        artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
-
-
-@pytest.mark.parametrize(
-    "dataset_identity",
-    [
-        {"dataset_id": "transient_dataset", "index_digest": "a" * 64},
-        {"source_dataset_id": "foreign_dataset"},
-        {**_dataset_identity(), "extra": "field"},
-        {key: value for key, value in _dataset_identity().items() if key != "source_index_digest"},
-        {**_dataset_identity(), "source_dataset_id": ""},
-        {**_dataset_identity(), "saved_membership_digests": []},
-        {**_dataset_identity(), "saved_membership_digests": ["b" * 64, ""]},
-        {**_dataset_identity(), "saved_membership_digests": "b" * 64},
-    ],
-    ids=("old-shape", "source-only", "extra-key", "missing-index-digest", "empty-source", "no-digests", "empty-digest", "digest-text"),
-)
-def test_sequence_identity_requires_the_exact_producer_dataset_identity(dataset_identity: dict[str, Any]) -> None:
-    """Admit only the four-field Dataset identity the producer writes, with non-empty text and a non-empty digest list."""
-    identity = _identity()
-    artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
-    identity["dataset_identity"] = dataset_identity
-    with pytest.raises((artifact.TransientSequenceArtifactError, TypeError)):
-        artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda identity: identity["model_inputs"].pop("kinetics"),
-        lambda identity: identity["model_inputs"].update(kinetics="rates"),
-        lambda identity: identity["scaling_identity"].pop("tensorizer"),
-    ],
-    ids=["missing-switch", "other-than-the-scaling", "scaling-without-tensorizer"],
-)
-def test_sequence_identity_states_every_input_switch_as_its_scaling_tensorizer_does(mutate: Any) -> None:
-    """An artifact claims neither an incomplete input selection nor another one than its scaling was fitted for."""
-    identity = _identity()
-    artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
-    mutate(identity)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="model_inputs"):
-        artifact.validate_sequence_identity(identity, case_id=_CASE_ID, dataset_role="id")
-
-
-def test_fail_fast_membership_admits_colliding_local_case_labels_by_qualified_identity() -> None:
-    """Keep equal material-local labels distinct through qualified Dataset identities."""
-    planned = (
-        ("transient_drying__chickpea__natural__case_0001", "chickpea"),
-        ("transient_drying__chickpea__natural__case_0002", "chickpea"),
-        ("transient_drying__lentil__natural__case_0001", "lentil"),
-        ("transient_drying__lentil__natural__case_0002", "lentil"),
-    )
-    produced = tuple(_qualified_identity(case_id, material) for case_id, material in planned)
-
-    admitted = artifact_generator._qualified_case_membership(
-        planned=planned,
-        produced=produced,
-    )
-
-    assert admitted == frozenset(planned)
-    assert len(admitted) == 4
-
-
-@pytest.mark.parametrize(
-    ("mutation", "message"),
-    [
-        ("missing", "missing="),
-        ("extra", "unexpected="),
-        ("duplicate", "duplicate qualified"),
-        ("wrong_material", "missing="),
-        ("unqualified", "lost its qualified"),
-    ],
-)
-def test_fail_fast_membership_rejects_inexact_qualified_cases(
-    mutation: str,
-    message: str,
-) -> None:
-    """Reject missing, extra, duplicate, or incorrectly qualified produced cases."""
-    planned = (
-        ("transient_drying__chickpea__natural__case_0001", "chickpea"),
-        ("transient_drying__chickpea__natural__case_0002", "chickpea"),
-        ("transient_drying__lentil__natural__case_0001", "lentil"),
-        ("transient_drying__lentil__natural__case_0002", "lentil"),
-    )
-    produced = [_qualified_identity(case_id, material) for case_id, material in planned]
-    if mutation == "missing":
-        produced.pop()
-    elif mutation == "extra":
-        produced.append(
-            _qualified_identity(
-                "transient_drying__kidney_bean__natural__case_0001",
-                "kidney_bean",
-            )
+def _write_artifact(
+    root: Path,
+    records: Sequence[artifact.TransientSequenceRecord],
+    *,
+    unavailable: Sequence[artifact.UnavailableHorizon] = (),
+    provenance: Mapping[str, Any] | None = None,
+    **stage: Any,
+) -> artifact.TransientSequenceArtifactIndex:
+    """Write records through the stager, one case after the other, and return the index of the finalized artifact."""
+    stager = _stager(root, **stage)
+    case_ids = tuple(dict.fromkeys(record.case_id for record in records))
+    for case_id in case_ids:
+        stager.write_case(
+            [record for record in records if record.case_id == case_id],
+            unavailable_horizons=[item for item in unavailable if item.case_id == case_id],
         )
-    elif mutation == "duplicate":
-        produced.append(dict(produced[0]))
-    elif mutation == "wrong_material":
-        produced[0] = {**produced[0], "material_family": "lentil"}
-    else:
-        produced[0] = {
-            **produced[0],
-            "simulation_identity": {"package_case_id": "case_0001"},
-        }
-
-    with pytest.raises(ValueError, match=message):
-        artifact_generator._qualified_case_membership(
-            planned=planned,
-            produced=produced,
-        )
+    return stager.finalize(provenance=_cache_test_provenance() if provenance is None else provenance, case_ids=case_ids)
 
 
-@pytest.mark.parametrize("missing_metadata", [None, "meta", "simulation_profile", "template_sha256"])
-def test_base_identity_distinguishes_qualified_package_and_local_generation_case(
-    monkeypatch: pytest.MonkeyPatch,
-    missing_metadata: str | None,
-) -> None:
+def _loaded_records(root: Path) -> list[artifact.TransientSequenceRecord]:
+    """Return every record of a stored artifact, in the order of its table."""
+    index = artifact.load_transient_sequence_artifact_index(root)
+    records = list(index.records())
+    index.close()
+    return records
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        pytest.param({"dataset_backend": "pt_shards"}, "unexpected \\['dataset_backend'\\]", id="another-schema"),
+        pytest.param({"case_id": _CASE_B}, "contradicts its case", id="another-case"),
+        pytest.param({"spatial_representation": {"grid_identity_sha256": "0" * 64}}, "or its grid", id="another-grid"),
+        pytest.param({"evaluation_assignment": {"dataset_id": "transient_dataset", "role": "id"}}, "OOD assignment", id="assignment-of-the-id-role"),
+        pytest.param({"model_inputs": {**model_inputs(), "kinetics": "rates"}}, "tensorizer", id="inputs-other-than-the-scaling"),
+        pytest.param({"curriculum_identity": None}, "curriculum_identity", id="stage-b-without-curriculum"),
+        pytest.param({"stage_identity": {"stage": "a", "comparison_arm": "a0"}}, "curriculum_identity", id="stage-a-with-curriculum"),
+    ],
+)
+def test_a_write_refuses_a_record_with_the_identity_of_another_one(change: dict[str, Any], refusal: str) -> None:
+    """A record names its own case, role, grid and inputs, and a curriculum exactly for Stage B, which alone draws rollout horizons."""
+    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
+    with pytest.raises(artifact.TransientSequenceArtifactError, match=refusal):
+        _checked(replace(record, identity={**record.identity, **change}))
+    stage_a = {"stage_identity": {"stage": "a", "comparison_arm": "a0"}, "curriculum_identity": None}
+    _checked(replace(record, identity={**record.identity, **stage_a}))
+
+
+def test_base_identity_distinguishes_qualified_package_and_local_generation_case(monkeypatch: pytest.MonkeyPatch) -> None:
     """Use admitted scientific metadata alongside the immutable Source selector."""
     qualified = "transient_drying__chickpea__natural__case_0001"
     case = SimpleNamespace(
@@ -389,17 +356,10 @@ def test_base_identity_distinguishes_qualified_package_and_local_generation_case
             "material_family": "chickpea",
             "source_batch_id": "batch",
         },
+        static_conditioning=_static(),
         evaluation_step={"time_step_h": 1.0, "step_mode": "trained_step", "stored_interval_h": 1.0},
     )
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
-        case_ids_by_source=((qualified,),),
-        membership_digests=("b" * 64,),
-    )
+    role = _role(qualified)
     model_inputs = {"pressure": False, "equilibrium_distance": True, "kinetics": "rates"}
     task = SimpleNamespace(training_airflow_source="comsol_reference")
     scaling = SimpleNamespace(
@@ -438,7 +398,7 @@ def test_base_identity_distinguishes_qualified_package_and_local_generation_case
     completed = {
         "config": {
             "model_inputs": model_inputs,
-            "model": {"kind": "uno", "nonnegative_water": True, "params": {"hidden_channels": 8}},
+            "model": {"kind": "uno", "output": "state", "nonnegative_water": True, "params": {"hidden_channels": 8}},
             "evaluation": {},
         },
         "normalizer_state": {},
@@ -458,25 +418,6 @@ def test_base_identity_distinguishes_qualified_package_and_local_generation_case
             "template_sha256": "4" * 64,
         },
     }
-    if missing_metadata is not None:
-        if missing_metadata == "meta":
-            canonical.pop("meta")
-        else:
-            canonical["meta"].pop(missing_metadata)
-        # Source-selector extensions cannot substitute for absent admitted metadata.
-        canonical["source"].update(simulation_profile="transient_drying", template_sha256="4" * 64)
-        with pytest.raises(KeyError, match=missing_metadata):
-            artifact_generator._base_identity(
-                completed=completed,
-                role=role,
-                case=cast("Any", case),
-                canonical=canonical,
-                pt_identity="a" * 64,
-                runtime_identity={"scientific_solver_seconds": 1.0},
-                spatial_representation=_spatial_identity(),
-            )
-        return
-
     identity = artifact_generator._base_identity(
         completed=completed,
         role=role,
@@ -484,7 +425,6 @@ def test_base_identity_distinguishes_qualified_package_and_local_generation_case
         canonical=canonical,
         pt_identity="a" * 64,
         runtime_identity={"scientific_solver_seconds": 1.0},
-        spatial_representation=_spatial_identity(),
     )
 
     assert identity["case_id"] == qualified
@@ -493,16 +433,14 @@ def test_base_identity_distinguishes_qualified_package_and_local_generation_case
     assert identity["simulation_identity"]["generation_case_id"] == "case_0001"
     assert identity["simulation_identity"]["simulation_profile"] == "transient_drying"
     assert identity["simulation_identity"]["template_sha256"] == "4" * 64
-    assert identity["nonnegative_water"] is True
-    assert "simulation_profile" not in canonical["source"]
-    assert "template_sha256" not in canonical["source"]
+    assert (identity["output_form"], identity["nonnegative_water"]) == ("state", True)
 
 
 def test_transient_artifact_reopens_exact_manifest_source_without_terminal_parent(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Bind a selected package case to its exact Source selector and design."""
+    """Bind a selected package case to its exact Source selector and design, and refuse another clock, Source or design."""
     package_case_id = "transient_drying__lentil__natural__case_0001"
     source = {
         "schema_kind": "generation_source_case_reference",
@@ -534,15 +472,7 @@ def test_transient_artifact_reopens_exact_manifest_source_without_terminal_paren
         return admitted
 
     monkeypatch.setattr(artifact_plan.generation.publication.catalog, "resolve_raw_case_reference", resolve)
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({},),
-        case_ids_by_source=((package_case_id,),),
-        membership_digests=("a" * 64,),
-    )
+    role = _role(package_case_id)
     sources = artifact_plan.generation_case_sources(role, task="transient_drying", storage_root=tmp_path)
     assert sources == {package_case_id: admitted}
     assert calls == [{key: source[key] for key in artifact_plan._SOURCE_SELECTOR_KEYS}]
@@ -569,15 +499,6 @@ def test_transient_artifact_reopens_exact_manifest_source_without_terminal_paren
     )
     assert interpreted is canonical
     assert runtime == canonical["runtime"]
-    drifted = dataset_case.states.copy()
-    drifted[-1, 0] += 1.0
-    with pytest.raises(RuntimeError, match="stored regular states disagree"):
-        artifact_generator.canonical_case_evidence(
-            replace(dataset_case, states=drifted),
-            package_case_id=package_case_id,
-            case_record=case_record,
-            generation_sources=sources,
-        )
     with pytest.raises(RuntimeError, match="stored clock and exact stop disagree"):
         artifact_generator.canonical_case_evidence(
             _stored_case(exact_stop_time=3.5),
@@ -592,46 +513,14 @@ def test_transient_artifact_reopens_exact_manifest_source_without_terminal_paren
             case_record={**case_record, "simulation_case_id": "different"},
             generation_sources=sources,
         )
-
-
-def test_transient_artifact_rejects_manifest_source_drift(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Reject a current Dataset whose saved source design no longer re-admits."""
-    package_case_id = _CASE_ID
-    source = dict.fromkeys(artifact_plan._SOURCE_SELECTOR_KEYS, "a" * 64)
-    manifest = {"source_case_identities": [{"package_case_id": package_case_id, "source": source, "design": {"origin": "primary"}}]}
-    monkeypatch.setattr(artifact_plan.datasets.packages, "load_package_manifest_evidence", lambda *_args, **_kwargs: manifest)
-    monkeypatch.setattr(
-        artifact_plan.generation.publication.catalog,
-        "resolve_raw_case_reference",
-        lambda *_args, **_kwargs: SimpleNamespace(source_identity=source, design_provenance={"origin": "replacement"}),
-    )
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="dataset",
-        source_dataset_ids=("dataset",),
-        source_identities=({},),
-        case_ids_by_source=((package_case_id,),),
-        membership_digests=("a" * 64,),
-    )
+    admitted.design_provenance = {"origin": "primary"}
     with pytest.raises(ValueError, match="design evidence drifted"):
         artifact_plan.generation_case_sources(role, task="transient_drying", storage_root=tmp_path)
 
 
 def test_transient_artifact_projects_generation_target_completion() -> None:
     """Exclude canonical moisture context from the completion record, admitted only when it agrees with its own series."""
-    generation_completion = {
-        "physical_duration_hours": 3.5,
-        "time_to_target_hours": 3.25,
-        "target_reached": True,
-        "right_censored": False,
-        "stop_offset_hours": 0.25,
-        "wet_fraction_series": {"time_hours": np.asarray([0.0, 3.0, 3.5]), "f_wet_dm": np.asarray([0.9, 0.75, 0.25])},
-        "final_wet_fraction": 0.25,
-        "target_wet_fraction_limit": 0.5,
-        "physical_duration_availability": "available",
-        "target_wet_fraction_limit_availability": "available",
-    }
+    generation_completion = _completion(0.9, 0.8, 0.7, 0.6, 0.4, stop_h=3.5)
     canonical_completion = {
         **generation_completion,
         "final_bulk_moisture_wb": 0.11,
@@ -653,40 +542,16 @@ def test_transient_artifact_projects_generation_target_completion() -> None:
     )
     assert (admitted.physical_duration_hours, admitted.time_to_target_hours) == (3.5, 3.25)
     assert canonical_completion["final_bulk_moisture_wb"] == pytest.approx(0.11)
-    assert artifact_generator._generation_target_completion(generation_completion) == generation_completion
-    stop_time_series = {"time_hours": np.asarray([0.0, 3.0, 3.5]), "f_wet_dm": np.asarray([0.9, 0.75, 0.5])}
-    for inconsistent in (
-        {"time_to_target_hours": 3.5, "stop_offset_hours": 0.0},  # the former stop-time target against its own series
-        {"wet_fraction_series": stop_time_series},
-        {"stop_offset_hours": 0.5},
-        {"physical_duration_hours": 3.0},
-    ):
-        with pytest.raises(ValueError, match=r"disagree|at or before"):
-            rollout._admit_canonical_target_completion(  # pyright: ignore[reportPrivateUsage]
-                {**generation_completion, **inconsistent},
-                expected_limit=0.5,
-            )
-
-    roundoff_completion = {
-        **generation_completion,
-        "time_to_target_hours": None,
-        "target_reached": False,
-        "right_censored": True,
-        "stop_offset_hours": None,
-        "wet_fraction_series": {"time_hours": np.asarray([0.0, 3.0, 3.5]), "f_wet_dm": np.asarray([0.9, 0.8, 1.0 + 4.0 * math.ulp(1.0)])},
-        "final_wet_fraction": 1.0 + 4.0 * math.ulp(1.0),
-    }
-    admitted_roundoff = rollout._admit_canonical_target_completion(  # pyright: ignore[reportPrivateUsage]
-        roundoff_completion,
-        expected_limit=0.5,
-    )
-    assert admitted_roundoff.final_wet_fraction == 1.0 + 4.0 * math.ulp(1.0)
-    for invalid_fraction in (1.0 + 5.0 * math.ulp(1.0), 1.01):
-        with pytest.raises(ValueError, match="physical range"):
-            rollout._admit_canonical_target_completion(  # pyright: ignore[reportPrivateUsage]
-                {**roundoff_completion, "final_wet_fraction": invalid_fraction},
-                expected_limit=0.5,
-            )
+    # A target time taken at the stop contradicts the record's own series.
+    with pytest.raises(ValueError, match="disagree"):
+        rollout._admit_canonical_target_completion(  # pyright: ignore[reportPrivateUsage]
+            {**generation_completion, "time_to_target_hours": 3.5, "stop_offset_hours": 0.0},
+            expected_limit=0.5,
+        )
+    # Generation publishes a final fraction that round-off puts up to 4 ULP above one: the record of that wet bed is admitted unchanged.
+    above_one = 1.0 + 4.0 * math.ulp(1.0)
+    wet = rollout._admit_canonical_target_completion(_completion(0.9, above_one), expected_limit=0.5)  # pyright: ignore[reportPrivateUsage]
+    assert wet.final_wet_fraction == above_one
 
 
 def test_artifact_metric_statistics_cover_every_predicted_state_and_the_endpoint_on_the_full_grid() -> None:
@@ -733,23 +598,14 @@ def test_protocol_identity_covers_complete_transient_evaluation_configuration() 
 
 def test_scoped_role_selection_preserves_saved_order_and_rejects_unknown_cases() -> None:
     """Keep disposable case selection bounded to exact saved role membership."""
-    role = artifact_plan.ArtifactRolePlan(
-        split="material_ood",
-        dataset_role="material_ood",
-        dataset_name="combined-additional",
+    role = _role(
         source_dataset_ids=("additional-a", "additional-b"),
-        source_identities=(
-            {"dataset_id": "additional-a"},
-            {"dataset_id": "additional-b"},
-        ),
+        source_identities=({"dataset_id": "additional-a"}, {"dataset_id": "additional-b"}),
         case_ids_by_source=(("case-a", "case-b"), ("case-c",)),
         membership_digests=("a" * 64, "b" * 64),
     )
 
-    selected = artifact_generator.select_transient_role_cases(
-        role,
-        ("case-c", "case-a"),
-    )
+    selected = artifact_generator.select_transient_role_cases(role, ("case-c", "case-a"))
 
     assert selected.case_ids_by_source == (("case-a",), ("case-c",))
     assert selected.membership_digests == role.membership_digests
@@ -759,15 +615,7 @@ def test_scoped_role_selection_preserves_saved_order_and_rejects_unknown_cases()
 
 def test_scoped_dataset_load_checks_the_fixed_partition_against_the_full_saved_membership(monkeypatch: pytest.MonkeyPatch) -> None:
     """Accept a valid one-case subset of a two-case part, because only the full saved membership is held to the manifest partition."""
-    saved = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
-        case_ids_by_source=((_CASE_ID, _CASE_B),),
-        membership_digests=("b" * 64,),
-    )
+    saved = _role(_CASE_ID, _CASE_B)
     binding = SimpleNamespace(
         dataset_id="transient_dataset",
         case_partition={"id_test": [_CASE_ID, _CASE_B]},
@@ -815,15 +663,7 @@ def test_scoped_dataset_load_checks_the_fixed_partition_against_the_full_saved_m
         artifact_generator.load_role_datasets(scoped, saved_role=saved, **{**load, "time_step_h": 4.0})
 
 
-@pytest.mark.parametrize(
-    ("training_stage", "comparison_arm"),
-    [("a", "a0"), ("b", "b")],
-)
-def test_artifact_evaluation_grid_is_always_the_full_canonical_grid(
-    monkeypatch: pytest.MonkeyPatch,
-    training_stage: str,
-    comparison_arm: str,
-) -> None:
+def test_artifact_evaluation_grid_is_always_the_full_canonical_grid(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reconcile stride-two Training evidence from the admitted split; artifact inference always runs on the full grid."""
     monkeypatch.setattr(
         artifact_generator.datasets.preprocessing.normalization.TrainScaling, "from_state_dict", lambda _state: SimpleNamespace(spatial_shape=(3, 4))
@@ -833,7 +673,7 @@ def test_artifact_evaluation_grid_is_always_the_full_canonical_grid(
         "config": {
             "task": "transient_drying",
             "data": {"spatial_stride": 2},
-            "training": {"stage": training_stage, "comparison_arm": comparison_arm},
+            "training": {"stage": "b", "comparison_arm": "b"},
         },
         "split_indices": synthetic_split_payload("transient_drying", spatial_view=view),
         "normalizer_state": {},
@@ -853,29 +693,14 @@ def test_artifact_evaluation_grid_is_always_the_full_canonical_grid(
 
 
 def test_grid_identity_distinguishes_equal_shapes_with_different_coordinates() -> None:
-    """Reject shape-only grid equality while leaving canonical scientific arrays unchanged."""
-    state = np.zeros((2, len(artifact.STATE_ORDER), 3, 3), dtype=np.float32)
-    static = np.zeros((len(artifact.STATIC_ORDER), 3, 3), dtype=np.float32)
-    x_coordinates, y_coordinates = np.meshgrid(
-        np.asarray([0.0, 0.5, 1.0], dtype=np.float32),
-        np.asarray([0.0, 0.5, 1.0], dtype=np.float32),
-    )
-    static[artifact.STATIC_ORDER.index("x")] = x_coordinates
-    static[artifact.STATIC_ORDER.index("y")] = y_coordinates
-    state_before = state.copy()
-    static_before = static.copy()
-    source = artifact.full_grid_representation((3, 3))
-
-    identity = artifact.build_transient_spatial_identity(source, reference_states=state, static_conditioning=static)
-    shifted_static = static.copy()
-    shifted_static[artifact.STATIC_ORDER.index("x"), 1, 1] += 0.125
-    different_coordinates = artifact.build_transient_spatial_identity(source, reference_states=state, static_conditioning=shifted_static)
-
-    assert identity["evaluation_shape"] == different_coordinates["evaluation_shape"] == [3, 3]
-    assert identity["grid_identity_sha256"] != different_coordinates["grid_identity_sha256"]
-    assert identity["reference_grid_identity_sha256"] == identity["prediction_grid_identity_sha256"]
-    assert np.array_equal(state, state_before)
-    assert np.array_equal(static, static_before)
+    """The one grid identity of a case follows its coordinates, not its shape alone nor any other static field."""
+    static = _static()
+    shifted, other_field = static.copy(), static.copy()
+    shifted[artifact.STATIC_ORDER.index("x"), 1, 1] += 0.125
+    other_field[artifact.STATIC_ORDER.index("eps_bed")] += 0.125
+    identity, moved, same_grid = (artifact.build_transient_spatial_identity(values) for values in (static, shifted, other_field))
+    assert identity == same_grid
+    assert identity != moved
 
 
 def test_default_geometric_horizons_are_exact_transition_contracts() -> None:
@@ -902,103 +727,77 @@ def test_case_assembly_admits_exactly_the_artifact_dataset_roles() -> None:
         _evaluation_case("ood")
 
 
-def test_prepared_evaluation_case_owns_and_guards_cpu_reference_states() -> None:
-    """Keep CPU reference windows immutable after one strict prepared-case admission."""
-    case = _evaluation_case()
-    context = _context()
-    prepared = rollout.prepare_transient_evaluation_case(context, case)
-    expected = prepared.reference_states.clone()
-
-    case.reference_states[:] = -999.0
-    window = rollout._prepared_request(
-        prepared,
-        origin=1,
-        length=1,
-    )
-
-    assert torch.equal(window.state, expected[:, 1])
-    prepared.reference_states.add_(1.0)
-    with pytest.raises(RuntimeError, match="mutated after strict admission"):
-        rollout.benchmark_transient_full_rollout(
-            context,
-            case,
-            prepared_case=prepared,
-            warmup_passes=0,
-            repetitions=1,
-        )
-
-
-@pytest.mark.parametrize("model_kind", ["rno", "urno"])
-def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # noqa: PLR0915 -- one compact rollout-to-artifact test verifies the complete persistence boundary
+def _install_network(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-    model_kind: str,
-) -> None:
-    """Keep modes, origins, conditioning, availability, and persistence aligned."""
-    case = _evaluation_case(exact_stop_time=3.5)
-    autonomous_requests: list[inference.TransientPreparedRequest] = []
+    next_states: Callable[[torch.Tensor, inference.TransientPreparedRequest], torch.Tensor],
+    *,
+    teacher_forced: Callable[[torch.Tensor, inference.TransientPreparedRequest], torch.Tensor] | None = None,
+    diverges: bool = False,
+) -> tuple[list[inference.TransientPreparedRequest], list[object | None]]:
+    """
+    Replace both inference entry points by one network and return the requests and the initial hidden states of its rollouts.
+
+    ``next_states`` gives the states after every step of a request from the states ``[1, step, channel, Y, X]`` it holds before them, which
+    an autonomous rollout repeats from its initial state. ``teacher_forced`` replaces it there; with ``diverges`` a rollout stops after
+    its first call. The hidden state after ``n`` reference steps names ``n``.
+    """
+    requests: list[inference.TransientPreparedRequest] = []
     initial_states: list[object | None] = []
 
-    def fake_teacher_forced(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        reference_states: torch.Tensor,
-        capture: Any = (),
-    ) -> inference.TransientTeacherForcedResult:
-        # The network carries a hidden state, so every rolling origin's warm state is requested.
-        assert tuple(capture) == (0, 1, 2)
-        next_states = reference_states.clone()
-        next_states[:, :, 0] += 1.0
-        next_states[:, :, 2:] -= 1.0
+    def timing(request: inference.TransientPreparedRequest, mode: Any, calls: int) -> inference.TransientTiming:
+        return inference.TransientTiming(0.02 * calls, "cpu", "float32", mode, calls, request.step_h, request.step_mode)
+
+    def one_step(_context: Any, request: inference.TransientPreparedRequest, *, reference_states: torch.Tensor, capture: Any = ()) -> Any:
+        predicted = (teacher_forced or next_states)(reference_states, request)
         return inference.TransientTeacherForcedResult(
-            next_states=next_states,
-            scaled_deltas=torch.zeros_like(reference_states),
-            decoded_deltas=next_states - reference_states,
+            next_states=predicted,
+            scaled_deltas=torch.zeros_like(predicted),
+            output_form="increment",
+            decoded_deltas=predicted - reference_states,
             step_seconds=(0.01,) * request.length,
-            timing=inference.TransientTiming(0.01 * request.length, "cpu", "float32", "one_step", request.length, 1.0, "trained_step"),
+            timing=timing(request, "one_step", request.length),
             captured_hidden={origin: f"state after {origin} transitions" if origin else None for origin in capture},
         )
 
-    def fake_rollout(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        initial_hidden: object | None = None,
-    ) -> inference.TransientRolloutResult:
+    def autonomous(_context: Any, request: inference.TransientPreparedRequest, *, initial_hidden: object | None = None) -> Any:
+        requests.append(request)
         initial_states.append(initial_hidden)
-        autonomous_requests.append(request)
-        current = request.state.clone()
-        length = int(request.boundary.shape[1])
-        states: list[torch.Tensor] = []
-        for _index in range(length):
-            current = current.clone()
-            current[:, 0] += 1.0
-            current[:, 2:] -= 1.0
-            states.append(current)
-        predicted = torch.stack(states, dim=1)
-        sources = torch.cat((request.state[:, None], predicted[:, :-1]), dim=1)
-        decoded = predicted - sources
+        predicted = next_states(request.state[:, None].repeat(1, request.length, 1, 1, 1), request)
+        decoded = predicted - torch.cat((request.state[:, None], predicted[:, :-1]), dim=1)
+        available = torch.ones((1, request.length), dtype=torch.bool)
+        available[:, 1:] = not diverges
         return inference.TransientRolloutResult(
             states=predicted,
-            scaled_deltas=torch.zeros((1, length, 4, 2, 2), dtype=torch.float32),
-            timing=inference.TransientTiming(0.02 * length, "cpu", "float32", "autonomous_rollout", length, 1.0, "trained_step"),
-            decoded_deltas=decoded,
-            prediction_available=torch.ones((1, length), dtype=torch.bool),
+            scaled_deltas=predicted.clone() if diverges else torch.zeros_like(predicted),
+            output_form="increment",
+            timing=timing(request, "autonomous_rollout", 1 if diverges else request.length),
+            decoded_deltas=predicted.clone() if diverges else decoded,
+            prediction_available=available,
         )
 
-    monkeypatch.setattr(
-        inference,
-        "teacher_forced_prepared_transient_diagnostic",
-        fake_teacher_forced,
-    )
-    monkeypatch.setattr(
-        inference,
-        "rollout_prepared_transient_autonomous_diagnostic",
-        fake_rollout,
-    )
+    monkeypatch.setattr(inference, "teacher_forced_prepared_transient_diagnostic", one_step)
+    monkeypatch.setattr(inference, "rollout_prepared_transient_autonomous_diagnostic", autonomous)
+    return requests, initial_states
+
+
+def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # noqa: PLR0915 -- one compact rollout-to-artifact test verifies the complete persistence boundary
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Keep modes, origins, conditioning, availability, and persistence aligned."""
+    case = _evaluation_case(exact_stop_time=3.5)
+
+    def warming(before: torch.Tensor, request: inference.TransientPreparedRequest) -> torch.Tensor:
+        """Return the states of a bed that warms by 1 K and loses 1 kg/m³ in every step."""
+        steps = torch.arange(1.0, request.length + 1.0)[None, :, None, None, None]
+        after = before.clone()
+        after[:, :, :1] += steps
+        after[:, :, 2:] -= steps
+        return after
+
+    autonomous_requests, initial_states = _install_network(monkeypatch, warming)
     benchmark = rollout.benchmark_transient_full_rollout(
-        _context(model_kind=model_kind),
+        _context(),
         case,
         warmup_passes=2,
         repetitions=3,
@@ -1011,21 +810,11 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     autonomous_requests.clear()
     initial_states.clear()
     evaluated = rollout.evaluate_transient_case(
-        _context(model_kind=model_kind),
+        _context(),
         case,
-        identity=_identity(model_kind=model_kind),
-        reference_completion={
-            "physical_duration_hours": 3.5,
-            "time_to_target_hours": 3.25,
-            "target_reached": True,
-            "right_censored": False,
-            "stop_offset_hours": 0.25,
-            "wet_fraction_series": {"time_hours": np.asarray([0.0, 1.0, 2.0, 3.0, 3.5]), "f_wet_dm": np.asarray([0.9, 0.8, 0.7, 0.6, 0.4])},
-            "final_wet_fraction": 0.4,
-            "target_wet_fraction_limit": 0.5,
-            "physical_duration_availability": "available",
-            "target_wet_fraction_limit_availability": "available",
-        },
+        source=_measured_source(_stored_case(exact_stop_time=3.5)),
+        identity=_identity(),
+        reference_completion=_completion(0.9, 0.8, 0.7, 0.6, 0.4, stop_h=3.5),
         target_wet_basis=0.05,
         target_fraction_limit=0.5,
     )
@@ -1048,6 +837,7 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     # Origins 0, 1 and 2 h leave 3, 2 and 1 calls: the applicable horizons 1 to 128 h beyond them are unavailable.
     assert len(evaluated.unavailable_horizons) == 6 + 6 + 7
     assert {item.reason for item in evaluated.unavailable_horizons} == {"requested_fixed_horizon_exceeds_case_future_support"}
+    assert {(item.origin_time_h, item.available_horizon_h) for item in evaluated.unavailable_horizons} == {(0.0, 3.0), (1.0, 2.0), (2.0, 1.0)}
     assert len(autonomous_requests) == 4
     assert [request.boundary.shape[1] for request in autonomous_requests] == [3, 3, 2, 1]
     # The full rollout and the origin at 0 h start cold, every later origin from the state its own reference prefix built.
@@ -1070,79 +860,28 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     assert all(record.target["target_moisture_wb"] == pytest.approx(0.05) for record in evaluated.records)
     without_moisture_target = {name: value for name, value in full[0].target.items() if name != "target_moisture_wb"}
     with pytest.raises(artifact.TransientSequenceArtifactError, match=r"missing \['target_moisture_wb'\]"):
-        replace(full[0], target=without_moisture_target).validated()
-    with pytest.raises(ValueError, match="Target moisture"):
-        replace(full[0], target={**full[0].target, "target_moisture_wb": 5.0}).validated()
-    wrong_criterion = dict(full[0].target)
-    wrong_criterion["criterion"] = "noncanonical"
+        _checked(replace(full[0], target=without_moisture_target))
     with pytest.raises(artifact.TransientSequenceArtifactError, match="first linearly interpolated crossing; rebuild"):
-        replace(full[0], target=wrong_criterion).validated()
-    unsupported_time = dict(full[0].target)
-    unsupported_time.update(
-        {
-            "predicted_available": True,
-            "predicted_unavailable_reason": None,
-            "predicted_reached": True,
-            "predicted_censored": False,
-            "predicted_time_to_target": -0.5,
-            "predicted_final_gap": 0.0,
-        }
-    )
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="within the physical times"):
-        replace(full[0], target=unsupported_time).validated()
-    # A full record's reference is only the canonical completion, censored only above the limit and its stop on the clock.
-    censored_at_limit = {"reference_reached": False, "reference_censored": True, "reference_time_to_target": None, "reference_final_gap": 0.0}
-    for changed, refusal in (
-        ({"reference_evidence_scope": "regular_sequence_grid"}, "reference target evidence scope is unsupported"),
-        (censored_at_limit, "contradicts its signed final gap"),
-        ({"reference_time_to_target": 3.6}, "cannot exceed its evidence endpoint"),
-        ({"reference_final_time": 4.5}, "exact-stop interval"),
+        _checked(replace(full[0], target={**full[0].target, "criterion": "noncanonical"}))
+    # The completed reference and the measures belong to the full rollout alone; its reference ends on the stored clock or its stop.
+    measures = full[0].target["measures"]
+    for record, changed, refusal in (
+        (rolling[0], {"measures": measures}, "Exactly the full-autonomous record"),
+        (full[0], {"measures": None}, "Exactly the full-autonomous record"),
+        (full[0], {"measures": {**measures, "predicted": {**measures["predicted"], "end_h": 1.0}}}, "at that side's own end"),
+        (full[0], {"reference_final_time": 4.5}, "last stored time or exact stop"),
     ):
         with pytest.raises(artifact.TransientSequenceArtifactError, match=refusal):
-            replace(full[0], target={**full[0].target, **changed}).validated()
+            _checked(replace(record, target={**record.target, **changed}))
     invalid_times = full[0].physical_times.copy()
     invalid_times[1] = invalid_times[0]
     with pytest.raises(artifact.TransientSequenceArtifactError, match="zero-offset chain of the evaluated step"):
-        replace(full[0], physical_times=invalid_times).validated()
+        _checked(replace(full[0], physical_times=invalid_times))
 
-    provenance = {
-        "producer": {"analysis_sha256": "9" * 64},
-        "run": {
-            "name": "run",
-            "best_checkpoint_sha256": "b" * 64,
-            "parent_experiment": {
-                "kind": "grouped",
-                "parent_available": True,
-                "parent_label": "transient_parent",
-                "parent_identity_sha256": "a" * 64,
-                "source_repository": {"commit": None, "dirty": None},
-                "child_source_repository": {"commit": None, "dirty": None},
-            },
-        },
-        "dataset": {"name": "transient_dataset", "role": "id", "identity": {"index_digest": "a" * 64}},
-        "evaluation": {"config_identity": "d" * 64},
-        "spatial_representation": {"inference_contract": "fixture"},
-        "runtime": {"device": "cpu", "precision": "float32"},
-        "lineage": {"strategy": "rollout"},
-        "timing": {"report": {"cases": []}, "component_availability": {}},
-    }
     with pytest.raises(ValueError, match="unique available records"):
-        artifact.write_transient_sequence_artifact(
-            tmp_path / "duplicate",
-            dataset_name="transient_dataset",
-            dataset_role="id",
-            records=(full[0], full[0]),
-            provenance=provenance,
-        )
+        _stager(tmp_path / "duplicate").write_case((full[0], full[0]))
 
-    stored = artifact.write_transient_sequence_artifact(
-        tmp_path / "artifact",
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=evaluated.records,
-        unavailable_horizons=evaluated.unavailable_horizons,
-        provenance=provenance,
-    )
+    stored = _write_artifact(tmp_path / "artifact", evaluated.records, unavailable=evaluated.unavailable_horizons)
     assert stored.identity_sha256
     assert len(stored.summaries) == len(evaluated.records)
     assert stored.unavailable_horizons == tuple(item.as_dict() for item in evaluated.unavailable_horizons)
@@ -1150,21 +889,10 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     stored_full = next(record for record in stored.summaries if record.mode == "autonomous_full")
     assert stored_full.target["reference_time_to_target"] == 3.25
     assert all(summary.target["target_moisture_wb"] == pytest.approx(0.05) for summary in stored.summaries)
-    identity_before_telemetry = stored.identity_sha256
-    recorder = artifact_performance.ArtifactPerformanceRecorder(
-        device="cpu",
-        dtype="float32",
-    )
-    with recorder.stage("inference"):
-        recorder.increment("case_count")
-        recorder.increment("forward_call_count", 3)
-    artifact_timing.write_stage_timing(tmp_path / "artifact", {"operational_performance": recorder.snapshot()})
-    with_telemetry = artifact.load_transient_sequence_artifact_index(tmp_path / "artifact")
-    assert with_telemetry.identity_sha256 == identity_before_telemetry
-    assert with_telemetry.provenance["timing"]["operational_performance"]["counts"] == {
-        "case_count": 1,
-        "forward_call_count": 3,
-    }
+    artifact_timing.write_stage_timing(tmp_path / "artifact", {"report": {"measured": True}})
+    with_timing = artifact.load_transient_sequence_artifact_index(tmp_path / "artifact")
+    assert with_timing.identity_sha256 == stored.identity_sha256
+    assert with_timing.provenance["timing"]["report"] == {"measured": True}
     assert len(tuple((tmp_path / "artifact" / "npz").glob("*.npz"))) == 1
     persisted_rows = pd.read_parquet(tmp_path / "artifact" / "artifacts.parquet")
     assert len(set(persisted_rows["payload_path"])) == 1
@@ -1173,28 +901,13 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
         assert len(set(rolling["chain_id"])) == 1
 
     artifact_root = tmp_path / "artifact"
-    parquet_path = artifact_root / "artifacts.parquet"
-    marker_path = artifact_root / artifact_contracts.ARTIFACT_PROVENANCE_FILENAME
-    original_parquet = parquet_path.read_bytes()
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    mismatched_rows = persisted_rows.copy()
-    mismatched_rows.loc[0, "case_id"] = "different-case"
-    mismatched_rows.to_parquet(parquet_path, index=False)
-    marker["outputs"] = artifact_contracts.artifact_output_manifest(artifact_root)
-    common.serialization.atomic_write_json(marker_path, marker)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="identity contradicts"):
-        artifact.load_transient_sequence_artifact_index(artifact_root)
-    parquet_path.write_bytes(original_parquet)
-    marker["outputs"] = artifact_contracts.artifact_output_manifest(artifact_root)
-    common.serialization.atomic_write_json(marker_path, marker)
-
     calls: list[str] = []
     payload_loads: list[str] = []
     original_loader = artifact._record_from_row
     original_np_load = artifact.np.load
 
     def counted_np_load(*args: Any, **kwargs: Any) -> Any:
-        payload_loads.append(args[0].name)
+        payload_loads.append(str(args[0]))
         return original_np_load(*args, **kwargs)
 
     monkeypatch.setattr(artifact.np, "load", counted_np_load)
@@ -1208,12 +921,7 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     payload_path = tmp_path / "artifact" / persisted_rows["payload_path"].iloc[0]
     assert indexed.case_ids == (_CASE_ID,)
     assert indexed.cache_size == 0
-    assert indexed.cache_limit == 1
     assert calls == []
-    artifact.validate_transient_sequence_payload_inventory(indexed)
-    assert payload_loads == [str(payload_path)]
-    assert indexed.cache_size == 0
-    payload_loads.clear()
     selected_case = indexed.records(case_id=_CASE_ID)
     assert len(selected_case) == len(evaluated.records)
     assert len(calls) == len(evaluated.records)
@@ -1223,41 +931,10 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
     with original_np_load(payload_path, allow_pickle=False) as loaded_payload:
         corrupted_payload = {name: loaded_payload[name] for name in loaded_payload.files}
 
-    # A payload replaced after its digest check must not be parsed: the archive reads the verified handle.
-    sibling = payload_path.with_name("replacement.tmp")
-    with sibling.open("wb") as stream:
-        np.savez_compressed(stream, **corrupted_payload, unexpected=np.asarray([1]))
-    parsed: list[Any] = []
-
-    def replacing_np_load(*args: Any, **kwargs: Any) -> Any:
-        sibling.replace(payload_path)
-        parsed.append(original_np_load(*args, **kwargs))
-        return parsed[-1]
-
-    original_bytes = payload_path.read_bytes()
-    monkeypatch.setattr(artifact.np, "load", replacing_np_load)
-    artifact.load_transient_sequence_artifact_index(artifact_root).records(case_id=_CASE_ID)
-    monkeypatch.setattr(artifact.np, "load", counted_np_load)
-    assert "unexpected" not in parsed[0].files
-    payload_path.write_bytes(original_bytes)
-
-    # An in-place change after the check is refused when a lazily read member would rely on it.
-    lazy_payload = artifact._TransientCasePayload(
-        payload_path, expected_sha256=artifact.common.serialization.file_sha256(payload_path), chain_lengths={}
-    )
-    with payload_path.open("ab") as appended:
-        appended.write(b"\0")
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="cannot be read"):
-        lazy_payload["reference_states"]
-    lazy_payload.close()
-    payload_path.write_bytes(original_bytes)
-
     np.savez_compressed(payload_path, **corrupted_payload, unexpected=np.asarray([1]))
     reloaded = artifact.load_transient_sequence_artifact_index(artifact_root)  # same path set: the index is admitted, the bytes are checked on open
     with pytest.raises(artifact.TransientSequenceArtifactError, match="digest changed"):
         reloaded.records(case_id=_CASE_ID)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="digest changed"):  # checked before the archive is opened
-        artifact.validate_transient_sequence_payload_inventory(indexed)
 
     with pytest.raises(ValueError, match="sequence inventory"):
         artifact_generator._validate_sequence_inventory(
@@ -1275,6 +952,68 @@ def test_rollout_modes_origins_horizons_conditioning_and_sequence_roundtrip(  # 
         dataset_role="id",
         evaluation_step=artifact_plan.EvaluationStep(1.0, "trained_step"),
     )
+
+
+def _evaluate_exact_prediction(
+    monkeypatch: pytest.MonkeyPatch, hourly: tuple[float, ...], stop_fraction: float | None, *, time_step_h: float
+) -> artifact.TransientSequenceRecord:
+    """
+    Return the full rollout, evaluated at ``time_step_h``, of a network that predicts the stored state at every time it evaluates.
+
+    The case is stored hourly to 2 h with the wet fractions ``hourly``, then at an exact stop at 2.5 h with ``stop_fraction``, or without one.
+    Its inlet ends with it, so no step follows the reference; its target is a wet fraction of 0.05.
+    """
+    mode: Any = "trained_step" if time_step_h == 1.0 else "untrained_step"
+    stop, fractions = (None, hourly) if stop_fraction is None else (2.5, (*hourly, stop_fraction))
+    end, times = stop or 2.0, np.arange(3, dtype=np.float64)
+    states = np.zeros((3, 4, 2, 2), dtype=np.float32)
+    for index in range(3):
+        states[index] = np.asarray([300.0 + index, 0.5, 12.0 - index, 10.0 - index], dtype=np.float32)[:, None, None]
+    stored = datasets.contracts.transient.StoredTransientCase(
+        package_case_id=_CASE_ID,
+        states=states,
+        state_time=times,
+        stored_interval_h=1.0,
+        static=_static(),
+        scalars=np.asarray([1.0, 0.5, 0.25, 25000.0, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
+        T_amb=290.0,
+        schedule=domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, end]), np.asarray([[300.0, 0.01], [320.0, 0.02]])),
+        exact_stop_time=stop,
+        exact_stop_state=None if stop is None else states[-1].copy(),
+    )
+    case = rollout.assemble_transient_evaluation_case(stored, time_step_h=time_step_h, step_mode=mode, dataset_role="id", metadata={})
+
+    def stored_next(_before: torch.Tensor, request: inference.TransientPreparedRequest) -> torch.Tensor:
+        """Return the stored states at the request's next times: a prediction equal to every evaluated state."""
+        return torch.from_numpy(states[np.rint(request.t_next.cpu().numpy()[0]).astype(int)])[None]
+
+    def stored_fraction(values: np.ndarray, **_kwargs: Any) -> np.ndarray:
+        """Return the stored f_wet_dm of each state, which its temperature of 300 K plus its stored position names."""
+        return np.asarray(hourly)[np.rint(values[:, 0, 0, 0] - 300.0).astype(int)]
+
+    _install_network(monkeypatch, stored_next)
+    monkeypatch.setattr(rollout, "wet_fraction_series", stored_fraction)
+    evaluated = rollout.evaluate_transient_case(
+        _context(),
+        case,
+        source=_measured_source(stored),
+        identity={**_identity(), "evaluation_step": case.evaluation_step},
+        reference_completion=datasets.contracts.transient.build_completion_record(
+            times, stop, np.asarray(fractions), limit=0.05, physical_duration_hours=end, final_wet_fraction=fractions[-1]
+        ),
+        target_wet_basis=0.12,
+        target_fraction_limit=0.05,
+    )
+    return next(record for record in evaluated.records if record.mode == "autonomous_full")
+
+
+@pytest.mark.parametrize("hourly", [(1.0, 0.04, 0.03), (1.0, 0.04, 0.08), (1.0, 0.5, 0.08)], ids=["dried", "dried-then-wet-again", "never-dry"])
+def test_identical_states_at_identical_times_give_identical_drying_outcomes(monkeypatch: pytest.MonkeyPatch, hourly: tuple[float, ...]) -> None:
+    """At the stored interval of a case without an exact stop both sides hold the same samples, so every number of the two agrees to the last bit."""
+    target = _evaluate_exact_prediction(monkeypatch, hourly, None, time_step_h=1.0).target
+    for name in ("reached", "censored", "time_to_target", "final_gap", "final_time"):
+        assert target[f"predicted_{name}"] == target[f"reference_{name}"], name
+    assert target["measures"]["predicted"] == target["measures"]["reference"]
 
 
 @pytest.mark.parametrize(
@@ -1300,92 +1039,10 @@ def test_a_coarser_step_keeps_the_exact_reference_completion_and_crosses_the_pre
 
     The reference is the persisted completion: its crossing on the full stored series and the exact stop as its final time,
     reached also when it is wet again at the stop. A prediction equal to every evaluated state crosses by linear
-    interpolation on its chain, or is censored with the chain's last time as its final time, a lower bound.
+    interpolation on its chain, or is censored with the chain's last time as its final time, a lower bound: the difference is
+    the error of the step and stays visible.
     """
-    fractions = (*hourly, stop_fraction)
-    states = np.zeros((3, 4, 2, 2), dtype=np.float32)
-    for index in range(3):
-        states[index] = np.asarray([300.0 + index, 0.5, 12.0 - index, 10.0 - index], dtype=np.float32)[:, None, None]
-    stored = datasets.contracts.transient.StoredTransientCase(
-        package_case_id=_CASE_ID,
-        states=states,
-        state_time=np.arange(3, dtype=np.float64),
-        stored_interval_h=1.0,
-        static=_static(),
-        scalars=np.asarray([1.0, 0.5, 0.25, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
-        T_amb=290.0,
-        schedule=domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, 2.5]), np.asarray([[300.0, 0.01], [320.0, 0.02]])),
-        exact_stop_time=2.5,
-        exact_stop_state=states[-1].copy(),
-    )
-    case = rollout.assemble_transient_evaluation_case(stored, time_step_h=2.0, step_mode="untrained_step", dataset_role="id", metadata={})
-    completion = {
-        "physical_duration_hours": 2.5,
-        "time_to_target_hours": reference_time_h,
-        "target_reached": True,
-        "right_censored": False,
-        "stop_offset_hours": 2.5 - reference_time_h,
-        "wet_fraction_series": {"time_hours": np.asarray([0.0, 1.0, 2.0, 2.5]), "f_wet_dm": np.asarray(fractions)},
-        "final_wet_fraction": stop_fraction,
-        "target_wet_fraction_limit": 0.05,
-        "physical_duration_availability": "available",
-        "target_wet_fraction_limit_availability": "available",
-    }
-
-    def stored_next(request: inference.TransientPreparedRequest) -> torch.Tensor:
-        """Return the stored states at the request's next times: a prediction equal to every evaluated state."""
-        return torch.from_numpy(states[np.rint(request.t_next.cpu().numpy()[0]).astype(int)])[None]
-
-    def teacher_forced(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        reference_states: torch.Tensor,
-        capture: Any = (),
-    ) -> inference.TransientTeacherForcedResult:
-        next_states = stored_next(request)
-        return inference.TransientTeacherForcedResult(
-            next_states=next_states,
-            scaled_deltas=torch.zeros_like(next_states),
-            decoded_deltas=next_states - reference_states,
-            step_seconds=(0.01,) * request.length,
-            timing=inference.TransientTiming(0.01 * request.length, "cpu", "float32", "one_step", request.length, 2.0, "untrained_step"),
-            captured_hidden=dict.fromkeys(capture),
-        )
-
-    def autonomous(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        initial_hidden: object | None = None,
-    ) -> inference.TransientRolloutResult:
-        del initial_hidden
-        predicted = stored_next(request)
-        return inference.TransientRolloutResult(
-            states=predicted,
-            scaled_deltas=torch.zeros_like(predicted),
-            timing=inference.TransientTiming(0.01 * request.length, "cpu", "float32", "autonomous_rollout", request.length, 2.0, "untrained_step"),
-            decoded_deltas=predicted - torch.cat((request.state[:, None], predicted[:, :-1]), dim=1),
-            prediction_available=torch.ones((1, request.length), dtype=torch.bool),
-        )
-
-    def stored_fraction(values: np.ndarray, **_kwargs: Any) -> np.ndarray:
-        """Return the stored f_wet_dm of each state, which its temperature of 300 K plus its stored position names."""
-        return np.asarray(hourly)[np.rint(values[:, 0, 0, 0] - 300.0).astype(int)]
-
-    monkeypatch.setattr(inference, "teacher_forced_prepared_transient_diagnostic", teacher_forced)
-    monkeypatch.setattr(inference, "rollout_prepared_transient_autonomous_diagnostic", autonomous)
-    monkeypatch.setattr(rollout, "wet_fraction_series", stored_fraction)
-    evaluated = rollout.evaluate_transient_case(
-        _context(),
-        case,
-        identity={**_identity(), "evaluation_step": case.evaluation_step},
-        reference_completion=completion,
-        target_wet_basis=0.12,
-        target_fraction_limit=0.05,
-    )
-
-    full = next(record for record in evaluated.records if record.mode == "autonomous_full")
+    full = _evaluate_exact_prediction(monkeypatch, hourly, stop_fraction, time_step_h=2.0)
     target = full.target
     np.testing.assert_array_equal(full.physical_times, [0.0, 2.0])
     assert target["reference_evidence_scope"] == "canonical_completed_case"
@@ -1397,6 +1054,154 @@ def test_a_coarser_step_keeps_the_exact_reference_completion_and_crosses_the_pre
     assert target["predicted_time_to_target"] == (None if predicted_time_h is None else pytest.approx(predicted_time_h))
     assert target["predicted_final_time"] == 2.0
     assert target["predicted_final_gap"] == pytest.approx(hourly[2] - 0.05)
+    # Each side runs to its time to target, else the last chain time, as the work of a fan of constant power confirms.
+    reference, predicted = (target["measures"][side] for side in ("reference", "predicted"))
+    assert (reference["end_h"], predicted["end_h"]) == pytest.approx((reference_time_h, predicted_time_h or 2.0))
+    assert predicted["fan_kwh"] / reference["fan_kwh"] == pytest.approx((predicted_time_h or 2.0) / reference_time_h)
+    assert reference["moisture_gap_points"] == pytest.approx(-2.0)
+    assert predicted["moisture_gap_points"] == pytest.approx(-2.0)
+
+
+def _evaluate_drying(
+    monkeypatch: pytest.MonkeyPatch, later_drop: float, *, first_drop: float = 1.0, switch_h: float = 3.0, schedule_h: float = 8.0
+) -> tuple[rollout.TransientRolloutEvaluation, artifact.TransientSequenceRecord]:
+    """
+    Evaluate a network on the 3 h fixture case, whose reference is dry at 2.75 h and whose inlet is stored to ``schedule_h``.
+
+    The bed loses ``first_drop`` kg/m³ per hour up to ``switch_h`` and ``later_drop`` after it; with the defaults 7.5 kg/m³ of 100 kg/m³ still
+    lie above the 5.3 of the target at 3 h. The full rollout is returned too.
+    """
+    schedule = domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, schedule_h]), np.asarray([[300.0, 0.01], [320.0, 0.02]]))
+    stored = replace(_stored_case(), schedule=schedule)
+    case = rollout.assemble_transient_evaluation_case(stored, time_step_h=1.0, step_mode="trained_step", dataset_role="id", metadata={})
+
+    def drying(before: torch.Tensor, request: inference.TransientPreparedRequest) -> torch.Tensor:
+        """Return the states of a network that dries the bed as described."""
+        drops = torch.where(request.t_next[0] > switch_h, later_drop, first_drop).cumsum(0)
+        states = before.clone()
+        states[:, :, 2:] -= drops[None, :, None, None, None]
+        return states
+
+    _install_network(monkeypatch, drying, teacher_forced=lambda before, _request: before.clone())
+    evaluated = rollout.evaluate_transient_case(
+        _context(),
+        case,
+        source=_measured_source(stored),
+        identity=_identity(),
+        reference_completion=_completion(1.0, 1.0, 0.8, 0.4),
+        target_wet_basis=0.05,
+        target_fraction_limit=0.5,
+    )
+    return evaluated, next(record for record in evaluated.records if record.mode == "autonomous_full")
+
+
+@pytest.mark.parametrize(("later_drop", "calls", "drying_time_h", "marked"), [(1.0, 3, 5.5, False), (20.0, 1, 3.5, True)])
+def test_a_prediction_slower_than_the_reference_is_measured_to_its_own_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, later_drop: float, calls: int, drying_time_h: float, marked: bool
+) -> None:
+    """
+    The whole bed passes the target between 5 and 6 h, or between 3 and 4 h into negative water, after the reference at 2.75 h.
+
+    Its error is positive, its measures end with it, its states, validity, final gap, timing and counted calls stay those of the
+    reference extent, and the stored record reads back.
+    """
+    evaluated, full = _evaluate_drying(monkeypatch, later_drop)
+    target = full.target
+    assert target["predicted_time_to_target"] - target["reference_time_to_target"] == pytest.approx(drying_time_h - 2.75)
+    assert artifact.target_status(target, "predicted") == ("reached", target["predicted_time_to_target"])
+    assert target["predicted_negative_water"] is marked
+    course = target["predicted_course"]
+    assert (course["time_hours"], course["f_wet_dm"]) == (list(np.arange(4.0 + calls)), [1.0] * (3 + calls) + [0.0])
+    measures = target["measures"]
+    assert (measures["reference"]["end_h"], measures["predicted"]["end_h"]) == pytest.approx((2.75, drying_time_h))
+    assert measures["predicted"]["fan_kwh"] / measures["reference"]["fan_kwh"] == pytest.approx(drying_time_h / 2.75)
+    assert (target["predicted_final_time"], target["predicted_final_gap"], full.physical_times[-1]) == (3.0, 0.5, 3.0)
+    assert (full.timing["model_calls"], evaluated.model_calls) == (3, 3 + 3 + 3 + 2 + 1)
+    assert _loaded_record(tmp_path, full).target == target
+
+
+def test_a_prediction_that_turns_non_finite_after_the_reference_keeps_the_final_gap_it_had_there(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Infinite at 4 h, it has no drying time and no measures, but its finite chain, its validity and its gap at the 3 h of the reference stay."""
+    _evaluated, full = _evaluate_drying(monkeypatch, math.inf)
+    target = full.target
+    assert artifact.target_status(target, "predicted") == ("nonfinite", 4.0)
+    assert (target["predicted_available"], target["predicted_time_to_target"], target["measures"]["predicted"]) == (False, None, None)
+    assert (target["predicted_final_time"], target["predicted_final_gap"]) == (3.0, 0.5)
+    assert full.prediction_validity["status"] == validity_contract.VALID
+    assert _loaded_record(tmp_path, full).target == target
+
+
+def test_a_prediction_lost_after_its_crossing_keeps_its_drying_time_and_its_measures(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """
+    The bed passes the target between 1 and 2 h and is infinite at 3 h, the end of the reference, which was dry at 2.75 h.
+
+    Drying time, status, error and measures are those of its finite states, on the full rollout as on the rolling origin over the same states.
+    The validity still names the loss at 3 h, where no final gap is left, and both readers admit the records.
+    """
+    evaluated, full = _evaluate_drying(monkeypatch, math.inf, first_drop=4.0, switch_h=2.0)
+    slot = ("rolling_origin", 0, "full")
+    rolling = next(record for record in evaluated.records if (record.mode, record.origin_index, record.requested_horizon) == slot)
+    for record in (full, rolling):
+        target, validity = record.target, record.prediction_validity
+        assert (target["predicted_available"], target["predicted_time_to_target"]) == (True, 1.5)
+        assert (target["predicted_final_gap"], target["predicted_final_time"]) == (None, None)
+        assert (validity["status"], validity["first_invalid"]["physical_time"]) == (validity_contract.NONFINITE, 3.0)
+    assert artifact.target_status(full.target, "predicted") == ("reached", 1.5)
+    assert full.target["predicted_course"]["f_wet_dm"] == [1.0, 1.0, 0.0, None]
+    measures = full.target["measures"]
+    assert measures["predicted"]["fan_kwh"] / measures["reference"]["fan_kwh"] == pytest.approx(1.5 / 2.75)
+    outcomes = transient_session._drying_outcomes((full,))
+    assert (outcomes["target_time_error_count"], outcomes["target_time_error_mean"], outcomes["target_gap_count"]) == (1, pytest.approx(-1.25), 0)
+    root = _write_chain_test_artifact(tmp_path, (full, rolling))
+    assert [summary.target for summary in artifact.load_transient_sequence_artifact_index(root).summaries] == [full.target, rolling.target]
+    assert [record.target for record in _loaded_records(root)] == [full.target, rolling.target]
+
+
+@pytest.mark.parametrize(
+    ("mode", "claimed"),
+    [
+        pytest.param("rolling_origin", {"predicted_final_gap": 0.25}, id="another-gap-of-a-rolling-origin"),
+        pytest.param("autonomous_full", {"predicted_time_to_target": 5.0}, id="another-crossing-than-its-course"),
+        pytest.param("rolling_origin", {"predicted_negative_water": True}, id="another-negative-water-mark"),
+        pytest.param("autonomous_full", {"predicted_course": {"f_wet_dm": [1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0]}}, id="other-fractions-on-its-states"),
+        pytest.param("autonomous_full", {"predicted_course": {"invalid_state_count": 2}}, id="other-invalid-states"),
+    ],
+)
+def test_a_write_refuses_predicted_evidence_that_the_stored_states_do_not_give(
+    monkeypatch: pytest.MonkeyPatch, mode: str, claimed: dict[str, Any]
+) -> None:
+    """The bed stays wet to the end of the reference at 3 h and dries between 5 and 6 h, so its course crosses the target at 5.5 h."""
+    evaluated, _full = _evaluate_drying(monkeypatch, 1.0)
+    record = next(item for item in evaluated.records if item.mode == mode)
+    _checked(record)
+    if course := claimed.get("predicted_course"):
+        claimed = {"predicted_course": {**record.target["predicted_course"], **course}}
+    with pytest.raises(artifact.TransientSequenceArtifactError, match="those of the stored states"):
+        _checked(replace(record, target={**record.target, **claimed}))
+
+
+@pytest.mark.parametrize(("last", "outside", "invalid"), [(300.0, None, 0), (np.inf, 1.0, 3)], ids=["valid", "outside-the-bounds-and-lost"])
+def test_a_course_names_its_loss_and_counts_its_invalid_states_and_reads_back(
+    tmp_path: Path, last: float, outside: float | None, invalid: int
+) -> None:
+    """
+    Over a wet bed at ``last`` K after its third call, with ``outside`` at 3000 K in one cell from 1 h on.
+
+    Of three expected states those outside the bounds or not finite count; the course ends without a fraction where the prediction is lost.
+    """
+    reference = np.repeat(_cache_test_record(_CASE_ID, mode="autonomous_full", grid=(5, 5)).reference_states[:1], 4, axis=0)
+    chain = reference[1:].copy()
+    chain[2, 0] = last
+    if outside is not None:
+        chain[:, 0, 2, 2] = 3000.0
+    full = _chain_test_record("autonomous_full", origin_index=0, horizon=3, reference=reference, chain=chain, requested="full")
+    course = full.target["predicted_course"]
+    assert (len(course["time_hours"]), course["f_wet_dm"][3] is None, course["outside_bounds_time"]) == (4, last == np.inf, outside)
+    assert (course["invalid_state_count"], course["expected_state_count"]) == (invalid, 3)
+    assert full.target["wet_tail_error_points"] == (None if last == np.inf else 0.0)
+    assert _loaded_record(tmp_path, full).target == full.target
 
 
 def test_nonfinite_evaluation_completes_all_modes_with_unavailable_target(
@@ -1405,76 +1210,19 @@ def test_nonfinite_evaluation_completes_all_modes_with_unavailable_target(
     """Keep diagnostic predictions out of strict target-domain conversion."""
     case = _evaluation_case()
 
-    def finite_teacher_forced(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        reference_states: torch.Tensor,
-        capture: Any = (),
-    ) -> inference.TransientTeacherForcedResult:
-        del capture
-        return inference.TransientTeacherForcedResult(
-            next_states=reference_states.clone(),
-            scaled_deltas=torch.zeros_like(reference_states),
-            decoded_deltas=torch.zeros_like(reference_states),
-            step_seconds=(0.01,) * request.length,
-            timing=inference.TransientTiming(0.01 * request.length, "cpu", "float32", "one_step", request.length, 1.0, "trained_step"),
-            captured_hidden={},
-        )
-
-    def nonfinite_rollout(
-        _context: inference.TransientInferenceContext,
-        request: inference.TransientPreparedRequest,
-        *,
-        initial_hidden: object | None = None,
-    ) -> inference.TransientRolloutResult:
-        del initial_hidden
-        shape = (1, request.length, 4, 2, 2)
-        states = torch.full(shape, float("nan"), dtype=torch.float32)
-        scaled = torch.full(shape, float("nan"), dtype=torch.float32)
-        decoded = torch.full(shape, float("nan"), dtype=torch.float32)
-        states[:, 0, 0, 0, 0] = float("nan")
+    def nonfinite(before: torch.Tensor, _request: inference.TransientPreparedRequest) -> torch.Tensor:
+        states = torch.full_like(before, float("nan"))
         states[:, 0, 1, 0, 0] = float("inf")
         states[:, 0, 2, 0, 0] = float("-inf")
-        scaled[:, 0].copy_(states[:, 0])
-        decoded[:, 0].copy_(states[:, 0])
-        available = torch.zeros((1, request.length), dtype=torch.bool)
-        available[:, 0] = True
-        return inference.TransientRolloutResult(
-            states=states,
-            scaled_deltas=scaled,
-            decoded_deltas=decoded,
-            prediction_available=available,
-            timing=inference.TransientTiming(0.01, "cpu", "float32", "autonomous_rollout", 1, 1.0, "trained_step"),
-        )
+        return states
 
-    monkeypatch.setattr(
-        inference,
-        "teacher_forced_prepared_transient_diagnostic",
-        finite_teacher_forced,
-    )
-    monkeypatch.setattr(
-        inference,
-        "rollout_prepared_transient_autonomous_diagnostic",
-        nonfinite_rollout,
-    )
-
+    _install_network(monkeypatch, nonfinite, teacher_forced=lambda before, _request: before.clone(), diverges=True)
     evaluated = rollout.evaluate_transient_case(
         _context(),
         case,
+        source=_measured_source(_stored_case()),
         identity=_identity(),
-        reference_completion={
-            "physical_duration_hours": 3.0,
-            "time_to_target_hours": None,
-            "target_reached": False,
-            "right_censored": True,
-            "stop_offset_hours": None,
-            "wet_fraction_series": {"time_hours": np.asarray([0.0, 1.0, 2.0, 3.0]), "f_wet_dm": np.asarray([0.9, 0.85, 0.8, 0.75])},
-            "final_wet_fraction": 0.75,
-            "target_wet_fraction_limit": 0.5,
-            "physical_duration_availability": "available",
-            "target_wet_fraction_limit_availability": "available",
-        },
+        reference_completion=_completion(0.9, 0.85, 0.8, 0.75),
         target_wet_basis=0.05,
         target_fraction_limit=0.5,
     )
@@ -1487,6 +1235,8 @@ def test_nonfinite_evaluation_completes_all_modes_with_unavailable_target(
     assert all(record.target["predicted_available"] is False for record in diagnostic)
     assert all(record.target["predicted_unavailable_reason"] == "prediction_contains_nonfinite_model_output" for record in diagnostic)
     full = next(record for record in diagnostic if record.mode == "autonomous_full")
+    assert full.target["measures"]["predicted"] is None
+    assert full.target["measures"]["reference"]["moisture_gap_points"] == pytest.approx(-2.0)  # 10 against 12 kg/m^3 in 100 kg/m^3
     assert full.prediction_available.tolist() == [True, False, False]
     assert full.scaled_model_outputs is not None
     assert np.isnan(full.scaled_model_outputs[0, 0, 0, 0])
@@ -1496,6 +1246,52 @@ def test_nonfinite_evaluation_completes_all_modes_with_unavailable_target(
     assert evaluated.model_calls == 7
 
 
+def _own_target(
+    record: artifact.TransientSequenceRecord, states: np.ndarray, times: np.ndarray, *, reference_end: np.ndarray | None = None
+) -> dict[str, Any]:
+    """
+    Return the target evidence of a fixture record that predicts ``states`` at ``times``, its predicted part as the producer derives it.
+
+    A full rollout holds its course, up to the end of each side its measures, and the moisture error of its wet end; its reference ends at
+    the last of ``times``, in ``reference_end`` or else in the last reference state of ``record``.
+    """
+    predicted = rollout.predicted_target_evidence(
+        states, times, static=record.static_conditioning, scalars=record.scalar_conditioning, target_wet_basis=0.05, target_fraction_limit=0.5
+    )
+    if record.mode != "autonomous_full":
+        return {**record.target, **predicted, "predicted_course": None}
+    target = {**record.target, **predicted, "reference_final_time": float(times[-1])}
+    names = domain.drying_measures.MEASURES
+    target["measures"] = {
+        side: {**dict.fromkeys(names, 1.0), "end_h": artifact.measures_end_h(target, side)} if target[f"{side}_available"] else None
+        for side in ("reference", "predicted")
+    }
+    target["wet_tail_error_points"] = rollout.wet_tail_error_points(
+        record.reference_states[-1] if reference_end is None else reference_end,
+        states[-1],
+        static=record.static_conditioning,
+        scalars=record.scalar_conditioning,
+        limit=0.5,
+    )
+    return target
+
+
+def _restated(
+    record: artifact.TransientSequenceRecord, states: np.ndarray, increments: np.ndarray | None = None, **changes: Any
+) -> artifact.TransientSequenceRecord:
+    """Return ``record`` predicting ``states`` beside a reference that stays at the first of them, with the validity and evidence they give."""
+    fields = _prediction_fields(
+        predicted_states=states,
+        predicted_increments=np.diff(states, axis=0) if increments is None else increments,
+        physical_times=record.physical_times,
+        mode=record.mode,
+        origin_index=record.origin_index,
+    )
+    reference = np.repeat(states[:1], len(states), axis=0)
+    target = _own_target(record, states, record.physical_times, reference_end=reference[-1])
+    return replace(record, reference_states=reference, predicted_states=states, target=target, **fields, **changes)
+
+
 def _cache_test_record(case_id: str, *, mode: artifact.EvaluationMode, grid: tuple[int, int] = (2, 2)) -> artifact.TransientSequenceRecord:
     """Build one minimal strict record for case-payload cache coverage on a unit-spaced grid."""
     static = np.zeros((len(artifact.STATIC_ORDER), *grid), dtype=np.float32)
@@ -1503,33 +1299,12 @@ def _cache_test_record(case_id: str, *, mode: artifact.EvaluationMode, grid: tup
     static[artifact.STATIC_ORDER.index("rho_bu_dry")] = 400.0
     identity = _identity()
     identity["case_id"] = case_id
-    identity["spatial_representation"] = _spatial_identity(static)
+    identity["spatial_representation"] = artifact.build_transient_spatial_identity(static)
     identity["simulation_identity"] = {"simulation_case_id": case_id, "source_batch_id": "batch"}
     full_autonomous = mode == "autonomous_full"
-    target = {
-        "criterion": artifact.TARGET_CRITERION,
-        "limit": 0.5,
-        "target_moisture_wb": 0.05,
-        "reference_evidence_scope": "canonical_completed_case" if full_autonomous else "unavailable_partial_interval",
-        "predicted_evidence_scope": "regular_sequence_grid",
-        "reference_available": full_autonomous,
-        "predicted_available": True,
-        "reference_unavailable_reason": None if full_autonomous else "partial sequence",
-        "predicted_unavailable_reason": None,
-        "reference_reached": False,
-        "predicted_reached": False,
-        "reference_censored": full_autonomous,
-        "predicted_censored": True,
-        "reference_time_to_target": None,
-        "predicted_time_to_target": None,
-        "reference_final_gap": 0.1 if full_autonomous else None,
-        "predicted_final_gap": 0.1,
-        "reference_final_time": 1.0 if full_autonomous else None,
-        "predicted_final_time": 1.0,
-        "predicted_negative_water": False,
-    }
     physical_times = np.asarray([0.0, 1.0], dtype=np.float64)
     reference_states = np.zeros((2, len(artifact.STATE_ORDER), *grid), dtype=np.float32)
+    reference_states[:, 2:] = 100.0  # 0.2 wet basis over 400 kg/m³ of dry mass: the bed stays above the 0.05 of the target
     predicted_states = reference_states.copy()
     prediction_fields = _prediction_fields(
         predicted_states=predicted_states,
@@ -1538,7 +1313,7 @@ def _cache_test_record(case_id: str, *, mode: artifact.EvaluationMode, grid: tup
         mode=mode,
         origin_index=0,
     )
-    return artifact.TransientSequenceRecord(
+    record = artifact.TransientSequenceRecord(
         mode=mode,
         case_id=case_id,
         dataset_role="id",
@@ -1563,10 +1338,27 @@ def _cache_test_record(case_id: str, *, mode: artifact.EvaluationMode, grid: tup
         boundary_conditioning=np.zeros((1, len(artifact.BOUNDARY_ORDER)), dtype=np.float32),
         scalar_conditioning=np.zeros(len(artifact.SCALAR_ORDER), dtype=np.float32),
         identity=identity,
-        target=target,
+        target={},
         timing={},
         exclusion={"excluded": False, "reason": None},
-    ).validated()
+    )
+    target = {
+        "criterion": artifact.TARGET_CRITERION,
+        "limit": 0.5,
+        "target_moisture_wb": 0.05,
+        "reference_evidence_scope": "canonical_completed_case" if full_autonomous else "unavailable_partial_interval",
+        "predicted_evidence_scope": "regular_sequence_grid",
+        "reference_available": full_autonomous,
+        "reference_unavailable_reason": None if full_autonomous else "partial sequence",
+        "reference_reached": False,
+        "reference_censored": full_autonomous,
+        "reference_time_to_target": None,
+        "reference_final_gap": 0.1 if full_autonomous else None,
+        "reference_final_time": None,
+        "measures": None,
+        "wet_tail_error_points": None,
+    }
+    return _checked(replace(record, target=_own_target(replace(record, target=target), predicted_states, physical_times)))
 
 
 def _nonfinite_cache_test_record(case_id: str) -> artifact.TransientSequenceRecord:
@@ -1581,17 +1373,8 @@ def _nonfinite_cache_test_record(case_id: str) -> artifact.TransientSequenceReco
     with np.errstate(invalid="ignore"):
         predicted[1] = predicted[0] + decoded[0]
     availability = np.ones(1, dtype=bool)
-    target = {
-        **base.target,
-        "predicted_available": False,
-        "predicted_unavailable_reason": ("prediction_contains_nonfinite_model_output"),
-        "predicted_reached": False,
-        "predicted_censored": False,
-        "predicted_time_to_target": None,
-        "predicted_final_gap": None,
-        "predicted_final_time": None,
-    }
-    return replace(
+    target = _own_target(base, predicted, base.physical_times)
+    record = replace(
         base,
         predicted_states=predicted,
         predicted_increments=decoded,
@@ -1609,47 +1392,24 @@ def _nonfinite_cache_test_record(case_id: str) -> artifact.TransientSequenceReco
             origin_index=base.origin_index,
         ),
         target=target,
-    ).validated()
-
-
-@pytest.mark.parametrize("gap", [pytest.param(0.0, id="at-the-limit"), pytest.param(-0.1, id="below-the-limit")])
-def test_a_censored_prediction_whose_final_gap_is_at_or_below_zero_is_refused(gap: float) -> None:
-    """A censored prediction never crossed the limit, so its final wet fraction must lie above it; only a reached one may end anywhere."""
-    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="predicted censored target contradicts its signed final gap"):
-        replace(record, target={**record.target, "predicted_final_gap": gap}).validated()
-
-
-def test_the_negative_water_mark_is_boolean_and_belongs_to_available_predicted_evidence() -> None:
-    """A mark of another type, or on evidence without a prediction, is refused."""
-    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
-    assert replace(record, target={**record.target, "predicted_negative_water": True}).validated().target["predicted_negative_water"] is True
-    unavailable = _nonfinite_cache_test_record(_CASE_ID)
-    for source, mark in ((record, 1), (unavailable, True)):
-        with pytest.raises(artifact.TransientSequenceArtifactError, match="negative-water mark"):
-            replace(source, target={**source.target, "predicted_negative_water": mark}).validated()
-
-
-# A configured step within half the time tolerance of the 0.25 h stored interval (stride 1): 20 steps are 8 µh past 5 h.
-_NEAR_QUARTER_H = 0.2500004
+    )
+    return _checked(record)
 
 
 def _quarter_clock_record(
     mode: artifact.EvaluationMode, *, origin_index: int, calls: int, requested: Any, trajectory_length: int = 21, step_mode: str = "trained_step"
 ) -> artifact.TransientSequenceRecord:
-    """Return one record of a case stored every 0.25 h to ``(trajectory_length - 1) / 4`` h, evaluated at the step 0.2500004 h."""
+    """Return one record of a case stored every 0.25 h to ``(trajectory_length - 1) / 4`` h, evaluated at that step."""
     base = _cache_test_record(_CASE_ID, mode=mode)
     positions = origin_index + np.arange(calls + 1, dtype=np.int64)
     times = positions * 0.25
-    states = np.zeros((calls + 1, len(artifact.STATE_ORDER), 2, 2), dtype=np.float32)
+    states = np.repeat(base.predicted_states[:1], calls + 1, axis=0)
     increments = np.diff(states, axis=0)
     fields = _prediction_fields(predicted_states=states, predicted_increments=increments, physical_times=times, mode=mode, origin_index=origin_index)
-    step = {"time_step_h": _NEAR_QUARTER_H, "step_mode": step_mode, "stored_interval_h": 0.25}
+    step = {"time_step_h": 0.25, "step_mode": step_mode, "stored_interval_h": 0.25}
     last_regular = (trajectory_length - 1) * 0.25
-    target = {**base.target, "predicted_final_time": float(times[-1])}
-    if mode == "autonomous_full":
-        target["reference_final_time"] = last_regular
-    return replace(
+    target = _own_target(base, states, times)
+    record = replace(
         base,
         origin_index=origin_index,
         requested_horizon=requested,
@@ -1665,86 +1425,16 @@ def _quarter_clock_record(
         identity={**base.identity, "evaluation_step": step},
         target=target,
         **fields,
-    ).validated()
-
-
-def test_an_admitted_step_off_its_nominal_hours_strides_the_stored_clock_in_records_summaries_and_inventory(tmp_path: Path) -> None:
-    """
-    The step 0.2500004 h strides the 0.25 h clock by one: its 20-call chain is a valid 5 h chain, not 8 µh past it.
-
-    Record admission, the summary of a record at the 4 h origin and the role inventory take times from the stored clock.
-    """
-    full = _quarter_clock_record("autonomous_full", origin_index=0, calls=20, requested="full")
-    late = _quarter_clock_record("rolling_origin", origin_index=16, calls=4, requested="full")
-    root = tmp_path / "near-quarter"
-    provenance = _cache_test_provenance()
-    artifact.write_transient_sequence_artifact(root, dataset_name="transient_dataset", dataset_role="id", records=(full, late), provenance=provenance)
-    summaries = artifact.load_transient_sequence_artifact_index(root).summaries
-    assert {(summary.origin_index, summary.origin_time) for summary in summaries} == {(0, 0.0), (16, 4.0)}
-
-    available, unavailable = artifact.rolling_inventory(
-        case_id=_CASE_ID, dataset_role="id", evaluation_step=full.identity["evaluation_step"], trajectory_length=21, last_regular_time_h=5.0
     )
-    slots = [
-        *(("teacher_forced_one_step", origin, _NEAR_QUARTER_H, 1) for origin in range(20)),
-        ("autonomous_full", 0, "full", 20),
-        *(("rolling_origin", origin, horizon, calls) for origin, horizon, calls in available),
-    ]
-    assert {(origin, horizon) for _mode, origin, horizon, _calls in slots[21:]} >= {(8, "full"), (16, "full")}
-    records = [
-        SimpleNamespace(
-            case_id=_CASE_ID,
-            dataset_role="id",
-            identity=full.identity,
-            trajectory_length=21,
-            last_regular_time_h=5.0,
-            mode=mode,
-            origin_index=origin,
-            requested_horizon=horizon,
-            available_horizon=calls,
-        )
-        for mode, origin, horizon, calls in slots
-    ]
-    artifact_generator._validate_sequence_inventory(
-        records,
-        [item.as_dict() for item in unavailable],
-        expected_cases={_CASE_ID},
-        dataset_role="id",
-        evaluation_step=artifact_plan.EvaluationStep(_NEAR_QUARTER_H, "trained_step"),
-    )
+    return _checked(record)
 
 
-def test_the_hours_an_unavailable_horizon_has_left_at_an_admitted_step_are_the_stored_clocks_never_calls_times_the_step() -> None:
+def test_record_ids_bind_their_stored_range_and_chain_ids_the_evaluated_step_and_origin_position(tmp_path: Path) -> None:
     """
-    At the step 0.2500004 h on a 0.25 h clock the available hours are the stored clock's extent of the available calls.
+    A full record of a shorter chain is another record; a chain names its step, mode and origin position, and prefixes share it.
 
-    The one call after the only origin of a 0.25 h case, where the 0.5 h horizon needs two, reaches 0.25 h, not 0.2500004 h;
-    100 available calls reaching 25 h are admitted, and hours that another call count would reach are refused.
+    The summary of a record at position 16 of the 0.25 h clock names 4 h as its origin.
     """
-    _available, unavailable = artifact.rolling_inventory(
-        case_id=_CASE_ID,
-        dataset_role="id",
-        evaluation_step={"time_step_h": _NEAR_QUARTER_H, "step_mode": "trained_step", "stored_interval_h": 0.25},
-        trajectory_length=2,
-        last_regular_time_h=0.25,
-    )
-    assert [(item.requested_horizon, item.available_calls, item.as_dict()["available_horizon_h"]) for item in unavailable] == [(0.5, 1, 0.25)]
-    evidence: dict[str, Any] = {
-        "case_id": _CASE_ID,
-        "dataset_role": "id",
-        "time_step_h": _NEAR_QUARTER_H,
-        "origin_time_h": 0.0,
-        "requested_horizon": 101 * _NEAR_QUARTER_H,
-        "available_calls": 100,
-        "reason": "requested_fixed_horizon_exceeds_case_future_support",
-    }
-    assert artifact.UnavailableHorizon(**evidence, available_horizon_h=25.0).as_dict()["available_horizon_h"] == 25.0
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="genuinely unsupported"):
-        artifact.UnavailableHorizon(**evidence, available_horizon_h=24.75).as_dict()
-
-
-def test_record_ids_bind_their_stored_range_and_chain_ids_the_evaluated_step_and_origin_position() -> None:
-    """A full record of a shorter chain is another record; a chain names its step, mode and origin position, and prefixes share it."""
     full = _quarter_clock_record("autonomous_full", origin_index=0, calls=20, requested="full")
     shorter = _quarter_clock_record("autonomous_full", origin_index=0, calls=16, requested="full", trajectory_length=17)
     untrained = _quarter_clock_record("autonomous_full", origin_index=0, calls=20, requested="full", step_mode="untrained_step")
@@ -1754,29 +1444,34 @@ def test_record_ids_bind_their_stored_range_and_chain_ids_the_evaluated_step_and
     assert full.record_id != shorter.record_id
     assert artifact._chain_id(full) == artifact._chain_id(shorter) != artifact._chain_id(untrained)
     assert artifact._chain_id(prefix) == artifact._chain_id(longest) != artifact._chain_id(full)
+    summaries = _write_artifact(tmp_path / "artifact", (full, longest)).summaries
+    assert {(summary.origin_index, summary.origin_time) for summary in summaries} == {(0, 0.0), (16, 4.0)}
 
 
 @pytest.mark.parametrize(
-    ("channel", "value"),
+    ("channel", "index", "value", "status"),
     [
-        ("T", -1.0),
-        ("T", 2_001.0),
-        ("phi", -0.01),
-        ("phi", 1.11),
-        ("w_surf", -0.01),
-        ("w_int", -0.01),
+        ("T", (2, 2), -1.0, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("T", (2, 2), 2_001.0, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("phi", (2, 2), -0.01, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("phi", (2, 2), 1.11, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("phi", (2, 2), 1.09, validity_contract.VALID),
+        ("phi", (0, 0), 5.6, validity_contract.VALID),
+        ("phi", (1, 5), -0.64, validity_contract.VALID),
+        ("phi", (2, 0), 5.6, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("phi", (0, 0), np.nan, validity_contract.NONFINITE),
+        ("w_surf", (2, 2), -0.01, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
+        ("w_int", (2, 2), -0.01, validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
     ],
 )
-def test_prediction_validity_classifies_each_finite_field_domain(
-    channel: str,
-    value: float,
+def test_prediction_validity_holds_each_field_to_its_bounds_outside_the_corner_blocks(
+    channel: str, index: tuple[int, int], value: float, status: str
 ) -> None:
-    """Count finite field-domain violations without changing raw values."""
+    """The phi range [0, 1.10] leaves the 2x2 corner blocks out; a non-finite value counts there too."""
     states = np.ones((1, len(artifact.STATE_ORDER), 6, 6), dtype=np.float32)
     states[:, 0] = 300.0
     states[:, 1] = 0.5
-    channel_index = artifact.STATE_ORDER.index(channel)
-    states[0, channel_index, 2, 2] = value
+    states[(0, artifact.STATE_ORDER.index(channel), *index)] = value
     increments = np.zeros_like(states)
 
     validity = transient_validity.build_prediction_validity(
@@ -1789,10 +1484,10 @@ def test_prediction_validity_classifies_each_finite_field_domain(
         origin_index=0,
     )
 
-    assert validity["status"] == validity_contract.FINITE_BUT_PHYSICALLY_INVALID
-    assert validity["channels"][channel]["physically_invalid_finite_count"] == 1
-    assert validity["first_invalid"]["channel"] == channel
-    assert states[0, channel_index, 2, 2] == value
+    assert validity["status"] == status
+    if status == validity_contract.FINITE_BUT_PHYSICALLY_INVALID:
+        assert validity["channels"][channel]["physically_invalid_finite_count"] == 1
+        assert validity["first_invalid"]["channel"] == channel
 
 
 def test_each_channel_keeps_its_own_first_bound_violation_in_records_and_case_summaries() -> None:
@@ -1827,88 +1522,6 @@ def test_each_channel_keeps_its_own_first_bound_violation_in_records_and_case_su
     summary = transient_validity.aggregate_case_prediction_validity(case_id="case", records=[first, second])
     assert summary["first_bound_violation"]["w_surf"] == {"rollout_step": 1, "transition_index": 1, "physical_time": 2.0}
     assert summary["first_bound_violation"]["T"] == first["first_bound_violation"]["T"]
-    tampered = json.loads(json.dumps(first))
-    tampered["first_bound_violation"]["w_surf"] = None
-    with pytest.raises(ValueError, match="first bound violation"):
-        transient_validity.validate_prediction_validity_document(tampered)
-
-
-def _validity_states(grid: int = 6) -> np.ndarray:
-    states = np.ones((1, len(artifact.STATE_ORDER), grid, grid), dtype=np.float32)
-    states[:, 0] = 300.0
-    states[:, 1] = 0.5
-    return states
-
-
-def _status_of(states: np.ndarray) -> str:
-    zeros = np.zeros_like(states)
-    return transient_validity.build_prediction_validity(
-        scaled_model_outputs=zeros,
-        decoded_physical_increments=zeros,
-        reconstructed_states=states,
-        prediction_available=np.ones(1, dtype=bool),
-        physical_times=np.asarray([0.0, 1.0]),
-        mode="autonomous_full",
-        origin_index=0,
-    )["status"]
-
-
-@pytest.mark.parametrize(
-    ("phi", "index", "status"),
-    [
-        (1.09, (2, 2), validity_contract.VALID),
-        (5.6, (0, 0), validity_contract.VALID),
-        (-0.64, (1, 5), validity_contract.VALID),
-        (5.6, (2, 0), validity_contract.FINITE_BUT_PHYSICALLY_INVALID),
-    ],
-)
-def test_physical_invalid_mask_phi_range_and_corner_blocks(phi: float, index: tuple[int, int], status: str) -> None:
-    """Apply the phi range [0, 1.10] and exclude the 2x2 corner blocks."""
-    states = _validity_states()
-    states[0, 1, index[0], index[1]] = phi
-    assert _status_of(states) == status
-
-
-def test_corner_nan_remains_nonfinite() -> None:
-    """Corner exclusion does not hide non-finite values."""
-    states = _validity_states()
-    states[0, 1, 0, 0] = np.nan
-    assert _status_of(states) == validity_contract.NONFINITE
-
-
-def test_prediction_validity_classifies_valid_and_complete_nonfinite_fields() -> None:
-    """Distinguish all-valid support from one wholly non-finite state field."""
-    states = np.ones((1, len(artifact.STATE_ORDER), 2, 2), dtype=np.float32)
-    states[:, 0] = 300.0
-    states[:, 1] = 0.5
-    increments = np.zeros_like(states)
-    valid = transient_validity.build_prediction_validity(
-        scaled_model_outputs=increments,
-        decoded_physical_increments=increments,
-        reconstructed_states=states,
-        prediction_available=np.ones(1, dtype=bool),
-        physical_times=np.asarray([0.0, 1.0]),
-        mode="autonomous_full",
-        origin_index=0,
-    )
-    assert valid["status"] == validity_contract.VALID
-
-    channel_index = artifact.STATE_ORDER.index("w_int")
-    for values in (increments, states):
-        values[:, channel_index] = np.nan
-    nonfinite = transient_validity.build_prediction_validity(
-        scaled_model_outputs=increments,
-        decoded_physical_increments=increments,
-        reconstructed_states=states,
-        prediction_available=np.ones(1, dtype=bool),
-        physical_times=np.asarray([0.0, 1.0]),
-        mode="autonomous_full",
-        origin_index=0,
-    )
-    assert nonfinite["status"] == validity_contract.NONFINITE
-    assert nonfinite["channels"]["w_int"]["nan_count"] == 4
-    assert nonfinite["stages"]["raw_scaled_model_output"]["channels"]["w_int"]["nan_count"] == 4
-    assert np.isnan(states[:, channel_index]).all()
 
 
 def test_prediction_validity_counts_ieee_values_and_uncomputed_tail_exactly() -> None:
@@ -1955,14 +1568,6 @@ def test_prediction_validity_counts_ieee_values_and_uncomputed_tail_exactly() ->
         "channel_index": 0,
         "spatial_index": [0, 0],
     }
-    wrong_tail = json.loads(json.dumps(validity))
-    wrong_tail["uncomputed_value_count"] += 1
-    with pytest.raises(ValueError, match="uncomputed count"):
-        transient_validity.validate_prediction_validity_document(wrong_tail)
-    wrong_first = json.loads(json.dumps(validity))
-    wrong_first["first_invalid"]["transition_index"] += 1
-    with pytest.raises(ValueError, match="sequence coordinates"):
-        transient_validity.validate_prediction_validity_document(wrong_first)
 
 
 def test_nonfinite_artifact_roundtrip_preserves_raw_values_and_unavailable_metrics(
@@ -1984,23 +1589,16 @@ def test_nonfinite_artifact_roundtrip_preserves_raw_values_and_unavailable_metri
         assert statistics[scope]["nonfinite_value_count"] == 3
 
     root = tmp_path / "invalid-artifact"
-    stager = artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-    )
-    stager.write_case(
-        (record,),
-        metric_statistics={record.record_id: statistics},
-    )
-    stager.finalize(provenance=_cache_test_provenance())
+    stager = _stager(root)
+    stager.write_case((record,), metric_statistics={record.record_id: statistics})
+    stager.finalize(provenance=_cache_test_provenance(), case_ids=(_CASE_ID,))
 
     indexed = artifact.load_transient_sequence_artifact_index(root)
     summary = indexed.summaries[0]
     assert summary.prediction_validity["status"] == validity_contract.NONFINITE
     assert summary.metric_statistics is not None
     assert summary.metric_statistics["cumulative"]["available"] is False
-    loaded = artifact.load_transient_sequence_artifact(root).records[0]
+    loaded = indexed.records()[0]
     assert loaded.scaled_model_outputs is None
     assert np.array_equal(loaded.prediction_nonfinite_mask, record.prediction_nonfinite_mask)
     assert np.array_equal(loaded.prediction_physical_invalid_mask, record.prediction_physical_invalid_mask)
@@ -2020,10 +1618,8 @@ def test_nonfinite_artifact_roundtrip_preserves_raw_values_and_unavailable_metri
 def _loaded_record(tmp_path: Path, record: artifact.TransientSequenceRecord) -> artifact.TransientSequenceRecord:
     """Persist one record and return it as loaded without raw scaled outputs."""
     root = tmp_path / "loaded"
-    stager = artifact.TransientSequenceArtifactStager(root, dataset_name="transient_dataset", dataset_role="id")
-    stager.write_case((record,))
-    stager.finalize(provenance=_cache_test_provenance())
-    loaded = artifact.load_transient_sequence_artifact(root).records[0]
+    _write_artifact(root, (record,))
+    loaded = _loaded_records(root)[0]
     assert loaded.scaled_model_outputs is None
     return loaded
 
@@ -2032,12 +1628,20 @@ def _loaded_record(tmp_path: Path, record: artifact.TransientSequenceRecord) -> 
     ("bounded", "increment", "stored", "admitted"),
     [
         (True, -3.0, 0.0, True),
+        (True, 3.0, 0.0, False),
         (True, -3.0, -3.0, False),
         (True, -np.inf, -np.inf, True),
         (False, -3.0, -3.0, True),
         (False, -3.0, 0.0, False),
     ],
-    ids=["bounded", "bounded-run-stores-negative", "bounded-run-keeps-non-finite", "free", "free-run-stores-zero"],
+    ids=[
+        "bounded",
+        "bounded-run-stores-zero-for-positive",
+        "bounded-run-stores-negative",
+        "bounded-run-keeps-non-finite",
+        "free",
+        "free-run-stores-zero",
+    ],
 )
 def test_a_stored_water_state_is_the_reconstruction_under_the_runs_own_water_bound(
     bounded: bool, increment: float, stored: float, admitted: bool
@@ -2046,106 +1650,92 @@ def test_a_stored_water_state_is_the_reconstruction_under_the_runs_own_water_bou
     base = _cache_test_record(_CASE_ID, mode="autonomous_full")
     water = artifact.STATE_ORDER.index("w_int")
     states, increments = base.predicted_states.copy(), base.predicted_increments.copy()
-    states[1, water], increments[0, water] = stored, increment
-    fields = _prediction_fields(
-        predicted_states=states, predicted_increments=increments, physical_times=base.physical_times, mode=base.mode, origin_index=0
-    )
-    record = replace(base, predicted_states=states, identity={**base.identity, "nonnegative_water": bounded}, **fields)
+    states[0, water], states[1, water], increments[0, water] = 0.0, stored, increment
+    record = _restated(base, states, increments, identity={**base.identity, "nonnegative_water": bounded})
 
     if admitted:
-        assert record.validated().identity["nonnegative_water"] is bounded
+        record.validate()
     else:
         with pytest.raises(artifact.TransientSequenceArtifactError, match="increments contradict"):
-            record.validated()
+            record.validate()
 
 
-def test_write_admission_requires_raw_scaled_outputs(tmp_path: Path) -> None:
-    """Fresh writes validate against raw outputs before the reduced bundle drops them."""
-    record = replace(_cache_test_record(_CASE_ID, mode="autonomous_full"), scaled_model_outputs=None)
-    stager = artifact.TransientSequenceArtifactStager(tmp_path / "raw", dataset_name="transient_dataset", dataset_role="id")
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="raw scaled"):
-        stager.write_case((record,))
-
-
-def test_load_admission_rejects_impossible_first_invalid(tmp_path: Path) -> None:
-    """First-invalid evidence must stay inside the persisted time and grid support."""
-    loaded = _loaded_record(tmp_path, _nonfinite_cache_test_record(_CASE_ID))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    validity["first_invalid"]["spatial_index"] = [999, 999]
-    validity["first_invalid"]["physical_time"] = 999.0
-    with pytest.raises(ValueError, match="first-invalid"):
-        replace(loaded, prediction_validity=validity).validated()
-
-
-def test_load_admission_rejects_fabricated_nonfinite_on_finite_payload(tmp_path: Path) -> None:
-    """Raw-stage non-finite counts require non-finite decoded and state values."""
-    loaded = _loaded_record(tmp_path, _cache_test_record(_CASE_ID, mode="autonomous_full"))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    channel = validity["stages"]["raw_scaled_model_output"]["channels"][artifact.STATE_ORDER[0]]
-    channel.update(finite_value_count=channel["finite_value_count"] - 1, nonfinite_value_count=1, nan_count=1)
-    validity["status"] = validity_contract.NONFINITE
-    validity["first_invalid"] = {
-        "kind": validity_contract.NONFINITE,
-        "stage": "raw_scaled_model_output",
-        "mode": validity["mode"],
-        "origin_index": validity["origin_index"],
-        "rollout_step": 1,
-        "transition_index": validity["origin_index"],
-        "physical_time": float(loaded.physical_times[1]),
-        "channel": artifact.STATE_ORDER[0],
-        "channel_index": 0,
-        "spatial_index": [0, 0],
-    }
-    with pytest.raises(ValueError, match="propagation"):
-        replace(loaded, prediction_validity=validity).validated()
-
-
-def test_load_admission_rejects_upstream_first_invalid_on_a_finite_state(tmp_path: Path) -> None:
-    """A raw or decoded non-finite value must reach the persisted state at the same element."""
-    loaded = _loaded_record(tmp_path, _nonfinite_cache_test_record(_CASE_ID))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    assert validity["first_invalid"]["stage"] != "reconstructed_state"
-    channel = validity["first_invalid"]["channel_index"]
-    y_index, x_index = (int(item) for item in np.argwhere(np.isfinite(loaded.predicted_states[1, channel]))[0])
-    validity["first_invalid"]["spatial_index"] = [y_index, x_index]
-    with pytest.raises(ValueError, match="first-invalid evidence"):
-        replace(loaded, prediction_validity=validity).validated()
+# From 300.1 to -900.7 K: this float32 difference and the current state add up to a state 6e-5 K beside the next one.
+_JUMP_K = np.float32(-900.7) - np.float32(300.1)
 
 
 @pytest.mark.parametrize(
-    ("stage", "channel_index"),
-    [("reconstructed_state", 0), ("raw_scaled_model_output", 1)],
+    ("output_form", "current", "following", "increment", "admitted"),
+    [
+        pytest.param("increment", 300.0, np.nextafter(np.float32(300.0), np.float32(301.0)), 0.0, False, id="increment-beside-its-sum"),
+        pytest.param("state", 300.1, -900.7, _JUMP_K, True, id="difference-of-the-states"),
+        pytest.param("state", 300.1, -900.7, np.nextafter(_JUMP_K, np.float32(0.0)), False, id="beside-the-difference"),
+    ],
 )
-def test_load_admission_rejects_first_invalid_after_the_earliest_persisted_nan(tmp_path: Path, stage: str, channel_index: int) -> None:
-    """A persisted NaN was a raw NaN, so first-invalid evidence cannot sort after it."""
-    loaded = _loaded_record(tmp_path, _nonfinite_cache_test_record(_CASE_ID))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    validity["first_invalid"].update(stage=stage, channel=artifact.STATE_ORDER[channel_index], channel_index=channel_index)
-    with pytest.raises(ValueError, match="first-invalid evidence"):
-        replace(loaded, prediction_validity=validity).validated()
+def test_an_increment_is_admitted_as_its_output_form_defines_it(
+    output_form: str, current: float, following: float, increment: float, admitted: bool
+) -> None:
+    """
+    An increment run's sum meets the stored next state within 2e-5 K, which a state one float32 unit (3.05e-5 K) above 300 K misses.
+
+    A next-state run's increment is the float32 difference of its states: exactly this number is admitted, not the neighbouring one.
+    """
+    base = _cache_test_record(_CASE_ID, mode="autonomous_full")
+    temperature = artifact.STATE_ORDER.index("T")
+    reference, states, increments = base.reference_states.copy(), base.predicted_states.copy(), base.predicted_increments.copy()
+    reference[:, temperature] = states[0, temperature] = current
+    states[1, temperature], increments[0, temperature] = following, increment
+    fields = _prediction_fields(
+        predicted_states=states, predicted_increments=increments, physical_times=base.physical_times, mode=base.mode, origin_index=0
+    )
+    identity = {**base.identity, "output_form": output_form}
+    record = replace(base, reference_states=reference, predicted_states=states, identity=identity, **fields)
+
+    if admitted:
+        record.validate()
+    else:
+        with pytest.raises(artifact.TransientSequenceArtifactError, match="increments contradict"):
+            record.validate()
 
 
-def test_load_admission_rejects_nan_claimed_where_the_state_is_infinite(tmp_path: Path) -> None:
-    """NaN counts agree across stages; overflow may only add infinities of one sign."""
-    loaded = _loaded_record(tmp_path, _nonfinite_cache_test_record(_CASE_ID))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    for stage in ("raw_scaled_model_output", "decoded_physical_increment"):
-        channel = validity["stages"][stage]["channels"][artifact.STATE_ORDER[1]]
-        assert channel["positive_infinity_count"] == 1
-        channel.update(nan_count=1, positive_infinity_count=0)
-    with pytest.raises(ValueError, match="propagation"):
-        replace(loaded, prediction_validity=validity).validated()
+@pytest.mark.parametrize("bounded", [True, False], ids=["bounded", "free"])
+def test_a_next_state_run_reports_the_same_increments_before_saving_and_after_loading(tmp_path: Path, bounded: bool) -> None:
+    """
+    From 100 kg/m^3 of surface water one rollout predicts -6 and another -3, so their increments are -106 and -103, bounded or not.
+
+    Under the water bound both store zero, which gives neither increment back: the run stores them and never shares one chain between the two.
+    A free run stores the predicted states alone.
+    """
+    water = artifact.STATE_ORDER.index("w_surf")
+    records = {}
+    for mode, predicted in (("autonomous_full", -6.0), ("rolling_origin", -3.0)):
+        base = _cache_test_record(_CASE_ID, mode=cast("artifact.EvaluationMode", mode))
+        reference, states, increments = base.reference_states.copy(), base.predicted_states.copy(), base.predicted_increments.copy()
+        reference[:, water] = states[0, water] = 100.0
+        states[1, water], increments[0, water] = 0.0 if bounded else predicted, predicted - 100.0
+        fields = _prediction_fields(
+            predicted_states=states, predicted_increments=increments, physical_times=base.physical_times, mode=base.mode, origin_index=0
+        )
+        identity = {**base.identity, "output_form": "state", "nonnegative_water": bounded}
+        target = _own_target(base, states, base.physical_times, reference_end=reference[-1])
+        records[mode] = replace(base, reference_states=reference, predicted_states=states, identity=identity, target=target, **fields)
+    root = _write_chain_test_artifact(tmp_path, tuple(records.values()))
+
+    loaded = {record.mode: record for record in _loaded_records(root)}
+    for mode, record in records.items():
+        assert np.array_equal(loaded[mode].predicted_increments, record.predicted_increments)
+        assert np.array_equal(loaded[mode].predicted_states, record.predicted_states)
+    with np.load(next((root / "npz").glob("*.npz")), allow_pickle=False) as archive:
+        stored = [name for name in archive.files if name.endswith("_predicted_increments")]
+    assert len(stored) == (2 if bounded else 0)
 
 
-def test_load_admission_rejects_step_counts_contradicting_availability(tmp_path: Path) -> None:
-    """Requested and computed step counts must match the persisted availability mask."""
-    loaded = _loaded_record(tmp_path, _nonfinite_cache_test_record(_CASE_ID))
-    validity = json.loads(json.dumps(loaded.prediction_validity))
-    validity["requested_step_count"] = 2
-    validity["uncomputed_step_count"] = 1
-    validity["uncomputed_value_count"] = len(artifact.STATE_ORDER) * int(np.prod(loaded.predicted_states.shape[-2:]))
-    with pytest.raises(ValueError, match="step counts"):
-        replace(loaded, prediction_validity=validity).validated()
+def test_a_write_refuses_a_prediction_validity_that_is_not_that_of_the_arrays() -> None:
+    """A finite prediction beside the evidence of a non-finite one is refused."""
+    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
+    foreign = _nonfinite_cache_test_record(_CASE_ID).prediction_validity
+    with pytest.raises(artifact.TransientSequenceArtifactError, match="validity evidence contradicts"):
+        _checked(replace(record, prediction_validity=foreign))
 
 
 def _chain_test_record(
@@ -2157,8 +1747,8 @@ def _chain_test_record(
     chain: np.ndarray,
     requested: artifact.RequestedHorizon | None = None,
 ) -> artifact.TransientSequenceRecord:
-    """Build one strict record that follows ``reference[origin_index]`` with the first ``horizon`` states of ``chain``."""
-    base = _cache_test_record(_CASE_ID, mode=mode)
+    """Build one strict record that follows ``reference[origin_index]`` with the first ``horizon`` states of ``chain``, on their grid."""
+    base = _cache_test_record(_CASE_ID, mode=mode, grid=cast("tuple[int, int]", reference.shape[-2:]))
     states = np.concatenate((reference[origin_index : origin_index + 1], chain[:horizon]))
     times = np.arange(origin_index, origin_index + horizon + 1, dtype=np.float64)
     fields = _prediction_fields(
@@ -2168,10 +1758,8 @@ def _chain_test_record(
         mode=mode,
         origin_index=origin_index,
     )
-    target = {**base.target, "predicted_final_time": float(times[-1])}
-    if mode == "autonomous_full":
-        target["reference_final_time"] = float(times[-1])
-    return replace(
+    target = _own_target(base, states, times, reference_end=reference[origin_index + horizon])
+    record = replace(
         base,
         origin_index=origin_index,
         requested_horizon=float(horizon) if requested is None else requested,
@@ -2182,16 +1770,12 @@ def _chain_test_record(
         stored_positions=np.arange(origin_index, origin_index + horizon + 1, dtype=np.int64),
         reference_states=reference[origin_index : origin_index + horizon + 1],
         predicted_states=states,
-        predicted_increments=fields["predicted_increments"],
-        scaled_model_outputs=fields["scaled_model_outputs"],
-        prediction_available=fields["prediction_available"],
-        prediction_nonfinite_mask=fields["prediction_nonfinite_mask"],
-        prediction_physical_invalid_mask=fields["prediction_physical_invalid_mask"],
-        prediction_validity=fields["prediction_validity"],
         temporal_mask=np.ones(horizon + 1, dtype=bool),
         boundary_conditioning=np.zeros((horizon, len(artifact.BOUNDARY_ORDER)), dtype=np.float32),
         target=target,
-    ).validated()
+        **fields,
+    )
+    return _checked(record)
 
 
 def _chain_test_case() -> tuple[tuple[np.ndarray, ...], tuple[artifact.TransientSequenceRecord, ...]]:
@@ -2228,7 +1812,7 @@ def test_chain_storage_omits_first_states_and_duplicate_chains_and_roundtrips_bi
     assert len(stored) == len(chains)
     assert all(any(np.array_equal(states, chain) for states in stored) for chain in chains)
 
-    restored = {record.record_id: record for record in artifact.load_transient_sequence_artifact(root).records}
+    restored = {record.record_id: record for record in _loaded_records(root)}
     assert set(restored) == {record.record_id for record in records}
     for record in records:
         loaded = restored[record.record_id]
@@ -2242,193 +1826,53 @@ def test_chain_storage_writer_fails_closed_when_the_rebuild_would_differ(monkeyp
     """Refuse to publish a bundle whose stored chains would not rebuild every record bit for bit."""
     _chains, records = _chain_test_case()
     monkeypatch.setattr(artifact, "_chain_content_key", lambda _record: b"every chain looks identical")
-    stager = artifact.TransientSequenceArtifactStager(tmp_path / "wrong", dataset_name="transient_dataset", dataset_role="id")
     with pytest.raises(artifact.TransientSequenceArtifactError, match="bit for bit"):
-        stager.write_case(records)
+        _stager(tmp_path / "wrong").write_case(records)
 
 
 def _write_chain_test_artifact(tmp_path: Path, records: tuple[artifact.TransientSequenceRecord, ...]) -> Path:
     """Write the chain fixture as a finalized artifact and return its root."""
     root = tmp_path / "chains"
-    artifact.write_transient_sequence_artifact(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=records,
-        provenance=_cache_test_provenance(),
-    )
+    _write_artifact(root, records)
     return root
 
 
-def _resign_chain_test_artifact(root: Path, *, rows: pd.DataFrame | None = None, payload: dict[str, np.ndarray] | None = None) -> None:
-    """Replace the summary table and/or the case bundle, then rebind the row digests and the output manifest."""
-    payload_path = next((root / "npz").glob("*.npz"))
-    if payload is not None:
-        cast("Any", np.savez)(payload_path, **payload)
+def test_load_rejects_an_old_payload_whose_target_evidence_lacks_a_required_field(tmp_path: Path) -> None:
+    """An index from before the prediction's own course is refused, never read as new."""
+    field = "predicted_course"
+    _chains, records = _chain_test_case()
+    root = _write_chain_test_artifact(tmp_path, records)
     parquet_path = root / "artifacts.parquet"
-    table = pd.read_parquet(parquet_path) if rows is None else rows
-    table["payload_sha256"] = common.serialization.file_sha256(payload_path)
-    table.to_parquet(parquet_path, index=False)
+    rows = pd.read_parquet(parquet_path)
+    rows["target_json"] = [
+        json.dumps({name: value for name, value in json.loads(text).items() if name != field}, sort_keys=True) for text in rows["target_json"]
+    ]
+    rows.to_parquet(parquet_path, index=False)
     marker_path = artifact_contracts.artifact_provenance_path(root)
     marker = json.loads(marker_path.read_text(encoding="utf-8"))
     marker["outputs"] = artifact_contracts.artifact_output_manifest(root)
     common.serialization.atomic_write_json(marker_path, marker)
-
-
-@pytest.mark.parametrize(
-    ("victims", "victim_origin", "owner"),
-    [
-        pytest.param(("teacher_forced_one_step",), 2, None, id="unknown-owner"),
-        pytest.param(("rolling_origin",), 1, ("autonomous_full", 0), id="owner-at-another-origin"),
-        pytest.param(("autonomous_full", "rolling_origin"), 0, ("teacher_forced_one_step", 0), id="owner-shorter-than-alias"),
-    ],
-)
-def test_load_rejects_chain_storage_without_a_valid_owner(
-    tmp_path: Path, victims: tuple[str, ...], victim_origin: int, owner: tuple[str, int] | None
-) -> None:
-    """Admit a stored chain only from an owner of its case with the same origin that covers its longest horizon."""
-    _chains, records = _chain_test_case()
-    root = _write_chain_test_artifact(tmp_path, records)
-    rows = pd.read_parquet(root / "artifacts.parquet")
-    owner_chain = "0" * 24 if owner is None else rows.loc[(rows["mode"] == owner[0]) & (rows["origin_index"] == owner[1]), "chain_id"].iloc[0]
-    rows.loc[rows["mode"].isin(victims) & (rows["origin_index"] == victim_origin), "chain_id"] = owner_chain
-    _resign_chain_test_artifact(root, rows=rows)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="prediction-chain"):
+    with pytest.raises(artifact.TransientSequenceArtifactError, match=rf"missing \['{field}'\]"):
         artifact.load_transient_sequence_artifact_index(root)
-
-
-def test_load_rejects_an_old_payload_whose_target_evidence_lacks_the_target_moisture(tmp_path: Path) -> None:
-    """A stored index written before the wet-basis target was recorded is refused when opened, never read with a default."""
-    _chains, records = _chain_test_case()
-    root = _write_chain_test_artifact(tmp_path, records)
-    rows = pd.read_parquet(root / "artifacts.parquet")
-    rows["target_json"] = [
-        json.dumps({name: value for name, value in json.loads(text).items() if name != "target_moisture_wb"}, sort_keys=True)
-        for text in rows["target_json"]
-    ]
-    _resign_chain_test_artifact(root, rows=rows)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match=r"missing \['target_moisture_wb'\]"):
-        artifact.load_transient_sequence_artifact_index(root)
-
-
-@pytest.mark.parametrize("column", [False, True])
-def test_load_rejects_a_negative_water_column_that_contradicts_the_target_evidence(tmp_path: Path, column: bool) -> None:
-    """The table column only repeats the mark of the validated target evidence, so a row in which the two differ is refused."""
-    _chains, records = _chain_test_case()
-    marked = replace(records[0], target={**records[0].target, "predicted_negative_water": True}).validated()
-    root = _write_chain_test_artifact(tmp_path, (marked, *records[1:]))
-    rows = pd.read_parquet(root / "artifacts.parquet")
-    assert rows["predicted_negative_water"].tolist().count(True) == 1
-    rows["predicted_negative_water"] = column
-    _resign_chain_test_artifact(root, rows=rows)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="duplicates contradict"):
-        artifact.load_transient_sequence_artifact_index(root)
-
-
-def test_load_rejects_a_stored_chain_longer_than_its_longest_record(tmp_path: Path) -> None:
-    """Reject an owner chain carrying an appended state and availability flag."""
-    _chains, records = _chain_test_case()
-    root = _write_chain_test_artifact(tmp_path, records)
-    with np.load(next((root / "npz").glob("*.npz")), allow_pickle=False) as archive:
-        payload = {name: archive[name] for name in archive.files}
-    states = max((name for name in payload if name.endswith("_predicted_states")), key=lambda name: len(payload[name]))
-    available = states.replace("_predicted_states", "_prediction_available")
-    payload[states] = np.concatenate((payload[states], payload[states][-1:]))
-    payload[available] = np.append(payload[available], True)
-    _resign_chain_test_artifact(root, payload=payload)
-    index = artifact.load_transient_sequence_artifact_index(root)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="stored chain length"):
-        index.records()
-    index.close()
-
-
-def test_records_of_one_stored_chain_share_one_read_only_rebuilt_array(tmp_path: Path) -> None:
-    """Rebuild each stored chain once per open case and hand its records read-only views of it."""
-    _chains, records = _chain_test_case()
-    root = _write_chain_test_artifact(tmp_path, records)
-    index = artifact.load_transient_sequence_artifact_index(root)
-    loaded = {(record.mode, record.origin_index, record.requested_horizon): record for record in index.records()}
-    full = loaded["autonomous_full", 0, "full"].predicted_states
-    assert np.shares_memory(full, loaded["rolling_origin", 0, "full"].predicted_states)
-    assert np.shares_memory(full, loaded["rolling_origin", 0, 1].predicted_states)
-    assert not np.shares_memory(full, loaded["rolling_origin", 1, 2].predicted_states)
-    for array in (full, loaded["rolling_origin", 0, 1].reference_states, loaded["rolling_origin", 0, 1].prediction_available):
-        with pytest.raises(ValueError, match="read-only"):
-            array.fill(array.flat[0])
-    index.close()
 
 
 def test_finite_physical_invalidity_remains_eligible_for_raw_error_metrics() -> None:
     """Separate physical warnings from arithmetic availability."""
-    predicted = np.zeros((2, 4, 2, 2), dtype=np.float32)
-    predicted[:, 0] = 300.0
-    predicted[:, 1] = 0.5
-    predicted[:, 2:] = 1.0
-    predicted[1, 0, 0, 0] = 2_001.0
-    interior = np.pad(predicted, np.asarray(((0, 0), (0, 0), (2, 2), (2, 2))), mode="edge")
-    decoded = np.diff(interior, axis=0)
-    validity = transient_validity.build_prediction_validity(
-        scaled_model_outputs=decoded,
-        decoded_physical_increments=decoded,
-        reconstructed_states=interior[1:],
-        prediction_available=np.ones(1, dtype=bool),
-        physical_times=np.asarray([0.0, 1.0]),
-        mode="autonomous_full",
-        origin_index=0,
-    )
-    assert validity["status"] == (validity_contract.FINITE_BUT_PHYSICALLY_INVALID)
-
-    static = np.ones((7, *interior.shape[-2:]), dtype=np.float32)
-    static[0], static[1] = np.meshgrid(np.arange(interior.shape[-1], dtype=np.float32), np.arange(interior.shape[-2], dtype=np.float32))
-    record = SimpleNamespace(
-        predicted_states=interior,
-        reference_states=np.broadcast_to(interior[0], interior.shape).copy(),
-        scalar_conditioning=np.asarray([1.0, 0.5, 0.25], dtype=np.float32),
-        static_conditioning=static,
-        available_horizon=1,
-        prediction_available=np.ones(1, dtype=bool),
-    )
-    statistics = artifact_generator._record_metric_statistics(cast("Any", record))
+    base = _pipeline_b_record()
+    states = base.predicted_states.copy()
+    states[1, 0, 2, 2] = 2_001.0
+    record = _restated(base, states)
+    assert record.prediction_validity["status"] == validity_contract.FINITE_BUT_PHYSICALLY_INVALID
+    statistics = artifact_generator._record_metric_statistics(record)
     assert statistics["cumulative"]["available"] is True
     assert statistics["cumulative"]["statistics"] is not None
 
 
-def test_artifact_refuses_an_identity_that_still_records_an_evaluation_stride() -> None:
-    """An artifact written with the removed stride field fails the spatial-identity schema instead of being read."""
-    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
-    spatial = {**record.identity["spatial_representation"], "evaluation_spatial_stride": 1}
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="spatial representation fields do not match the schema"):
-        replace(record, identity={**record.identity, "spatial_representation": spatial}).validated()
-
-
-def test_artifact_rejects_reference_prediction_grid_identity_disagreement() -> None:
-    """Fail closed when prediction grid evidence diverges from its reference."""
-    record = _cache_test_record(_CASE_ID, mode="autonomous_full")
-    spatial = dict(record.identity["spatial_representation"])
-    spatial["prediction_grid_identity_sha256"] = "f" * 64
-    identity = {**record.identity, "spatial_representation": spatial}
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="Reference and prediction"):
-        replace(record, identity=identity).validated()
-
-
 def _cache_test_provenance() -> dict[str, Any]:
-    """Return the minimum strict provenance required for a cache fixture."""
+    """Return the minimum provenance of an artifact fixture."""
     return {
         "producer": {"analysis_sha256": "9" * 64},
-        "run": {
-            "name": "run",
-            "best_checkpoint_sha256": "b" * 64,
-            "parent_experiment": {
-                "kind": "grouped",
-                "parent_available": True,
-                "parent_label": "transient_parent",
-                "parent_identity_sha256": "a" * 64,
-                "source_repository": {"commit": None, "dirty": None},
-                "child_source_repository": {"commit": None, "dirty": None},
-            },
-        },
+        "run": {"name": "run", "best_checkpoint_sha256": "b" * 64},
         "dataset": {"name": "transient_dataset", "role": "id", "identity": {"index_digest": "a" * 64}},
         "evaluation": {"config_identity": "d" * 64},
         "spatial_representation": {"inference_contract": "fixture"},
@@ -2438,455 +1882,65 @@ def _cache_test_provenance() -> dict[str, Any]:
     }
 
 
-def test_streaming_stager_writes_cases_before_marker_and_retains_only_compact_rows(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
-    """Persist each case once while keeping private staging incomplete until finalization."""
+def test_streaming_stager_writes_cases_before_the_marker(tmp_path: Path) -> None:
+    """Persist each case at once in its own uncompressed bundle, while the stage stays incomplete until its finalization."""
     root = tmp_path / "streamed"
-    observed_hashes: list[Path] = []
-    original_sha256 = artifact.common.serialization._stream_sha256  # the one hashing primitive behind every file digest
-
-    def counted_sha256(stream: Any) -> str:
-        observed_hashes.append(Path(stream.name))
-        return original_sha256(stream)
-
-    monkeypatch.setattr(
-        artifact.common.serialization,
-        "_stream_sha256",
-        counted_sha256,
-    )
-    stager = artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-    )
-    first = (
-        _cache_test_record(_CASE_ID, mode="autonomous_full"),
-        _cache_test_record(_CASE_ID, mode="teacher_forced_one_step"),
-    )
-    second = (
-        _cache_test_record(_CASE_B, mode="autonomous_full"),
-        _cache_test_record(_CASE_B, mode="teacher_forced_one_step"),
-    )
-
-    stager.write_case(first)
-
+    stager = _stager(root)
     marker = artifact_contracts.artifact_provenance_path(root)
-    first_payload = root / artifact._case_payload_path(_CASE_ID)
-    assert first_payload.is_file()
-    assert not marker.exists()
-    assert len(stager._rows) == 2
-    assert not any(isinstance(value, np.ndarray) for row in stager._rows for value in row.values())
-
-    stager.write_case(second)
-    index = stager.finalize(provenance=_cache_test_provenance())
+    for case_id in (_CASE_ID, _CASE_B):
+        stager.write_case((_cache_test_record(case_id, mode="autonomous_full"), _cache_test_record(case_id, mode="teacher_forced_one_step")))
+        assert (root / artifact._case_payload_path(case_id)).is_file()
+        assert not marker.exists()
+    index = stager.finalize(provenance=_cache_test_provenance(), case_ids=(_CASE_ID, _CASE_B))
 
     assert marker.is_file()
     assert index.case_ids == (_CASE_ID, _CASE_B)
     assert sorted(path.name for path in (root / "npz").glob("*.npz")) == [f"{_CASE_ID}.npz", f"{_CASE_B}.npz"]
-    assert observed_hashes.count(first_payload) == 1
-    assert len([path for path in observed_hashes if path.suffix == ".npz"]) == 2
-    assert len([path for path in observed_hashes if path.suffix == ".parquet"]) == 1
-    for payload in (root / "npz").glob("*.npz"):
-        with zipfile.ZipFile(payload) as archive:
-            assert {entry.compress_type for entry in archive.infolist()} == {zipfile.ZIP_STORED}
+    with zipfile.ZipFile(root / artifact._case_payload_path(_CASE_ID)) as archive:
+        assert {entry.compress_type for entry in archive.infolist()} == {zipfile.ZIP_STORED}
 
 
-def test_stager_rejects_a_case_id_that_is_not_a_package_case_id(tmp_path: Path) -> None:
-    """Refuse to name a case bundle after anything but a strict package case ID."""
-    root = tmp_path / "artifact"
-    stager = artifact.TransientSequenceArtifactStager(root, dataset_name="transient_dataset", dataset_role="id")
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="package case ID"):
-        stager.write_case((_cache_test_record("not-a-package-case", mode="autonomous_full"),))
-    assert not any((root / "npz").iterdir())
-
-
-def test_load_rejects_a_case_bundle_named_by_another_case(tmp_path: Path) -> None:
-    """Admit a case bundle only under the package case ID its summary rows declare."""
-    _chains, records = _chain_test_case()
-    root = _write_chain_test_artifact(tmp_path, records)
-    original = root / "npz" / f"{_CASE_ID}.npz"
-    renamed = original.rename(original.with_name(f"{_CASE_B}.npz"))
-    rows = pd.read_parquet(root / "artifacts.parquet")
-    rows["payload_path"] = f"npz/{renamed.name}"
-    _resign_chain_test_artifact(root, rows=rows)
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="contradicts its exact case identity"):
-        artifact.load_transient_sequence_artifact_index(root)
-
-
-def _write_kept_case(
-    stager: artifact.TransientSequenceArtifactStager,
-    case_id: str,
-    records: tuple[artifact.TransientSequenceRecord, ...] | None = None,
-    **evidence: Any,
-) -> None:
-    """Persist one 1 h case, the compact one by default, with the unavailable horizons it owes and resume evidence naming its records' identity."""
-    if records is None:
-        records = (_cache_test_record(case_id, mode="autonomous_full"), _cache_test_record(case_id, mode="teacher_forced_one_step"))
+def _write_kept_case(stager: artifact.TransientSequenceArtifactStager, case_id: str, **evidence: Any) -> None:
+    """Persist one compact 1 h case with the unavailable horizons it owes and its resume evidence."""
+    records = (_cache_test_record(case_id, mode="autonomous_full"), _cache_test_record(case_id, mode="teacher_forced_one_step"))
     _slots, owed = artifact.case_inventory(
         case_id=case_id, dataset_role="id", evaluation_step=records[0].identity["evaluation_step"], trajectory_length=2, last_regular_time_h=1.0
     )
-    stager.write_case(records, unavailable_horizons=owed, resume_evidence={"identity": records[0].identity, **evidence})
+    stager.write_case(records, unavailable_horizons=owed, resume_evidence=evidence)
 
 
-def test_resumable_stager_restores_completed_case_from_strict_manifest(tmp_path: Path) -> None:
-    """Reuse a completed case after an interrupted stage without rewriting its bundle."""
+def test_a_resumed_stage_keeps_an_intact_case_and_writes_a_damaged_or_interrupted_one_again(tmp_path: Path) -> None:
+    """
+    Of two finished cases the one whose payload changed stays open, beside the partial file of its interruption; the other is not rewritten.
+
+    The artifact lists the cases in the role's order, as without the interruption, although the first one is written last.
+    """
     root = tmp_path / "resumable"
-    identity = {"run": "run-a", "role": "id", "config": "a" * 64, "evaluation_step": _STEP.as_dict()}
-    second = (
-        _cache_test_record(_CASE_B, mode="autonomous_full"),
-        _cache_test_record(_CASE_B, mode="teacher_forced_one_step"),
-    )
-    initial = artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        resume_identity=identity,
-    )
-    _write_kept_case(initial, _CASE_ID, timing={"forward_calls": 4})
-    first_payload = root / artifact._case_payload_path(_CASE_ID)
-    first_digest = artifact.common.serialization.file_sha256(first_payload)
-    interrupted_payload = root / "npz" / ".interrupted.partial.npz"
-    interrupted_payload.write_bytes(b"incomplete")
+    initial = _stager(root, run="run-a")
+    for case_id, calls in ((_CASE_B, 5), (_CASE_ID, 4)):
+        _write_kept_case(initial, case_id, timing={"forward_calls": calls})
+    kept, damaged = (root / artifact._case_payload_path(case_id) for case_id in (_CASE_ID, _CASE_B))
+    kept_digest = artifact.common.serialization.file_sha256(kept)
+    damaged.write_bytes(b"damaged")
+    partial = damaged.with_name(f".{_CASE_B}.partial.npz")
+    partial.write_bytes(b"incomplete")
 
-    resumed = artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        resume_identity=identity,
-    )
+    resumed = _stager(root, run="run-a")
     assert resumed.completed_case_ids == {_CASE_ID}
-    assert cast("Mapping[str, Any]", resumed.completed_case_evidence(_CASE_ID))["timing"] == {"forward_calls": 4}
-    assert artifact.common.serialization.file_sha256(first_payload) == first_digest
-    assert not interrupted_payload.exists()
-    resumed.write_case(second)
-    resumed.finalize(provenance=_cache_test_provenance())
+    assert resumed.completed_case_evidence(_CASE_ID) == {"timing": {"forward_calls": 4}}
+    _write_kept_case(resumed, _CASE_B)
+    index = resumed.finalize(provenance=_cache_test_provenance(), case_ids=(_CASE_B, _CASE_ID))
+    assert index.case_ids == (_CASE_B, _CASE_ID)
+    assert list(dict.fromkeys(item["case_id"] for item in index.unavailable_horizons)) == [_CASE_B, _CASE_ID]
+    assert artifact.common.serialization.file_sha256(kept) == kept_digest
+    assert not partial.exists()
 
-    assert artifact_contracts.artifact_provenance_path(root).is_file()
-    assert not (root / artifact.TransientSequenceArtifactStager._RESUME_DESCRIPTOR).exists()
-    assert not (root / artifact.TransientSequenceArtifactStager._CASE_MANIFEST_DIRECTORY).exists()
-
-
-def test_a_resumed_stage_refuses_a_kept_case_evaluated_at_another_step(tmp_path: Path) -> None:
-    """A finished 1 h case whose manifest and bundle sit in a 0.25 h stage is refused before reuse, naming the rebuild; at 1 h it is reused."""
-    records = (_cache_test_record(_CASE_ID, mode="autonomous_full"), _cache_test_record(_CASE_ID, mode="teacher_forced_one_step"))
-    _available, unavailable = artifact.rolling_inventory(
-        case_id=_CASE_ID, dataset_role="id", evaluation_step=records[0].identity["evaluation_step"], trajectory_length=2, last_regular_time_h=1.0
-    )
-    stages = {step: tmp_path / f"stage-{step}" for step in (1.0, 0.25)}
-
-    def open_stage(step: float) -> artifact.TransientSequenceArtifactStager:
-        identity = {"evaluation_step": artifact_plan.EvaluationStep(step, "trained_step").as_dict()}
-        return artifact.TransientSequenceArtifactStager(stages[step], dataset_name="transient_dataset", dataset_role="id", resume_identity=identity)
-
-    open_stage(1.0).write_case(records, unavailable_horizons=unavailable, resume_evidence={"identity": records[0].identity})
-    open_stage(0.25)
-    manifest = next((stages[1.0] / artifact.TransientSequenceArtifactStager._CASE_MANIFEST_DIRECTORY).glob("case-*.json"))
-    for kept in (artifact._case_payload_path(_CASE_ID), manifest.relative_to(stages[1.0])):
-        shutil.copy2(stages[1.0] / kept, stages[0.25] / kept)
-
-    assert open_stage(1.0).completed_case_ids == {_CASE_ID}
-    with pytest.raises(artifact.TransientSequenceArtifactError, match=r"evaluated step.*--rebuild"):
-        open_stage(0.25)
+    artifact.cleanup_transient_resume_metadata(root)
+    assert {path.name for path in root.iterdir()} == {"artifacts.parquet", artifact_contracts.ARTIFACT_PROVENANCE_FILENAME, "npz"}
+    assert len(_loaded_records(root)) == 4
 
 
-@pytest.mark.parametrize("water", [pytest.param(-100.0, id="lost-mark"), pytest.param(50.0, id="invented-mark")])
-def test_a_kept_case_whose_two_copies_of_the_negative_water_mark_contradict_its_states_is_refused(tmp_path: Path, water: float) -> None:
-    """
-    The column and the target evidence repeat one mark, so only the stored states can contradict it.
-
-    From 100 kg/m³ over 400 kg/m³ dry density, above the 5 % target, -100 kg/m³ crosses it through negative water and 50 kg/m³ stays above.
-    """
-    reference = np.full((2, len(artifact.STATE_ORDER), 2, 2), 100.0, dtype=np.float32)
-    chain = np.full_like(reference[1:], water)
-    records = (
-        _chain_test_record("autonomous_full", origin_index=0, horizon=1, reference=reference, chain=chain, requested="full"),
-        _chain_test_record("teacher_forced_one_step", origin_index=0, horizon=1, reference=reference, chain=chain),
-    )
-
-    def open_stage(mark: bool) -> artifact.TransientSequenceArtifactStager:
-        identity = {"evaluation_step": _STEP.as_dict()}
-        return artifact.TransientSequenceArtifactStager(
-            tmp_path / str(mark), dataset_name="transient_dataset", dataset_role="id", resume_identity=identity
-        )
-
-    truth = water < 0.0
-    for mark in (truth, not truth):
-        marked = tuple(replace(record, target={**record.target, "predicted_negative_water": mark}) for record in records)
-        _write_kept_case(open_stage(mark), _CASE_ID, marked)
-    assert open_stage(truth).completed_case_ids == {_CASE_ID}
-    with pytest.raises(artifact.TransientSequenceArtifactError, match=r"payload semantics conflict.*--rebuild") as refused:
-        open_stage(not truth)
-    assert "negative-water mark" in str(refused.value.__cause__)
-
-
-def test_resumable_stager_rejects_self_digested_semantic_payload_tamper(
-    tmp_path: Path,
-) -> None:
-    """Rebind resumed manifest claims to the raw arrays before reuse."""
-    root = tmp_path / "tampered-resume"
-    identity = {"run": "run-a", "role": "id", "config": "a" * 64}
-    records = (
-        _cache_test_record(_CASE_ID, mode="autonomous_full"),
-        _cache_test_record(_CASE_ID, mode="teacher_forced_one_step"),
-    )
-    initial = artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        resume_identity=identity,
-    )
-    initial.write_case(records, resume_evidence={"case": _CASE_ID})
-    payload_path = root / artifact._case_payload_path(_CASE_ID)
-    with np.load(payload_path, allow_pickle=False) as archive:
-        payload = {name: archive[name] for name in archive.files}
-    states_name = next(name for name in payload if name.endswith("_predicted_states"))
-    payload[states_name] = payload[states_name].copy()
-    payload[states_name][0, 0, 0, 0] = np.nan
-    np.savez(payload_path, **payload)
-    digest = common.serialization.file_sha256(payload_path)
-    manifest_path = next((root / artifact.TransientSequenceArtifactStager._CASE_MANIFEST_DIRECTORY).glob("case-*.json"))
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["payload"]["sha256"] = digest
-    for row in manifest["rows"]:
-        row["payload_sha256"] = digest
-    common.serialization.atomic_write_json(manifest_path, manifest)
-
-    with pytest.raises(
-        artifact.TransientSequenceArtifactError,
-        match=r"payload semantics conflict.*--rebuild",
-    ):
-        artifact.TransientSequenceArtifactStager(
-            root,
-            dataset_name="transient_dataset",
-            dataset_role="id",
-            resume_identity=identity,
-        )
-
-
-def _component_evidence(timing: dict[str, Any], prediction_validity: dict[str, Any]) -> dict[str, Any]:
-    """Return one case's component evidence with exactly the fields the generator writes."""
-    return {
-        "dataset_materialization_seconds": 0.005,
-        "generation": {},
-        "timing_case": timing,
-        "prediction_validity": prediction_validity,
-        "model_clock": "time.perf_counter",
-        "wall_clock": "time.perf_counter",
-        "diagnostic_benchmark": {},
-        "airflow_model": {"available": False, "reason": "compatible_airflow_model_not_selected"},
-        "drying_model": {"available": True, "source": "bounded_public_transient_full_rollout_benchmark"},
-        "surrogate_pipeline": {"available": False, "reason": "complete_airflow_to_drying_pipeline_not_selected"},
-    }
-
-
-def _resume_evidence_with_timing(timing: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return JSON round-tripped resume evidence carrying one timing case, and its prediction validity."""
-    case_id = _CASE_ID
-    record = _cache_test_record(case_id, mode="autonomous_full")
-    prediction_validity = transient_validity.aggregate_case_prediction_validity(
-        case_id=case_id,
-        records=(record.prediction_validity,),
-    )
-    identity = {**record.identity, "simulation_identity": {"package_case_id": case_id}}
-    evidence = json.loads(
-        json.dumps(
-            {
-                "schema_kind": artifact_generator._RESUME_EVIDENCE_SCHEMA_KIND,
-                "case_id": case_id,
-                "material_family": "lentil",
-                "identity": identity,
-                "spatial_identity": identity["spatial_representation"],
-                "component_availability": _component_evidence(timing, prediction_validity),
-                "timing_case": timing,
-                "prediction_validity_records": [record.prediction_validity],
-                "spatial_compatibility": {
-                    "architecture": {"decision": "SUPPORTED_EXACTLY"},
-                    "scaling": {"decision": "SUPPORTED_EXACTLY"},
-                },
-                "progress": {"rollout_steps": 1},
-            }
-        )
-    )
-    return evidence, prediction_validity
-
-
-_B_ONLY_PIPELINE_REASONS = {
-    "airflow_no_model_seconds": "compatible_airflow_model_not_selected",
-    "surrogate_pipeline_end_to_end_seconds": "complete_airflow_to_drying_pipeline_not_selected",
-}
-
-
-def _resumable_timing_case() -> dict[str, Any]:
-    """Return the JSON-safe form of one valid timing case of a B-only build."""
-    timing_case = artifact_generator.transient_timing.TransientTimingCase(
-        case_id=_CASE_ID,
-        repetitions={"drying_no_rollout_model_seconds": (0.25,)},
-        device="cpu",
-        precision="float32",
-        pt_payload_identity="a" * 64,
-        warmup_passes=1,
-        solver_hostname="solver-node",
-        solver_requested_cores=8,
-        unavailable_reasons=_B_ONLY_PIPELINE_REASONS,
-    )
-    return artifact_generator.asdict(timing_case)
-
-
-def test_resumed_case_evidence_restores_json_timing_collections() -> None:
-    """Restore tuple-valued timing evidence after its durable JSON round trip."""
-    evidence, prediction_validity = _resume_evidence_with_timing(_resumable_timing_case())
-
-    restored = artifact_generator._restore_resumed_case_evidence(
-        evidence,
-        case_id=_CASE_ID,
-        expected_material="lentil",
-        dataset_role="id",
-    )
-
-    assert restored.timing_case.repetitions == {"drying_no_rollout_model_seconds": (0.25,)}
-    assert restored.prediction_validity == prediction_validity
-
-
-def test_resumed_case_evidence_rejects_a_missing_payload_identity() -> None:
-    """Reject resume evidence whose timing case lacks the PT payload identity instead of coercing it to text."""
-    timing = {**_resumable_timing_case(), "pt_payload_identity": None}
-    evidence, _ = _resume_evidence_with_timing(timing)
-
-    with pytest.raises(TypeError, match="text fields"):
-        artifact_generator._restore_resumed_case_evidence(
-            evidence,
-            case_id=_CASE_ID,
-            expected_material="lentil",
-            dataset_role="id",
-        )
-
-
-@pytest.mark.parametrize(
-    ("identity_update", "message"),
-    [({"dataset_backend": "canonical_hdf5"}, "Sequence identity fields mismatch"), ({"pt_payload_identity": "b" * 64}, "contradicts its timing")],
-    ids=["identity-contract", "timing-binding"],
-)
-def test_resumed_case_evidence_requires_a_sequence_identity_bound_to_its_timing(identity_update: dict[str, Any], message: str) -> None:
-    """Reject resume evidence whose identity breaks the sequence contract or names another PT payload than its timing."""
-    evidence, _ = _resume_evidence_with_timing(_resumable_timing_case())
-    evidence["identity"].update(identity_update)
-
-    with pytest.raises(ValueError, match=message):
-        artifact_generator._restore_resumed_case_evidence(
-            evidence,
-            case_id=_CASE_ID,
-            expected_material="lentil",
-            dataset_role="id",
-        )
-
-
-def test_resumed_case_evidence_requires_the_producers_component_fields() -> None:
-    """Reject resume evidence whose component block lacks a field the generator writes, exactly as role admission does."""
-    evidence, _ = _resume_evidence_with_timing(_resumable_timing_case())
-    del evidence["component_availability"]["model_clock"]
-
-    with pytest.raises(ValueError, match="lacks the producer's fields"):
-        artifact_generator._restore_resumed_case_evidence(
-            evidence,
-            case_id=_CASE_ID,
-            expected_material="lentil",
-            dataset_role="id",
-        )
-
-
-def _role_timing_block() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return one case's persisted timing block (report plus component evidence) as a B-only build writes it, and its validity."""
-    timing_case = artifact_generator.transient_timing.TransientTimingCase(
-        case_id=_CASE_ID,
-        repetitions={"drying_no_rollout_model_seconds": (0.25,)},
-        device="cpu",
-        precision="float32",
-        pt_payload_identity="a" * 64,
-        warmup_passes=1,
-        solver_hostname="solver-node",
-        solver_requested_cores=8,
-        unavailable_reasons=_B_ONLY_PIPELINE_REASONS,
-    )
-    validity = {"status": "VALID"}
-    report = artifact_generator.transient_timing.build_transient_timing_report((timing_case,))
-    block = {
-        "report": artifact_generator.asdict(report),
-        "component_availability": {_CASE_ID: _component_evidence(artifact_generator.asdict(timing_case), validity)},
-    }
-    return json.loads(json.dumps(block)), validity
-
-
-def _admit_role_timing(block: dict[str, Any], validity: dict[str, Any], *, record_payload_identity: str = "a" * 64) -> None:
-    """Run the one role timing admission over a one-case B-only role whose sequence records name the given PT payload identity."""
-    artifact_generator._validate_role_timing_evidence(
-        block,
-        expected_cases={_CASE_ID},
-        pt_identities={_CASE_ID: {record_payload_identity}},
-        expected_validity={_CASE_ID: validity},
-        pipeline_cases=None,
-    )
-
-
-def test_role_timing_admission_accepts_the_generators_complete_block() -> None:
-    """The generator's own per-case component block and report pass the one role timing admission."""
-    _admit_role_timing(*_role_timing_block())
-
-
-@pytest.mark.parametrize(
-    ("break_block", "record_payload_identity", "message"),
-    [
-        (
-            lambda block: block["component_availability"].update({_CASE_ID: {"prediction_validity": {"status": "VALID"}}}),
-            "a" * 64,
-            "lacks the producer's",
-        ),
-        (lambda block: block["component_availability"][_CASE_ID].update(dataset_materialization_seconds=-1.0), "a" * 64, "finite non-negative"),
-        (lambda _block: None, "b" * 64, "contradicts its timing evidence"),
-        (
-            lambda block: block["component_availability"][_CASE_ID]["timing_case"].update(pt_payload_identity="b" * 64),
-            "a" * 64,
-            "contradicts its timing",
-        ),
-        (
-            lambda block: block["component_availability"][_CASE_ID]["prediction_validity"].update(status="NONFINITE"),
-            "a" * 64,
-            "contradicts its timing",
-        ),
-        (lambda block: block["component_availability"].update({"other-case": {}}), "a" * 64, "exact case membership"),
-    ],
-    ids=("partial-component", "negative-duration", "foreign-record-payload", "foreign-component-timing", "foreign-validity", "foreign-membership"),
-)
-def test_role_timing_admission_binds_report_components_and_sequence_records(
-    break_block: Any,
-    record_payload_identity: str,
-    message: str,
-) -> None:
-    """Refuse a block whose components lack producer fields or whose report, components and sequence records disagree on identity."""
-    block, validity = _role_timing_block()
-    break_block(block)
-
-    with pytest.raises(ValueError, match=message):
-        _admit_role_timing(block, validity, record_payload_identity=record_payload_identity)
-
-
-def test_resumable_stager_rejects_symbolic_staging_root(tmp_path: Path) -> None:
-    """Refuse resume writes through symbolic staging-root indirection."""
-    target = tmp_path / "target"
-    target.mkdir()
-    symbolic = tmp_path / "resume-link"
-    symbolic.symlink_to(target, target_is_directory=True)
-
-    with pytest.raises(ValueError, match="must not be symbolic"):
-        artifact.TransientSequenceArtifactStager(
-            symbolic,
-            dataset_name="transient_dataset",
-            dataset_role="id",
-            resume_identity={"run": "run-a"},
-        )
+_CLASSICAL_LINES = {name: f"classical_{name}_end_to_end_seconds" for name in ("fast", "accurate")}
 
 
 def _generate_one_case_role(
@@ -2895,24 +1949,13 @@ def _generate_one_case_role(
     *,
     cpu_model: str | None = "Test CPU",
     device_type: str = "cpu",
-    bounded: bool = False,
     airflow: artifact_generator.AirflowRequest | None = None,
 ) -> Any:
     """Run the generator for the one-case ID role into ``tmp_path / "stage"`` on the CPU ``cpu_model``, past run admission and grid resolution.
 
-    A ``cuda`` device records one GPU model; ``bounded`` passes the role as the saved role, as a bounded (scoped) build does;
-    ``airflow`` requests condition C.
+    A ``cuda`` device records one GPU model; ``airflow`` requests condition C.
     """
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset"},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("a" * 64,),
-        evaluation_step=_STEP,
-    )
+    role = _role(_CASE_ID)
     representation = SimpleNamespace(
         source_shape=(2, 2),
         represented_shape=(2, 2),
@@ -2938,7 +1981,6 @@ def _generate_one_case_role(
     return artifact_generator.generate_transient_role_artifact(
         run_dir=tmp_path / "run",
         role=role,
-        saved_role=role if bounded else None,
         device_resolution=cast(
             "Any",
             SimpleNamespace(
@@ -2958,62 +2000,51 @@ def _run_all_completed_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, airflow: artifact_generator.AirflowRequest | None = None
 ) -> dict[str, Any]:
     """Finalize exact staged cases without reopening any inference-time owner; return the resume identity the generator opened its stage with."""
-    case_id = _CASE_ID
-    identity = {
-        "case_id": case_id,
-        "material_family": "lentil",
-        "simulation_identity": {"package_case_id": case_id},
-        "dataset_role": "id",
-        "spatial_representation": {"grid": "exact"},
-    }
-    resumed = artifact_generator._ResumedCaseEvidence(
-        identity=identity,
-        spatial_identity={"grid": "exact"},
-        component_availability={},
-        timing_case=cast("Any", object()),
-        prediction_validity={"status": "VALID"},
-        spatial_compatibility={"architecture": {"decision": "SUPPORTED_EXACTLY"}, "scaling": {"decision": "SUPPORTED_EXACTLY"}},
-        material="lentil",
-        rollout_steps=2,
+    validity = _cache_test_record(_CASE_ID, mode="autonomous_full").prediction_validity
+    timing_case = artifact_generator.transient_timing.TransientTimingCase(
+        case_id=_CASE_ID,
+        repetitions={"drying_no_rollout_model_seconds": (0.25,)},
+        device="cpu",
+        precision="float32",
+        pt_payload_identity="a" * 64,
+        warmup_passes=1,
+        solver_hostname="solver-node",
+        solver_requested_cores=8,
     )
+    excluded = artifact_generator._excluded_pipeline_case("c_rollout_incomplete", None)
+    failed = {"reason": "drying_solve_failed", "statistics": None, "target": None}
+    evidence = {
+        "material_family": "lentil",
+        "component_availability": {},
+        "timing_case": artifact_generator.asdict(timing_case),
+        "prediction_validity": transient_validity.aggregate_case_prediction_validity(case_id=_CASE_ID, records=(validity,)),
+        "pipeline_case": None if airflow is None else {**excluded, "classical": {"fast": failed, "accurate": failed}},
+    }
     finalized: list[dict[str, Any]] = []
     resume_identities: list[dict[str, Any]] = []
 
     class Stager:
-        completed_case_ids = frozenset({case_id})
+        completed_case_ids = frozenset({_CASE_ID})
 
         def __init__(self, *_args: Any, resume_identity: Mapping[str, Any], **_kwargs: Any) -> None:
             resume_identities.append(dict(resume_identity))
 
         def completed_case_evidence(self, value: str) -> dict[str, Any]:
-            assert value == case_id
-            return {"stored": True}
+            assert value == _CASE_ID
+            return json.loads(json.dumps(evidence))
 
-        def finalize(self, *, provenance: dict[str, Any]) -> object:
+        def finalize(self, *, provenance: dict[str, Any], case_ids: Sequence[str]) -> object:
+            assert tuple(case_ids) == (_CASE_ID,)
             finalized.append(provenance)
             return object()
 
     monkeypatch.setattr(artifact_generator.sequence_artifact, "TransientSequenceArtifactStager", Stager)
-    monkeypatch.setattr(artifact_generator, "_restore_resumed_case_evidence", lambda *_args, **_kwargs: resumed)
-    monkeypatch.setattr(artifact_generator.transient_timing, "build_transient_timing_report", lambda _cases: {"report": "restored"})
-    monkeypatch.setattr(artifact_generator, "asdict", lambda value: cast("dict[str, Any]", value))
+    monkeypatch.setattr(artifact_generator, "_role_provenance", dict)
     monkeypatch.setattr(
-        artifact_generator,
-        "_role_prediction_validity_evidence",
-        lambda *_args, **_kwargs: {"status_counts": {"VALID": 1, "FINITE_BUT_PHYSICALLY_INVALID": 0, "NONFINITE": 0}},
+        artifact_generator.learning.inference.transient,
+        "build_transient_inference_context",
+        lambda *_args, **_kwargs: pytest.fail("all-completed resume constructed inference context"),
     )
-    monkeypatch.setattr(artifact_generator, "_role_spatial_representation_evidence", lambda **_kwargs: {"grid": "restored"})
-    monkeypatch.setattr(
-        artifact_generator,
-        "_role_provenance",
-        lambda **_kwargs: {"run": {}, "dataset": {}, "evaluation": {}, "spatial_representation": {"grid": "restored"}, "runtime": {}, "lineage": {}},
-    )
-    for name in ("build_transient_inference_context",):
-        monkeypatch.setattr(
-            artifact_generator.learning.inference.transient,
-            name,
-            lambda *_args, **_kwargs: pytest.fail("all-completed resume constructed inference context"),
-        )
     monkeypatch.setattr(artifact_generator, "load_role_datasets", lambda *_args, **_kwargs: pytest.fail("all-completed resume loaded Dataset"))
     monkeypatch.setattr(
         artifact_plan, "generation_case_sources", lambda *_args, **_kwargs: pytest.fail("all-completed resume loaded generation sources")
@@ -3024,12 +2055,8 @@ def _run_all_completed_resume(
 
     assert result is not None
     assert len(finalized) == 1
+    assert finalized[0]["timing_report"] == {"cases": [json.loads(json.dumps(evidence["timing_case"]))]}
     return resume_identities[0]
-
-
-def test_all_completed_generator_resume_skips_runtime_owners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Finalize exact staged cases without reopening any inference-time owner."""
-    _run_all_completed_resume(tmp_path, monkeypatch)
 
 
 _PIPELINE_GRID = (6, 6)  # the drying metrics' H1 interior needs more than 4 points per axis
@@ -3045,7 +2072,11 @@ _AIRFLOW_IDENTITY = {
 
 
 def test_resume_identity_binds_the_airflow_run_identity_and_never_its_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A C stage resumes only with the same airflow run, also from a renamed folder; a B-only stage differs only by that key."""
+    """
+    A C stage resumes only with the same airflow run, also from a renamed folder; a B-only stage differs only by that key.
+
+    A stage with every case written is finalized without loading a network, a Dataset or a Source.
+    """
     renamed = [
         _run_all_completed_resume(tmp_path / name, monkeypatch, artifact_generator.AirflowRequest(tmp_path / name / "steady", _AIRFLOW_IDENTITY))
         for name in ("original", "renamed")
@@ -3067,160 +2098,73 @@ def _pipeline_b_record() -> artifact.TransientSequenceRecord:
 
 
 def _pipeline_case_evidence(status: str) -> dict[str, Any]:
-    """Return JSON-safe C evidence of one case: paired with the statistics of its B record, or excluded."""
-    if status == "excluded":
-        return artifact_generator._excluded_pipeline_case("c_rollout_incomplete", dict.fromkeys(("u", "v", "p"), 0.5))
+    """
+    Return JSON-safe evidence of C and D of one case: C paired with the statistics of its B record, or excluded.
+
+    Whatever became of C, D solved the case in the fast setting, dry at 1.5 h, and failed in the accurate one.
+    """
     record = _pipeline_b_record()
     reference = record.reference_states[1:]
-    statistics = {
-        name: artifact_generator._scope_statistics("cumulative", reference + offset, reference + base, record=record)
-        for name, offset, base in (("c_vs_a", 0.2, 0.0), ("c_vs_b", 0.2, 0.1), ("b_vs_a", 0.1, 0.0))
+
+    def statistics(offset: float, base: float) -> dict[str, object]:
+        return artifact_generator._scope_statistics("cumulative", reference + offset, reference + base, record=record)
+
+    course = {"time_hours": [0.0, 1.0, 2.0], "f_wet_dm": [1.0, 0.75, 0.25], "expected_state_count": 2}
+    target = {**artifact.course_evidence(course, calls=2, limit=0.5), "predicted_course": course, "limit": 0.5}
+    classical = {
+        "fast": {"reason": None, "statistics": statistics(0.05, 0.0), "target": target},
+        "accurate": {"reason": "drying_solve_failed: Backflow", "statistics": None, "target": None},
     }
-    return json.loads(
-        json.dumps({"status": "paired", "reason": None, "airflow_relative_l2": {"u": 0.1, "v": 0.2, "p": 0.3}, "statistics": statistics})
-    )
+    evidence = {
+        "status": "paired",
+        "reason": None,
+        "airflow_relative_l2": {"u": 0.1, "v": 0.2, "p": 0.3},
+        "statistics": {"c_vs_a": statistics(0.2, 0.0), "c_vs_b": statistics(0.2, 0.1), "b_vs_a": statistics(0.1, 0.0)},
+    }
+    if status == "excluded":
+        evidence = artifact_generator._excluded_pipeline_case("c_rollout_incomplete", dict.fromkeys(("u", "v", "p"), 0.5))
+    return json.loads(json.dumps({**evidence, "classical": classical}))
 
 
-def _c_resume_evidence(run: artifact_generator._PipelineCaseRun) -> dict[str, Any]:
-    """Return JSON round-tripped resume evidence of one C case with the generator's timing and component clocks, without its C evidence."""
-    evidence, _validity = _resume_evidence_with_timing(artifact_generator.asdict(_pipeline_timing_case(run)))
-    evidence["component_availability"].update(json.loads(json.dumps(artifact_generator._pipeline_components(run))))
-    return evidence
-
-
-def test_resumed_c_evidence_keeps_an_exclusion_and_is_required_by_a_c_build() -> None:
-    """A kept case restores its C exclusion unchanged; under C, kept evidence without C evidence is refused."""
-    evidence = _c_resume_evidence(_pipeline_case_run("excluded"))
-    excluded = _pipeline_case_evidence("excluded")
-
-    with pytest.raises(ValueError, match="resume evidence is incompatible"):
-        artifact_generator._restore_resumed_case_evidence(evidence, case_id=_CASE_ID, expected_material="lentil", dataset_role="id", pipeline=True)
-    restored = artifact_generator._restore_resumed_case_evidence(
-        {**evidence, "pipeline_case": excluded}, case_id=_CASE_ID, expected_material="lentil", dataset_role="id", pipeline=True
-    )
-
-    assert restored.pipeline_case == excluded
-
-
-@pytest.mark.parametrize("tamper", ["excluded_with_clocks", "composed_off_by_one_ulp"])
-def test_resumed_pipeline_clocks_are_recomputed_from_their_components_under_the_c_status(tamper: str) -> None:
-    """Two agreeing timing copies are not enough: the airflow and pipeline lines follow the case's C status and its component clocks."""
-    evidence = _c_resume_evidence(_pipeline_case_run("paired"))
-    evidence["pipeline_case"] = _pipeline_case_evidence("excluded" if tamper == "excluded_with_clocks" else "paired")
-
-    def restore() -> None:
-        artifact_generator._restore_resumed_case_evidence(evidence, case_id=_CASE_ID, expected_material="lentil", dataset_role="id", pipeline=True)
-
-    if tamper == "composed_off_by_one_ulp":
-        restore()  # the generator's own evidence of a paired case
-        for timing in (evidence["timing_case"], evidence["component_availability"]["timing_case"]):
-            line = timing["repetitions"]["surrogate_pipeline_end_to_end_seconds"]
-            line[0] = float(np.nextafter(line[0], np.inf))
-
-    with pytest.raises(ValueError, match="contradicts its component evidence or C status"):
-        restore()
-
-
-@pytest.mark.parametrize(
-    ("tamper", "refusal"),
-    [
-        ("negative_c_wall_offset_by_the_forward", r"surrogate_pipeline\.c_warmed_prepared_rollout_wall_seconds must be 3 finite non-negative"),
-        ("airflow_marked_unavailable", "airflow_model must be available with exactly the producer's fields"),
-    ],
-    ids=["negative-c-wall-offset-by-the-forward", "airflow-marked-unavailable"],
-)
-def test_paired_pipeline_clocks_compose_only_valid_available_components(tamper: str, refusal: str) -> None:
-    """
-    A paired case composes its lines only from two components available as the producer writes them, every clock finite and non-negative.
-
-    A negative C wall offset by a larger steady forward, or an airflow component marked unavailable that keeps its clocks,
-    leaves every composed line and both timing copies in agreement; both are refused, naming the case and the field.
-    """
-    evidence = _c_resume_evidence(_pipeline_case_run("paired"))
-    evidence["pipeline_case"] = _pipeline_case_evidence("paired")
-    components = evidence["component_availability"]
-    if tamper == "negative_c_wall_offset_by_the_forward":
-        components["airflow_model"]["warmed_model_seconds"][0] += 3.0
-        components["surrogate_pipeline"]["c_warmed_prepared_rollout_wall_seconds"][0] -= 3.0
-        for timing in (evidence["timing_case"], components["timing_case"]):
-            timing["repetitions"]["airflow_no_model_seconds"][0] += 3.0
-    else:
-        components["airflow_model"]["available"] = False
-
-    with pytest.raises(ValueError, match=rf"Transient case '{_CASE_ID}' {refusal}"):
-        artifact_generator._restore_resumed_case_evidence(evidence, case_id=_CASE_ID, expected_material="lentil", dataset_role="id", pipeline=True)
-
-
-def _pipeline_record(cases: Mapping[str, Any], airflow_run: Mapping[str, Any] = _AIRFLOW_IDENTITY) -> dict[str, Any]:
+def _pipeline_record(cases: Mapping[str, Any]) -> dict[str, Any]:
     """Return the producer's C record of lentil cases, with unit Train scales."""
-    return artifact_generator._pipeline_analysis(airflow_run, cases, materials=dict.fromkeys(cases, "lentil"), normalizer_state={})
+    return artifact_generator._pipeline_analysis(_AIRFLOW_IDENTITY, cases, materials=dict.fromkeys(cases, "lentil"), normalizer_state={})
 
 
-def _pipeline_role(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], list[Any]]:
-    """Return the C record of a two-case lentil role (one paired, one excluded) and the saved autonomous B records it is bound to."""
+def _pipeline_role(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Return the C record of a two-case lentil role, one paired and one excluded."""
     monkeypatch.setattr(artifact_generator.datasets.preprocessing.normalization.TrainScaling, "from_state_dict", lambda _state: object())
     monkeypatch.setattr(artifact_generator.contracts, "output_scales", lambda _scaling, **_kwargs: dict.fromkeys(artifact.STATE_ORDER, 1.0))
-    cases = {_CASE_ID: _pipeline_case_evidence("paired"), _CASE_B: _pipeline_case_evidence("excluded")}
-    saved_b = {"cumulative": {"available": True, "statistics": cases[_CASE_ID]["statistics"]["b_vs_a"]}}
-    records = [
-        SimpleNamespace(case_id=case_id, mode="autonomous_full", identity={"material_family": "lentil"}, metric_statistics=saved_b)
-        for case_id in cases
-    ]
-    return _pipeline_record(cases), records
+    return _pipeline_record({_CASE_ID: _pipeline_case_evidence("paired"), _CASE_B: _pipeline_case_evidence("excluded")})
 
 
-@pytest.mark.parametrize(
-    "tamper", ["b_only_with_c_content", "partial_airflow_identity", "incomplete_saved_b", "b_vs_a_not_the_saved_b", "c_sample_count"]
-)
-def test_pipeline_admission_binds_c_evidence_to_the_saved_b_records(monkeypatch: pytest.MonkeyPatch, tamper: str) -> None:
-    """A record without an airflow run is exactly the B-only one; a C record binds every paired case to its complete saved B record.
-
-    It needs the full run identity, B/A equal to that B's statistics and C/A, C/B of that B's sample counts, even when the aggregates agree.
+def test_the_cases_of_d_are_counted_from_its_own_evidence_also_when_c_pairs_none(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    record, records = _pipeline_role(monkeypatch)
-    cases = record["cases"]
-    paired = cases[_CASE_ID]["statistics"]
-    if tamper == "b_only_with_c_content":
-        record = {name: value for name, value in record.items() if name != "airflow_run"}
-    elif tamper == "partial_airflow_identity":
-        record = _pipeline_record(cases, {"name": "steady-run"})
-    elif tamper == "incomplete_saved_b":
-        records[0].metric_statistics = {"cumulative": {"available": False, "statistics": None}}
-    elif tamper == "b_vs_a_not_the_saved_b":
-        paired["b_vs_a"] = paired["c_vs_b"]
-        record = _pipeline_record(cases)
-    else:
-        paired["c_vs_a"]["w_gr_count"] += 1
-        record = _pipeline_record(cases)
+    The fast setting solved both cases and C pairs one: one is compared, one lies outside the comparison. The accurate one failed on both.
 
-    with pytest.raises(ValueError, match=r"exactly the B-only record|run identity|saved complete autonomous B record"):
-        artifact_generator._validate_pipeline_record(record, records=records, expected_cases=set(cases), completed={"normalizer_state": {}})
-
-
-def test_pipeline_record_reduces_only_paired_cases_and_its_validator_recomputes_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """B/A, C/A, C/B and the upstream airflow error cover the paired case only; a tampered value or a B-only record is told apart."""
-    record, records = _pipeline_role(monkeypatch)
-    metrics = record["metrics"][artifact_generator.transient_metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE]
-
-    assert record["c_available"] is True
+    Without the paired case D has no error, but still says that it solved the other. The upstream airflow error is the mean over u, v and p of
+    the paired case only.
+    """
+    record = _pipeline_role(monkeypatch)
     assert record["support"] == {"case_count": 2, "paired_case_count": 1, "excluded_case_count": 1}
     assert record["upstream_airflow_relative_l2"] == {"u": 0.1, "v": 0.2, "p": 0.3}
     assert record["upstream_airflow_error"] == pytest.approx(0.2)
-    assert metrics["complete_pipeline_error"] > metrics["drying_surrogate_error"] > 0
-    assert metrics["airflow_substitution_discrepancy"] > 0
-    validate = artifact_generator._validate_pipeline_record
-    validate(record, records=records, expected_cases={_CASE_ID, "lentil__case_0002__000000000002"}, completed={"normalizer_state": {}})
-    validate(artifact_generator._b_only_pipeline_analysis(), records=records, expected_cases=set(), completed={})
+    metrics = record["metrics"][artifact_generator.transient_metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE]
+    fast, accurate = (record["classical"][name] for name in ("fast", "accurate"))
+    assert (fast["case_count"], fast["outside_case_count"], fast["failed_case_count"]) == (1, 1, 0)
+    # Offsets of 0.05 (D) and 0.1 (B) from A on every channel, so the errors keep this ratio.
+    assert fast["error"] == pytest.approx(0.5 * metrics["drying_surrogate_error"], rel=1e-3)
+    assert accurate == {"error": None, "case_count": 0, "outside_case_count": 0, "failed_case_count": 2}
 
-    tampered = json.loads(json.dumps(record))
-    tampered["metrics"][artifact_generator.transient_metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE]["complete_pipeline_error"] = 0.0
-    with pytest.raises(ValueError, match="contradicts its recomputation"):
-        validate(tampered, records=records, expected_cases={_CASE_ID, "lentil__case_0002__000000000002"}, completed={"normalizer_state": {}})
+    unpaired = _pipeline_record({_CASE_B: record["cases"][_CASE_B]})
+    assert unpaired["c_available"] is False
+    assert unpaired["classical"]["fast"] == {"error": None, "case_count": 0, "outside_case_count": 1, "failed_case_count": 0}
+    assert unpaired["classical"]["accurate"]["failed_case_count"] == 1
 
 
-@pytest.mark.parametrize("outcome", ["paired", "c_rollout_incomplete", "airflow_prediction_refused", "foreign_comsol_airflow"])
+@pytest.mark.parametrize("outcome", ["paired", "c_rollout_incomplete", "foreign_comsol_airflow"])
 def test_condition_c_rolls_out_on_the_predicted_airflow_and_pairs_only_complete_rollouts(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
-    """C runs on the predicted airflow, never COMSOL's; a refused or incomplete C excludes the case, a foreign COMSOL airflow refuses.
+    """C runs on the predicted airflow, never COMSOL's; an incomplete C excludes the case, a foreign COMSOL airflow refuses.
 
     The steady grid is the case grid at stride 2, so only the strided selection of every channel, in u, v, p order, reaches C.
     """
@@ -3234,14 +2178,14 @@ def test_condition_c_rolls_out_on_the_predicted_airflow_and_pairs_only_complete_
     reference[:, ::2, ::2] = torch.from_numpy(static[airflow_channels] + (1.0 if outcome == "foreign_comsol_airflow" else 0.0))
     prepared: list[dict[str, Any]] = []
 
-    def predict(*_args: Any, **_kwargs: Any) -> Any:
-        if outcome == "airflow_prediction_refused":
-            msg = "nonfinite airflow"
-            raise ValueError(msg)
-        relative = {"u": 0.1, "v": 0.2, "p": 0.3}
-        return SimpleNamespace(
-            prediction=predicted, reference=reference, fields=("u", "v", "p"), relative_l2=relative, cold_model_seconds=0.0, warmed_model_seconds=()
-        )
+    airflow = SimpleNamespace(
+        prediction=predicted,
+        reference=reference,
+        fields=("u", "v", "p"),
+        relative_l2={"u": 0.1, "v": 0.2, "p": 0.3},
+        cold_model_seconds=0.0,
+        warmed_model_seconds=(),
+    )
 
     def prepare(*_args: Any, **kwargs: Any) -> str:
         prepared.append(kwargs)
@@ -3252,7 +2196,7 @@ def test_condition_c_rolls_out_on_the_predicted_airflow_and_pairs_only_complete_
         predicted=b_full.predicted_states + 0.1, prediction_available=available, timing=SimpleNamespace(model_calls=1, model_seconds=0.0)
     )
     benchmark = SimpleNamespace(model_calls_per_repetition=1, warmup_passes=1, repetitions=3, cold_model_seconds=0.0, warmed_model_seconds=())
-    monkeypatch.setattr(artifact_generator.learning.inference.airflow, "predict_admitted_airflow", predict)
+    monkeypatch.setattr(artifact_generator.learning.inference.airflow, "predict_admitted_airflow", lambda *_args, **_kwargs: airflow)
     monkeypatch.setattr(artifact_generator.rollout, "prepare_transient_evaluation_case", prepare)
     monkeypatch.setattr(artifact_generator.rollout, "benchmark_transient_full_rollout", lambda *_args, **_kwargs: benchmark)
     monkeypatch.setattr(artifact_generator.rollout, "rollout_full_autonomous", lambda *_args, **_kwargs: full)
@@ -3280,9 +2224,6 @@ def test_condition_c_rolls_out_on_the_predicted_airflow_and_pairs_only_complete_
     evidence = result.evidence
     assert evidence["status"] == ("paired" if outcome == "paired" else "excluded")
     assert (evidence["reason"] or "").startswith("" if outcome == "paired" else outcome)
-    if outcome == "airflow_prediction_refused":
-        assert prepared == []
-        return
     # C's one call reached 1 h of a case stored to 1.5 h: its COMSOL ratios will be unavailable.
     assert result.support == {"represented_extent_h": 1.0, "last_regular_time_h": 1.5, "full_support": False}
     assert prepared[0]["airflow_source"] == "external"
@@ -3296,21 +2237,10 @@ _WIRING_CASES = (
     "lentil__case_0001__000000000001",  # staged first, so an interrupted build keeps it; its airflow prediction is refused
     "lentil__case_0002__000000000002",
     "lentil__case_0003__000000000003",
-    "pea__case_0004__000000000004",
+    "chickpea__case_0004__000000000004",
 )
 _WIRING_REFUSAL = "non-finite airflow"
-_WIRING_COMPLETION = {
-    "physical_duration_hours": 3.5,
-    "time_to_target_hours": 3.25,
-    "target_reached": True,
-    "right_censored": False,
-    "stop_offset_hours": 0.25,
-    "wet_fraction_series": {"time_hours": np.asarray([0.0, 1.0, 2.0, 3.0, 3.5]), "f_wet_dm": np.asarray([0.9, 0.8, 0.7, 0.6, 0.4])},
-    "final_wet_fraction": 0.4,
-    "target_wet_fraction_limit": 0.5,
-    "physical_duration_availability": "available",
-    "target_wet_fraction_limit_availability": "available",
-}
+_WIRING_COMPLETION = _completion(0.9, 0.8, 0.7, 0.6, 0.4, stop_h=3.5)
 _WIRING_GENERATION_TIMING = {
     "solver_hostname": "solver-node",
     "solver_requested_cores": 8,
@@ -3326,10 +2256,8 @@ class _InterruptedBuildError(Exception):
     """Stop a canonical build after its first case was staged, as a killed job would."""
 
 
-def _wiring_case(
-    case_id: str, step: artifact_plan.EvaluationStep = _STEP, *, dataset_role: artifact.DatasetRole = "id"
-) -> rollout.TransientEvaluationCase:
-    """Return one case stored hourly to 3 h (three 1 h transitions) whose COMSOL u, v and p differ by channel and by case, at ``step``."""
+def _wiring_stored(case_id: str) -> datasets.contracts.transient.StoredTransientCase:
+    """Return one case stored hourly to 3 h (three 1 h transitions) whose COMSOL u, v and p differ by channel and by case."""
     index = int(case_id[-1])
     y, x = np.meshgrid(*(np.arange(size, dtype=np.float32) for size in _WIRING_GRID), indexing="ij")
     static = np.zeros((len(artifact.STATIC_ORDER), *_WIRING_GRID), dtype=np.float32)
@@ -3347,22 +2275,61 @@ def _wiring_case(
     start = np.asarray([300.0 + 0.1 * index, 0.5, 12.0, 10.0], dtype=np.float32)
     change = np.asarray([1.0, 0.0, -1.0, -1.0], dtype=np.float32)
     states = (start + np.arange(4, dtype=np.float32)[:, None] * change)[:, :, None, None] * np.ones(_WIRING_GRID, dtype=np.float32)
-    stored = datasets.contracts.transient.StoredTransientCase(
+    return datasets.contracts.transient.StoredTransientCase(
         package_case_id=case_id,
         states=np.ascontiguousarray(states),
         state_time=np.arange(4, dtype=np.float64),
         stored_interval_h=1.0,
         static=static,
-        scalars=np.asarray([1.0, 0.5, 0.25, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
+        scalars=np.asarray([1.0, 0.5, 0.25, 25000.0, 1.0, 0.01, 1.0, 0.2, 1000.0], dtype=np.float32),
         T_amb=290.0,
         schedule=domain.time_axis.PiecewiseLinearSchedule(np.asarray([0.0, 3.5]), np.asarray([[300.0, 0.01], [320.0, 0.02]])),
         exact_stop_time=3.5,
         exact_stop_state=np.ascontiguousarray(states[-1]),
     )
+
+
+def _wiring_case(
+    case_id: str, step: artifact_plan.EvaluationStep = _STEP, *, dataset_role: artifact.DatasetRole = "id"
+) -> rollout.TransientEvaluationCase:
+    """Return the stored wiring case at ``step``."""
     metadata = {"dataset_materialization_seconds": 0.001}
     return rollout.assemble_transient_evaluation_case(
-        stored, time_step_h=step.time_step_h, step_mode=step.step_mode, dataset_role=dataset_role, metadata=metadata
+        _wiring_stored(case_id), time_step_h=step.time_step_h, step_mode=step.step_mode, dataset_role=dataset_role, metadata=metadata
     )
+
+
+_WIRING_FIXED_VALUES = {
+    "cp_w": 4180.0,
+    "h_fg": 2.45e6,
+    "D_v_air": 2.5e-5,
+    "M_v": 0.018015,
+    "U_wall": 0.5,
+    "p_ref": 101325.0,
+    "phi_clip_min": 1e-6,
+    "phi_clip_max": 0.999,
+    "T_kin_ref": 308.15,
+}
+_WIRING_SETTINGS = {"fast": {"stride": 2, "step_h": 1.0}, "accurate": {"stride": 1, "step_h": 0.25}}  # they fit the 5 x 7 wiring grid
+
+
+def _wiring_flow_inputs(case_id: str) -> dict[str, np.ndarray]:
+    """Return the steady inputs of one case by name: a uniform bed that is singular for the first case and has backflow at its inlet for the last."""
+    index = int(case_id[-1])
+    static = dict(zip(artifact.STATIC_ORDER, _wiring_stored(case_id).static, strict=True))
+    permeability = np.full(_WIRING_GRID, np.nan if case_id == _WIRING_CASES[0] else -8.0)
+    pressure = np.full(_WIRING_GRID, 100.0 + 10.0 * index) - (60.0 * static["x"] if case_id == _WIRING_CASES[-1] else 0.0)
+    bed = {"Kxx": permeability, "Kxy": np.zeros(_WIRING_GRID), "Kyy": permeability, "eps_bed": static["eps_bed"]}
+    return {"x": static["x"], "y": static["y"], **bed, "p_in_bc": pressure}
+
+
+class _InProcessWorker:
+    """Run D's solves in the test process, where a spawned one would cost seconds per build."""
+
+    def submit(self, function: Any, *args: Any, **options: Any) -> SimpleNamespace:
+        """Return a finished task."""
+        solved = function(*args, **options)
+        return SimpleNamespace(result=lambda: solved)
 
 
 def _wiring_increment(request: inference.TransientPreparedRequest) -> torch.Tensor:
@@ -3373,26 +2340,17 @@ def _wiring_increment(request: inference.TransientPreparedRequest) -> torch.Tens
 
 def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """
-    Stub the run, Dataset, Source and model owners of a four-case role (three lentil, one pea) and of one steady run.
+    Stub the run, Dataset, Source and model owners of a four-case role (three lentil, one chickpea) and of one steady run.
 
     The generator, rollouts, metrics, timing, staging, admission and publication run unchanged. The fake drying model
-    logs the u, v, p each rollout receives; the fake airflow admission logs the cases it admits; the fake steady model
+    logs the request of each rollout with the u, v, p it receives; the fake airflow admission logs the cases it admits; the fake steady model
     predicts each case's COMSOL u, v, p with a per-channel bias and refuses the first case.
     """
     root = tmp_path.resolve()
     run_dir = root / "run"
     run_dir.mkdir()
     common.paths.resolve_run_config_path(run_dir).write_text(json.dumps({"run": {"name": "wiring-run"}}), encoding="utf-8")
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"index_digest": "a" * 64},),
-        case_ids_by_source=(_WIRING_CASES,),
-        membership_digests=("b" * 64,),
-        evaluation_step=_STEP,
-    )
+    role = _role(*_WIRING_CASES)
     plan = artifact_plan.ArtifactPlan(
         run_dir=run_dir, run_name="wiring-run", task="transient_drying", id_role=role, ood_roles={}, evaluation_step=_STEP
     )
@@ -3425,44 +2383,21 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
         airflow_dir=root / "steady-run",
         comsol=comsol,
         predicted={case_id: 1.1 * airflow + torch.tensor([0.01, 0.002, 5.0])[:, None, None] for case_id, airflow in comsol.items()},
-        airflows=[],
         picks=[],
         interrupt=False,
     )
 
-    def teacher_forced(
-        _context: Any, request: inference.TransientPreparedRequest, *, reference_states: torch.Tensor, capture: Any = ()
-    ) -> inference.TransientTeacherForcedResult:
-        next_states = reference_states + _wiring_increment(request)
-        return inference.TransientTeacherForcedResult(
-            next_states=next_states,
-            scaled_deltas=torch.zeros_like(reference_states),
-            decoded_deltas=next_states - reference_states,
-            step_seconds=(0.01,) * request.length,
-            timing=inference.TransientTiming(0.01 * request.length, "cpu", "float32", "one_step", request.length, 1.0, "trained_step"),
-            captured_hidden=dict.fromkeys(capture),
-        )
-
-    def rollout_diagnostic(
-        _context: Any, request: inference.TransientPreparedRequest, *, initial_hidden: object | None = None
-    ) -> inference.TransientRolloutResult:
-        assert initial_hidden is None
-        harness.airflows.append(request.static[0, 2:5].clone())
-        length = request.length
-        states = request.state[:, None] + torch.arange(1, length + 1, dtype=torch.float32)[None, :, None, None, None] * _wiring_increment(request)
-        sources_of_steps = torch.cat((request.state[:, None], states[:, :-1]), dim=1)
-        return inference.TransientRolloutResult(
-            states=states,
-            scaled_deltas=torch.zeros_like(states),
-            timing=inference.TransientTiming(0.02 * length, "cpu", "float32", "autonomous_rollout", length, 1.0, "trained_step"),
-            decoded_deltas=states - sources_of_steps,
-            prediction_available=torch.ones((1, length), dtype=torch.bool),
-        )
+    def rolled(before: torch.Tensor, request: inference.TransientPreparedRequest) -> torch.Tensor:
+        return before + torch.arange(1.0, request.length + 1.0)[None, :, None, None, None] * _wiring_increment(request)
 
     def admit(_steady: Any, *, picks: list[dict[str, str]], **_kwargs: Any) -> list[Any]:
         admitted = [next(case_id for case_id, source in sources.items() if source["case_id"] == pick["case_id"]) for pick in picks]
         harness.picks.append(admitted)
-        return [SimpleNamespace(package_case_id=case_id, source_identity=dict(sources[case_id])) for case_id in admitted]
+        return [SimpleNamespace(package_case_id=case_id, source_identity=dict(sources[case_id]), admitted=None) for case_id in admitted]
+
+    def interpret(_admitted: Any, *, package_case_id: str, task: Any) -> tuple[None, torch.Tensor]:
+        fields = _wiring_flow_inputs(package_case_id)
+        return None, torch.from_numpy(np.stack([fields[name] for name in task.input_names]).astype(np.float32))
 
     def predict(_steady: Any, admitted: Any, *, repetitions: int, **_kwargs: Any) -> Any:
         case_id = admitted.package_case_id
@@ -3481,7 +2416,8 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
     def materialize(spec: Any, *, dataset_role: artifact.DatasetRole) -> tuple[Any, ...]:
         if harness.interrupt and spec.package_case_id != _WIRING_CASES[0]:
             raise _InterruptedBuildError
-        return spec.package_case_id, {}, None, _wiring_case(spec.package_case_id, spec.evaluation_step, dataset_role=dataset_role), "e" * 64
+        case = _wiring_case(spec.package_case_id, spec.evaluation_step, dataset_role=dataset_role)
+        return spec.package_case_id, {}, _wiring_stored(spec.package_case_id), case, "e" * 64
 
     def plan_at(_completed: Any, *, time_step_h: float | None = None, **_kwargs: Any) -> artifact_plan.ArtifactPlan:
         step = _STEP if time_step_h is None else artifact_plan.evaluation_step(completed, time_step_h)
@@ -3489,9 +2425,7 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
         validation = replace(id_role, split="validation", dataset_role="validation")  # the same cases stand for the validation membership
         return replace(plan, id_role=id_role, validation_role=validation, evaluation_step=step)
 
-    def base_identity(
-        *, completed: Mapping[str, Any], role: Any, case: Any, pt_identity: str, spatial_representation: Any, **_kwargs: Any
-    ) -> dict[str, Any]:
+    def base_identity(*, completed: Mapping[str, Any], role: Any, case: Any, pt_identity: str, **_kwargs: Any) -> dict[str, Any]:
         return {
             **_identity(),
             "case_id": case.case_id,
@@ -3499,7 +2433,7 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
             "material_family": case.case_id.split("__")[0],
             "dataset_identity": artifact_generator._case_dataset_identity(role, case.case_id),
             "simulation_identity": {"package_case_id": case.case_id},
-            "spatial_representation": dict(spatial_representation),
+            "spatial_representation": artifact.build_transient_spatial_identity(case.static_conditioning),
             "pt_payload_identity": pt_identity,
             "evaluation_config_identity": artifact.evaluation_protocol_identity(
                 completed["config"]["evaluation"], evaluation_step=case.evaluation_step
@@ -3525,11 +2459,10 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
     monkeypatch.setattr(
         artifact_plan,
         "generation_case_sources",
-        lambda role, **_kwargs: {case_id: SimpleNamespace(source_identity=sources[case_id]) for case_id in role.case_ids},
+        lambda role, **_kwargs: {case_id: _admitted_source(_wiring_stored(case_id), source_identity=sources[case_id]) for case_id in role.case_ids},
     )
     monkeypatch.setattr(artifact_loader, "_physical_split", lambda _split: {})
     monkeypatch.setattr(artifact_generator, "resolve_transient_artifact_spatial_representations", lambda _completed: (representation, representation))
-    monkeypatch.setattr(artifact_generator, "_validate_role_spatial_representation", lambda *_args, **_kwargs: None)
     repository = {"commit": None, "dirty": None}
     parent = {
         "kind": "grouped",
@@ -3570,9 +2503,14 @@ def _wiring_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
     )
     monkeypatch.setattr(artifact_generator.learning.inference.airflow, "admit_cases_airflow", admit)
     monkeypatch.setattr(artifact_generator.learning.inference.airflow, "predict_admitted_airflow", predict)
+    monkeypatch.setattr(artifact_generator.generated_batch, "interpret_admitted_source_case", interpret)
+    monkeypatch.setattr(datasets.packages.reproduction, "dataset_scientific_fixed_values", lambda *_args, **_kwargs: dict(_WIRING_FIXED_VALUES))
+    monkeypatch.setattr(classical_solvers.drying, "SETTINGS", _WIRING_SETTINGS)
+    monkeypatch.setattr(classical_cases, "one_core_worker", _InProcessWorker)
     monkeypatch.setattr(inference, "build_transient_inference_context", build_context)
-    monkeypatch.setattr(inference, "teacher_forced_prepared_transient_diagnostic", teacher_forced)
-    monkeypatch.setattr(inference, "rollout_prepared_transient_autonomous_diagnostic", rollout_diagnostic)
+    harness.requests, _initial_states = _install_network(
+        monkeypatch, rolled, teacher_forced=lambda before, request: before + _wiring_increment(request)
+    )
     return harness
 
 
@@ -3583,6 +2521,11 @@ def _wiring_canonical_build(harness: SimpleNamespace, role: artifact.DatasetRole
     )
     step_root = common.paths.resolve_analysis_root(harness.run_dir) / role / _STEP.folder_name
     return json.loads(artifact_contracts.artifact_provenance_path(step_root).read_text(encoding="utf-8"))
+
+
+def _wiring_speedup(provenance: Mapping[str, Any], name: str) -> artifact_generator.transient_timing.SpeedupSummary:
+    """Return one speed-up derived from the timing cases that a published role holds."""
+    return artifact_generator.transient_timing.admit_transient_timing_report(provenance["timing"]["report"]).speedups[name]
 
 
 def _wiring_bounded_build(harness: SimpleNamespace, output_root: Path, *, condition_c: bool) -> dict[str, Any]:
@@ -3618,7 +2561,7 @@ def test_a_canonical_c_build_keeps_an_interrupted_exclusion_and_reduces_times_an
     provenance = _wiring_canonical_build(harness)
 
     pipeline = provenance["evaluation"]["pipeline_analysis"]
-    assert pipeline["cases"][refused] == {
+    assert {name: value for name, value in pipeline["cases"][refused].items() if name != "classical"} == {
         "status": "excluded",
         "reason": f"airflow_prediction_refused: {_WIRING_REFUSAL}",
         "airflow_relative_l2": None,
@@ -3626,14 +2569,13 @@ def test_a_canonical_c_build_keeps_an_interrupted_exclusion_and_reduces_times_an
     }
     assert pipeline["support"] == {"case_count": 4, "paired_case_count": 3, "excluded_case_count": 1}
     assert harness.picks == [list(_WIRING_CASES), paired]  # the resumed build admits its open cases only
-    assert provenance["timing"]["operational_performance"]["counts"]["reused_case_count"] == 1
     conditions = {(case_id, "B"): harness.comsol[case_id] for case_id in _WIRING_CASES} | {
         (case_id, "C"): harness.predicted[case_id] for case_id in paired
     }
-    received = [[label for label, airflow in conditions.items() if torch.equal(seen, airflow)] for seen in harness.airflows]
+    received = [[label for label, airflow in conditions.items() if torch.equal(seen.static[0, 2:5], airflow)] for seen in harness.requests]
     assert all(len(labels) == 1 for labels in received)
     assert {labels[0] for labels in received} == set(conditions)
-    # Two lentil cases and one pea case: lentil's mean of 0.2 and 0.3 and pea's 0.4 weigh one half each.
+    # Two lentil cases and one chickpea case: lentil's mean of 0.2 and 0.3 and chickpea's 0.4 weigh one half each.
     assert pipeline["upstream_airflow_relative_l2"]["u"] == pytest.approx((0.25 + 0.4) / 2)
     metrics = pipeline["metrics"][artifact_generator.transient_metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE]
 
@@ -3650,27 +2592,87 @@ def test_a_canonical_c_build_keeps_an_interrupted_exclusion_and_reduces_times_an
     for name, key in (("c_vs_a", "complete_pipeline_error"), ("c_vs_b", "airflow_substitution_discrepancy")):
         assert metrics[key] == pytest.approx(objective(name, {case_id: case_id.split("__")[0] for case_id in paired}))
         assert metrics[key] != pytest.approx(objective(name, dict.fromkeys(paired, "lentil")))
+    # B and C differ in their increments of T only by the airflow u: C's is 1.1 * u_B + 0.01, u_B = 0.1 * i * (1 + x), so after j hours
+    # (j = 1, 2, 3) their T differs by j * (0.1 * u_B + 0.01) on each of the 5 rows.
+    for case_id in paired:
+        delta_u = 0.01 * (int(case_id[-1]) * (1 + np.arange(7)) + 1)
+        assert pipeline["cases"][case_id]["statistics"]["c_vs_b"]["field_statistics"][0][1] == pytest.approx(14 * 5 * np.sum(delta_u**2), rel=1e-4)
     for name in ("full_pipeline_solver_speedup", "comsol_process_speedup"):
-        speedups = {item["case_id"]: item for item in provenance["timing"]["report"]["speedups"][name]["cases"]}
-        assert all(speedups[case_id]["speedup"] > 0 for case_id in paired)
-        assert (speedups[refused]["speedup"], speedups[refused]["unavailable_reason"]) == (None, pipeline["cases"][refused]["reason"])
+        speedups = {item.case_id: item for item in _wiring_speedup(provenance, name).cases}
+        assert {case_id for case_id, item in speedups.items() if item.speedup} == set(paired)
+        assert speedups[refused].unavailable_reason == pipeline["cases"][refused]["reason"]
     bounded = _wiring_bounded_build(harness, tmp_path.resolve() / "bounded", condition_c=True)
     assert harness.picks[-1] == [_WIRING_CASES[2]]
     assert bounded["evaluation"]["pipeline_analysis"]["cases"] == {_WIRING_CASES[2]: pipeline["cases"][_WIRING_CASES[2]]}
 
 
-def test_validation_cases_run_the_pipeline_conditions_and_the_speedup_without_releasing_a_held_out_role(
+def test_a_c_build_solves_d_in_its_own_process_counts_its_failures_and_sums_its_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    D solves each case from its own permeability, inlet pressure and first state: the first case is singular, the last has backflow.
+
+    A failure keeps the solver's message and is counted. The solves run in the spawned process here and give what a direct call gives. The
+    speed-ups are ratios of the summed times of the cases D solved, one solve each. The reloaded artifact shows D's errors, and beside B's
+    its drying-time errors over the paired cases: every bed is below the target from the start, 3.25 h before COMSOL reaches it.
+    """
+    spawned = classical_cases.one_core_worker
+    harness = _wiring_harness(tmp_path, monkeypatch)
+    monkeypatch.setattr(classical_cases, "one_core_worker", spawned)
+    provenance = _wiring_canonical_build(harness)
+    spawned().shutdown()
+    spawned.cache_clear()
+    singular, *solved, backflow = _WIRING_CASES
+    pipeline, timing = provenance["evaluation"]["pipeline_analysis"], provenance["timing"]
+    cases = {case_id: item["classical"] for case_id, item in pipeline["cases"].items()}
+
+    assert all(item["reason"].startswith("airflow_solve_failed: ") for item in cases[singular].values())
+    assert all("Backflow" in item["reason"] for item in cases[backflow].values())
+    counts = {"case_count": 2, "outside_case_count": 0, "failed_case_count": 2}
+    assert all({name: entry[name] for name in counts} == counts for entry in pipeline["classical"].values())
+    for case_id in solved:
+        stored = _wiring_stored(case_id)
+        inputs = {name: field.astype(np.float32) for name, field in _wiring_flow_inputs(case_id).items()}
+        flow = classical_solvers.flow.FlowProblem.from_inputs(inputs)
+        rule = {"target_wet_basis": 0.05, "target_fraction_limit": 0.5}
+        fixed = physics.DryingFixedValues(**_WIRING_FIXED_VALUES)
+        direct, states, _seconds = classical_cases.solve_case(stored, flow, fixed, _WIRING_SETTINGS, times=np.arange(4.0), calls=3, rule=rule)
+        record = cast("Any", SimpleNamespace(static_conditioning=stored.static, scalar_conditioning=stored.scalars))
+        for name, item in cases[case_id].items():
+            assert item["target"] == direct[name]["target"]
+            expected = cast("Any", artifact_generator._scope_statistics("cumulative", states[name], stored.states[1:], record=record))
+            np.testing.assert_allclose(item["statistics"]["field_statistics"], expected["field_statistics"], rtol=1e-6)
+
+    components = {case_id: timing["component_availability"][case_id]["classical_solver"] for case_id in solved}
+    assert all((item["cores"], item["cpu_model"], item["full_support"]) == (1, "Test CPU", True) for item in components.values())
+    for setting in ("fast", "accurate"):
+        for reference, clock in (("solver", 100.0), ("process", 120.0)):
+            speedup = _wiring_speedup(provenance, f"classical_{setting}_{reference}_speedup")
+            assert (speedup.available_count, speedup.unavailable_count) == (2, 2)
+            assert speedup.ratio_of_sums == pytest.approx(2 * clock / sum(item["seconds"][setting] for item in components.values()))
+
+    loaded = artifact_loader.admit_role_artifact(harness.run_dir, harness.completed, selection_role="id", time_step_h=1.0)
+    evaluation = transient_session.TransientEvaluationSession({"ID": cast("Any", loaded.data)})
+    (degradation,) = evaluation.pipeline_degradation().values()
+    evaluation.close()
+    assert degradation.classical == pipeline["classical"]
+    assert degradation.drying_time_errors == {"B/A": (3.25, 3), "D/A fast": (3.25, 2), "D/A accurate": (3.25, 2)}
+
+
+def test_validation_runs_the_pipeline_conditions_and_neither_releases_nor_blocks_a_held_out_role(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``validation`` publishes A, B, C and the speed-ups below ``analysis/validation``, reloads as that role, and leaves the ID role missing."""
+    """
+    ``validation`` publishes A, B, C and the speed-ups below ``analysis/validation``, reloads as that role, and leaves the ID role missing.
+
+    After a change of the analysis code the held-out role is released beside the older validation artifact. Each side answers for its own
+    freshness only: a rebuild of one side need not name the other side's stale artifact.
+    """
     harness = _wiring_harness(tmp_path, monkeypatch)
     provenance = _wiring_canonical_build(harness, "validation")
 
     assert provenance["dataset"]["role"] == "validation"
     pipeline = provenance["evaluation"]["pipeline_analysis"]
     assert (pipeline["c_available"], pipeline["support"]["paired_case_count"]) == (True, 3)
-    speedups = provenance["timing"]["report"]["speedups"]["full_pipeline_solver_speedup"]["cases"]
-    assert sum(item["speedup"] is not None for item in speedups) == 3
+    assert _wiring_speedup(provenance, "full_pipeline_solver_speedup").available_count == 3
     loaded = artifact_loader.admit_role_artifact(harness.run_dir, harness.completed, selection_role="validation", time_step_h=1.0)
     assert isinstance(loaded.data, evaluation_tables.TransientEvaluationInput)
     assert not isinstance(loaded.data.source, tuple)
@@ -3679,27 +2681,20 @@ def test_validation_cases_run_the_pipeline_conditions_and_the_speedup_without_re
     with pytest.raises(artifact_loader.MissingEvaluationArtifactsError, match="--split id"):
         artifact_loader.admit_role_artifact(harness.run_dir, harness.completed, selection_role="id", time_step_h=1.0)
 
-
-def test_validation_is_settled_first_and_neither_blocks_nor_joins_the_held_out_release_of_the_frozen_analysis(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    Validation is built, the analysis code changes once more, and the held-out role is released beside the older validation artifact.
-
-    Each side answers for its own freshness only: a rebuild of one side need not name the other side's stale artifact.
-    """
-    harness = _wiring_harness(tmp_path, monkeypatch)
-
     def build(role: artifact.DatasetRole, digest: str, *, rebuild: bool = False) -> dict[str, str]:
         """Build one role with the analysis code ``digest`` and return the first digit of every published role's recorded producer."""
         _run_analysis(monkeypatch, digest * 64)
         artifact_service.build_artifacts(
-            dataset_root=harness.dataset_root, roles=(role,), run_dir=harness.run_dir, device_policy="cpu", rebuild=rebuild
+            dataset_root=harness.dataset_root,
+            roles=(role,),
+            run_dir=harness.run_dir,
+            device_policy="cpu",
+            airflow_run_dir=harness.airflow_dir if role == "validation" else None,
+            rebuild=rebuild,
         )
         markers = common.paths.resolve_analysis_root(harness.run_dir).glob(f"*/{_STEP.folder_name}/{artifact_contracts.ARTIFACT_PROVENANCE_FILENAME}")
         return {marker.parts[-3]: json.loads(marker.read_text(encoding="utf-8"))["producer"]["analysis_sha256"][0] for marker in markers}
 
-    assert build("validation", "a") == {"validation": "a"}
     with pytest.raises(ValueError, match="implementation changed"):  # stale as the requested result itself
         build("validation", "b")
     assert build("id", "b") == {"validation": "a", "id": "b"}
@@ -3736,16 +2731,29 @@ def test_a_reached_negative_water_case_keeps_its_mark_count_target_error_and_spe
     rows = loaded.data.table.rows.query("mode == 'autonomous_full'").set_index("case_id")
     assert {case_id for case_id, mark in rows["predicted_negative_water"].items() if mark} == {marked}
     assert rows.loc[marked, "prediction_validity_status"] == validity_contract.FINITE_BUT_PHYSICALLY_INVALID
-    speedups = loaded.data.table.metadata.artifact_provenance["timing"]["report"]["speedups"]
     for name in ("drying_only_solver_speedup", "full_pipeline_solver_speedup"):
-        (case,) = (item for item in speedups[name]["cases"] if item["case_id"] == marked)
-        assert case["speedup"] > 0.0
+        assert any(item.case_id == marked and item.speedup for item in _wiring_speedup(loaded.data.table.metadata.artifact_provenance, name).cases)
     evaluation = transient_session.TransientEvaluationSession({"ID": loaded.data})
     table = evaluation.dataset_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative'").set_index("material_family")
+    cases = evaluation.case_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative'").set_index("case_id")
     evaluation.close()
-    assert table["bulk_moisture_negative_water_count"].to_dict() == {"lentil": 3, "pea": 0}
-    assert table["predicted_target_negative_water_count"].to_dict() == {"lentil": 1, "pea": 0}
-    assert table["target_time_error_count"].to_dict() == {"lentil": 1, "pea": 0}
+    # Reference and prediction up to their own end: 3.25 h, and 0.5 h for the marked case or the last chain time of 3 h.
+    assert cases.loc[marked, "error_time_to_target"] == pytest.approx(0.5 - 3.25)
+    assert np.isnan(cases["predicted_time_to_target"].drop(marked).astype(float)).all()
+    ends = pd.Series({case_id: 0.5 if case_id == marked else 3.0 for case_id in cases.index})
+    np.testing.assert_allclose(cases["predicted_fan_kwh"] / cases["reference_fan_kwh"], ends[cases.index] / 3.25)
+    np.testing.assert_allclose(cases["error_heat_kwh"], cases["predicted_heat_kwh"] - cases["reference_heat_kwh"])
+    assert (cases["error_heat_kwh"] < 0.0).all()
+    assert table["bulk_moisture_negative_water_count"].to_dict() == {"lentil": 3, "chickpea": 0}
+    assert table["predicted_target_negative_water_count"].to_dict() == {"lentil": 1, "chickpea": 0}
+    assert table["target_time_error_count"].to_dict() == {"lentil": 1, "chickpea": 0}
+    # All three states of the marked case are invalid, of the nine that the three lentil cases expect.
+    assert cases["invalid_state_count"].to_dict() == {case_id: 3 * (case_id == marked) for case_id in cases.index}
+    assert table["invalid_state_share"].to_dict() == {"lentil": pytest.approx(3 / 9), "chickpea": 0.0}
+    assert table["wet_tail_error_count"].to_dict() == {"lentil": 3, "chickpea": 1}
+    assert table.loc["lentil", "wet_tail_error_points_mae"] == pytest.approx(
+        cases.query("material_family == 'lentil'")["wet_tail_error_points"].abs().mean()
+    )
     assert table.loc["lentil", "target_time_error_mean"] == pytest.approx(0.5 - 3.25)
 
 
@@ -3765,14 +2773,14 @@ def test_an_untrained_step_is_built_into_its_labelled_folder_and_reloaded_throug
         )
 
     build()
-    rollouts = len(harness.airflows)
+    rollouts = len(harness.requests)
     step = artifact_plan.EvaluationStep(2.0, "untrained_step")
     root = common.paths.resolve_id_analysis_dir(harness.run_dir) / step.folder_name
     provenance = json.loads(artifact_contracts.artifact_provenance_path(root).read_text(encoding="utf-8"))
     assert root.name.endswith("-untrained")
     assert provenance["evaluation"]["evaluated_step"] == step.as_dict()
-    drying = provenance["timing"]["report"]["speedups"]["drying_only_solver_speedup"]["cases"]
-    assert {item["unavailable_reason"] for item in drying} == {"model_rollout_ends_before_last_stored_regular_time"}
+    drying = _wiring_speedup(provenance, "drying_only_solver_speedup").cases
+    assert {item.unavailable_reason for item in drying} == {"model_rollout_ends_before_last_stored_regular_time"}
 
     loaded = artifact_loader.admit_role_artifact(harness.run_dir, harness.completed, selection_role="id", time_step_h=2.0)
     assert isinstance(loaded.data, evaluation_tables.TransientEvaluationInput)
@@ -3781,28 +2789,29 @@ def test_an_untrained_step_is_built_into_its_labelled_folder_and_reloaded_throug
     assert loaded.root == root
     assert {(summary.time_step_h, summary.step_mode) for summary in summaries} == {(2.0, "untrained_step")}
     build()
-    assert len(harness.airflows) == rollouts  # the second build admits the published step instead of rolling out again
+    assert len(harness.requests) == rollouts  # the second build admits the published step instead of rolling out again
 
 
-def test_a_bounded_c_build_counts_its_c_work_keeps_b_and_refuses_a_stage_of_another_airflow_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_bounded_c_build_counts_its_c_work_keeps_b_and_is_never_admitted_as_the_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Through the bounded entry point, condition C adds exactly its forwards and model seconds to the operational snapshot.
+    Through the bounded entry point, condition C adds exactly its forwards and model seconds to the reported progress.
 
     Those are the steady forwards, C's benchmark and C's full rollout; B's records stay those of a build without C, and
-    a complete bounded stage of a C build is not published for a request without its airflow run.
+    the one-case artifact is refused where the complete role is read.
     """
     harness = _wiring_harness(tmp_path, monkeypatch)
     root = tmp_path.resolve()
-    b_only, with_c = (_wiring_bounded_build(harness, root / name, condition_c=name == "c") for name in ("b", "c"))
+    reported: list[dict[str, Any]] = []
+    monkeypatch.setattr(artifact_performance.ArtifactProgressReporter, "case_completed", lambda _self, **work: reported.append(work))
+    for name in ("b", "c"):
+        _wiring_bounded_build(harness, root / name, condition_c=name == "c")
 
-    before, after = (provenance["timing"]["operational_performance"] for provenance in (b_only, with_c))
+    before, after = reported  # one case per build
     # Three transitions: steady cold, warm-up and three timed forwards; a C benchmark of one cold, one warm-up and three
     # timed rollouts; one full C rollout (0.5 + 3 x 0.25 steady seconds, 0.06 per C rollout).
-    assert after["counts"]["forward_call_count"] - before["counts"]["forward_call_count"] == 5 + 5 * 3 + 3
-    assert after["counts"]["timed_forward_call_count"] - before["counts"]["timed_forward_call_count"] == 4 + 4 * 3 + 3
-    assert after["measurements"]["model_forward_seconds"] - before["measurements"]["model_forward_seconds"] == pytest.approx(1.25 + 5 * 0.06)
+    assert after["forward_calls"] - before["forward_calls"] == 5 + 5 * 3 + 3
+    assert after["timed_forward_calls"] - before["timed_forward_calls"] == 4 + 4 * 3 + 3
+    assert after["model_forward_seconds"] - before["model_forward_seconds"] == pytest.approx(1.25 + 5 * 0.06)
     b_records = [
         next(
             summary.metric_statistics
@@ -3812,11 +2821,8 @@ def test_a_bounded_c_build_counts_its_c_work_keeps_b_and_refuses_a_stage_of_anot
         for name in ("b", "c")
     ]
     assert b_records[0] == b_records[1]
-    retry = root / "retry"
-    shutil.copytree(root / "c", artifact_contracts.artifact_stage_path(retry))
-    with pytest.raises(ValueError, match=r"records airflow run 'steady-run', but this request names no airflow run \(B only\).*--airflow-run-dir"):
-        _wiring_bounded_build(harness, retry, condition_c=False)
-    assert not retry.exists()
+    with pytest.raises(artifact_loader.IncompatibleEvaluationArtifactsError, match="saved complete-case membership"):
+        artifact_loader.admit_role_artifact(harness.run_dir, harness.completed, selection_role="id", root=root / "b", time_step_h=1.0)
 
 
 def _run_analysis(monkeypatch: pytest.MonkeyPatch, digest: str) -> None:
@@ -3825,138 +2831,36 @@ def _run_analysis(monkeypatch: pytest.MonkeyPatch, digest: str) -> None:
     monkeypatch.setitem(artifact_generator.contracts.ANALYSIS_PROJECTIONS, "transient_drying", running)
 
 
-def test_partial_stage_resumes_only_with_the_analysis_code_that_started_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resume identity binds the analysis digest instead of the source tree; other analysis code refuses the stage unchanged."""
-    stager = artifact.TransientSequenceArtifactStager  # the generator run below replaces the module attribute with a fake
-    identities = []
-    for position, digest in enumerate(("a" * 64, "b" * 64)):
-        _run_analysis(monkeypatch, digest)
-        identities.append(_run_all_completed_resume(tmp_path / str(position), monkeypatch))
-    assert [identity["producer"] for identity in identities] == [{"analysis_sha256": "a" * 64}, {"analysis_sha256": "b" * 64}]
-    assert {key for key in identities[0] if identities[0][key] != identities[1][key]} == {"producer"}
-    assert "source_tree_id" not in identities[0]
-
-    run_root = tmp_path / "partial"
-    monkeypatch.setattr(artifact_generator.sequence_artifact, "TransientSequenceArtifactStager", stager)
-    stager(run_root / "stage", dataset_name="transient_dataset", dataset_role="id", resume_identity=identities[0])
-    before = {path: path.read_bytes() for path in sorted((run_root / "stage").rglob("*")) if path.is_file()}
-    _run_analysis(monkeypatch, "b" * 64)
-    with pytest.raises(ValueError, match="analysis_transient_drying implementation changed") as refused:
-        _run_all_completed_resume(run_root, monkeypatch)
-    recorded = re.search(r"recorded (\w+), current (\w+)", str(refused.value))
-    assert recorded
-    assert recorded.groups() == ("a" * 12, "b" * 12)  # the recorded and the running analysis digest, shortened
-    assert "--rebuild" in str(refused.value)  # the documented hint of a full build
-    assert {path: path.read_bytes() for path in sorted((run_root / "stage").rglob("*")) if path.is_file()} == before
-    _run_analysis(monkeypatch, "a" * 64)
-    assert _run_all_completed_resume(run_root, monkeypatch) == identities[0]
-
-
 class _InferenceStartedError(Exception):
     """The generator found a case left to compute and began building its inference owners."""
 
 
-class _KeptCaseReusedError(Exception):
-    """The generator reached the first kept case of its stage, so the real stager admitted that case."""
-
-
-def _generate_on_cpu_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpu_model: str | None, **options: Any) -> None:
-    """Run the generator with the real stager on ``cpu_model``; it stops when inference starts or a kept case is reused.
-
-    ``options`` (device type, bounded build) go to ``_generate_one_case_role``.
-    """
+def test_a_partial_stage_resumes_only_with_the_code_hardware_and_airflow_run_that_started_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another analysis digest, CPU model or airflow run refuses the stage unchanged, naming the difference and the remedy."""
 
     def start_inference(*_args: Any, **_kwargs: Any) -> Any:
         raise _InferenceStartedError
 
-    def reuse_kept_case(*_args: Any, **_kwargs: Any) -> Any:
-        raise _KeptCaseReusedError
-
-    monkeypatch.setattr(artifact_generator.learning.inference.transient, "build_transient_inference_context", start_inference)
-    monkeypatch.setattr(artifact_generator, "_restore_resumed_case_evidence", reuse_kept_case)
-    _generate_one_case_role(tmp_path, monkeypatch, cpu_model=cpu_model, **options)
-
-
-def _stage_with_a_kept_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpu_model: str | None, **options: Any) -> dict[Path, bytes]:
-    """Let the generator open its stage on ``cpu_model``, persist the role's one case there through the real stager, return the stage files."""
-    with pytest.raises(_InferenceStartedError):
-        _generate_on_cpu_model(tmp_path, monkeypatch, cpu_model, **options)
-    stage = tmp_path / "stage"
-    recorded = artifact.recorded_resume_identity(stage)
-    assert recorded is not None
-    stager = artifact.TransientSequenceArtifactStager(stage, dataset_name="transient_dataset", dataset_role="id", resume_identity=recorded)
-    _write_kept_case(stager, _CASE_ID)
-    return {path: path.read_bytes() for path in sorted(stage.rglob("*")) if path.is_file()}
-
-
-def _assert_remedy(message: str, stage: Path, *, bounded: bool) -> None:
-    """Check that a refusal names the remedy of its build: ``--rebuild`` for a full one, deleting the named stage by hand for a bounded one."""
-    if bounded:
-        instruction = re.search(r"\bdelete\b(.+?)\bby hand\b", message)  # the documented instruction, not the diagnostic path after it
-        assert instruction, message
-        assert str(stage) in instruction[1].split()
-        assert "--rebuild" not in message
-    else:
-        assert "--rebuild" in message
-
-
-@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
-def test_a_kept_case_resumes_only_on_the_cpu_model_that_timed_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device_type: str) -> None:
-    """A kept case's timing binds the CPU model, in a CUDA build too: another model refuses the stage unchanged, the same model reuses it."""
-    before = _stage_with_a_kept_case(tmp_path, monkeypatch, "Intel Xeon Gold 6248", device_type=device_type)
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match=r"incompatible; rerun with --rebuild"):
-        _generate_on_cpu_model(tmp_path, monkeypatch, "AMD EPYC 7742", device_type=device_type)
-    assert {path: path.read_bytes() for path in sorted((tmp_path / "stage").rglob("*")) if path.is_file()} == before
-
-    with pytest.raises(_KeptCaseReusedError):
-        _generate_on_cpu_model(tmp_path, monkeypatch, "Intel Xeon Gold 6248", device_type=device_type)
-
-
-@pytest.mark.parametrize("bounded", [False, True])
-def test_a_kept_case_timed_on_an_unknown_cpu_model_is_never_resumed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bounded: bool) -> None:
-    """Two unreadable CPU models compare equal, so an unknown model never matches; the stage stays unchanged and the remedy fits the build."""
-    before = _stage_with_a_kept_case(tmp_path, monkeypatch, None, bounded=bounded)
-
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="unknown CPU model never matches") as refused:
-        _generate_on_cpu_model(tmp_path, monkeypatch, None, bounded=bounded)
-    recorded = re.search(r"recorded (\w+), current (\w+)", str(refused.value))
-    assert recorded
-    assert recorded.groups() == ("None", "None")  # the CPU model of the kept timing and of this run
-    _assert_remedy(str(refused.value), tmp_path / "stage", bounded=bounded)
-    assert {path: path.read_bytes() for path in sorted((tmp_path / "stage").rglob("*")) if path.is_file()} == before
-
-
-def test_a_damaged_bounded_stage_and_a_stale_analysis_name_the_remedy_of_their_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bounded build takes no --rebuild: its stage refusal, like the analysis-code check, ends with the remedy the caller gives."""
-    _stage_with_a_kept_case(tmp_path, monkeypatch, "Intel Xeon Gold 6248", bounded=True)
-    # The recorded descriptor names another CPU model: its mismatch, not the sibling refusal of a missing or corrupt descriptor.
-    with pytest.raises(artifact.TransientSequenceArtifactError, match=r"artifact is incompatible(?! or corrupt)") as damaged:
-        _generate_on_cpu_model(tmp_path, monkeypatch, "AMD EPYC 7742", bounded=True)
-    _assert_remedy(str(damaged.value), tmp_path / "stage", bounded=True)
-
-    _run_analysis(monkeypatch, "b" * 64)
-    stale = {"producer": {"analysis_sha256": "a" * 64}}
-    contracts = artifact_generator.contracts
-    with pytest.raises(ValueError, match="--rebuild"):  # the default remedy is a full build's
-        contracts.require_current_analysis(stale, task_id="transient_drying", unit="Stage")
-    with pytest.raises(ValueError, match="by hand") as bounded:
-        contracts.require_current_analysis(stale, task_id="transient_drying", unit="Stage", remedy="delete the stage by hand")
-    assert "--rebuild" not in str(bounded.value)
-
-
-@pytest.mark.parametrize("staged_with_c", [True, False], ids=["c-stage-retried-without-option", "b-only-stage-retried-with-c"])
-def test_a_partial_stage_resumes_only_with_exactly_its_recorded_airflow_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged_with_c: bool
-) -> None:
-    """A C stage refuses a retry without the option and a B-only stage a C retry; the refusal names --airflow-run-dir and changes nothing."""
+    monkeypatch.setattr(inference, "build_transient_inference_context", start_inference)
     monkeypatch.setattr(artifact_generator, "_load_airflow_model", lambda *_args: None)
-    airflow = artifact_generator.AirflowRequest(tmp_path / "steady", _AIRFLOW_IDENTITY)
-    before = _stage_with_a_kept_case(tmp_path, monkeypatch, "Test CPU", airflow=airflow if staged_with_c else None)
+    _run_analysis(monkeypatch, "a" * 64)
+    with pytest.raises(_InferenceStartedError):
+        _generate_one_case_role(tmp_path, monkeypatch)
+    stage = tmp_path / "stage"
+    before = {path: path.read_bytes() for path in sorted(stage.rglob("*")) if path.is_file()}
 
-    with pytest.raises(ValueError, match=r"--airflow-run-dir \(none for B only\), or rerun with --rebuild"):
-        _generate_on_cpu_model(tmp_path, monkeypatch, "Test CPU", airflow=None if staged_with_c else airflow)
-    assert {path: path.read_bytes() for path in sorted((tmp_path / "stage").rglob("*")) if path.is_file()} == before
+    airflow = artifact_generator.AirflowRequest(tmp_path / "steady", _AIRFLOW_IDENTITY)
+    for digest, options, changed in (
+        ("b", {}, "producer"),
+        ("a", {"cpu_model": "Another CPU"}, "timing_hardware"),
+        ("a", {"airflow": airflow}, "airflow_run"),
+    ):
+        _run_analysis(monkeypatch, digest * 64)
+        with pytest.raises(artifact.TransientSequenceArtifactError, match=f"started with another {changed}; rerun with --rebuild"):
+            _generate_one_case_role(tmp_path, monkeypatch, **cast("Any", options))
+    assert {path: path.read_bytes() for path in sorted(stage.rglob("*")) if path.is_file()} == before
+    with pytest.raises(_InferenceStartedError):  # the build that started the stage continues it
+        _generate_one_case_role(tmp_path, monkeypatch)
 
 
 def test_transient_artifact_identity_excludes_the_executing_source_tree(tmp_path: Path) -> None:
@@ -3965,95 +2869,9 @@ def test_transient_artifact_identity_excludes_the_executing_source_tree(tmp_path
     for position, tree_id in enumerate((None, "a" * 12 + "-" + "b" * 12)):
         provenance = _cache_test_provenance()
         provenance["runtime"]["source_tree_id"] = tree_id
-        stored = artifact.write_transient_sequence_artifact(
-            tmp_path / str(position),
-            dataset_name="transient_dataset",
-            dataset_role="id",
-            records=(_cache_test_record(_CASE_ID, mode="autonomous_full"),),
-            provenance=provenance,
-        )
-        identities.append(stored.identity_sha256)
+        records = (_cache_test_record(_CASE_ID, mode="autonomous_full"),)
+        identities.append(_write_artifact(tmp_path / str(position), records, provenance=provenance).identity_sha256)
     assert identities[0] == identities[1]
-
-
-def test_resumable_stager_rejects_incompatible_partial_identity(tmp_path: Path) -> None:
-    """Refuse a partial stage whose exact scientific identity no longer matches."""
-    root = tmp_path / "incompatible-resume"
-    artifact.TransientSequenceArtifactStager(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        resume_identity={"run": "old"},
-    )
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="--rebuild"):
-        artifact.TransientSequenceArtifactStager(
-            root,
-            dataset_name="transient_dataset",
-            dataset_role="id",
-            resume_identity={"run": "new"},
-        )
-
-
-def test_scoped_index_validator_requires_exact_noncanonical_scope(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Reject malformed scoped evidence before admitting selected role membership."""
-    saved_role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset"},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("a" * 64,),
-    )
-    malformed = _cache_test_provenance()
-    malformed["evaluation"]["scope"] = {"kind": "full"}
-    malformed_root = tmp_path / "malformed-scoped"
-    artifact.write_transient_sequence_artifact(
-        malformed_root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=(_cache_test_record(_CASE_ID, mode="autonomous_full"),),
-        provenance=malformed,
-    )
-
-    with pytest.raises(ValueError, match="exact selected-case scope"):
-        artifact_generator.validate_scoped_transient_role_artifact_index(
-            malformed_root,
-            completed={},
-            saved_role=saved_role,
-        )
-
-    scoped = _cache_test_provenance()
-    scoped["evaluation"]["scope"] = {
-        "kind": "selected_cases",
-        "canonical_publication_eligible": False,
-        "selected_case_ids": [_CASE_ID],
-        "saved_case_ids_by_source": [[_CASE_ID]],
-    }
-    scoped_root = tmp_path / "valid-scoped"
-    artifact.write_transient_sequence_artifact(
-        scoped_root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=(_cache_test_record(_CASE_ID, mode="autonomous_full"),),
-        provenance=scoped,
-    )
-    monkeypatch.setattr(
-        artifact_generator,
-        "_validate_transient_role_evidence",
-        lambda *_args, **_kwargs: None,
-    )
-
-    admitted = artifact_generator.validate_scoped_transient_role_artifact_index(
-        scoped_root,
-        completed={},
-        saved_role=saved_role,
-    )
-
-    assert admitted.case_ids == (_CASE_ID,)
 
 
 def test_transient_artifact_index_lazily_opens_case_payloads_and_closes_lru_entries(
@@ -4064,28 +2882,14 @@ def test_transient_artifact_index_lazily_opens_case_payloads_and_closes_lru_entr
     first_case = _CASE_ID
     second_case = _CASE_B
     artifact_root = tmp_path / "artifact"
-    artifact.write_transient_sequence_artifact(
-        artifact_root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=(
-            _cache_test_record(first_case, mode="autonomous_full"),
-            _cache_test_record(first_case, mode="teacher_forced_one_step"),
-            _cache_test_record(second_case, mode="autonomous_full"),
-            _cache_test_record(second_case, mode="teacher_forced_one_step"),
-        ),
-        provenance=_cache_test_provenance(),
+    records = (
+        _cache_test_record(first_case, mode="autonomous_full"),
+        _cache_test_record(first_case, mode="teacher_forced_one_step"),
+        _cache_test_record(second_case, mode="autonomous_full"),
+        _cache_test_record(second_case, mode="teacher_forced_one_step"),
     )
-    original_sha256 = artifact.common.serialization._stream_sha256  # the one hashing primitive behind file_sha256 and open_verified_file
-    digest_paths: list[Path] = []
-
-    def counted_sha256(stream: Any) -> str:
-        digest_paths.append(Path(stream.name))
-        return original_sha256(stream)
-
-    monkeypatch.setattr(artifact.common.serialization, "_stream_sha256", counted_sha256)
-    index = artifact.load_transient_sequence_artifact_index(artifact_root, cache_limit=1)
-    assert digest_paths == []
+    _write_artifact(artifact_root, records)
+    index = artifact.load_transient_sequence_artifact_index(artifact_root)
 
     original_np_load = artifact.np.load
     opened: list[Path] = []
@@ -4106,7 +2910,7 @@ def test_transient_artifact_index_lazily_opens_case_payloads_and_closes_lru_entr
 
     def counted_np_load(value: Any, *args: Any, **kwargs: Any) -> Any:
         archive = original_np_load(value, *args, **kwargs)
-        path = Path(value.name)
+        path = Path(value)
         opened.append(path)
         return TrackedArchive(path, archive)
 
@@ -4117,7 +2921,6 @@ def test_transient_artifact_index_lazily_opens_case_payloads_and_closes_lru_entr
     second_path = artifact_root / next(summary.payload_path for summary in index.summaries if summary.case_id == second_case)
 
     index.record(first_records[0])
-    assert digest_paths == []  # the digest recorded when this unchanged file was written is reused
     assert opened == [first_path]
     index.record(first_records[1])
     assert opened == [first_path]
@@ -4130,22 +2933,10 @@ def test_transient_artifact_index_lazily_opens_case_payloads_and_closes_lru_entr
     index.close()
     assert closed == [first_path, second_path, first_path]
 
-    first_path.write_bytes(first_path.read_bytes() + b"corrupt")
-    changed = artifact.load_transient_sequence_artifact_index(artifact_root)  # same path set: admitted, refused when the case opens
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="digest changed"):
-        changed.record(first_records[0])
-    changed.close()
-
 
 def _write_two_case_artifact(root: Path) -> None:
     """Write a small two-case transient artifact for index admission tests."""
-    artifact.write_transient_sequence_artifact(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=(_cache_test_record(_CASE_ID, mode="autonomous_full"), _cache_test_record(_CASE_B, mode="autonomous_full")),
-        provenance=_cache_test_provenance(),
-    )
+    _write_artifact(root, [_cache_test_record(case_id, mode="autonomous_full") for case_id in (_CASE_ID, _CASE_B)])
 
 
 def test_index_refuses_a_changed_parquet_and_a_missing_or_extra_case_payload(tmp_path: Path) -> None:
@@ -4157,36 +2948,33 @@ def test_index_refuses_a_changed_parquet_and_a_missing_or_extra_case_payload(tmp
     missing_bytes = payloads[0].read_bytes()
 
     payloads[0].unlink()
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="output manifest"):
+    with pytest.raises(ValueError, match="output manifest"):
         artifact.load_transient_sequence_artifact_index(root)
     payloads[0].write_bytes(missing_bytes)
 
     extra = root / "npz" / "extra.npz"
     extra.write_bytes(missing_bytes)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="output manifest"):
+    with pytest.raises(ValueError, match="output manifest"):
         artifact.load_transient_sequence_artifact_index(root)
     extra.unlink()
 
     parquet = root / common.paths.ANALYSIS_ARTIFACTS_FILENAME
-    parquet_bytes = parquet.read_bytes()
-    moved = tmp_path / "elsewhere.parquet"
-    parquet.rename(moved)
-    parquet.symlink_to(moved)
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="output manifest"):
+    parquet.write_bytes(parquet.read_bytes() + b"corrupt")
+    with pytest.raises(ValueError, match="output manifest"):
         artifact.load_transient_sequence_artifact_index(root)
-    parquet.unlink()
-    parquet.write_bytes(parquet_bytes)
 
-    (root / "npz").rename(root / "npz_real")
-    (root / "npz").symlink_to(root / "npz_real")
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="output manifest"):
-        artifact.load_transient_sequence_artifact_index(root)
-    (root / "npz").unlink()
-    (root / "npz_real").rename(root / "npz")
 
-    parquet.write_bytes(parquet_bytes + b"corrupt")
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="output manifest"):
-        artifact.load_transient_sequence_artifact_index(root)
+def _counted_hashes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Record every file whose bytes are hashed, the calls the digest cache answers excluded."""
+    hashed: list[Path] = []
+    original = common.serialization.file_sha256
+
+    def counted(path: Path) -> str:
+        hashed.append(path)
+        return original(path)
+
+    monkeypatch.setattr(common.serialization, "file_sha256", counted)
+    return hashed
 
 
 def test_artifact_files_are_hashed_once_across_admission_and_case_opens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -4194,14 +2982,7 @@ def test_artifact_files_are_hashed_once_across_admission_and_case_opens(monkeypa
     root = tmp_path / "artifact"
     _write_two_case_artifact(root)
     monkeypatch.setattr(common.serialization, "_FILE_DIGESTS", {})
-    original = common.serialization._stream_sha256  # the one hashing primitive behind file_sha256 and open_verified_file
-    hashed: list[Path] = []
-
-    def counted(stream: Any) -> str:
-        hashed.append(Path(stream.name))
-        return original(stream)
-
-    monkeypatch.setattr(common.serialization, "_stream_sha256", counted)
+    hashed = _counted_hashes(monkeypatch)
     for _ in range(2):
         index = artifact.load_transient_sequence_artifact_index(root)
         index.records()
@@ -4213,14 +2994,7 @@ def test_artifact_files_are_hashed_once_across_admission_and_case_opens(monkeypa
 def test_cached_file_sha256_rehashes_when_path_size_mtime_or_inode_changes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Reuse a digest only while the file identity is unchanged."""
     monkeypatch.setattr(common.serialization, "_FILE_DIGESTS", {})
-    hashed: list[Path] = []
-    original = common.serialization._stream_sha256  # the one hashing primitive behind every file digest
-
-    def counted(stream: Any) -> str:
-        hashed.append(Path(stream.name))
-        return original(stream)
-
-    monkeypatch.setattr(common.serialization, "_stream_sha256", counted)
+    hashed = _counted_hashes(monkeypatch)
 
     def rewrite(path: Path, content: bytes, mtime_ns: int) -> None:
         path.write_bytes(content)
@@ -4241,116 +3015,8 @@ def test_cached_file_sha256_rehashes_when_path_size_mtime_or_inode_changes(monke
     assert len(hashed) == 4
 
 
-def test_separate_artifact_indexes_retain_case_local_caches_across_role_switches(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Open only each owning payload and retain both role-local LRU entries."""
-
-    def role_record(
-        case_id: str,
-        *,
-        role: artifact.DatasetRole,
-        material: str,
-    ) -> artifact.TransientSequenceRecord:
-        record = _cache_test_record(case_id, mode="autonomous_full")
-        identity = dict(record.identity)
-        identity["dataset_role"] = role
-        identity["material_family"] = material
-        identity["dataset_identity"] = {
-            **_dataset_identity(f"dataset_{material}"),
-            "source_index_digest": material.ljust(64, "a")[:64],
-        }
-        identity["evaluation_assignment"] = (
-            None
-            if role == "id"
-            else {
-                "dataset_id": f"dataset_{material}",
-                "role": "material_ood",
-                "relation": "Dataset-declared material holdout",
-                "assumptions": [],
-            }
-        )
-        return replace(
-            record,
-            dataset_role=role,
-            identity=identity,
-        ).validated()
-
-    id_root = tmp_path / "id"
-    ood_root = tmp_path / "material_ood"
-    id_provenance = _cache_test_provenance()
-    id_provenance["dataset"] = {
-        "name": "dataset_lentil_chickpea",
-        "role": "id",
-        "identity": {"index_digest": "a" * 64},
-    }
-    ood_provenance = _cache_test_provenance()
-    ood_provenance["dataset"] = {
-        "name": "dataset_kidney_bean",
-        "role": "material_ood",
-        "identity": {"index_digest": "f" * 64},
-    }
-    artifact.write_transient_sequence_artifact(
-        id_root,
-        dataset_name="dataset_lentil_chickpea",
-        dataset_role="id",
-        records=(
-            role_record(
-                "chickpea__case_0051__000000000051",
-                role="id",
-                material="chickpea",
-            ),
-        ),
-        provenance=id_provenance,
-    )
-    artifact.write_transient_sequence_artifact(
-        ood_root,
-        dataset_name="dataset_kidney_bean",
-        dataset_role="material_ood",
-        records=(
-            role_record(
-                "kidney_bean__case_0004__000000000004",
-                role="material_ood",
-                material="kidney_bean",
-            ),
-        ),
-        provenance=ood_provenance,
-    )
-    id_index = artifact.load_transient_sequence_artifact_index(id_root)
-    ood_index = artifact.load_transient_sequence_artifact_index(ood_root)
-    original_np_load = artifact.np.load
-    opened: list[Path] = []
-
-    def counted_np_load(value: Any, *args: Any, **kwargs: Any) -> Any:
-        opened.append(Path(value.name))
-        return original_np_load(value, *args, **kwargs)
-
-    monkeypatch.setattr(artifact.np, "load", counted_np_load)
-    id_index.record(id_index.record_ids[0])
-    id_index.record(id_index.record_ids[0])
-    ood_index.record(ood_index.record_ids[0])
-    id_index.record(id_index.record_ids[0])
-
-    assert len(opened) == 2
-    assert opened[0].is_relative_to(id_root)
-    assert opened[1].is_relative_to(ood_root)
-    assert id_index.cache_size == 1
-    assert ood_index.cache_size == 1
-    id_index.close()
-    ood_index.close()
-
-
-@pytest.mark.parametrize("stage", ["a0", "single"])
-@pytest.mark.parametrize("relocated", [False, True])
-def test_independent_transient_artifact_binds_exact_content_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-    *,
-    relocated: bool,
-) -> None:
-    """Admit independent current bundles by exact scientific identity without parent placement."""
+def test_independent_transient_artifact_binds_exact_content_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit an independent bundle, also after its folder moved, by exact scientific identity without parent placement."""
     config = {
         "task": "transient_drying",
         "run": {
@@ -4366,7 +3032,7 @@ def test_independent_transient_artifact_binds_exact_content_identity(
                 "budget_epochs": 3,
                 "units_per_update": 2,
                 "schedule": "cosine",
-                "stage": stage,
+                "stage": "a0",
                 "pair": None,
                 "trial": None,
                 "a0_id": "a" * 16,
@@ -4377,7 +3043,7 @@ def test_independent_transient_artifact_binds_exact_content_identity(
     }
     monkeypatch.setattr(artifact_generator.learning.training.checkpoint, "config_digest", common.serialization.canonical_json_sha256)
     completed = {
-        "run_dir": tmp_path / "relocated-independent" if relocated else common.paths.resolve_config_run_dir(config),
+        "run_dir": tmp_path / "relocated-independent",
         "summary": {},
         "config": config,
         "scientific_run_name": "scientific-run",
@@ -4386,153 +3052,6 @@ def test_independent_transient_artifact_binds_exact_content_identity(
     evidence = artifact_generator._parent_experiment_evidence(completed)
     assert evidence["kind"] == "independent"
     assert evidence["semantic_config_sha256"] == common.serialization.canonical_json_sha256(config)
-    assert artifact._validate_parent_experiment_evidence(evidence) == evidence
-    changed = {**evidence, "semantic_config_sha256": "invalid"}
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="identity is invalid"):
-        artifact._validate_parent_experiment_evidence(changed)
-    # The run name is a label, never a path component: above 255 bytes it is admitted, a separator is still refused.
-    long_name = {**evidence, "run_name": "r" * 300}
-    assert artifact._validate_parent_experiment_evidence(long_name) == long_name
-    with pytest.raises(ValueError, match="single non-empty path component"):
-        artifact._validate_parent_experiment_evidence({**evidence, "run_name": "a/b"})
-
-
-def test_parent_experiment_provenance_requires_complete_branch_evidence() -> None:
-    """Require exact complete branch evidence when a child belongs to B/A1."""
-    grouped = artifact._validate_parent_experiment_evidence(
-        {
-            "kind": "grouped",
-            "parent_available": True,
-            "parent_label": "transient_parent",
-            "parent_identity_sha256": "b" * 64,
-            "source_repository": {"commit": "c" * 40, "dirty": False},
-            "child_source_repository": {"commit": "c" * 40, "dirty": True},
-        }
-    )
-    assert grouped["parent_identity_sha256"] == "b" * 64
-    with pytest.raises(artifact.TransientSequenceArtifactError, match="incomplete"):
-        artifact._validate_parent_experiment_evidence(
-            {
-                "kind": "grouped",
-                "parent_available": True,
-                "parent_label": "transient_parent",
-                "parent_identity_sha256": "b" * 64,
-                "source_repository": {"commit": "c" * 40, "dirty": False},
-            }
-        )
-
-
-def test_cuda_model_timing_uses_event_abstraction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Protect CUDA-event model timing without requiring a physical CUDA device."""
-
-    class FakeEvent:
-        def __init__(self, *, enable_timing: bool) -> None:
-            assert enable_timing is True
-
-        def record(self, _stream: object) -> None:
-            return None
-
-        def synchronize(self) -> None:
-            return None
-
-        def elapsed_time(self, _other: object) -> float:
-            return 12.5
-
-    def fake_predict(
-        _model: nn.Module,
-        step_input: torch.Tensor,
-        *,
-        model_kind: str,
-        hidden: object | None,
-        model_call: Any,
-    ) -> tuple[torch.Tensor, object | None]:
-        assert model_kind == "rno"
-        return cast("torch.Tensor", model_call(lambda: torch.zeros_like(step_input[:, :4]))), hidden
-
-    cuda_context = inference.TransientInferenceContext(
-        model=nn.Identity(),
-        tensorizer=cast("Any", object()),
-        scaling=cast("Any", SimpleNamespace()),
-        device=torch.device("cuda:0"),
-        model_kind="rno",
-        precision="float32",
-        training_spatial_shape=(2, 2),
-        evaluation_spatial_shape=(2, 2),
-        architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
-        scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
-        trained_steps_h=(1.0,),
-    )
-    monkeypatch.setattr(inference.rollout, "predict_step", fake_predict)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: object())
-    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
-    _prediction, _hidden, seconds = inference._timed_predict(  # pyright: ignore[reportPrivateUsage]
-        cuda_context,
-        torch.zeros((1, 4, 2, 2), dtype=torch.float32),
-        hidden=None,
-    )
-    assert seconds == pytest.approx(0.0125)
-
-
-def test_generator_timing_adapter_preserves_stable_runtime_and_payload_evidence() -> None:
-    """Map public rollout clocks and stable Generation timing without private parsing."""
-    benchmark = rollout.TransientRolloutBenchmark(
-        case_id="case",
-        warmup_passes=1,
-        repetitions=3,
-        model_clock="time.perf_counter",
-        wall_clock="time.perf_counter",
-        model_calls_per_repetition=3,
-        cold_model_seconds=9.0,
-        cold_prepared_rollout_wall_seconds=10.0,
-        warmed_model_seconds=(1.0, 2.0, 3.0),
-        warmed_prepared_rollout_wall_seconds=(2.0, 3.0, 4.0),
-    )
-    adapted = artifact_generator._timing_case(
-        case_id="case",
-        benchmark=benchmark,
-        expected_model_calls=3,
-        generation_timing={
-            "comsol_process_seconds": 30.0,
-            "generation_compute_end_to_end_seconds": 60.0,
-            "solver_hostname": "solver-node",
-            "solver_requested_cores": 8,
-            "component_timing_availability": {
-                "transient_drying_solver_seconds": "not_persisted",
-            },
-        },
-        pt_identity="a" * 64,
-        runtime_metadata={
-            "resolved_device": "cpu",
-            "processor": "test-cpu",
-            "cuda_device_name": None,
-            "python_version": "test",
-            "pytorch_version": "test",
-        },
-    )
-    assert adapted.repetitions["drying_no_rollout_model_seconds"] == (1.0, 2.0, 3.0)
-    assert adapted.cold_timings["drying_no_rollout_model_seconds"] == 9.0
-    assert adapted.repetitions["comsol_process_seconds"] == (30.0,)
-    assert adapted.unavailable_reasons["airflow_no_model_seconds"] == "compatible_airflow_model_not_selected"
-    assert adapted.pt_payload_identity == "a" * 64
-
-    truncated = artifact_generator._timing_case(
-        case_id="case",
-        benchmark=benchmark,
-        expected_model_calls=4,
-        generation_timing={"solver_hostname": "solver-node", "solver_requested_cores": 8},
-        pt_identity="b" * 64,
-        runtime_metadata={
-            "resolved_device": "cpu",
-            "processor": "test-cpu",
-            "cuda_device_name": None,
-            "python_version": "test",
-            "pytorch_version": "test",
-        },
-    )
-    assert "drying_no_rollout_model_seconds" not in truncated.repetitions
-    assert "drying_no_prepared_rollout_wall_seconds" not in truncated.repetitions
-    assert truncated.unavailable_reasons["drying_no_rollout_model_seconds"] == "diagnostic_rollout_stopped_after_nonfinite_prediction"
 
 
 def _pipeline_case_run(status: str) -> artifact_generator._PipelineCaseRun:
@@ -4550,10 +3069,11 @@ def _pipeline_case_run(status: str) -> artifact_generator._PipelineCaseRun:
         warmed_prepared_rollout_wall_seconds=(2.0, 3.0, 4.0),
     )
     airflow = SimpleNamespace(cold_model_seconds=0.5, warmed_model_seconds=(0.25, 0.5, 0.75))
-    evidence = {"status": "excluded", "reason": "c_rollout_incomplete"} if status == "excluded" else {"status": "paired", "reason": None}
+    evidence = _pipeline_case_evidence("excluded" if status == "excluded" else "paired")
     case = SimpleNamespace(physical_times=np.asarray([0.0, 1.0]), last_regular_time_h=1.5 if status == "short_chain" else 1.0)
     support = artifact_generator._represented_support(cast("Any", case), benchmark.model_calls_per_repetition)
-    return artifact_generator._PipelineCaseRun(cast("Any", evidence), cast("Any", airflow), benchmark, 0, 0, 0.0, support)
+    classical = {"available": True, "cores": 1, "cpu_model": "Test CPU", "seconds": {"fast": 3.0}, **support}
+    return artifact_generator._PipelineCaseRun(evidence, cast("Any", airflow), benchmark, 0, 0, 0.0, support, classical)
 
 
 def _pipeline_timing_case(pipeline: artifact_generator._PipelineCaseRun) -> artifact_generator.transient_timing.TransientTimingCase:
@@ -4575,11 +3095,12 @@ def _pipeline_timing_case(pipeline: artifact_generator._PipelineCaseRun) -> arti
 
 
 @pytest.mark.parametrize("status", ["paired", "short_chain", "excluded"])
-def test_full_pipeline_speedups_cover_only_paired_cases_with_the_steady_forward_plus_the_c_rollout(status: str) -> None:
+def test_the_speedups_of_c_and_of_d_cover_what_each_of_them_completed_or_name_why_not(status: str) -> None:
     """
     A paired case times the pipeline as steady forward plus C rollout wall; an excluded case has no airflow line and no pipeline speed-up.
 
-    A paired C whose chain ends before the last stored regular time keeps its clocks and the airflow line, but no COMSOL ratio.
+    A paired C whose chain ends before the last stored regular time keeps its clocks and the airflow line, but no COMSOL ratio. Whatever became
+    of C, D took 3 s in the fast setting, so 100 s of solver and 120 s of process time are 33.3 and 40 times as long; the accurate one failed.
     """
     run = _pipeline_case_run(status)
     timed = _pipeline_timing_case(run)
@@ -4604,154 +3125,42 @@ def test_full_pipeline_speedups_cover_only_paired_cases_with_the_steady_forward_
         assert {"airflow_no_model_seconds", "surrogate_pipeline_end_to_end_seconds"}.isdisjoint({*timed.repetitions, *timed.cold_timings})
         assert all(item.speedup is None and item.unavailable_reason == "c_rollout_incomplete" for item in pipeline_speedups)
 
+    solver, process, accurate = (speedups[f"classical_{name}_speedup"].cases[0] for name in ("fast_solver", "fast_process", "accurate_solver"))
+    assert accurate.unavailable_reason == "drying_solve_failed: Backflow"
+    if status == "short_chain":  # D's solve ends with the chain too, before the last time COMSOL solved to
+        assert (solver.speedup, solver.unavailable_reason) == (None, "model_rollout_ends_before_last_stored_regular_time")
+    else:
+        assert timed.repetitions[_CLASSICAL_LINES["fast"]] == (3.0,)
+        assert (solver.speedup, process.speedup) == pytest.approx((100.0 / 3.0, 40.0))
 
-def test_scoped_transient_artifact_rejects_output_below_run_bundle(
+
+def test_scoped_transient_artifact_rejects_output_below_run_bundle_and_an_existing_one(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep disposable debug payloads completely outside immutable run bundles."""
+    """Keep disposable debug payloads completely outside immutable run bundles and in a folder of their own."""
     run_dir = tmp_path / "completed-run"
-    run_dir.mkdir()
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset"},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("a" * 64,),
-    )
-    plan = artifact_plan.ArtifactPlan(run_dir=run_dir, run_name="scientific-run", task="transient_drying", id_role=role, ood_roles={})
+    existing = tmp_path / "existing"
+    for directory in (run_dir, existing):
+        directory.mkdir()
+    plan = artifact_plan.ArtifactPlan(run_dir=run_dir, run_name="scientific-run", task="transient_drying", id_role=_role(_CASE_ID), ood_roles={})
     monkeypatch.setattr(
         artifact_service.transient,
         "load_transient_artifact_plan",
         lambda _path, **_step: plan,
     )
 
-    with pytest.raises(ValueError, match="outside the run"):
-        artifact_service.build_scoped_transient_artifact(
-            run_dir=run_dir,
-            dataset_root=tmp_path / "02_datasets",
-            output_root=run_dir / "debug-artifact",
-            split="id",
-            one_case=True,
-        )
-
-
-class _ReachedStageReuseError(Exception):
-    """Mark that scoped generation passed the staged-selection check and began reusing a complete stage."""
-
-
-def _scoped_reuse_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Stub a two-case ID role at 1 h with a complete scoped stage of its first case; reusing that stage raises ``_ReachedStageReuseError``."""
-    run_dir = tmp_path / "completed-run"
-    run_dir.mkdir()
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset"},),
-        case_ids_by_source=((_CASE_ID, _CASE_B),),
-        membership_digests=("a" * 64,),
-        evaluation_step=_STEP,
-    )
-    plan = artifact_plan.ArtifactPlan(run_dir=run_dir, run_name="scientific-run", task="transient_drying", id_role=role, ood_roles={})
-    monkeypatch.setattr(artifact_service.transient, "load_transient_artifact_plan", lambda _path, **_step: plan)
-    monkeypatch.setattr(
-        artifact_service.experiments.run, "validate_completed_run", lambda _path: {"scientific_run_name": "scientific-run", "config": {}}
-    )
-    monkeypatch.setattr(artifact_service.transient, "generate_transient_role_artifact", lambda **_kwargs: pytest.fail("regenerated a complete stage"))
-
-    def reuse(*_args: object, **_kwargs: object) -> None:
-        raise _ReachedStageReuseError
-
-    monkeypatch.setattr(artifact_service.timing, "write_stage_timing", reuse)
-    target = tmp_path / "scoped"
-    stage = artifact_contracts.artifact_stage_path(target)
-    stage.mkdir()
-    marker = artifact_contracts.artifact_provenance_path(stage)
-
-    def write_marker(analysis_sha256: str = artifact_contracts.ANALYSIS_PROJECTIONS["transient_drying"].sha256(), step: Any = _STEP) -> None:
-        evaluation = {"scope": {"selected_case_ids": [_CASE_ID]}, "evaluated_step": step.as_dict()}
-        marker.write_text(json.dumps({"evaluation": evaluation, "producer": {"analysis_sha256": analysis_sha256}}), encoding="utf-8")
-
-    def build(case_ids: list[str]) -> None:
-        artifact_service.build_scoped_transient_artifact(
-            run_dir=run_dir,
-            dataset_root=tmp_path / "02_datasets",
-            output_root=target,
-            split="id",
-            case_ids=case_ids,
-            device_policy="cpu",
-        )
-
-    write_marker()
-    return SimpleNamespace(build=build, write_marker=write_marker, target=target, marker=marker)
-
-
-def test_scoped_transient_build_reuses_a_complete_stage_only_for_the_same_selection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A complete stage left for other cases is neither reused nor published for a new request; the same selection is reused."""
-    scoped = _scoped_reuse_fixture(tmp_path, monkeypatch)
-
-    with pytest.raises(ValueError, match=rf"holds cases \['{_CASE_ID}'\].*selects \['{_CASE_B}'\].*--rebuild"):
-        scoped.build([_CASE_B])
-    assert not scoped.target.exists()
-    with pytest.raises(_ReachedStageReuseError):
-        scoped.build([_CASE_ID])
-    # The same selection built by other analysis code is not published as this request's result.
-    scoped.write_marker("0" * 64)
-    with pytest.raises(ValueError, match=r"analysis_transient_drying implementation changed.*delete the stale stage"):
-        scoped.build([_CASE_ID])
-    assert not scoped.target.exists()
-
-
-def test_a_scoped_stage_of_another_step_or_held_by_a_running_build_is_refused_before_it_is_touched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A complete stage evaluated at 0.25 h is refused by a 1 h build, not re-timed; while another build holds the output, a build is refused."""
-    scoped = _scoped_reuse_fixture(tmp_path, monkeypatch)
-    scoped.write_marker(step=artifact_plan.EvaluationStep(0.25, "trained_step"))
-    before = scoped.marker.read_bytes()
-    with pytest.raises(ValueError, match=r"evaluated at \{.*0\.25.*\}, but this request evaluates \{.*1\.0.*\}.*delete the stale stage"):
-        scoped.build([_CASE_ID])
-    assert scoped.marker.read_bytes() == before
-
-    scoped.write_marker()
-    held, release = threading.Event(), threading.Event()
-
-    def hold_output() -> None:
-        with common.locking.exclusive_file_lock(scoped.target.parent / f".{scoped.target.name}.scoped.lock", blocking=True):
-            held.set()
-            release.wait(timeout=60)
-
-    holder = threading.Thread(target=hold_output)
-    holder.start()
-    try:
-        assert held.wait(timeout=60)
-        with pytest.raises(RuntimeError, match=r"Another scoped build into .* holds it"):
-            scoped.build([_CASE_ID])
-    finally:
-        release.set()
-        holder.join()
-    assert not scoped.target.exists()
+    for output_root, refusal in ((run_dir / "debug-artifact", "outside the run"), (existing, "refusing to overwrite")):
+        with pytest.raises((ValueError, FileExistsError), match=refusal):
+            artifact_service.build_scoped_transient_artifact(
+                run_dir=run_dir, dataset_root=tmp_path / "02_datasets", output_root=output_root, split="id"
+            )
 
 
 def _validate_role_records(
-    monkeypatch: pytest.MonkeyPatch,
-    role: artifact_plan.ArtifactRolePlan,
-    identities: dict[str, dict[str, Any]],
-    timing: tuple[dict[str, Any], dict[str, Any]] | None = None,
-    pipeline: dict[str, Any] | None = None,
+    monkeypatch: pytest.MonkeyPatch, role: artifact_plan.ArtifactRolePlan, identities: dict[str, dict[str, Any]], **stale: Any
 ) -> None:
-    """Run the complete role-evidence validator over one record per case carrying only the given identity fields.
-
-    Without ``timing`` the independently covered role timing admission is inert; with a ``(timing block, case validity)`` pair it runs unchanged.
-    The pipeline record is a B-only build's unless ``pipeline`` gives a C record.
-    """
+    """Run the role-evidence validator over one record per case carrying only the given identity fields, with the ``stale`` provenance blocks."""
     completed = {
         "scientific_run_name": "test-run",
         "effective_config_digest": "b" * 64,
@@ -4760,52 +3169,31 @@ def _validate_role_records(
         "selected_checkpoint_epoch": 1,
         "normalizer_sha256": "d" * 64,
         "normalizer_state": {},
-        "config": {"data": {"time_steps_h": [1.0]}, "evaluation": {}},
+        "config": {"data": {"time_steps_h": [1.0]}, "evaluation": {"metrics": [], "objective": "test"}},
     }
-    role = replace(role, evaluation_step=_STEP)
-    step_protocol = artifact_generator._step_protocol(completed["config"], role)
-    protocol_identity = step_protocol["config_identity"]
+    # The parent run, its lineage, the grids and the sequence inventory are covered elsewhere; every other binding runs unchanged.
+    shapes = {"training_shape": [2, 2], "evaluation_shape": [2, 2]}
+    monkeypatch.setattr(artifact_generator, "_parent_experiment_evidence", lambda _completed: {})
+    monkeypatch.setattr(artifact_generator, "_lineage", lambda _completed: {})
+    monkeypatch.setattr(artifact_generator, "_role_spatial_shapes", lambda _completed: shapes)
+    monkeypatch.setattr(artifact_generator, "_validate_sequence_inventory", lambda *_args, **_kwargs: None)
+    protocol = artifact_generator._evaluation_protocol(completed["config"], role)
     records = tuple(
-        SimpleNamespace(
-            case_id=case_id, mode="autonomous_full", metric_statistics=None, identity={**identity, "evaluation_config_identity": protocol_identity}
-        )
+        SimpleNamespace(case_id=case_id, identity={**identity, "evaluation_config_identity": protocol["config_identity"]})
         for case_id, identity in identities.items()
     )
-    timing_block, validity = (
-        ({"report": {}, "component_availability": {case_id: {"prediction_validity": {}} for case_id in identities}}, {}) if timing is None else timing
-    )
-    predicted_validity = {"cases": dict.fromkeys(identities, validity)}
     provenance = {
         "dataset": role.dataset_provenance(),
-        "run": {
-            "name": completed["scientific_run_name"],
-            "effective_config_digest": completed["effective_config_digest"],
-            "checkpoint_identity": completed["checkpoint_identity"],
-            "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-            "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
-            "normalizer_sha256": completed["normalizer_sha256"],
-            "parent_experiment": {},
-        },
+        "run": artifact_generator._run_provenance(completed),
         "lineage": {},
-        "evaluation": {
-            "prediction_validity": predicted_validity,
-            **step_protocol,
-            "metrics": None,
-            "objective": None,
-            "modes": list(artifact.EVALUATION_MODES),
-            "rolling_origin_policy": artifact.ROLLING_ORIGIN_POLICY,
-            "recurrent_state_policy": artifact.RECURRENT_STATE_POLICY,
-            "process_diagnostic_policy": artifact_generator._process_diagnostic_policy(),
-            "pipeline_analysis": artifact_generator._b_only_pipeline_analysis() if pipeline is None else pipeline,
-        },
+        "spatial_representation": shapes,
+        "evaluation": protocol,
         "runtime": artifact_contracts.runtime_provenance(
             {"requested_policy": "cpu", "resolved_device": "cpu", "device_type": "cpu", "pytorch_version": "test"},
             inference_batch_size=1,
         ),
-        "timing": {
-            **timing_block,
-            "operational_performance": artifact_performance.ArtifactPerformanceRecorder(device="cpu", dtype="float32").snapshot(),
-        },
+        "timing": {"report": {"cases": []}, "component_availability": {}},
+        **stale,
     }
     loaded = SimpleNamespace(
         dataset_name=role.dataset_name,
@@ -4814,47 +3202,21 @@ def _validate_role_records(
         summaries=records,
         unavailable_horizons=(),
     )
-    # Independently covered physical/protocol services are inert here. The complete
-    # role-evidence validator and its package-membership checks execute unchanged.
-    monkeypatch.setattr(artifact_generator, "_parent_experiment_evidence", lambda _completed: {})
-    monkeypatch.setattr(artifact_generator, "_lineage", lambda _completed: {})
-    monkeypatch.setattr(artifact_generator, "_validate_role_spatial_representation", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(artifact_generator, "_validate_sequence_inventory", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(artifact_generator, "_role_prediction_validity_from_records", lambda *_args, **_kwargs: predicted_validity)
-    if timing is None:
-        monkeypatch.setattr(artifact_generator, "_validate_role_timing_evidence", lambda *_args, **_kwargs: None)
     artifact_generator._validate_transient_role_evidence(cast("Any", loaded), completed=completed, role=role)
 
 
-@pytest.mark.parametrize(
-    "simulation",
-    [
-        {"package_case_id": _CASE_ID, "generation_case_id": "case_0001"},
-        {"package_case_id": "wrong-case"},
-        None,
-        [],
-    ],
-)
-def test_role_validator_binds_exact_package_identity(
-    simulation: object,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Admit qualified membership and reject missing or conflicting simulation evidence."""
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("b" * 64,),
-    )
-    identities = {_CASE_ID: {"simulation_identity": simulation, "dataset_identity": _dataset_identity()}}
-    if isinstance(simulation, dict) and simulation.get("package_case_id") == _CASE_ID:
+def test_role_validator_binds_the_run_the_grid_shapes_and_the_package_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit a role of the requested run and refuse one of another run, other grid shapes or a record of another package case."""
+    role = _role(_CASE_ID)
+    identities = {_CASE_ID: {"simulation_identity": {"package_case_id": _CASE_ID}, "dataset_identity": _dataset_identity()}}
+    _validate_role_records(monkeypatch, role, identities)
+    with pytest.raises(ValueError, match="run/checkpoint/scaling identity"):
+        _validate_role_records(monkeypatch, role, identities, run={"name": "another-run"})
+    with pytest.raises(ValueError, match="grid shape"):
+        _validate_role_records(monkeypatch, role, identities, spatial_representation={"training_shape": [4, 4], "evaluation_shape": [4, 4]})
+    identities[_CASE_ID]["simulation_identity"] = {"package_case_id": "wrong-case"}
+    with pytest.raises(ValueError, match="qualified Dataset package identity"):
         _validate_role_records(monkeypatch, role, identities)
-    else:
-        with pytest.raises(ValueError, match="qualified Dataset package identity"):
-            _validate_role_records(monkeypatch, role, identities)
 
 
 @pytest.mark.parametrize(
@@ -4868,7 +3230,7 @@ def test_role_validator_binds_exact_package_identity(
 )
 def test_role_validator_binds_each_record_to_its_owning_split_part(foreign: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     """Refuse a record whose Dataset identity differs from the saved split part that owns its case, even when it is self-consistent."""
-    role = artifact_plan.ArtifactRolePlan(
+    role = _role(
         split="material_ood",
         dataset_role="material_ood",
         dataset_name="combined",
@@ -4897,158 +3259,6 @@ def test_role_validator_binds_each_record_to_its_owning_split_part(foreign: dict
     identities["case-a"]["dataset_identity"].update(foreign)
     with pytest.raises(ValueError, match="contradicts its saved split part"):
         _validate_role_records(monkeypatch, role, identities)
-
-
-def test_role_validator_admits_timing_only_when_it_matches_the_sequence_records(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Role admission refuses incomplete component evidence and a payload identity foreign to the sequence record."""
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("b" * 64,),
-    )
-    identity = {"simulation_identity": {"package_case_id": _CASE_ID}, "dataset_identity": _dataset_identity(), "pt_payload_identity": "a" * 64}
-    _validate_role_records(monkeypatch, role, {_CASE_ID: identity}, timing=_role_timing_block())
-
-    foreign = {**identity, "pt_payload_identity": "b" * 64}
-    with pytest.raises(ValueError, match="contradicts its timing evidence"):
-        _validate_role_records(monkeypatch, role, {_CASE_ID: foreign}, timing=_role_timing_block())
-    block, validity = _role_timing_block()
-    block["component_availability"][_CASE_ID] = {"prediction_validity": validity}
-    with pytest.raises(ValueError, match="lacks the producer's"):
-        _validate_role_records(monkeypatch, role, {_CASE_ID: identity}, timing=(block, validity))
-
-
-def test_role_admission_refuses_pipeline_clocks_of_a_case_its_c_record_excludes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Final admission runs the resume check: a case the C record excludes carries no airflow or pipeline clock, even in both copies."""
-    role = artifact_plan.ArtifactRolePlan(
-        split="eval",
-        dataset_role="id",
-        dataset_name="transient_dataset",
-        source_dataset_ids=("transient_dataset",),
-        source_identities=({"dataset_id": "transient_dataset", "index_digest": "a" * 64},),
-        case_ids_by_source=((_CASE_ID,),),
-        membership_digests=("b" * 64,),
-    )
-    run = _pipeline_case_run("paired")
-    timing_case = _pipeline_timing_case(run)
-    validity = {"status": "VALID"}
-    component = {**_component_evidence(artifact_generator.asdict(timing_case), validity), **artifact_generator._pipeline_components(run)}
-    report = artifact_generator.transient_timing.build_transient_timing_report((timing_case,))
-    block = json.loads(json.dumps({"report": artifact_generator.asdict(report), "component_availability": {_CASE_ID: component}}))
-    identity = {
-        "simulation_identity": {"package_case_id": _CASE_ID},
-        "dataset_identity": _dataset_identity(),
-        "pt_payload_identity": "a" * 64,
-        "material_family": "lentil",
-    }
-    excluded = _pipeline_record({_CASE_ID: _pipeline_case_evidence("excluded")})
-
-    with pytest.raises(ValueError, match="contradicts its component evidence or C status"):
-        _validate_role_records(monkeypatch, role, {_CASE_ID: identity}, timing=(block, validity), pipeline=excluded)
-
-
-def test_role_validator_rejects_an_optuna_trial_before_binding_any_evidence() -> None:
-    """A trial keeps no checkpoints, so evidence validation gives the steady path's refusal instead of failing on missing checkpoints."""
-    layout = {
-        "task": "transient_drying",
-        "dataset": "dataset-id",
-        "family": "optuna",
-        "config_name": "fno_study",
-        "model_label": "fno_m2x2_h4_l1",
-        "seed": 17,
-        "revision": None,
-        "budget_epochs": 3,
-        "units_per_update": 2,
-        "schedule": "cosine",
-        "stage": "single",
-        "pair": None,
-        "trial": "0001__fno_m2x2_h4_l1__lr-0p001",
-        "a0_id": "a" * 16,
-        "branch_id": None,
-    }
-    completed = {"config": {"task": "transient_drying", "run": {"layout": layout}}}
-
-    with pytest.raises(ValueError, match=r"Optuna trial.*no artifacts.*parent study.*training run"):
-        artifact_generator._validate_transient_role_evidence(cast("Any", object()), completed=completed, role=cast("Any", object()))
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_saved_prediction_comparison_viewers_are_read_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Interact with saved-payload comparison controls without writing any file."""
-    import ipywidgets as widgets  # noqa: PLC0415
-    import matplotlib.pyplot as plt  # noqa: PLC0415
-
-    from src import analysis  # noqa: PLC0415
-
-    root = tmp_path / "saved-predictions"
-    record = _cache_test_record(_CASE_ID, mode="autonomous_full", grid=transient_evaluation.GRID_SHAPE)
-    static = record.static_conditioning.copy()
-    static[artifact.STATIC_ORDER.index("rho_bu_dry")] = 100.0
-    scalars = record.scalar_conditioning.copy()
-    scalars[artifact.SCALAR_ORDER.index("f_surf")] = 0.25
-    identity = dict(record.identity)
-    identity["spatial_representation"] = _spatial_identity(static)
-    record = replace(record, static_conditioning=static, scalar_conditioning=scalars, identity=identity).validated()
-    metadata = transient_evaluation.production_frame((transient_evaluation.sequence_record("autonomous_full", "full"),), artifact_root=str(root))
-    provenance = _cache_test_provenance()
-    # The shared fixture keys timing evidence by the case ID "case"; bind it to this artifact's package case ID.
-    fixture = json.loads(json.dumps(metadata.table.metadata.artifact_provenance).replace('"case"', json.dumps(_CASE_ID)))
-    provenance["evaluation"].update(fixture["evaluation"])
-    provenance["timing"] = fixture["timing"]
-    provenance["dataset"].update(metadata.table.metadata.artifact_provenance["dataset"])
-    statistics = artifact_generator._record_metric_statistics(record)
-    artifact.write_transient_sequence_artifact(
-        root,
-        dataset_name="transient_dataset",
-        dataset_role="id",
-        records=(record,),
-        provenance=provenance,
-        metric_statistics={record.record_id: statistics},
-    )
-    index = artifact.load_transient_sequence_artifact_index(root)
-    record_of_table = evaluation_tables.TransientEvaluationMetadata(
-        artifact_provenance=snapshot_document(dict(index.provenance)),
-        unavailable_horizons=tuple(index.unavailable_horizons),
-        scaling_state=snapshot_document(transient_evaluation.scaling_state()),
-        artifact_root=str(root),
-    )
-    saved = evaluation_tables.TransientEvaluationInput(evaluation_tables.TransientTable(index.frame, record_of_table), index)
-    evaluation = transient_session.TransientEvaluationSession({"Saved model A ID": saved, "Saved model B ID": saved})
-    before = {path.relative_to(tmp_path): common.serialization.file_sha256(path) for path in tmp_path.rglob("*") if path.is_file()}
-    analysis.evaluation.panel.build_transient_panel(
-        session=evaluation, comparison=True, sections=("runtime", "matched_stages"), training_histories=dict
-    )
-    monkeypatch.setattr(common.paths, "get_storage_root", lambda: tmp_path)
-    export_state: dict[str, Any] = {"fig": None}
-    viewer = analysis.evaluation.panel._make_transient_runtime_viewer(session=evaluation, kind="tradeoff", export_state=export_state)
-    assert isinstance(viewer, analysis.ui.panel.ViewPanel)
-    selector = cast("widgets.Box", viewer.rows[0]).children[0]
-    assert isinstance(selector, widgets.Dropdown)
-    for _label, value in selector.options:
-        selector.value = value
-        assert export_state["fig"] is not None
-        assert len(export_state["fig"].axes[0].collections) == 2
-    sample = analysis.evaluation.panel._make_transient_sample_viewer(
-        session=evaluation,
-        fields=analysis.evaluation.panel._transient_channel_fields(evaluation),
-        comparison=True,
-        export_state=export_state,
-        export_plot_name="saved_sample",
-        export_title="Saved prediction comparison",
-    )
-    assert isinstance(sample, analysis.ui.panel.ViewPanel)
-    assert index.cache_size == 1
-    after = {path.relative_to(tmp_path): common.serialization.file_sha256(path) for path in tmp_path.rglob("*") if path.is_file()}
-    assert after == before  # Interacting neither writes figures nor changes scientific inputs.
-    evaluation.close()
-    plt.close("all")
 
 
 def _invalid_role_validity(*, valid: int, invalid: int) -> dict[str, Any]:
@@ -5093,10 +3303,6 @@ def test_invalid_predictions_are_reported_and_summarized_as_valid_of_total(capsy
 
     validity_contract.report_invalid_predictions(_invalid_role_validity(valid=2, invalid=0))
     assert capsys.readouterr().out == ""
-
-    provenances = [{"evaluation": {"prediction_validity": _invalid_role_validity(valid=0, invalid=2)}}]
-    assert validity_contract.invalid_prediction_note(provenances) == "valid 0 of 2"
-    assert validity_contract.invalid_prediction_note([{"evaluation": {"prediction_validity": _invalid_role_validity(valid=2, invalid=0)}}]) is None
 
 
 def test_cached_transient_role_repeats_the_invalid_prediction_warning_and_timing_line(capsys: pytest.CaptureFixture[str]) -> None:

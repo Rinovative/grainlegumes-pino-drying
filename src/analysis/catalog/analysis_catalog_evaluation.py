@@ -211,7 +211,7 @@ def steady_frame(tmp_path: Path, *, pressure_drop: float = 1.0) -> tuple[SteadyT
             "name": "steady-fixture-dataset",
             "role": "id",
             "source_dataset_ids": ["steady-fixture-dataset"],
-            "source_identities": [{"dataset_id": "steady-fixture-dataset", "case_ids": ["case-a", "case-b"]}],
+            "source_identities": [{"dataset_id": "steady-fixture-dataset", "dataset_digest": "e" * 64, "case_ids": ["case-a", "case-b"]}],
             "case_ids_by_source": [["case-a", "case-b"]],
             "membership_digests": [membership_digest],
             "evaluation_assignments": [],
@@ -376,6 +376,14 @@ def _draw_scatter_parity_11() -> object:
     return analysis.evaluation.plots.physical_consistency.plot_pressure_boundary_summary(datasets=_shown())
 
 
+def _draw_scatter_parity_13() -> object:
+    ood, units = analysis.evaluation.ood, ("k_gr", "E_a", "weather.T_mean", "kappa_mean", "pressure_bc.form") * 2
+    names = {"group": list(map(ood.unit_group, units)), "moved_quantity": list(map(ood.unit_label, units))}
+    results = {"difference": [*np.linspace(-0.02, 0.2, 9), np.nan], "reason": [""] * 9 + [ood.TWIN_INVALID]}
+    pairs = pd.DataFrame({"material_family": ["lentil"] * 5 + ["chickpea"] * 5, **names, **results})
+    return analysis.evaluation.plots.ood.plot_twin_pairs({"Run": {"error": pairs}})
+
+
 def _draw_matrix_01() -> object:
     return analysis.evaluation.plots.sensitivity_capacity.plot_metadata_error_heatmap(datasets=_shown())
 
@@ -435,6 +443,7 @@ ENTRIES: Final[tuple[CatalogPlot, ...]] = (
         (f"{_PLOTS}physical_consistency.plot_pressure_boundary_summary",),
         _draw_scatter_parity_11,
     ),
+    CatalogPlot("scatter-parity_13", "Twin pairs per group", (f"{_PLOTS}ood.plot_twin_pairs",), _draw_scatter_parity_13),
     CatalogPlot("bar-compare_02", "Relative model scoreboard", (f"{_PLOTS}run_summary.plot_relative_comparison_scoreboard",), _draw_bar_compare_02),
     CatalogPlot(
         "bar-compare_03", "Boundary error decomposition", (f"{_PLOTS}error_behavior.plot_boundary_error_decomposition",), _draw_bar_compare_03

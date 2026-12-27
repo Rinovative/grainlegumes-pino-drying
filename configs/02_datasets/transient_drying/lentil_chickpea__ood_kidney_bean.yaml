@@ -1,12 +1,12 @@
-# Role: Dataset plan of the reduced transient set (demo size): lentil and chickpea in distribution, kidney_bean as material OOD. Edit: only to change the demo set.
+# Role: Dataset plan of the reduced transient set (demo size): lentil and chickpea in distribution, kidney_bean as material OOD. Its parameter-OOD twins of chickpea test the units before the production set. Edit: only to change the demo set.
 schema_kind: dataset_plan
 task: transient_drying
-materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design.
+materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design. parameter_ood stands at one material, because case i takes unit i mod n: 32 cases reach 32 of the 40 units there and 16 at each of two materials only 16.
   lentil: {role: id, train: 32, validation: 8, test: 8}
-  chickpea: {role: id, train: 32, validation: 8, test: 8}
+  chickpea: {role: id, train: 32, validation: 8, test: 8, parameter_ood: 32}
   kidney_bean: {role: ood, test: 16}
 generation:
-  seed_base: 9200  # Generation root of the transient task; every design seed derives from it, the material and the design kind.
+  seed_base: 9260  # Root of the reduced and smoke plans, apart from the production root 9200, so no production case is seen early; every design seed derives from it, the material and the design kind.
   minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml

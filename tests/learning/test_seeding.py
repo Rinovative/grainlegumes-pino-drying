@@ -28,27 +28,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_labeled_subseeds_are_stable_distinct_and_reproducible() -> None:
-    """
-    Derive the full seed plan and the same labels in reverse call order.
-
-    Values must be identical and pairwise distinct, protecting component streams
-    from accidental dependence on orchestration call sequence.
-    """
-    first = experiments.run.build_seed_plan(19, stage="b")
-    reverse = {label: experiments.run.derive_subseed(19, label) for label in reversed(tuple(first))}
-
-    assert first == reverse
-    assert len(first) == len(set(first.values()))
-
-
 @pytest.mark.parametrize("stage", [None, "b"])
-def test_only_a_stage_b_seed_plan_carries_its_curriculum_seed(stage: str | None) -> None:
-    """Steady runs, A0 and A1 record the four component seeds; B adds its curriculum seed, derived from its own label."""
-    components = {label: experiments.run.derive_subseed(19, label) for label in ("process", "model_init", "loader", "worker")}
-    curriculum = {"curriculum_b": experiments.run.derive_subseed(19, "curriculum_b")} if stage == "b" else {}
+def test_a_seed_plan_holds_distinct_labeled_subseeds_and_a_curriculum_seed_for_stage_b_alone(stage: str | None) -> None:
+    """Steady runs, A0 and A1 record the four component seeds; B adds its curriculum seed, each derived from its own label."""
+    labels = ("process", "model_init", "loader", "worker", *(("curriculum_b",) if stage == "b" else ()))
+    plan = experiments.run.build_seed_plan(19, stage=stage)
 
-    assert experiments.run.build_seed_plan(19, stage=stage) == components | curriculum
+    assert plan == {label: experiments.run.derive_subseed(19, label) for label in labels}
+    assert len(plan) == len(set(plan.values()))
 
 
 def test_curriculum_draws_follow_the_derived_seed_of_stage_b() -> None:
@@ -75,26 +62,14 @@ def test_process_seed_reproduces_python_numpy_torch_and_model_init() -> None:
     Every produced value and weight must repeat exactly, establishing the process
     reproducibility boundary used before component construction.
     """
-    seed = experiments.run.derive_subseed(11, "model_init")
-    experiments.run.seed_process(seed, device=torch.device("cpu"))
-    first = (
-        random.random(),  # noqa: S311 -- deterministic training-seed test exercises process-global Python RNG
-        float(np.random.random()),  # noqa: NPY002 -- checkpoint and seeding tests exercise the process-global RNG state
-        torch.rand(3),
-        torch.nn.Linear(3, 2).weight.detach().clone(),
-    )
-    experiments.run.seed_process(seed, device=torch.device("cpu"))
-    second = (
-        random.random(),  # noqa: S311 -- deterministic training-seed test exercises process-global Python RNG
-        float(np.random.random()),  # noqa: NPY002 -- checkpoint and seeding tests exercise the process-global RNG state
-        torch.rand(3),
-        torch.nn.Linear(3, 2).weight.detach().clone(),
-    )
 
-    assert first[0] == second[0]
-    assert first[1] == second[1]
-    assert torch.equal(first[2], second[2])
-    assert torch.equal(first[3], second[3])
+    def draws() -> list[float]:
+        experiments.run.seed_process(experiments.run.derive_subseed(11, "model_init"), device=torch.device("cpu"))
+        python = random.random()  # noqa: S311 -- deterministic training-seed test exercises process-global Python RNG
+        numpy = float(np.random.random())  # noqa: NPY002 -- checkpoint and seeding tests exercise the process-global RNG state
+        return [python, numpy, *torch.rand(3).tolist(), *torch.nn.Linear(3, 2).weight.flatten().tolist()]
+
+    assert draws() == draws()
 
 
 def test_run_numerics_keep_float32_and_follow_the_deterministic_setting(monkeypatch: pytest.MonkeyPatch) -> None:

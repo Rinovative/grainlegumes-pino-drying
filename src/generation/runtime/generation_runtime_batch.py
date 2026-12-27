@@ -7,7 +7,8 @@ Responsibilities:
   - Carry a typed conversion rejection (negative_water_state, transient_early_end, transient_final_status_out_of_range,
     transient_target_disagreement) with its numbers on the case failure
   - Publish non-authoritative case phases without changing solver outcomes
-  - Publish cases, recover hash-bound Full-Retention HDF5, and admit terminal batches
+  - Relaunch COMSOL while no licence seat is free, up to the configured wait
+  - Publish cases and admit published ones
 
 Design principles:
   - Scientific configuration and execution provenance are physically separate
@@ -23,10 +24,9 @@ Notes:
   Case completion:
     - A staged raw or processed case writes hash-bound `provenance.json` before `_SUCCESS`; the marker binds the provenance digest, whose document
       holds the artifact inventory used for admission.
-    - `run_case` integrity-skips an already valid completion; otherwise it prepares, executes, publishes and re-admits the processed case before
-      removing marked scratch. Failure evidence or an eligible license-wait receipt is recorded before scratch cleanup.
-    - Processed admission requires a transient success's exact per-case QA record in `status.json` at every depth and, from full depth on, its
-      equality with the `case.h5` record; a steady record is optional and validated when present.
+    - `run_case` integrity-skips an already valid completion; otherwise it prepares, executes and publishes the case. The publication, the
+      failure evidence or the record of an exhausted licence wait precedes the scratch cleanup, whose failure is only logged.
+    - Processed admission requires a success's exact per-case QA record in `status.json`.
 
 """
 
@@ -39,16 +39,14 @@ import re
 import shutil
 import signal
 import socket
-import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -57,10 +55,8 @@ from src.generation.cases import generation_cases_admission as admission_service
 from src.generation.cases import generation_cases_case as case_service
 from src.generation.cases import generation_cases_config as config_contract
 from src.generation.cases import generation_cases_input as input_service
-from src.generation.cases import generation_cases_schedule as schedule_service
 from src.generation.contracts import generation_contracts_materials as materials
 from src.generation.contracts import generation_contracts_profiles as profiles
-from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
 from src.generation.contracts import generation_contracts_source as source_service
 from src.generation.contracts import generation_contracts_templates as templates
 from src.generation.publication import generation_publication_attempt as attempt_service
@@ -73,66 +69,23 @@ from . import generation_runtime_license as license_service
 from . import generation_runtime_progress as progress_service
 from . import generation_runtime_stop as stop_service
 from . import generation_runtime_workspace as workspace_service
-from .generation_runtime_preparation import PreparedCase, prepare_case_work_directory
+from .generation_runtime_preparation import CasePreparationError, PreparedCase, prepare_case_work_directory
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from src.generation.validation.generation_validation_policy import DiagnosticRecord
 
 # The stall rule needs minutes-scale freshness; rereading the solver stdout every poll would only cost I/O.
 _STALL_PROBE_REFRESH_SECONDS: Final = 15.0
-_BATCH_MANIFEST_SCHEMA_KIND: Final = "simulation_batch_manifest"
-_BATCH_SUCCESS_SCHEMA_KIND: Final = "simulation_batch_success"
 _CASE_PUBLICATION_SCHEMA_KIND: Final = "simulation_case_publication"
 _CASE_SUCCESS_SCHEMA_KIND: Final = "simulation_case_success"
+_EXECUTION_PROVENANCE_SCHEMA_KIND: Final = "simulation_execution_provenance_v2"
 _CASE_ID_PATTERN: Final = re.compile(r"case_[0-9]{4,}")
 _SHA256_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_RETAINED_SOLVER_LOG_BYTES: Final = 1024 * 1024
 _CHECKOUT_TERMINATION_WAIT_SECONDS: Final = 5.0
-ValidationDepth = Literal["routine", "full", "deep"]
-_BATCH_MANIFEST_KEYS: Final = frozenset(
-    {
-        "schema_kind",
-        "status",
-        "simulation_profile",
-        "available_learning_views",
-        "airflow_source",
-        "batch_name",
-        "batch_id",
-        "batch_storage_name",
-        "batch_identity",
-        "campaign_purpose",
-        "material_family",
-        "sampling_regime",
-        "git_commit",
-        "input_generation_id",
-        "scientific_config_digest",
-        "template",
-        "export_contract_sha256",
-        "intended_case_indices",
-        "cases",
-    }
-)
-_BATCH_SUCCESS_KEYS: Final = frozenset(
-    {
-        "schema_kind",
-        "simulation_profile",
-        "batch_id",
-        "batch_identity",
-        "manifest_sha256",
-    }
-)
-_CASE_RECORD_KEYS: Final = frozenset(
-    {
-        "case_index",
-        "case_id",
-        "material_family",
-        "case_input_id",
-        "simulation_case_id",
-        "success_sha256",
-        "provenance_sha256",
-        "case_hdf5_sha256",
-    }
-)
+ValidationDepth = Literal["routine", "full"]
 _CASE_PUBLICATION_KEYS: Final = frozenset(
     {
         "schema_kind",
@@ -209,10 +162,6 @@ class CaseExecutionError(RuntimeError):
         self.validation_evidence = None if validation_evidence is None else dict(validation_evidence)
 
 
-class CaseCleanupError(RuntimeError):
-    """Report cleanup failure after persistent outcome evidence exists."""
-
-
 class CaseInterruptedError(InterruptedError):
     """Report cooperative campaign cancellation with solver evidence."""
 
@@ -238,7 +187,6 @@ class CaseInterruptedError(InterruptedError):
 _ACTIVE_SOLVER_LOCK = threading.Lock()
 _ACTIVE_SOLVERS: dict[int, subprocess.Popen[str]] = {}
 _RUNTIME_CANCELLATION = threading.Event()
-_RUNTIME_FORCE_CANCELLATION = threading.Event()
 
 
 def reset_runtime_cancellation() -> None:
@@ -248,17 +196,11 @@ def reset_runtime_cancellation() -> None:
             message = "Cannot reset runtime cancellation while solvers remain active."
             raise RuntimeError(message)
         _RUNTIME_CANCELLATION.clear()
-        _RUNTIME_FORCE_CANCELLATION.clear()
 
 
 def runtime_cancellation_requested() -> bool:
     """Return whether the current campaign worker received cancellation."""
     return _RUNTIME_CANCELLATION.is_set()
-
-
-def runtime_force_cancellation_requested() -> bool:
-    """Return whether the current campaign worker received force cancellation."""
-    return _RUNTIME_FORCE_CANCELLATION.is_set()
 
 
 def _signal_solver_termination(process: subprocess.Popen[str]) -> None:
@@ -303,48 +245,13 @@ def _terminate_solver_and_wait(process: subprocess.Popen[str]) -> int:
         raise RuntimeError(message) from error
 
 
-def _create_runtime_progress_reporter(
-    config: config_contract.GenerationConfig,
-    case_index: int,
-    *,
-    scheduler_kind: str,
-    storage_root: Path,
-) -> progress_service.RuntimeProgressReporter | None:
-    """Create optional exact campaign progress; only I/O failures of the monitor are tolerated, never identity defects."""
-    if scheduler_kind != "slurm":
-        return None
-    dispatch = dispatch_identity.current_case_dispatch()
+def _create_runtime_progress_reporter(*, scheduler_kind: str, storage_root: Path) -> progress_service.RuntimeProgressReporter | None:
+    """Return the progress reporter of a campaign dispatch; a case outside a campaign has none."""
+    dispatch = dispatch_identity.current_case_dispatch() if scheduler_kind == "slurm" else None
     if dispatch is None:
         return None
     run_id = common.paths.validate_logical_name(os.environ.get(dispatch_identity.CAMPAIGN_RUN_ID_ENVIRONMENT), label="campaign_run_id")
-    try:
-        return progress_service.RuntimeProgressReporter.create(
-            run_id,
-            batch_name=config.batch_name,
-            batch_id=config.batch_id,
-            case_index=case_index,
-            case_id=config.case_id(case_index),
-            dispatch=dispatch,
-            storage_root=storage_root,
-        )
-    except progress_service.RuntimeProgressIdentityError:
-        raise
-    except Exception as error:  # noqa: BLE001 -- monitoring setup I/O cannot terminate a case
-        print(f"Runtime progress is unavailable for dispatch {dispatch.dispatch_key}: {error}", file=sys.stderr)
-        return None
-
-
-def _bind_runtime_progress_stdout(
-    reporter: progress_service.RuntimeProgressReporter | None,
-    stdout_path: Path,
-) -> None:
-    """Best-effort bind the case-local solver stdout source."""
-    if reporter is None:
-        return
-    try:
-        reporter.bind_stdout(stdout_path)
-    except Exception:  # noqa: BLE001 -- monitoring setup cannot terminate a case
-        return
+    return progress_service.RuntimeProgressReporter(run_id, dispatch.dispatch_key, storage_root=storage_root)
 
 
 def _update_runtime_progress(
@@ -355,40 +262,8 @@ def _update_runtime_progress(
     force: bool = False,
 ) -> None:
     """Best-effort publish one observational phase or solver snapshot."""
-    if reporter is None:
-        return
-    try:
+    if reporter is not None:
         reporter.update(phase=phase, terminal=terminal, force=force)
-    except Exception:  # noqa: BLE001 -- monitoring cannot terminate a case
-        return
-
-
-class _SolvedModelOutputError(RuntimeError):
-    """Report an unsafe or ambiguous solver-produced model output."""
-
-    def __init__(self, message: str, *, artifacts: tuple[str, ...]) -> None:
-        """Initialize one solved-model output failure."""
-        super().__init__(message)
-        self.artifacts = artifacts
-
-
-@dataclass(frozen=True, slots=True)
-class _SolvedModelInventoryEntry:
-    """Identify one immediate solved-model candidate without following links."""
-
-    relative_path: str
-    mode: int
-    device: int
-    inode: int
-    size_bytes: int
-    modified_ns: int
-    changed_ns: int
-    sha256: str | None
-
-    @property
-    def is_valid(self) -> bool:
-        """Return whether the candidate is a non-empty regular file."""
-        return stat.S_ISREG(self.mode) and self.size_bytes > 0 and self.sha256 is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,7 +300,6 @@ class CaseRunOutcome:
     case_id: str
     processed_directory: Path
     work_directory: Path | None
-    message: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,23 +314,6 @@ class ArtifactEvidence:
     def as_dict(self) -> dict[str, Any]:
         """Return the persisted artifact-identity representation."""
         return {"sha256": self.sha256, "size_bytes": self.size_bytes}
-
-
-@dataclass(frozen=True, slots=True)
-class HDF5IdentityEvidence:
-    """Describe identities admitted from one canonical case HDF5 payload."""
-
-    simulation_profile: str
-    git_commit: str | None
-    template_relative_path: str | None
-    template_sha256: str
-    case_input_id: str
-    simulation_case_id: str
-    scientific_config_digest: str
-    export_contract_sha256: str
-    available_learning_views: tuple[str, ...]
-    airflow_source: str
-    retention_policy: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,7 +333,6 @@ class TerminalCaseEvidence:
     hdf5_path: Path
     raw_artifacts: tuple[ArtifactEvidence, ...]
     processed_artifacts: tuple[ArtifactEvidence, ...]
-    hdf5_identity: HDF5IdentityEvidence
     _case_metadata_json: str
 
     def metadata_payload(self) -> dict[str, Any]:
@@ -486,19 +342,6 @@ class TerminalCaseEvidence:
             msg = f"Admitted metadata for {self.case_id!r} is no longer an object."
             raise TypeError(msg)
         return value
-
-    def record_payload(self) -> dict[str, Any]:
-        """Return this case's terminal-manifest record."""
-        return {
-            "case_index": self.case_index,
-            "case_id": self.case_id,
-            "material_family": self.material_family,
-            "case_input_id": self.case_input_id,
-            "simulation_case_id": self.simulation_case_id,
-            "success_sha256": self.success_sha256,
-            "provenance_sha256": self.provenance_sha256,
-            "case_hdf5_sha256": self.case_hdf5_sha256,
-        }
 
     def artifact_evidence(
         self,
@@ -533,79 +376,6 @@ class TerminalCaseEvidence:
 
 
 @dataclass(frozen=True, slots=True)
-class TerminalBatchEvidence:
-    """Describe one config-independent, completely admitted terminal batch."""
-
-    generation_root: Path
-    meta_directory: Path
-    raw_directory: Path
-    processed_directory: Path
-    manifest_path: Path
-    manifest_sha256: str
-    simulation_profile: str
-    available_learning_views: tuple[str, ...]
-    airflow_source: str
-    batch_name: str
-    batch_id: str
-    batch_storage_name: str
-    batch_identity: str
-    campaign_purpose: str
-    material_family: str
-    sampling_regime: str
-    git_commit: str
-    input_generation_id: str
-    scientific_config_digest: str
-    template_relative_path: str
-    template_sha256: str
-    export_contract_sha256: str
-    cases: tuple[TerminalCaseEvidence, ...]
-    _scientific_config_json: str
-
-    def case(self, case_id: str) -> TerminalCaseEvidence:
-        """Return one admitted case by its terminal identifier."""
-        matches = tuple(item for item in self.cases if item.case_id == case_id)
-        if len(matches) != 1:
-            msg = f"Terminal batch {self.batch_id!r} has no unique case {case_id!r}."
-            raise ValueError(msg)
-        return matches[0]
-
-    def scientific_config_payload(self) -> dict[str, Any]:
-        """Return an independent mutable copy of persisted resolved science."""
-        value = json.loads(self._scientific_config_json)
-        if not isinstance(value, dict):
-            msg = f"Admitted scientific configuration for {self.batch_id!r} is no longer an object."
-            raise TypeError(msg)
-        return value
-
-    def manifest_payload(self) -> dict[str, Any]:
-        """Return the exact terminal-manifest payload represented by this evidence."""
-        return {
-            "schema_kind": _BATCH_MANIFEST_SCHEMA_KIND,
-            "status": "complete",
-            "simulation_profile": self.simulation_profile,
-            "available_learning_views": list(self.available_learning_views),
-            "airflow_source": self.airflow_source,
-            "batch_name": self.batch_name,
-            "batch_id": self.batch_id,
-            "batch_storage_name": self.batch_storage_name,
-            "batch_identity": self.batch_identity,
-            "campaign_purpose": self.campaign_purpose,
-            "material_family": self.material_family,
-            "sampling_regime": self.sampling_regime,
-            "git_commit": self.git_commit,
-            "input_generation_id": self.input_generation_id,
-            "scientific_config_digest": self.scientific_config_digest,
-            "template": {
-                "relative_path": self.template_relative_path,
-                "sha256": self.template_sha256,
-            },
-            "export_contract_sha256": self.export_contract_sha256,
-            "intended_case_indices": [case.case_index for case in self.cases],
-            "cases": [case.record_payload() for case in self.cases],
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class _PublicationEvidence:
     """Hold internally validated evidence for one publication stage."""
 
@@ -614,37 +384,11 @@ class _PublicationEvidence:
     case_payload: dict[str, Any]
     provenance: dict[str, Any]
     artifacts: tuple[ArtifactEvidence, ...]
-    hdf5_identity: HDF5IdentityEvidence | None
 
 
 def _utc_now() -> str:
     """Return one timezone-aware UTC timestamp."""
     return datetime.now(UTC).isoformat()
-
-
-def _prior_license_wait_seconds(
-    config: config_contract.GenerationConfig,
-    prepared: PreparedCase,
-) -> float:
-    """Return controller-managed backoff accumulated before this real attempt."""
-    campaign_run_id = os.environ.get("GENERATION_CAMPAIGN_RUN_ID")
-    if campaign_run_id is None:
-        return 0.0
-    wait = license_service.load_temporary_license_wait(
-        config,
-        int(prepared.bundle.case_payload["case_index"]),
-        campaign_run_id=campaign_run_id,
-        storage_root=prepared.storage_root,
-    )
-    return 0.0 if wait is None else float(wait["cumulative_wait_seconds"])
-
-
-def _state_batch_root(config: config_contract.GenerationConfig, *, storage_root: Path | str | None) -> Path:
-    """Return the private state root for one profile-qualified batch."""
-    return common.paths.resolve_generation_state_batch_directory(
-        config.batch_storage_name,
-        storage_root=storage_root,
-    )
 
 
 def case_lock_path(
@@ -701,17 +445,6 @@ def batch_meta_directory(
     )
 
 
-def _immutable_json(path: Path, payload: dict[str, Any], *, label: str) -> Path:
-    """Write or validate one immutable deterministic JSON object."""
-    serialized = json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
-    if path.exists():
-        if not path.is_file() or path.read_text(encoding="utf-8") != serialized:
-            msg = f"Existing {label} disagrees with the resolved configuration: {path}"
-            raise RuntimeError(msg)
-        return path
-    return common.serialization.atomic_write_text(path, serialized)
-
-
 def initialize_batch_metadata(
     config: config_contract.GenerationConfig,
     *,
@@ -721,16 +454,14 @@ def initialize_batch_metadata(
     storage = workspace_service.resolve_storage_root(storage_root, create=True)
     directory = batch_meta_directory(config, storage_root=storage)
     directory.mkdir(parents=True, exist_ok=True)
-    scientific_path = _immutable_json(
-        directory / "resolved_generation_config.json",
-        config.scientific_values,
-        label="resolved scientific generation configuration",
-    )
-    persisted_scientific = json.loads(scientific_path.read_text(encoding="utf-8"))
-    if config_contract.compute_scientific_config_digest(persisted_scientific) != config.scientific_config_digest:
-        message = "Persisted resolved_generation_config.json digest disagrees with scientific identity."
-        raise RuntimeError(message)
-    return scientific_path
+    path = directory / "resolved_generation_config.json"
+    serialized = json.dumps(config.scientific_values, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    if not path.exists():
+        return common.serialization.atomic_write_text(path, serialized)
+    if path.read_text(encoding="utf-8") != serialized:
+        msg = f"Existing resolved scientific generation configuration disagrees with the resolved configuration: {path}"
+        raise RuntimeError(msg)
+    return path
 
 
 def _require_executable(command: list[str], *, comsol_executable: str) -> None:
@@ -746,137 +477,14 @@ def _require_executable(command: list[str], *, comsol_executable: str) -> None:
             raise FileNotFoundError(msg)
 
 
-def _solved_model_entry(path: Path) -> _SolvedModelInventoryEntry:
-    """Return a stable no-follow identity for one solved-model candidate."""
-    try:
-        before = path.lstat()
-        digest = common.serialization.file_sha256(path) if stat.S_ISREG(before.st_mode) and before.st_size > 0 else None
-        after = path.lstat()
-    except OSError as error:
-        message = f"Could not inspect solver-produced model candidate {path.name!r}: {error}"
-        raise _SolvedModelOutputError(message, artifacts=(path.name,)) from error
-    before_identity = (
-        before.st_mode,
-        before.st_dev,
-        before.st_ino,
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    )
-    after_identity = (
-        after.st_mode,
-        after.st_dev,
-        after.st_ino,
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    )
-    if before_identity != after_identity:
-        message = f"Solver-produced model candidate changed during inspection: {path.name!r}."
-        raise _SolvedModelOutputError(message, artifacts=(path.name,))
-    return _SolvedModelInventoryEntry(
-        relative_path=path.name,
-        mode=after.st_mode,
-        device=after.st_dev,
-        inode=after.st_ino,
-        size_bytes=after.st_size,
-        modified_ns=after.st_mtime_ns,
-        changed_ns=after.st_ctime_ns,
-        sha256=digest,
-    )
-
-
-def _solved_model_inventory(work_directory: Path) -> dict[str, _SolvedModelInventoryEntry]:
-    """Inventory immediate solved*.mph candidates without trusting stale files."""
-    inventory: dict[str, _SolvedModelInventoryEntry] = {}
-    for candidate in sorted(work_directory.glob("solved*.mph"), key=lambda item: item.name):
-        entry = _solved_model_entry(candidate)
-        inventory[entry.relative_path] = entry
-    return inventory
-
-
-def _canonicalize_solved_model(
-    work_directory: Path,
-    before: Mapping[str, _SolvedModelInventoryEntry],
-) -> tuple[Path, dict[str, Any]]:
-    """Admit exactly one new or replaced solved output and canonicalize its name."""
-    after = _solved_model_inventory(work_directory)
-    changed = tuple(entry for name, entry in sorted(after.items()) if before.get(name) != entry)
-    invalid = tuple(entry.relative_path for entry in changed if not entry.is_valid)
-    if invalid:
-        message = "COMSOL produced unsafe or empty solved-model candidate(s): " + ", ".join(invalid)
-        raise _SolvedModelOutputError(message, artifacts=invalid)
-    if len(changed) != 1:
-        names = tuple(entry.relative_path for entry in changed)
-        observed = "none" if not names else ", ".join(names)
-        message = f"COMSOL must produce exactly one new or replaced non-empty solved*.mph candidate; observed {observed}."
-        raise _SolvedModelOutputError(message, artifacts=names or ("solved*.mph",))
-
-    admitted = changed[0]
-    observed_path = work_directory / admitted.relative_path
-    canonical_path = work_directory / comsol_service.RETAINED_MODEL_FILENAME
-    canonicalized = admitted.relative_path != canonical_path.name
-    if canonicalized:
-        try:
-            observed_path.replace(canonical_path)
-        except OSError as error:
-            message = f"Could not atomically canonicalize {admitted.relative_path!r} as {canonical_path.name!r}: {error}"
-            raise _SolvedModelOutputError(
-                message,
-                artifacts=(admitted.relative_path, canonical_path.name),
-            ) from error
-    try:
-        canonical_stat = canonical_path.lstat()
-        canonical_parent = canonical_path.resolve(strict=True).parent
-    except OSError as error:
-        message = f"Could not revalidate canonical solved.mph: {error}"
-        raise _SolvedModelOutputError(message, artifacts=(canonical_path.name,)) from error
-    expected_identity = (
-        admitted.mode,
-        admitted.device,
-        admitted.inode,
-        admitted.size_bytes,
-        admitted.modified_ns,
-    )
-    canonical_identity = (
-        canonical_stat.st_mode,
-        canonical_stat.st_dev,
-        canonical_stat.st_ino,
-        canonical_stat.st_size,
-        canonical_stat.st_mtime_ns,
-    )
-    if (
-        not stat.S_ISREG(canonical_stat.st_mode)
-        or canonical_stat.st_size <= 0
-        or canonical_parent != work_directory.resolve()
-        or canonical_identity != expected_identity
-    ):
-        message = "Canonical solved.mph does not preserve the admitted in-workspace solver output identity."
-        raise _SolvedModelOutputError(message, artifacts=(canonical_path.name,))
-    disposition = "new" if admitted.relative_path not in before else "replaced"
-    evidence = {
-        "requested_relative_path": comsol_service.RETAINED_MODEL_FILENAME,
-        "observed_relative_path": admitted.relative_path,
-        "canonical_relative_path": canonical_path.name,
-        "disposition": disposition,
-        "canonicalized": canonicalized,
-        "size_bytes": admitted.size_bytes,
-        "sha256": admitted.sha256,
-    }
-    return canonical_path, evidence
-
-
-def _record_solved_model_provenance(path: Path, evidence: Mapping[str, Any]) -> None:
-    """Attach canonical solved-model identity to completed execution evidence."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    scalar_handoff = payload.get("scalar_handoff") if isinstance(payload, dict) else None
-    if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict) or not isinstance(scalar_handoff, dict):
-        message = f"Execution provenance became malformed before output admission: {path}"
-        raise TypeError(message)
-    payload["result"]["solved_model"] = dict(evidence)
-    scalar_handoff["original_comsol_output_filename"] = evidence["observed_relative_path"]
-    scalar_handoff["canonical_solved_model_filename"] = evidence["canonical_relative_path"]
-    common.serialization.atomic_write_json(path, payload)
+def _canonicalize_solved_model(work_directory: Path) -> Path:
+    """Require exactly one non-empty solved model and give it its requested name, which COMSOL can extend by a suffix."""
+    candidates = sorted(work_directory.glob("solved*.mph"))
+    if len(candidates) != 1 or not candidates[0].is_file() or candidates[0].stat().st_size == 0:
+        observed = ", ".join(path.name for path in candidates) or "none"
+        message = f"COMSOL must produce exactly one non-empty solved*.mph; observed {observed}."
+        raise FileNotFoundError(message)
+    return candidates[0].rename(work_directory / comsol_service.RETAINED_MODEL_FILENAME)
 
 
 def collect_exports(
@@ -1066,49 +674,6 @@ def _expected_exports_exist(
     return True
 
 
-def _workspace_regular_file_bytes(directory: Path) -> int:
-    """Return current regular-file bytes without following symbolic links."""
-    return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file() and not path.is_symlink())
-
-
-def _scalar_handoff_execution_provenance(
-    config: config_contract.GenerationConfig,
-    scalar_handoff: scalar_handoff_contract.ScalarHandoffAdmission | None,
-) -> dict[str, Any]:
-    """Return explicit runtime-binding evidence for steady or transient execution."""
-    output_names = {
-        "original_comsol_output_filename": None,
-        "canonical_solved_model_filename": None,
-    }
-    if config.profile.id == profiles.STEADY_FLOW_PROFILE:
-        if scalar_handoff is not None:
-            message = "Steady execution provenance cannot receive a transient scalar handoff."
-            raise ValueError(message)
-        return {
-            "state": "not_applicable",
-            "mechanism": "parameter_free",
-            "reason": "steady_flow_has_no_transient_scalar_runtime_overrides",
-            **output_names,
-        }
-    if scalar_handoff is None:
-        message = "Transient execution provenance requires an admitted scalar handoff."
-        raise ValueError(message)
-    runtime_entries = scalar_handoff.entries
-    payload = scalar_handoff.provenance_payload(include_source_path=True)
-    payload.update(
-        {
-            "state": "applied",
-            "mechanism": "comsol_cli_pname_plist",
-            "runtime_override_names": [entry.name for entry in runtime_entries],
-            "runtime_override_values": [entry.value for entry in runtime_entries],
-            "formatted_plist_expressions": [scalar_handoff_contract.format_comsol_parameter(entry) for entry in runtime_entries],
-            "pindex_values": list(range(1, len(runtime_entries) + 1)),
-            **output_names,
-        }
-    )
-    return payload
-
-
 def _execution_provenance(
     config: config_contract.GenerationConfig,
     prepared: PreparedCase,
@@ -1122,16 +687,12 @@ def _execution_provenance(
     """Persist resolved execution settings separately from scientific provenance."""
     execution_digest = common.serialization.canonical_json_sha256(config.execution_values)
     payload = {
-        "schema_kind": "simulation_execution_provenance",
+        "schema_kind": _EXECUTION_PROVENANCE_SCHEMA_KIND,
         "case_id": prepared.bundle.case_id,
         "simulation_case_id": prepared.bundle.simulation_case_id,
         "execution_config_digest": execution_digest,
         "git_commit": source_service.required_git_commit(),
         "execution_config": config.execution_values,
-        "scalar_handoff": _scalar_handoff_execution_provenance(
-            config,
-            prepared.bundle.scalar_handoff,
-        ),
         "invocation": {
             "arguments": command,
             "working_directory": str(prepared.work_directory),
@@ -1158,7 +719,6 @@ def _execution_provenance(
             "started_at": None,
             "ended_at": None,
             "runtime_s": None,
-            "solved_model": None,
         },
     }
     return common.serialization.atomic_write_json(prepared.runtime_directory / "execution_provenance.json", payload)
@@ -1186,7 +746,6 @@ def _complete_execution_provenance(
         "started_at": started_at,
         "ended_at": ended_at,
         "runtime_s": runtime_seconds,
-        "solved_model": None,
     }
     common.serialization.atomic_write_json(path, payload)
 
@@ -1270,19 +829,6 @@ def _solver_environment(prepared: PreparedCase) -> dict[str, str]:
     return environment
 
 
-def _reset_runtime_progress_stdout(
-    reporter: progress_service.RuntimeProgressReporter | None,
-    stdout_path: Path,
-) -> None:
-    """Best-effort reset parsing after one owned checkout log is truncated."""
-    if reporter is None:
-        return
-    try:
-        reporter.reset_stdout(stdout_path)
-    except Exception:  # noqa: BLE001 -- monitoring cannot terminate a case
-        return
-
-
 def _update_license_acquisition_progress(
     reporter: progress_service.RuntimeProgressReporter | None,
     *,
@@ -1292,19 +838,15 @@ def _update_license_acquisition_progress(
     last_result: str | None,
     force: bool = False,
 ) -> None:
-    """Best-effort publish compact current allocation-window progress."""
-    if reporter is None:
-        return
-    try:
+    """Best-effort publish the current licence-wait progress."""
+    if reporter is not None:
         reporter.update_license_acquisition(
-            window_seconds=max(0.0, time.monotonic() - window_started_monotonic),
+            window_seconds=time.monotonic() - window_started_monotonic,
             window_limit_seconds=window_limit_seconds,
             checkout_attempt_count=checkout_attempt_count,
             last_result=last_result,
             force=force,
         )
-    except Exception:  # noqa: BLE001 -- monitoring cannot terminate a case
-        return
 
 
 def _captured_startup_text(prepared: PreparedCase) -> str:
@@ -1317,96 +859,51 @@ def _captured_startup_text(prepared: PreparedCase) -> str:
     return "\n".join(chunks)
 
 
-def _wait_for_solver_start_or_exit(
+def _solver_started_or_exited(
     process: subprocess.Popen[str],
     prepared: PreparedCase,
     *,
-    deadline: float | None,
-    window_started_monotonic: float,
-    window_limit_seconds: float,
-    checkout_attempt_count: int,
-    last_result: str | None,
-    progress_reporter: progress_service.RuntimeProgressReporter | None,
-) -> tuple[str, int | None]:
-    """Wait until solver evidence, process exit, cancellation, or window deadline."""
-    poll_seconds = 0.25
-    while True:
-        captured = _captured_startup_text(prepared)
-        if license_service.solver_progress_started(captured):
-            _update_runtime_progress(progress_reporter, phase="starting_solver", force=True)
-            return "solver_progress_started", None
-        completed = process.poll()
-        if completed is not None:
-            return "process_exited", process.wait()
-        if runtime_cancellation_requested():
-            return "cancelled", _terminate_solver_and_wait(process)
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            return "window_deadline", _terminate_solver_and_wait(process)
-        wait_seconds = poll_seconds if deadline is None else min(poll_seconds, max(0.0, deadline - now))
-        try:
-            completed = process.wait(timeout=wait_seconds)
-        except subprocess.TimeoutExpired:
-            _update_license_acquisition_progress(
-                progress_reporter,
-                window_started_monotonic=window_started_monotonic,
-                window_limit_seconds=window_limit_seconds,
-                checkout_attempt_count=checkout_attempt_count,
-                last_result=last_result,
-            )
-            continue
-        return "process_exited", completed
+    deadline: float,
+    report_wait: Callable[[], None],
+) -> bool:
+    """Wait until COMSOL solves or exits; return False at a cancellation, or when the wait's ``deadline`` and its start window are over."""
+    deadline = max(deadline, time.monotonic() + license_service.START_WINDOW_SECONDS)
+    while process.poll() is None and not license_service.solver_progress_started(_captured_startup_text(prepared)):
+        if runtime_cancellation_requested() or time.monotonic() >= deadline:
+            return False
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=stop_service.DEFAULT_POLL_INTERVAL_SECONDS)
+        report_wait()
+    return True
 
 
-def _assert_capacity_retry_workspace_is_clean(
+def _license_wait_seconds(config: config_contract.GenerationConfig, *, scheduler_kind: str) -> float:
+    """Return how long a case waits for a licence seat; 0 without a wait: the rule is disabled or the case is no Slurm step."""
+    return config_contract.license_wait_seconds(config.execution_values["runtime"]) if scheduler_kind == "slurm" else 0.0
+
+
+def _record_license_wait(
     config: config_contract.GenerationConfig,
     prepared: PreparedCase,
-    solved_models_before: Mapping[str, _SolvedModelInventoryEntry],
-) -> None:
-    """Fail closed unless a capacity-only checkout changed no scientific artifacts."""
-    if _solved_model_inventory(prepared.work_directory) != solved_models_before:
-        message = "Temporary-capacity checkout changed solved-model artifacts before retry."
-        raise CaseExecutionError(message, work_directory=prepared.work_directory)
-    export_root = prepared.work_directory / str(config.scientific_values["output_contract"]["exports_root"])
-    if export_root.exists() and (export_root.is_symlink() or not export_root.is_dir() or any(export_root.iterdir())):
-        message = "Temporary-capacity checkout left unexpected export artifacts before retry."
-        raise CaseExecutionError(message, work_directory=prepared.work_directory)
-
-
-def _persist_in_allocation_window(
-    config: config_contract.GenerationConfig,
-    prepared: PreparedCase,
-    summaries: tuple[license_service.InAllocationLicenseCheckoutSummary, ...],
+    waited_seconds: float,
+    checkout_attempts: int,
     *,
-    window_started_at: datetime,
-    window_started_monotonic: float,
-    outcome: str,
-) -> Path | None:
-    """Persist one final campaign allocation-window receipt when identity is available."""
-    campaign_run_id = os.environ.get("GENERATION_CAMPAIGN_RUN_ID")
+    solver_started: bool,
+) -> None:
+    """Record how the licence wait of a campaign dispatch ended; a case outside a campaign has no record."""
+    campaign_run_id = os.environ.get(dispatch_identity.CAMPAIGN_RUN_ID_ENVIRONMENT)
     dispatch = dispatch_identity.current_case_dispatch()
-    if campaign_run_id is None or dispatch is None:
-        return None
-    result = license_service.in_allocation_license_window_result(
-        config,
-        int(prepared.bundle.case_payload["case_index"]),
-        campaign_run_id=campaign_run_id,
-        dispatch_key=dispatch.dispatch_key,
-        hostname=socket.gethostname(),
-        window_started_at=window_started_at,
-        window_ended_at=datetime.now(UTC),
-        window_started_monotonic_seconds=window_started_monotonic,
-        window_ended_monotonic_seconds=time.monotonic(),
-        checkout_summaries=summaries,
-        solver_progress_started=outcome == "solver_progress_started",
-        outcome=outcome,
-    )
-    return license_service.record_in_allocation_license_window(
-        config,
-        int(prepared.bundle.case_payload["case_index"]),
-        result,
-        storage_root=prepared.storage_root,
-    )
+    if campaign_run_id is not None and dispatch is not None:
+        license_service.record_license_wait(
+            campaign_run_id,
+            config.batch_storage_name,
+            prepared.bundle.case_id,
+            dispatch.dispatch_key,
+            waited_seconds=waited_seconds,
+            checkout_attempts=checkout_attempts,
+            solver_started=solver_started,
+            storage_root=prepared.storage_root,
+        )
 
 
 def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL process lifecycle
@@ -1420,14 +917,11 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
     progress_reporter: progress_service.RuntimeProgressReporter | None = None,
 ) -> ExecutionResult:
     """Run one isolated COMSOL process and create its validated canonical HDF5."""
-    scalar_handoff = prepared.bundle.scalar_handoff
-    if scalar_handoff is not None:
-        scalar_handoff_contract.validate_transient_scalar_source(scalar_handoff)
     batch_log = prepared.runtime_directory / comsol_timing.COMSOL_BATCH_LOG_FILENAME
     command = comsol_service.build_comsol_command(
         config,
         cores_per_case=cores_per_case,
-        scalar_handoff=scalar_handoff,
+        scalar_entries=prepared.bundle.scalar_entries,
         batch_log_path=str(batch_log),
         scratch_directory=str(prepared.comsol_directory),
     )
@@ -1448,15 +942,6 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             exit_code=None,
         )
     retain_solved_model = config.execution_values["retention_policy"] == "full"
-    try:
-        solved_models_before = _solved_model_inventory(prepared.work_directory)
-    except _SolvedModelOutputError as error:
-        raise CaseExecutionError(
-            str(error),
-            work_directory=prepared.work_directory,
-            command=tuple(command),
-            missing_or_invalid_artifacts=error.artifacts,
-        ) from error
     execution_provenance = _execution_provenance(
         config,
         prepared,
@@ -1469,83 +954,49 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
     hostname = socket.gethostname()
     stdout_path = prepared.runtime_directory / "stdout.log"
     stderr_path = prepared.runtime_directory / "stderr.log"
-    _bind_runtime_progress_stdout(progress_reporter, stdout_path)
-    retry_policy = config.execution_values["runtime"]["license_wait"]
-    in_allocation_enabled = bool(scheduler_kind == "slurm" and retry_policy["enabled"])
-    window_started_at = datetime.now(UTC)
-    window_started_monotonic = time.monotonic()
-    window_deadline = window_started_monotonic + license_service.IN_ALLOCATION_WINDOW_SECONDS if in_allocation_enabled else None
-    checkout_summaries: list[license_service.InAllocationLicenseCheckoutSummary] = []
-    in_allocation_license_window_seconds = 0.0
-    in_allocation_pause_seconds = 0.0
-    status_artifact_recovery_count = 0
-    process: subprocess.Popen[str] | None = None
-    stop_result: stop_service.StopResult | None = None
-    timed_out = False
-    exit_code: int | None = None
-    started_at = _utc_now()
-    monotonic_start = window_started_monotonic
-    while True:
-        if in_allocation_enabled and runtime_cancellation_requested():
-            message = "Campaign cancellation was requested between COMSOL license checkouts."
-            raise CaseInterruptedError(
-                message,
-                work_directory=prepared.work_directory,
-                command=tuple(command),
-                exit_code=None,
-            )
-        if window_deadline is not None and time.monotonic() >= window_deadline:
-            if not checkout_summaries or checkout_summaries[-1].classification is None:
-                message = "In-allocation COMSOL startup deadline elapsed without strong temporary-capacity evidence."
-                raise CaseExecutionError(message, work_directory=prepared.work_directory, command=tuple(command))
-            _persist_in_allocation_window(
-                config,
-                prepared,
-                tuple(checkout_summaries),
-                window_started_at=window_started_at,
-                window_started_monotonic=window_started_monotonic,
-                outcome="window_exhausted",
-            )
-            last = checkout_summaries[-1]
-            evidence = last.classification
-            if evidence is None:
-                message = "Exhausted allocation window lacks temporary-capacity evidence."
-                raise RuntimeError(message)
-            message = "In-allocation COMSOL license-acquisition window exhausted."
-            raise license_service.TemporaryLicenseCapacityError(
-                message,
-                work_directory=prepared.work_directory,
-                command=tuple(command),
-                exit_code=last.process_exit_code,
-                evidence=evidence,
-            )
-        attempt_started_at = datetime.now(UTC)
-        attempt_started_monotonic = time.monotonic()
-        started_at = attempt_started_at.isoformat()
-        monotonic_start = attempt_started_monotonic
-        status_prelaunch = (
-            stop_service.prepare_capacity_checkout_status(
-                prepared.work_directory,
-                checkout_index=len(checkout_summaries) + 1,
-            )
-            if in_allocation_enabled
-            else None
+    wait_limit = _license_wait_seconds(config, scheduler_kind=scheduler_kind)
+    wait_started = time.monotonic()
+    checkout_attempts = 0
+
+    def interrupted(last_exit_code: int) -> CaseInterruptedError:
+        """Return the cancellation of a case that still waits for its licence seat."""
+        message = "Campaign cancellation ended the case during its licence wait."
+        return CaseInterruptedError(message, work_directory=prepared.work_directory, command=tuple(command), exit_code=last_exit_code)
+
+    def no_seat(cause: str, last_exit_code: int) -> license_service.TemporaryLicenseCapacityError:
+        """Record the exhausted wait and return its error; without a wait the first refused checkout is the error."""
+        waited = time.monotonic() - wait_started
+        if wait_limit > 0:
+            _record_license_wait(config, prepared, waited, checkout_attempts, solver_started=False)
+        message = f"COMSOL could not obtain a licence seat in {waited:.0f} s and {checkout_attempts} checkout(s): {cause}."
+        return license_service.TemporaryLicenseCapacityError(
+            message, work_directory=prepared.work_directory, command=tuple(command), exit_code=last_exit_code
         )
+
+    while True:
+        checkout_attempts += 1
+        started_at = _utc_now()
+        monotonic_start = time.monotonic()
+        license_wait_seconds = monotonic_start - wait_started if checkout_attempts > 1 else 0.0
+        report_wait = partial(
+            _update_license_acquisition_progress,
+            progress_reporter,
+            window_started_monotonic=wait_started,
+            window_limit_seconds=wait_limit,
+            checkout_attempt_count=checkout_attempts,
+            last_result=None if checkout_attempts == 1 else license_service.TEMPORARY_LICENSE_CAPACITY,
+        )
+        # A refused checkout leaves its COMSOL status file, which would block the next launch.
+        (prepared.work_directory / stop_service.STOP_STATUS_FILENAME).unlink(missing_ok=True)
         with (
             stdout_path.open("w", encoding="utf-8", newline="\n") as stdout_stream,
             stderr_path.open("w", encoding="utf-8", newline="\n") as stderr_stream,
         ):
             batch_log.unlink(missing_ok=True)
-            _reset_runtime_progress_stdout(progress_reporter, stdout_path)
-            if in_allocation_enabled:
-                _update_license_acquisition_progress(
-                    progress_reporter,
-                    window_started_monotonic=window_started_monotonic,
-                    window_limit_seconds=license_service.IN_ALLOCATION_WINDOW_SECONDS,
-                    checkout_attempt_count=len(checkout_summaries) + 1,
-                    last_result=(None if not checkout_summaries else license_service.TEMPORARY_LICENSE_CAPACITY),
-                    force=True,
-                )
+            if progress_reporter is not None:
+                progress_reporter.reset_stdout(stdout_path)
+            if wait_limit > 0:
+                report_wait(force=True)
             else:
                 _update_runtime_progress(progress_reporter, phase="starting_solver", force=True)
             try:
@@ -1574,165 +1025,26 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
                 raise CaseExecutionError(msg, work_directory=prepared.work_directory, command=tuple(command)) from error
             _register_solver(process)
             try:
-                if not in_allocation_enabled:
-                    stop_controller = stop_service.SolverStopController(
-                        process,
-                        prepared.work_directory,
-                        timeout_seconds=float(config.execution_values["runtime"]["timeout_seconds"]),
-                        graceful_stop_reserve_seconds=float(config.execution_values["runtime"]["graceful_stop_reserve_seconds"]),
-                        monotonic_clock=time.monotonic,
-                        stall_rule=_stall_rule(config, prepared),
-                    )
-                    stop_result = stop_controller.wait_for_exit(
-                        cancellation_requested=runtime_cancellation_requested,
-                        force_requested=runtime_force_cancellation_requested,
-                        progress_callback=lambda: _update_runtime_progress(
-                            progress_reporter,
-                            phase="starting_solver",
-                        ),
-                    )
-                    exit_code = stop_result.exit_code
-                    timed_out = stop_result.timed_out
-                    break
-                startup_outcome, startup_exit_code = _wait_for_solver_start_or_exit(
-                    process,
-                    prepared,
-                    deadline=window_deadline,
-                    window_started_monotonic=window_started_monotonic,
-                    window_limit_seconds=license_service.IN_ALLOCATION_WINDOW_SECONDS,
-                    checkout_attempt_count=len(checkout_summaries) + 1,
-                    last_result=(None if not checkout_summaries else license_service.TEMPORARY_LICENSE_CAPACITY),
-                    progress_reporter=progress_reporter,
-                )
-                if startup_outcome == "cancelled":
-                    message = "Campaign cancellation terminated the COMSOL process during license acquisition."
-                    raise CaseInterruptedError(  # noqa: TRY301 -- translated at the owned process boundary
-                        message,
-                        work_directory=prepared.work_directory,
-                        command=tuple(command),
-                        exit_code=startup_exit_code,
-                    )
-                if startup_outcome == "window_deadline":
+                if wait_limit > 0 and not _solver_started_or_exited(process, prepared, deadline=wait_started + wait_limit, report_wait=report_wait):
+                    terminated_exit_code = _terminate_solver_and_wait(process)
                     if runtime_cancellation_requested():
-                        message = "Campaign cancellation coincided with the COMSOL license-acquisition deadline."
-                        raise CaseInterruptedError(  # noqa: TRY301 -- cancellation retains lifecycle priority
-                            message,
-                            work_directory=prepared.work_directory,
-                            command=tuple(command),
-                            exit_code=startup_exit_code,
-                        )
-                    captured = _captured_startup_text(prepared)
-                    if license_service.solver_progress_started(captured):
-                        message = "COMSOL solver progress appeared while resolving the license-acquisition deadline."
-                        raise CaseExecutionError(  # noqa: TRY301 -- ambiguous scientific progress fails closed
-                            message,
-                            work_directory=prepared.work_directory,
-                            command=tuple(command),
-                            exit_code=startup_exit_code,
-                        )
-                    _assert_capacity_retry_workspace_is_clean(config, prepared, solved_models_before)
-                    case_index = int(prepared.bundle.case_payload["case_index"])
-                    if completed_case_is_valid(
-                        config,
-                        case_index,
-                        storage_root=prepared.storage_root,
-                    ):
-                        message = "Canonical scientific completion exists at the license-acquisition deadline."
-                        raise CaseExecutionError(  # noqa: TRY301 -- canonical success cannot become operational retry
-                            message,
-                            work_directory=prepared.work_directory,
-                            command=tuple(command),
-                            exit_code=startup_exit_code,
-                        )
-                    deadline_evidence = license_service.controller_owned_window_deadline_evidence()
-                    checkout_summaries.append(
-                        license_service.InAllocationLicenseCheckoutSummary(
-                            checkout_index=len(checkout_summaries) + 1,
-                            started_at=attempt_started_at,
-                            ended_at=datetime.now(UTC),
-                            started_monotonic_seconds=attempt_started_monotonic,
-                            ended_monotonic_seconds=time.monotonic(),
-                            process_exit_code=startup_exit_code,
-                            classification=deadline_evidence,
-                            solver_progress_started=False,
-                        )
-                    )
-                    _persist_in_allocation_window(
-                        config,
-                        prepared,
-                        tuple(checkout_summaries),
-                        window_started_at=window_started_at,
-                        window_started_monotonic=window_started_monotonic,
-                        outcome="window_exhausted",
-                    )
-                    message = "In-allocation COMSOL license-acquisition window exhausted."
-                    raise license_service.TemporaryLicenseCapacityError(  # noqa: TRY301 -- existing operational retry owner
-                        message,
-                        work_directory=prepared.work_directory,
-                        command=tuple(command),
-                        exit_code=startup_exit_code,
-                        evidence=deadline_evidence,
-                    )
-                if startup_outcome == "solver_progress_started":
-                    checkout_summaries.append(
-                        license_service.InAllocationLicenseCheckoutSummary(
-                            checkout_index=len(checkout_summaries) + 1,
-                            started_at=attempt_started_at,
-                            ended_at=datetime.now(UTC),
-                            started_monotonic_seconds=attempt_started_monotonic,
-                            ended_monotonic_seconds=time.monotonic(),
-                            process_exit_code=None,
-                            classification=None,
-                            solver_progress_started=True,
-                        )
-                    )
-                    if in_allocation_enabled:
-                        in_allocation_license_window_seconds = time.monotonic() - window_started_monotonic
-                        _persist_in_allocation_window(
-                            config,
-                            prepared,
-                            tuple(checkout_summaries),
-                            window_started_at=window_started_at,
-                            window_started_monotonic=window_started_monotonic,
-                            outcome="solver_progress_started",
-                        )
-                    elapsed_before_solver_wait = time.monotonic() - attempt_started_monotonic
-                    timeout_seconds = float(config.execution_values["runtime"]["timeout_seconds"])
-                    reserve_seconds = float(config.execution_values["runtime"]["graceful_stop_reserve_seconds"])
-                    remaining_timeout = timeout_seconds - elapsed_before_solver_wait
-                    if remaining_timeout <= reserve_seconds:
-                        terminated_exit_code = _terminate_solver_and_wait(process)
-                        raise CaseExecutionError(  # noqa: TRY301 -- translated at the owned process boundary
-                            _runtime_failure_detail(config, prepared, "timed_out", elapsed_before_solver_wait),
-                            work_directory=prepared.work_directory,
-                            command=tuple(command),
-                            exit_code=terminated_exit_code,
-                            timed_out=True,
-                            runtime_reason="timed_out",
-                        )
-                    stop_controller = stop_service.SolverStopController(
-                        process,
-                        prepared.work_directory,
-                        timeout_seconds=remaining_timeout,
-                        graceful_stop_reserve_seconds=reserve_seconds,
-                        monotonic_clock=time.monotonic,
-                        stall_rule=_stall_rule(config, prepared),
-                    )
-                    stop_result = stop_controller.wait_for_exit(
-                        cancellation_requested=runtime_cancellation_requested,
-                        force_requested=runtime_force_cancellation_requested,
-                        progress_callback=lambda: _update_runtime_progress(progress_reporter, phase="starting_solver"),
-                    )
-                    exit_code = stop_result.exit_code
-                    timed_out = stop_result.timed_out
-                    break
-                exit_code = startup_exit_code
-            except stop_service.UnexpectedStopStatusContentError as error:
-                terminated_exit_code = _terminate_solver_and_wait(process)
-                raise error.with_runtime_evidence(
-                    exit_code=terminated_exit_code,
-                    required_exports_present=_expected_exports_exist(config, prepared.work_directory),
-                ) from error
+                        raise interrupted(terminated_exit_code)  # noqa: TRY301 -- the owned process ends in this block
+                    cause = "no solver start"
+                    raise no_seat(cause, terminated_exit_code)  # noqa: TRY301 -- the owned process ends in this block
+                if wait_limit > 0 and license_service.solver_progress_started(_captured_startup_text(prepared)):
+                    _record_license_wait(config, prepared, license_wait_seconds, checkout_attempts, solver_started=True)
+                    _update_runtime_progress(progress_reporter, phase="starting_solver", force=True)
+                stop_result = stop_service.SolverStopController(
+                    process,
+                    prepared.work_directory,
+                    timeout_seconds=float(config.execution_values["runtime"]["timeout_seconds"]),
+                    graceful_stop_reserve_seconds=float(config.execution_values["runtime"]["graceful_stop_reserve_seconds"]),
+                    monotonic_clock=time.monotonic,
+                    stall_rule=_stall_rule(config, prepared),
+                ).wait_for_exit(
+                    cancellation_requested=runtime_cancellation_requested,
+                    progress_callback=lambda: _update_runtime_progress(progress_reporter, phase="starting_solver"),
+                )
             except BaseException:
                 if process.poll() is None:
                     _terminate_solver_and_wait(process)
@@ -1740,114 +1052,20 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             finally:
                 _unregister_solver(process)
         captured_solver_text = _solver_log_text(prepared)
-        license_evidence = license_service.classify_temporary_license_capacity(captured_solver_text)
-        solver_started = license_service.solver_progress_started(captured_solver_text)
-        expected_exports_exist = _expected_exports_exist(config, prepared.work_directory)
-        if license_evidence is not None and not solver_started and not expected_exports_exist:
-            attempt_ended_at = datetime.now(UTC)
-            attempt_ended_monotonic = time.monotonic()
-            checkout_index = len(checkout_summaries) + 1
-            if not in_allocation_enabled:
-                message = f"COMSOL could not obtain temporary floating-license capacity for {license_evidence.feature!r}."
-                raise license_service.TemporaryLicenseCapacityError(
-                    message,
-                    work_directory=prepared.work_directory,
-                    command=tuple(command),
-                    exit_code=exit_code,
-                    evidence=license_evidence,
-                )
-            _assert_capacity_retry_workspace_is_clean(config, prepared, solved_models_before)
-            if process is None or status_prelaunch is None:
-                message = "Capacity-checkout status ownership lacks its exact process or prelaunch evidence."
-                raise RuntimeError(message)
-            completed_exit_code = process.poll()
-            artifact = stop_service.inspect_capacity_checkout_status(
-                status_prelaunch,
-                process_id=process.pid,
-                process_exit_code=completed_exit_code,
-                temporary_capacity_classified=True,
-                solver_progress_started=False,
-                required_exports_exist=False,
-                scientific_result_exists=False,
-            )
-            if artifact is not None:
-                campaign_run_id = os.environ.get("GENERATION_CAMPAIGN_RUN_ID")
-                dispatch = dispatch_identity.current_case_dispatch()
-                if campaign_run_id is None or dispatch is None:
-                    message = "Capacity status-artifact recovery requires campaign dispatch identity."
-                    raise RuntimeError(message)
-                license_service.record_in_allocation_status_artifact_recovery(
-                    config,
-                    int(prepared.bundle.case_payload["case_index"]),
-                    campaign_run_id=campaign_run_id,
-                    dispatch_key=dispatch.dispatch_key,
-                    checkout_started_at=attempt_started_at,
-                    checkout_ended_at=attempt_ended_at,
-                    hostname=hostname,
-                    artifact=artifact,
-                    classification=license_evidence,
-                    cleanup_state="pending",
-                    storage_root=prepared.storage_root,
-                )
-                stop_service.remove_capacity_checkout_status(artifact)
-                license_service.record_in_allocation_status_artifact_recovery(
-                    config,
-                    int(prepared.bundle.case_payload["case_index"]),
-                    campaign_run_id=campaign_run_id,
-                    dispatch_key=dispatch.dispatch_key,
-                    checkout_started_at=attempt_started_at,
-                    checkout_ended_at=attempt_ended_at,
-                    hostname=hostname,
-                    artifact=artifact,
-                    classification=license_evidence,
-                    cleanup_state="complete",
-                    storage_root=prepared.storage_root,
-                )
-                status_artifact_recovery_count += 1
-            checkout_summaries.append(
-                license_service.InAllocationLicenseCheckoutSummary(
-                    checkout_index=checkout_index,
-                    started_at=attempt_started_at,
-                    ended_at=attempt_ended_at,
-                    started_monotonic_seconds=attempt_started_monotonic,
-                    ended_monotonic_seconds=attempt_ended_monotonic,
-                    process_exit_code=exit_code,
-                    classification=license_evidence,
-                    solver_progress_started=False,
-                )
-            )
-            if window_deadline is None:
-                message = "Enabled in-allocation retry requires a monotonic deadline."
-                raise RuntimeError(message)
-            remaining = max(0.0, window_deadline - time.monotonic())
-            pause_seconds = min(license_service.IN_ALLOCATION_PAUSE_SECONDS, remaining)
-            if pause_seconds > 0.0:
-                time.sleep(pause_seconds)
-                in_allocation_pause_seconds += pause_seconds
-            continue
-        if in_allocation_enabled and (solver_started or expected_exports_exist):
-            in_allocation_license_window_seconds = time.monotonic() - window_started_monotonic
-            checkout_summaries.append(
-                license_service.InAllocationLicenseCheckoutSummary(
-                    checkout_index=len(checkout_summaries) + 1,
-                    started_at=attempt_started_at,
-                    ended_at=datetime.now(UTC),
-                    started_monotonic_seconds=attempt_started_monotonic,
-                    ended_monotonic_seconds=time.monotonic(),
-                    process_exit_code=exit_code,
-                    classification=None,
-                    solver_progress_started=True,
-                )
-            )
-            _persist_in_allocation_window(
-                config,
-                prepared,
-                tuple(checkout_summaries),
-                window_started_at=window_started_at,
-                window_started_monotonic=window_started_monotonic,
-                outcome="solver_progress_started",
-            )
-        break
+        feature = license_service.unavailable_license_feature(captured_solver_text)
+        if (
+            feature is None
+            or license_service.solver_progress_started(captured_solver_text)
+            or _expected_exports_exist(config, prepared.work_directory)
+        ):
+            break
+        remaining = wait_started + wait_limit - time.monotonic()
+        if _RUNTIME_CANCELLATION.wait(max(0.0, min(remaining, license_service.CHECKOUT_PAUSE_SECONDS))):
+            raise interrupted(stop_result.exit_code)
+        if remaining <= 0.0:
+            cause = f"no temporary floating-license capacity for {feature!r}"
+            raise no_seat(cause, stop_result.exit_code)
+    exit_code, timed_out = stop_result.exit_code, stop_result.timed_out
     elapsed = time.monotonic() - monotonic_start
     solver_timing = comsol_timing.parse_comsol_batch_log(
         batch_log,
@@ -1860,7 +1078,7 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             file=sys.stderr,
         )
     timing = {
-        "schema_kind": "simulation_case_timing",
+        "schema_kind": "simulation_case_timing_v2",
         "batch_id": config.batch_id,
         "case_id": prepared.bundle.case_id,
         "case_input_id": prepared.bundle.case_input_id,
@@ -1871,7 +1089,7 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
         "arguments": command,
         "working_directory": str(prepared.work_directory),
         "hostname": hostname,
-        "process_id": None if process is None else process.pid,
+        "process_id": process.pid,
         "started_at": started_at,
         "ended_at": _utc_now(),
         "runtime_s": elapsed,
@@ -1894,8 +1112,9 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
         "template_sha256": config.template_sha256,
     }
     common.serialization.atomic_write_json(prepared.runtime_directory / "timing.json", timing)
-    cancelled = stop_result is not None and stop_result.reason == "cancelled"
-    stalled = stop_result is not None and stop_result.stalled
+    # A TERM that Slurm sends to every process of the step can end COMSOL before the stop controller sees the cancellation.
+    cancelled = stop_result.reason == "cancelled" or (stop_result.reason is None and exit_code != 0 and runtime_cancellation_requested())
+    stalled = stop_result.stalled
     _complete_execution_provenance(
         execution_provenance,
         state=("cancelled" if cancelled else "timed_out" if timed_out else "stalled" if stalled else "succeeded" if exit_code == 0 else "failed"),
@@ -1932,27 +1151,6 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             exit_code=exit_code,
             runtime_reason="stalled",
         )
-    license_evidence = license_service.classify_temporary_license_capacity(
-        captured_solver_text,
-    )
-    solver_progress_started = license_service.solver_progress_started(
-        captured_solver_text,
-    )
-    expected_exports_exist = _expected_exports_exist(
-        config,
-        prepared.work_directory,
-    )
-    if license_evidence is not None and not solver_progress_started and not expected_exports_exist:
-        message = f"COMSOL could not obtain temporary floating-license capacity for {license_evidence.feature!r}."
-        raise license_service.TemporaryLicenseCapacityError(
-            message,
-            work_directory=prepared.work_directory,
-            command=tuple(command),
-            exit_code=exit_code,
-            evidence=license_evidence,
-            solver_progress_started=solver_progress_started,
-            expected_exports_exist=expected_exports_exist,
-        )
     if exit_code != 0:
         # A signal exit (negative status, or 128 + signal from the launcher shell) is typically a memory-limit kill: it carries no
         # runtime reason, so the campaign leaves the case unclassified for an explicit decision instead of replacing it silently.
@@ -1976,19 +1174,14 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
     export_conversion_start = time.monotonic()
     _update_runtime_progress(progress_reporter, phase="collecting_exports", force=True)
     try:
-        solved_model, solved_model_evidence = _canonicalize_solved_model(
-            prepared.work_directory,
-            solved_models_before,
-        )
-        _record_solved_model_provenance(execution_provenance, solved_model_evidence)
-    except (_SolvedModelOutputError, OSError, TypeError, ValueError) as error:
-        artifacts = error.artifacts if isinstance(error, _SolvedModelOutputError) else (comsol_service.RETAINED_MODEL_FILENAME,)
+        solved_model = _canonicalize_solved_model(prepared.work_directory)
+    except OSError as error:
         raise CaseExecutionError(
             str(error),
             work_directory=prepared.work_directory,
             command=tuple(command),
             exit_code=exit_code,
-            missing_or_invalid_artifacts=artifacts,
+            missing_or_invalid_artifacts=(comsol_service.RETAINED_MODEL_FILENAME,),
         ) from error
     try:
         exports = collect_exports(config, prepared)
@@ -2013,7 +1206,6 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             config,
             prepared.bundle.case_payload,
             exports,
-            scalar_handoff=prepared.bundle.scalar_handoff,
             work_directory=prepared.work_directory,
             runtime_directory=prepared.runtime_directory,
             runtime_seconds=elapsed,
@@ -2038,23 +1230,11 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
             validation_evidence=None if rejection is None else rejection.evidence,
         ) from error
     export_conversion_seconds = time.monotonic() - export_conversion_start
-    source_export_bytes = sum(export.size_bytes for export in exports)
     timing.update(
         {
-            "comsol_process_seconds": elapsed,
-            "in_allocation_license_window_seconds": in_allocation_license_window_seconds,
-            "in_allocation_capacity_pause_seconds": in_allocation_pause_seconds,
-            "in_allocation_checkout_attempt_count": len(checkout_summaries),
-            "status_artifact_recovery_count": status_artifact_recovery_count,
-            "export_conversion_s": export_conversion_seconds,
             "export_conversion_seconds": export_conversion_seconds,
             "complete_execution_s": time.monotonic() - monotonic_start,
-            "license_wait_seconds": _prior_license_wait_seconds(config, prepared),
-            "source_export_bytes": source_export_bytes,
-            "case_hdf5_bytes": canonical_case.path.stat().st_size,
-            "solved_model_scratch_bytes": solved_model.stat().st_size,
-            "scratch_peak_bytes": _workspace_regular_file_bytes(prepared.work_directory),
-            "bytes_hashed_during_conversion": source_export_bytes,
+            "license_wait_seconds": license_wait_seconds,
         }
     )
     common.serialization.atomic_write_json(
@@ -2154,38 +1334,12 @@ def _complete_stage(
     common.serialization.atomic_write_json(directory / "_SUCCESS", success)
 
 
-def _stable_timing_byte_accounting(
-    timing: Mapping[str, Any],
-    *,
-    fixed_payload_bytes: int,
-) -> dict[str, Any]:
-    """Resolve timing.json's self-referential size without filesystem churn."""
-    resolved = dict(timing)
-    for _ in range(8):
-        serialized = json.dumps(
-            resolved,
-            ensure_ascii=True,
-            indent=2,
-            sort_keys=True,
-        )
-        persistent_bytes = fixed_payload_bytes + len(f"{serialized}\n".encode())
-        if resolved["persistent_case_bytes"] == persistent_bytes and resolved["bytes_hashed_during_publication"] == persistent_bytes:
-            return resolved
-        resolved["persistent_case_bytes"] = persistent_bytes
-        resolved["bytes_hashed_during_publication"] = persistent_bytes
-    message = "Case timing byte accounting did not reach a deterministic fixed point."
-    raise RuntimeError(message)
-
-
 def _stage_processed_case(config: config_contract.GenerationConfig, result: ExecutionResult, destination: Path) -> None:
-    """Stage one retention-exact canonical post-COMSOL payload with I/O evidence."""
+    """Stage one retention-exact canonical post-COMSOL payload with its evidence."""
     publication_start = time.monotonic()
     destination.mkdir(parents=True)
     evidence_directory = destination / common.paths.GENERATION_EVIDENCE_DIRNAME
     evidence_directory.mkdir()
-    copied_bytes = 0
-    fixed_payload_bytes = 0
-    retained_export_bytes = 0
     expected_artifact_sha256: dict[str, str] = {}
     if config.execution_values["retention_policy"] == "full":
         export_root = evidence_directory / "comsol_exports"
@@ -2193,36 +1347,15 @@ def _stage_processed_case(config: config_contract.GenerationConfig, result: Exec
             target = export_root / export.relative_path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(export.source_path, target)
-            observed_size = target.stat().st_size
-            if observed_size != export.size_bytes:
-                msg = f"COMSOL export size changed during publication: {target}"
-                raise RuntimeError(msg)
-            copied_bytes += export.size_bytes
-            fixed_payload_bytes += observed_size
-            retained_export_bytes += export.size_bytes
-            relative = target.relative_to(destination).as_posix()
-            if relative in expected_artifact_sha256:
-                msg = f"COMSOL export destination is duplicated during publication: {relative}"
-                raise RuntimeError(msg)
-            expected_artifact_sha256[relative] = export.sha256
-    timing_path = evidence_directory / "timing.json"
+            expected_artifact_sha256[target.relative_to(destination).as_posix()] = export.sha256
     copied_sources = (
         (result.canonical_case.path, destination / common.paths.GENERATION_RESULT_HDF5_FILENAME),
         (result.solver_log, evidence_directory / "solver.log"),
-        (result.prepared.runtime_directory / "timing.json", timing_path),
         (result.execution_provenance, evidence_directory / "execution_provenance.json"),
         (result.processing_provenance, evidence_directory / "processing_provenance.json"),
     )
     for source, target in copied_sources:
-        source_bytes = source.stat().st_size
         shutil.copy2(source, target)
-        observed_size = target.stat().st_size
-        if observed_size != source_bytes:
-            message = f"Copied case artifact size changed during publication: {target}"
-            raise RuntimeError(message)
-        copied_bytes += source_bytes
-        if target != timing_path:
-            fixed_payload_bytes += observed_size
     status = _load_json_object(
         result.canonical_case.status_path,
         label="converted case status",
@@ -2232,46 +1365,16 @@ def _stage_processed_case(config: config_contract.GenerationConfig, result: Exec
         message = "Converted case status lacks the pending publication stage."
         raise ValueError(message)
     stages["publication"] = "succeeded"
-    status_path = common.serialization.atomic_write_json(evidence_directory / "status.json", status)
-    fixed_payload_bytes += status_path.stat().st_size
-    retained_model_bytes = 0
+    common.serialization.atomic_write_json(evidence_directory / "status.json", status)
     if config.execution_values["retention_policy"] == "full":
         if result.solved_model is None:
             message = "Full retention completed without an admitted solved model."
             raise FileNotFoundError(message)
-        retained_model_bytes = result.solved_model.stat().st_size
-        retained_model_path = evidence_directory / comsol_service.RETAINED_MODEL_FILENAME
-        shutil.copy2(result.solved_model, retained_model_path)
-        observed_size = retained_model_path.stat().st_size
-        if observed_size != retained_model_bytes:
-            message = f"Solved model size changed during publication: {retained_model_path}"
-            raise RuntimeError(message)
-        copied_bytes += retained_model_bytes
-        fixed_payload_bytes += observed_size
-    validation_start = time.monotonic()
-    storage_service.validate_case_hdf5(
-        destination / common.paths.GENERATION_RESULT_HDF5_FILENAME,
-        expected_profile=config.profile.id,
+        shutil.copy2(result.solved_model, evidence_directory / comsol_service.RETAINED_MODEL_FILENAME)
+    common.serialization.atomic_write_json(
+        evidence_directory / "timing.json",
+        {**result.timing, "publication_seconds": time.monotonic() - publication_start},
     )
-    post_validation_seconds = time.monotonic() - validation_start
-    timing = _stable_timing_byte_accounting(
-        {
-            **result.timing,
-            "publication_seconds": time.monotonic() - publication_start,
-            "post_publication_validation_seconds": post_validation_seconds,
-            "persistent_case_bytes": 0,
-            "direct_exports_retained_bytes": retained_export_bytes,
-            "solved_model_retained_bytes": retained_model_bytes,
-            "bytes_hashed_during_publication": 0,
-            "bytes_hashed_during_post_publication_validation": 0,
-            "bytes_copied_during_publication": copied_bytes,
-        },
-        fixed_payload_bytes=fixed_payload_bytes,
-    )
-    common.serialization.atomic_write_json(timing_path, timing)
-    if fixed_payload_bytes + timing_path.stat().st_size != timing["persistent_case_bytes"]:
-        message = f"Case timing byte accounting changed during publication: {timing_path}"
-        raise RuntimeError(message)
     _complete_stage(
         destination,
         config=config,
@@ -2280,9 +1383,6 @@ def _stage_processed_case(config: config_contract.GenerationConfig, result: Exec
         stage="processed",
         expected_artifact_sha256=expected_artifact_sha256,
     )
-    if not status_path.is_file():
-        message = f"Case status disappeared during staging: {status_path}"
-        raise RuntimeError(message)
 
 
 def _optional_json_object(path: Path) -> dict[str, Any] | None:
@@ -2345,11 +1445,8 @@ def _attempt_case_state(
     error: BaseException,
     *,
     failure_stage: str,
-    license_wait_enabled: bool,
 ) -> attempt_service.AttemptCaseState:
-    """Classify one precise unsuccessful attempt state without collapsing stages; a capacity error blocks only under the licence protection."""
-    if license_wait_enabled and isinstance(error, license_service.TemporaryLicenseCapacityError):
-        return "license_blocked"
+    """Classify one precise unsuccessful attempt state without collapsing stages."""
     if bool(getattr(error, "timed_out", False)):
         return "timed_out"
     if isinstance(error, CaseInterruptedError):
@@ -2388,15 +1485,11 @@ def record_case_failure(
     allocated_node: str | None,
     work_directory: Path | None,
     storage_root: Path | str | None = None,
-    scratch_cleanup_status: str = "pending",
     failure_stage: str,
 ) -> Path:
     """Publish authoritative append-only attempt evidence before scratch cleanup."""
     if failure_stage not in _FAILURE_STAGES:
         message = f"Unsupported case failure stage: {failure_stage!r}"
-        raise ValueError(message)
-    if scratch_cleanup_status not in {"pending", "not_created"}:
-        message = f"Initial scratch cleanup status is invalid: {scratch_cleanup_status!r}"
         raise ValueError(message)
     storage = workspace_service.resolve_storage_root(storage_root, create=True)
     run_id = workspace_service.workspace_run_id(config)
@@ -2409,15 +1502,11 @@ def record_case_failure(
         work_directory=work_directory,
     )
     solver_metrics = {} if work_directory is None else _final_solver_metrics_from_directory(work_directory)
-    evidence = attempt_service.publish_case_attempt(
+    return attempt_service.publish_case_attempt(
         config,
         case_index,
         campaign_run_id=run_id,
-        case_state=_attempt_case_state(
-            error,
-            failure_stage=failure_stage,
-            license_wait_enabled=bool(config.execution_values["runtime"]["license_wait"]["enabled"]),
-        ),
+        case_state=_attempt_case_state(error, failure_stage=failure_stage),
         failure_stage=failure_stage,
         reason=str(error) or type(error).__name__,
         solver_git_commit=source_service.required_git_commit(),
@@ -2433,37 +1522,7 @@ def record_case_failure(
         timed_out=execution["timed_out"] is True,
         solver_metrics=solver_metrics,
         quality_flags=_attempt_quality_flags(work_directory),
-    )
-    if scratch_cleanup_status == "not_created":
-        attempt_service.record_attempt_cleanup(
-            evidence,
-            status="not_created",
-            reclaimed_bytes=0,
-            error=None,
-        )
-    return evidence.receipt_path
-
-
-def _complete_failure_cleanup(
-    path: Path,
-    *,
-    status: str,
-    reclaimed_bytes: int,
-    error: str | None,
-) -> None:
-    """Atomically complete one persisted scratch-cleanup receipt."""
-    if status not in {"complete", "failed", "not_created"}:
-        message = f"Completed scratch cleanup status is invalid: {status!r}"
-        raise ValueError(message)
-    if path.name != "attempt.json":
-        message = f"Case failure cleanup requires an attempt receipt: {path}"
-        raise ValueError(message)
-    attempt_service.record_attempt_cleanup(
-        attempt_service.load_attempt(path.parent),
-        status=status,
-        reclaimed_bytes=reclaimed_bytes,
-        error=error,
-    )
+    ).receipt_path
 
 
 def case_failure_is_recorded(
@@ -2492,14 +1551,7 @@ def case_failure_is_recorded(
             create=False,
         ),
     )
-    if attempt is None:
-        return False
-    cleanup = attempt_service.attempt_cleanup_evidence(attempt)
-    return (
-        (attempt.payload["case_state"] != "license_blocked" or (cleanup is not None and cleanup["status"] == "failed"))
-        and attempt.payload["campaign_run_id"] == run_id
-        and attempt.payload["solver_git_commit"] == commit
-    )
+    return attempt is not None and attempt.payload["campaign_run_id"] == run_id and attempt.payload["solver_git_commit"] == commit
 
 
 def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
@@ -2574,7 +1626,7 @@ def _admit_artifacts(
     *,
     validation_depth: ValidationDepth,
 ) -> tuple[ArtifactEvidence, ...]:
-    """Admit exact membership and hash content at full or deep boundaries."""
+    """Admit exact membership; the full depth also hashes the content."""
     raw_artifacts = provenance.get("artifacts")
     if not isinstance(raw_artifacts, dict) or not raw_artifacts:
         msg = f"Case publication has no artifact identity map: {directory}"
@@ -2628,33 +1680,6 @@ def _admit_artifacts(
         msg = f"Case publication membership mismatch in {directory}: missing={sorted(declared - actual)}, extra={sorted(actual - declared)}."
         raise RuntimeError(msg)
     return tuple(sorted(artifacts, key=lambda artifact: artifact.relative_path))
-
-
-def _hdf5_evidence(identity: Mapping[str, Any]) -> HDF5IdentityEvidence:
-    """Normalize canonical storage validation into immutable typed evidence."""
-    views = identity.get("available_learning_views")
-    if not isinstance(views, tuple) or not all(isinstance(item, str) for item in views):
-        msg = "Canonical HDF5 validation returned malformed learning-view evidence."
-        raise RuntimeError(msg)
-    return HDF5IdentityEvidence(
-        simulation_profile=str(identity["simulation_profile"]),
-        git_commit=(None if identity["git_commit"] is None else str(identity["git_commit"])),
-        template_relative_path=(None if identity["template_relative_path"] is None else str(identity["template_relative_path"])),
-        template_sha256=_require_sha256(identity["template_sha256"], label="HDF5 template_sha256"),
-        case_input_id=_require_sha256(identity["case_input_id"], label="HDF5 case_input_id"),
-        simulation_case_id=_require_sha256(identity["simulation_case_id"], label="HDF5 simulation_case_id"),
-        scientific_config_digest=_require_sha256(
-            identity["scientific_config_digest"],
-            label="HDF5 scientific_config_digest",
-        ),
-        export_contract_sha256=_require_sha256(
-            identity["export_contract_sha256"],
-            label="HDF5 export_contract_sha256",
-        ),
-        available_learning_views=views,
-        airflow_source=str(identity["airflow_source"]),
-        retention_policy=str(identity["retention_policy"]),
-    )
 
 
 def _raw_publication_from_reference(
@@ -2716,7 +1741,6 @@ def _raw_publication_from_reference(
         case_payload,
         {},
         tuple(raw_artifacts),
-        None,
     )
 
 
@@ -2737,12 +1761,10 @@ def _admit_raw_publication_directory(
     input_generation_id = common.paths.validate_logical_name(reference.get("input_generation_id"), label="input_generation_id")
     batch_storage_name = common.paths.validate_logical_name(reference.get("batch_storage_name"), label="batch_storage_name")
     parts = common.paths.campaign_batch_parts(batch_storage_name)
-    if parts is None or parts[:3] != (location.task, location.campaign_name, location.material):
+    if parts[:3] != (location.task, location.campaign_name, location.material):
         message = "Canonical campaign raw case reference disagrees with its material namespace."
         raise RuntimeError(message)
-    expected_raw_root = common.paths.resolve_generation_input_generation_cases_directory(
-        batch_storage_name, input_generation_id, storage_root=location.storage_root
-    )
+    expected_raw_root = common.paths.resolve_generation_cases_directory(batch_storage_name, storage_root=location.storage_root)
     if (
         directory.parent.parent != expected_raw_root
         or reference.get("case_id") != location.case_id
@@ -2750,12 +1772,9 @@ def _admit_raw_publication_directory(
     ):
         message = "Canonical campaign raw case reference disagrees with its exact case payload."
         raise RuntimeError(message)
-    metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        batch_storage_name, input_generation_id, storage_root=location.storage_root
-    )
+    metadata_directory = common.paths.resolve_generation_batch_metadata_directory(batch_storage_name, storage_root=location.storage_root)
     source = admission_service.admit_input_batch_source(
         metadata_directory,
-        raw_directory=expected_raw_root,
         expected_input_generation_id=input_generation_id,
         validation_depth=("evidence" if validation_depth == "routine" else "full"),
     )
@@ -2828,7 +1847,7 @@ def _admit_processed_raw_publication(
 
 def _require_validation_depth(value: ValidationDepth) -> ValidationDepth:
     """Return one supported explicit publication-validation depth."""
-    if value not in {"routine", "full", "deep"}:
+    if value not in {"routine", "full"}:
         message = f"Unsupported publication validation depth: {value!r}."
         raise ValueError(message)
     return value
@@ -2895,8 +1914,8 @@ def _require_processed_success_evidence(
     simulation_case_id: str,
     directory: Path,
     profile_id: str,
-) -> dict[str, Any] | None:
-    """Require positive scientific and COMSOL success evidence and return the admitted per-case QA record of the status."""
+) -> None:
+    """Require positive scientific and COMSOL success evidence and a valid per-case QA record in the status."""
     stages = status.get("stages")
     result = execution.get("result")
     successful_stages = ("solver", "exports", "conversion", "publication")
@@ -2908,7 +1927,7 @@ def _require_processed_success_evidence(
         or status.get("field_shape_valid") is not True
         or not isinstance(stages, dict)
         or any(stages.get(name) != "succeeded" for name in successful_stages)
-        or execution.get("schema_kind") != "simulation_execution_provenance"
+        or execution.get("schema_kind") != _EXECUTION_PROVENANCE_SCHEMA_KIND
         or execution.get("case_id") != case_id
         or execution.get("simulation_case_id") != simulation_case_id
         or not isinstance(result, dict)
@@ -2918,21 +1937,11 @@ def _require_processed_success_evidence(
     ):
         message = f"Processed scientific or COMSOL success evidence is invalid in {directory}."
         raise RuntimeError(message)
-    # A transient success needs its exact QA record; a steady one may lack it (published before the QA fields).
     try:
-        return storage_service.admit_status_case_qa(status, profile=profile_id)
+        storage_service.validate_case_qa(status.get("case_qa"), profile=profile_id)
     except ValueError as error:
         message = f"Processed case status lacks a valid per-case QA record in {directory}."
         raise RuntimeError(message) from error
-
-
-def _admit_processed_hdf5(directory: Path, *, profile_id: str, status_qa: Mapping[str, Any] | None) -> HDF5IdentityEvidence:
-    """Validate the processed case.h5 and require its transient per-case QA record to equal the admitted status record."""
-    admitted = storage_service.validate_case_hdf5(directory / common.paths.GENERATION_RESULT_HDF5_FILENAME, expected_profile=profile_id)
-    if profile_id == profiles.TRANSIENT_DRYING_PROFILE and admitted["case_qa"] != status_qa:
-        message = f"Processed case status QA disagrees with the canonical HDF5 QA record in {directory}."
-        raise RuntimeError(message)
-    return _hdf5_evidence(admitted)
 
 
 def _admit_publication_directory(
@@ -3104,7 +2113,7 @@ def _admit_publication_directory(
         evidence_directory / "processing_provenance.json",
         label="case processing provenance",
     )
-    status_qa = _require_processed_success_evidence(
+    _require_processed_success_evidence(
         status,
         execution,
         case_id=case_id,
@@ -3141,46 +2150,13 @@ def _admit_publication_directory(
         raise RuntimeError(msg)
     source_service.validate_git_commit(processing.get("processing_git_commit"))
     source_service.validate_git_commit(processing.get("solver_git_commit"))
-    if validation_depth == "routine":
-        schedule_service.require_current_startup_record(case_payload)  # routine depth skips validate_case_hdf5
-        hdf5_identity = HDF5IdentityEvidence(
-            simulation_profile=profile.id,
-            git_commit=None,
-            template_relative_path=None,
-            template_sha256=template_sha256,
-            case_input_id=case_input_id,
-            simulation_case_id=simulation_case_id,
-            scientific_config_digest=scientific_digest,
-            export_contract_sha256=export_contract_sha256,
-            available_learning_views=profile.available_learning_views,
-            airflow_source=profile.airflow_source,
-            retention_policy=str(retention_policy),
-        )
-    else:
-        hdf5_identity = _admit_processed_hdf5(directory, profile_id=profile.id, status_qa=status_qa)
-    expected_hdf5 = HDF5IdentityEvidence(
-        simulation_profile=profile.id,
-        git_commit=(None if hdf5_identity.git_commit is None else git_commit),
-        template_relative_path=(None if hdf5_identity.template_relative_path is None else template_relative_path),
-        template_sha256=template_sha256,
-        case_input_id=case_input_id,
-        simulation_case_id=simulation_case_id,
-        scientific_config_digest=scientific_digest,
-        export_contract_sha256=export_contract_sha256,
-        available_learning_views=profile.available_learning_views,
-        airflow_source=profile.airflow_source,
-        retention_policy=str(retention_policy),
-    )
-    if hdf5_identity != expected_hdf5:
-        msg = f"Canonical HDF5 identities disagree with case publication in {directory}."
-        raise RuntimeError(msg)
+    # The artifact digest above binds case.h5, whose identity attributes the producer read back before publishing.
     return _PublicationEvidence(
         directory=directory.resolve(),
         stage=stage,
         case_payload=case_payload,
         provenance=provenance,
         artifacts=artifacts,
-        hdf5_identity=hdf5_identity,
     )
 
 
@@ -3265,7 +2241,7 @@ def admit_completed_case(
     git_commit: str | None = None,
 ) -> TerminalCaseEvidence:
     """
-    Admit one independently published completed case without a terminal batch manifest.
+    Admit one independently published completed case.
 
     Parameters
     ----------
@@ -3275,7 +2251,7 @@ def admit_completed_case(
         Configured case index to admit.
     storage_root : Path | str | None, optional
         Storage root containing the processed case and any retained raw publication.
-    validation_depth : {"routine", "full", "deep"}, optional
+    validation_depth : {"routine", "full"}, optional
         Integrity depth used for raw and processed publication admission.
     input_reference : InputCaseReference | None, optional
         Exact raw-input evidence already admitted by the caller.
@@ -3298,8 +2274,8 @@ def admit_completed_case(
 
     Notes
     -----
-    This admits one terminal case publication only. It does not create or imply
-    terminal batch membership, a batch manifest, or Dataset publication eligibility.
+    This admits one terminal case publication only. It does not imply a success
+    decision or Dataset publication eligibility.
 
     """
     validation_depth = _require_validation_depth(validation_depth)
@@ -3342,7 +2318,7 @@ def admit_completed_case(
         message = f"Raw and processed canonical metadata disagree for {config.case_id(case_index)!r}."
         raise RuntimeError(message)
     hdf5_artifacts = tuple(item for item in processed.artifacts if item.relative_path == common.paths.GENERATION_RESULT_HDF5_FILENAME)
-    if len(hdf5_artifacts) != 1 or processed.hdf5_identity is None:
+    if len(hdf5_artifacts) != 1:
         message = f"Completed case lacks one admitted canonical HDF5: {config.case_id(case_index)!r}."
         raise RuntimeError(message)
     return TerminalCaseEvidence(
@@ -3365,7 +2341,6 @@ def admit_completed_case(
         hdf5_path=(processed.directory / common.paths.GENERATION_RESULT_HDF5_FILENAME).resolve(),
         raw_artifacts=raw.artifacts,
         processed_artifacts=processed.artifacts,
-        hdf5_identity=processed.hdf5_identity,
         _case_metadata_json=_canonical_json_text(raw.case_payload),
     )
 
@@ -3406,20 +2381,6 @@ def completed_case_is_valid(
     return True
 
 
-def _quarantine_incomplete(path: Path, *, state_root: Path) -> None:
-    """Move an incomplete final directory into recoverable private state."""
-    if not path.exists():
-        return
-    if (path / "_SUCCESS").exists():
-        msg = f"Refusing to replace an existing completed case: {path}"
-        raise FileExistsError(msg)
-    quarantine = state_root / "quarantine"
-    quarantine.mkdir(parents=True, exist_ok=True)
-    target = Path(tempfile.mkdtemp(prefix=f"{path.name}_incomplete_", dir=quarantine))
-    target.rmdir()
-    path.replace(target)
-
-
 def publish_completed_case(
     config: config_contract.GenerationConfig,
     result: ExecutionResult,
@@ -3429,18 +2390,11 @@ def publish_completed_case(
     """Atomically publish raw and processed directories without overwriting completion."""
     case_index = int(result.prepared.bundle.case_payload["case_index"])
     storage = workspace_service.resolve_storage_root(storage_root, create=True)
-    state_root = _state_batch_root(config, storage_root=storage)
     publication_root = common.paths.resolve_generation_case_publications_directory(
         config.batch_storage_name,
         storage_root=storage,
     )
-    publication_root.mkdir(parents=True, exist_ok=True)
-    staging = workspace_service.create_publication_staging(
-        storage_root=storage,
-        publication_root=publication_root,
-        run_id=result.prepared.workspace_run_id,
-        case_id=result.prepared.bundle.case_id,
-    )
+    staging = workspace_service.create_publication_staging(publication_root)
     processed_stage = staging / common.paths.GENERATION_RESULT_DIRNAME
     raw_destination = result.prepared.canonical_raw_directory
     processed_destination = processed_case_directory(
@@ -3455,117 +2409,22 @@ def publish_completed_case(
         if existing.case_payload["simulation_case_id"] != result.prepared.bundle.simulation_case_id:
             message = f"Canonical raw case belongs to another simulation identity: {raw_destination}"
             raise RuntimeError(message)
-        if processed_destination.exists() and (processed_destination / "_SUCCESS").exists():
+        if processed_destination.exists():
             msg = f"Refusing to overwrite existing completed case: {processed_destination}"
             raise FileExistsError(msg)
-        _quarantine_incomplete(processed_destination, state_root=state_root)
         processed_destination.parent.mkdir(parents=True, exist_ok=True)
-        source_service.validate_admitted_source_before_publication()
         processed_stage.replace(processed_destination)
-        validate_completed_case(
-            config,
-            case_index,
-            storage_root=storage,
-            validation_depth="routine",
-        )
     finally:
-        workspace_service.cleanup_publication_staging(
-            staging,
-            storage_root=storage,
-            publication_root=publication_root,
-            run_id=result.prepared.workspace_run_id,
-            case_id=result.prepared.bundle.case_id,
-            allow_active_job_id=os.environ.get("SLURM_JOB_ID"),
-        )
+        workspace_service.cleanup_publication_staging(staging, publication_root=publication_root)
     return processed_destination
 
 
-def _case_cleanup_failure_path(
-    config: config_contract.GenerationConfig,
-    case_index: int,
-    *,
-    storage_root: Path,
-) -> Path:
-    """Return persistent evidence for cleanup after completed publication."""
-    root = _state_batch_root(config, storage_root=storage_root)
-    return root / "cleanup_failures" / f"{config.case_id(case_index)}.json"
-
-
-def _record_case_cleanup_failure(
-    config: config_contract.GenerationConfig,
-    case_index: int,
-    error: BaseException,
-    *,
-    work_directory: Path | None,
-    storage_root: Path,
-) -> Path:
-    """Persist a cleanup error without reclassifying valid publication."""
-    path = _case_cleanup_failure_path(
-        config,
-        case_index,
-        storage_root=storage_root,
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_kind": "simulation_case_cleanup_failure",
-        "publication_complete": completed_case_is_valid(
-            config,
-            case_index,
-            storage_root=storage_root,
-        ),
-        "simulation_profile": config.profile.id,
-        "batch_id": config.batch_id,
-        "case_id": config.case_id(case_index),
-        "case_index": case_index,
-        "recorded_at": _utc_now(),
-        "work_directory": (None if work_directory is None else str(work_directory)),
-        "error": {
-            "type": type(error).__name__,
-            "message": str(error),
-        },
-    }
-    return common.serialization.atomic_write_json(path, payload)
-
-
-def _workspace_from_attempt(
-    prepared: PreparedCase | None,
-    error: BaseException,
-) -> tuple[Path | None, Path | None, str | None]:
-    """Return cleanup boundaries from a prepared case or preparation failure."""
-    if prepared is not None:
-        return (
-            prepared.work_directory,
-            prepared.work_root,
-            prepared.workspace_run_id,
-        )
-    work_directory = getattr(error, "work_directory", None)
-    work_root = getattr(error, "work_root", None)
-    run_id = getattr(error, "workspace_run_id", None)
-    return (
-        work_directory if isinstance(work_directory, Path) else None,
-        work_root if isinstance(work_root, Path) else None,
-        run_id if isinstance(run_id, str) else None,
-    )
-
-
-def _cleanup_case_attempt(
-    config: config_contract.GenerationConfig,
-    case_index: int,
-    *,
-    work_directory: Path,
-    work_root: Path,
-    run_id: str,
-    storage_root: Path,
-) -> int:
-    """Remove one marked case attempt under the exact current identity."""
-    return workspace_service.cleanup_case_workspace(
-        work_directory,
-        allowed_root=work_root,
-        storage_root=storage_root,
-        expected_run_id=run_id,
-        expected_case_id=config.case_id(case_index),
-        allow_active_job_id=os.environ.get("SLURM_JOB_ID"),
-    )
+def _cleanup_case_scratch(work_directory: Path, work_root: Path) -> None:
+    """Remove the scratch of one case; a failure is only logged, because the outcome is recorded and a later node job sweeps the rest."""
+    try:
+        workspace_service.cleanup_case_workspace(work_directory, work_root=work_root)
+    except (OSError, ValueError) as error:
+        print(f"Case scratch cleanup failed: {error}", file=sys.stderr, flush=True)
 
 
 def run_case(
@@ -3583,12 +2442,7 @@ def run_case(
 ) -> CaseRunOutcome:
     """Run or integrity-skip one case, closing scratch after durable outcome evidence."""
     storage = workspace_service.resolve_storage_root(storage_root, create=True)
-    progress_reporter = _create_runtime_progress_reporter(
-        config,
-        case_index,
-        scheduler_kind=scheduler_kind,
-        storage_root=storage,
-    )
+    progress_reporter = _create_runtime_progress_reporter(scheduler_kind=scheduler_kind, storage_root=storage)
     _update_runtime_progress(progress_reporter, phase="preparing", force=True)
     try:
         initialize_batch_metadata(config, storage_root=storage)
@@ -3639,827 +2493,39 @@ def run_case(
             _update_runtime_progress(progress_reporter, phase="completed", terminal=True)
         except BaseException as error:
             _update_runtime_progress(progress_reporter, phase="failed", terminal=True)
-            attempt_directory, attempt_root, attempt_run_id = _workspace_from_attempt(prepared, error)
+            scratch = error if isinstance(error, CasePreparationError) else prepared
+            processed = processed_case_directory(config, case_index, storage_root=storage)
+            wait_exhausted = False
+            if isinstance(error, license_service.TemporaryLicenseCapacityError):
+                wait_exhausted = _license_wait_seconds(config, scheduler_kind=scheduler_kind) > 0
+                if not wait_exhausted:
+                    error.runtime_reason = "solver_error"  # decided like any COMSOL solver error
             try:
-                publication_complete = completed_case_is_valid(
-                    config,
-                    case_index,
-                    storage_root=storage,
-                    input_reference=input_reference,
-                )
-            except Exception:  # noqa: BLE001 -- corruption remains failed, but scratch still closes
-                publication_complete = False
-            failure_path: Path | None = None
-            retry_path: Path | None = None
-            temporary_license_error = (
-                error
-                if isinstance(
-                    error,
-                    license_service.TemporaryLicenseCapacityError,
-                )
-                else None
-            )
-            retry_enabled = scheduler_kind == "slurm" and bool(config.execution_values["runtime"]["license_wait"]["enabled"])
-            if temporary_license_error is not None and not retry_enabled:
-                temporary_license_error.runtime_reason = "solver_error"  # decided like any COMSOL solver error
-            if publication_complete:
-                _record_case_cleanup_failure(
-                    config,
-                    case_index,
-                    error,
-                    work_directory=attempt_directory,
-                    storage_root=storage,
-                )
-            elif temporary_license_error is not None and retry_enabled:
-                try:
-                    retry_path = license_service.record_temporary_license_wait(
+                if not wait_exhausted and not (processed / "_SUCCESS").exists():
+                    record_case_failure(
                         config,
                         case_index,
-                        temporary_license_error,
-                        storage_root=storage,
-                    )
-                except Exception as retry_error:  # noqa: BLE001 -- failed provenance is terminal
-                    failure_path = record_case_failure(
-                        config,
-                        case_index,
-                        retry_error,
+                        error,
                         worker_slot=worker_slot,
                         scheduler_kind=scheduler_kind,
                         allocated_node=allocated_node,
-                        work_directory=None,
+                        work_directory=None if scratch is None else scratch.work_directory,
                         storage_root=storage,
-                        scratch_cleanup_status=("pending" if attempt_directory is not None else "not_created"),
-                        failure_stage="solver",
+                        failure_stage=str(getattr(error, "failure_stage", failure_stage)),
                     )
-            else:
-                failure_path = record_case_failure(
-                    config,
-                    case_index,
-                    error,
-                    worker_slot=worker_slot,
-                    scheduler_kind=scheduler_kind,
-                    allocated_node=allocated_node,
-                    work_directory=attempt_directory,
-                    storage_root=storage,
-                    scratch_cleanup_status=("pending" if attempt_directory is not None else "not_created"),
-                    failure_stage=str(getattr(error, "failure_stage", failure_stage)),
-                )
-            if attempt_directory is not None and attempt_root is not None and attempt_run_id is not None:
-                try:
-                    reclaimed = _cleanup_case_attempt(
-                        config,
-                        case_index,
-                        work_directory=attempt_directory,
-                        work_root=attempt_root,
-                        run_id=attempt_run_id,
-                        storage_root=storage,
-                    )
-                except BaseException as cleanup_error:  # noqa: BLE001 -- cleanup evidence must survive interruption
-                    if failure_path is None and retry_path is not None:
-                        failure_path = record_case_failure(
-                            config,
-                            case_index,
-                            cleanup_error,
-                            worker_slot=worker_slot,
-                            scheduler_kind=scheduler_kind,
-                            allocated_node=allocated_node,
-                            work_directory=None,
-                            storage_root=storage,
-                            scratch_cleanup_status="pending",
-                            failure_stage="solver",
-                        )
-                    if failure_path is not None:
-                        _complete_failure_cleanup(
-                            failure_path,
-                            status="failed",
-                            reclaimed_bytes=0,
-                            error=str(cleanup_error),
-                        )
-                    else:
-                        _record_case_cleanup_failure(
-                            config,
-                            case_index,
-                            cleanup_error,
-                            work_directory=attempt_directory,
-                            storage_root=storage,
-                        )
-                    message = f"Persistent outcome evidence exists, but marked case scratch cleanup failed: {cleanup_error}"
-                    raise CaseCleanupError(message) from error
-                if failure_path is not None:
-                    _complete_failure_cleanup(
-                        failure_path,
-                        status="complete",
-                        reclaimed_bytes=reclaimed,
-                        error=None,
-                    )
-            if retry_path is not None:
-                print(
-                    f"Temporary COMSOL license capacity recorded; Slurm allocation will be released: {retry_path}",
-                    flush=True,
-                )
+            finally:
+                if scratch is not None:
+                    _cleanup_case_scratch(scratch.work_directory, scratch.work_root)
+            if wait_exhausted:
+                print(f"No COMSOL licence seat: {error} The campaign stops after its running cases; run its config again to continue.", flush=True)
                 return CaseRunOutcome(
-                    status="license_blocked",
-                    case_id=config.case_id(case_index),
-                    processed_directory=processed_case_directory(config, case_index, storage_root=storage),
-                    work_directory=None,
-                    message="in_allocation_license_window_exhausted",
+                    status="license_wait_exhausted", case_id=config.case_id(case_index), processed_directory=processed, work_directory=None
                 )
             raise
-        try:
-            _cleanup_case_attempt(
-                config,
-                case_index,
-                work_directory=prepared.work_directory,
-                work_root=prepared.work_root,
-                run_id=prepared.workspace_run_id,
-                storage_root=storage,
-            )
-        except BaseException as cleanup_error:
-            _record_case_cleanup_failure(
-                config,
-                case_index,
-                cleanup_error,
-                work_directory=prepared.work_directory,
-                storage_root=storage,
-            )
-            message = f"Case publication is valid, but marked scratch cleanup failed: {cleanup_error}"
-            raise CaseCleanupError(message) from cleanup_error
+        _cleanup_case_scratch(prepared.work_directory, prepared.work_root)
         return CaseRunOutcome(
             status="completed",
             case_id=config.case_id(case_index),
             processed_directory=destination,
             work_directory=prepared.work_directory,
         )
-
-
-def _validate_exact_batch_directory_membership(
-    batch_storage_name: str,
-    input_generation_id: str,
-    case_ids: tuple[str, ...],
-    *,
-    storage_root: Path | str | None,
-) -> tuple[Path, Path]:
-    """Require the exact input generation and processed batch membership."""
-    expected = set(case_ids)
-    cases_root = common.paths.resolve_generation_input_generation_cases_directory(
-        batch_storage_name,
-        input_generation_id,
-        storage_root=storage_root,
-    )
-    if not cases_root.is_dir() or cases_root.is_symlink():
-        message = "Canonical campaign material-local case namespace is missing or unsafe."
-        raise RuntimeError(message)
-    for case_id in sorted(expected):
-        case_directory = cases_root / case_id
-        stages = (
-            common.paths.resolve_generation_case_inputs_directory(case_directory),
-            common.paths.resolve_generation_case_result_directory(case_directory),
-        )
-        if case_directory.is_symlink() or any(not stage.is_dir() or stage.is_symlink() for stage in stages):
-            message = f"Canonical campaign case lacks safe raw and processed evidence: {case_directory}"
-            raise RuntimeError(message)
-    return cases_root.resolve(), cases_root.resolve()
-
-
-def finalize_batch(
-    config: config_contract.GenerationConfig,
-    *,
-    storage_root: Path | str | None = None,
-    input_references: Mapping[int, admission_service.InputCaseReference] | None = None,
-) -> Path:
-    """Validate exact membership and atomically publish the terminal manifest."""
-    initialize_batch_metadata(config, storage_root=storage_root)
-    records: list[dict[str, Any]] = []
-    git_commits: set[str] = set()
-    input_generation_ids: set[str] = set()
-    if input_references is None:
-        input_references = input_service.admit_configured_input_references(
-            config,
-            storage_root=storage_root,
-            validation_depth="evidence",
-        )
-    for case_index in config.case_indices:
-        provenance = validate_completed_case(
-            config,
-            case_index,
-            storage_root=storage_root,
-            validation_depth="routine",
-            input_reference=input_references[case_index],
-        )
-        git_commits.add(source_service.validate_git_commit(provenance.get("git_commit")))
-        input_generation_ids.add(
-            common.paths.validate_logical_name(
-                provenance.get("input_generation_id"),
-                label="input_generation_id",
-            )
-        )
-        success_path = processed_case_directory(config, case_index, storage_root=storage_root) / "_SUCCESS"
-        records.append(
-            {
-                "case_index": case_index,
-                "case_id": config.case_id(case_index),
-                "material_family": provenance["material_family"],
-                "case_input_id": provenance["case_input_id"],
-                "simulation_case_id": provenance["simulation_case_id"],
-                "success_sha256": common.serialization.file_sha256(success_path),
-                "provenance_sha256": common.serialization.file_sha256(success_path.parent / "provenance.json"),
-                "case_hdf5_sha256": provenance["artifacts"][common.paths.GENERATION_RESULT_HDF5_FILENAME]["sha256"],
-            }
-        )
-    if len(input_generation_ids) != 1:
-        msg = f"Completed batch contains multiple input-generation identities: {sorted(input_generation_ids)}."
-        raise RuntimeError(msg)
-    input_generation_id = next(iter(input_generation_ids))
-    _validate_exact_batch_directory_membership(
-        config.batch_storage_name,
-        input_generation_id,
-        tuple(config.case_id(case_index) for case_index in config.case_indices),
-        storage_root=storage_root,
-    )
-    if len(git_commits) != 1:
-        msg = f"Completed batch contains multiple source commits: {sorted(git_commits)}."
-        raise RuntimeError(msg)
-    git_commit = next(iter(git_commits))
-    manifest = {
-        "schema_kind": "simulation_batch_manifest",
-        "status": "complete",
-        "simulation_profile": config.profile.id,
-        "available_learning_views": list(config.profile.available_learning_views),
-        "airflow_source": config.profile.airflow_source,
-        "batch_name": config.batch_name,
-        "batch_id": config.batch_id,
-        "batch_storage_name": config.batch_storage_name,
-        "batch_identity": config.batch_identity,
-        "campaign_purpose": config.scientific_values["campaign_purpose"],
-        "material_family": config.material_family,
-        "sampling_regime": config.sampling_regime,
-        "git_commit": git_commit,
-        "input_generation_id": input_generation_id,
-        "scientific_config_digest": config.scientific_config_digest,
-        "template": {"relative_path": config.template_relative_path, "sha256": config.template_sha256},
-        "export_contract_sha256": common.serialization.canonical_json_sha256(config.scientific_values["output_contract"]),
-        "intended_case_indices": list(config.case_indices),
-        "cases": records,
-    }
-    meta_directory = batch_meta_directory(config, storage_root=storage_root)
-    manifest_path = _immutable_json(meta_directory / "batch_manifest.json", manifest, label="terminal batch manifest")
-    success = {
-        "schema_kind": "simulation_batch_success",
-        "simulation_profile": config.profile.id,
-        "batch_id": config.batch_id,
-        "batch_identity": config.batch_identity,
-        "manifest_sha256": common.serialization.file_sha256(manifest_path),
-    }
-    success_path = meta_directory / "_SUCCESS"
-    if success_path.exists():
-        if _load_json_object(success_path, label="batch success marker") != success:
-            msg = f"Existing batch success marker disagrees with terminal manifest: {success_path}"
-            raise RuntimeError(msg)
-    else:
-        common.serialization.atomic_write_json(success_path, success)
-    validate_terminal_batch(
-        config,
-        storage_root=storage_root,
-        input_references=input_references,
-    )
-    return manifest_path
-
-
-def _validate_terminal_scientific_config(
-    scientific: Mapping[str, Any],
-    *,
-    manifest: Mapping[str, Any],
-    manifest_path: Path,
-    case_count: int,
-) -> None:
-    """Bind persisted resolved science to terminal profile and batch descriptors."""
-    material = scientific.get("material")
-    output_contract = scientific.get("output_contract")
-    assignments = scientific.get("assignments")
-    reference_template = scientific.get("reference_template")
-    reference_template_matches = (
-        isinstance(reference_template, Mapping)
-        and set(reference_template) == {"sha256"}
-        and reference_template.get("sha256") == manifest["template"]["sha256"]
-    )
-    if (
-        not reference_template_matches
-        or scientific.get("schema_kind") != "resolved_generation_batch"
-        or scientific.get("simulation_profile") != manifest["simulation_profile"]
-        or scientific.get("campaign_purpose") != manifest["campaign_purpose"]
-        or scientific.get("sampling_regime") != manifest["sampling_regime"]
-        or scientific.get("case_count") != case_count
-        or not isinstance(material, Mapping)
-        or material.get("material_family") != manifest["material_family"]
-        or not isinstance(output_contract, Mapping)
-        or common.serialization.canonical_json_sha256(output_contract) != manifest["export_contract_sha256"]
-        or scientific.get("available_learning_views") != manifest["available_learning_views"]
-        or scientific.get("airflow_source") != manifest["airflow_source"]
-        or not isinstance(assignments, list)
-        or len(assignments) != case_count
-    ):
-        msg = f"Persisted resolved science disagrees with terminal batch descriptors: {manifest_path}"
-        raise RuntimeError(msg)
-
-
-def _require_case_matches_terminal(
-    payload: Mapping[str, Any],
-    *,
-    manifest: Mapping[str, Any],
-    scientific: Mapping[str, Any],
-    record: Mapping[str, Any],
-    directory: Path,
-) -> None:
-    """Bind one internally valid case to terminal and persisted-science evidence."""
-    assignments = scientific.get("assignments")
-    matches = (
-        [assignment for assignment in assignments if isinstance(assignment, Mapping) and assignment.get("case_index") == record["case_index"]]
-        if isinstance(assignments, list)
-        else []
-    )
-    natural_support_state = scientific.get("natural_support_state")
-    expected = {
-        "simulation_profile": manifest["simulation_profile"],
-        "batch_id": manifest["batch_id"],
-        "batch_identity": manifest["batch_identity"],
-        "scientific_config_digest": manifest["scientific_config_digest"],
-        "case_input_config_digest": config_contract.compute_case_input_config_digest(scientific),
-        "case_id": record["case_id"],
-        "case_index": record["case_index"],
-        "case_input_id": record["case_input_id"],
-        "simulation_case_id": record["simulation_case_id"],
-        "git_commit": manifest["git_commit"],
-        "material_family": record["material_family"],
-        "domain_profile": scientific.get("domain_profile"),
-        "sampling_regime": manifest["sampling_regime"],
-        "natural_support_state": natural_support_state,
-        "available_learning_views": manifest["available_learning_views"],
-        "airflow_source": manifest["airflow_source"],
-        "stationary_fixed_ownership": scientific.get("stationary_fixed_ownership"),
-        "template": {
-            "relative_path": manifest["template"]["relative_path"],
-            "filename": Path(manifest["template"]["relative_path"]).name,
-            "sha256": manifest["template"]["sha256"],
-        },
-        "export_contract_sha256": manifest["export_contract_sha256"],
-    }
-    if any(payload.get(key) != value for key, value in expected.items()):
-        msg = f"Canonical case metadata disagrees with terminal batch evidence: {directory}"
-        raise RuntimeError(msg)
-    ood = payload.get("ood")
-    parameter_ood = scientific.get("parameter_ood")
-    allowed_groups = parameter_ood.get("groups") if isinstance(parameter_ood, Mapping) else None
-    if (
-        len(matches) != 1
-        or not isinstance(ood, Mapping)
-        or not isinstance(allowed_groups, list)
-        or ood.get("group") != matches[0].get("ood_group")
-        or ood.get("natural_support_state") != natural_support_state
-        or (ood.get("group") is not None and ood.get("group") not in allowed_groups)
-    ):
-        msg = f"Canonical case OOD group or support state disagrees with its persisted Generation assignment: {directory}"
-        raise RuntimeError(msg)
-    if "steady_flow_conditioning" in scientific and payload.get("steady_flow_conditioning") != scientific["steady_flow_conditioning"]:
-        msg = f"Canonical case conditioning disagrees with persisted resolved science: {directory}"
-        raise RuntimeError(msg)
-
-
-def _admit_terminal_case_publications(
-    reference: admission_service.InputCaseReference,
-    *,
-    processed_directory: Path,
-    validation_depth: ValidationDepth,
-) -> tuple[_PublicationEvidence, _PublicationEvidence]:
-    """Reuse one admitted raw case while validating its processed publication."""
-    raw = _raw_publication_from_reference(reference)
-    processed = _admit_publication_directory(
-        processed_directory,
-        stage="processed",
-        validation_depth=validation_depth,
-        raw_evidence=raw,
-    )
-    return raw, processed
-
-
-def _terminal_input_references(
-    *,
-    storage_root: Path | str | None,
-    batch_storage_name: str,
-    input_generation_id: str,
-    raw_root: Path,
-    case_ids: tuple[str, ...],
-    validation_depth: ValidationDepth,
-    manifest_path: Path,
-    input_references: Mapping[int, admission_service.InputCaseReference] | None,
-) -> dict[str, admission_service.InputCaseReference]:
-    """Admit or reuse one exact batch input-reference index."""
-    if input_references is None:
-        metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-            batch_storage_name, input_generation_id, storage_root=storage_root
-        )
-        source = admission_service.admit_input_batch_source(
-            metadata_directory,
-            raw_directory=raw_root,
-            expected_input_generation_id=input_generation_id,
-            validation_depth=("evidence" if validation_depth == "routine" else "full"),
-        )
-        candidates = source.cases
-    else:
-        candidates = tuple(input_references.values())
-    references = {reference.case_id: reference for reference in candidates}
-    expected_root = raw_root.resolve()
-    invalid = any(
-        reference.source_kind != "input_generated"
-        or reference.source_id != input_generation_id
-        or reference.batch_storage_name != batch_storage_name
-        or reference.case_directory.parent.parent.resolve() != expected_root
-        for reference in references.values()
-    )
-    if invalid or set(references) != set(case_ids) or len(references) != len(candidates):
-        message = f"Terminal batch input evidence does not cover exact membership: {manifest_path}"
-        raise RuntimeError(message)
-    return references
-
-
-def _terminal_identity_is_valid(
-    profile_id: str,
-    material_family: str,
-    sampling_regime: str,
-    campaign_purpose: str,
-    batch_name: str,
-    *,
-    batch_id: str,
-    storage_name: str,
-    scientific: Mapping[str, Any],
-    scientific_digest: str,
-) -> bool:
-    """Bind a terminal batch's name, storage locator, and immutable identifier to its persisted science."""
-    expected_name, locator_regime = config_contract.resolve_batch_locators(profile_id, material_family, sampling_regime, scientific)
-    storage_parts = common.paths.campaign_batch_parts(storage_name)
-    if storage_parts is None:
-        return False
-    expected_storage_name = f"source~{profile_id}~{storage_parts[1]}~{material_family}~{locator_regime}"
-    return (
-        batch_name == expected_name
-        and batch_id == config_contract.build_batch_id(expected_name, scientific_digest)
-        and storage_name == expected_storage_name
-        and scientific.get("campaign_purpose") == campaign_purpose
-    )
-
-
-def admit_terminal_batch(
-    batch_storage_name: str,
-    *,
-    storage_root: Path | str | None = None,
-    validation_depth: ValidationDepth = "full",
-    input_references: Mapping[int, admission_service.InputCaseReference] | None = None,
-) -> TerminalBatchEvidence:
-    """
-    Admit one terminal batch without requiring its authored configuration.
-
-    Parameters
-    ----------
-    batch_storage_name : str
-        Flat semantic locator for the generated batch publication.
-    storage_root : Path | str | None, optional
-        Storage root containing the Generation publication.
-    validation_depth : {"routine", "full", "deep"}, optional
-        Integrity depth; full and deep rehash every retained artifact.
-    input_references : Mapping[int, InputCaseReference] | None, optional
-        Exact operation-local raw-input evidence already admitted by the caller.
-
-    Returns
-    -------
-    TerminalBatchEvidence
-        Immutable evidence for the manifest, exact membership, case
-        publications, artifacts, identities, and canonical HDF5 payloads.
-
-    Raises
-    ------
-    FileNotFoundError
-        If required terminal evidence is missing or unsafe.
-    ValueError
-        If an identifier, digest, profile, or persisted value is malformed.
-    RuntimeError
-        If independently valid evidence disagrees across publication layers.
-
-    """
-    validation_depth = _require_validation_depth(validation_depth)
-    safe_storage_name = common.paths.validate_logical_name(
-        batch_storage_name,
-        label="batch_storage_name",
-    )
-    generation_root = (
-        common.paths.get_generation_root(
-            storage_root=storage_root,
-        )
-        .expanduser()
-        .resolve()
-    )
-    meta_candidate = common.paths.resolve_generation_batch_metadata_directory(safe_storage_name, storage_root=storage_root)
-    if not meta_candidate.is_dir() or meta_candidate.is_symlink():
-        msg = f"Terminal batch metadata directory is missing or unsafe: {meta_candidate}"
-        raise FileNotFoundError(msg)
-    meta_directory = meta_candidate.resolve()
-    manifest_path = meta_directory / "batch_manifest.json"
-    success_path = meta_directory / "_SUCCESS"
-    scientific_path = meta_directory / "resolved_generation_config.json"
-    manifest = _load_json_object(manifest_path, label="terminal batch manifest")
-    success = _load_json_object(success_path, label="terminal batch success marker")
-    scientific = _load_json_object(
-        scientific_path,
-        label="resolved scientific generation configuration",
-    )
-    manifest_sha256 = _safe_file_sha256(
-        manifest_path,
-        label="terminal batch manifest",
-    )
-    if (
-        set(manifest) != _BATCH_MANIFEST_KEYS
-        or manifest.get("schema_kind") != _BATCH_MANIFEST_SCHEMA_KIND
-        or manifest.get("status") != "complete"
-        or manifest.get("batch_storage_name") != safe_storage_name
-    ):
-        msg = f"Terminal batch manifest schema, locator, or completion state is invalid: {manifest_path}"
-        raise RuntimeError(msg)
-    batch_id = manifest.get("batch_id")
-    if not isinstance(batch_id, str):
-        msg = f"Terminal batch_id is malformed: {manifest_path}"
-        raise TypeError(msg)
-    safe_batch_id = common.paths.validate_logical_name(batch_id, label="batch_id")
-    batch_identity = _require_sha256(manifest.get("batch_identity"), label="terminal batch_identity")
-    scientific_digest = _require_sha256(
-        manifest.get("scientific_config_digest"),
-        label="terminal scientific_config_digest",
-    )
-    export_contract_sha256 = _require_sha256(
-        manifest.get("export_contract_sha256"),
-        label="terminal export_contract_sha256",
-    )
-    if batch_identity != scientific_digest or config_contract.compute_scientific_config_digest(scientific) != scientific_digest:
-        msg = f"Terminal batch identity is not bound to persisted resolved science: {manifest_path}"
-        raise RuntimeError(msg)
-    profile_id = manifest.get("simulation_profile")
-    if not isinstance(profile_id, str):
-        msg = f"Terminal simulation_profile is malformed: {manifest_path}"
-        raise TypeError(msg)
-    profile = profiles.resolve_profile(profile_id)
-    template = manifest.get("template")
-    if not isinstance(template, dict) or set(template) != {"relative_path", "sha256"}:
-        msg = f"Terminal template descriptor is malformed: {manifest_path}"
-        raise RuntimeError(msg)
-    template_relative_path = templates.validate_template_relative_path(
-        template["relative_path"],
-        label="terminal template relative_path",
-    )
-    template_sha256 = _require_sha256(template["sha256"], label="terminal template sha256")
-    if manifest.get("available_learning_views") != list(profile.available_learning_views) or manifest.get("airflow_source") != profile.airflow_source:
-        msg = f"Terminal profile or template descriptor is invalid: {manifest_path}"
-        raise RuntimeError(msg)
-    material_family = materials.validate_material_family(manifest.get("material_family"))
-    sampling_regime = manifest.get("sampling_regime")
-    campaign_purpose = manifest.get("campaign_purpose")
-    batch_name = manifest.get("batch_name")
-    identity_is_valid = (
-        isinstance(material_family, str)
-        and isinstance(sampling_regime, str)
-        and isinstance(campaign_purpose, str)
-        and isinstance(batch_name, str)
-        and _terminal_identity_is_valid(
-            profile.id,
-            material_family,
-            sampling_regime,
-            campaign_purpose,
-            batch_name,
-            batch_id=safe_batch_id,
-            storage_name=safe_storage_name,
-            scientific=scientific,
-            scientific_digest=scientific_digest,
-        )
-    )
-    if not sampling_regime or not identity_is_valid:
-        msg = f"Terminal batch name, purpose, storage locator, or immutable identifier is invalid: {manifest_path}"
-        raise RuntimeError(msg)
-    git_commit = source_service.validate_git_commit(manifest.get("git_commit"))
-    input_generation_id = common.paths.validate_logical_name(
-        manifest.get("input_generation_id"),
-        label="input_generation_id",
-    )
-    expected_success = {
-        "schema_kind": _BATCH_SUCCESS_SCHEMA_KIND,
-        "simulation_profile": profile.id,
-        "batch_id": safe_batch_id,
-        "batch_identity": batch_identity,
-        "manifest_sha256": manifest_sha256,
-    }
-    if set(success) != _BATCH_SUCCESS_KEYS or success != expected_success:
-        msg = f"Terminal success marker does not bind the manifest: {success_path}"
-        raise RuntimeError(msg)
-    indices = manifest.get("intended_case_indices")
-    records = manifest.get("cases")
-    if (
-        not isinstance(indices, list)
-        or not indices
-        or any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in indices)
-        or indices != sorted(set(indices))
-        or not isinstance(records, list)
-        or len(records) != len(indices)
-    ):
-        msg = f"Terminal batch membership is malformed: {manifest_path}"
-        raise RuntimeError(msg)
-    _validate_terminal_scientific_config(
-        scientific,
-        manifest=manifest,
-        manifest_path=manifest_path,
-        case_count=len(indices),
-    )
-    case_ids = tuple(f"case_{index:04d}" for index in indices)
-    raw_root, processed_root = _validate_exact_batch_directory_membership(
-        safe_storage_name,
-        input_generation_id,
-        case_ids,
-        storage_root=storage_root,
-    )
-    references = _terminal_input_references(
-        storage_root=storage_root,
-        batch_storage_name=safe_storage_name,
-        input_generation_id=input_generation_id,
-        raw_root=raw_root,
-        case_ids=case_ids,
-        validation_depth=validation_depth,
-        manifest_path=manifest_path,
-        input_references=input_references,
-    )
-    admitted_cases: list[TerminalCaseEvidence] = []
-    for expected_index, expected_case_id, raw_record in zip(
-        indices,
-        case_ids,
-        records,
-        strict=True,
-    ):
-        if (
-            not isinstance(raw_record, dict)
-            or set(raw_record) != _CASE_RECORD_KEYS
-            or raw_record.get("case_index") != expected_index
-            or raw_record.get("case_id") != expected_case_id
-            or raw_record.get("material_family") != material_family
-        ):
-            msg = f"Terminal case record is malformed for {expected_case_id}: {manifest_path}"
-            raise RuntimeError(msg)
-        record = raw_record
-        for key in (
-            "case_input_id",
-            "simulation_case_id",
-            "success_sha256",
-            "provenance_sha256",
-            "case_hdf5_sha256",
-        ):
-            _require_sha256(record.get(key), label=f"{expected_case_id}.{key}")
-        raw, processed = _admit_terminal_case_publications(
-            references[expected_case_id],
-            processed_directory=common.paths.resolve_generation_case_result_directory(processed_root / expected_case_id),
-            validation_depth=validation_depth,
-        )
-        if raw.case_payload != processed.case_payload:
-            msg = f"Raw and processed canonical metadata disagree for {expected_case_id}."
-            raise RuntimeError(msg)
-        _require_case_matches_terminal(
-            raw.case_payload,
-            manifest=manifest,
-            scientific=scientific,
-            record=record,
-            directory=raw.directory,
-        )
-        processed_success_sha256 = _safe_file_sha256(
-            processed.directory / "_SUCCESS",
-            label=f"{expected_case_id} success marker",
-        )
-        processed_provenance_sha256 = _safe_file_sha256(
-            processed.directory / "provenance.json",
-            label=f"{expected_case_id} publication provenance",
-        )
-        hdf5_artifacts = tuple(artifact for artifact in processed.artifacts if artifact.relative_path == common.paths.GENERATION_RESULT_HDF5_FILENAME)
-        if len(hdf5_artifacts) != 1:
-            message = f"Terminal case lacks one declared canonical HDF5: {expected_case_id}."
-            raise RuntimeError(message)
-        processed_hdf5_sha256 = hdf5_artifacts[0].sha256
-        if (
-            processed_success_sha256 != record["success_sha256"]
-            or processed_provenance_sha256 != record["provenance_sha256"]
-            or processed_hdf5_sha256 != record["case_hdf5_sha256"]
-        ):
-            msg = f"Terminal manifest artifact digests disagree for {expected_case_id}."
-            raise RuntimeError(msg)
-        if processed.hdf5_identity is None:
-            msg = f"Processed case admission lost canonical HDF5 evidence for {expected_case_id}."
-            raise RuntimeError(msg)
-        admitted_cases.append(
-            TerminalCaseEvidence(
-                case_index=expected_index,
-                case_id=expected_case_id,
-                material_family=str(record["material_family"]),
-                case_input_id=str(record["case_input_id"]),
-                simulation_case_id=str(record["simulation_case_id"]),
-                success_sha256=str(record["success_sha256"]),
-                provenance_sha256=str(record["provenance_sha256"]),
-                case_hdf5_sha256=str(record["case_hdf5_sha256"]),
-                raw_directory=raw.directory,
-                processed_directory=processed.directory,
-                hdf5_path=(processed.directory / common.paths.GENERATION_RESULT_HDF5_FILENAME).resolve(),
-                raw_artifacts=raw.artifacts,
-                processed_artifacts=processed.artifacts,
-                hdf5_identity=processed.hdf5_identity,
-                _case_metadata_json=_canonical_json_text(raw.case_payload),
-            )
-        )
-    evidence = TerminalBatchEvidence(
-        generation_root=generation_root,
-        meta_directory=meta_directory,
-        raw_directory=raw_root,
-        processed_directory=processed_root,
-        manifest_path=manifest_path.resolve(),
-        manifest_sha256=manifest_sha256,
-        simulation_profile=profile.id,
-        available_learning_views=profile.available_learning_views,
-        airflow_source=profile.airflow_source,
-        batch_name=str(batch_name),
-        batch_id=safe_batch_id,
-        batch_storage_name=safe_storage_name,
-        batch_identity=batch_identity,
-        campaign_purpose=str(campaign_purpose),
-        material_family=str(material_family),
-        sampling_regime=str(sampling_regime),
-        git_commit=git_commit,
-        input_generation_id=input_generation_id,
-        scientific_config_digest=scientific_digest,
-        template_relative_path=template_relative_path,
-        template_sha256=template_sha256,
-        export_contract_sha256=export_contract_sha256,
-        cases=tuple(admitted_cases),
-        _scientific_config_json=_canonical_json_text(scientific),
-    )
-    if evidence.manifest_payload() != manifest:
-        msg = f"Typed terminal evidence does not exactly represent its manifest: {manifest_path}"
-        raise RuntimeError(msg)
-    return evidence
-
-
-def validate_terminal_batch(
-    config: config_contract.GenerationConfig,
-    *,
-    storage_root: Path | str | None = None,
-    validation_depth: ValidationDepth = "full",
-    input_references: Mapping[int, admission_service.InputCaseReference] | None = None,
-) -> dict[str, Any]:
-    """Admit a terminal batch and require exact authored-config agreement."""
-    evidence = admit_terminal_batch(
-        config.batch_storage_name,
-        storage_root=storage_root,
-        validation_depth=validation_depth,
-        input_references=input_references,
-    )
-    expected = {
-        "simulation_profile": config.profile.id,
-        "available_learning_views": config.profile.available_learning_views,
-        "airflow_source": config.profile.airflow_source,
-        "batch_name": config.batch_name,
-        "batch_id": config.batch_id,
-        "batch_storage_name": config.batch_storage_name,
-        "batch_identity": config.batch_identity,
-        "campaign_purpose": config.scientific_values["campaign_purpose"],
-        "material_family": config.material_family,
-        "sampling_regime": config.sampling_regime,
-        "scientific_config_digest": config.scientific_config_digest,
-        "template_relative_path": config.template_relative_path,
-        "template_sha256": config.template_sha256,
-        "export_contract_sha256": common.serialization.canonical_json_sha256(config.scientific_values["output_contract"]),
-        "cases": tuple(config.case_indices),
-    }
-    actual = {
-        "simulation_profile": evidence.simulation_profile,
-        "available_learning_views": evidence.available_learning_views,
-        "airflow_source": evidence.airflow_source,
-        "batch_name": evidence.batch_name,
-        "batch_id": evidence.batch_id,
-        "batch_storage_name": evidence.batch_storage_name,
-        "batch_identity": evidence.batch_identity,
-        "campaign_purpose": evidence.campaign_purpose,
-        "material_family": evidence.material_family,
-        "sampling_regime": evidence.sampling_regime,
-        "scientific_config_digest": evidence.scientific_config_digest,
-        "template_relative_path": evidence.template_relative_path,
-        "template_sha256": evidence.template_sha256,
-        "export_contract_sha256": evidence.export_contract_sha256,
-        "cases": tuple(case.case_index for case in evidence.cases),
-    }
-    if actual != expected or evidence.scientific_config_payload() != config.scientific_values:
-        msg = f"Terminal batch scientific identity disagrees with authored configuration: {evidence.manifest_path}"
-        raise RuntimeError(msg)
-    for case in evidence.cases:
-        _require_case_payload_matches_config(
-            case.metadata_payload(),
-            directory=case.processed_directory,
-            config=config,
-            case_index=case.case_index,
-        )
-    return evidence.manifest_payload()

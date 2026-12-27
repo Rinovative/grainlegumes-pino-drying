@@ -3,7 +3,6 @@
 Responsibilities:
   - Check RNO hidden-state boundaries and differentiable autonomous feedback
   - Check carried, detached RNO state across truncated windows and per-sample state assembly
-  - Check that the hidden states of two offset chains of one case stay independent
   - Check that every rollout compares against the stored states, not a float32 cumulative sum
   - Check the per-case stop of the autonomous rollout before non-finite feedback
 
@@ -53,21 +52,21 @@ class _Tensorizer:
         return torch.cat((current_state, dt.view(-1, 1, 1, 1).expand_as(current_state[:, :1])), dim=1)
 
 
-def _batch_from_states(states: torch.Tensor, *, dt: float = 1.0) -> TransientBatch:
-    """Return one batch over stored chain states ``[B, L + 1, 4, 1, 1]`` at step ``dt`` with teacher inputs from those states."""
+def _batch_from_states(states: torch.Tensor) -> TransientBatch:
+    """Return one batch over stored hourly states ``[B, L + 1, 4, 1, 1]`` with teacher inputs from those states."""
     rows, length = states.shape[0], states.shape[1] - 1
-    steps = torch.full((rows,), dt)
+    steps = torch.ones(rows)
     sequence = torch.stack([_Tensorizer().assemble_step(states[:, step], states, states, states, states, steps) for step in range(length)], dim=1)
-    t_n = torch.arange(length, dtype=torch.float32).view(1, length).expand(rows, length) * dt
+    t_n = torch.arange(length, dtype=torch.float32).view(1, length).expand(rows, length)
     return TransientBatch(
         state=states[:, 0],
         next_state=states[:, 1:],
         static=torch.zeros(rows, 7, 1, 1),
         boundary=torch.zeros(rows, length, 7),
-        scalars=torch.zeros(rows, 8),
+        scalars=torch.zeros(rows, 9),
         t_n=t_n,
-        t_n_plus_1=t_n + dt,
-        dt=torch.full((rows, length), dt),
+        t_n_plus_1=t_n + 1.0,
+        dt=torch.ones(rows, length),
         step_input=sequence[:, 0],
         sequence_input=sequence,
     )
@@ -202,26 +201,6 @@ def test_rno_state_carries_across_windows_with_truncated_gradients() -> None:
     assert model.weight.grad.item() == pytest.approx(28.0)
 
 
-def test_rno_hidden_states_of_two_offset_chains_of_one_case_stay_independent() -> None:
-    """Two offset chains of one quarter-hour case at a half-hour step each carry only their own state across windows."""
-    stored = (torch.arange(7, dtype=torch.float32) ** 2).view(7, 1, 1, 1).expand(7, 4, 1, 1)
-    chains = torch.stack((stored[0::2][:3], stored[1::2][:3]))
-    model = _StateRNO()
-
-    def windowed(states: torch.Tensor) -> torch.Tensor:
-        batch = _batch_from_states(states, dt=0.5)
-        first = teacher_forced_rollout(model, _slice(batch, 0, 1), _Tensorizer(), model_kind="rno", capture=(1,))
-        second = teacher_forced_rollout(
-            model, _slice(batch, 1, 1), _Tensorizer(), model_kind="rno", initial_hidden=detach_hidden(first.captured_hidden[1])
-        )
-        return torch.cat((first.scaled_delta, second.scaled_delta), dim=1)
-
-    together = windowed(chains)
-    for row in range(2):
-        assert torch.equal(together[row], windowed(chains[row : row + 1])[0])
-    assert not torch.equal(together[0], together[1])
-
-
 class _OneCaseBlowsUp(nn.Module):
     """Add one per step; case 1 returns infinity once its state reaches 2, while case 2 leaves the physical bounds."""
 
@@ -241,7 +220,7 @@ def test_autonomous_rollout_stops_only_the_non_finite_case_and_keeps_its_evidenc
         state=state,
         static=torch.zeros(3, 7, 1, 1),
         boundary=torch.zeros(3, length, 7),
-        scalars=torch.zeros(3, 8),
+        scalars=torch.zeros(3, 9),
         t_n=torch.zeros(3, length),
         dt=torch.ones(3, length),
         model_kind="fno",

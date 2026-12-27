@@ -668,11 +668,6 @@ def _authoritative_field_metadata() -> dict[str, channel_semantics.ChannelPresen
 _FIELD_METADATA = _authoritative_field_metadata()
 
 
-def field_group(frame: tables.EDATable, field: str) -> channel_semantics.ChannelCategory:
-    """Return one authoritative four-group presentation category."""
-    return _field_presentation_metadata(frame, field).category
-
-
 def _field_presentation_metadata(
     frame: tables.EDATable,
     field: str,

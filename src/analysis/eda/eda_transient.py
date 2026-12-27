@@ -34,33 +34,18 @@ import numpy as np
 import pandas as pd
 
 from src import domain, generation
-from src.analysis.presentation import analysis_presentation_tables as presentation_tables
 from src.analysis.ui import analysis_ui_time as time_ui
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
 
+from . import eda_capabilities as capabilities
 from . import eda_tables as tables
 
 _TRANSIENT_TASK_ID: Final = transient_contract.TRANSIENT_PROFILE_ID
-_REQUIRED_COLUMNS: Final = (
-    "state_trajectories",
-    "static_fields",
-    "scalar_conditioning",
-    "time",
-    "meta",
-)
 _TARGET_GAP_SIGN: Final = "positive_still_too_wet_negative_below_target"
 # The canonical moisture context a case's completion evidence carries beside the Dataset completion record.
 _COMPLETION_CONTEXT: Final = frozenset({"final_bulk_moisture_wb", "target_moisture_wb"})
 _MINIMUM_SCHEDULE_NODE_COUNT: Final = 2
-_SPATIAL_STATE_NDIM: Final = 3
 _FRACTION_ROUNDOFF_TOLERANCE: Final = 4.0 * math.ulp(1.0)
-_ACCOUNTING_FIELDS: Final = (
-    "total_discovered_case_count",
-    "failed_case_count",
-    "incomplete_case_count",
-    "exclusion_reasons",
-    "case_accounting_scope",
-)
 
 
 def _finite_real_value(value: Any) -> float | None:
@@ -140,17 +125,6 @@ class CompletionTargetAnalysis:
     omissions: pd.DataFrame
 
 
-def _state_contract() -> tuple[tuple[str, ...], dict[str, str]]:
-    """Return canonical state order and units from the Dataset contract."""
-    fields = transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state
-    return tuple(field.name for field in fields), {field.name: field.unit for field in fields}
-
-
-def _task_contract_digest() -> str:
-    """Return the currently registered transient TaskSpec digest."""
-    return domain.tasks.registry.get_task(_TRANSIENT_TASK_ID).contract_digest
-
-
 def _semantic_mapping(value: object, *, label: str) -> Mapping[str, Any]:
     """Narrow one validated nested semantic value to a read-only mapping."""
     if not isinstance(value, Mapping):
@@ -159,95 +133,19 @@ def _semantic_mapping(value: object, *, label: str) -> Mapping[str, Any]:
     return value
 
 
-def _require_case_accounting(metadata: tables.EDAMetadata) -> None:
-    """Require the table's source to report its case accounting; a missing count is never read as zero."""
-    missing = [key for key in _ACCOUNTING_FIELDS if getattr(metadata, key) is None]
-    if missing:
-        msg = f"Transient EDA frame from {metadata.dataset_backend or 'an unnamed source'!r} lacks case accounting {missing}."
-        raise ValueError(msg)
-
-
 def validate_transient_frame(frame: tables.EDATable) -> None:
-    """Require one task-bound nested transient EDA table whose every case stores a regular clock at its declared interval."""
-    if not isinstance(frame, presentation_tables.AnalysisTable):
-        msg = "Transient EDA input must be an EDA table: a pandas DataFrame with its EDAMetadata."
-        raise TypeError(msg)
-    if frame.metadata.task_id != _TRANSIENT_TASK_ID:
-        msg = "Transient EDA requires a transient_drying frame."
-        raise ValueError(msg)
-    if frame.metadata.task_contract_digest != _task_contract_digest():
-        msg = "Transient EDA frame TaskSpec identity is stale or inconsistent."
-        raise ValueError(msg)
-    missing = [column for column in _REQUIRED_COLUMNS if column not in frame.rows.columns]
-    if missing:
-        msg = f"Transient EDA frame lacks required semantic columns: {missing}."
-        raise ValueError(msg)
-    state_names, _units = _state_contract()
+    """Require every case to store aligned states on a regular clock from zero at its declared interval; frame construction calls it once."""
     for case_id, row in frame.rows.iterrows():
-        states = _semantic_mapping(
-            row["state_trajectories"],
-            label=f"case {case_id!r} state trajectories",
-        )
-        _semantic_mapping(row["static_fields"], label=f"case {case_id!r} static fields")
-        _semantic_mapping(
-            row["scalar_conditioning"],
-            label=f"case {case_id!r} scalar conditioning",
-        )
-        time = _semantic_mapping(row["time"], label=f"case {case_id!r} time evidence")
-        if tuple(states) != state_names:
-            msg = f"Transient case {case_id!r} state order is not canonical."
-            raise ValueError(msg)
-        # A regular clock from zero at the declared interval; one state is admitted, as a case that stops within its first
-        # stored interval holds no pair, but its states show.
+        # One state is admitted: a case that stops within its first stored interval holds no pair, but its states show.
         try:
-            stored_clock(row)
+            state_count = stored_clock(row).times().size
         except ValueError as error:
             msg = f"Transient case {case_id!r} has an invalid physical-time axis: {error}"
             raise ValueError(msg) from error
-        regular = np.asarray(time["regular_state_hours"], dtype=np.float64)
-        valid_mask = np.asarray(time.get("valid_state_mask"))
-        trajectory_length = time.get("trajectory_length")
-        if valid_mask.dtype != np.dtype(bool) or valid_mask.shape != regular.shape or trajectory_length != int(np.count_nonzero(valid_mask)):
-            msg = f"Transient case {case_id!r} has invalid trajectory-length or mask evidence."
-            raise ValueError(msg)
-        shapes = [np.asarray(states[name]).shape for name in state_names]
-        if any(len(shape) != _SPATIAL_STATE_NDIM or shape[0] != regular.size for shape in shapes) or len(set(shapes)) != 1:
+        shapes = {np.shape(states) for states in row["state_trajectories"].values()}
+        if len(shapes) != 1 or next(iter(shapes))[0] != state_count:
             msg = f"Transient case {case_id!r} state trajectories are not aligned."
             raise ValueError(msg)
-
-
-def resolve_dynamic_channels(
-    frame: tables.EDATable,
-    channels: Sequence[str] | None = None,
-) -> tuple[str, ...]:
-    """Return a canonical ordered channel selection, defaulting to all states."""
-    validate_transient_frame(frame)
-    canonical, _units = _state_contract()
-    if channels is None:
-        return canonical
-    if isinstance(channels, str):
-        msg = "Dynamic channel selection must be a sequence, not one string."
-        raise TypeError(msg)
-    requested = tuple(channels)
-    if not requested or len(requested) != len(set(requested)):
-        msg = "Dynamic channel selection must be non-empty and unique."
-        raise ValueError(msg)
-    unknown = set(requested).difference(canonical)
-    if unknown:
-        msg = f"Unknown transient state channels: {sorted(unknown)}."
-        raise ValueError(msg)
-    requested_set = set(requested)
-    return tuple(name for name in canonical if name in requested_set)
-
-
-def _case_row(frame: tables.EDATable, case_id: str) -> pd.Series:
-    """Return one exact case row by its public frame identity."""
-    validate_transient_frame(frame)
-    matches = np.flatnonzero(frame.rows.index.astype(str).to_numpy() == str(case_id))
-    if matches.size != 1:
-        msg = f"Transient EDA frame has no unique case {case_id!r}."
-        raise KeyError(msg)
-    return frame.rows.iloc[int(matches[0])]
 
 
 def available_physical_times(
@@ -257,7 +155,7 @@ def available_physical_times(
     include_exact_stop: bool = True,
 ) -> tuple[float, ...]:
     """Return exact selectable state times without nearest-time synthesis."""
-    row = _case_row(frame, case_id)
+    row = capabilities.case_row(frame, case_id)
     values = [float(value) for value in np.asarray(row["time"]["regular_state_hours"])]
     exact_stop = row.get("exact_stop")
     if include_exact_stop and isinstance(exact_stop, Mapping) and isinstance(exact_stop.get("state"), Mapping):
@@ -270,7 +168,7 @@ def final_physical_time_hours(
     case_id: str,
 ) -> float:
     """Return one case's exact authoritative final simulated physical time."""
-    row = _case_row(frame, case_id)
+    row = capabilities.case_row(frame, case_id)
     completion = _semantic_mapping(
         row.get("completion"),
         label=f"case {case_id!r} completion evidence",
@@ -305,7 +203,7 @@ def supported_schedule_series(
     quantity: str,
 ) -> SupportedScheduleSeries:
     """Return one complete schedule clipped to exact simulated case support."""
-    row = _case_row(frame, case_id)
+    row = capabilities.case_row(frame, case_id)
     schedule = _semantic_mapping(
         row.get("schedule"),
         label=f"case {case_id!r} complete schedule",
@@ -478,10 +376,8 @@ def target_attainment_diagnostic(
     group_by: str = "material_family",
 ) -> TargetAttainmentDiagnostic:
     """Report canonical target attainment, censoring, duration, and signed gap."""
-    validate_transient_frame(frame)
-    _require_case_accounting(frame.metadata)
     records: list[dict[str, Any]] = []
-    metadata = frame.metadata  # its case accounting is complete: `_require_case_accounting` refused a missing count
+    metadata = frame.metadata
     exclusions: dict[str, int] = dict(cast("Mapping[str, int]", metadata.exclusion_reasons))
     for case_id, row in frame.rows.iterrows():
         completion = row.get("completion")
@@ -767,8 +663,6 @@ def frame_from_stored_cases(
             "schedule": None,
             "time": {
                 "regular_state_hours": stored.state_time.copy(),
-                "valid_state_mask": np.ones(stored.state_time.shape, dtype=bool),
-                "trajectory_length": int(stored.state_time.size),
                 "stored_interval_hours": stored.stored_interval_h,
                 "configured_horizon_hours": configured_horizon_hours,
                 "classification_tolerance_hours": domain.time_axis.TIME_TOLERANCE_H,

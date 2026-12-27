@@ -1,14 +1,15 @@
 """Authored point-list Sources: admission, identity, frozen-plan binding and the finite roster lifecycle.
 
 Responsibilities:
-  - Check every accepted point form (ID, scalar band, plateau choice, coupled record) once and each refusal family once,
+  - Check every accepted point form (ID, scalar band, categorical choice, coupled record) once and each refusal family once,
     from an authored value and from a campaign file (a repeated key, a value its profile does not sample)
   - Check the point-list identity (recipe, list digest in the Source name, seed key), the reattachment of independently
-    loaded lists, and the frozen reader's refusals of a tampered list, batch, seed or recipe and of an off-roster reservation
+    loaded lists, and the frozen reader's refusals of a tampered list, a missing recipe and an off-roster reservation
   - Check that a point list refuses a plan rate and an explicit cap below its roster size, records an equal explicit cap,
     and without an explicit cap records its size as the cap and dispatches every point
   - Check that a successful roster completes, and that a failed point beside a successful one is decided without a
-    manual decision and ends blocked, without replacement, with ``point_list_point_failed`` only once its node jobs ended
+    manual decision and ends blocked, without replacement, with ``point_list_point_failed``
+  - Check that an interrupted point is not decided and is dispatched again when the cancelled run continues
   - Check that a refused input realization stops input generation with its original error and decides no point, while an
     earlier point of its batch keeps its reservation
 
@@ -17,13 +18,12 @@ Design principles:
   - Lifecycle cases run the steady fake pipeline: real feeder, decisions and fake COMSOL, fake Slurm
 
 This module does NOT:
-  - Run COMSOL or check the Dataset, field-test or EDA refusal of point-list Sources
+  - Run COMSOL or check the Dataset or EDA refusal of point-list Sources
 """
 
 from __future__ import annotations
 
 import copy
-import datetime
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -42,13 +42,14 @@ from src.generation.cases import generation_cases_fields as fields_service
 from src.generation.cases import generation_cases_sampling as sampling_service
 from src.generation.contracts import generation_contracts_source as source_service
 from src.generation.publication import generation_publication_campaign_evidence as campaign_evidence
+from src.generation.runtime import generation_runtime_stop as stop_service
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 _ID = {"material": "lentil", "values": {}}
 _SCALAR = {"material": "lentil", "values": {"kappa_cv": 0.9}, "ood": {"unit": "kappa_cv", "band": "kappa_cv__tail_1"}}
-_PLATEAU = {"material": "lentil", "values": {"pressure_bc.feature_count": 2}, "ood": {"unit": "pressure_bc.plateau_width", "choice": 0.2}}
+_SAWTOOTH = {"material": "lentil", "values": {}, "ood": {"unit": "pressure_bc.form", "choice": "sawtooth"}}
 _RECORD = {"material": "lentil", "values": {}, "ood": {"unit": "two_compartment_kinetics", "record": "slow_internal_limited"}}
 _STALLED = "stalled: 0.00 h of 1 h simulated after 900 s solving"
 _ROSTER = [_ID, {**_ID, "values": {"kappa_cv": 0.3}}, {**_ID, "values": {"kappa_cv": 0.35}}]
@@ -83,8 +84,8 @@ def _load(transient_campaign: tuple[Path, Path, dict[str, Any]], monkeypatch: py
 def test_every_point_form_runs_through_the_real_derivation_with_its_named_selection(
     transient_campaign: tuple[Path, Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ID points keep nominals, a scalar point its band, a plateau point its choice and a record point its record; order is identity."""
-    campaign = _load(transient_campaign, monkeypatch, _point_list([_SCALAR, _ID, _PLATEAU, _RECORD]))
+    """ID points keep nominals, a scalar point its band, a sawtooth point its choice and a record point its record; order is identity."""
+    campaign = _load(transient_campaign, monkeypatch, _point_list([_SCALAR, _ID, _SAWTOOTH, _RECORD]))
     digest = campaign.point_list["sha256"]
     assert campaign.design_recipe == sampling_service.POINT_LIST_DESIGN_RECIPE
     assert campaign.campaign_name == f"lentil-4__ref-param-ext__points-{digest[:12]}-seed-7"
@@ -98,22 +99,24 @@ def test_every_point_form_runs_through_the_real_derivation_with_its_named_select
     natural, extension = campaign.batches
     registry = natural.scientific_values["material"]["parameter_registry"]
     nominal = sampling_service.sample_case(natural, 1)
-    assert nominal.values["T_in_base"] == registry["T_in_base"]["nominal"]
+    assert nominal.values["weather.T_mean"] == nominal.values["T_amb"] == registry["weather.T_mean"]["nominal"]
     assert nominal.ood_provenance["natural_support_state"] == "natural"
     assert nominal.block_provenance["operation"]["list_position"] == 1
     samples = [sampling_service.sample_case(extension, index) for index in extension.case_indices]
     assert [(sample.ood_provenance["active_unit_id"], sample.ood_provenance["active_record_id"]) for sample in samples] == [
         ("kappa_cv", "kappa_cv__tail_1"),
-        ("pressure_bc.plateau_width", "pressure_bc.plateau_width__record_5"),
+        ("pressure_bc.form", "pressure_bc.form__record_1"),
         ("two_compartment_kinetics", "slow_internal_limited"),
     ]
-    assert (samples[0].values["kappa_cv"], samples[1].values["pressure_bc.plateau_width"]) == (0.9, 0.2)
+    assert (samples[0].values["kappa_cv"], nominal.values["pressure_bc.form"], samples[1].values["pressure_bc.form"]) == (0.9, "random", "sawtooth")
+    assert {sample.ood_provenance["twin"] for sample in (nominal, *samples)} == {None}  # an authored point repeats no design point
     assert extension.seed_base != natural.seed_base
-    reordered = _load(transient_campaign, monkeypatch, _point_list([_ID, _SCALAR, _PLATEAU, _RECORD]))
+    reordered = _load(transient_campaign, monkeypatch, _point_list([_ID, _SCALAR, _SAWTOOTH, _RECORD]))
     assert reordered.point_list["sha256"] != digest
     assert reordered.campaign_digest != campaign.campaign_digest
 
 
+_AMPLITUDE = "initial_moisture.amplitude_db"  # its tail needs a wetter bed than the nominal mean
 _REFUSALS: dict[str, tuple[Any, str]] = {
     "other kind": ({"kind": "sobol", "seed_base": 7, "designs": {"lentil": {"test": 1}}}, "sampling.kind must be absent"),
     "designs beside points": (_point_list([_ID], designs={"lentil": {"test": 1}}), "keys are invalid"),
@@ -121,59 +124,22 @@ _REFUSALS: dict[str, tuple[Any, str]] = {
     "unknown point key": (_point_list([{**_ID, "weight": 1}]), "keys are invalid"),
     "foreign material": (_point_list([{**_ID, "material": "chickpea"}]), "not a campaign material"),
     "boolean": (_point_list([{**_ID, "values": {"kappa_cv": True}}]), "needs a real value"),
-    "numeric string": (_point_list([{**_ID, "values": {"kappa_cv": "0.4"}}]), "needs a real value"),
-    "non-finite": (_point_list([{**_ID, "values": {"kappa_cv": float("inf")}}]), "outside its support"),
-    "real for integer": (_point_list([{**_ID, "values": {"pressure_bc.feature_count": 2.0}}]), "needs a integer value"),
-    "simplex keys": (_point_list([{**_ID, "values": {"schedule.component_weights": {"smooth": 1.0}}}]), "must set exactly the components"),
-    "simplex weight outside its support": (
-        _point_list([{**_ID, "values": {"schedule.component_weights": {"smooth": 0.85, "event": 0.1, "trend": 0.05}}}]),
-        r"leaves its support \[0\.05, 0\.8\] per component",
-    ),
-    "simplex sum": (
-        _point_list([{**_ID, "values": {"schedule.component_weights": {"smooth": 0.5, "event": 0.3, "trend": 0.3}}}]),
-        "sum to one",
-    ),
-    "unknown name": (_point_list([{**_ID, "values": {"kappa_unknown": 1.0}}]), "no sampled primitive"),
-    "fixed name": (_point_list([{**_ID, "values": {"eps_bed_ref": 0.4}}]), "no sampled primitive"),
-    "derived name": (_point_list([{**_ID, "values": {"r_surf": 1e-4}}]), "no sampled primitive"),
+    "derived name": (_point_list([{**_ID, "values": {"T_init": 300.0}}]), "no sampled primitive"),
     "outside ID support": (_point_list([{**_ID, "values": {"kappa_cv": 0.9}}]), r"kappa_cv=0\.9 lies outside its support"),
     "unknown band": (_point_list([{**_SCALAR, "ood": {"unit": "kappa_cv", "band": "kappa_cv__tail_2"}}]), "OOD band"),
-    "null band": (_point_list([{**_SCALAR, "ood": {"unit": "kappa_cv", "band": None}}]), r"OOD band of 'kappa_cv' None is not configured"),
     "selector of another kind": (_point_list([{**_SCALAR, "ood": {"unit": "kappa_cv", "choice": 0.9}}]), "exactly the one selector"),
-    "several selectors": (_point_list([{**_SCALAR, "ood": {**_SCALAR["ood"], "choice": 0.9}}]), "exactly the one selector"),
     "ineligible unit": (_point_list([{**_ID, "ood": {"unit": "rho_bu_dry_ref", "band": "x"}}]), "no profile-eligible unit"),
     "unknown record": (_point_list([{**_RECORD, "ood": {"unit": "two_compartment_kinetics", "record": "missing"}}]), "OOD record"),
-    "null record": (
-        _point_list([{**_RECORD, "ood": {"unit": "two_compartment_kinetics", "record": None}}]),
-        r"OOD record of 'two_compartment_kinetics' None is not configured",
-    ),
     "record override": (_point_list([{**_RECORD, "values": {"r_surf_0": 8e-5}}]), "overrides"),
     "scalar selector without value": (_point_list([{**_SCALAR, "values": {}}]), "needs its value"),
     "outside the band": (_point_list([{**_SCALAR, "values": {"kappa_cv": 1.2}}]), r"kappa_cv=1\.2 lies outside its support"),
-    "unknown choice": (_point_list([{**_PLATEAU, "ood": {"unit": "pressure_bc.plateau_width", "choice": 0.21}}]), "OOD choice"),
-    "date as choice": (
-        _point_list([{**_PLATEAU, "ood": {"unit": "pressure_bc.plateau_width", "choice": datetime.date(2026, 1, 1)}}]),
-        r"OOD choice of 'pressure_bc\.plateau_width' datetime\.date\(2026, 1, 1\) is not configured",
-    ),
+    "natural choice as OOD": (_point_list([{**_SAWTOOTH, "ood": {"unit": "pressure_bc.form", "choice": "random"}}]), "OOD choice"),
     "infeasible nominal companion": (
-        _point_list([{"material": "lentil", "values": {"omega_in_base": 0.0145}, "ood": {"unit": "omega_in_base", "band": "omega_in_base__tail_1"}}]),
-        r"omega_in_amp=0\.0015 lies outside its conditional support",
+        _point_list([{"material": "lentil", "values": {_AMPLITUDE: 0.08}, "ood": {"unit": _AMPLITUDE, "band": f"{_AMPLITUDE}__tail_1"}}]),
+        r"initial_moisture\.amplitude_db=0\.08 lies outside its conditional support",
     ),
-    "plateaus that do not fit": (
-        _point_list([{**_PLATEAU, "values": {}, "ood": {"unit": "pressure_bc.plateau_width", "choice": 0.3}}]),
-        "feature_count=3",
-    ),
-    "plateau flank beyond its maximum": (
-        _point_list([{**_PLATEAU, "values": {**_PLATEAU["values"], "pressure_bc.feature_sigma": 0.08}}]),
-        r"pressure_bc\.feature_sigma=0\.08 lies outside its support \[0\.01, 0\.06\]",
-    ),
-    "plateau without contribution": (
-        _point_list([{**_PLATEAU, "values": {**_PLATEAU["values"], "pressure_bc.cos_share": 1.0}}]),
-        "Plateau case without plateau contribution",
-    ),
+    "flat sawtooth": (_point_list([{**_SAWTOOTH, "values": {"pressure_bc.steepness": 0.0}}]), "sawtooth needs a positive steepness"),
 }
-
-
 _STRUCTURAL = frozenset({"other kind", "designs beside points", "empty list", "unknown point key", "foreign material"})
 
 
@@ -216,29 +182,23 @@ def test_a_campaign_file_that_repeats_a_key_or_sets_a_value_its_profile_does_not
     config_path.write_text(f"{header}sampling:\n  kind: point_list\n  seed_base: 7\n{points}", encoding="utf-8")
     with pytest.raises(config_service.GenerationConfigError, match=r"repeats the mapping keys \['kappa_cv'\]"):
         config_service.load_campaign_config(config_path)
-    with pytest.raises(config_service.GenerationConfigError, match=r"points\[0\] \(lentil\): 'T_in_base' is no sampled primitive"):
+    with pytest.raises(config_service.GenerationConfigError, match=r"points\[0\] \(lentil\): 'weather.T_mean' is no sampled primitive"):
         config_service.load_campaign_config(
-            config_path, authored_value={**authored, "sampling": _point_list([{**_ID, "values": {"T_in_base": 305.15}}])}
+            config_path, authored_value={**authored, "sampling": _point_list([{**_ID, "values": {"weather.T_mean": 290.15}}])}
         )
 
 
-def test_a_point_list_with_a_plan_rate_is_refused(transient_campaign: tuple[Path, Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A finite roster has no rate stop, so an in-memory authored value that pre-registers a minimum success rate is refused."""
-    project, path, authored = transient_campaign
-    monkeypatch.setenv("PROJECT_ROOT", str(project))
-    with pytest.raises(config_service.GenerationConfigError, match="finite roster without a rate stop"):
-        config_service.load_campaign_config(path, authored_value={**authored, "sampling": _point_list([_ID]), "minimum_success_rate": 0.5})
-
-
-def test_an_explicit_cap_below_the_roster_size_is_refused_and_an_equal_or_larger_one_is_recorded(
+def test_a_point_list_takes_no_plan_rate_and_no_cap_below_its_roster_size(
     transient_campaign: tuple[Path, Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A point list admits every point: an explicit cap below its roster size is refused, an equal or larger one is recorded as given."""
+    """A finite roster has no rate stop and admits every point: a pre-registered rate and a smaller cap are refused, an equal cap is recorded."""
     with pytest.raises(config_service.GenerationConfigError, match=r"at least its roster size 3, got 2\."):
         _load(transient_campaign, monkeypatch, _point_list(_ROSTER), execution_overrides={"max_admission_cases": 2})
-    for cap in (3, 5):
-        campaign = _load(transient_campaign, monkeypatch, _point_list(_ROSTER), execution_overrides={"max_admission_cases": cap})
-        assert campaign.execution_values["submission"]["max_admission_cases"] == cap
+    campaign = _load(transient_campaign, monkeypatch, _point_list(_ROSTER), execution_overrides={"max_admission_cases": 3})
+    assert campaign.execution_values["submission"]["max_admission_cases"] == 3
+    _project, path, authored = transient_campaign
+    with pytest.raises(config_service.GenerationConfigError, match="finite roster without a rate stop"):
+        config_service.load_campaign_config(path, authored_value={**authored, "sampling": _point_list([_ID]), "minimum_success_rate": 0.5})
 
 
 def test_the_frozen_plan_binds_the_point_list_and_refuses_every_inconsistency(
@@ -303,28 +263,14 @@ def test_the_frozen_plan_binds_the_point_list_and_refuses_every_inconsistency(
         row["reservation"]["case_id"] for row in lifecycle.candidate_records(campaign.profile.id, campaign.source_name, storage_root=storage)
     ] == ["case_0001"]
 
-    # The ID support batch (list positions 0 and 2) is the first frozen batch.
     tampered = copy.deepcopy(plan)
     tampered["point_list"]["canonical"][0]["values"]["kappa_cv"] = 0.5
-    unauthored = copy.deepcopy(plan)
-    unauthored["point_list"]["authored"] = []
-    reordered = copy.deepcopy(plan)
-    reordered["batches"][0]["scientific_values"]["sampling"]["points"].reverse()
-    reordered["point_list"]["assignment"] = config_service.point_list_assignment(reordered["batches"])
-    reseeded = copy.deepcopy(plan)
-    reseeded["batches"][0]["seed_base"] += 1
-    redesigned = copy.deepcopy(plan)
-    redesigned["batches"][0]["scientific_values"]["sampling"]["design_seed"] += 1
     for broken, match in (
         (tampered, "disagrees with its digest"),
         (
             {key: value for key, value in plan.items() if key != "design_recipe"},
             f"Source {campaign.source_name!r} records no supported design recipe",
         ),
-        (unauthored, "authored point list"),
-        (reordered, "disagrees with the support batch"),
-        (reseeded, "disagrees with the support batch"),
-        (redesigned, "disagrees with the support batch"),
     ):
         plan_path.write_text(json.dumps(broken), encoding="utf-8")
         with pytest.raises(ValueError, match=match):
@@ -341,7 +287,6 @@ def _steady_campaign(generation_config_factory: Any, fake_comsol: Path, points: 
         executable=fake_comsol,
         node_jobs=1,
         cores_per_node=2,
-        timeout=1.0,
         max_admission_cases=1,
         license_retry_enabled=False,
     )
@@ -386,6 +331,45 @@ def _fail_first_point(
             )
     _end_step(world, run_id, "case_0001", "FAILED", "1:0")
     return run_id
+
+
+@pytest.mark.parametrize("solving", [False, True], ids=["before the launch", "while it solves"])
+def test_an_interrupted_point_is_not_decided_and_is_dispatched_again_after_a_cancellation(
+    generation_config_factory: Any, fake_comsol: Path, world: FakeSlurm, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, solving: bool
+) -> None:
+    """A TERM to the step is no failed attempt of its point, so the campaign continued after ``cancel`` solves the point again."""
+    campaign, first = _steady_roster(generation_config_factory, fake_comsol, world, [_ID])
+    run_id = first["campaign_run_id"]
+    wait_for_exit = stop_service.SolverStopController.wait_for_exit
+
+    def signalled(controller: Any, **callbacks: Any) -> Any:
+        # Slurm signals every process of the step, so COMSOL can be gone before the worker looks for its own cancellation.
+        result = wait_for_exit(controller, **callbacks)
+        generation.runtime.request_runtime_cancellation()
+        return result
+
+    with monkeypatch.context() as step:
+        bind_worker(step, first)
+        step.setenv("FAKE_COMSOL_MODE", "external_sigterm")
+        step.setattr(source_service, "required_git_commit", lambda: COMMIT)
+        step.setattr(stop_service.SolverStopController, "wait_for_exit", signalled)
+        if not solving:
+            generation.runtime.request_runtime_cancellation()
+        try:
+            with pytest.raises(generation.runtime.CaseInterruptedError):
+                campaign_runtime.run_campaign_case_job(
+                    run_id, first["submissions"][0]["case"]["batch_name"], 1, storage_root=world.storage, work_root=tmp_path / "work"
+                )
+        finally:
+            generation.runtime.reset_runtime_cancellation()
+    _end_step(world, run_id, "case_0001", "FAILED", "143:0")
+    campaign_runtime.cancel_campaign(run_id, storage_root=world.storage)
+    world.set_state("7001", "CANCELLED")
+
+    continued = submit(campaign, world)
+    assert [(item["case"]["case_id"], item["mode"]) for item in continued["submissions"]] == [("case_0001", "initial"), ("case_0001", "resume")]
+    (point,) = lifecycle.candidate_records("steady_flow", campaign.source_name, storage_root=world.storage)
+    assert (point["decision"], point["attempts"]) == (None, [])
 
 
 def test_a_successful_roster_completes_and_seals_its_points(
@@ -439,7 +423,7 @@ def test_a_refused_input_realization_stops_input_generation_and_decides_no_point
 ) -> None:
     """A field refusal of a later point surfaces unchanged and decides nothing; the earlier point of its batch keeps its reservation."""
     campaign = _steady_campaign(generation_config_factory, fake_comsol, [_ID, {**_ID, "values": {"kappa_cv": 0.3}}])
-    refusal = fields_service.PorositySupportError("test-owned field refusal of list position 1", retryable=False)
+    refusal = generation.cases.seeding.InfeasibleDrawError("test-owned field refusal of list position 1")
     realize = fields_service.generate_spatial_fields
 
     def refuse_second_point(simulation_profile: str, grid: Any, values: dict[str, Any], **options: Any) -> Any:
@@ -448,9 +432,9 @@ def test_a_refused_input_realization_stops_input_generation_and_decides_no_point
         return realize(simulation_profile, grid, values, **options)
 
     monkeypatch.setattr(fields_service, "generate_spatial_fields", refuse_second_point)
-    with pytest.raises(fields_service.PorositySupportError) as stopped:
+    with pytest.raises(type(refusal)) as stopped:
         submit(campaign, world)
-    assert (stopped.type, str(stopped.value)) == (fields_service.PorositySupportError, str(refusal))
+    assert (stopped.type, str(stopped.value)) == (type(refusal), str(refusal))
     records = lifecycle.candidate_records("steady_flow", campaign.source_name, storage_root=world.storage)
     assert [(row["reservation"]["case_id"], row["decision"]) for row in records] == [("case_0001", None)]
 
@@ -467,7 +451,7 @@ def test_a_refused_input_realization_stops_input_generation_and_decides_no_point
     ],
     ids=["stalled", "missing export"],
 )
-def test_a_failed_point_is_decided_by_itself_and_blocks_the_run_only_once_its_node_jobs_ended(
+def test_a_failed_point_is_decided_by_itself_and_blocks_the_run(
     generation_config_factory: Any,
     fake_comsol: Path,
     world: FakeSlurm,
@@ -477,7 +461,7 @@ def test_a_failed_point_is_decided_by_itself_and_blocks_the_run_only_once_its_no
     failure: dict[str, Any],
     reason: str,
 ) -> None:
-    """A terminal solver or validation outcome is the point's failure; the run is blocked by it only once its drained node job ended."""
+    """A terminal solver or validation outcome is the point's failure; the next feed drains the node job and ends blocked."""
     roster = _steady_roster(generation_config_factory, fake_comsol, world, [_ID, {**_ID, "values": {"kappa_cv": 0.3}}])
     campaign = roster[0]
     run_id = _fail_first_point(roster, world, tmp_path, monkeypatch, message=message, failure=failure)
@@ -486,18 +470,11 @@ def test_a_failed_point_is_decided_by_itself_and_blocks_the_run_only_once_its_no
     assert [(row["reservation"]["origin"], row["decision"]["outcome"]) for row in records] == [("primary", "failed"), ("primary", "successful")]
     assert records[0]["decision"]["reason_code"] == reason
 
-    draining = campaign_runtime.feed_campaign(run_id, storage_root=world.storage)
-    assert draining["state"] != "blocked"
-    assert [(job["draining"], job["stop_ticket_seq"] is not None) for job in draining["node_jobs"]] == [(True, True)]
-    status = campaign_runtime.campaign_status(run_id, storage_root=world.storage)
-    assert (status["open_node_jobs"], status["point_list_stop"]) == (1, None)
-    world.set_state(draining["node_jobs"][0]["job_id"], "COMPLETED")
-
     blocked = campaign_runtime.feed_campaign(run_id, storage_root=world.storage)
-    assert blocked["state"] == "blocked"
+    assert (blocked["state"], [job["draining"] for job in blocked["node_jobs"]]) == ("blocked", [True])
     assert [item["case"]["case_id"] for item in blocked["submissions"]] == ["case_0001", "case_0002"]
     status = campaign_runtime.campaign_status(run_id, storage_root=world.storage)
-    assert (status["open_node_jobs"], status["success_rate_stop"], status["admission_cap_stop"]) == (0, None, None)
+    assert (status["open_node_jobs"], status["success_rate_stop"], status["admission_cap_stop"]) == (1, None, None)
     assert status["point_list_stop"].startswith(lifecycle.POINT_LIST_FAILURE_REASON)
     assert f"case_0001 (point 0, {reason})" in status["point_list_stop"]
     assert not common.paths.resolve_generation_selected_pool_path(

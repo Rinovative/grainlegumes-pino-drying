@@ -1,7 +1,7 @@
 """Prepare isolated runtime workspaces from deterministic scientific case bundles.
 
 Responsibilities:
-  - Create one marked case workspace beneath approved scratch storage
+  - Create one case workspace beneath the scratch root
   - Copy one admitted raw case.json, or one explicit generated bundle's, and render its verified stored inputs into the COMSOL CSV files
   - Copy a digest-verified COMSOL model
   - Preserve cleanup boundaries when preparation fails
@@ -27,8 +27,6 @@ from src import common
 from src.generation.cases import generation_cases_case as case_service
 from src.generation.cases import generation_cases_config as config_contract
 from src.generation.cases import generation_cases_input as input_service
-from src.generation.contracts import generation_contracts_profiles as profiles
-from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
 
 from . import generation_runtime_comsol as comsol_service
 from . import generation_runtime_workspace as workspace_service
@@ -47,8 +45,6 @@ class PreparedCase:
     work_directory: Path
     work_root: Path
     storage_root: Path
-    workspace_run_id: str
-    workspace_marker: Path
     input_generation_id: str
     canonical_raw_directory: Path
     model_path: Path
@@ -58,21 +54,13 @@ class PreparedCase:
 
 
 class CasePreparationError(RuntimeError):
-    """Report preparation failure while preserving marked-workspace identity."""
+    """Report a preparation failure together with the case workspace to clean up."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        work_directory: Path,
-        work_root: Path,
-        workspace_run_id: str,
-    ) -> None:
-        """Initialize one preparation error with its cleanup boundaries."""
+    def __init__(self, message: str, *, work_directory: Path, work_root: Path) -> None:
+        """Initialize one preparation error with its workspace."""
         super().__init__(message)
         self.work_directory = work_directory
         self.work_root = work_root
-        self.workspace_run_id = workspace_run_id
 
 
 def _require_template_digest(path: Path, expected_sha256: str, *, message: str) -> None:
@@ -128,14 +116,11 @@ def _materialize_raw_bundle(
         storage_root=storage_root,
         input_generation_id=input_generation_id,
     )
-    bundle = _materialize_bundle(
-        config, config.case_id(case_index), reference.case_directory, work_directory, store_identity=reference.store_identity
-    )
+    bundle = _materialize_bundle(config.case_id(case_index), reference.case_directory, work_directory, store_identity=reference.store_identity)
     return bundle, reference.source_id, reference.case_directory.resolve()
 
 
 def _materialize_bundle(
-    config: config_contract.GenerationConfig,
     case_id: str,
     source_directory: Path,
     work_directory: Path,
@@ -158,16 +143,12 @@ def _materialize_bundle(
         message = f"Case.json changed during scratch materialization: {source_case_json}"
         raise RuntimeError(message)
     case_service.materialize_case_inputs(source_directory, work_directory, payload, store_identity=store_identity)
-    scalar_handoff = (
-        None if config.profile.id != profiles.TRANSIENT_DRYING_PROFILE else scalar_handoff_contract.admit_case_scalar_handoff(payload, work_directory)
-    )
     return case_service.CaseBundle(
         directory=work_directory,
         case_id=case_id,
         case_input_id=str(payload["case_input_id"]),
         simulation_case_id=str(payload["simulation_case_id"]),
         case_payload=payload,
-        scalar_handoff=scalar_handoff,
     )
 
 
@@ -188,7 +169,6 @@ def prepare_case_work_directory(
     """
     return _prepare_work_directory(
         config,
-        config.case_id(case_index),
         lambda work_directory, storage: _materialize_raw_bundle(
             config,
             case_index,
@@ -229,34 +209,27 @@ def prepare_bundle_work_directory(
     def materialize(work_directory: Path, _storage: Path) -> tuple[case_service.CaseBundle, str, Path]:
         # Generated in this step, the bundle has no recorded store identity; its rendered CSV identities still bind it.
         identity = case_service.measure_input_store(directory)
-        bundle = _materialize_bundle(config, case_id, directory, work_directory, store_identity=identity)
+        bundle = _materialize_bundle(case_id, directory, work_directory, store_identity=identity)
         return bundle, bundle.case_input_id, directory
 
-    return _prepare_work_directory(config, case_id, materialize, storage_root=storage_root, work_root=work_root)
+    return _prepare_work_directory(config, materialize, storage_root=storage_root, work_root=work_root)
 
 
 def _prepare_work_directory(
     config: config_contract.GenerationConfig,
-    case_id: str,
     materialize: Callable[[Path, Path], tuple[case_service.CaseBundle, str, Path]],
     *,
     storage_root: Path | str | None,
     work_root: Path | str | None,
 ) -> PreparedCase:
-    """Create the marked workspace, materialize the case through ``materialize``, and copy the digest-verified model beside it."""
+    """Create the workspace, materialize the case through ``materialize``, and copy the digest-verified model beside it."""
     _require_template_digest(
         config.template_path,
         config.template_sha256,
         message=f"COMSOL template changed after configuration preflight: {config.template_path}",
     )
     storage = workspace_service.resolve_storage_root(storage_root, create=True)
-    work_directory, root, marker_path = workspace_service.create_case_workspace(
-        config,
-        case_id=case_id,
-        storage_root=storage,
-        work_root=work_root,
-    )
-    run_id = workspace_service.workspace_run_id(config)
+    work_directory, root = workspace_service.create_case_workspace(storage_root=storage, work_root=work_root)
     model_path = work_directory / comsol_service.WORK_MODEL_FILENAME
     try:
         bundle, admitted_input_generation_id, canonical_raw_directory = materialize(work_directory, storage)
@@ -278,19 +251,12 @@ def _prepare_work_directory(
         )
     except BaseException as error:
         message = f"Could not prepare isolated case workspace {work_directory}: {error}"
-        raise CasePreparationError(
-            message,
-            work_directory=work_directory,
-            work_root=root,
-            workspace_run_id=run_id,
-        ) from error
+        raise CasePreparationError(message, work_directory=work_directory, work_root=root) from error
     return PreparedCase(
         bundle=bundle,
         work_directory=work_directory,
         work_root=root,
         storage_root=storage,
-        workspace_run_id=run_id,
-        workspace_marker=marker_path,
         input_generation_id=admitted_input_generation_id,
         canonical_raw_directory=canonical_raw_directory,
         model_path=model_path,

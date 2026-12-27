@@ -20,8 +20,6 @@ from pathlib import Path
 
 from src import common
 
-CASE_WORKSPACE_MARKER = ".generation-case-workspace.json"
-
 
 def absolute_path(value: Path | str, *, label: str) -> Path:
     """Resolve one non-empty absolute path without creating it."""

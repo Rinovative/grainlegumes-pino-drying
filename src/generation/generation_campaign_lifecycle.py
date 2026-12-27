@@ -8,13 +8,16 @@ Responsibilities:
   - Own the attempt reasons the campaign decides as failed by itself (typed solver stops, negative_water_state,
     transient_early_end, transient_final_status_out_of_range and transient_target_disagreement)
   - Derive deterministic selected-success membership from canonical evidence
-  - Pre-register a Dataset plan's minimum success rate per material at creation and append later explicit lowerings with their reason,
-    each as one atomic numbered record of the material
-  - Report each original batch's material rate, its material's amendment history and decided counts and whether it is stopped
+  - Take a material's minimum success rate from the frozen plan and append each explicit lowering with its reason as one numbered record
+  - Report each original batch's material rate, its material's lowerings and decided counts and whether it is stopped
   - Resolve the execution batch that carries each reserved candidate's scheduler and input identity
-  - Derive a batch's next replacement (the next unused point of its own design with the OOD unit and tail of the slot it
-    fills), or raise one exception when its deficit is closed or its material's rate stops it
-  - Rebuild a published replacement from frozen records alone, also of a Source whose former design recipe admits no new draw
+  - Bind every parameter-OOD twin to its base case: a twin whose base case failed fills no slot and is replaced like a failed one
+  - Derive a batch's next replacement (the next unused point of its own design; for a twin the next solved test point not yet used
+    with the unit and tail of the slot it fills, a slot without one being exhausted), or raise one exception when its deficit is closed or its
+    material's rate stops it
+  - Rebuild a published replacement from frozen records alone, also of a Source whose former design recipe admits no new draw,
+    and only on the point that its batch's earlier replacements left next
+  - Refuse a frozen plan whose keyed assignments differ from those its scientific values record
   - Freeze an authored point list (digest, authored and canonical points, support-batch assignment) and refuse a plan whose
     recipe or digest disagrees, or whose authored points, support batches, seeds or assignments differ from their
     rederivation; a point list admits no replacement, rate stop or amendment
@@ -23,9 +26,7 @@ Responsibilities:
 Design principles:
   - Candidate IDs are never recycled after a failure
   - Immutable records live in their scientific case's _record/ folder, outside controller state
-  - An immutable record is staged in the campaign's record staging area below .state/, which no reader enumerates, and
-    linked to its name on the same filesystem; it never replaces one, and a second writer must hold identical bytes or
-    gets an ImmutableRecordConflictError naming the record
+  - An immutable record is complete before it gets its name and never replaces one; a second writer must hold identical bytes
   - A reservation survives interruption and is reconciled before new allocation
 
 This module does NOT:
@@ -35,14 +36,13 @@ This module does NOT:
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
 import json
 import os
 import re
 import shutil
-import tempfile
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -57,7 +57,7 @@ from src.generation.publication import generation_publication_storage as storage
 
 _SHA256: Final = re.compile(r"[0-9a-f]{64}\Z")
 _ORIGINS: Final = frozenset({"primary", "replacement"})
-_ATTEMPT_CLASSES: Final = frozenset({"solver", "validation", "submission", "license", "filesystem", "publication", "controller"})
+_ATTEMPT_CLASSES: Final = frozenset({"solver", "validation", "publication", "controller"})
 _ATTEMPT_SCHEMA_KIND: Final = "generation_candidate_attempt"
 # A solver attempt's reason is the runtime's own classification of the stop (its RuntimeFailureReason) or ``unclassified``.
 RUNTIME_SOLVER_REASONS: Final = frozenset({"stalled", "timed_out", "solver_error"})
@@ -77,7 +77,7 @@ AUTOMATIC_FAILURE_REASONS: Final = frozenset(
 )
 # The reason a point-list run settles blocked once every point is decided: a point keeps a recorded failure that no replacement covers.
 POINT_LIST_FAILURE_REASON: Final = "point_list_point_failed"
-_AMENDMENT_SCHEMA_KIND: Final = "generation_minimum_success_rate_amendment"
+_AMENDMENT_SCHEMA_KIND: Final = "generation_minimum_success_rate_amendment_v2"
 _REPLACEMENT_DESIGN_SCHEMA_KIND: Final = "generation_source_replacement_design"
 _REPLACEMENT_DESIGN_KEYS: Final = frozenset(
     {
@@ -93,30 +93,18 @@ _REPLACEMENT_DESIGN_KEYS: Final = frozenset(
         "batch_locator_regime",
     }
 )
-_AMENDMENT_SOURCES: Final = frozenset({"plan", "explicit"})
-# A material without a recorded amendment, in a campaign without a Dataset plan, stops at its first terminal failure.
+# A material without an amendment, in a campaign without a Dataset plan, stops at its first terminal failure.
 DEFAULT_MINIMUM_SUCCESS_RATE: Final = 1.0
-_EPOCH_OWNED_FIELDS: Final = frozenset(
-    {"schema_kind", "campaign_run_id", "campaign_digest", "epoch_index", "first_submission_index", "previous_sha256"}
-)
+_EPOCH_SCHEMA_KIND: Final = "generation_campaign_execution_epoch_v2"
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from src.generation.cases import generation_cases_config as config_service
 
 
 class NoReplacementError(RuntimeError):
     """The batch needs or admits no replacement now: its success deficit is closed or its minimum success rate stops it."""
-
-
-class ImmutableRecordConflictError(FileExistsError):
-    """A writer of an immutable campaign record holds other bytes than the record already published at ``path``."""
-
-    def __init__(self, message: str, *, path: Path) -> None:
-        """Keep the conflicting record's path, so a caller can tell the conflict of one known record from any other."""
-        super().__init__(message)
-        self.path = path
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -131,49 +119,23 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _require_real_staging(staging: Path, *, area: Path) -> None:
-    """Reject a record staging area that is, or lies below, a symlink inside the stage area ``area``."""
-    if any(directory.is_symlink() for directory in (staging, *staging.parents) if directory.is_relative_to(area)):
-        msg = f"Record staging {staging} is or lies below a symlink; an immutable record is staged only inside the stage's .state/."
-        raise ValueError(msg)
+def _write_new_json(path: Path, value: Mapping[str, Any]) -> None:
+    """Publish one immutable JSON record without ever replacing a file; reject conflicting bytes.
 
-
-def _write_new_json(root: Path, path: Path, value: Mapping[str, Any]) -> None:
-    """Publish one immutable JSON record of the campaign at ``root`` without ever replacing a file; reject conflicting bytes.
-
-    The flushed record is staged in the campaign's record staging area below the stage's ``.state/``, which no reader
-    enumerates, and hard-linked to its name, so its own directory never holds anything but final names and a writer
-    that dies leaves its temporary only there. The file server refuses an existing name, whatever this client's cached
-    view of the directory, so concurrent writers never replace each other: the later one compares bytes.
+    The complete record is linked to its name from a hidden sibling, so the file server refuses an existing name, whatever
+    this client's cached view of the directory, and a later writer compares bytes.
     """
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8") + b"\n"
-    staging = common.paths.resolve_generation_record_staging_directory(root)
-    _require_real_staging(staging, area=root.parent.parent)  # before mkdir, which would create below a symlink's target
-    staging.mkdir(parents=True, exist_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _require_real_staging(staging, area=root.parent.parent)
-    if staging.stat().st_dev != path.parent.stat().st_dev:
-        msg = f"Record staging {staging} and {path.parent} are on different filesystems; an immutable record is published by a hard link."
-        raise RuntimeError(msg)
-    descriptor, temporary = tempfile.mkstemp(dir=staging, prefix=f"{path.name}.", suffix=".tmp")
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+        common.serialization.atomic_write_bytes(temporary, encoded)
         os.link(temporary, path)
     except FileExistsError as error:
-        if path.is_symlink() or path.read_bytes() != encoded:
+        if path.read_bytes() != encoded:
             msg = f"Immutable campaign evidence conflicts at {path}."
-            raise ImmutableRecordConflictError(msg, path=path) from error
+            raise FileExistsError(msg) from error
     finally:
-        Path(temporary).unlink(missing_ok=True)
-    with contextlib.suppress(OSError):  # best effort, as for atomic replacement: not every filesystem syncs a directory
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        temporary.unlink(missing_ok=True)
 
 
 def _require_attempt_contract(attempt: Mapping[str, Any], *, label: object) -> None:
@@ -186,7 +148,7 @@ def _require_attempt_contract(attempt: Mapping[str, Any], *, label: object) -> N
 
 
 def _root(task: str, campaign_name: str, storage_root: Path | str | None) -> Path:
-    """Resolve and contain one campaign root without aliasing an existing symlink, and admit its ``_record/`` before any use."""
+    """Resolve and contain one campaign root without aliasing an existing symlink."""
     root = common.paths.resolve_generation_campaign_directory(task, campaign_name, storage_root=storage_root)
     storage = common.paths.get_storage_root(storage_root=storage_root).expanduser().resolve()
     if not root.resolve(strict=False).is_relative_to(storage) or any(
@@ -194,7 +156,6 @@ def _root(task: str, campaign_name: str, storage_root: Path | str | None) -> Pat
     ):
         msg = f"Campaign path is outside its storage root or is a symlink: {root}."
         raise ValueError(msg)
-    common.paths.admit_generation_campaign_record_directory(root)
     return root
 
 
@@ -231,13 +192,6 @@ def _source_records(campaign: config_service.CampaignConfig) -> list[dict[str, s
     return records
 
 
-def _plan_ood_units(plan: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return the ordered units that identify a plan's parameter-OOD designs; neither the former recipe nor a point list has any."""
-    batches = plan["batches"] if plan["design_recipe"] == sampling_service.DESIGN_RECIPE else ()
-    policies = [batch["scientific_values"]["parameter_ood"] for batch in batches if batch["sampling_regime"] == "parameter_ood"]
-    return tuple(str(unit["unit_id"]) for unit in policies[0]["eligible_units"]) if policies else ()
-
-
 def _plan_seed_key(plan: Mapping[str, Any]) -> str:
     """Recompute the scientific seed key from the plan fields it is derived from."""
     return seeding.campaign_seed_key(
@@ -248,18 +202,19 @@ def _plan_seed_key(plan: Mapping[str, Any]) -> str:
         seed_base=int(plan["root_seed"]),
         purpose=str(plan["campaign_purpose"]),
         point_list_sha256=str(plan["point_list"]["sha256"]) if "point_list" in plan else None,
-        ood_units=_plan_ood_units(plan),
     )
 
 
 def _require_design_recipe(plan: Mapping[str, Any]) -> None:
-    """Refuse a frozen plan whose recipe, point-list digest or point-list derivation disagrees with its batches.
+    """Refuse a frozen plan whose keyed assignments, recipe or point-list digest disagrees with its batches.
 
-    A Sobol plan holds no point list; a point-list plan holds the canonical list under its digest, and its authored list,
-    batches, seeds and assignments are exactly what the loader derives from that list (``require_frozen_point_list``).
+    The keyed assignments, from which replacements and seeds are resolved, repeat those that the scientific digest binds. A
+    Sobol plan holds no point list; a point-list plan holds the canonical list under its digest.
     """
-    from src.generation.cases import generation_cases_config as config_service  # noqa: PLC0415 -- runtime-only point-list derivation
-
+    for batch in plan["batches"]:
+        if batch["assignments"] != {str(item["case_index"]): item for item in batch["scientific_values"]["assignments"]}:
+            msg = f"Frozen batch {batch['batch_name']!r} keys other assignments than its scientific values record."
+            raise ValueError(msg)
     recipe, points = plan.get("design_recipe"), plan.get("point_list")
     recipes = {batch["scientific_values"]["sampling"]["recipe"] for batch in plan["batches"]}
     if recipe in sampling_service.SOBOL_DESIGN_RECIPES and points is None and recipes == {recipe}:
@@ -271,14 +226,6 @@ def _require_design_recipe(plan: Mapping[str, Any]) -> None:
     if not isinstance(canonical, list) or common.serialization.canonical_json_sha256(canonical) != points.get("sha256"):
         msg = "Frozen campaign plan point list disagrees with its digest."
         raise ValueError(msg)
-    config_service.require_frozen_point_list(
-        points,
-        plan["batches"],
-        materials_in_order=plan["materials"],
-        designs=plan["original_design_sizes"],
-        root_seed=int(plan["root_seed"]),
-        profile_id=str(plan["task"]),
-    )
 
 
 def primary_design_key(sampling_regime: str, case_index: int) -> str:
@@ -355,8 +302,7 @@ def create_campaign(
 ) -> Path:
     """Create or reattach to a same-name, same-science campaign.
 
-    A Dataset plan's ``minimum_success_rate`` is pre-registered only when the
-    campaign is created, once per material; reattaching must repeat it exactly.
+    The frozen plan pre-registers a Dataset plan's ``minimum_success_rate``; reattaching must repeat it exactly.
     """
     root = _root(campaign.profile.id, campaign.source_name, storage_root)
     plan_path = common.paths.resolve_generation_campaign_plan_path(root)
@@ -378,9 +324,7 @@ def create_campaign(
                 msg = f"Campaign {campaign.source_name!r} conflicts with its frozen case design."
                 raise ValueError(msg)
         else:
-            # Register before the plan so an interrupted creation retries into the same state.
-            _register_authored_rate(root, expected, _authored_rate(campaign), storage_root=storage_root)
-            _write_new_json(root, plan_path, expected)
+            _write_new_json(plan_path, expected)
     return root
 
 
@@ -391,13 +335,10 @@ def load_campaign_plan(
     storage_root: Path | str | None = None,
     requested: config_service.CampaignConfig | None = None,
 ) -> dict[str, Any]:
-    """Read the frozen resolved plan without reopening mutable YAML, with every material's rate history validated against it.
+    """Read the frozen resolved plan without reopening mutable YAML; this is the one reader of ``campaign_plan.json``.
 
-    This is the one reader of ``campaign_plan.json``, so every reopen path (reattachment, partial input preparation,
-    continuation, feeding, status, sealing, Dataset evidence) fails closed on lost or malformed rate evidence. A caller
-    that reopens the campaign for a requested configuration passes it as ``requested``: the minimum success rate is
-    outside the campaign digest, so its authored rate must equal the frozen plan's. Each amendment record is one atomic
-    file, so the validation needs no lock.
+    A caller that reopens the campaign for a requested configuration passes it as ``requested``: the minimum success rate
+    is outside the campaign digest, so its authored rate must equal the frozen plan's.
     """
     root = _root(task, campaign_name, storage_root)
     plan = _read_json(common.paths.resolve_generation_campaign_plan_path(root))
@@ -419,10 +360,12 @@ def load_campaign_plan(
         raise ValueError(msg)
     _require_unique_execution_keys(plan["batches"])
     _require_design_recipe(plan)
-    if requested is not None and (rate := _authored_rate(requested)) != (frozen_rate := _plan_rate(plan)):
-        raise _rate_conflict(campaign_name, frozen_rate, rate)
-    for material in _plan_materials(plan):
-        _material_amendments(plan, material, storage_root=storage_root)
+    if requested is not None and (rate := _authored_rate(requested.authored_value)) != (frozen_rate := _authored_rate(plan["authored_value"])):
+        msg = (
+            f"The minimum success rate is pre-registered per Source: {campaign_name!r} records {frozen_rate} from its authored plan, but "
+            f"the plan now requests {rate}. Restore the recorded value, lower it explicitly with amend-replacements, or create a new Source."
+        )
+        raise ValueError(msg)
     return plan
 
 
@@ -435,96 +378,30 @@ def _campaign_parts(manifest: Mapping[str, Any]) -> tuple[str, str]:
     return parts
 
 
-def _validate_execution_epoch(
-    record: Mapping[str, Any],
-    manifest: Mapping[str, Any],
-    *,
-    index: int,
-    previous_sha: str | None,
-    previous_start: int | None,
-) -> None:
-    """Check one epoch before either admitting or publishing its immutable bytes."""
-    if (
-        record.get("schema_kind") != "generation_campaign_execution_epoch"
-        or record.get("campaign_run_id") != manifest["campaign_run_id"]
-        or record.get("campaign_digest") != manifest["campaign_digest"]
-        or record.get("epoch_index") != index
-        or record.get("previous_sha256") != previous_sha
-    ):
-        msg = "Campaign execution epoch disagrees with its immutable lineage."
-        raise ValueError(msg)
-    if record.get("execution_config_digest") != common.serialization.canonical_json_sha256(record.get("execution_values")):
-        msg = "Campaign execution epoch has a changed execution contract."
-        raise ValueError(msg)
-    start = record.get("first_submission_index")
-    if not isinstance(record.get("submission_config"), dict) or type(start) is not int:
-        msg = "Campaign execution epoch lacks its submission contract."
-        raise ValueError(msg)
-    if start < 1 or start > len(manifest["submissions"]) + 1:
-        msg = "Campaign execution epoch points outside persisted submissions."
-        raise ValueError(msg)
-    if previous_start is not None and start < previous_start:
-        msg = "Campaign execution epoch submission bounds overlap."
-        raise ValueError(msg)
-
-
 def execution_epochs(manifest: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    """Admit epochs with nondecreasing starts; later equal-start epochs supersede idle ones."""
-    storage = Path(str(manifest["remote_storage_root"]))
-    directory = _epochs_directory(_root(*_campaign_parts(manifest), storage))
-    if not directory.exists():
-        return ()
-    if directory.is_symlink() or not directory.is_dir():
-        msg = "Campaign execution-epoch directory is unsafe."
+    """Read the campaign's epochs in order; a later epoch with the same first submission supersedes an idle one."""
+    root = _root(*_campaign_parts(manifest), Path(str(manifest["remote_storage_root"])))
+    records = tuple(_read_json(path) for path in sorted(_epochs_directory(root).glob("epoch_*.json")))
+    identity_fields = (_EPOCH_SCHEMA_KIND, manifest["campaign_run_id"], manifest["campaign_digest"])
+    if any((record.get("schema_kind"), record.get("campaign_run_id"), record.get("campaign_digest")) != identity_fields for record in records):
+        msg = f"An execution epoch below {root} has an unsupported schema or belongs to another campaign."
         raise ValueError(msg)
-    paths = sorted(directory.iterdir())
-    records: list[dict[str, Any]] = []
-    previous_sha: str | None = None
-    for index, path in enumerate(paths, start=1):
-        if path.name != f"epoch_{index:04d}.json":
-            msg = "Campaign execution epochs must be contiguous immutable records."
-            raise ValueError(msg)
-        record = _read_json(path)
-        _validate_execution_epoch(
-            record,
-            manifest,
-            index=index,
-            previous_sha=previous_sha,
-            previous_start=None if not records else int(records[-1]["first_submission_index"]),
-        )
-        previous_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        records.append(record)
-    return tuple(records)
+    return records
 
 
 def append_execution_epoch(manifest: Mapping[str, Any], record: Mapping[str, Any]) -> dict[str, Any]:
     """Persist a source/resource binding only for the next unsent submission."""
-    if _EPOCH_OWNED_FIELDS.intersection(record):
-        msg = "Execution epoch caller cannot override generated identity or submission boundaries."
-        raise ValueError(msg)
     root = _root(*_campaign_parts(manifest), Path(str(manifest["remote_storage_root"])))
-    previous = execution_epochs(manifest)
-    previous_path = _epochs_directory(root) / f"epoch_{len(previous):04d}.json"
-    previous_sha = None if not previous else hashlib.sha256(previous_path.read_bytes()).hexdigest()
-    next_submission_index = len(manifest["submissions"]) + 1
+    index = len(execution_epochs(manifest)) + 1
     payload = {
         **record,
-        "schema_kind": "generation_campaign_execution_epoch",
+        "schema_kind": _EPOCH_SCHEMA_KIND,
         "campaign_run_id": manifest["campaign_run_id"],
         "campaign_digest": manifest["campaign_digest"],
-        "epoch_index": len(previous) + 1,
-        "first_submission_index": next_submission_index,
-        "previous_sha256": previous_sha,
+        "epoch_index": index,
+        "first_submission_index": len(manifest["submissions"]) + 1,
     }
-    _validate_execution_epoch(
-        payload,
-        manifest,
-        index=len(previous) + 1,
-        previous_sha=previous_sha,
-        previous_start=None if not previous else int(previous[-1]["first_submission_index"]),
-    )
-    path = _epochs_directory(root) / f"epoch_{len(previous) + 1:04d}.json"
-    _write_new_json(root, path, payload)
+    _write_new_json(_epochs_directory(root) / f"epoch_{index:04d}.json", payload)
     return payload
 
 
@@ -587,7 +464,7 @@ def _publish_reserved_case(root: Path, material: str, reservation: Mapping[str, 
     if staging.exists() or staging.is_symlink():
         # A leftover was never published: no reader sees staging, and the controller lock excludes other writers.
         shutil.rmtree(staging)
-    _write_new_json(root, common.paths.resolve_generation_case_reservation_path(staging), reservation)
+    _write_new_json(common.paths.resolve_generation_case_reservation_path(staging), reservation)
     final.parent.mkdir(parents=True, exist_ok=True)
     staging.rename(final)
     return final
@@ -664,15 +541,22 @@ def reserve_candidate(
         existing = [record for record in records if record["origin"] == origin and record["design_key"] == design_key]
         if existing:
             reservation = existing[0]
-            if (
-                reservation["candidate_position"] != candidate_position
-                or reservation["target_slot"] != target_slot
-                or reservation["sample"] != dict(sample)
-                or reservation["derived_seeds"] != dict(derived_seeds)
-                or reservation["batch_id"] != resolved_batch_id
-                or reservation.get("design_evidence") != (None if design_evidence is None else dict(design_evidence))
-            ):
-                msg = "Existing candidate reservation conflicts with the requested design evidence."
+            requested = {
+                "candidate_position": candidate_position,
+                "target_slot": target_slot,
+                "sample": dict(sample),
+                "derived_seeds": dict(derived_seeds),
+                "batch_id": resolved_batch_id,
+                "design_evidence": None if design_evidence is None else dict(design_evidence),
+            }
+            differing = [name for name, value in requested.items() if reservation.get(name) != value]
+            if differing:
+                msg = f"The reservation of {material} {reservation['case_id']} differs from the request in {', '.join(differing)}."
+                if differing == ["sample"]:
+                    msg += (
+                        " Its inputs were generated again, and they repeat bit for bit only on the CPU type of the node that reserved the"
+                        " case: rerun the same command until it runs on that type."
+                    )
                 raise ValueError(msg)
         else:
             if common.paths.resolve_generation_selected_pool_path(root).exists():
@@ -768,7 +652,7 @@ def record_candidate_attempt(
         if not path.exists() and len(existing) + 1 != attempt_index:
             msg = "Attempt index must extend the append-only attempt chain."
             raise ValueError(msg)
-        _write_new_json(root, path, record)
+        _write_new_json(path, record)
     return path
 
 
@@ -783,14 +667,14 @@ def decide_candidate(
     failure_class: str | None,
     reason_code: str | None,
     detail: str,
-    case_input_id: str,
-    simulation_case_id: str,
+    case_input_id: str | None,
+    simulation_case_id: str | None,
     case_hdf5_relative: str | None,
     case_hdf5_sha256: str | None,
     evidence: Mapping[str, Any],
     storage_root: Path | str | None = None,
 ) -> Path:
-    """Commit one terminal success or science-level failure decision."""
+    """Commit one terminal success or science-level failure decision; only a twin whose inputs were refused (stage ``inputs``) has no identities."""
     if outcome not in {"successful", "failed"} or not stage or not detail:
         msg = "Terminal candidate decision is malformed."
         raise ValueError(msg)
@@ -800,7 +684,7 @@ def decide_candidate(
     if outcome == "successful" and (failure_class is not None or reason_code is not None):
         msg = "A successful candidate cannot carry a failure decision."
         raise ValueError(msg)
-    if not case_input_id or not simulation_case_id:
+    if not (case_input_id and simulation_case_id) and (outcome, stage) != ("failed", "inputs"):
         msg = "Terminal candidate decision requires scientific case identities."
         raise ValueError(msg)
     if outcome == "successful" and (not case_hdf5_relative or not case_hdf5_sha256 or _SHA256.fullmatch(case_hdf5_sha256) is None):
@@ -836,7 +720,6 @@ def decide_candidate(
             raise ValueError(msg)
     with common.locking.exclusive_file_lock(_controller_lock(root), blocking=True):
         _write_new_json(
-            root,
             path,
             {
                 "schema_kind": "generation_candidate_decision",
@@ -858,8 +741,48 @@ def decide_candidate(
     return path
 
 
+def _design_index(batch: Mapping[str, Any], reservation: Mapping[str, Any]) -> int:
+    """Return the design point of one candidate of a frozen batch: a replacement names its own, an original holds that of its slot."""
+    return int((reservation["design_evidence"] or batch["assignments"][str(reservation["target_slot"])])["design_index"])
+
+
+def _test_cases(plan: Mapping[str, Any], material: str, rows: Sequence[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Index one material's candidates of the test design, the base cases of its twins, by design point."""
+    return {
+        _design_index(batch, row["reservation"]): row
+        for batch in plan["batches"]
+        if (batch["material_family"], batch["sampling_regime"]) == (material, "test")
+        for row in rows
+        if row["reservation"]["batch_id"] == batch["batch_id"]
+    }
+
+
+def _solved_points(tests: Mapping[int, Mapping[str, Any]]) -> frozenset[int]:
+    """Return the test points a successful case solved, on which a twin has its partner."""
+    return frozenset(point for point, row in tests.items() if selection_service.slot_state(row) == "filled")
+
+
+def _bind_twins(plan: Mapping[str, Any], batch: Mapping[str, Any], rows: Sequence[dict[str, Any]]) -> None:
+    """Give every twin of one batch its ``base`` candidate and every open slot its ``next_point``, with ``exhausted`` where none is left.
+
+    A slot is open when its cases failed or solved beside a failed base case. Its next point is known once the test design has
+    all its successes, because until then a replacement can still add a base case.
+    """
+    twins = [row for row in rows if row["reservation"]["batch_id"] == batch["batch_id"]]
+    tests = _test_cases(plan, batch["material_family"], rows)
+    for row in twins:
+        row["base"] = tests.get(_design_index(batch, row["reservation"]))
+    solved, science = _solved_points(tests), batch["scientific_values"]
+    if len(solved) < science["parameter_ood"]["base_design"]["case_count"]:
+        return
+    earlier = [row["reservation"]["design_evidence"] for row in twins if row["reservation"]["origin"] == "replacement"]
+    for original in selection_service.unfilled_originals(twins):
+        point = _next_replacement_point(science, original["reservation"]["target_slot"], earlier, solved)
+        original.update(next_point=point, exhausted=point is None)
+
+
 def candidate_records(task: str, campaign_name: str, *, storage_root: Path | str | None = None) -> tuple[dict[str, Any], ...]:
-    """Read every reserved candidate through one bounded frozen campaign plan."""
+    """Read every reserved candidate through one bounded frozen campaign plan, the twins of a test design bound to their base cases."""
     plan = load_campaign_plan(task, campaign_name, storage_root=storage_root)
     root = _root(task, campaign_name, storage_root)
     rows: list[dict[str, Any]] = []
@@ -873,6 +796,9 @@ def candidate_records(task: str, campaign_name: str, *, storage_root: Path | str
             for attempt in attempts:
                 _require_attempt_contract(attempt, label=case_dir)
             rows.append({"reservation": reservation, "decision": decision, "attempts": attempts, "case_directory": case_dir})
+    for batch in plan["batches"]:
+        if "base_design" in batch["scientific_values"]["parameter_ood"]:
+            _bind_twins(plan, batch, rows)
     return tuple(rows)
 
 
@@ -934,80 +860,40 @@ def load_selected_pool(task: str, campaign_name: str, *, storage_root: Path | st
 
 
 def seal_selected_pool(task: str, campaign_name: str, *, storage_root: Path | str | None = None) -> dict[str, Any]:
-    """Publish one immutable exact success membership with decision byte hashes.
-
-    The receipt reads the frozen plan under the controller lock, which validates every material's rate history first.
-    """
+    """Publish one immutable exact success membership with decision byte hashes."""
     root = _root(task, campaign_name, storage_root)
     with common.locking.exclusive_file_lock(_controller_lock(root), blocking=True):
         receipt = _selected_pool_receipt(task, campaign_name, storage_root=storage_root)
-        _write_new_json(root, common.paths.resolve_generation_selected_pool_path(root), receipt)
+        _write_new_json(common.paths.resolve_generation_selected_pool_path(root), receipt)
     return receipt
 
 
-def _recorded_amendments(plan: Mapping[str, Any], material_family: str, *, storage_root: Path | str | None) -> tuple[dict[str, Any], ...]:
-    """Read one material's append-only minimum-success-rate records; each is one atomic file named by its contiguous index."""
-    directory = common.paths.resolve_generation_material_amendments_directory(
-        plan["task"], plan["source_name"], material_family, storage_root=storage_root
-    )
-    paths = sorted(directory.glob("amendment_*.json")) if directory.is_dir() else ()
-    records = tuple(_read_json(path) for path in paths)
-    current = DEFAULT_MINIMUM_SUCCESS_RATE
-    for index, (path, record) in enumerate(zip(paths, records, strict=True), start=1):
-        rate = record.get("minimum_success_rate")
-        if (
-            path.name != f"amendment_{index:04d}.json"
-            or record.get("schema_kind") != _AMENDMENT_SCHEMA_KIND
-            or record.get("campaign_digest") != plan["campaign_digest"]
-            or record.get("material_family") != material_family
-            or type(record.get("amendment_index")) is not int
-            or record["amendment_index"] != index
-            or record.get("registered_by") not in _AMENDMENT_SOURCES
-            or not isinstance(record.get("reason"), str)
-            or not record["reason"].strip()
-            or not isinstance(rate, float)
-            or not 0.0 < rate <= 1.0
-            or (record["registered_by"] == "plan" and index != 1)
-            or (record["registered_by"] == "explicit" and rate >= current)
-        ):
-            msg = f"Minimum success rate amendments are malformed or do not lower the rate: {material_family!r} {path.name}."
-            raise ValueError(msg)
-        current = rate
-    return records
-
-
-def _plan_rate(plan: Mapping[str, Any]) -> float | None:
-    """Return the minimum success rate the plan's authored Dataset plan pre-registers, or ``None`` without one."""
+def _authored_rate(authored_value: Mapping[str, Any] | None) -> float | None:
+    """Return the minimum success rate an authored Dataset plan pre-registers, or ``None`` without one."""
     from src.generation.cases import generation_cases_config as config_service  # noqa: PLC0415 -- runtime-only config validation
 
-    return config_service.authored_minimum_success_rate(plan["authored_value"])
+    return config_service.authored_minimum_success_rate(authored_value)
 
 
 def _material_amendments(plan: Mapping[str, Any], material_family: str, *, storage_root: Path | str | None) -> tuple[dict[str, Any], ...]:
-    """Read one material's validated history bound to its frozen plan: record 1 carries the plan's rate exactly when it has one.
-
-    Raises
-    ------
-    ValueError
-        If the records are malformed, or a plan rate lacks its record 1 (lost evidence, never the plan-less s = 1), or a
-        plan-less campaign holds a plan record.
-
-    """
-    records = _recorded_amendments(plan, material_family, storage_root=storage_root)
-    plan_rate = _plan_rate(plan)
-    recorded = records[0]["minimum_success_rate"] if records and records[0]["registered_by"] == "plan" else None
-    if recorded != plan_rate:
-        msg = (
-            f"Minimum success rate evidence of {material_family!r} does not match its frozen plan: the pre-registered plan rate "
-            f"{plan_rate} needs record 1 registered by the plan with that rate, found {recorded}."
-        )
+    """Read one material's explicit lowerings of the plan's minimum success rate in their order."""
+    directory = common.paths.resolve_generation_material_amendments_directory(
+        plan["task"], plan["source_name"], material_family, storage_root=storage_root
+    )
+    records = tuple(_read_json(path) for path in sorted(directory.glob("amendment_*.json")))
+    owner = (_AMENDMENT_SCHEMA_KIND, plan["campaign_digest"], material_family)
+    if any((record.get("schema_kind"), record.get("campaign_digest"), record.get("material_family")) != owner for record in records):
+        msg = f"A minimum success rate amendment in {directory} has an unsupported schema or belongs to another campaign or material."
         raise ValueError(msg)
     return records
 
 
-def _current_rate(amendments: Sequence[Mapping[str, Any]]) -> float:
-    """Return the rate of the last amendment, else s = 1, which only a plan-less material reaches (a plan rate requires record 1)."""
-    return float(amendments[-1]["minimum_success_rate"]) if amendments else DEFAULT_MINIMUM_SUCCESS_RATE
+def _current_rate(plan: Mapping[str, Any], amendments: Sequence[Mapping[str, Any]]) -> float:
+    """Return the rate of the last amendment, else the plan's authored rate, else s = 1."""
+    if amendments:
+        return float(amendments[-1]["minimum_success_rate"])
+    authored = _authored_rate(plan["authored_value"])
+    return DEFAULT_MINIMUM_SUCCESS_RATE if authored is None else authored
 
 
 def _plan_materials(plan: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1024,8 +910,8 @@ def replacement_policy(
 ) -> list[dict[str, Any]]:
     """Report every original batch's material rate, its amendment history, its material's decided counts and whether it is stopped.
 
-    The stop is per material: ``minimum_success_rate`` is the material's one rate (the latest of its amendment records)
-    and ``amendments`` its history, and ``successful`` (k) and ``decided`` (n) count every original and replacement of
+    The stop is per material: ``minimum_success_rate`` is the material's one rate (the plan's, or its last amendment's)
+    and ``amendments`` the explicit lowerings, and ``successful`` (k) and ``decided`` (n) count every original and replacement of
     the material, over all its designs, with a terminal decision, read from ``records`` when the caller decides on that
     same snapshot. A stopped material admits no fresh candidate until an amendment lowers its rate below the bound.
     """
@@ -1035,7 +921,7 @@ def replacement_policy(
     policy: list[dict[str, Any]] = []
     for batch in plan["batches"]:
         amendments = histories[batch["material_family"]]
-        rate = _current_rate(amendments)
+        rate = _current_rate(plan, amendments)
         successful, decided = selection_service.decided_counts(
             [row for row in records if row["reservation"]["material_family"] == batch["material_family"]]
         )
@@ -1045,10 +931,7 @@ def replacement_policy(
                 "sampling_regime": batch["sampling_regime"],
                 "batch_id": batch["batch_id"],
                 "minimum_success_rate": rate,
-                "amendments": [
-                    {key: amendment[key] for key in ("amendment_index", "minimum_success_rate", "registered_by", "reason")}
-                    for amendment in amendments
-                ],
+                "amendments": [{key: amendment[key] for key in ("amendment_index", "minimum_success_rate", "reason")} for amendment in amendments],
                 "successful": successful,
                 "decided": decided,
                 # A finite point list runs every point: no statistical stop holds one back.
@@ -1056,50 +939,6 @@ def replacement_policy(
             }
         )
     return policy
-
-
-def _append_amendment(
-    root: Path,
-    plan: Mapping[str, Any],
-    material_family: str,
-    amendments: Sequence[Mapping[str, Any]],
-    *,
-    rate: float,
-    reason: str,
-    registered_by: str,
-    storage_root: Path | str | None,
-) -> float:
-    """Publish the record after ``amendments``, read by the caller under the controller lock, atomically; return the current rate."""
-    if common.paths.resolve_generation_selected_pool_path(root).exists():
-        msg = "A sealed selected-success pool cannot change its minimum success rate."
-        raise RuntimeError(msg)
-    current = _current_rate(amendments)
-    if registered_by == "plan" and amendments:
-        msg = "A pre-registered plan rate must be the first amendment of its material."
-        raise ValueError(msg)
-    if registered_by == "explicit" and rate == current:
-        return current
-    if registered_by == "explicit" and rate > current:
-        msg = f"A minimum success rate can only be lowered: {rate} is above the current {current}."
-        raise ValueError(msg)
-    index = len(amendments) + 1
-    directory = common.paths.resolve_generation_material_amendments_directory(
-        plan["task"], plan["source_name"], material_family, storage_root=storage_root
-    )
-    _write_new_json(
-        root,
-        directory / f"amendment_{index:04d}.json",
-        {
-            "schema_kind": _AMENDMENT_SCHEMA_KIND,
-            "campaign_digest": plan["campaign_digest"],
-            "material_family": material_family,
-            "amendment_index": index,
-            "minimum_success_rate": rate,
-            "registered_by": registered_by,
-            "reason": reason.strip(),
-        },
-    )
-    return rate
 
 
 def amend_minimum_success_rate(
@@ -1129,52 +968,27 @@ def amend_minimum_success_rate(
         raise ValueError(msg)
     root = _root(task, campaign_name, storage_root)
     with common.locking.exclusive_file_lock(_controller_lock(root), blocking=True):
+        if common.paths.resolve_generation_selected_pool_path(root).exists():
+            msg = "A sealed selected-success pool cannot change its minimum success rate."
+            raise RuntimeError(msg)
         amendments = _material_amendments(plan, material_family, storage_root=storage_root)
-        current = _append_amendment(
-            root, plan, material_family, amendments, rate=rate, reason=reason, registered_by="explicit", storage_root=storage_root
-        )
-        return _current_rate(amendments), current
-
-
-def _authored_rate(campaign: config_service.CampaignConfig) -> float | None:
-    """Resolve the minimum success rate pre-registered by the campaign's Dataset plan, or ``None`` without a plan."""
-    from src.generation.cases import generation_cases_config as config_service  # noqa: PLC0415 -- runtime-only config materialization
-
-    return config_service.authored_minimum_success_rate(campaign.authored_value)
-
-
-def _rate_conflict(source_name: str, recorded: float | None, requested: float | None, *, material: str | None = None) -> ValueError:
-    """Return the refusal of a requested authored rate that differs from the one the Source records."""
-    subject = "The minimum success rate" if material is None else f"The minimum success rate of {material!r}"
-    return ValueError(
-        f"{subject} is pre-registered per Source: {source_name!r} records {recorded} from its authored plan, but the plan now "
-        f"requests {requested}. Restore the recorded value, lower it explicitly with amend-replacements, or create a new Source."
-    )
-
-
-def _register_authored_rate(root: Path, plan: Mapping[str, Any], rate: float | None, *, storage_root: Path | str | None) -> None:
-    """Pre-register a Dataset plan's minimum success rate for each material before the plan is frozen.
-
-    ``plan`` is the requested plan, frozen only after this registration, so its records are read without the plan binding;
-    a retry after an interrupted creation keeps the records of the same rate and refuses any other.
-    """
-    for material in _plan_materials(plan):
-        amendments = _recorded_amendments(plan, material, storage_root=storage_root)
-        recorded = amendments[0]["minimum_success_rate"] if amendments and amendments[0]["registered_by"] == "plan" else None
-        if recorded == rate:
-            continue
-        if rate is None or amendments:
-            raise _rate_conflict(plan["source_name"], recorded, rate, material=material)
-        _append_amendment(
-            root,
-            plan,
-            material,
-            amendments,
-            rate=rate,
-            reason="authored plan generation.minimum_success_rate",
-            registered_by="plan",
-            storage_root=storage_root,
-        )
+        current = _current_rate(plan, amendments)
+        if rate > current:
+            msg = f"A minimum success rate can only be lowered: {rate} is above the current {current}."
+            raise ValueError(msg)
+        if rate < current:
+            index = len(amendments) + 1
+            directory = common.paths.resolve_generation_material_amendments_directory(task, campaign_name, material_family, storage_root=storage_root)
+            record = {
+                "schema_kind": _AMENDMENT_SCHEMA_KIND,
+                "campaign_digest": plan["campaign_digest"],
+                "material_family": material_family,
+                "amendment_index": index,
+                "minimum_success_rate": rate,
+                "reason": reason.strip(),
+            }
+            _write_new_json(directory / f"amendment_{index:04d}.json", record)
+        return current, rate
 
 
 def execution_batch(campaign: config_service.CampaignConfig, reservation: Mapping[str, Any]) -> config_service.GenerationConfig:
@@ -1226,6 +1040,25 @@ def _replacement_assignment(parent: config_service.GenerationConfig, design: Map
     return assignment
 
 
+def _next_replacement_point(
+    science: Mapping[str, Any], target_slot: int, earlier: Sequence[Mapping[str, Any]], solved: Collection[int]
+) -> int | None:
+    """Return the design point of the next replacement for one slot after the designs of its batch's ``earlier`` replacements.
+
+    A natural design continues after its originals, as every design did under the former recipe. A twin goes on from the test
+    point of its slot, around the ``solved`` test points, to the first that no twin of its unit and tail has had; ``None``
+    without one.
+    """
+    slots = {item["case_index"]: item for item in science["assignments"]}
+    if "base_design" not in science["parameter_ood"]:
+        return len(slots) + len(earlier)
+    start = slots[target_slot]["design_index"]
+    twins = [*slots.values(), *({**slots[design["target_slot"]], "design_index": design["design_index"]} for design in earlier)]
+    moved = [(twin["ood_unit_id"], sampling_service.ood_tail_index(science["material"], twin)) for twin in (slots[target_slot], *twins)]
+    used = {twin["design_index"] for twin, unit_and_tail in zip(twins, moved[1:], strict=True) if unit_and_tail == moved[0]}
+    return min(set(solved) - used, key=lambda point: (point <= start, point), default=None)
+
+
 def _resolved_replacement_batch(
     campaign: config_service.CampaignConfig,
     parent: config_service.GenerationConfig,
@@ -1260,10 +1093,17 @@ def _resolved_replacement_batch(
 def replacement_batch_from_reservation(
     campaign: config_service.CampaignConfig,
     reservation: Mapping[str, Any],
+    earlier: Sequence[Mapping[str, Any]],
     *,
+    solved: Collection[int] = (),
     storage_root: Path | str | None = None,
 ) -> config_service.GenerationConfig:
-    """Reconstruct a published replacement from its frozen assignment, without mutable YAML, a new campaign or a new draw."""
+    """Reconstruct a published replacement from its frozen assignment, without mutable YAML, a new campaign or a new draw.
+
+    ``earlier`` holds the replacement reservations before this one in their order. They name the points already used, and a
+    twin takes one of its material's ``solved`` test points, so the replacement must hold exactly the point that its planning
+    gave it.
+    """
     design = reservation.get("design_evidence")
     if (
         reservation.get("origin") != "replacement"
@@ -1283,6 +1123,7 @@ def replacement_batch_from_reservation(
         msg = "Replacement reservation lacks its frozen parent batch."
         raise ValueError(msg)
     parent = matches[0]
+    designs = [item["design_evidence"] for item in earlier if item["batch_id"] == parent.batch_id]
     plan = load_campaign_plan(campaign.profile.id, campaign.source_name, storage_root=storage_root)
     if (
         plan["campaign_digest"] != campaign.campaign_digest
@@ -1290,8 +1131,9 @@ def replacement_batch_from_reservation(
         != (campaign.profile.id, campaign.source_name, campaign.campaign_digest)
         or design.get("parent_batch_id") != parent.batch_id
         or design.get("parent_scientific_config_digest") != parent.scientific_config_digest
-        or design.get("design_index") != len(parent.case_indices) + ordinal - 1
         or design["target_slot"] not in parent.assignments
+        or ordinal != len(designs) + 1
+        or design["design_index"] != _next_replacement_point(parent.scientific_values, design["target_slot"], designs, solved)
         or reservation.get("material_family") != parent.material_family
         or reservation.get("case_id") != f"case_{case_index:04d}"
         or design.get("batch_locator_regime") != _replacement_locators(parent, design)[1]
@@ -1310,16 +1152,18 @@ def materialize_replacement_batch(
     *,
     storage_root: Path | str | None = None,
 ) -> config_service.GenerationConfig:
-    """Derive the one-case replacement batch that executes the next unused point of the batch's own design.
+    """Derive the one-case replacement batch that executes the next unused point of the batch's design.
 
     The k-th replacement of a batch of N originals takes design point N + k - 1, so replacements are prefix-stable. A
-    parameter-OOD replacement takes the unit and tail of the failed slot it fills, so the accepted counts stay balanced.
+    parameter-OOD replacement takes the unit and tail of the slot it fills, whose twin or base case failed, so the accepted
+    counts stay balanced, on the next solved test point that no twin of the unit and tail has used (``_bind_twins``).
 
     Raises
     ------
     NoReplacementError
-        If the batch's records, read here, leave no success deficit or its material's minimum success rate stops it; a
-        decision recorded after the caller's own check leads here, so the caller ends planning for this batch.
+        If the batch's records, read here, leave no success deficit, its material's minimum success rate stops it or a twin
+        still waits for the test design; a decision recorded after the caller's own check leads here, so the caller ends
+        planning for this batch.
     RuntimeError
         If a primary of the material is undecided or unreserved, or no failed target slot is free.
 
@@ -1341,7 +1185,6 @@ def materialize_replacement_batch(
     material_records = [row for row in records if row["reservation"]["material_family"] == material]
     batch_records = [row for row in material_records if row["reservation"]["batch_id"] == batch_id]
     target = len(parent.case_indices)
-    primaries = [row for row in batch_records if row["reservation"]["origin"] == "primary"]
     material_primaries = [row for row in material_records if row["reservation"]["origin"] == "primary"]
     if len(material_primaries) != plan["selected_targets"][material]:
         msg = "All material primary slots must be reserved before allocating a replacement case ID."
@@ -1352,23 +1195,22 @@ def materialize_replacement_batch(
     if selection_service.replacement_deficit(batch_records, target=target) < 1:
         msg = "The batch needs no replacement: its success deficit is closed after active replacement work."
         raise NoReplacementError(msg)
-    rate = _current_rate(_material_amendments(plan, material, storage_root=storage_root))
+    rate = _current_rate(plan, _material_amendments(plan, material, storage_root=storage_root))
     if selection_service.success_rate_stopped(*selection_service.decided_counts(material_records), minimum_success_rate=rate):
         msg = "The material is stopped by its minimum success rate and admits no replacement."
         raise NoReplacementError(msg)
-    failed = sorted((row for row in primaries if row["decision"]["outcome"] == "failed"), key=lambda row: row["reservation"]["case_id"])
-    occupied_slots = {
-        row["reservation"]["target_slot"]
-        for row in batch_records
-        if row["reservation"]["origin"] == "replacement" and (row["decision"] is None or row["decision"]["outcome"] == "successful")
-    }
-    available = [row for row in failed if row["reservation"]["target_slot"] not in occupied_slots]
+    available = selection_service.unfilled_originals(batch_records)
     if not available:
         msg = "Replacement deficit has no settled failed target slot."
         raise RuntimeError(msg)
     failed_primary = available[0]
     target_slot = int(failed_primary["reservation"]["target_slot"])
-    ordinal = sum(row["reservation"]["origin"] == "replacement" for row in batch_records) + 1
+    twins = "base_design" in parent.scientific_values["parameter_ood"]
+    if twins and "next_point" not in failed_primary:
+        msg = "A twin is replaced only once every success of its material's test design is known."
+        raise NoReplacementError(msg)
+    earlier = [row["reservation"]["design_evidence"] for row in batch_records if row["reservation"]["origin"] == "replacement"]
+    ordinal = len(earlier) + 1
     case_index = len(material_records) + 1
     design = {
         "schema_kind": _REPLACEMENT_DESIGN_SCHEMA_KIND,
@@ -1377,7 +1219,7 @@ def materialize_replacement_batch(
         "parent_failed_case_id": failed_primary["reservation"]["case_id"],
         "candidate_id": "",
         "candidate_ordinal": ordinal,
-        "design_index": target + ordinal - 1,
+        "design_index": failed_primary["next_point"] if twins else _next_replacement_point(parent.scientific_values, target_slot, earlier, ()),
         "target_slot": target_slot,
         "material_case_index": case_index,
         "batch_locator_regime": "",
@@ -1385,7 +1227,8 @@ def materialize_replacement_batch(
     design["batch_locator_regime"] = _replacement_locators(parent, design)[1]
     design["candidate_id"] = _replacement_candidate_id(design)
     final = _resolved_replacement_batch(campaign, parent, design)
-    sampling_service.sample_case(final, case_index)
+    if not twins:  # a twin that sampling refuses is decided with its inputs
+        sampling_service.sample_case(final, case_index)
     return final
 
 
@@ -1468,8 +1311,6 @@ def campaign_from_frozen_run(
             source_path=source_path,
             profile=profile,
             material_family=str(item["material_family"]),
-            material_role="source",
-            evaluation_regime="parameter_extension" if item["sampling_regime"] == "parameter_ood" else "reference_range",
             sampling_regime=str(item["sampling_regime"]),
             batch_name=str(item["batch_name"]),
             scientific_values=copy.deepcopy(item["scientific_values"]),
@@ -1492,36 +1333,34 @@ def campaign_from_frozen_run(
         authored_value=copy.deepcopy(plan.get("authored_value")),
         campaign_name=plan["campaign_name"],
         campaign_digest=plan["campaign_digest"],
-        package_request_digest=common.serialization.canonical_json_sha256([]),
         campaign_id=plan["campaign_id"],
         campaign_purpose=plan["campaign_purpose"],
         domain_profile=str(plan["domain_profile"]),
-        evaluation_regimes=(),
         profile=profile,
         template=template,
         material_inventory=tuple(plan["materials"]),
-        material_memberships={},
-        membership={},
         source_registry=copy.deepcopy(plan["source_registry"]),
         source_files=source_paths,
         total_case_count=int(plan["total_case_count"]),
         batches=batches,
-        dataset_packages=(),
         duplicate_case_input_policy=plan["duplicate_case_input_policy"],
         execution_values=copy.deepcopy(plan["execution_values"]),
         root_seed=int(plan["root_seed"]),
         designs=copy.deepcopy(plan["original_design_sizes"]),
         selected_targets={material: int(count) for material, count in plan["selected_targets"].items()},
-        composition_sources=tuple(copy.deepcopy(plan.get("composition_sources", ()))),
         scientific_overrides=copy.deepcopy(plan["scientific_overrides"]),
         producer_identity=copy.deepcopy(plan["producer_identity"]),
         execution_overrides=copy.deepcopy(plan.get("execution_overrides", {})),
         point_list=copy.deepcopy(plan.get("point_list")),
     )
+    records = candidate_records(task, name, storage_root=storage)
+    solved = {material: _solved_points(_test_cases(plan, material, records)) for material in _plan_materials(plan)}
+    reservations = [row["reservation"] for row in records if row["reservation"]["origin"] == "replacement"]
     replacements = tuple(
-        replacement_batch_from_reservation(campaign, row["reservation"], storage_root=storage)
-        for row in candidate_records(task, name, storage_root=storage)
-        if row["reservation"]["origin"] == "replacement"
+        replacement_batch_from_reservation(
+            campaign, reservation, reservations[:position], solved=solved[reservation["material_family"]], storage_root=storage
+        )
+        for position, reservation in enumerate(reservations)
     )
     if len({batch.batch_name for batch in (*batches, *replacements)}) != len(batches) + len(replacements):
         msg = "Frozen replacement batch names are duplicated."

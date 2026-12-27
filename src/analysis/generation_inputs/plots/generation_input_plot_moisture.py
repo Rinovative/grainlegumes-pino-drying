@@ -86,7 +86,7 @@ def moisture_comparison(
             mean_a=mean_a,
             second=second,
             mean_b=mean_b,
-            same_dataset=(mean_a.batch_identity == mean_b.batch_identity),
+            same_dataset=(mean_a.batch_storage_name == mean_b.batch_storage_name),
         ),
     )
 

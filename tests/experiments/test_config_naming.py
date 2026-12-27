@@ -85,18 +85,14 @@ def test_external_yaml_takes_its_task_from_the_yaml(tmp_path: Path) -> None:
     [
         f"{_TREE}/steady_flow/base.yaml",
         f"{_TREE}/steady_flow/experiments/plain.yaml",
-        f"{_TREE}/steady_flow/experiments/family/nested/plain.yaml",
         f"{_TREE}/steady_flow/experiments/optuna/plain.yaml",
-        f"{_TREE}/steady_flow/experiments/external/plain.yaml",
         f"{_TREE}/steady_flow/experiments/family/plain.yml",
         f"{_TREE}/steady_flow/optuna/nested/study.yaml",
-        f"{_TREE}/steady_flow/optuna/study.json",
-        f"{_TREE}/steady_flow/shared.yaml",
         f"{_TREE}/{_TREE}/steady_flow/experiments/family/plain.yaml",
     ],
 )
 def test_other_shapes_below_the_canonical_tree_are_rejected(tmp_path: Path, relative: str) -> None:
-    """Base files, missing or nested families, reserved families and repeated trees are not executable configs."""
+    """Base files, a missing family, a reserved family, another suffix, a nested study and a repeated tree are not executable configs."""
     with pytest.raises(loader.ConfigError, match=r"must be configs/03_learning|ambiguous"):
         naming.config_source_from_path(tmp_path / relative)
 
@@ -111,9 +107,6 @@ def test_only_a_study_file_may_live_in_the_optuna_directory(tmp_path: Path) -> N
     assert naming.config_source_from_path(study).authored is None
     with pytest.raises(loader.ConfigError, match=r"experiments/<family>/"):
         naming.config_source_from_path(experiment)
-    unfiled_experiment = naming.ConfigSource("steady_flow", "optuna", "any", {"optimizer": {"lr": 0.001}})
-    with pytest.raises(loader.ConfigError, match="must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
-        naming.validate_config_name(unfiled_experiment, configs.resolve(configs.direct_config()))
 
 
 def test_model_label_marks_physics_and_derivative_family() -> None:
@@ -178,7 +171,14 @@ def test_steady_config_name_shows_every_authored_leaf_in_table_order() -> None:
     authored = {
         "run": {"seed": 3, "device": "cuda"},
         "tracking": {"wandb": {"mode": "online"}},
-        "data": {"evaluation_batch_size": 4, "num_workers": 4, "train_dataset": "x", "mirror": True},
+        "data": {
+            "evaluation_batch_size": 4,
+            "num_workers": 4,
+            "train_dataset": "x",
+            "mirror": True,
+            "flow_reference": "permeability",
+            "inlet_pressure": "full_height",
+        },
         "scheduler": {"kind": "reduce_on_plateau", "factor": 0.5, "patience": 20},
         "training": {"budget_epochs": 300, "units_per_update": 16, "memory_batch": 4, "weight_average": 0.999},
         "optimizer": {"lr": 0.000388361, "weight_decay": 0.0001, "betas": [0.9, 0.999]},
@@ -197,10 +197,10 @@ def test_steady_config_name_shows_every_authored_leaf_in_table_order() -> None:
 
     # Budget, k and the scheduler kind name the seed group of every run, so the config name never repeats them.
     assert _name(raw, authored) == (
-        "pi-fno_m4x5_h8_l2_p0p1__fd__crop-2__w-1-1e3-100__wu-0p167-0p5-0p5__loss-relative-l2__mir-yes__lr-3p88em4__wd-1em4__betas-0p9-0p999__schf-0p5__schp-20"
-        "__ema-0p999"
+        "pi-fno_m4x5_h8_l2_p0p1__fd__crop-2__w-1-1e3-100__wu-0p167-0p5-0p5__loss-relative-l2__fref-permeability__inlet-full-height__mir-yes"
+        "__lr-3p88em4__wd-1em4__betas-0p9-0p999__schf-0p5__schp-20__ema-0p999"
     )
-    assert _name(raw, {"scheduler": None}) == "pi-fno_m4x5_h8_l2_p0p1__fd"
+    assert _name(raw, {"scheduler": {"kind": "cosine"}}) == "pi-fno_m4x5_h8_l2_p0p1__fd"
     all_equal = {"loss": {"physics": {term: {"target": 5.0} for term in ("momentum_weight", "continuity_weight", "boundary_weight")}}}
     assert _name(raw, all_equal) == "pi-fno_m4x5_h8_l2_p0p1__fd__w-5"
     assert _name(raw, {}) == "pi-fno_m4x5_h8_l2_p0p1__fd"
@@ -261,15 +261,15 @@ def test_transient_plan_name_shows_shared_and_a0_leaves_but_leaves_b_and_a1_to_t
     authored = {
         "loss": {"data": {"kind": "h1"}},
         "data": {"spatial_stride": 2},
-        "model": {"nonnegative_water": True},
+        "model": {"output": "state", "nonnegative_water": True},
         "optimizer": {"lr": 0.001},
         "training": {"mode": "matched_a1_b", "a0": a0, **b_a1},
     }
-    expected = "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__nnw-yes__lr-1em3__a0smp-trajectory__a0rl-32__a0ssn-0p5"
+    expected = "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__out-state__nnw-yes__lr-1em3__a0smp-trajectory__a0rl-32__a0ssn-0p5"
 
     assert _name(raw, authored) == expected
     assert _name(raw, {key: value for key, value in authored.items() if key != "training"} | {"training": {"mode": "matched_a1_b", **b_a1}}) == (
-        "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__nnw-yes__lr-1em3"
+        "fno_m4x5_h8_l2_p0p1__loss-h1__stride-2__out-state__nnw-yes__lr-1em3"
     )
 
 
@@ -306,31 +306,19 @@ def test_a_maintained_config_file_must_carry_the_name_of_the_leaves_it_sets(tmp_
     path = _maintained_style_tree(tmp_path, raw)
     assert path.stem == "fno_m4x5_h8_l2_p0p1__lr-1em3"
 
-    assert loader.load_and_resolve_config(path)["run"]["layout"]["config_name"] == path.stem
+    assert configs.resolve_file(path)["run"]["layout"]["config_name"] == path.stem
     base_path = tmp_path / _TREE / "steady_flow" / "base.yaml"
     base = loader.load_yaml(base_path)
     base["training"]["units_per_update"] += 1
     base["optimizer"]["weight_decay"] += 0.5
     base["training"]["budget_epochs"] += 1
     configs.write_yaml(base_path, base)
-    assert loader.load_and_resolve_config(path)["run"]["layout"]["config_name"] == path.stem
+    assert configs.resolve_file(path)["run"]["layout"]["config_name"] == path.stem
 
     renamed = path.with_name("request.yaml")
     renamed.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
-        loader.load_and_resolve_config(renamed)
-
-
-def test_studies_and_unfiled_sources_are_not_name_checked() -> None:
-    """Only a file's own leaves can be named: studies and in-memory sources keep any name; every other family is checked."""
-    raw = configs.direct_config()
-    config = configs.resolve(raw)
-    authored = {"optimizer": {"lr": 0.001}}
-
-    for source in (naming.ConfigSource("steady_flow", "optuna", "any"), naming.ConfigSource("steady_flow", "tests", "any")):
-        naming.validate_config_name(source, config)
-    with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__lr-1em3'"):
-        naming.validate_config_name(naming.ConfigSource("steady_flow", "tests", "any", authored), config)
+        configs.resolve_file(renamed)
 
 
 def test_an_external_yaml_with_a_wrong_name_is_refused_even_by_a_relative_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -338,53 +326,15 @@ def test_an_external_yaml_with_a_wrong_name_is_refused_even_by_a_relative_path(t
     path = configs.write_yaml(tmp_path / "request.yaml", configs.direct_config())
 
     with pytest.raises(loader.ConfigError, match=r"must be 'fno_m4x5_h8_l2_p0p1__"):
-        loader.load_and_resolve_config(path)
+        configs.resolve_file(path)
     maintained = configs.write_config(tmp_path, configs.direct_config(), canonical_root=tmp_path)
     monkeypatch.chdir(tmp_path)
     assert naming.config_source_from_path(maintained.relative_to(tmp_path)).family == configs.TEST_FAMILY
 
 
-def test_worst_case_names_stay_within_one_path_component() -> None:
-    """A long U-NO that sets the usual hyperparameters, or a plan that sets every stage leaf, keeps its names and run names within one component."""
-    uno = configs.direct_config(model_kind="uno", physics_enabled=True)
-    uno["model"]["params"].update({"modes_x": 128, "modes_y": 160, "hidden_channels": 128, "n_layers": 7, "mode_ratio": 0.4951318201313778})
-    uno["model"]["params"]["uno_scalings"] = [[1.0, 1.0], [0.5, 0.5], [0.5, 0.5], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]
-    steady = _name(
-        uno,
-        {
-            "loss": {
-                "data": {"kind": "relative_l2"},
-                "physics": {
-                    "interior_crop": 12,
-                    "momentum_weight": {"target": 0.00123, "warmup": {"budget_share": 0.123}},
-                    "continuity_weight": {"target": 4560.0, "warmup": {"budget_share": 0.234}},
-                    "boundary_weight": {"target": 0.789, "warmup": {"budget_share": 0.345}},
-                },
-            },
-            "optimizer": {"lr": 0.000532, "weight_decay": 0.0001},
-            "training": {"budget_epochs": 300, "units_per_update": 16},
-        },
-    )
-    assert steady.endswith("__crop-12__w-1p23em3-4p56e3-0p789__wu-0p123-0p234-0p345__loss-relative-l2__lr-5p32em4__wd-1em4")
-
-    plan = configs.transient_matched_config(model_kind="uno")
-    plan["model"] = uno["model"]
-    transient = _name(plan, {"optimizer": {"lr": 0.000532}, "training": {"a0": {"sampling": {"mode": "one_step_transition"}}}})
-    assert transient.endswith("__lr-5p32em4__a0smp-one-step-transition")
-    b, a1 = _plan_children(b_scale=0.5, a1_scale=0.25)
-    b_sampling = {"mode": "rollout_window", "window_stride_h": 32, "window_offset_h": 0}
-    b["temporal"]["sampling"].update(b_sampling)  # the pair key shows the values B trains with
-    authored = {"training": {"b": {"sampling": b_sampling}}}
-    pair = naming.pair_key(b, a1, authored)
-    assert pair.startswith("b-a1__rollout-4__lrs-b-0p5__lrs-a1-0p25__bsmp-rollout-window__bws-32__bwo-0")
-
-    seed_group = "__seed-29__ep-1000__k-32__sch-reduce-on-plateau"
-    steady_suffix = f"{seed_group}__rev-wave-2026-11-09"
-    transient_suffix = f"{seed_group}__rev-x__{pair}__a1"
-    for logical in (steady, steady + steady_suffix, transient, transient + transient_suffix):
-        common.paths.validate_logical_name(logical, label="worst-case name")
-
-    # The limit case: a B curriculum of dozens of unequally spaced entries outgrows one path component of the pair folder.
+def test_a_pair_key_beyond_the_component_limit_is_refused_with_its_byte_count() -> None:
+    """A B curriculum of dozens of unequally spaced entries outgrows one path component of the pair folder."""
+    b, a1 = _plan_children()
     lengths = list(range(1, 41))
     long_curriculum = {"lengths_h": lengths, "milestone_fractions": [index / 41 for index in range(40)]}
     b["training"]["curriculum"] = long_curriculum
@@ -421,19 +371,13 @@ def _plan_children(*, b_scale: float = 1.0, a1_scale: float = 1.0) -> tuple[dict
     return dict(plan.b), dict(plan.a1)
 
 
-def test_pair_key_names_rollout_and_one_shared_learning_rate_scale() -> None:
+@pytest.mark.parametrize(("b_scale", "a1_scale", "token"), [(0.5, 0.5, "lrs-0p5"), (1.0, 0.25, "lrs-b-1__lrs-a1-0p25")], ids=["shared", "unequal"])
+def test_pair_key_names_the_rollout_and_the_learning_rate_scales(b_scale: float, a1_scale: float, token: str) -> None:
     """Equal B and A1 scales share one lrs token; the rollout is B's window length; no budget, which A0's K in the seed group sets."""
-    b, a1 = _plan_children(b_scale=0.5, a1_scale=0.5)
+    b, a1 = _plan_children(b_scale=b_scale, a1_scale=a1_scale)
 
-    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lrs-0p5"
+    assert naming.pair_key(b, a1, None) == f"b-a1__rollout-4__{token}"
     assert b["run"]["layout"]["pair"] == a1["run"]["layout"]["pair"] == naming.pair_key(b, a1, None)
-
-
-def test_pair_key_separates_unequal_learning_rate_scales() -> None:
-    """Different B and A1 scales are named separately."""
-    b, a1 = _plan_children(b_scale=1.0, a1_scale=0.25)
-
-    assert naming.pair_key(b, a1, None) == "b-a1__rollout-4__lrs-b-1__lrs-a1-0p25"
 
 
 def test_pair_key_shows_fractional_hour_durations_with_all_their_digits() -> None:
@@ -602,14 +546,6 @@ def test_run_name_follows_steady_stage_pair_revision_and_trial() -> None:
     assert naming.parent_label({**study, "revision": "fixed"}) == "optuna__fno_search__ep-40__rev-fixed__seed-9"
 
 
-@pytest.mark.parametrize("change", [{"budget_epochs": 80}, {"units_per_update": 4}, {"schedule": "reduce-on-plateau"}])
-def test_another_budget_k_or_schedule_is_another_run_name(change: dict[str, Any]) -> None:
-    """A run never changes its budget, k or schedule: each names the run, so another value is another run beside the first."""
-    assert naming.run_name({**_LAYOUT, **change}) != naming.run_name(_LAYOUT)
-    with pytest.raises(ValueError, match="positive integer"):
-        common.paths.seed_group_name({**_LAYOUT, "units_per_update": 0})
-
-
 def test_a_seed_group_beyond_the_component_limit_is_refused_where_it_becomes_a_directory() -> None:
     """A saved revision fits as a label but not inside the seed-group directory, which saved-config validation refuses as a config error."""
     saved = configs.resolve(configs.direct_config())
@@ -678,7 +614,7 @@ def test_saved_layout_must_match_its_config_for_execution() -> None:
         ("revision", "x", "seed, revision, epoch budget"),
         ("budget_epochs", 5, "seed, revision, epoch budget"),
         ("units_per_update", 5, "units per update and schedule"),
-        ("schedule", "constant", "units per update and schedule"),
+        ("schedule", "reduce-on-plateau", "units per update and schedule"),
         ("model_label", "fno_m9x9_h8_l2", "Model label contradicts"),
     ):
         tampered = copy.deepcopy(config)

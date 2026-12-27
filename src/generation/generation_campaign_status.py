@@ -1,10 +1,9 @@
-"""Render concise human and campaign-monitor views of canonical campaign status.
+"""Render the readable summary and the driver's live board of canonical campaign status.
 
 Responsibilities:
   - Format deterministic per-case scheduler and runtime progress evidence and one line per campaign node job
   - Show the fresh admissions against the effective admission cap, marking a derived cap as following the plan rates
-  - Derive stable state and solver-advancement render signatures
-  - Bound automatic active-case output without hiding explicit status detail
+  - Name the solved twins beside a failed base case and the twin slots without a further test point, which no deficit shows
   - Summarize each recorded per-case QA field of the successful cases (median, minimum, maximum, three largest cases),
     a field without any finite value as n=0
   - Render the driver's live board (one line per case and the counts) at state changes, and one compact line per running case every minute
@@ -36,22 +35,18 @@ from src import common
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-_MONITOR_RECORD_KIND = "campaign-monitor"
 _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3_600
-_MAX_ACTIONABLE_DETAILS = 20
 _MAX_RECENT_FAILURES = 3
 _QA_LARGEST_CASES = 3
 _MAX_OLDER_FAILURE_GROUPS = 8
 _MAX_REASON_CHARACTERS = 160
 _MAX_EVIDENCE_PATH_CHARACTERS = 80
 _STORAGE_DOMAIN_NAMES = frozenset({"01_generation", "02_datasets", "03_experiments"})
-_UNSAFE_CAPACITY_STATUS_PREFIX = "Unsafe COMSOL capacity-checkout status artifact:"
 _CASE_SUMMARY_LABELS = (
     "successful",
     "running",
     "scheduler_pending",
-    "license_blocked",
     "not_admitted",
     "failed",
 )
@@ -62,7 +57,6 @@ _FAILED_CASE_STATES = frozenset(
         "exports_failed",
         "conversion_failed",
         "publication_failed",
-        "case_reconciliation_failed",
     }
 )
 _PRE_SOLVER_RUNTIME_PHASES = frozenset(
@@ -78,8 +72,6 @@ _SLURM_ELAPSED = re.compile(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d{2})\Z")
 _WAITING_WORDS = {
     "scheduler_pending": "queued in Slurm",
     "pending": "queued in Slurm",
-    "license_blocked": "waiting for a COMSOL license",
-    "admission_waiting": "waiting for admission",
     "never_started": "not started yet",
 }
 # The campaign's reason for a case whose scheduler step ended COMPLETED without result evidence visible to the driver's node.
@@ -198,12 +190,8 @@ def _case_bucket(case: Mapping[str, Any]) -> str:
         return "failed"
     if state in {"running", "active"}:
         return "running"
-    if state == "license_blocked":
-        return "license_blocked"
     if state in {"scheduler_pending", "pending", "scheduler_unknown"}:
         return "scheduler_pending"
-    if state == "admission_waiting":
-        return "running"  # a reservation has entered admission and counts towards the Admission line
     if state == "never_started":
         return "not_admitted"
     return "failed"
@@ -267,9 +255,6 @@ def _active_case_lines(case: Mapping[str, Any]) -> list[str]:
         last_result = _bounded_text(runtime.get("last_license_result"), maximum=_MAX_REASON_CHARACTERS)
         if last_result is not None:
             lines.append(f"  checkout_result={last_result}")
-        recovered = case.get("status_artifact_recovery_count")
-        if isinstance(recovered, int) and not isinstance(recovered, bool) and recovered > 0:
-            lines.append("  status_artifact=recovered")
     if phase in {"stationary_airflow", "transient_drying"} and runtime.get("parser_state") == "available":
         solver_values = (
             ("simulated_time", _format_simulated_time(runtime.get("simulated_time_seconds"))),
@@ -317,52 +302,6 @@ def _scheduler_pending_lines(case: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _license_blocked_lines(case: Mapping[str, Any]) -> list[str]:
-    """Return concise operational license retry detail without raw evidence."""
-    lines = [_case_heading(case, include_runtime=False), "  state=license_blocked"]
-    reason = _bounded_text(case.get("reason"), maximum=_MAX_REASON_CHARACTERS)
-    if reason is not None:
-        lines.append(f"  reason={reason}")
-    window = case.get("in_allocation_license_window")
-    if isinstance(window, dict):
-        realised = _float_value(window.get("realised_window_seconds"))
-        checkouts = _available_text(window.get("checkout_attempt_count"))
-        window_parts = []
-        if realised is not None:
-            window_parts.append(f"window={realised:.0f} s")
-        if checkouts is not None:
-            window_parts.append(f"checkouts={checkouts}")
-        if window_parts:
-            lines.append(f"  {'  '.join(window_parts)}")
-    recovered = case.get("status_artifact_recovery_count")
-    if isinstance(recovered, int) and not isinstance(recovered, bool) and recovered > 0:
-        lines.append(f"  status_artifacts_recovered={recovered}")
-    retry = case.get("temporary_license_retry")
-    if isinstance(retry, dict):
-        retry_parts = []
-        for name, value in (
-            ("retry", retry.get("retry_count")),
-            ("next_retry", retry.get("next_retry_at")),
-        ):
-            rendered = _available_text(value)
-            if rendered is not None:
-                retry_parts.append(f"{name}={rendered}")
-        if retry_parts:
-            lines.append(f"  {'  '.join(retry_parts)}")
-        wait = _available_text(retry.get("cumulative_wait_seconds"))
-        if wait is not None:
-            lines.append(f"  cumulative_wait={wait} s")
-    return lines
-
-
-def _failure_reason(case: Mapping[str, Any]) -> str | None:
-    """Return the bounded reason of one failed work unit in words."""
-    raw_reason = case.get("reason")
-    if isinstance(raw_reason, str) and raw_reason.startswith(_UNSAFE_CAPACITY_STATUS_PREFIX):
-        return "Unowned or unsupported COMSOL status artifact."
-    return _bounded_text(raw_reason, maximum=_MAX_REASON_CHARACTERS)
-
-
 def _failed_case_lines(case: Mapping[str, Any]) -> list[str]:
     """Return compact actionable failure detail with bounded evidence references."""
     lines = [_case_heading(case)]
@@ -373,24 +312,10 @@ def _failed_case_lines(case: Mapping[str, Any]) -> list[str]:
         if rendered is not None:
             details.append(f"{name}={rendered}")
     lines.append(f"  {'  '.join(details)}")
-    reason = _failure_reason(case)
+    reason = _bounded_text(case.get("reason"), maximum=_MAX_REASON_CHARACTERS)
     if reason is not None:
         lines.append(f'  reason="{reason}"')
-    reconciliation = case.get("case_reconciliation")
-    if isinstance(reconciliation, dict):
-        category = _bounded_text(
-            reconciliation.get("failure_category"),
-            maximum=_MAX_REASON_CHARACTERS,
-        )
-        parts = [] if category is None else [f"category={category}"]
-        parts.extend(
-            (
-                f"scientific_success_valid={str(reconciliation.get('scientific_success_valid') is True).lower()}",
-                f"admission_continues={str(reconciliation.get('admission_continues') is True).lower()}",
-            )
-        )
-        lines.append(f"  {'  '.join(parts)}")
-    evidence = _compact_evidence_path(case.get("case_reconciliation_evidence_path") or case.get("evidence_path"))
+    evidence = _compact_evidence_path(case.get("evidence_path"))
     if evidence is not None:
         lines.append(f"  evidence={evidence}")
     return lines
@@ -423,21 +348,6 @@ def _completed_case_lines(case: Mapping[str, Any]) -> list[str]:
     terminal = _terminal_value_parts(case)
     if terminal:
         lines.append(f"  {'  '.join(terminal)}")
-    reconciliation = case.get("case_reconciliation")
-    if isinstance(reconciliation, dict):
-        category = _bounded_text(
-            reconciliation.get("failure_category"),
-            maximum=_MAX_REASON_CHARACTERS,
-        )
-        evidence = _compact_evidence_path(case.get("case_reconciliation_evidence_path"))
-        parts = []
-        if category is not None:
-            parts.append(f"presentation={category}")
-        parts.append(f"scientific_success_valid={str(reconciliation.get('scientific_success_valid') is True).lower()}")
-        parts.append(f"admission_continues={str(reconciliation.get('admission_continues') is True).lower()}")
-        if evidence is not None:
-            parts.append(f"evidence={evidence}")
-        lines.append(f"  {'  '.join(parts)}")
     return lines
 
 
@@ -506,11 +416,7 @@ def _normalized_failure_class(case: Mapping[str, Any]) -> str:
     """Return one bounded stable failure category without raw diagnostics."""
     state = _available_text(case.get("classified_state")) or _text(case.get("state"))
     stage = _available_text(case.get("failure_stage"))
-    if state == "case_reconciliation_failed":
-        return state
-    if stage is None:
-        return state
-    return f"{stage}:{state}"
+    return state if stage is None else f"{stage}:{state}"
 
 
 def _older_failure_rows(cases: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -583,26 +489,15 @@ def _case_qa_rows(cases: Sequence[Mapping[str, Any]]) -> list[str]:
     return rows
 
 
-def _actionable_section(
-    lines: list[str],
-    title: str,
-    cases: Sequence[Mapping[str, Any]],
-    *,
-    maximum: int | None,
-    renderer: Any,
-) -> None:
-    """Append bounded deterministic detail for one actionable presentation state."""
+def _actionable_section(lines: list[str], title: str, cases: Sequence[Mapping[str, Any]], *, renderer: Any) -> None:
+    """Append deterministic detail for one actionable presentation state."""
     if not cases:
         return
     records: list[str] = []
-    visible = cases if maximum is None else cases[:maximum]
-    for index, case in enumerate(visible):
+    for index, case in enumerate(cases):
         if index:
             records.append("")
         records.extend(renderer(case))
-    displayed = len(visible)
-    if maximum is not None and displayed < len(cases):
-        records.insert(0, f"displayed={displayed}  additional={len(cases) - displayed}")
     _append_section(lines, title, records)
 
 
@@ -622,21 +517,13 @@ def _node_job_lines(status: Mapping[str, Any]) -> list[str]:
         parts.append(f"unresolved={_text(job.get('unresolved_dispatches'))}")
         if job.get("draining") is True:
             parts.append("draining")
-        if job.get("cancel_published") is True:
-            parts.append("cancel_published")
-        if job.get("lease") not in {None, "ok"}:
-            parts.append(f"lease={_text(job.get('lease'))}")
         lines.append(f"Node job: {'  '.join(parts)}")
     if status.get("node_job_intent") is not None:
         lines.append(f"Node job submission unresolved: token={_text(status.get('node_job_intent'))}")
     return lines
 
 
-def format_campaign_status_summary(
-    status: Mapping[str, Any],
-    *,
-    max_active_cases: int | None = None,
-) -> str:
+def format_campaign_status_summary(status: Mapping[str, Any]) -> str:
     """
     Format canonical campaign status as a concise human summary.
 
@@ -644,8 +531,6 @@ def format_campaign_status_summary(
     ----------
     status : Mapping[str, Any]
         Result returned by the canonical campaign-status service.
-    max_active_cases : int | None, optional
-        Maximum active cases to render. ``None`` renders every active case.
 
     Returns
     -------
@@ -658,9 +543,6 @@ def format_campaign_status_summary(
     canonical completed-case validation.
 
     """
-    if max_active_cases is not None and (isinstance(max_active_cases, bool) or max_active_cases < 1):
-        message = "max_active_cases must be a positive integer or None."
-        raise ValueError(message)
     cases = _case_inventory(status)
     buckets = {name: [case for case in cases if _case_bucket(case) == name] for name in _CASE_SUMMARY_LABELS}
     submission = status.get("submission_config")
@@ -687,30 +569,23 @@ def format_campaign_status_summary(
         ("Cases: " + "  ".join(f"{name}={case_counts[name]}" for name in _CASE_SUMMARY_LABELS) + f"  total={len(cases)}"),
         f"Admission: {_text(admission_values.get('count'))}/{maximum}",
     ]
-    runnable_work_remains = any(
-        buckets[name]
-        for name in (
-            "running",
-            "scheduler_pending",
-            "license_blocked",
-            "not_admitted",
-        )
-    )
+    counts = status.get("counts")
+    if isinstance(counts, dict) and (counts.get("unpaired") or counts.get("exhausted")):
+        lines.append(f"Twins: solved beside a failed base case={counts['unpaired']}  slots without a further test point={counts['exhausted']}")
+    runnable_work_remains = any(buckets[name] for name in ("running", "scheduler_pending", "not_admitted"))
     # Rendered whole: the service bounds each stop by the batch count, and truncation would hide the ways out.
     lines.extend(f"  {stop}" for key in ("success_rate_stop", "admission_cap_stop", "point_list_stop") if (stop := status.get(key)) is not None)
     if buckets["failed"] and runnable_work_remains:
-        lines.append(f"Failures: {len(buckets['failed'])} terminal, continuing remaining work")
-    detail_limit = _MAX_ACTIONABLE_DETAILS if max_active_cases is None else max_active_cases
+        undecided = sum(case.get("terminal_decision") is None for case in buckets["failed"])
+        lines.append(f"Failures: {len(buckets['failed'])}, {undecided} without a recorded decision, continuing remaining work")
     active_cases = sorted(buckets["running"], key=_active_case_sort_key)
-    _actionable_section(lines, "Active cases", active_cases, maximum=max_active_cases, renderer=_active_case_lines)
-    _actionable_section(lines, "License-blocked cases", buckets["license_blocked"], maximum=detail_limit, renderer=_license_blocked_lines)
-    _actionable_section(lines, "Scheduler-pending cases", buckets["scheduler_pending"], maximum=None, renderer=_scheduler_pending_lines)
+    _actionable_section(lines, "Active cases", active_cases, renderer=_active_case_lines)
+    _actionable_section(lines, "Scheduler-pending cases", buckets["scheduler_pending"], renderer=_scheduler_pending_lines)
     recent_failed, older_failed = _recent_and_older_failed_cases(buckets["failed"])
     _actionable_section(
         lines,
         (f"Recently failed cases (latest {len(recent_failed)} of {len(buckets['failed'])})"),
         recent_failed,
-        maximum=None,
         renderer=_failed_case_lines,
     )
     if older_failed:
@@ -724,7 +599,6 @@ def format_campaign_status_summary(
         lines,
         f"Recently completed cases (latest {len(recent_completed)} of {len(buckets['successful'])})",
         recent_completed,
-        maximum=None,
         renderer=_completed_case_lines,
     )
     _append_section(lines, f"Case QA of successful cases ({len(buckets['successful'])})", _case_qa_rows(buckets["successful"]))
@@ -772,28 +646,9 @@ def _case_signature_parts(case: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     return urgent, progress
 
 
-def campaign_monitor_signatures(status: Mapping[str, Any]) -> tuple[str, str]:
-    """
-    Derive state and solver-advancement signatures for rate-limited rendering.
-
-    Parameters
-    ----------
-    status : Mapping[str, Any]
-        Result returned by the canonical campaign-status service.
-
-    Returns
-    -------
-    tuple[str, str]
-        Urgent state/identity signature and detailed solver-progress signature.
-
-    """
-    urgent_cases: list[dict[str, Any]] = []
-    progress_cases: list[dict[str, Any]] = []
-    for case in _case_inventory(status):
-        urgent, progress = _case_signature_parts(case)
-        urgent_cases.append(urgent)
-        progress_cases.append(progress)
-    urgent_payload = {
+def _state_signature(status: Mapping[str, Any]) -> str:
+    """Return the digest of every campaign, node-job and case state whose change makes the board due."""
+    payload = {
         "campaign_state": status.get("campaign_state"),
         "success_rate_stop": status.get("success_rate_stop"),
         "point_list_stop": status.get("point_list_stop"),
@@ -803,47 +658,9 @@ def campaign_monitor_signatures(status: Mapping[str, Any]) -> tuple[str, str]:
             if isinstance(job, dict)
         ],
         "node_job_intent": status.get("node_job_intent"),
-        "cases": urgent_cases,
+        "cases": [_case_signature_parts(case)[0] for case in _case_inventory(status)],
     }
-    progress_payload = {"campaign_state": status.get("campaign_state"), "cases": progress_cases}
-    return (
-        common.serialization.canonical_json_sha256(urgent_payload),
-        common.serialization.canonical_json_sha256(progress_payload),
-    )
-
-
-def format_campaign_monitor(
-    status: Mapping[str, Any],
-    *,
-    max_active_cases: int,
-) -> str:
-    """
-    Format one machine header followed by the reusable human summary.
-
-    Parameters
-    ----------
-    status : Mapping[str, Any]
-        Result returned by the canonical campaign-status service.
-    max_active_cases : int
-        Positive bound for active cases in automatic workflow output.
-
-    Returns
-    -------
-    str
-        One tab-delimited control header and the human summary.
-
-    """
-    urgent_signature, progress_signature = campaign_monitor_signatures(status)
-    header = "\t".join(
-        (
-            _MONITOR_RECORD_KIND,
-            str(status["campaign_state"]),
-            urgent_signature,
-            progress_signature,
-        )
-    )
-    summary = format_campaign_status_summary(status, max_active_cases=max_active_cases)
-    return f"{header}\n{summary}"
+    return common.serialization.canonical_json_sha256(payload)
 
 
 def _elapsed_seconds(value: object) -> float | None:
@@ -862,10 +679,7 @@ def _case_key(case: Mapping[str, Any]) -> tuple[str, str]:
 
 def _board_group(case: Mapping[str, Any]) -> str:
     """Return the board group of one case: done, running, waiting or failed."""
-    bucket = _case_bucket(case)
-    if bucket == "running" and case.get("state") != "admission_waiting":
-        return "running"
-    return {"successful": "done", "failed": "failed"}.get(bucket, "waiting")
+    return {"successful": "done", "running": "running", "failed": "failed"}.get(_case_bucket(case), "waiting")
 
 
 def _running_parts(case: Mapping[str, Any]) -> list[str]:
@@ -914,7 +728,7 @@ def _failed_parts(case: Mapping[str, Any], replaced: Mapping[tuple[str, str], st
     """Return the board fields of one failed case: its typed reason and detail and what became of its slot."""
     code, detail = _available_text(case.get("failure_reason")), _available_text(case.get("failure_detail"))
     typed = detail if code is None or (detail or "").startswith(code) else code if detail is None else f"{code}: {detail}"
-    reason = _bounded_text(typed, maximum=_MAX_REASON_CHARACTERS) or _failure_reason(case) or _text(case.get("classified_state")).replace("_", " ")
+    reason = _bounded_text(typed or case.get("reason"), maximum=_MAX_REASON_CHARACTERS) or _text(case.get("classified_state")).replace("_", " ")
     replacement = replaced.get((_group_label(case), str(case.get("case_id"))))
     if case.get("terminal_decision") is None:
         return [reason, "no decision recorded"]
@@ -937,7 +751,7 @@ def _is_unverified(case: Mapping[str, Any]) -> bool:
     """Return whether one case failed for a COMPLETED step whose result evidence may still become visible on another node.
 
     The status names that classification in ``reason``; a recorded failed decision settles the case, a recorded success
-    (the step's own decision, seen before its result files) does not.
+    whose result files this node does not see yet does not.
     """
     return (
         _board_group(case) == "failed"
@@ -989,7 +803,7 @@ class CampaignBoard:
             if previous is None or previous[0] != fingerprint:
                 self._evidence[key] = (fingerprint, now)
         blocks: list[str] = []
-        signature = campaign_monitor_signatures(status)[0]
+        signature = _state_signature(status)
         window_closed = self._verifying_until is not None and now >= self._verifying_until
         if signature != self._signature or window_closed:
             self._signature, self._printed_at = signature, now

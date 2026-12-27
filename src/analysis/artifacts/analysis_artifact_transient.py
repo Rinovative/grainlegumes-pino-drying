@@ -5,23 +5,25 @@ Responsibilities:
   - Generate bounded case inference, metric and timing evidence through maintained owners
   - Cross-check each whole stored Dataset case against its canonical Generation case on the Evaluation grid: every
     regular state and time, the clock and exact stop, the schedule nodes, T_amb, the static and scalar conditioning
+  - Assemble the inlet air, source-air temperature and airflow behind each case's practical measures
   - Record the extent B's and C's completed model calls reached; compare drying and full-pipeline clocks with COMSOL
     only when that extent is the last stored regular time, keeping the measured clocks either way
-  - Delegate sequence staging and validate canonical or explicit selected-case artifacts
-  - Bind role-level prediction-validity evidence to exact role membership
-  - Stamp the running analysis producer and resume a partial stage only under the analysis code and on the timing
-    hardware that started it, never on an unknown CPU model
+  - Delegate sequence staging and bind canonical or explicit selected-case artifacts to the run, Dataset role and
+    Evaluation protocol they must answer; their bytes are bound by digests, not computed again
+  - Stamp the running analysis producer and resume a partial stage only under the identity that started it (run, role,
+    step, analysis code, timing hardware and airflow run)
   - On request, run condition C per case (the drying surrogate on the airflow a steady run predicts) and record its
     paired C/A, C/B and B/A errors, the upstream airflow error and the full-pipeline timing of paired cases
-  - Admit C evidence only bound to the saved autonomous B records, and its timing lines, at resume as at admission,
-    only as recomputed from the validated component clocks under the case's C status
+  - With condition C also solve D per case, whatever became of C (the classical solvers for airflow and drying, per solver
+    setting), and record its error against A, the drying time of its own course and its clock
 
 Design principles:
   - Saved membership order and training identity bind every artifact role
   - Training and Evaluation spatial representations remain explicit
-  - Scoped subsets never claim complete canonical publication eligibility
+  - A selected-case subset records its own case membership, so it is never admitted as the complete role
   - C never uses COMSOL airflow and B never predicted airflow; a case C cannot run is excluded with its reason, B unaffected
-  - The airflow run is bound by its recorded identity, never its folder; its directory is only a runtime locator
+  - The classical solver is a competitor, never a reference: a case it cannot solve keeps its message and is counted, never replaced
+  - The airflow run is bound by its recorded identity, never its folder
 
 This module does NOT:
   - Implement models, scaling or alternative Dataset storage readers
@@ -32,7 +34,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
@@ -43,18 +44,20 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from src import common, datasets, domain, experiments, learning
+from src.analysis import classical_solvers
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 from src.analysis.evaluation import evaluation_transient_artifact as sequence_artifact
 from src.analysis.evaluation import evaluation_transient_metrics as transient_metrics
 from src.analysis.evaluation import evaluation_transient_rollout as rollout
 from src.analysis.evaluation import evaluation_transient_timing as transient_timing
-from src.analysis.evaluation import evaluation_transient_validity as transient_validity
 from src.datasets.packages import dataset_packages_generated_batch as generated_batch
+from src.domain.physics import domain_physics_transient_drying as physics
 from src.experiments import experiments_matched_budget as matched_budget
 from src.experiments import experiments_run_identity as run_identity
 from src.generation.runtime import generation_runtime_node as runtime_node
 from src.learning.transient import learning_transient_handoff as transient_handoff
 
+from . import analysis_artifact_classical as classical_cases
 from . import analysis_artifact_contracts as contracts
 from . import analysis_artifact_performance as artifact_performance
 from . import analysis_artifact_plan as artifact_plan
@@ -66,19 +69,6 @@ if TYPE_CHECKING:
     from src.learning.learning_device import DeviceResolution
 
 _TIMING_REPETITIONS = 3
-_RESUME_EVIDENCE_SCHEMA_KIND = "evaluation_transient_resume_case"
-# Per-case component evidence the generator writes next to its timing report; resume and role admission both require exactly these fields.
-_COMPONENT_TEXT_FIELDS = ("model_clock", "wall_clock")
-_COMPONENT_MAPPING_FIELDS = (
-    "generation",
-    "timing_case",
-    "prediction_validity",
-    "diagnostic_benchmark",
-    "airflow_model",
-    "drying_model",
-    "surrogate_pipeline",
-)
-_COMPONENT_EVIDENCE_FIELDS = frozenset({"dataset_materialization_seconds", *_COMPONENT_TEXT_FIELDS, *_COMPONENT_MAPPING_FIELDS})
 _CANONICAL_COMPLETION_CONTEXT_FIELDS = frozenset(
     {
         "final_bulk_moisture_wb",
@@ -87,24 +77,16 @@ _CANONICAL_COMPLETION_CONTEXT_FIELDS = frozenset(
 )
 # The drying benchmark's warm-up count, so the airflow and drying components are warmed alike.
 _AIRFLOW_WARMUP_PASSES = 1
-_PIPELINE_CONDITIONS = ("A_comsol_reference", "B_drying_on_comsol_airflow", "C_drying_on_airflow_no")
-_PIPELINE_CASE_FIELDS = frozenset({"status", "reason", "airflow_relative_l2", "statistics"})
-_PIPELINE_STATISTICS = frozenset({"c_vs_a", "c_vs_b", "b_vs_a"})
+_PIPELINE_CONDITIONS = ("A_comsol_reference", "B_drying_on_comsol_airflow", "C_drying_on_airflow_no", "D_classical")
 _PIPELINE_COMPOSITION = "per repetition: warmed steady forward plus warmed prepared drying rollout wall on the predicted airflow"
-# The airflow and full-pipeline timing lines with their reasons in a build without an airflow run.
+# The airflow and full-pipeline timing lines with their reasons in a build without an airflow run, and the reason of D's lines there.
 _PIPELINE_TIMING_REASONS = {
     "airflow_no_model_seconds": "compatible_airflow_model_not_selected",
     "surrogate_pipeline_end_to_end_seconds": "complete_airflow_to_drying_pipeline_not_selected",
 }
+_CLASSICAL_NOT_RUN = "classical_solver_runs_only_with_an_airflow_run"
 # Why a complete rollout is not compared with COMSOL: its chain ends before the last stored regular time COMSOL solved to.
 _SHORT_CHAIN_REASON = "model_rollout_ends_before_last_stored_regular_time"
-# The cold and warmed clock fields of the airflow and full-pipeline components, the inputs of a paired case's timing lines.
-_PIPELINE_COMPONENT_CLOCKS = {
-    "airflow_model": ("cold_model_seconds", "warmed_model_seconds"),
-    "surrogate_pipeline": ("c_cold_prepared_rollout_wall_seconds", "c_warmed_prepared_rollout_wall_seconds"),
-}
-# The extent C's benchmark calls reached, kept in its available component; its COMSOL ratios need the last stored regular time.
-_C_SUPPORT_FIELDS = ("represented_extent_h", "last_regular_time_h", "full_support")
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +99,7 @@ class AirflowRequest:
 
 @dataclass(frozen=True, slots=True)
 class _PipelineCaseRun:
-    """Condition C of one case: its persisted evidence, the airflow and C benchmark behind its timing, its work and the extent C reached."""
+    """Conditions C and D of one case: their evidence, the airflow and benchmark behind C's timing, C's work and extent, and D's clocks."""
 
     evidence: Mapping[str, Any]
     airflow: learning.inference.airflow.CaseAirflow | None
@@ -126,6 +108,7 @@ class _PipelineCaseRun:
     timed_forward_calls: int
     model_seconds: float
     support: Mapping[str, Any] | None = None
+    classical: Mapping[str, Any] | None = None
 
 
 def resolve_airflow_request(run_dir: Path | str) -> AirflowRequest:
@@ -145,24 +128,6 @@ def resolve_airflow_request(run_dir: Path | str) -> AirflowRequest:
         message = f"C requested but unavailable: --airflow-run-dir {path} is not a completed steady_flow run: {error}"
         raise ValueError(message) from error
     return AirflowRequest(run_dir=path, identity=identity)
-
-
-def describe_airflow_mismatch(recorded: object, airflow: AirflowRequest | None) -> str | None:
-    """
-    Return how a result's recorded airflow run differs from this request's, both absent included, or None when equal.
-
-    Callers refuse an unpublished stage on any difference; the text names both runs and the remedy of repeating the
-    recorded run's ``--airflow-run-dir`` (none for B only).
-    """
-    requested = None if airflow is None else dict(airflow.identity)
-    if recorded == requested:
-        return None
-
-    def label(identity: object) -> str:
-        name = identity.get("name") if isinstance(identity, Mapping) else identity
-        return "no airflow run (B only)" if identity is None else f"airflow run {name!r}"
-
-    return f"records {label(recorded)}, but this request names {label(requested)}; repeat the recorded run's --airflow-run-dir (none for B only)"
 
 
 def _generation_target_completion(completion: Mapping[str, Any]) -> dict[str, Any]:
@@ -358,7 +323,6 @@ def case_materialization_specs(
             datasets.packages.transient_shards.load_transient_shard_receipt(
                 dataset.dataset_id,
                 storage_root=dataset.source_root,
-                validation_depth="evidence",
             )
         )
         for package_case_id in dataset.stored_case_ids:
@@ -474,37 +438,57 @@ def canonical_case_evidence(
     return canonical, canonical["runtime"]
 
 
+def case_conditions(admitted: Any, stored: datasets.contracts.transient.StoredTransientCase) -> domain.drying_measures.CaseConditions:
+    """
+    Return the inlet air, the airflow and the bed of one stored case for its practical measures.
+
+    The inlet air is the case's stored schedule, the airflow its COMSOL velocity and gauge pressure on the inlet row over the box
+    depth, the bed that of the admitted Source and the source air that of its schedule record. The nodes are those of inlet and
+    source air, because a start-up ramp replaces weather knots in the inlet table at which the source air still turns.
+    """
+    payload = admitted.case.metadata_payload()
+    record = payload["schedule_diagnostics"]
+    grid = record["boundary_handoff"]["canonical_regular_grid"]
+    knots = np.linspace(grid["start_h"], grid["stop_h"], grid["node_count"])
+    hours = np.union1d(stored.schedule.times_h, knots)
+    T_in, omega_in = stored.schedule.at(hours).T
+    static = dict(zip(sequence_artifact.STATIC_ORDER, stored.static.astype(np.float64), strict=True))
+    x = static["x"][0]
+    return domain.drying_measures.CaseConditions(
+        hours=hours,
+        T_in=T_in,
+        omega_in=omega_in,
+        T_source=np.interp(hours, knots, record["source_air_temperature_K"]),
+        volume_flow=float(payload["spatial_diagnostics"]["geometry"]["Lz"] * np.trapezoid(static["v"][0], x)),
+        gauge_pressure=float(np.trapezoid(static["p"][0], x) / (x[-1] - x[0])),
+        p_ref=float(record["conversion_pressure"]["value"]),
+        rho_bu_dry=static["rho_bu_dry"],
+        cell_weights=transient_metrics.trapezoidal_cell_weights(static["rho_bu_dry"].shape),
+        f_surf=float(stored.scalars[sequence_artifact.SCALAR_ORDER.index("f_surf")]),
+    )
+
+
 def _matched_budget_receipt(completed: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
     """Bind a matched B/A1 leaf to the immutable B receipt and common A0 manifest."""
     config = cast("Mapping[str, Any]", completed["config"])
     run_dir = cast("Path", completed["run_dir"])
-    training = cast("Mapping[str, Any]", config["training"])
-    protocol = cast("Mapping[str, Any]", training["matched_a1_b"])
     parent_evidence = _parent_experiment_evidence(completed)
     if parent_evidence["kind"] != "grouped":
         msg = "Matched branch artifact requires its validated grouped parent experiment."
         raise ValueError(msg)
     record_path = run_dir.parent / "experiment.json"
-    if record_path.is_symlink() or not record_path.is_file():
-        msg = "Matched branch parent experiment record is absent or unsafe."
-        raise FileNotFoundError(msg)
     output_root = common.paths.resolve_config_output_root(config, run_dir)
     located = run_identity.load_readonly_transient_experiment_record(record_path, experiments_root=output_root)
     record = located["record"]
     if record.get("topology") != "a0_to_b_and_a1":
         msg = "Matched branch artifact requires the declared A0 matched-branch topology."
         raise ValueError(msg)
-    children = cast("Mapping[str, Mapping[str, Any]]", record["children"])
-    child_paths = {
-        role: run_identity.resolve_readonly_experiment_child(record, child, marker=record_path, output_root=output_root)
-        for role, child in children.items()
-    }
-    a0_run = child_paths["stage_a0"]
-    b_run = child_paths["stage_b"]
+    children = run_identity.experiment_children(record, config)
+    a0_run, b_run = (
+        run_identity.resolve_readonly_experiment_child(record, children[stage], marker=record_path, output_root=output_root)
+        for stage in ("stage_a0", "stage_b")
+    )
     manifest_path = a0_run / transient_handoff.HANDOFF_DIRECTORY / "manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        msg = "Matched branch common A0 handoff manifest is absent or unsafe."
-        raise FileNotFoundError(msg)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("source_run_name") != parent.get("source_run_name") or manifest.get("files", {}).get("checkpoint", {}).get(
         "sha256"
@@ -517,34 +501,7 @@ def _matched_budget_receipt(completed: Mapping[str, Any], parent: Mapping[str, A
         a0_handoff_sha256=common.serialization.file_sha256(manifest_path),
         b_run_name=str(children["stage_b"]["run_name"]),
     )
-    arm = training["comparison_arm"]
-    expected_child_path = child_paths["stage_b" if arm == "b" else "stage_a1"]
-    if run_dir.resolve() != expected_child_path or receipt["a0_run_name"] != children["stage_a0"]["run_name"]:
-        msg = "Matched branch receipt does not bind the selected parent child and A0 source."
-        raise ValueError(msg)
-    if arm == "a1":
-        local = matched_budget.load_b_receipt(
-            run_dir / matched_budget.RECEIPT_NAME,
-            parent_identity_sha256=str(record["parent_identity_sha256"]),
-            a0_handoff_sha256=common.serialization.file_sha256(manifest_path),
-            b_run_name=str(children["stage_b"]["run_name"]),
-        )
-        if local != receipt:
-            msg = "Companion local matched budget receipt differs from immutable B source."
-            raise ValueError(msg)
-    if (
-        receipt["dataset_identity"] != run_identity.dataset_identity_evidence(config)
-        or receipt["model_inputs"] != config["model_inputs"]
-        or receipt["temporal_conditioning"] != config["temporal"]["temporal_conditioning"]
-        or receipt["spatial_stride"] != config["data"]["spatial_stride"]
-        or receipt["time_steps_h"] != config["data"]["time_steps_h"]
-        or receipt["model"] != config["model"]
-        or receipt["objective"] != config["evaluation"]["objective"]
-        or receipt["initialization"] != protocol["initialization"]
-    ):
-        msg = "Matched branch receipt contradicts saved scientific configuration."
-        raise ValueError(msg)
-    if arm == "b" and receipt["best_checkpoint_sha256"] != completed["selected_checkpoint_sha256"]:
+    if config["training"]["comparison_arm"] == "b" and receipt["best_checkpoint_sha256"] != completed["selected_checkpoint_sha256"]:
         msg = "B receipt selected checkpoint differs from artifact checkpoint."
         raise ValueError(msg)
     return receipt
@@ -651,59 +608,6 @@ def _lineage(completed: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _qualified_case_membership(
-    *,
-    planned: Sequence[tuple[str, str]],
-    produced: Sequence[Mapping[str, Any]] | None = None,
-) -> frozenset[tuple[str, str]]:
-    """Require exact material-qualified produced cases before metric serialization."""
-
-    def admit_pairs(
-        values: Sequence[tuple[str, str]],
-        *,
-        label: str,
-    ) -> frozenset[tuple[str, str]]:
-        if any(not isinstance(case_id, str) or not case_id or not isinstance(material, str) or not material for case_id, material in values):
-            message = f"Transient artifact {label} case membership must use non-empty qualified identities and materials."
-            raise TypeError(message)
-        admitted = frozenset(values)
-        if len(admitted) != len(values):
-            message = f"Transient artifact {label} case membership contains duplicate qualified identities."
-            raise ValueError(message)
-        return admitted
-
-    expected = admit_pairs(planned, label="planned")
-    if produced is None:
-        return expected
-    actual_values: list[tuple[str, str]] = []
-    for identity in produced:
-        if not isinstance(identity, Mapping):
-            message = "Transient artifact produced case identity must be a mapping."
-            raise TypeError(message)
-        case_id = identity.get("case_id")
-        material = identity.get("material_family")
-        simulation = identity.get("simulation_identity")
-        package_case_id = simulation.get("package_case_id") if isinstance(simulation, Mapping) else None
-        if (
-            not isinstance(case_id, str)
-            or not case_id
-            or not isinstance(package_case_id, str)
-            or package_case_id != case_id
-            or not isinstance(material, str)
-            or not material
-        ):
-            message = "Transient artifact produced case lost its qualified Dataset package identity or material."
-            raise ValueError(message)
-        actual_values.append((package_case_id, material))
-    actual = admit_pairs(actual_values, label="produced")
-    if actual != expected:
-        missing = sorted(expected.difference(actual))
-        unexpected = sorted(actual.difference(expected))
-        message = f"Transient artifact produced case membership contradicts its exact selected split: missing={missing}, unexpected={unexpected}."
-        raise ValueError(message)
-    return actual
-
-
 def _case_dataset_identity(role: artifact_plan.ArtifactRolePlan, case_id: str) -> dict[str, Any]:
     """Derive one case's persisted Dataset identity from its owning saved split part; the producer and the role admission share it."""
     for dataset_id, source_identity, case_ids in zip(role.source_dataset_ids, role.source_identities, role.case_ids_by_source, strict=True):
@@ -726,7 +630,6 @@ def _base_identity(
     canonical: Mapping[str, Any],
     pt_identity: str,
     runtime_identity: Mapping[str, Any],
-    spatial_representation: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Build the exact per-case sequence identity from completed owners."""
     config = cast("Mapping[str, Any]", completed["config"])
@@ -760,6 +663,7 @@ def _base_identity(
         },
         "model_kind": model["kind"],
         "model_parameters": dict(model["params"]),
+        "output_form": model["output"],
         "nonnegative_water": model["nonnegative_water"],
         "checkpoint_identity": {
             "identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
@@ -775,7 +679,7 @@ def _base_identity(
             "horizon_hours": scaling.horizon,
             "tensorizer": scaling.preprocessing["tensorizer"],
         },
-        "spatial_representation": dict(spatial_representation),
+        "spatial_representation": sequence_artifact.build_transient_spatial_identity(case.static_conditioning),
         "training_airflow_source": task.training_airflow_source,
         "inference_airflow_source": "comsol_reference",
         **lineage,
@@ -852,9 +756,7 @@ def _timing_case(
             "drying_no_rollout_model_seconds",
             "model_clock_resolution_did_not_produce_a_positive_duration",
         )
-    pipeline_repetitions, pipeline_cold, pipeline_unavailable = _pipeline_timing(
-        _pipeline_components(pipeline), None if pipeline is None else pipeline.evidence, case_id=case_id
-    )
+    pipeline_repetitions, pipeline_cold, pipeline_unavailable = _pipeline_timing(pipeline)
     repetitions.update(pipeline_repetitions)
     cold.update(pipeline_cold)
     for line in pipeline_repetitions:
@@ -891,12 +793,8 @@ def _represented_support(case: rollout.TransientEvaluationCase, model_calls: int
     """Return the time a rollout reached after its completed model calls and whether that is the last stored regular time."""
     extent = float(case.physical_times[model_calls])
     last_regular = float(case.last_regular_time_h)
-    return {"represented_extent_h": extent, "last_regular_time_h": last_regular, "full_support": _reaches(extent, last_regular)}
-
-
-def _reaches(extent_h: float, last_regular_time_h: float) -> bool:
-    """Return whether a represented extent is the last stored regular time, the extent COMSOL solved."""
-    return abs(last_regular_time_h - extent_h) <= domain.time_axis.TIME_TOLERANCE_H
+    full_support = abs(last_regular - extent) <= domain.time_axis.TIME_TOLERANCE_H
+    return {"represented_extent_h": extent, "last_regular_time_h": last_regular, "full_support": full_support}
 
 
 def diagnostic_benchmark(case: rollout.TransientEvaluationCase, benchmark: rollout.TransientRolloutBenchmark) -> dict[str, Any]:
@@ -920,85 +818,72 @@ def diagnostic_benchmark(case: rollout.TransientEvaluationCase, benchmark: rollo
     }
 
 
-def _finite_nonnegative(value: object) -> bool:
-    """Return whether ``value`` is a finite non-negative real number (never a boolean): one duration or relative error."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and bool(np.isfinite(value)) and value >= 0
-
-
-def _pipeline_timing(
-    components: Mapping[str, Any],
-    pipeline_case: Mapping[str, Any] | None,
-    *,
-    case_id: str,
-) -> tuple[dict[str, tuple[float, ...]], dict[str, float], dict[str, str]]:
+def _pipeline_timing(pipeline: _PipelineCaseRun | None) -> tuple[dict[str, tuple[float, ...]], dict[str, float], dict[str, str]]:
     """
-    Derive one case's airflow and full-pipeline timing lines from its component evidence under its C status.
+    Return one case's timing lines of C and D: the durations of each available line, the cold values, and the reason of each missing line.
 
-    The generator and both admissions (resume and role) share it. Only a paired case has the lines: the warmed and cold
-    steady forward, and per repetition its sum with C's prepared-rollout wall, which compares with COMSOL only when C's
-    calls reached the last stored regular time (otherwise that line is unavailable with the reason, the clocks are kept).
-    Every other case of a C build has C's exclusion as their reason, a build without an airflow run its own reasons. A
-    paired case's two components must be available exactly as the producer writes them, with one cold and
-    ``_TIMING_REPETITIONS`` warmed finite non-negative durations each and C's reached extent, so that no invalid clock or
-    support hides in a valid sum; otherwise the refusal names the case and the field.
+    C's lines are the steady forward and, per repetition, its sum with C's prepared-rollout wall. Only a paired case has them, any other
+    has C's exclusion as their reason. D has one line per solver setting, the one timed solve of airflow plus drying, whatever became of
+    C; a failed setting has the solver's message as its reason. A clock compares with COMSOL only when the chain reached the last stored
+    regular time.
     """
-    if pipeline_case is None or pipeline_case["status"] != "paired":
-        reasons = _PIPELINE_TIMING_REASONS if pipeline_case is None else dict.fromkeys(_PIPELINE_TIMING_REASONS, str(pipeline_case["reason"]))
-        return {}, {}, dict(reasons)
-    clocks: dict[str, tuple[float, tuple[float, ...]]] = {}
-    for name, (cold_field, warmed_field) in _PIPELINE_COMPONENT_CLOCKS.items():
-        component = components[name]
-        cold, warmed = component.get(cold_field), component.get(warmed_field)
-        support = {key: component.get(key) for key in _C_SUPPORT_FIELDS} if name == "surrogate_pipeline" else None
-        if component.get("available") is not True or component != _available_component(name, cold, warmed, support=support):
-            message = f"Transient case {case_id!r} {name} must be available with exactly the producer's fields."
-            raise ValueError(message)
-        for field, values, count in ((cold_field, [cold], 1), (warmed_field, warmed, _TIMING_REPETITIONS)):
-            if not isinstance(values, list) or len(values) != count or not all(_finite_nonnegative(value) for value in values):
-                message = f"Transient case {case_id!r} {name}.{field} must be {count} finite non-negative duration(s)."
-                raise ValueError(message)
-        clocks[name] = (float(cold), tuple(float(seconds) for seconds in warmed))
-    support = components["surrogate_pipeline"]
-    extent, last_regular = support["represented_extent_h"], support["last_regular_time_h"]
-    if not (_finite_nonnegative(extent) and _finite_nonnegative(last_regular) and support["full_support"] is _reaches(extent, last_regular)):
-        message = f"Transient case {case_id!r} surrogate_pipeline must state the extent C reached and whether it is the last regular time."
-        raise ValueError(message)
-    (cold_forward, forwards), (cold_wall, walls) = clocks["airflow_model"], clocks["surrogate_pipeline"]
-    repetitions, cold_lines = {"airflow_no_model_seconds": forwards}, {"airflow_no_model_seconds": cold_forward}
-    if not support["full_support"]:
-        return repetitions, cold_lines, {"surrogate_pipeline_end_to_end_seconds": _SHORT_CHAIN_REASON}
-    repetitions["surrogate_pipeline_end_to_end_seconds"] = tuple(forward + wall for forward, wall in zip(forwards, walls, strict=True))
-    cold_lines["surrogate_pipeline_end_to_end_seconds"] = cold_forward + cold_wall
-    return repetitions, cold_lines, {}
-
-
-def _available_component(name: str, cold: object, warmed: object, *, support: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Return the available airflow or full-pipeline component with its clocks, and C's reached extent, exactly as the producer writes it."""
-    fixed = (
-        {"source": "steady_operator_forward_benchmark", "clock": "time.perf_counter between device synchronizations"}
-        if name == "airflow_model"
-        else {"composition": _PIPELINE_COMPOSITION, **dict(support or {})}
-    )
-    cold_field, warmed_field = _PIPELINE_COMPONENT_CLOCKS[name]
-    return {"available": True, **fixed, cold_field: cold, warmed_field: warmed}
+    if pipeline is None:
+        return {}, {}, {**_PIPELINE_TIMING_REASONS, **dict.fromkeys(transient_timing.CLASSICAL_COMPONENTS.values(), _CLASSICAL_NOT_RUN)}
+    repetitions: dict[str, tuple[float, ...]] = {}
+    cold: dict[str, float] = {}
+    unavailable: dict[str, str] = {}
+    airflow, benchmark = pipeline.airflow, pipeline.benchmark
+    if airflow is None or benchmark is None or pipeline.evidence["status"] != "paired":
+        unavailable.update(dict.fromkeys(_PIPELINE_TIMING_REASONS, str(pipeline.evidence["reason"])))
+    else:
+        repetitions["airflow_no_model_seconds"] = tuple(airflow.warmed_model_seconds)
+        cold["airflow_no_model_seconds"] = airflow.cold_model_seconds
+        if pipeline.support is not None and pipeline.support["full_support"]:
+            walls = benchmark.warmed_prepared_rollout_wall_seconds
+            repetitions["surrogate_pipeline_end_to_end_seconds"] = tuple(
+                forward + wall for forward, wall in zip(airflow.warmed_model_seconds, walls, strict=True)
+            )
+            cold["surrogate_pipeline_end_to_end_seconds"] = airflow.cold_model_seconds + benchmark.cold_prepared_rollout_wall_seconds
+        else:
+            unavailable["surrogate_pipeline_end_to_end_seconds"] = _SHORT_CHAIN_REASON
+    classical = pipeline.classical or {}
+    for name, line in transient_timing.CLASSICAL_COMPONENTS.items():
+        reason = pipeline.evidence["classical"][name]["reason"]
+        if reason is None and classical["full_support"]:
+            repetitions[line] = (classical["seconds"][name],)
+        else:
+            unavailable[line] = reason or _SHORT_CHAIN_REASON
+    return repetitions, cold, unavailable
 
 
 def _pipeline_components(pipeline: _PipelineCaseRun | None) -> dict[str, dict[str, Any]]:
-    """Return the per-case component evidence of the airflow model and the full surrogate pipeline."""
+    """Return the per-case component evidence of the airflow model, the full surrogate pipeline and the classical solver."""
     if pipeline is None:
         return {
             "airflow_model": {"available": False, "reason": _PIPELINE_TIMING_REASONS["airflow_no_model_seconds"]},
             "surrogate_pipeline": {"available": False, "reason": _PIPELINE_TIMING_REASONS["surrogate_pipeline_end_to_end_seconds"]},
+            "classical_solver": {"available": False, "reason": _CLASSICAL_NOT_RUN},
         }
     airflow, benchmark = pipeline.airflow, pipeline.benchmark
-    components: dict[str, dict[str, Any]] = {name: {"available": False, "reason": pipeline.evidence["reason"]} for name in _PIPELINE_COMPONENT_CLOCKS}
+    airflow_model: dict[str, Any] = {"available": False, "reason": pipeline.evidence["reason"]}
+    surrogate_pipeline = dict(airflow_model)
     if airflow is not None:
-        components["airflow_model"] = _available_component("airflow_model", airflow.cold_model_seconds, list(airflow.warmed_model_seconds))
-    if airflow is not None and benchmark is not None and pipeline.evidence["status"] == "paired":
-        walls = list(benchmark.warmed_prepared_rollout_wall_seconds)
-        cold = benchmark.cold_prepared_rollout_wall_seconds
-        components["surrogate_pipeline"] = _available_component("surrogate_pipeline", cold, walls, support=pipeline.support)
-    return components
+        airflow_model = {
+            "available": True,
+            "source": "steady_operator_forward_benchmark",
+            "clock": "time.perf_counter between device synchronizations",
+            "cold_model_seconds": airflow.cold_model_seconds,
+            "warmed_model_seconds": list(airflow.warmed_model_seconds),
+        }
+    if benchmark is not None and pipeline.evidence["status"] == "paired":
+        surrogate_pipeline = {
+            "available": True,
+            "composition": _PIPELINE_COMPOSITION,
+            **dict(pipeline.support or {}),
+            "c_cold_prepared_rollout_wall_seconds": benchmark.cold_prepared_rollout_wall_seconds,
+            "c_warmed_prepared_rollout_wall_seconds": list(benchmark.warmed_prepared_rollout_wall_seconds),
+        }
+    return {"airflow_model": airflow_model, "surrogate_pipeline": surrogate_pipeline, "classical_solver": dict(pipeline.classical or {})}
 
 
 def _load_airflow_model(airflow: AirflowRequest, device_resolution: DeviceResolution) -> SteadyModelContext:
@@ -1130,31 +1015,43 @@ def _run_pipeline_case(
     )
 
 
-def _admit_pipeline_case(value: object, *, case_id: str) -> dict[str, Any]:
-    """Admit one case's persisted C evidence: paired with three restorable statistics, or excluded with a reason."""
-    message = f"Pipeline C evidence of case {case_id!r} is malformed."
-    if not isinstance(value, Mapping) or set(value) != _PIPELINE_CASE_FIELDS:
-        raise ValueError(message)
-    relative, statistics, reason = value["airflow_relative_l2"], value["statistics"], value["reason"]
-    relative_valid = relative is None or (
-        isinstance(relative, Mapping)
-        and set(relative) == set(learning.inference.airflow.AIRFLOW_FIELDS)
-        and all(item is None or _finite_nonnegative(item) for item in relative.values())
+def _add_classical_case(
+    run: _PipelineCaseRun,
+    prepared: rollout.PreparedTransientEvaluationCase,
+    stored: datasets.contracts.transient.StoredTransientCase,
+    *,
+    admitted: learning.inference.airflow.AdmittedAirflowCase,
+    fixed: Mapping[str, Any],
+    b_full: sequence_artifact.TransientSequenceRecord,
+) -> _PipelineCaseRun:
+    """
+    Solve condition D for one case and return ``run`` with D's evidence and clocks beside those of C, on which D does not depend.
+
+    Every solver setting solves airflow and drying in the build's one-core process, up to its own end within the steps B has. One that
+    fails has the solver's message as its reason and neither statistics against A nor drying evidence nor a clock. ``prepared`` is B's
+    case, ``admitted`` names its Source with permeability and inlet pressure, and ``fixed`` holds the fixed values its Dataset records.
+    """
+    case, task = prepared.case, domain.tasks.registry.get_task(datasets.preprocessing.normalization.STEADY_TASK)
+    inputs = generated_batch.interpret_admitted_source_case(admitted.admitted, package_case_id=case.case_id, task=task)[1]
+    solved = classical_cases.one_core_worker().submit(
+        classical_cases.solve_case,
+        replace(stored, states=stored.states[:1], state_time=stored.state_time[:1], exact_stop_time=None, exact_stop_state=None),
+        classical_solvers.flow.FlowProblem.from_inputs(dict(zip(task.input_names, inputs.numpy(), strict=True))),
+        physics.drying_fixed_values(fixed),
+        classical_solvers.drying.SETTINGS,
+        times=case.horizon_times[: prepared.horizon_request.length + 1],
+        calls=case.transition_count,
+        rule={"target_wet_basis": b_full.target["target_moisture_wb"], "target_fraction_limit": b_full.target["limit"]},
     )
-    if value["status"] == "paired":
-        valid = reason is None and relative is not None and isinstance(statistics, Mapping) and set(statistics) == _PIPELINE_STATISTICS
-    else:
-        valid = value["status"] == "excluded" and isinstance(reason, str) and bool(reason) and statistics is None
-    if not (valid and relative_valid):
-        raise ValueError(message)
-    admitted = json.loads(json.dumps(value, allow_nan=False))
-    for state in (admitted["statistics"] or {}).values():
-        transient_metrics.TransientMetricAccumulator.from_state_dict(state)
-    return cast("dict[str, Any]", admitted)
+    evidence, states, seconds = solved.result()
+    for name, item in evidence.items():
+        item["statistics"] = _scope_statistics("cumulative", states[name], b_full.reference_states[1:], record=b_full) if name in states else None
+    clocks = {"available": bool(seconds), "cores": 1, "cpu_model": runtime_node.read_cpu_model(), "seconds": seconds}
+    return replace(run, evidence={**run.evidence, "classical": evidence}, classical={**clocks, **_represented_support(case, case.transition_count)})
 
 
 def _b_only_pipeline_analysis() -> dict[str, Any]:
-    """Return the pipeline record of a build without an airflow run: C unavailable with its reasons."""
+    """Return the pipeline record of a build without an airflow run: C and D unavailable, each with its reasons."""
     return {
         "conditions": list(_PIPELINE_CONDITIONS),
         "c_available": False,
@@ -1163,6 +1060,7 @@ def _b_only_pipeline_analysis() -> dict[str, Any]:
             "compatible_airflow_normalizer_not_selected",
             "compatible_airflow_task_and_case_mapping_not_selected",
         ],
+        "classical_unavailable_reason": _CLASSICAL_NOT_RUN,
         "fabricated_prediction_count": 0,
     }
 
@@ -1175,18 +1073,17 @@ def _pipeline_analysis(
     normalizer_state: Mapping[str, Any],
 ) -> dict[str, Any]:
     """
-    Build the role's pipeline record of condition C from its per-case evidence; the producer and the validator share it.
+    Build the role's pipeline record of conditions C and D from its per-case evidence.
 
     Every value covers the paired cases only (complete B and C rollouts), cases equal within a material and materials
-    equal: B/A, C/A and C/B as the drying objective, and the upstream airflow error per field and as their mean.
+    equal: B/A, C/A, C/B and D/A per solver setting as the drying objective, and the upstream airflow error per field and as their
+    mean. Of all cases, whatever became of C, ``classical`` counts per setting the paired ones D solved, which D/A compares, those it
+    solved outside this comparison, and those its solver failed on.
     """
-    admitted = {case_id: _admit_pipeline_case(cases[case_id], case_id=case_id) for case_id in sorted(cases)}
-    paired = [case_id for case_id, item in admitted.items() if item["status"] == "paired"]
+    paired = [case_id for case_id in sorted(cases) if cases[case_id]["status"] == "paired"]
     fields = learning.inference.airflow.AIRFLOW_FIELDS
     upstream = {
-        field: learning.metrics.metrics.material_case_mean(
-            (materials[case_id], admitted[case_id]["airflow_relative_l2"][field]) for case_id in paired
-        )
+        field: learning.metrics.metrics.material_case_mean((materials[case_id], cases[case_id]["airflow_relative_l2"][field]) for case_id in paired)
         if paired
         else None
         for field in fields
@@ -1198,32 +1095,35 @@ def _pipeline_analysis(
         "c_unavailable_reasons": [] if paired else ["no_case_with_complete_b_and_c_rollouts"],
         "fabricated_prediction_count": 0,
         "airflow_run": dict(airflow_run),
-        "support": {"case_count": len(admitted), "paired_case_count": len(paired), "excluded_case_count": len(admitted) - len(paired)},
-        "cases": admitted,
+        "support": {"case_count": len(cases), "paired_case_count": len(paired), "excluded_case_count": len(cases) - len(paired)},
+        "cases": dict(cases),
         "upstream_airflow_relative_l2": upstream,
         "upstream_airflow_error": sum(values) / len(values) if len(values) == len(fields) else None,
+        "classical": {},
     }
-    if paired:
+
+    def objective(states: Mapping[str, Mapping[str, Any]]) -> float:
         scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(normalizer_state)
-        scales = contracts.output_scales(scaling, output_fields=sequence_artifact.STATE_ORDER)
+        cases = (
+            transient_metrics.TransientMetricAccumulator.from_state_dict(state).case_statistics(case_id, materials[case_id])
+            for case_id, state in states.items()
+        )
+        return transient_metrics.drying_objective(cases, train_scales=contracts.output_scales(scaling, output_fields=sequence_artifact.STATE_ORDER))
 
-        def objective(name: str) -> float:
-            states = (admitted[case_id]["statistics"][name] for case_id in paired)
-            return transient_metrics.drying_objective(
-                (
-                    transient_metrics.TransientMetricAccumulator.from_state_dict(state).case_statistics(case_id, materials[case_id])
-                    for case_id, state in zip(paired, states, strict=True)
-                ),
-                train_scales=scales,
-            )
-
+    if paired:
+        statistics = {name: {case_id: cases[case_id]["statistics"][name] for case_id in paired} for name in ("b_vs_a", "c_vs_a", "c_vs_b")}
         record["metrics"] = {
             transient_metrics.NORMALIZED_DRYING_GROUP_MACRO_RMSE: {
-                "drying_surrogate_error": objective("b_vs_a"),
-                "complete_pipeline_error": objective("c_vs_a"),
-                "airflow_substitution_discrepancy": objective("c_vs_b"),
+                "drying_surrogate_error": objective(statistics["b_vs_a"]),
+                "complete_pipeline_error": objective(statistics["c_vs_a"]),
+                "airflow_substitution_discrepancy": objective(statistics["c_vs_b"]),
             }
         }
+    for name in classical_solvers.drying.SETTINGS:
+        solved = {case_id: item["classical"][name]["statistics"] for case_id, item in cases.items() if item["classical"][name]["reason"] is None}
+        compared = {case_id: solved[case_id] for case_id in paired if case_id in solved}
+        counts = {"case_count": len(compared), "outside_case_count": len(solved) - len(compared), "failed_case_count": len(cases) - len(solved)}
+        record["classical"][name] = {"error": objective(compared) if compared else None, **counts}
     return record
 
 
@@ -1263,14 +1163,11 @@ def _parent_experiment_evidence(completed: Mapping[str, Any]) -> dict[str, Any]:
     if not marker.exists():
         message = "Current transient parent Experiment record is absent."
         raise FileNotFoundError(message)
-    if not marker.is_file() or marker.is_symlink():
-        message = f"Transient parent experiment record is unsafe: {marker}."
-        raise ValueError(message)
     located = run_identity.load_readonly_transient_experiment_record(marker, experiments_root=output_root)
     record = located["record"]
     matching_children = [
         child
-        for child in record["children"].values()
+        for child in run_identity.experiment_children(record, config).values()
         if run_identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=output_root) == run_dir.resolve()
     ]
     if len(matching_children) != 1:
@@ -1344,312 +1241,27 @@ def _record_metric_statistics(record: sequence_artifact.TransientSequenceRecord)
     return result
 
 
-def _timing_case_from_resume(
-    value: Any,
-    *,
-    case_id: str,
-) -> transient_timing.TransientTimingCase:
-    """Restore one strict timing case from JSON-safe resume evidence."""
-    if not isinstance(value, Mapping) or set(value) != set(transient_timing.TransientTimingCase.__dataclass_fields__):
-        message = "Resumed transient timing-case fields are invalid."
-        raise ValueError(message)
-    repetitions = value["repetitions"]
-    if not isinstance(repetitions, Mapping):
-        message = "Resumed transient timing repetitions must be a mapping."
-        raise TypeError(message)
-    text_fields = ("case_id", "device", "precision", "pt_payload_identity", "cpu", "solver_hostname")
-    if any(not isinstance(value[name], str) or not value[name] for name in text_fields):
-        message = "Resumed transient timing-case text fields are invalid."
-        raise TypeError(message)
-    restored = transient_timing.TransientTimingCase(
-        case_id=str(value["case_id"]),
-        repetitions={str(name): tuple(float(item) for item in values) for name, values in repetitions.items()},
-        device=str(value["device"]),
-        precision=str(value["precision"]),
-        pt_payload_identity=str(value["pt_payload_identity"]),
-        warmup_passes=int(value["warmup_passes"]),
-        solver_hostname=str(value["solver_hostname"]),
-        solver_requested_cores=int(value["solver_requested_cores"]),
-        batch_size=int(value["batch_size"]),
-        cpu=str(value["cpu"]),
-        gpu=None if value["gpu"] is None else str(value["gpu"]),
-        software_versions={
-            str(name): str(item)
-            for name, item in cast(
-                "Mapping[str, Any]",
-                value["software_versions"],
-            ).items()
-        },
-        cold_timings={
-            str(name): float(item)
-            for name, item in cast(
-                "Mapping[str, Any]",
-                value["cold_timings"],
-            ).items()
-        },
-        unavailable_reasons={
-            str(name): str(item)
-            for name, item in cast(
-                "Mapping[str, Any]",
-                value["unavailable_reasons"],
-            ).items()
-        },
-    )
-    if restored.case_id != case_id:
-        message = "Resumed transient timing evidence contradicts its case."
-        raise ValueError(message)
-    transient_timing.build_transient_timing_report((restored,))
-    return restored
+def _role_spatial_shapes(completed: Mapping[str, Any]) -> dict[str, list[int]]:
+    """Return the Training and Evaluation shapes of a run, recorded with every role and compared when it is read."""
+    training, evaluation = resolve_transient_artifact_spatial_representations(completed)
+    return {"training_shape": list(training.represented_shape), "evaluation_shape": list(evaluation.represented_shape)}
 
 
-def _bind_case_timing_evidence(
-    component: object,
-    *,
-    case_id: str,
-    pt_payload_identities: set[object],
-    timing_case: transient_timing.TransientTimingCase,
-    prediction_validity: Mapping[str, Any],
-    pipeline_case: Mapping[str, Any] | None,
-) -> None:
-    """
-    Require one case's component evidence to carry the producer's fields and agree with its timing case, sequence identity and validity.
-
-    Resume and role admission share it: the airflow and full-pipeline lines of the timing case are recomputed from the
-    validated component clocks under the case's C status (``pipeline_case``, None in a build without an airflow run).
-    """
-    if (
-        not isinstance(component, Mapping)
-        or set(component) != _COMPONENT_EVIDENCE_FIELDS
-        or any(not isinstance(component[name], Mapping) for name in _COMPONENT_MAPPING_FIELDS)
-        or any(not isinstance(component[name], str) or not component[name] for name in _COMPONENT_TEXT_FIELDS)
-        or not _finite_nonnegative(component["dataset_materialization_seconds"])
-    ):
-        message = f"Transient case {case_id!r} component timing evidence lacks the producer's fields or a finite non-negative duration."
-        raise ValueError(message)
-    if (
-        timing_case.case_id != case_id
-        or pt_payload_identities != {timing_case.pt_payload_identity}
-        or component["prediction_validity"] != prediction_validity
-        or common.serialization.canonical_json_sha256(component["timing_case"]) != common.serialization.canonical_json_sha256(asdict(timing_case))
-    ):
-        message = f"Transient case {case_id!r} contradicts its timing evidence: sequence identity, timing case and component evidence must agree."
-        raise ValueError(message)
-    expected = _pipeline_timing(component, pipeline_case, case_id=case_id)
-    actual = tuple(
-        {line: values[line] for line in _PIPELINE_TIMING_REASONS if line in values}
-        for values in (timing_case.repetitions, timing_case.cold_timings, timing_case.unavailable_reasons)
-    )
-    b_only_components = {name: component[name] for name in ("airflow_model", "surrogate_pipeline")} == _pipeline_components(None)
-    if actual != expected or (pipeline_case is None and not b_only_components):
-        message = f"Transient case {case_id!r} timing contradicts its component evidence or C status."
-        raise ValueError(message)
-
-
-def _validate_role_timing_evidence(
-    timing_block: Mapping[str, Any],
-    *,
-    expected_cases: set[str],
-    pt_identities: Mapping[str, set[object]],
-    expected_validity: Mapping[str, Mapping[str, Any]],
-    pipeline_cases: Mapping[str, Mapping[str, Any]] | None,
-) -> None:
-    """Admit the role's timing report and bind every report case to its component evidence, sequence record identity and C status."""
-    component_evidence = timing_block["component_availability"]
-    if not isinstance(component_evidence, Mapping) or set(component_evidence) != expected_cases:
-        message = "Transient artifact timing-component evidence does not cover exact case membership."
-        raise ValueError(message)
-    report = transient_timing.admit_transient_timing_report(cast("Mapping[str, object]", timing_block["report"]))
-    if {case.case_id for case in report.cases} != expected_cases:
-        message = "Transient timing report does not cover exact saved complete-case membership."
-        raise ValueError(message)
-    for case in report.cases:
-        _bind_case_timing_evidence(
-            component_evidence[case.case_id],
-            case_id=case.case_id,
-            pt_payload_identities=pt_identities[case.case_id],
-            timing_case=case,
-            prediction_validity=expected_validity[case.case_id],
-            pipeline_case=None if pipeline_cases is None else pipeline_cases[case.case_id],
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _ResumedCaseEvidence:
-    """Hold strictly restored generator state for one completed staged case."""
-
-    identity: Mapping[str, Any]
-    spatial_identity: Mapping[str, Any]
-    component_availability: Mapping[str, Any]
-    timing_case: transient_timing.TransientTimingCase
-    prediction_validity: Mapping[str, Any]
-    spatial_compatibility: Mapping[str, Any]
-    material: str
-    rollout_steps: int
-    pipeline_case: Mapping[str, Any] | None = None
-
-
-def _restore_resumed_case_evidence(
-    value: Any,
-    *,
-    case_id: str,
-    expected_material: str | None,
-    dataset_role: sequence_artifact.DatasetRole,
-    pipeline: bool = False,
-) -> _ResumedCaseEvidence:
-    """Restore exact compact case evidence without Dataset or model execution; ``pipeline`` requires the case's C evidence."""
-    required = {
-        *(("pipeline_case",) if pipeline else ()),
-        "schema_kind",
-        "case_id",
-        "material_family",
-        "identity",
-        "spatial_identity",
-        "component_availability",
-        "timing_case",
-        "prediction_validity_records",
-        "spatial_compatibility",
-        "progress",
-    }
-    if not isinstance(value, Mapping) or set(value) != required:
-        message = "Transient staged case resume evidence is incompatible."
-        raise ValueError(message)
-    material = value["material_family"]
-    if (
-        value["schema_kind"] != _RESUME_EVIDENCE_SCHEMA_KIND
-        or value["case_id"] != case_id
-        or not isinstance(material, str)
-        or not material
-        or (expected_material is not None and material != expected_material)
-    ):
-        message = "Transient staged case resume identity is incompatible."
-        raise ValueError(message)
-    identity = value["identity"]
-    spatial_identity = value["spatial_identity"]
-    component = value["component_availability"]
-    raw_validity = value["prediction_validity_records"]
-    spatial_compatibility = value["spatial_compatibility"]
-    progress = value["progress"]
-    if (
-        not isinstance(identity, Mapping)
-        or not isinstance(spatial_identity, Mapping)
-        or not isinstance(component, Mapping)
-        or not isinstance(raw_validity, list)
-        or not raw_validity
-        or not all(isinstance(item, Mapping) for item in raw_validity)
-        or not isinstance(spatial_compatibility, Mapping)
-        or set(spatial_compatibility) != {"architecture", "scaling"}
-        or any(not isinstance(spatial_compatibility[name], Mapping) or not spatial_compatibility[name] for name in ("architecture", "scaling"))
-        or not isinstance(progress, Mapping)
-        or set(progress) != {"rollout_steps"}
-    ):
-        message = "Transient staged case resume payload is incompatible."
-        raise ValueError(message)
-    _qualified_case_membership(
-        planned=((case_id, material),),
-        produced=(identity,),
-    )
-    identity = sequence_artifact.validate_sequence_identity(identity, case_id=case_id, dataset_role=dataset_role)
-    rollout_steps = progress["rollout_steps"]
-    if isinstance(rollout_steps, bool) or not isinstance(rollout_steps, int) or rollout_steps < 1:
-        message = "Resumed transient rollout-step evidence is invalid."
-        raise ValueError(message)
-    prediction_validity = transient_validity.aggregate_case_prediction_validity(
-        case_id=case_id,
-        records=cast(
-            "Sequence[Mapping[str, Any]]",
-            raw_validity,
-        ),
-    )
-    timing_case = _timing_case_from_resume(
-        value["timing_case"],
-        case_id=case_id,
-    )
-    if spatial_identity != identity.get("spatial_representation"):
-        message = "Resumed transient spatial identity contradicts its case identity."
-        raise ValueError(message)
-    pipeline_case = _admit_pipeline_case(value["pipeline_case"], case_id=case_id) if pipeline else None
-    _bind_case_timing_evidence(
-        component,
-        case_id=case_id,
-        pt_payload_identities={identity["pt_payload_identity"]},
-        timing_case=timing_case,
-        prediction_validity=prediction_validity,
-        pipeline_case=pipeline_case,
-    )
-    return _ResumedCaseEvidence(
-        identity=dict(identity),
-        spatial_identity=dict(spatial_identity),
-        component_availability=dict(component),
-        timing_case=timing_case,
-        prediction_validity=prediction_validity,
-        spatial_compatibility={name: dict(cast("Mapping[str, Any]", spatial_compatibility[name])) for name in ("architecture", "scaling")},
-        material=material,
-        rollout_steps=rollout_steps,
-        pipeline_case=pipeline_case,
-    )
-
-
-def _role_prediction_validity_evidence(
-    cases: Mapping[str, Mapping[str, Any]],
-    *,
-    expected_case_ids: set[str],
-) -> dict[str, Any]:
-    """Build exact role-level prediction status counts and per-case evidence."""
-    if set(cases) != expected_case_ids:
-        message = "Transient prediction-validity cases contradict role membership."
-        raise ValueError(message)
-    return validity_contract.role_prediction_validity(cases)
-
-
-def _role_spatial_representation_evidence(
-    *,
-    completed: Mapping[str, Any],
-    training: datasets.contracts.grid.SpatialRepresentation,
-    evaluation: datasets.contracts.grid.SpatialRepresentation,
-    spatial_compatibility: Mapping[str, Any],
-    case_grids: Mapping[str, Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Build exact role-level Training/Evaluation grid and compatibility evidence."""
-    if training.source_shape != evaluation.source_shape:
-        message = "Training and Evaluation representations must share one canonical source grid."
-        raise ValueError(message)
-    if (
-        not isinstance(spatial_compatibility, Mapping)
-        or set(spatial_compatibility) != {"architecture", "scaling"}
-        or any(not isinstance(spatial_compatibility[name], Mapping) or not spatial_compatibility[name] for name in ("architecture", "scaling"))
-    ):
-        message = "Transient spatial compatibility evidence is incomplete."
-        raise ValueError(message)
+def _run_provenance(completed: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the identity of the completed run, recorded with every role and compared when it is read."""
     return {
-        "inference_contract": "transient_physical_rollout_evaluation_grid",
-        "source_grid": {
-            "shape": list(training.source_shape),
-            "owner": "canonical_generation_dataset_package",
-        },
-        "training_grid": training.as_dict(),
-        "evaluation_grid": evaluation.as_dict(),
-        "checkpoint_identity": {
-            "identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
-            "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-            "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
-        },
-        "architecture_compatibility": dict(cast("Mapping[str, Any]", spatial_compatibility["architecture"])),
-        "scaling_compatibility": dict(cast("Mapping[str, Any]", spatial_compatibility["scaling"])),
-        "field_alignment": {
-            "dynamic_fields": list(sequence_artifact.STATE_ORDER),
-            "static_fields": list(sequence_artifact.STATIC_ORDER),
-            "coordinates": ["x", "y"],
-            "model_input": "evaluation_grid",
-            "reference": "evaluation_grid",
-            "prediction": "evaluation_grid",
-            "interpolation": "forbidden",
-        },
-        "case_grids": {case_id: dict(case_grids[case_id]) for case_id in sorted(case_grids)},
+        "name": completed["scientific_run_name"],
+        "effective_config_digest": completed["effective_config_digest"],
+        "checkpoint_identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
+        "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
+        "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
+        "normalizer_sha256": completed["normalizer_sha256"],
+        "parent_experiment": _parent_experiment_evidence(completed),
     }
 
 
-def _step_protocol(config: Mapping[str, Any], role: artifact_plan.ArtifactRolePlan) -> dict[str, Any]:
-    """Return the role's evaluated step, its protocol identity and the fixed horizons evaluated or not applicable at it."""
+def _evaluation_protocol(config: Mapping[str, Any], role: artifact_plan.ArtifactRolePlan) -> dict[str, Any]:
+    """Return the role's evaluated step with its fixed horizons and the Evaluation policies, recorded with it and compared when it is read."""
     if role.evaluation_step is None:
         message = "A transient artifact role must name its evaluated model step."
         raise ValueError(message)
@@ -1659,6 +1271,12 @@ def _step_protocol(config: Mapping[str, Any], role: artifact_plan.ArtifactRolePl
         "config_identity": sequence_artifact.evaluation_protocol_identity(cast("Mapping[str, Any]", config["evaluation"]), evaluation_step=step),
         "evaluated_step": step,
         "fixed_horizons_h": {"applicable": list(applicable), "not_applicable": list(not_applicable)},
+        "metrics": config["evaluation"]["metrics"],
+        "objective": config["evaluation"]["objective"],
+        "modes": list(sequence_artifact.EVALUATION_MODES),
+        "rolling_origin_policy": sequence_artifact.ROLLING_ORIGIN_POLICY,
+        "recurrent_state_policy": sequence_artifact.RECURRENT_STATE_POLICY,
+        "process_diagnostic_policy": _process_diagnostic_policy(),
     }
 
 
@@ -1670,59 +1288,26 @@ def _role_provenance(
     component_availability: Mapping[str, Any],
     timing_report: Mapping[str, Any],
     prediction_validity: Mapping[str, Any],
-    spatial_representation: Mapping[str, Any],
     pipeline_analysis: Mapping[str, Any],
-    saved_role: artifact_plan.ArtifactRolePlan | None = None,
-    airflow: AirflowRequest | None = None,
 ) -> dict[str, Any]:
-    """Build role-level run, Dataset, Evaluation, runtime, and lineage provenance; the airflow run's directory is runtime only."""
-    config = cast("Mapping[str, Any]", completed["config"])
-    runtime = contracts.runtime_provenance(device_resolution.as_dict(), inference_batch_size=1)
-    if airflow is not None:
-        runtime["airflow_run_dir"] = str(airflow.run_dir)
-    scope = None
-    if saved_role is not None:
-        selected_case_ids = [case_id for source_case_ids in role.case_ids_by_source for case_id in source_case_ids]
-        scope = {
-            "kind": "selected_cases",
-            "selected_case_ids": selected_case_ids,
-            "saved_case_ids_by_source": [list(values) for values in saved_role.case_ids_by_source],
-            "canonical_publication_eligible": False,
-        }
-    result = {
+    """Build role-level run, Dataset, Evaluation, runtime, and lineage provenance."""
+    return {
         "producer": contracts.analysis_producer("transient_drying"),
-        "run": {
-            "name": completed["scientific_run_name"],
-            "effective_config_digest": completed["effective_config_digest"],
-            "checkpoint_identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
-            "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-            "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
-            "normalizer_sha256": completed["normalizer_sha256"],
-            "parent_experiment": _parent_experiment_evidence(completed),
-        },
+        "run": _run_provenance(completed),
         "dataset": role.dataset_provenance(),
         "evaluation": {
-            **_step_protocol(config, role),
-            "metrics": config["evaluation"]["metrics"],
-            "objective": config["evaluation"]["objective"],
-            "modes": list(sequence_artifact.EVALUATION_MODES),
-            "rolling_origin_policy": sequence_artifact.ROLLING_ORIGIN_POLICY,
-            "recurrent_state_policy": sequence_artifact.RECURRENT_STATE_POLICY,
-            "process_diagnostic_policy": _process_diagnostic_policy(),
+            **_evaluation_protocol(cast("Mapping[str, Any]", completed["config"]), role),
             "prediction_validity": dict(prediction_validity),
             "pipeline_analysis": dict(pipeline_analysis),
         },
-        "spatial_representation": dict(spatial_representation),
-        "runtime": runtime,
+        "spatial_representation": _role_spatial_shapes(completed),
+        "runtime": contracts.runtime_provenance(device_resolution.as_dict(), inference_batch_size=1),
         "lineage": _lineage(completed),
         "timing": {"report": dict(timing_report), "component_availability": dict(component_availability)},
     }
-    if scope is not None:
-        result["evaluation"]["scope"] = scope
-    return result
 
 
-def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
+def generate_transient_role_artifact(  # noqa: PLR0915
     *,
     run_dir: Path | str,
     role: artifact_plan.ArtifactRolePlan,
@@ -1734,36 +1319,26 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
     progress_reporter: artifact_performance.ArtifactProgressReporter | None = None,
     airflow: AirflowRequest | None = None,
 ) -> sequence_artifact.TransientSequenceArtifactIndex:
-    """Generate one role through bounded case inference, metrics, and staging; ``airflow`` adds condition C per case."""
+    """Generate one role through bounded case inference, metrics, and staging; ``airflow`` adds conditions C and D per case."""
     preflight_phase = nullcontext() if progress_reporter is None else progress_reporter.phase("preflight")
     with preflight_phase:
         admitted_completed = _completed_transient(run_dir) if completed is None else _require_completed_transient(completed)
         config = cast("Mapping[str, Any]", admitted_completed["config"])
-        training_representation, evaluation_representation = resolve_transient_artifact_spatial_representations(admitted_completed)
+        _training, evaluation_representation = resolve_transient_artifact_spatial_representations(admitted_completed)
         print(f"artifact grid {evaluation_representation.source_shape} -> {evaluation_representation.represented_shape}")
         storage_root = common.paths.storage_root_for_datasets_root(dataset_root)
     datasets_for_role: tuple[TransientPhysicalDataset, ...] = ()
     context: Any | None = None
     generation_sources: Mapping[str, Any] | None = None
     runtime_metadata: Mapping[str, Any] | None = None
-    component_availability: dict[str, Any] = {}
-    timing_cases: list[transient_timing.TransientTimingCase] = []
-    produced_case_identities: list[Mapping[str, Any]] = []
-    case_spatial_identities: dict[str, Mapping[str, Any]] = {}
-    case_prediction_validity: dict[str, Mapping[str, Any]] = {}
-    pipeline_cases: dict[str, Mapping[str, Any]] = {}
     airflow_cases: dict[str, learning.inference.airflow.AdmittedAirflowCase] = {}
-    index: sequence_artifact.TransientSequenceArtifactIndex | None = None
+    fixed_values: dict[str, Mapping[str, Any]] = {}
+    specs: tuple[TransientCaseMaterialization, ...] = ()
     try:
-        expected_case_ids = {case_id for case_ids in role.case_ids_by_source for case_id in case_ids}
-        if len(expected_case_ids) != sum(len(case_ids) for case_ids in role.case_ids_by_source):
-            message = "Transient artifact saved role contains duplicate case identities."
-            raise ValueError(message)
         if role.evaluation_step is None:
             message = "A transient artifact role must name its evaluated model step."
             raise ValueError(message)
         step = artifact_plan.admit_evaluation_step(admitted_completed, role.evaluation_step)
-        cpu_model = runtime_node.read_cpu_model()
         resume_identity = {
             "run_name": admitted_completed["scientific_run_name"],
             "resolved_config_sha256": run_identity.resolved_config_digest(config),
@@ -1790,15 +1365,11 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
             },
             # Kept cases were evaluated on one step's chains; a stage of another temporal support is never resumed.
             "evaluation_step": step.as_dict(),
-            "evaluation_protocol_identity": sequence_artifact.evaluation_protocol_identity(
-                cast("Mapping[str, Any]", config["evaluation"]), evaluation_step=step.as_dict()
-            ),
-            "evaluation_spatial_representation": (evaluation_representation.as_dict()),
             # Kept cases carry their timing, in a CUDA build too with host-side materialization and wall-clock seconds,
             # so a resumed stage must run on the same CPU and GPU models and PyTorch build.
             "timing_hardware": {
                 "device_type": device_resolution.metadata.device_type,
-                "cpu_model": cpu_model,
+                "cpu_model": runtime_node.read_cpu_model(),
                 "cuda_device_name": device_resolution.metadata.cuda_device_name,
                 "pytorch_version": device_resolution.metadata.pytorch_version,
             },
@@ -1808,53 +1379,17 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
         if airflow is not None:
             # Kept C evidence was computed with one airflow run; a stage of another run or of B only is not resumed.
             resume_identity["airflow_run"] = dict(airflow.identity)
-        # A bounded (scoped) build takes no --rebuild, so its stage is deleted by hand instead.
-        resume_remedy = f"delete the bounded stage {staging_root} by hand, then rerun" if saved_role is not None else "rerun with --rebuild"
-        recorded_identity = sequence_artifact.recorded_resume_identity(staging_root)
-        if recorded_identity is not None:
-            contracts.require_current_analysis(
-                recorded_identity, task_id="transient_drying", unit=f"Partial transient artifact stage {staging_root}", remedy=resume_remedy
-            )
-            if (mismatch := describe_airflow_mismatch(recorded_identity.get("airflow_run"), airflow)) is not None:
-                message = f"Partial transient artifact stage {staging_root} {mismatch}, or {resume_remedy}."
-                raise sequence_artifact.TransientSequenceArtifactError(message)
-            recorded_hardware = recorded_identity.get("timing_hardware")
-            recorded_cpu_model = recorded_hardware.get("cpu_model") if isinstance(recorded_hardware, Mapping) else None
-            if recorded_cpu_model is None or cpu_model is None:
-                # Two unreadable /proc/cpuinfo files would compare equal, so an unknown model never matches any model.
-                message = (
-                    f"Partial transient artifact stage {staging_root} is not resumed: an unknown CPU model never matches "
-                    f"(recorded {recorded_cpu_model!r}, current {cpu_model!r}), so its kept timings may come from other hardware; "
-                    f"{resume_remedy}."
-                )
-                raise sequence_artifact.TransientSequenceArtifactError(message)
         stager = sequence_artifact.TransientSequenceArtifactStager(
             staging_root,
             dataset_name=role.dataset_name,
             dataset_role=role.dataset_role,
             resume_identity=resume_identity,
-            resume_remedy=resume_remedy,
         )
-        completed_case_ids = stager.completed_case_ids
-        if not completed_case_ids.issubset(expected_case_ids):
-            message = f"Transient resume manifests contain cases outside the exact saved role; {resume_remedy}."
-            raise ValueError(message)
-        all_cases_resumed = completed_case_ids == expected_case_ids
-        resumed_cases: dict[str, _ResumedCaseEvidence] = {}
-        spatial_compatibility: Mapping[str, Any] | None = None
-        if all_cases_resumed:
-            for case_id in sorted(expected_case_ids):
-                resumed = _restore_resumed_case_evidence(
-                    stager.completed_case_evidence(case_id),
-                    case_id=case_id,
-                    expected_material=None,
-                    dataset_role=role.dataset_role,
-                    pipeline=airflow is not None,
-                )
-                resumed_cases[case_id] = resumed
-            planned_membership = [(case_id, resumed_cases[case_id].material) for case_id in sorted(expected_case_ids)]
-            specs: tuple[TransientCaseMaterialization, ...] = ()
-        else:
+        if progress_reporter is not None:
+            for case_id in sorted(stager.completed_case_ids):
+                progress_reporter.case_reused(case_id=case_id, material=stager.completed_case_evidence(case_id)["material_family"])
+        open_case_ids = [case_id for case_id in role.case_ids if case_id not in stager.completed_case_ids]
+        if open_case_ids:
             model_phase = nullcontext() if progress_reporter is None else progress_reporter.phase("model_setup")
             with model_phase:
                 # The steady model loads first, so the transient context's numerics then govern its forwards too.
@@ -1862,14 +1397,14 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                 context = learning.inference.transient.build_transient_inference_context(
                     completed=admitted_completed,
                     device=device_resolution.device,
-                    precision="float32",
                     evaluation_spatial_shape=evaluation_representation.represented_shape,
                     airflow_model=steady,
                 )
                 generation_sources = artifact_plan.generation_case_sources(role, task="transient_drying", storage_root=storage_root)
                 if steady is not None:
-                    open_case_ids = [case_id for case_ids in role.case_ids_by_source for case_id in case_ids if case_id not in completed_case_ids]
                     airflow_cases = _admit_airflow_cases(steady, open_case_ids, generation_sources=generation_sources, storage_root=storage_root)
+                    recorded = datasets.packages.reproduction.dataset_scientific_fixed_values
+                    fixed_values = {name: recorded("transient_drying", name, storage_root=storage_root) for name in role.source_dataset_ids}
                 datasets_for_role = load_role_datasets(
                     role,
                     storage_root=storage_root,
@@ -1885,74 +1420,13 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                     model_parameter = next(context.model.parameters(), None)
                     model_device = context.device if model_parameter is None else model_parameter.device
                     progress_reporter.device_summary(model_device=model_device, scaler_device=context.scaling.device)
-            specs = case_materialization_specs(datasets_for_role, evaluation_step=step)
-            planned_membership = [(spec.package_case_id, spec.material_family) for spec in specs]
-        admitted_planned = _qualified_case_membership(planned=planned_membership)
-        if {case_id for case_id, _material in admitted_planned} != expected_case_ids:
-            message = "Transient artifact selected cases contradict the exact saved split before inference."
-            raise ValueError(message)
-        if all_cases_resumed:
-            for case_id in sorted(expected_case_ids):
-                resumed = resumed_cases[case_id]
-                if spatial_compatibility is None:
-                    spatial_compatibility = resumed.spatial_compatibility
-                elif spatial_compatibility != resumed.spatial_compatibility:
-                    message = "Resumed transient spatial compatibility evidence conflicts across cases."
-                    raise ValueError(message)
-                produced_case_identities.append(resumed.identity)
-                case_spatial_identities[case_id] = resumed.spatial_identity
-                component_availability[case_id] = dict(resumed.component_availability)
-                timing_cases.append(resumed.timing_case)
-                case_prediction_validity[case_id] = dict(resumed.prediction_validity)
-                if resumed.pipeline_case is not None:
-                    pipeline_cases[case_id] = resumed.pipeline_case
-                if progress_reporter is not None:
-                    progress_reporter.case_reused(case_id=case_id, material=resumed.material)
+            specs = tuple(
+                spec for spec in case_materialization_specs(datasets_for_role, evaluation_step=step) if spec.package_case_id in open_case_ids
+            )
         for spec in specs:
-            package_case_id = spec.package_case_id
-            if package_case_id in stager.completed_case_ids:
-                stored = stager.completed_case_evidence(package_case_id)
-                resumed = _restore_resumed_case_evidence(
-                    stored,
-                    case_id=package_case_id,
-                    expected_material=spec.material_family,
-                    dataset_role=role.dataset_role,
-                    pipeline=airflow is not None,
-                )
-                if package_case_id in case_spatial_identities:
-                    message = "Transient resume produced duplicate case evidence."
-                    raise ValueError(message)
-                if spatial_compatibility is None:
-                    spatial_compatibility = resumed.spatial_compatibility
-                elif spatial_compatibility != resumed.spatial_compatibility:
-                    message = "Resumed transient spatial compatibility evidence conflicts across cases."
-                    raise ValueError(message)
-                produced_case_identities.append(resumed.identity)
-                case_spatial_identities[package_case_id] = resumed.spatial_identity
-                component_availability[package_case_id] = dict(resumed.component_availability)
-                timing_cases.append(resumed.timing_case)
-                case_prediction_validity[package_case_id] = dict(resumed.prediction_validity)
-                if resumed.pipeline_case is not None:
-                    pipeline_cases[package_case_id] = resumed.pipeline_case
-                if progress_reporter is not None:
-                    progress_reporter.case_reused(
-                        case_id=package_case_id,
-                        material=resumed.material,
-                    )
-                continue
-
             if context is None or generation_sources is None or runtime_metadata is None:
-                message = "Incomplete transient resume lacks inference owners."
+                message = "Open transient cases lack their inference owners."
                 raise RuntimeError(message)
-            fresh_spatial_compatibility = {
-                "architecture": dict(context.architecture_spatial_compatibility),
-                "scaling": dict(context.scaling_spatial_compatibility),
-            }
-            if spatial_compatibility is None:
-                spatial_compatibility = fresh_spatial_compatibility
-            elif spatial_compatibility != fresh_spatial_compatibility:
-                message = "Transient spatial compatibility evidence conflicts across resumed and new cases."
-                raise ValueError(message)
             inference_phase = nullcontext() if progress_reporter is None else progress_reporter.work_phase("inference")
             with inference_phase:
                 package_case_id, case_record, stored_case, case, pt_identity = materialize_case(spec, dataset_role=role.dataset_role)
@@ -1974,11 +1448,6 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                 ):
                     message = f"Canonical target evidence is unavailable for transient case {package_case_id!r}."
                     raise TypeError(message)
-                case_spatial_identity = sequence_artifact.build_transient_spatial_identity(
-                    evaluation_representation,
-                    reference_states=case.reference_states,
-                    static_conditioning=case.static_conditioning,
-                )
                 identity = _base_identity(
                     completed=admitted_completed,
                     role=role,
@@ -1986,23 +1455,8 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                     canonical=canonical,
                     pt_identity=pt_identity,
                     runtime_identity=runtime_identity,
-                    spatial_representation=case_spatial_identity,
-                )
-                if case.case_id in case_spatial_identities:
-                    message = f"Transient artifact produced duplicate spatial identity for case {case.case_id!r}."
-                    raise ValueError(message)
-                case_spatial_identities[case.case_id] = case_spatial_identity
-                _qualified_case_membership(
-                    planned=(
-                        (
-                            spec.package_case_id,
-                            spec.material_family,
-                        ),
-                    ),
-                    produced=(identity,),
                 )
                 material = str(identity["material_family"])
-                produced_case_identities.append(identity)
                 if progress_reporter is not None:
                     progress_reporter.case_started(
                         case_id=case.case_id,
@@ -2022,22 +1476,19 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                 evaluated = rollout.evaluate_transient_case(
                     context,
                     case,
+                    source=(stored_case, case_conditions(generation_sources[package_case_id], stored_case)),
                     identity=identity,
                     reference_completion=(_generation_target_completion(completion)),
                     target_wet_basis=float(target_wet_basis),
                     target_fraction_limit=float(target_limit),
                     prepared_case=prepared_case,
                 )
+                b_full = next(record for record in evaluated.records if record.mode == "autonomous_full")
                 pipeline = None
                 if airflow is not None:
-                    pipeline = _run_pipeline_case(
-                        context,
-                        case,
-                        admitted=airflow_cases[package_case_id],
-                        b_full=next(record for record in evaluated.records if record.mode == "autonomous_full"),
-                        representation=evaluation_representation,
-                    )
-                    pipeline_cases[package_case_id] = pipeline.evidence
+                    admitted, fixed = airflow_cases[package_case_id], fixed_values[identity["dataset_identity"]["source_dataset_id"]]
+                    pipeline = _run_pipeline_case(context, case, admitted=admitted, b_full=b_full, representation=evaluation_representation)
+                    pipeline = _add_classical_case(pipeline, prepared_case, stored_case, admitted=admitted, fixed=fixed, b_full=b_full)
                 diagnostic = diagnostic_benchmark(case, benchmark)
                 timing_case = _timing_case(
                     case_id=case.case_id,
@@ -2049,13 +1500,9 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                     pipeline=pipeline,
                     full_support=diagnostic["full_support"],
                 )
-                timing_cases.append(timing_case)
-                case_prediction_validity[case.case_id] = dict(evaluated.prediction_validity)
-                component_availability[case.case_id] = {
+                component_evidence = {
                     "dataset_materialization_seconds": case.metadata["dataset_materialization_seconds"],
                     "generation": dict(runtime_identity),
-                    "timing_case": asdict(timing_case),
-                    "prediction_validity": dict(evaluated.prediction_validity),
                     "model_clock": benchmark.model_clock,
                     "wall_clock": benchmark.wall_clock,
                     "diagnostic_benchmark": diagnostic,
@@ -2069,6 +1516,7 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                 benchmark_calls = benchmark.model_calls_per_repetition * (1 + benchmark.warmup_passes + benchmark.repetitions)
                 benchmark_timed_calls = benchmark.model_calls_per_repetition * (1 + benchmark.repetitions)
                 evaluated_calls = evaluated.model_calls
+                continued_calls = max(0, len(b_full.target["predicted_course"]["time_hours"]) - b_full.physical_times.size)  # untimed work
                 if pipeline is not None:
                     benchmark_calls += pipeline.forward_calls
                     benchmark_timed_calls += pipeline.timed_forward_calls
@@ -2086,8 +1534,6 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                 benchmark_model_seconds = benchmark.cold_model_seconds + sum(benchmark.warmed_model_seconds)
                 if pipeline is not None:
                     benchmark_model_seconds += pipeline.model_seconds
-                unique_validity_records = [dict(record.prediction_validity) for record in unique_timed_records]
-                rollout_steps = case.transition_count
                 del prepared_case, canonical, stored_case
             metrics_phase = nullcontext() if progress_reporter is None else progress_reporter.work_phase("metrics")
             with metrics_phase:
@@ -2099,75 +1545,48 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
                     unavailable_horizons=(evaluated.unavailable_horizons),
                     metric_statistics=case_statistics,
                     resume_evidence={
-                        "schema_kind": _RESUME_EVIDENCE_SCHEMA_KIND,
-                        "case_id": package_case_id,
                         "material_family": material,
-                        "identity": dict(identity),
-                        "spatial_identity": dict(case_spatial_identity),
-                        "component_availability": dict(component_availability[package_case_id]),
+                        "component_availability": component_evidence,
                         "timing_case": asdict(timing_case),
-                        "prediction_validity_records": (unique_validity_records),
-                        "spatial_compatibility": dict(cast("Mapping[str, Any]", spatial_compatibility)),
-                        "progress": {
-                            "rollout_steps": rollout_steps,
-                        },
-                        **({} if pipeline is None else {"pipeline_case": dict(pipeline.evidence)}),
+                        "prediction_validity": dict(evaluated.prediction_validity),
+                        "pipeline_case": None if pipeline is None else dict(pipeline.evidence),
                     },
                 )
             if progress_reporter is not None:
                 progress_reporter.case_completed(
                     case_id=case.case_id,
                     material=material,
-                    forward_calls=(benchmark_calls + evaluated_calls),
+                    forward_calls=(benchmark_calls + evaluated_calls + continued_calls),
                     timed_forward_calls=(benchmark_timed_calls + evaluated_calls),
                     model_forward_seconds=(benchmark_model_seconds + evaluated_model_seconds),
                 )
             del evaluated, case_statistics, case
         finalization_phase = nullcontext() if progress_reporter is None else progress_reporter.phase("finalization")
         with finalization_phase:
-            _qualified_case_membership(
-                planned=planned_membership,
-                produced=produced_case_identities,
-            )
-            timing_report = asdict(
-                transient_timing.build_transient_timing_report(timing_cases),
-            )
-            prediction_validity = _role_prediction_validity_evidence(
-                case_prediction_validity,
-                expected_case_ids=expected_case_ids,
-            )
-            if spatial_compatibility is None:
-                message = "Transient role has no spatial compatibility evidence."
-                raise RuntimeError(message)
-            role_spatial_evidence = _role_spatial_representation_evidence(
-                completed=admitted_completed,
-                training=training_representation,
-                evaluation=evaluation_representation,
-                spatial_compatibility=cast("Mapping[str, Any]", spatial_compatibility),
-                case_grids=case_spatial_identities,
-            )
+            evidence = {case_id: stager.completed_case_evidence(case_id) for case_id in role.case_ids}
+            timing_report = {"cases": [item["timing_case"] for item in evidence.values()]}
+            transient_timing.admit_transient_timing_report(timing_report)
             provenance = _role_provenance(
                 completed=admitted_completed,
                 role=role,
                 device_resolution=device_resolution,
-                component_availability=component_availability,
+                component_availability={case_id: item["component_availability"] for case_id, item in evidence.items()},
                 timing_report=timing_report,
-                prediction_validity=prediction_validity,
-                spatial_representation=role_spatial_evidence,
+                prediction_validity=validity_contract.role_prediction_validity(
+                    {case_id: item["prediction_validity"] for case_id, item in evidence.items()}
+                ),
                 pipeline_analysis=(
                     _b_only_pipeline_analysis()
                     if airflow is None
                     else _pipeline_analysis(
                         airflow.identity,
-                        pipeline_cases,
-                        materials={str(identity["case_id"]): str(identity["material_family"]) for identity in produced_case_identities},
+                        {case_id: item["pipeline_case"] for case_id, item in evidence.items()},
+                        materials={case_id: item["material_family"] for case_id, item in evidence.items()},
                         normalizer_state=cast("Mapping[str, Any]", admitted_completed["normalizer_state"]),
                     )
                 ),
-                saved_role=saved_role,
-                airflow=airflow,
             )
-            index = stager.finalize(provenance=provenance)
+            index = stager.finalize(provenance=provenance, case_ids=role.case_ids)
     finally:
         for dataset in datasets_for_role:
             dataset.close()
@@ -2176,58 +1595,11 @@ def generate_transient_role_artifact(  # noqa: C901, PLR0912, PLR0915
         for phase_name in ("inference", "metrics", "serialization"):
             if phase_name in started_phases:
                 progress_reporter.finish_work_phase(phase_name)
-        progress_reporter.update_cuda_peaks()
-    if index is None:
-        message = "Transient artifact staging did not finalize."
-        raise RuntimeError(message)
     return index
 
 
-def _sequence_value(record: object, name: str) -> Any:
-    """Read one common eager-record or manifest-summary field."""
-    try:
-        return getattr(record, name)
-    except AttributeError as error:
-        message = f"Transient sequence evidence lacks {name!r}."
-        raise TypeError(message) from error
-
-
-def _role_prediction_validity_from_records(
-    records: Sequence[object],
-    *,
-    expected_case_ids: set[str],
-) -> dict[str, Any]:
-    """Rebuild role validity from the unique persisted prediction chains."""
-    by_case: dict[str, list[Mapping[str, Any]]] = {case_id: [] for case_id in expected_case_ids}
-    for record in records:
-        case_id = str(_sequence_value(record, "case_id"))
-        mode = str(_sequence_value(record, "mode"))
-        requested_horizon = _sequence_value(record, "requested_horizon")
-        if mode == "rolling_origin" and requested_horizon != "full":
-            continue
-        if case_id not in by_case:
-            message = "Transient prediction validity includes an unexpected case."
-            raise ValueError(message)
-        validity = _sequence_value(record, "prediction_validity")
-        if not isinstance(validity, Mapping):
-            message = "Transient sequence prediction validity must be a mapping."
-            raise TypeError(message)
-        by_case[case_id].append(validity)
-    case_evidence = {
-        case_id: transient_validity.aggregate_case_prediction_validity(
-            case_id=case_id,
-            records=values,
-        )
-        for case_id, values in by_case.items()
-    }
-    return _role_prediction_validity_evidence(
-        case_evidence,
-        expected_case_ids=expected_case_ids,
-    )
-
-
 def _validate_sequence_inventory(
-    records: Sequence[object],
+    records: Sequence[sequence_artifact.TransientSequenceRecordSummary],
     unavailable_horizons: Sequence[Mapping[str, Any]],
     *,
     expected_cases: set[str],
@@ -2237,11 +1609,10 @@ def _validate_sequence_inventory(
     """Require the exact generated mode, origin, horizon, and unavailability inventory at the role's evaluated step."""
     step_h = evaluation_step.time_step_h
     if (
-        {str(_sequence_value(record, "case_id")) for record in records} != expected_cases
-        or any(_sequence_value(record, "dataset_role") != dataset_role for record in records)
+        {record.case_id for record in records} != expected_cases
+        or any(record.dataset_role != dataset_role for record in records)
         or any(
-            (step := cast("Mapping[str, Any]", _sequence_value(record, "identity"))["evaluation_step"])["time_step_h"] != step_h
-            or step["step_mode"] != evaluation_step.step_mode
+            (step := record.identity["evaluation_step"])["time_step_h"] != step_h or step["step_mode"] != evaluation_step.step_mode
             for record in records
         )
     ):
@@ -2250,14 +1621,10 @@ def _validate_sequence_inventory(
     expected_records: set[tuple[str, str, int, float | str, int]] = set()
     expected_unavailable: set[str] = set()
     for case_id in expected_cases:
-        case_records = tuple(record for record in records if _sequence_value(record, "case_id") == case_id)
         supports = {
-            (
-                int(_sequence_value(record, "trajectory_length")),
-                float(_sequence_value(record, "last_regular_time_h")),
-                cast("Mapping[str, Any]", _sequence_value(record, "identity"))["evaluation_step"]["stored_interval_h"],
-            )
-            for record in case_records
+            (record.trajectory_length, record.last_regular_time_h, record.identity["evaluation_step"]["stored_interval_h"])
+            for record in records
+            if record.case_id == case_id
         }
         if len(supports) != 1:
             message = f"Transient artifact sequence inventory has inconsistent chain support for {case_id!r}."
@@ -2272,16 +1639,7 @@ def _validate_sequence_inventory(
         )
         expected_records.update((case_id, *slot) for slot in slots)
         expected_unavailable.update(common.serialization.canonical_json_sha256(item.as_dict()) for item in unavailable)
-    actual_records = {
-        (
-            str(_sequence_value(record, "case_id")),
-            str(_sequence_value(record, "mode")),
-            int(_sequence_value(record, "origin_index")),
-            _sequence_value(record, "requested_horizon"),
-            int(_sequence_value(record, "available_horizon")),
-        )
-        for record in records
-    }
+    actual_records = {(record.case_id, record.mode, record.origin_index, record.requested_horizon, record.available_horizon) for record in records}
     if len(actual_records) != len(records) or actual_records != expected_records:
         message = "Transient artifact sequence inventory lacks or adds required mode/origin/horizon records."
         raise ValueError(message)
@@ -2291,375 +1649,57 @@ def _validate_sequence_inventory(
         raise ValueError(message)
 
 
-def _validate_role_spatial_representation(
-    loaded: sequence_artifact.LoadedTransientSequenceArtifact | sequence_artifact.TransientSequenceArtifactIndex,
-    *,
-    completed: Mapping[str, Any],
-    expected_cases: set[str],
-) -> None:
-    """Bind role and record grid evidence to exact completed-run spatial owners."""
-    evidence = loaded.provenance.get("spatial_representation")
-    required = {
-        "inference_contract",
-        "source_grid",
-        "training_grid",
-        "evaluation_grid",
-        "checkpoint_identity",
-        "architecture_compatibility",
-        "scaling_compatibility",
-        "field_alignment",
-        "case_grids",
-    }
-    if not isinstance(evidence, Mapping) or set(evidence) != required:
-        message = "Transient artifact role spatial evidence does not match the current schema."
-        raise ValueError(message)
-    training, evaluation = resolve_transient_artifact_spatial_representations(completed)
-    expected_checkpoint = {
-        "identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
-        "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-        "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
-    }
-    expected_fields = {
-        "dynamic_fields": list(sequence_artifact.STATE_ORDER),
-        "static_fields": list(sequence_artifact.STATIC_ORDER),
-        "coordinates": ["x", "y"],
-        "model_input": "evaluation_grid",
-        "reference": "evaluation_grid",
-        "prediction": "evaluation_grid",
-        "interpolation": "forbidden",
-    }
-    if (
-        evidence["inference_contract"] != "transient_physical_rollout_evaluation_grid"
-        or evidence["source_grid"] != {"shape": list(training.source_shape), "owner": "canonical_generation_dataset_package"}
-        or evidence["training_grid"] != training.as_dict()
-        or evidence["evaluation_grid"] != evaluation.as_dict()
-        or evidence["checkpoint_identity"] != expected_checkpoint
-        or evidence["field_alignment"] != expected_fields
-    ):
-        message = "Transient artifact role spatial identity is stale or incompatible."
-        raise ValueError(message)
-    scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(cast("Mapping[str, Any]", completed["normalizer_state"]))
-    expected_scaling = scaling.assess_spatial_compatibility(evaluation.represented_shape)
-    if evidence["scaling_compatibility"] != expected_scaling:
-        message = "Transient artifact scaling compatibility decision is stale or incompatible."
-        raise ValueError(message)
-    config = cast("Mapping[str, Any]", completed["config"])
-    expected_architecture = learning.models.factory.assess_transient_model_spatial_compatibility(
-        config,
-        training_shape=training.represented_shape,
-        evaluation_shape=evaluation.represented_shape,
-    )
-    architecture = evidence["architecture_compatibility"]
-    if not isinstance(architecture, Mapping):
-        message = "Transient artifact architecture compatibility evidence must be a mapping."
-        raise TypeError(message)
-    if architecture.get("decision") not in {"SUPPORTED_EXACTLY", "SUPPORTED_WITH_CONTRACT"}:
-        message = "Transient artifact architecture compatibility is unresolved or unsupported."
-        raise ValueError(message)
-    expected_without_proof = {key: value for key, value in expected_architecture.items() if key != "forward_output_shape_proof"}
-    actual_without_proof = {key: value for key, value in architecture.items() if key != "forward_output_shape_proof"}
-    if actual_without_proof != expected_without_proof:
-        message = "Transient artifact architecture compatibility decision is stale or incompatible."
-        raise ValueError(message)
-    proof = architecture.get("forward_output_shape_proof")
-    if evaluation.represented_shape == training.represented_shape:
-        if proof != "checkpoint_training_shape_contract":
-            message = "Exact-shape artifact inference lacks its checkpoint Training-shape proof."
-            raise ValueError(message)
-    else:
-        model = config.get("model")
-        params = model.get("params") if isinstance(model, Mapping) else None
-        input_channels = params.get("in_channels") if isinstance(params, Mapping) else None
-        if not isinstance(model, Mapping) or isinstance(input_channels, bool) or not isinstance(input_channels, int) or input_channels < 1:
-            message = "Cross-resolution artifact proof requires resolved model kind and positive in_channels."
-            raise TypeError(message)
-        expected_proof = {
-            "kind": "synthetic_single_step_exact_output",
-            "input_shape": [1, input_channels, *evaluation.represented_shape],
-            "output_shape": [1, len(sequence_artifact.STATE_ORDER), *evaluation.represented_shape],
-            "hidden_state_scope": "single_request" if learning.models.factory.carries_hidden_state(model.get("kind")) else "not_applicable",
-        }
-        if proof != expected_proof:
-            message = "Cross-resolution artifact inference lacks exact requested-grid output-shape proof."
-            raise ValueError(message)
-    case_grids = evidence["case_grids"]
-    if not isinstance(case_grids, Mapping) or set(case_grids) != expected_cases:
-        message = "Transient artifact case-grid provenance does not cover exact case membership."
-        raise ValueError(message)
-    records: Sequence[object] = loaded.records if isinstance(loaded, sequence_artifact.LoadedTransientSequenceArtifact) else loaded.summaries
-    for record in records:
-        case_id = str(_sequence_value(record, "case_id"))
-        identity = cast("Mapping[str, Any]", _sequence_value(record, "identity"))
-        case_grid = identity.get("spatial_representation")
-        if case_grid != case_grids.get(case_id):
-            message = "Transient artifact record and role-level case-grid identities disagree."
-            raise ValueError(message)
-        if (
-            not isinstance(case_grid, Mapping)
-            or case_grid.get("source_shape") != list(evaluation.source_shape)
-            or case_grid.get("evaluation_shape") != list(evaluation.represented_shape)
-            or case_grid.get("index_identity_sha256") != evaluation.index_identity_sha256
-            or case_grid.get("reference_grid_identity_sha256") != case_grid.get("prediction_grid_identity_sha256")
-        ):
-            message = "Transient artifact case grid contradicts the requested Evaluation representation."
-            raise ValueError(message)
-
-
-def _saved_b_statistics(record: object) -> object:
-    """Return the cumulative statistics of a saved autonomous B record, None unless every transition is computed and finite."""
-    if isinstance(record, sequence_artifact.TransientSequenceRecord):
-        cumulative: object = _record_metric_statistics(record)["cumulative"]
-    else:
-        statistics = _sequence_value(record, "metric_statistics") if record is not None else None
-        cumulative = statistics.get("cumulative") if isinstance(statistics, Mapping) else None
-    return cumulative.get("statistics") if isinstance(cumulative, Mapping) and cumulative.get("available") is True else None
-
-
-def _sample_counts(state: Mapping[str, Any]) -> tuple[object, ...]:
-    """Return the scope and sample counts of one case's sufficient statistics: per field, and its moisture and state counts."""
-    columns = [learning.metrics.metrics.CASE_STATISTICS.index(name) for name in ("count", "h1_count")]
-    fields = [[row[column] for column in columns] for row in state["field_statistics"]]
-    return state["scope"], fields, state["w_gr_count"], state["bulk_moisture_valid_count"] + state["bulk_moisture_unavailable_count"]
-
-
-def _validate_pipeline_record(
-    pipeline: Mapping[str, Any],
-    *,
-    records: Sequence[object],
-    expected_cases: set[str],
-    completed: Mapping[str, Any],
-) -> Mapping[str, Mapping[str, Any]] | None:
-    """
-    Admit the role's pipeline record and return its per-case C evidence, None for a record without an airflow run.
-
-    That record must be exactly the B-only record. A C record names the complete airflow run identity, binds every
-    paired case to its saved complete autonomous B record (B/A equal to that record's statistics, C/A and C/B of its
-    scope and sample counts) and must equal its recomputation from the per-case evidence.
-    """
-    if "airflow_run" not in pipeline:
-        if dict(pipeline) != _b_only_pipeline_analysis():
-            message = "Transient pipeline record without an airflow run must be exactly the B-only record."
-            raise ValueError(message)
-        return None
-    cases = pipeline.get("cases")
-    airflow_run = pipeline["airflow_run"]
-    if not isinstance(cases, Mapping) or set(cases) != expected_cases:
-        message = "Transient pipeline C evidence does not cover exact case membership."
-        raise ValueError(message)
-    if (
-        not isinstance(airflow_run, Mapping)
-        or set(airflow_run) != learning.inference.context.STEADY_RUN_IDENTITY_FIELDS
-        or any(not isinstance(value, str) or not value for value in airflow_run.values())
-    ):
-        message = "Transient pipeline C record lacks the complete airflow run identity."
-        raise ValueError(message)
-    materials = {
-        str(_sequence_value(record, "case_id")): str(cast("Mapping[str, Any]", _sequence_value(record, "identity"))["material_family"])
-        for record in records
-    }
-    expected = _pipeline_analysis(airflow_run, cases, materials=materials, normalizer_state=cast("Mapping[str, Any]", completed["normalizer_state"]))
-    saved_b = {str(_sequence_value(record, "case_id")): record for record in records if _sequence_value(record, "mode") == "autonomous_full"}
-    for case_id, case in expected["cases"].items():
-        statistics = case["statistics"]
-        if case["status"] == "paired" and (
-            _saved_b_statistics(saved_b.get(case_id)) != statistics["b_vs_a"]
-            or any(_sample_counts(statistics[name]) != _sample_counts(statistics["b_vs_a"]) for name in ("c_vs_a", "c_vs_b"))
-        ):
-            message = f"Transient pipeline C evidence of case {case_id!r} is not bound to its saved complete autonomous B record."
-            raise ValueError(message)
-    if json.loads(json.dumps(expected, allow_nan=False)) != json.loads(json.dumps(dict(pipeline), allow_nan=False)):
-        message = "Transient pipeline C record contradicts its recomputation from per-case evidence."
-        raise ValueError(message)
-    return cast("Mapping[str, Mapping[str, Any]]", expected["cases"])
-
-
 def _validate_transient_role_evidence(
-    loaded: (sequence_artifact.LoadedTransientSequenceArtifact | sequence_artifact.TransientSequenceArtifactIndex),
+    loaded: sequence_artifact.TransientSequenceArtifactIndex,
     *,
     completed: Mapping[str, Any],
     role: artifact_plan.ArtifactRolePlan,
-    bounded: bool = False,
 ) -> None:
-    """Bind eager or indexed sequence evidence to one exact completed run role; ``bounded`` names a scoped artifact in its refusals."""
+    """Bind one artifact to the exact completed run role it must answer."""
     _reject_trial(completed)
+    provenance = loaded.provenance
     loaded_role = (loaded.dataset_name, loaded.dataset_role)
-    if loaded.provenance["dataset"] != role.dataset_provenance() or loaded_role != (role.dataset_name, role.dataset_role):
+    if provenance["dataset"] != role.dataset_provenance() or loaded_role != (role.dataset_name, role.dataset_role):
         message = "Transient artifact Dataset provenance contradicts saved complete-case membership."
         raise ValueError(message)
-    run = loaded.provenance["run"]
-    expected_run = {
-        "name": completed["scientific_run_name"],
-        "effective_config_digest": completed["effective_config_digest"],
-        "checkpoint_identity": dict(cast("Mapping[str, Any]", completed["checkpoint_identity"])),
-        "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-        "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
-        "normalizer_sha256": completed["normalizer_sha256"],
-        "parent_experiment": _parent_experiment_evidence(completed),
-    }
-    if run != expected_run:
+    if provenance["run"] != _run_provenance(completed):
         message = "Transient artifact run/checkpoint/scaling identity is stale or incompatible."
         raise ValueError(message)
-    if loaded.provenance.get("lineage") != _lineage(completed):
+    if provenance.get("lineage") != _lineage(completed):
         message = "Transient artifact Training lineage is stale or incompatible."
         raise ValueError(message)
-    expected_cases = {case_id for case_ids in role.case_ids_by_source for case_id in case_ids}
-    _validate_role_spatial_representation(loaded, completed=completed, expected_cases=expected_cases)
-    records: Sequence[object] = loaded.records if isinstance(loaded, sequence_artifact.LoadedTransientSequenceArtifact) else loaded.summaries
+    if provenance.get("spatial_representation") != _role_spatial_shapes(completed):
+        message = "Transient artifact Training or Evaluation grid shape is stale or incompatible."
+        raise ValueError(message)
     if role.evaluation_step is None:
         message = "A transient artifact role must name its evaluated model step."
         raise ValueError(message)
     _validate_sequence_inventory(
-        records,
+        loaded.summaries,
         loaded.unavailable_horizons,
-        expected_cases=expected_cases,
+        expected_cases=set(role.case_ids),
         dataset_role=role.dataset_role,
         evaluation_step=artifact_plan.admit_evaluation_step(completed, role.evaluation_step),
     )
-    simulation_records: set[str] = set()
-    pt_identities: defaultdict[str, set[object]] = defaultdict(set)
-    for record in records:
-        record_case_id = str(_sequence_value(record, "case_id"))
-        identity = cast("Mapping[str, Any]", _sequence_value(record, "identity"))
-        simulation = identity.get("simulation_identity")
-        package_case_id = simulation.get("package_case_id") if isinstance(simulation, Mapping) else None
-        if package_case_id != record_case_id:
-            message = "Transient artifact sequence record lost its qualified Dataset package identity."
-            raise ValueError(message)
-        if identity.get("dataset_identity") != _case_dataset_identity(role, record_case_id):
-            message = "Transient artifact sequence record names a Dataset source that contradicts its saved split part."
-            raise ValueError(message)
-        simulation_records.add(record_case_id)
-        pt_identities[record_case_id].add(identity.get("pt_payload_identity"))
-    if simulation_records != expected_cases:
-        message = "Transient artifact sequence records do not cover exact saved complete-case membership."
-        raise ValueError(message)
-    evaluation = loaded.provenance.get("evaluation")
-    if not isinstance(evaluation, Mapping):
-        message = "Transient artifact Evaluation provenance must be a mapping."
-        raise TypeError(message)
-    expected_prediction_validity = _role_prediction_validity_from_records(
-        records,
-        expected_case_ids=expected_cases,
-    )
-    if evaluation.get("prediction_validity") != expected_prediction_validity:
-        message = "Transient role prediction validity contradicts persisted sequence evidence."
-        raise ValueError(message)
-    completed_config = completed.get("config")
-    if not isinstance(completed_config, Mapping):
-        message = "Completed transient evidence must retain its resolved configuration."
-        raise TypeError(message)
-    evaluation_config = completed_config.get("evaluation")
-    if not isinstance(evaluation_config, Mapping):
-        message = "Completed transient configuration must retain Evaluation settings."
-        raise TypeError(message)
-    step_protocol = _step_protocol(completed_config, role)
-    expected_protocol_identity = step_protocol["config_identity"]
-    expected_protocol = {
-        **step_protocol,
-        "metrics": evaluation_config.get("metrics"),
-        "objective": evaluation_config.get("objective"),
-        "modes": list(sequence_artifact.EVALUATION_MODES),
-        "rolling_origin_policy": sequence_artifact.ROLLING_ORIGIN_POLICY,
-        "recurrent_state_policy": sequence_artifact.RECURRENT_STATE_POLICY,
-    }
-    if any(evaluation.get(key) != value for key, value in expected_protocol.items()):
+    protocol = _evaluation_protocol(cast("Mapping[str, Any]", completed["config"]), role)
+    evaluation = provenance["evaluation"]
+    if any(evaluation.get(key) != value for key, value in protocol.items()):
         message = "Transient artifact Evaluation protocol is stale or incompatible."
         raise ValueError(message)
-    record_protocol_identities = {
-        cast("Mapping[str, Any]", _sequence_value(record, "identity")).get("evaluation_config_identity") for record in records
-    }
-    if record_protocol_identities != {expected_protocol_identity}:
-        message = "Transient sequence records contradict the completed-run Evaluation protocol."
-        raise ValueError(message)
-    if evaluation.get("process_diagnostic_policy") != _process_diagnostic_policy():
-        message = "Transient artifact process-diagnostic policy is stale or incompatible."
-        raise ValueError(message)
-    pipeline = evaluation.get("pipeline_analysis")
-    if not isinstance(pipeline, Mapping):
-        message = "Transient artifact pipeline record must be a mapping."
-        raise TypeError(message)
-    pipeline_cases = _validate_pipeline_record(pipeline, records=records, expected_cases=expected_cases, completed=completed)
-    if contracts.validate_runtime_provenance(loaded.provenance.get("runtime")) != 1:
+    for record in loaded.summaries:
+        if record.identity["simulation_identity"].get("package_case_id") != record.case_id:
+            message = "Transient artifact sequence record lost its qualified Dataset package identity."
+            raise ValueError(message)
+        if record.identity["dataset_identity"] != _case_dataset_identity(role, record.case_id):
+            message = "Transient artifact sequence record names a Dataset source that contradicts its saved split part."
+            raise ValueError(message)
+        if record.identity["evaluation_config_identity"] != protocol["config_identity"]:
+            message = "Transient sequence records contradict the completed-run Evaluation protocol."
+            raise ValueError(message)
+    if contracts.validate_runtime_provenance(provenance.get("runtime")) != 1:
         message = "Transient artifacts are generated one rollout case at a time (inference_batch_size 1)."
         raise ValueError(message)
-    timing_block = artifact_timing.timing_block(loaded.provenance, records=frozenset({"report", "component_availability"}), bounded=bounded)
-    _validate_role_timing_evidence(
-        timing_block,
-        expected_cases=expected_cases,
-        pt_identities=pt_identities,
-        expected_validity=expected_prediction_validity["cases"],
-        pipeline_cases=pipeline_cases,
-    )
-
-
-def validate_transient_role_artifact(
-    root: Path | str,
-    *,
-    completed: Mapping[str, Any],
-    role: artifact_plan.ArtifactRolePlan,
-) -> sequence_artifact.LoadedTransientSequenceArtifact:
-    """Admit every payload and bind it to exact completed-run role evidence."""
-    loaded = sequence_artifact.load_transient_sequence_artifact(root)
-    _validate_transient_role_evidence(loaded, completed=completed, role=role)
-    return loaded
-
-
-def validate_staged_transient_role_artifact(
-    index: sequence_artifact.TransientSequenceArtifactIndex,
-    *,
-    completed: Mapping[str, Any],
-    role: artifact_plan.ArtifactRolePlan,
-) -> sequence_artifact.TransientSequenceArtifactIndex:
-    """Bind writer-admitted private staging evidence without rereading payload bytes."""
-    if not isinstance(
-        index,
-        sequence_artifact.TransientSequenceArtifactIndex,
-    ):
-        message = "Transient staging validation requires one admitted sequence index."
-        raise TypeError(message)
-    sequence_artifact.validate_transient_sequence_payload_inventory(index)
-    _validate_transient_role_evidence(index, completed=completed, role=role)
-    return index
-
-
-def validate_scoped_transient_role_artifact_index(
-    root: Path | str,
-    *,
-    completed: Mapping[str, Any],
-    saved_role: artifact_plan.ArtifactRolePlan,
-) -> sequence_artifact.TransientSequenceArtifactIndex:
-    """Admit one exact selected-case subset without treating it as canonical coverage."""
-    loaded = sequence_artifact.load_transient_sequence_artifact_index(root)
-    evaluation = loaded.provenance.get("evaluation")
-    scope = evaluation.get("scope") if isinstance(evaluation, Mapping) else None
-    if not isinstance(scope, Mapping) or set(scope) != {
-        "kind",
-        "canonical_publication_eligible",
-        "selected_case_ids",
-        "saved_case_ids_by_source",
-    }:
-        message = "Scoped transient artifact lacks its exact selected-case scope."
-        raise ValueError(message)
-    selected_case_ids = scope["selected_case_ids"]
-    saved_case_ids = scope["saved_case_ids_by_source"]
-    if (
-        scope["kind"] != "selected_cases"
-        or scope["canonical_publication_eligible"] is not False
-        or saved_case_ids != [list(values) for values in saved_role.case_ids_by_source]
-        or not isinstance(selected_case_ids, list)
-        or not selected_case_ids
-        or len(selected_case_ids) != len(set(selected_case_ids))
-        or any(not isinstance(case_id, str) or not case_id for case_id in selected_case_ids)
-    ):
-        message = "Scoped transient artifact scope contradicts saved role evidence."
-        raise ValueError(message)
-    selected_role = select_transient_role_cases(
-        saved_role,
-        selected_case_ids,
-    )
-    sequence_artifact.validate_transient_sequence_payload_inventory(loaded)
-    _validate_transient_role_evidence(loaded, completed=completed, role=selected_role, bounded=True)
-    return loaded
+    artifact_timing.timing_block(provenance, records=frozenset({"report", "component_availability"}))
 
 
 def validate_transient_role_artifact_index(
@@ -2668,6 +1708,7 @@ def validate_transient_role_artifact_index(
     completed: Mapping[str, Any],
     role: artifact_plan.ArtifactRolePlan,
 ) -> sequence_artifact.TransientSequenceArtifactIndex:
-    """Admit manifest evidence without opening numerical arrays until selected."""
+    """Admit manifest evidence without opening or hashing a case payload until one of its records is read."""
     loaded = sequence_artifact.load_transient_sequence_artifact_index(root)
-    return validate_staged_transient_role_artifact(loaded, completed=completed, role=role)
+    _validate_transient_role_evidence(loaded, completed=completed, role=role)
+    return loaded

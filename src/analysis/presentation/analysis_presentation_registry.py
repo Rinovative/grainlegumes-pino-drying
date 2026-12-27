@@ -3,7 +3,7 @@
 Responsibilities:
   - Keep section keys, tab names, plot keys, and display names reviewable together
   - Derive consecutive hierarchical labels without changing scientific APIs
-  - Validate registry keys and names before notebook panels are constructed
+  - Refuse a declared registry with duplicate keys at import
 
 Design principles:
   - Numbering is presentation metadata derived from tuple order
@@ -22,8 +22,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-
-_MINIMUM_SECTION_PLOT_CHOICES = 2
 
 
 @dataclass(frozen=True)
@@ -153,9 +151,6 @@ def eda_sections_for_capabilities(
 ) -> tuple[SectionPresentation, ...]:
     """Return the one EDA registry filtered by selected-dataset capabilities."""
     available = frozenset(capabilities)
-    if any(not isinstance(capability, str) or not capability for capability in available):
-        message = "EDA capabilities must be non-empty text."
-        raise ValueError(message)
     sections = tuple(
         SectionPresentation(
             key=section.key,
@@ -164,123 +159,15 @@ def eda_sections_for_capabilities(
         )
         for section in EDA_SECTIONS
     )
-    visible = tuple(section for section in sections if section.plots)
-    if visible:
-        validate_registry(visible)
-    return visible
+    return tuple(section for section in sections if section.plots)
 
 
-def section_display_label(section_index: int, name: str) -> str:
-    """
-    Format one section label from a positive one-based display position.
-
-    Parameters
-    ----------
-    section_index : int
-        Positive one-based section position.
-    name : str
-        Non-empty unnumbered section name. Surrounding whitespace is removed.
-
-    Returns
-    -------
-    str
-        Label in ``N. Name`` form.
-
-    Raises
-    ------
-    ValueError
-        If the position is non-positive/non-integral or the name is blank.
-
-    """
-    if isinstance(section_index, bool) or not isinstance(section_index, int) or section_index <= 0:
-        message = f"section_index must be a positive integer, got {section_index!r}."
-        raise ValueError(message)
-    if not isinstance(name, str) or not name.strip():
-        message = "Section display names must be non-empty strings."
-        raise ValueError(message)
-    return f"{section_index}. {name.strip()}"
-
-
-def plot_display_label(section_index: int, plot_index: int, name: str) -> str:
-    """
-    Format one plot label from positive one-based section and plot positions.
-
-    Parameters
-    ----------
-    section_index, plot_index : int
-        Positive one-based hierarchy positions.
-    name : str
-        Non-empty unnumbered plot name. Surrounding whitespace is removed.
-
-    Returns
-    -------
-    str
-        Label in ``N-M. Name`` form.
-
-    Raises
-    ------
-    ValueError
-        If either position is non-positive/non-integral or the name is blank.
-
-    """
-    section_display_label(section_index, "section")
-    if isinstance(plot_index, bool) or not isinstance(plot_index, int) or plot_index <= 0:
-        message = f"plot_index must be a positive integer, got {plot_index!r}."
-        raise ValueError(message)
-    if not isinstance(name, str) or not name.strip():
-        message = "Plot display names must be non-empty strings."
-        raise ValueError(message)
-    return f"{section_index}-{plot_index}. {name.strip()}"
-
-
-def validate_registry(sections: Sequence[SectionPresentation]) -> None:
-    """
-    Validate stable keys, names, and multi-choice ordered sections.
-
-    Parameters
-    ----------
-    sections : Sequence[SectionPresentation]
-        Declarative section registry in public display order.
-
-    Raises
-    ------
-    TypeError
-        If a registry entry has the wrong immutable presentation type.
-    ValueError
-        If the registry is empty, exposes a singleton section, or contains
-        empty/duplicate keys or names.
-
-    """
-    if not sections:
-        message = "A presentation registry must contain at least one section."
-        raise ValueError(message)
-    section_keys: set[str] = set()
-    plot_keys: set[str] = set()
-    for section in sections:
-        if not isinstance(section, SectionPresentation):
-            message = "Presentation registries must contain SectionPresentation entries."
-            raise TypeError(message)
-        if not section.key or not section.name.strip() or len(section.plots) < _MINIMUM_SECTION_PLOT_CHOICES:
-            message = "Every visible presentation section requires a key, name, and at least two plot choices."
+def require_unique_keys(sections: Sequence[SectionPresentation]) -> None:
+    """Refuse a declared registry whose section keys or plot keys repeat, since panels look views up by key."""
+    for keys in ([section.key for section in sections], [plot.key for section in sections for plot in section.plots]):
+        if len(keys) != len(set(keys)):
+            message = f"Duplicate presentation key in {keys}."
             raise ValueError(message)
-        if section.key in section_keys:
-            message = f"Duplicate presentation section key: {section.key!r}."
-            raise ValueError(message)
-        section_keys.add(section.key)
-        for plot in section.plots:
-            if not isinstance(plot, PlotPresentation):
-                message = "Presentation sections must contain PlotPresentation entries."
-                raise TypeError(message)
-            if not plot.key or not plot.name.strip():
-                message = "Every presentation plot requires a non-empty key and name."
-                raise ValueError(message)
-            if any(not isinstance(capability, str) or not capability for capability in plot.required_capabilities):
-                message = "Plot capability requirements must be non-empty text."
-                raise ValueError(message)
-            if plot.key in plot_keys:
-                message = f"Duplicate presentation plot key: {plot.key!r}."
-                raise ValueError(message)
-            plot_keys.add(plot.key)
 
 
 def numbered_registry(
@@ -301,10 +188,9 @@ def numbered_registry(
         specifications paired with numbered dropdown labels.
 
     """
-    validate_registry(sections)
     for section_index, section in enumerate(sections, start=1):
-        plots = tuple((plot, plot_display_label(section_index, plot_index, plot.name)) for plot_index, plot in enumerate(section.plots, start=1))
-        yield section, section_display_label(section_index, section.name), plots
+        plots = tuple((plot, f"{section_index}-{plot_index}. {plot.name}") for plot_index, plot in enumerate(section.plots, start=1))
+        yield section, f"{section_index}. {section.name}", plots
 
 
-validate_registry(EDA_SECTIONS)
+require_unique_keys(EDA_SECTIONS)

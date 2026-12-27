@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Keep view keys, labels, and order explicit in one immutable registry
-  - Omit transient schedules and moisture views when unavailable, and the paired template comparison unless two campaigns share a design
+  - Omit transient schedules and moisture views when unavailable
   - Give the view of a section left with one view to the section before it, so a steady-only catalog keeps its boundary view
   - Delegate display numbering to the shared presentation contract
 
@@ -32,8 +32,7 @@ _TRANSIENT_ONLY_VIEW_KEYS: Final = frozenset(
         "moisture_sorption",
     }
 )
-_TEMPLATE_VIEW_KEY: Final = "template_comparison"
-_MINIMUM_SECTION_VIEWS: Final = 2  # the shared registry's least number of views per visible section
+_MINIMUM_SECTION_VIEWS: Final = 2  # a tab with a view selector offers at least two views
 
 GENERATION_INPUT_SECTIONS: Final = (
     shared_registry.SectionPresentation(
@@ -99,7 +98,6 @@ GENERATION_INPUT_SECTIONS: Final = (
         name="Dataset overview",
         plots=(
             shared_registry.PlotPresentation("campaign_outcomes", "Campaign candidate outcomes"),
-            shared_registry.PlotPresentation("template_comparison", "Template comparison (paired)"),
             shared_registry.PlotPresentation(
                 "dataset_cases_parameters",
                 "Dataset cases and parameters",
@@ -113,18 +111,13 @@ GENERATION_INPUT_SECTIONS: Final = (
 )
 
 
-def sections_for_profiles(
-    profile_ids: Iterable[str],
-    *,
-    template_comparison: bool = False,
-) -> tuple[shared_registry.SectionPresentation, ...]:
+def sections_for_profiles(profile_ids: Iterable[str]) -> tuple[shared_registry.SectionPresentation, ...]:
     """
     Return the ordered views supported by available maintained profiles.
 
     Transient schedules and moisture/sorption are the only profile-gated
-    views. The paired template comparison is shown only when ``template_comparison``
-    says two campaigns of one task share a design. All other sections preserve the
-    same scientific responsibilities. A section left with a single view, the boundary
+    views. All other sections preserve the same scientific responsibilities.
+    A section left with a single view, the boundary
     conditions without schedules, adds it to the section before it, since a section
     offers at least two views.
     """
@@ -137,18 +130,13 @@ def sections_for_profiles(
     has_transient = profiles.TRANSIENT_DRYING_PROFILE in available
     sections: list[shared_registry.SectionPresentation] = []
     for section in GENERATION_INPUT_SECTIONS:
-        plots = tuple(
-            plot
-            for plot in section.plots
-            if (has_transient or plot.key not in _TRANSIENT_ONLY_VIEW_KEYS) and (template_comparison or plot.key != _TEMPLATE_VIEW_KEY)
-        )
+        plots = tuple(plot for plot in section.plots if has_transient or plot.key not in _TRANSIENT_ONLY_VIEW_KEYS)
         if len(plots) < _MINIMUM_SECTION_VIEWS and sections:
             previous = sections[-1]
             sections[-1] = shared_registry.SectionPresentation(key=previous.key, name=previous.name, plots=(*previous.plots, *plots))
         else:
             sections.append(shared_registry.SectionPresentation(key=section.key, name=section.name, plots=plots))
-    shared_registry.validate_registry(sections)
     return tuple(sections)
 
 
-shared_registry.validate_registry(GENERATION_INPUT_SECTIONS)
+shared_registry.require_unique_keys(GENERATION_INPUT_SECTIONS)

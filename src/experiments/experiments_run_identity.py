@@ -6,8 +6,7 @@ Responsibilities:
   - Read a frozen job's commit and dirty state from its source snapshot instead of Git
   - Name the frozen source tree the executing process runs in, inside a Slurm ML container or in tree mode
   - Bind matched A0/B/A1 comparison children under one immutable parent record
-  - Recover an exact childless parent after a failed pre-allocation launch
-  - Reject reuse of a content group with different exact inputs
+  - Admit an earlier start's parent record by its identity digest and reject one with different exact inputs
 
 Design principles:
   - Human labels locate records but never substitute for exact identity evidence
@@ -22,8 +21,8 @@ This module does NOT:
 
 Notes:
   Parent records live in a pair directory and refer to the seed group's shared A0
-  as ``../a0`` and to the owned B/A1 leaves as ``b`` and ``a1``. Resolution admits
-  only those exact paths within the declared scientific experiment group.
+  as ``../a0`` and to the owned B/A1 leaves as ``b`` and ``a1``; beside them lies
+  ``a1k-<k>``, the recorded A1 trained with its own k. A child is its path plus its config digest.
   Producing Git evidence is provenance, not a compatibility predicate or a claim
   that corresponding bytes are retained. Inside a Slurm ML job (ML_SLURM_PROVENANCE
   set) the commit is the submitted one and the run is dirty when the snapshot
@@ -41,7 +40,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -58,22 +56,7 @@ _SNAPSHOT_MANIFEST_FILENAME: Final = "snapshot.json"
 _EMPTY_DIFF_SHA256: Final = hashlib.sha256(b"").hexdigest()
 _TREE_NAME_PART_LENGTH: Final = 12
 _SHARED_A0_PATH: Final = "../a0"
-_RECORD_KEYS: Final = frozenset(
-    {
-        "schema_kind",
-        "topology",
-        "task",
-        "parent_label",
-        "parent_identity_sha256",
-        "layout",
-        "seed",
-        "authored_config",
-        "dataset_identity",
-        "children",
-        "handoff",
-        "source_repository",
-    }
-)
+_NON_IDENTITY_KEYS: Final = frozenset({"parent_identity_sha256", "source_repository", "authored_config"})
 
 
 def resolved_config_digest(config: Mapping[str, Any]) -> str:
@@ -258,67 +241,21 @@ def run_identity_evidence(config: Mapping[str, Any], *, config_path: Path | str)
     }
 
 
-def _parent_record_payload(
-    stage_a: Mapping[str, Any],
-    stage_b: Mapping[str, Any],
-    *,
-    config_path: Path | str,
-) -> dict[str, Any]:
-    """Build the deterministic identity-bearing portion of one parent record."""
-    task = common.paths.validate_logical_name(stage_a.get("task"), label="task")
-    if stage_b.get("task") != task or task != "transient_drying":
-        msg = "Transient parent children must share task='transient_drying'."
-        raise ValueError(msg)
-    parent_a = config_naming.parent_label(stage_a["run"]["layout"])
-    parent_b = config_naming.parent_label(stage_b["run"]["layout"])
-    if parent_a != parent_b:
-        msg = "Transient Stage A0 and Stage B must share one parent label."
-        raise ValueError(msg)
-    run_a = stage_a.get("run")
-    run_b = stage_b.get("run")
-    paths_a = stage_a.get("paths")
-    paths_b = stage_b.get("paths")
-    if not isinstance(run_a, Mapping) or not isinstance(run_b, Mapping) or not isinstance(paths_a, Mapping) or not isinstance(paths_b, Mapping):
-        msg = "Transient parent children require resolved run and path mappings."
-        raise TypeError(msg)
-    output_root = Path(paths_a["output_root"]).expanduser()
-    if Path(paths_b["output_root"]).expanduser() != output_root:
-        msg = "Transient parent children must share one output root."
-        raise ValueError(msg)
-    a_name = common.paths.validate_logical_label(run_a["name"], label="Stage A run name")
-    b_name = common.paths.validate_logical_label(run_b["name"], label="Stage B run name")
-    a_digest = training_checkpoint.config_digest(stage_a)
-    b_digest = training_checkpoint.config_digest(stage_b)
+def _pair_a1(stage_a1: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the A1 its pair's record names: ``stage_a1`` with the seed group's k, whatever k of its own it trains."""
+    pair_a1 = copy.deepcopy(dict(stage_a1))
+    pair_a1["training"]["units_per_update"] = pair_a1["training"]["matched_a1_b"]["a0_units_per_update"]
+    layout = pair_a1["run"]["layout"]
+    return config_loader.finalize_run_layout(pair_a1, a0_id=layout["a0_id"], branch_id=layout["branch_id"], stage="a1", pair=layout["pair"])
+
+
+def _child(config: Mapping[str, Any]) -> dict[str, str]:
+    """Return the child entry of one stage: its run name, its path from the pair directory and its config digest."""
+    stage = config["run"]["layout"]["stage"]
     return {
-        "schema_kind": EXPERIMENT_RECORD_SCHEMA_KIND,
-        "topology": "a0_to_b",
-        "task": task,
-        "parent_label": parent_a,
-        "layout": copy.deepcopy(run_b["layout"]),
-        "seed": run_a["seed"],
-        "authored_config": authored_config_evidence(config_path),
-        "dataset_identity": dataset_identity_evidence(stage_a),
-        "children": {
-            "stage_a0": {
-                "run_name": a_name,
-                "path": Path(
-                    os.path.relpath(common.paths.resolve_config_run_dir(stage_a), common.paths.resolve_config_branch_dir(stage_b))
-                ).as_posix(),
-                "semantic_config_sha256": a_digest,
-            },
-            "stage_b": {
-                "run_name": b_name,
-                "path": "b",
-                "semantic_config_sha256": b_digest,
-            },
-        },
-        "handoff": {
-            "source_run_name": a_name,
-            "target_run_name": b_name,
-            "source_resolved_config_sha256": a_digest,
-            "target_resolved_config_sha256": b_digest,
-            "checkpoint_contract": "stage_a_best_checkpoint_to_stage_b_teacher_handoff",
-        },
+        "run_name": config["run"]["name"],
+        "path": _SHARED_A0_PATH if stage == "a0" else stage,
+        "semantic_config_sha256": training_checkpoint.config_digest(config),
     }
 
 
@@ -329,76 +266,45 @@ def build_transient_experiment_record(
     config_path: Path | str,
     stage_a1: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Build one complete matched A0/B/A1 parent record with non-semantic repository provenance."""
-    payload = _parent_record_payload(stage_a, stage_b, config_path=config_path)
-    parent = payload["parent_label"]
-    if config_naming.parent_label(stage_a1["run"]["layout"]) != parent:
-        msg = "Matched A1 must share the exact A0/B parent label."
-        raise ValueError(msg)
-    a1_name = common.paths.validate_logical_label(stage_a1["run"]["name"], label="Stage A1 run name")
-    output_root = Path(stage_a1["paths"]["output_root"])
-    if output_root != Path(stage_a["paths"]["output_root"]):
-        msg = "Matched A1 output root differs from A0/B."
-        raise ValueError(msg)
-    continuation = stage_a1["training"]["comparison_arm"]
-    payload["topology"] = f"a0_to_b_and_{continuation}"
-    payload["children"][f"stage_{continuation}"] = {
-        "run_name": a1_name,
-        "path": continuation,
-        "semantic_config_sha256": training_checkpoint.config_digest(stage_a1),
-    }
-    payload["handoff"] = {
-        "source_run_name": stage_a["run"]["name"],
-        "target_run_names": [stage_b["run"]["name"], a1_name],
-        "initialization": "a0_best_full_common_fresh_controller",
-    }
-    identity_payload = {key: value for key, value in payload.items() if key != "authored_config"}
-    return {
-        **payload,
-        "parent_identity_sha256": common.serialization.canonical_json_sha256(identity_payload),
+    """
+    Build one complete matched A0/B/A1 parent record with non-semantic repository provenance.
+
+    B's receipt binds the record, so an A1 with its own k changes nothing in it (:func:`experiment_children`).
+    """
+    children = {"stage_a0": _child(stage_a), "stage_b": _child(stage_b), "stage_a1": _child(_pair_a1(stage_a1))}
+    record = {
+        "schema_kind": EXPERIMENT_RECORD_SCHEMA_KIND,
+        "topology": "a0_to_b_and_a1",
+        "task": stage_a["task"],
+        "parent_label": config_naming.parent_label(stage_b["run"]["layout"]),
+        "layout": copy.deepcopy(stage_b["run"]["layout"]),
+        "seed": stage_a["run"]["seed"],
+        "authored_config": authored_config_evidence(config_path),
+        "dataset_identity": dataset_identity_evidence(stage_a),
+        "children": children,
+        "handoff": {
+            "source_run_name": children["stage_a0"]["run_name"],
+            "target_run_names": [children["stage_b"]["run_name"], children["stage_a1"]["run_name"]],
+            "initialization": "a0_best_full_common_fresh_controller",
+        },
         "source_repository": source_repository_evidence(),
     }
+    return {**record, "parent_identity_sha256": _parent_identity(record)}
+
+
+def _parent_identity(record: Mapping[str, Any]) -> str:
+    """Return the digest of a parent record's scientific content, its provenance and the recorded digest left out."""
+    return common.serialization.canonical_json_sha256({key: value for key, value in record.items() if key not in _NON_IDENTITY_KEYS})
 
 
 def validate_transient_experiment_record(value: object) -> dict[str, Any]:
-    """Validate one parent record and recompute its exact identity digest."""
-    if not isinstance(value, dict) or set(value) != _RECORD_KEYS:
-        msg = "Transient experiment record keys do not match the current schema."
-        raise ValueError(msg)
-    if value["schema_kind"] != EXPERIMENT_RECORD_SCHEMA_KIND:
+    """Admit one parent record by its schema and by the identity digest that binds its content."""
+    if not isinstance(value, dict) or value.get("schema_kind") != EXPERIMENT_RECORD_SCHEMA_KIND:
         msg = "Transient experiment record schema is unsupported."
         raise ValueError(msg)
-    if value["topology"] != "a0_to_b_and_a1" or set(value["children"]) != {"stage_a0", "stage_b", "stage_a1"}:
-        msg = "Transient experiment parent topology must be the matched A0 -> {B, A1} comparison."
-        raise ValueError(msg)
-    payload = {key: copy.deepcopy(value[key]) for key in value if key not in {"parent_identity_sha256", "source_repository", "authored_config"}}
-    children = value["children"]
-    for key, child in children.items():
-        if not isinstance(child, Mapping) or set(child) != {"run_name", "path", "semantic_config_sha256"}:
-            msg_0 = "Parent child metadata keys are invalid."
-            raise ValueError(msg_0)
-        common.paths.validate_logical_label(child["run_name"], label="parent child run_name")
-        if not isinstance(child["semantic_config_sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", child["semantic_config_sha256"]) is None:
-            msg_0 = "Parent child requires an exact saved scientific identity."
-            raise ValueError(msg_0)
-        expected_path = _SHARED_A0_PATH if key == "stage_a0" else key.removeprefix("stage_")
-        if child["path"] != expected_path:
-            msg_0 = "Parent child path contradicts its shared A0/pair layout."
-            raise ValueError(msg_0)
-    expected = common.serialization.canonical_json_sha256(payload)
-    if value["parent_identity_sha256"] != expected:
+    if value.get("parent_identity_sha256") != _parent_identity(value):
         msg = "Transient experiment parent identity digest does not match its payload."
         raise ValueError(msg)
-    common.paths.resolve_config_run_dir({"run": {"layout": value["layout"]}}, output_root=Path())
-    if value["layout"]["stage"] != "b":
-        msg_0 = "Parent layout must be the matched B stage that owns the pair directory."
-        raise ValueError(msg_0)
-    if value["seed"] != value["layout"]["seed"]:
-        msg_0 = "Parent seed disagrees with its saved layout."
-        raise ValueError(msg_0)
-    common.paths.validate_logical_name(value["task"], label="task")
-    # The parent label joins family, config and seed group for records and messages; it never becomes a path component.
-    common.paths.validate_logical_label(value["parent_label"], label="parent_label")
     return copy.deepcopy(value)
 
 
@@ -432,6 +338,29 @@ def load_readonly_transient_experiment_record(
     return {"record": record, "output_root": output_root}
 
 
+def experiment_children(record: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """
+    Return the children of a parent record as one saved stage of its pair has them, by ``stage_<name>``.
+
+    The record names the A1 that shares the pair's k, also when the pair's A1 trains its own. Such an A1 stands in the
+    recorded one's place for its own saved ``config`` alone, and only if it is the recorded one with another k.
+
+    Raises
+    ------
+    ValueError
+        If an A1 with its own k differs from the recorded A1 in anything else.
+
+    """
+    children = dict(record["children"])
+    layout_stage = config["run"]["layout"]["stage"]
+    if common.paths.matched_stage(layout_stage) != layout_stage:
+        if _child(_pair_a1(config)) != children["stage_a1"]:
+            msg = f"A1 {config['run']['name']} differs from the recorded A1 in more than its k."
+            raise ValueError(msg)
+        children["stage_a1"] = _child(config)
+    return children
+
+
 def resolve_readonly_experiment_child(
     record: Mapping[str, Any],
     child: Mapping[str, Any],
@@ -439,113 +368,33 @@ def resolve_readonly_experiment_child(
     marker: Path,
     output_root: Path | str,
 ) -> Path:
-    """Resolve saved child metadata without admitting model execution or completion."""
-    experiments_root = Path(output_root).expanduser().resolve(strict=False)
-    expected_marker = experiment_record_path(record, output_root=experiments_root)
-    if marker.is_symlink() or marker.resolve(strict=True) != expected_marker.resolve(strict=False):
+    """
+    Resolve a declared child of a parent record at ``marker`` below ``output_root``, without admitting its execution or completion.
+
+    A saved child must hold the config identity its parent declares: a completed one by the digest it recorded, with
+    the config bytes its summary binds, any other by the digest of its saved config, as a resume does. A child without
+    a saved config is only located.
+    """
+    if marker.resolve() != experiment_record_path(record, output_root=output_root).resolve():
         msg = "Parent record is not at its declared experiment branch location."
         raise ValueError(msg)
-    validated_record = validate_transient_experiment_record(dict(record))
-    if child not in validated_record["children"].values():
-        msg_0 = "Requested child is not declared by the immutable parent."
-        raise ValueError(msg_0)
-    declared = Path(child["path"])
-    if declared.as_posix() not in {_SHARED_A0_PATH, "b", "a1"}:
-        msg = "Parent child must identify the shared A0 or an owned branch leaf."
-        raise ValueError(msg)
-    group = common.paths.resolve_config_experiment_dir({"run": {"layout": record["layout"]}}, output_root=experiments_root).resolve(strict=False)
-    expected_child = (
-        group / "a0" if child is record["children"].get("stage_a0") or child == record["children"].get("stage_a0") else marker.parent / declared.name
-    )
-    # ``..`` must normalize exactly to the one declared shared A0.
-    if (marker.parent / declared).resolve(strict=False) != expected_child.resolve(strict=False):
-        msg = "Parent child does not identify its shared A0 or owned stage leaf."
-        raise ValueError(msg)
-    resolved = (marker.parent / declared).resolve(strict=False)
-    common.paths.resolve_config_output_root(
-        {"run": {"layout": {**record["layout"], "stage": "a0", "branch_id": None, "pair": None}}}
-        if declared.name == "a0"
-        else {"run": {"layout": {**record["layout"], "stage": declared.name}}},
-        marker.parent / declared,
-    )
-    if not group.is_relative_to(experiments_root) or not resolved.is_relative_to(group):
-        msg = "Parent child escapes its scientific experiment group."
-        raise ValueError(msg)
-    config_path = resolved / common.paths.RUN_CONFIG_FILENAME
-    if config_path.exists() or config_path.is_symlink():
-        if config_path.is_symlink() or not config_path.is_file():
-            msg = "Parent child config must be a regular file."
-            raise ValueError(msg)
-        config = config_loader.validate_resolved_config(config_loader.load_yaml(config_path))
-        if config["task"] != record["task"] or config["run"]["name"] != child["run_name"]:
-            msg = "Parent child task/run identity contradicts its saved config."
-            raise ValueError(msg)
-        if common.paths.resolve_config_run_dir(config, output_root=experiments_root).resolve(strict=False) != resolved:
-            msg = "Parent child layout contradicts its saved config."
-            raise ValueError(msg)
+    run_dir = (marker.parent / child["path"]).resolve()
+    config_path = run_dir / common.paths.RUN_CONFIG_FILENAME
+    if config_path.is_file():
         from . import experiments_run as run_service  # noqa: PLC0415 -- saved summary access avoids the run/identity import cycle
 
-        summary_path = resolved / common.paths.RUN_SUMMARY_FILENAME
-        if summary_path.is_symlink() or not summary_path.is_file():
-            msg = "Parent child requires one regular saved summary."
-            raise ValueError(msg)
-        summary = run_service.read_run_summary(resolved)
+        summary = run_service.read_run_summary(run_dir)
         if summary.get("status") == "completed":
-            if summary.get("config_sha256") != common.serialization.file_sha256(config_path):
-                msg = "Parent child config bytes disagree with its saved summary."
+            if summary["config_sha256"] != common.serialization.file_sha256(config_path):
+                msg = f"Parent child config bytes disagree with its saved summary: {run_dir}"
                 raise ValueError(msg)
-            identity = summary.get("checkpoint_identity")
-            saved_digest = identity.get("effective_config_digest") if isinstance(identity, Mapping) else None
-            if not isinstance(saved_digest, str) or re.fullmatch(r"[0-9a-f]{64}", saved_digest) is None:
-                msg = "Completed parent child requires a valid saved config identity."
-                raise ValueError(msg)
-            if saved_digest != child["semantic_config_sha256"]:
-                msg = "Parent child scientific identity disagrees with its immutable parent."
-                raise ValueError(msg)
+            digest = summary["checkpoint_identity"]["effective_config_digest"]
         else:
-            evidence = summary.get("run_identity")
-            if not isinstance(evidence, Mapping) or evidence.get("resolved_config_sha256") != resolved_config_digest(config):
-                msg = "Incomplete parent child config disagrees with its persisted run identity."
-                raise ValueError(msg)
-            # Without a saved checkpoint identity the stage digest is recomputed from the saved config, as a resume does.
-            if training_checkpoint.config_digest(config) != child["semantic_config_sha256"]:
-                msg = "Incomplete parent child scientific identity disagrees with its immutable parent."
-                raise ValueError(msg)
-    return resolved
-
-
-def _atomic_create_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically create one JSON record without replacing existing evidence."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = f"{json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True)}\n".encode()
-    descriptor, temporary_raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temporary = Path(temporary_raw)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(serialized)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def _transient_child_exists(record: Mapping[str, Any], marker: Path) -> bool:
-    """Return whether either exact child leaf already exists or is a symlink."""
-    children = record.get("children")
-    if not isinstance(children, Mapping):
-        msg = "Transient experiment children metadata is invalid."
-        raise TypeError(msg)
-    for key in children:
-        child = children.get(key)
-        child_path = child.get("path") if isinstance(child, Mapping) else None
-        if not isinstance(child_path, str) or not child_path:
-            msg = "Transient experiment child path metadata is invalid."
-            raise TypeError(msg)
-        path = marker.parent / child_path
-        if path.exists() or path.is_symlink():
-            return True
-    return False
+            digest = training_checkpoint.config_digest(config_loader.validate_resolved_config(config_loader.load_yaml(config_path)))
+        if digest != child["semantic_config_sha256"]:
+            msg = f"Parent child scientific identity disagrees with its immutable parent: {run_dir}"
+            raise ValueError(msg)
+    return run_dir
 
 
 def admit_fresh_transient_experiment_record(
@@ -553,50 +402,16 @@ def admit_fresh_transient_experiment_record(
     *,
     output_root: Path | str,
 ) -> Path:
-    """Publish a fresh parent or recover its exact childless pre-allocation marker."""
-    requested = validate_transient_experiment_record(dict(record))
-    path = experiment_record_path(requested, output_root=output_root)
-    lock_path = common.paths.resolve_run_lock_path(path.parent)
-    with common.locking.exclusive_file_lock(lock_path, blocking=False):
-        if path.exists() or path.is_symlink():
-            if not path.is_file() or path.is_symlink():
-                msg = f"Transient experiment record is unsafe: {path}."
-                raise ValueError(msg)
-            existing = validate_transient_experiment_record(json.loads(path.read_text(encoding="utf-8")))
-            if existing["parent_identity_sha256"] == requested["parent_identity_sha256"]:
-                if not _transient_child_exists(requested, path):
-                    return path
-                msg = f"Matching experiment already exists for {requested['parent_label']!r}; rerun the same command to continue it."
-                raise FileExistsError(msg)
-            msg = (
-                "Scientific parent identity conflict: "
-                f"experiment={requested['parent_label']!r}, "
-                f"existing config identity={existing['parent_identity_sha256']}, "
-                f"requested config identity={requested['parent_identity_sha256']}. "
-                "Resume the matching run, or pass --revision <label> to start a deliberately separate experiment."
-            )
-            raise FileExistsError(msg)
-        try:
-            _atomic_create_json(path, requested)
-        except FileExistsError as error:
-            msg = f"Transient experiment parent was concurrently published: {path}."
-            raise FileExistsError(msg) from error
-    return path
-
-
-def validate_persisted_transient_experiment_record(
-    requested: Mapping[str, Any],
-    *,
-    output_root: Path | str,
-) -> Path:
-    """Require an existing parent record to match a continuing request exactly."""
-    expected = validate_transient_experiment_record(dict(requested))
-    path = experiment_record_path(expected, output_root=output_root)
-    if not path.is_file() or path.is_symlink():
-        msg = f"Transient experiment parent record is missing or unsafe: {path}."
-        raise FileNotFoundError(msg)
-    actual = validate_transient_experiment_record(json.loads(path.read_text(encoding="utf-8")))
-    if actual["parent_identity_sha256"] != expected["parent_identity_sha256"]:
-        msg = "The continuing request does not match the persisted transient parent identity."
-        raise ValueError(msg)
+    """Publish a parent record, or admit the one an earlier start published when it holds the same identity."""
+    path = experiment_record_path(record, output_root=output_root)
+    if not path.exists():
+        return common.serialization.atomic_write_json(path, record)
+    existing = validate_transient_experiment_record(json.loads(path.read_text(encoding="utf-8")))
+    if existing["parent_identity_sha256"] != record["parent_identity_sha256"]:
+        msg = (
+            f"Scientific parent identity conflict at {path}: experiment={record['parent_label']!r}, "
+            f"existing config identity={existing['parent_identity_sha256']}, requested config identity={record['parent_identity_sha256']}. "
+            "Resume the matching run, or pass --revision <label> to start a deliberately separate experiment."
+        )
+        raise FileExistsError(msg)
     return path

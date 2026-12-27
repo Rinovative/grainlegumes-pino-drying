@@ -2,6 +2,7 @@
 # Machine-readable parameter registry: units, transforms, blocks, OOD grouping, applicability, and design order define sampling coordinates.
 schema_kind: generation_parameter_registry
 # Each entry describes a sampled, fixed, derived, or coupled coordinate. A transform controls sampling space; profile_applicability limits where it applies.
+# The transform phase marks a linear coordinate whose range is one full period: both ends are the same state, so it has no OOD tail.
 # The blocks take their Sobol columns in order of first appearance and the coordinates of a block in sampling_order. The first
 # columns of a Sobol sequence are the most even ones, so material, kinetics, initial moisture and operation come first, and
 # the airflow block starts with the permeability and the target velocity.
@@ -82,6 +83,30 @@ parameters:
     - transient_drying
     atomic_record: two_compartment_kinetics
     sampling_order: 6
+  E_a:
+    kind: interval
+    unit: J/mol
+    transform: linear
+    block: material_properties
+    ood_group: material_properties
+    report_symbol: E_{\mathrm{a}}
+    description: Activation energy of the surface rate r_surf = r_surf_0*exp(-E_a/R*(1/T-1/T_kin_ref)) at the local temperature.
+    classification: sampled
+    profile_applicability:
+    - transient_drying
+    sampling_order: 7
+  isotherm_factor:
+    kind: interval
+    unit: '1'
+    transform: linear
+    block: material_properties
+    ood_group: material_properties
+    report_symbol: f_{\mathrm{iso}}
+    description: Factor on the equilibrium moisture of the material's isotherm record.
+    classification: sampled
+    profile_applicability:
+    - transient_drying
+    sampling_order: 8
   initial_moisture.mean_db:
     kind: interval
     unit: kg/kg
@@ -167,141 +192,126 @@ parameters:
     profile_applicability:
     - transient_drying
     sampling_order: 7
-  T_in_base:
+  weather.T_mean:
     kind: interval
     unit: K
     transform: linear
     block: operation
     ood_group: operation
-    report_symbol: T_{\mathrm{in},0}
-    description: Exact temporal mean of the planned inlet-air temperature schedule.
+    report_symbol: \bar{T}_{\mathrm{amb}}
+    description: Mean temperature of the ambient air; the daily means vary around it.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 1
-  T_in_amp:
+  weather.rh_mean:
     kind: interval
-    unit: K
+    unit: '1'
     transform: linear
     block: operation
     ood_group: operation
-    report_symbol: \Delta T_{\mathrm{in}}
-    description: Maximum absolute inlet-temperature deviation from its exact temporal mean.
+    report_symbol: \bar{\varphi}_{\mathrm{amb}}
+    description: Relative humidity of the ambient air at its daily mean temperature.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 2
-  omega_in_base:
-    kind: interval
-    unit: kg/kg
-    transform: linear
-    block: operation
-    ood_group: operation
-    report_symbol: \omega_{\mathrm{in},0}
-    description: Exact temporal mean of the planned inlet humidity-ratio schedule.
-    classification: sampled
-    profile_applicability:
-    - transient_drying
-    sampling_order: 3
-  omega_in_amp:
-    kind: interval
-    unit: kg/kg
-    transform: linear
-    block: operation
-    ood_group: operation
-    report_symbol: \Delta\omega_{\mathrm{in}}
-    description: Maximum absolute inlet humidity-ratio deviation from its exact temporal mean.
-    classification: sampled
-    profile_applicability:
-    - transient_drying
-    sampling_order: 4
-  T_amb:
+  heater.rise_mean:
     kind: interval
     unit: K
     transform: linear
     block: operation
     ood_group: operation
-    report_symbol: T_{\mathrm{amb}}
-    description: Ambient temperature and initial granular-phase temperature source.
+    report_symbol: \Delta\bar{T}_{\mathrm{heat}}
+    description: Mean of the planned temperature rise in the heater before it is cut at zero.
+    classification: sampled
+    profile_applicability:
+    - transient_drying
+    sampling_order: 3
+  heater.rise_std:
+    kind: interval
+    unit: K
+    transform: linear
+    block: operation
+    ood_group: operation
+    report_symbol: \sigma_{\mathrm{heat}}
+    description: Standard deviation of the planned temperature rise in the heater before it is cut at zero.
+    classification: sampled
+    profile_applicability:
+    - transient_drying
+    sampling_order: 4
+  weather.day_half_range:
+    kind: interval
+    unit: K
+    transform: linear
+    block: operation
+    ood_group: operation
+    report_symbol: A_{\mathrm{day}}
+    description: Half range of the day cycle of the ambient temperature, warmest at 15 h.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 5
-  schedule.corr:
+  weather.day_to_day_std:
     kind: interval
-    unit: '1'
+    unit: K
     transform: linear
     block: operation
     ood_group: operation
-    report_symbol: \rho_{T,\omega}
-    description: Exact discrete-node Pearson correlation of nonconstant inlet temperature and humidity-ratio schedules.
+    report_symbol: \sigma_{\mathrm{day}}
+    description: Standard deviation of the daily mean temperature around weather.T_mean.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 6
-  schedule.timescale_rel:
+  heater.timescale:
     kind: interval
-    unit: '1'
+    unit: h
     transform: log
     block: operation
     ood_group: operation
-    report_symbol: \tau_{\mathrm{sched}}/t_{\max}
-    description: Gaussian low-pass e-folding correlation time divided by the planned duration.
+    report_symbol: \tau_{\mathrm{heat}}
+    description: Time after which the autocorrelation of the heater plan falls to 1/e.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 7
-  schedule.component_weights:
-    kind: simplex
-    unit: '1'
-    components:
-    - smooth
-    - event
-    - trend
+  weather.start_hour:
+    kind: interval
+    unit: h
+    transform: phase
     block: operation
     ood_group: operation
-    report_symbol: \boldsymbol{\lambda}_{\mathrm{sched}}
-    description: Relative contributions of available smooth, event, and trend components, each used once.
+    report_symbol: h_0
+    description: Hour of the day at which the drying starts.
     classification: sampled
     profile_applicability:
     - transient_drying
-    atomic_record: schedule_simplex
     sampling_order: 8
-  schedule.event_count:
-    kind: integer
-    unit: '1'
+  dT_init:
+    kind: interval
+    unit: K
+    transform: linear
     block: operation
     ood_group: operation
-    report_symbol: n_{\mathrm{event}}
-    description: Deterministic number of finite-duration schedule events; zero disables only the event contribution.
+    report_symbol: \Delta T_{\mathrm{init}}
+    description: Initial temperature of the grain above the ambient temperature.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 9
-  schedule.event_duration_rel:
+  heater.inlet_cap:
     kind: interval
-    unit: '1'
-    transform: log
+    unit: K
+    transform: linear
     block: operation
     ood_group: operation
-    report_symbol: d_{\mathrm{event}}/t_{\max}
-    description: Finite event duration divided by the planned schedule duration.
+    report_symbol: T_{\mathrm{cap}}
+    description: Highest inlet temperature the heater is allowed to reach; ambient air above it passes unheated.
     classification: sampled
     profile_applicability:
     - transient_drying
     sampling_order: 10
-  schedule.event_width_rel:
-    kind: interval
-    unit: '1'
-    transform: log
-    block: operation
-    ood_group: operation
-    report_symbol: w_{\mathrm{event}}/t_{\max}
-    description: Smooth event-edge transition width divided by the planned schedule duration.
-    classification: sampled
-    profile_applicability:
-    - transient_drying
-    sampling_order: 11
   kappa_mean:
     kind: interval
     unit: m^2
@@ -341,7 +351,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 12
+    sampling_order: 7
   bed.structure.fine_len_x_rel:
     kind: interval
     unit: '1'
@@ -354,7 +364,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 13
+    sampling_order: 8
   bed.structure.fine_len_y_rel:
     kind: interval
     unit: '1'
@@ -367,7 +377,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 14
+    sampling_order: 9
   bed.structure.coarse_weight:
     kind: interval
     unit: '1'
@@ -380,7 +390,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 15
+    sampling_order: 10
   bed.structure.cross_scale_corr:
     kind: interval
     unit: '1'
@@ -393,7 +403,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 16
+    sampling_order: 11
   bed.perturbations.amplitude:
     kind: interval
     unit: '1'
@@ -406,7 +416,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 17
+    sampling_order: 12
   bed.perturbations.granularity:
     kind: interval
     unit: '1'
@@ -419,7 +429,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 18
+    sampling_order: 13
   bed.perturbations.sign_bias:
     kind: interval
     unit: '1'
@@ -432,7 +442,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 19
+    sampling_order: 14
   permeability.anisotropy.ratio_excess:
     kind: interval
     unit: '1'
@@ -445,7 +455,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 20
+    sampling_order: 15
   permeability.anisotropy.exponent:
     kind: interval
     unit: '1'
@@ -458,7 +468,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 21
+    sampling_order: 16
   permeability.orientation.jitter:
     kind: interval
     unit: '1'
@@ -471,7 +481,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 22
+    sampling_order: 17
   permeability.orientation.smooth_len_rel:
     kind: interval
     unit: '1'
@@ -484,7 +494,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 23
+    sampling_order: 18
   porosity.smooth_len_rel:
     kind: interval
     unit: '1'
@@ -497,7 +507,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 24
+    sampling_order: 19
   porosity.texture_amp:
     kind: interval
     unit: '1'
@@ -510,7 +520,7 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 25
+    sampling_order: 20
   airflow.superficial_velocity:
     kind: interval
     unit: m/s
@@ -527,7 +537,8 @@ parameters:
   # Inlet profile p = p_base*(1 + q), q = lambda*(u - mean u) + t on the inlet node row (mean p = p_base); lambda >= 0 is
   # solved so that max|dp/dx|/mean p equals the drawn steepness g. The tilt amplitude is bound to |a| <= min(0.03, g*L_x/4),
   # so the tilt keeps at most half of g and lambda > 0 for every g > 0 (decision 250 (5), 2026-12-12).
-  # u = sign*(w*c + (1 - w)*d), c and d each scaled to unit maximum slope.
+  # u is a cosine series, flat at both side walls and scaled to unit maximum slope, whose numbers come from the case's own
+  # inlet random stream: a smooth random profile, or the sawtooth of the inlet OOD unit pressure_bc.form.
   pressure_bc.steepness:
     kind: interval
     unit: 1/m
@@ -541,81 +552,19 @@ parameters:
     - steady_flow
     - transient_drying
     sampling_order: 4
-  pressure_bc.cos_share:
+  pressure_bc.correlation_length:
     kind: interval
-    unit: '1'
-    transform: linear
+    unit: m
+    transform: log
     block: airflow
     ood_group: operation
-    report_symbol: w_p
-    description: Steepness share w of the cosine wave c in the unit-slope mixture w*c + (1 - w)*d with the feature comb d.
+    report_symbol: \ell_p
+    description: Gaussian correlation length l of the random inlet shape, whose values at the distance r along the inlet correlate as exp(-r^2/(2*l^2)); the sawtooth of an OOD case does not use it.
     classification: sampled
     profile_applicability:
     - steady_flow
     - transient_drying
     sampling_order: 5
-  pressure_bc.cos_half_waves:
-    kind: integer
-    unit: '1'
-    block: airflow
-    ood_group: operation
-    report_symbol: n_p
-    description: Number n of half waves of the cosine c = cos(pi*n*x/L_x), flat at both side walls.
-    classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-    sampling_order: 6
-  pressure_bc.feature_count:
-    kind: integer
-    unit: '1'
-    block: airflow
-    ood_group: operation
-    report_symbol: m_p
-    description: Number m of equally spaced same-sign features of the comb d, each mirrored at both side walls; in a plateau (OOD) case the upper bound is limited to the plateaus that fit side by side, floor(L_x/(W + 4*sigma_flank)), and never falls below the lower bound.
-    classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-    sampling_order: 7
-  pressure_bc.feature_sigma:
-    kind: interval
-    unit: m
-    transform: linear
-    block: airflow
-    ood_group: operation
-    report_symbol: \sigma_p
-    description: Gaussian width sigma of every comb feature; in a plateau case the sigma of the plateau flanks.
-    classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-    sampling_order: 8
-  pressure_bc.feature_offset:
-    kind: interval
-    unit: '1'
-    transform: linear
-    block: airflow
-    ood_group: operation
-    report_symbol: \phi_p
-    description: Cyclic offset phi of the comb; feature i of m sits at x = L_x*(i + phi)/m.
-    classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-    sampling_order: 9
-  pressure_bc.feature_bump:
-    kind: integer
-    unit: '1'
-    block: airflow
-    ood_group: operation
-    report_symbol: b_p
-    description: Feature sign of the whole shape u; 1 gives bumps (sign +1), 0 gives dips (sign -1).
-    classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-    sampling_order: 10
   pressure_bc.linear_amp:
     kind: interval
     unit: '1'
@@ -628,23 +577,14 @@ parameters:
     profile_applicability:
     - steady_flow
     - transient_drying
-    sampling_order: 11
-  pressure_bc.plateau_width:
+    sampling_order: 6
+  pressure_bc.form:
     kind: categorical
-    unit: m
+    unit: '1'
     ood_group: operation
-    report_symbol: W_p
-    description: Total width of every comb feature as a smoothed top-hat; 0 is the Gaussian feature of every natural case, and the plateau OOD unit draws one positive width.
+    report_symbol: F_p
+    description: Form of the inlet shape u; random is the smooth random profile of every natural case, sawtooth the OOD form of 2 to 5 ducts with a linear pressure change along each duct, a jump back between them, a drawn phase and direction, and a Gaussian smoothing of 10 to 30 mm, mirrored at both side walls.
     classification: sampled
-    profile_applicability:
-    - steady_flow
-    - transient_drying
-  pressure_bc.plateau_flank_max:
-    kind: fixed
-    unit: m
-    report_symbol: \sigma_{p,\mathrm{flank,max}}
-    description: Upper end of the plateau flank sigma; a plateau case maps the feature_sigma coordinate onto [feature_sigma lower, this value].
-    classification: fixed
     profile_applicability:
     - steady_flow
     - transient_drying
@@ -711,12 +651,12 @@ parameters:
   oswin:
     kind: parameter_set
     components:
-    - A_osw
-    - B_osw
+    - A_osw_ref
+    - B_osw_ref
     - C_osw
     units:
-      A_osw: '1'
-      B_osw: 1/K
+      A_osw_ref: '1'
+      B_osw_ref: 1/K
       C_osw: '1'
     ood_group: material_properties
     report_symbol: \boldsymbol{\theta}_{\mathrm{Oswin}}
@@ -725,37 +665,50 @@ parameters:
     profile_applicability:
     - transient_drying
     atomic_record: oswin
+  A_osw:
+    kind: derived
+    unit: '1'
+    derivation: product
+    sources:
+    - isotherm_factor
+    - A_osw_ref
+    report_symbol: A
+    description: Oswin A of the case, the reference value of the record times the isotherm factor.
+    classification: derived
+    profile_applicability:
+    - transient_drying
+  B_osw:
+    kind: derived
+    unit: 1/K
+    derivation: product
+    sources:
+    - isotherm_factor
+    - B_osw_ref
+    report_symbol: B
+    description: Oswin B of the case, the reference value of the record times the isotherm factor.
+    classification: derived
+    profile_applicability:
+    - transient_drying
+  T_amb:
+    kind: derived
+    unit: K
+    derivation: identity
+    sources:
+    - weather.T_mean
+    report_symbol: T_{\mathrm{amb}}
+    description: Ambient temperature at the side walls and below the initial temperature, the mean of the weather.
+    classification: derived
+    profile_applicability:
+    - transient_drying
   T_init:
     kind: derived
     unit: K
-    derivation: copy
+    derivation: sum
     sources:
     - T_amb
+    - dT_init
     report_symbol: T_{\mathrm{init}}
-    description: Initial temperature derived from ambient temperature.
-    classification: derived
-    profile_applicability:
-    - transient_drying
-  r_surf:
-    kind: derived
-    unit: 1/s
-    derivation: copy
-    sources:
-    - r_surf_0
-    report_symbol: r_{\mathrm{surf}}
-    description: Surface rate copied from its reference value.
-    classification: derived
-    profile_applicability:
-    - transient_drying
-  r_int:
-    kind: derived
-    unit: 1/s
-    derivation: product
-    sources:
-    - r_int_surf
-    - r_surf
-    report_symbol: r_{\mathrm{int}}
-    description: Internal rate derived from r_int_surf and r_surf.
+    description: Initial temperature of the bed, dT_init above the ambient temperature.
     classification: derived
     profile_applicability:
     - transient_drying

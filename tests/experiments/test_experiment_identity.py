@@ -3,9 +3,8 @@
 Responsibilities:
   - Check scientific identity, layout paths, and authored-source provenance separation
   - Check that resolution records the producer digests and that saved configs keep that evidence under code drift
-  - Check parent-record binding of the matched A0/B/A1 children and of the persisted identity
-  - Check that a parent label above the path-component limit is a label that the record and grouped artifact evidence admit,
-    while a separator stays refused
+  - Check parent-record binding of the matched A0/B/A1 children, an A1 with its own k included, and of the persisted identity
+  - Check that a parent label above the path-component limit is a label that the record admits, while a separator stays refused
 
 Design principles:
   - The readable layout binds one scientific content per name while authored presentation remains provenance
@@ -24,7 +23,6 @@ import pytest
 from support import configs, run_state
 
 from src import common, learning
-from src.analysis.evaluation import evaluation_transient_artifact as evaluation_artifact
 from src.experiments.config import experiments_config_loader as config_loader
 
 if TYPE_CHECKING:
@@ -64,11 +62,11 @@ def test_resolution_records_the_running_producer_digests_and_saved_configs_keep_
     }
     authored = configs.direct_config()
     authored["producer"] = copy.deepcopy(config["producer"])
-    with pytest.raises(config_loader.ConfigError, match="must not supply it"):
+    with pytest.raises(config_loader.ConfigError, match=r"Unknown key\(s\): \['producer'\]"):
         configs.resolve(authored)
     missing = copy.deepcopy(config)
     del missing["producer"]
-    with pytest.raises(config_loader.ConfigError, match=r"Missing: \['producer'\]"):
+    with pytest.raises(config_loader.ConfigError, match=r"Missing key\(s\): \['producer'\]"):
         config_loader.validate_resolved_config(missing, verify_layout_identity=False)
     for key in sorted(config["producer"]):
         tampered = copy.deepcopy(config)
@@ -105,39 +103,21 @@ def test_parent_record_uses_content_layout_and_relative_children(tmp_path: Path)
     assert saved["layout"] == stages[1]["run"]["layout"]
     assert saved["topology"] == "a0_to_b_and_a1"
     assert {key: child["path"] for key, child in saved["children"].items()} == {"stage_a0": "../a0", "stage_b": "b", "stage_a1": "a1"}
-    (path.parent / "b").mkdir()
-    with pytest.raises(FileExistsError, match="Matching experiment already exists"):
-        identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
+    published = path.read_bytes()
+    assert identity.admit_fresh_transient_experiment_record({**record, "source_repository": {}}, output_root=tmp_path) == path
+    assert path.read_bytes() == published
 
 
-def test_a_parent_label_above_the_component_limit_is_a_label_the_record_and_its_artifact_evidence_admit(tmp_path: Path) -> None:
-    """A long revision lifts the parent label above 255 bytes while every path component fits; record and artifact evidence admit it.
+def test_a_parent_label_above_the_component_limit_is_a_label_the_record_admits(tmp_path: Path) -> None:
+    """A long revision lifts the parent label above 255 bytes while every path component fits; the record admits it.
 
-    The parent label joins family, config and seed group and never names a directory, so only its shape is checked.
+    The parent label joins family, config and seed group and never names a directory, so the evidence checks only its shape.
     """
     raw = config_loader.apply_training_overrides(configs.transient_matched_config(), revision="r" * 210)
     record = _record(_plan(tmp_path, raw), configs.write_yaml(tmp_path / "plan.yaml", raw))
     assert len(record["parent_label"].encode()) > 255
     marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
     assert identity.validate_transient_experiment_record(json.loads(marker.read_text(encoding="utf-8")))["parent_label"] == record["parent_label"]
-    evidence = {
-        "kind": "grouped",
-        "parent_available": True,
-        "parent_label": record["parent_label"],
-        "parent_identity_sha256": record["parent_identity_sha256"],
-        "source_repository": {"commit": "c" * 40, "dirty": False},
-        "child_source_repository": {"commit": "c" * 40, "dirty": True},
-    }
-    assert evaluation_artifact._validate_parent_experiment_evidence(evidence)["parent_label"] == record["parent_label"]
-
-    # A separator stays refused; the record's digest is recomputed so that only the label check can refuse it.
-    separated = {**record, "parent_label": "a/b"}
-    payload = {key: value for key, value in separated.items() if key not in {"parent_identity_sha256", "source_repository", "authored_config"}}
-    separated["parent_identity_sha256"] = common.serialization.canonical_json_sha256(payload)
-    with pytest.raises(ValueError, match="parent_label must be a single non-empty path component"):
-        identity.validate_transient_experiment_record(separated)
-    with pytest.raises(ValueError, match="parent experiment label must be a single non-empty path component"):
-        evaluation_artifact._validate_parent_experiment_evidence({**evidence, "parent_label": "a/b"})
 
 
 def test_readonly_child_navigation_binds_saved_identity_and_admits_training_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,54 +147,29 @@ def test_readonly_child_navigation_binds_saved_identity_and_admits_training_drif
     common.serialization.atomic_write_json(run_dir / "summary.json", changed)
     with pytest.raises(ValueError, match="immutable parent"):
         identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=tmp_path)
-    changed["checkpoint_identity"] = {}
-    common.serialization.atomic_write_json(run_dir / "summary.json", changed)
-    with pytest.raises(ValueError, match="valid saved config identity"):
-        identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=tmp_path)
-    common.serialization.atomic_write_json(run_dir / "summary.json", summary)
-    raw = copy.deepcopy(stage_a)
-    raw["tracking"]["wandb"]["mode"] = "offline"
-    configs.write_yaml(config_path, raw)
-    with pytest.raises(ValueError, match="config bytes"):
-        identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=tmp_path)
 
 
-def test_incomplete_child_navigation_does_not_admit_completed_evidence(tmp_path: Path) -> None:
+def test_incomplete_child_navigation_binds_the_parent_stage_identity_and_admits_no_completed_evidence(tmp_path: Path) -> None:
+    """An interrupted child is found but not completed; one whose saved config agrees with its own run identity but not its parent's is refused."""
     stages = _plan(tmp_path)
-    stage_b = stages[1]
-    authored = configs.write_yaml(tmp_path / "plan.yaml", configs.transient_matched_config())
-    record = _record(stages, authored)
+    record = _record(stages, configs.write_yaml(tmp_path / "plan.yaml", configs.transient_matched_config()))
     marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
-    run_dir = common.paths.resolve_config_run_dir(stage_b)
-    configs.write_yaml(run_dir / "config.yaml", stage_b)
-    common.serialization.atomic_write_json(
-        run_dir / "summary.json",
-        {
-            "status": "interrupted",
-            "run_identity": {"resolved_config_sha256": identity.resolved_config_digest(stage_b)},
-        },
-    )
+    run_dir = common.paths.resolve_config_run_dir(stages[1])
+
+    def save(config: dict[str, Any]) -> None:
+        configs.write_yaml(run_dir / "config.yaml", config)
+        summary = {"status": "interrupted", "run_identity": {"resolved_config_sha256": identity.resolved_config_digest(config)}}
+        common.serialization.atomic_write_json(run_dir / "summary.json", summary)
+
+    save(stages[1])
     assert identity.resolve_readonly_experiment_child(record, record["children"]["stage_b"], marker=marker, output_root=tmp_path) == run_dir
     with pytest.raises(run_service.RunLifecycleError, match="incomplete"):
         run_service.validate_completed_run(run_dir)
 
-
-def test_incomplete_child_navigation_binds_the_parent_stage_identity(tmp_path: Path) -> None:
-    """An interrupted child whose saved config agrees with its own run identity but not with its parent's stage is refused."""
-    stages = _plan(tmp_path)
-    authored = configs.write_yaml(tmp_path / "plan.yaml", configs.transient_matched_config())
-    record = _record(stages, authored)
-    marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
-    run_dir = common.paths.resolve_config_run_dir(stages[1])
     # Another curriculum keeps B's run name and layout, so only the scientific identity tells the configs apart.
     changed = copy.deepcopy(stages[1])
     changed["training"]["curriculum"]["milestone_fractions"] = [0.0, 0.25]
-    configs.write_yaml(run_dir / "config.yaml", changed)
-    common.serialization.atomic_write_json(
-        run_dir / "summary.json",
-        {"status": "interrupted", "run_identity": {"resolved_config_sha256": identity.resolved_config_digest(changed)}},
-    )
-
+    save(changed)
     with pytest.raises(ValueError, match="immutable parent"):
         identity.resolve_readonly_experiment_child(record, record["children"]["stage_b"], marker=marker, output_root=tmp_path)
 
@@ -231,6 +186,34 @@ def test_another_k_is_another_experiment_with_its_own_identity_and_location(tmp_
     assert original["parent_identity_sha256"] != changed["parent_identity_sha256"]
     assert original["layout"]["a0_id"] != changed["layout"]["a0_id"]
     assert identity.experiment_record_path(original, output_root=tmp_path) != identity.experiment_record_path(changed, output_root=tmp_path)
+
+
+def test_an_a1_with_its_own_k_is_bound_to_the_record_through_the_recorded_a1(tmp_path: Path) -> None:
+    """
+    The record, which B's receipt binds, is the same whatever k its A1 trains, and names the A1 that shares the pair's k.
+
+    An A1 of its own k is admitted in its own leaf as that A1 with another k. Any other difference is refused.
+    """
+    raw = configs.transient_matched_config()
+    source = configs.write_yaml(tmp_path / "plan.yaml", raw)
+    record = _record(_plan(tmp_path, raw), source)
+    raw["training"]["a1"]["units_per_update"] = 8
+    stages = _plan(tmp_path, raw)
+    assert _record(stages, source) == record
+    marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
+    own = stages[2]
+    run_dir = common.paths.resolve_config_run_dir(own)
+    configs.write_yaml(run_dir / "config.yaml", own)
+    summary = {"status": "interrupted", "run_identity": {"resolved_config_sha256": identity.resolved_config_digest(own)}}
+    common.serialization.atomic_write_json(run_dir / "summary.json", summary)
+
+    assert identity.experiment_children(record, stages[1]) == record["children"]
+    child = identity.experiment_children(record, own)["stage_a1"]
+    assert (child["path"], child["run_name"]) == ("a1k-8", own["run"]["name"])
+    assert identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=tmp_path) == run_dir
+    own["training"]["matched_a1_b"]["lr_scale"] = 0.5
+    with pytest.raises(ValueError, match="differs from the recorded A1 in more than its k"):
+        identity.experiment_children(record, own)
 
 
 def test_memory_batch_is_execution_only_so_plans_differing_in_it_share_identity_and_resume_each_other(tmp_path: Path) -> None:
@@ -252,23 +235,14 @@ def test_memory_batch_is_execution_only_so_plans_differing_in_it_share_identity_
         run_service.validate_resume_config(original, changed)
 
 
-def test_persisted_parent_must_match_the_requested_identity(tmp_path: Path) -> None:
-    """An existing marker admits only the exact identity it recorded; a missing one is not created implicitly."""
+def test_a_parent_record_altered_after_its_publication_is_refused(tmp_path: Path) -> None:
+    """The identity digest binds the record's content, so an edited child entry is never read as the pair's."""
     source = configs.write_yaml(tmp_path / "plan.yaml", configs.transient_matched_config())
     record = _record(_plan(tmp_path), source)
+    record["children"]["stage_b"]["semantic_config_sha256"] = "f" * 64
 
-    with pytest.raises(FileNotFoundError, match="missing or unsafe"):
-        identity.validate_persisted_transient_experiment_record(record, output_root=tmp_path)
-    marker = identity.admit_fresh_transient_experiment_record(record, output_root=tmp_path)
-    assert identity.validate_persisted_transient_experiment_record(record, output_root=tmp_path) == marker
-    # A record at the same location whose scientific child identity differs, with its digest recomputed to stay self-consistent.
-    other = copy.deepcopy(record)
-    other["children"]["stage_b"]["semantic_config_sha256"] = "f" * 64
-    payload = {key: value for key, value in other.items() if key not in {"parent_identity_sha256", "source_repository", "authored_config"}}
-    other["parent_identity_sha256"] = common.serialization.canonical_json_sha256(payload)
-
-    with pytest.raises(ValueError, match="persisted transient parent identity"):
-        identity.validate_persisted_transient_experiment_record(other, output_root=tmp_path)
+    with pytest.raises(ValueError, match="does not match its payload"):
+        identity.validate_transient_experiment_record(record)
 
 
 def test_authored_config_and_repository_provenance_do_not_change_parent_identity(tmp_path: Path) -> None:

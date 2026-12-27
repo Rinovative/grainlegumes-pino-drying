@@ -34,13 +34,13 @@ Notes:
   Field reconstruction with the case thickness Lz and trapezoidal cell weights:
     m_w_gr = Lz int(f_surf w_surf + (1 - f_surf) w_int)
     m_v_gas = Lz int(eps M_v phi p_sat(T) / (R T)) with the maintained Magnus p_sat
-    m_dot_evap = Lz int(f_surf r_surf (w_surf - w_eq)), r_surf = r_surf_0, signed (two-way sorption)
+    m_dot_evap = Lz int(f_surf r_surf (w_surf - w_eq)), r_surf at the local temperature, signed (two-way sorption)
     boundary flux = Lz int(v M_v phi p_sat(T) / (R T)) dx on the inlet and outlet rows
   Reconstruction limits:
     COMSOL evaluates its own moisture-transport saturation concentration
     COMSOL boundary terms are total normal fluxes; the fields give the advective part
   Sorption residuals on [t_n, t_n+1] (trapezoidal rule):
-    internal: (1 - f) dw_int/dt + j_int, j_int = (1 - f) r_int (w_int - w_surf)
+    internal: (1 - f) dw_int/dt + j_int, j_int = (1 - f) r_int (w_int - w_surf), r_int = r_int_surf r_surf
     surface:  f dw_surf/dt - (j_int - m_evap)
     grain:    dw_gr/dt + m_evap
 
@@ -61,6 +61,7 @@ from src.analysis import evaluation
 from src.analysis.evaluation import evaluation_transient_validity as transient_validity
 
 from . import component_checks_sources as sources
+from . import component_checks_steady as steady
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -68,8 +69,6 @@ if TYPE_CHECKING:
 
     from .component_checks_sources import Membership, TransientReferenceCase
 
-# CODATA 2018 molar gas constant, as COMSOL's R_const.
-MOLAR_GAS_CONSTANT: Final = 8.314462618
 SECONDS_PER_HOUR: Final = 3600.0
 _TIME_MATCH_TOLERANCE_HOURS = 1e-6
 
@@ -81,8 +80,8 @@ class CaseBalanceDiagnostics:
 
     Attributes
     ----------
-    label : str
-        Compact ``material/case`` label.
+    case_id : str
+        Package case identifier.
     integrals, comparison, balance, field_closure, sorption : pandas.DataFrame
         Outputs of :func:`field_integrals`, :func:`compare_with_global`,
         :func:`global_balance`, :func:`field_balance`, and
@@ -92,7 +91,7 @@ class CaseBalanceDiagnostics:
 
     """
 
-    label: str
+    case_id: str
     integrals: pd.DataFrame
     comparison: pd.DataFrame
     balance: pd.DataFrame
@@ -152,12 +151,18 @@ def vapour_density(temperature: np.ndarray, relative_humidity: np.ndarray, *, mo
     """
     temperature = np.asarray(temperature, dtype=np.float64)
     saturation = generation.cases.schedule.saturation_vapor_pressure(temperature)
-    return molar_mass * np.asarray(relative_humidity, dtype=np.float64) * saturation / (MOLAR_GAS_CONSTANT * temperature)
+    return molar_mass * np.asarray(relative_humidity, dtype=np.float64) * saturation / (domain.moisture.MOLAR_GAS_CONSTANT * temperature)
 
 
 def _state(case: TransientReferenceCase, name: str, index: int) -> np.ndarray:
     """Return one stored state field in float64."""
     return np.asarray(case.states[name][index], dtype=np.float64)
+
+
+def surface_rate(case: TransientReferenceCase, index: int) -> np.ndarray:
+    """Return the local surface rate ``r_surf`` in 1/s at the stored temperature of one time."""
+    scalars = case.scalars
+    return domain.moisture.surface_rate(_state(case, "T", index), scalars["r_surf_0"], scalars["E_a"], case.constants["T_kin_ref"])
 
 
 def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarray, int]:
@@ -174,7 +179,7 @@ def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarr
     Returns
     -------
     tuple[numpy.ndarray, int]
-        ``f_surf r_surf_0 (w_surf - w_eq)`` in kg/(m^3 s), negative where the
+        ``f_surf r_surf (w_surf - w_eq)`` in kg/(m^3 s), negative where the
         surface takes up water (two-way sorption), and the number
         of points whose stored relative humidity lies outside ``[0, 1]``. Such
         values are limited to ``[0, 1]`` before the equilibrium relation, which
@@ -193,7 +198,7 @@ def evaporation_rate(case: TransientReferenceCase, index: int) -> tuple[np.ndarr
         clip_bounds=(case.constants["phi_clip_min"], case.constants["phi_clip_max"]),
     )
     w_eq = case.static["rho_bu_dry"] * equilibrium
-    rate = scalars["f_surf"] * scalars["r_surf_0"] * (_state(case, "w_surf", index) - w_eq)
+    rate = scalars["f_surf"] * surface_rate(case, index) * (_state(case, "w_surf", index) - w_eq)
     return rate, outside
 
 
@@ -283,7 +288,7 @@ def compare_with_global(case: TransientReferenceCase, integrals: pd.DataFrame) -
     -------
     pandas.DataFrame
         Per stored time: each field quantity, its COMSOL counterpart, and the
-        relative difference ``field / comsol - 1`` (NaN where COMSOL is zero).
+        difference :func:`component_checks_steady.relative_to` the counterpart.
 
     Raises
     ------
@@ -312,9 +317,8 @@ def compare_with_global(case: TransientReferenceCase, integrals: pd.DataFrame) -
     for label, (field_column, global_column) in pairs.items():
         frame[f"{label}_field"] = integrals[field_column]
         frame[f"{label}_comsol"] = matched[global_column]
-        comsol = matched[global_column].to_numpy()
-        with np.errstate(divide="ignore", invalid="ignore"):
-            frame[f"{label}_relative_difference"] = np.where(comsol != 0.0, integrals[field_column].to_numpy() / comsol - 1.0, np.nan)
+        difference = integrals[field_column] - matched[global_column]
+        frame[f"{label}_relative_difference"] = steady.relative_to(difference, matched[global_column])
     return frame
 
 
@@ -404,8 +408,9 @@ def sorption_residuals(case: TransientReferenceCase) -> pd.DataFrame:
     -------
     pandas.DataFrame
         Per interval and quadrature rule: the RMS residual of the internal,
-        surface, and grain equations, each also divided by the RMS of its
-        storage-rate term (``*_relative``), in kg/(m^3 s).
+        surface, and grain equations in kg/(m^3 s), each also
+        :func:`component_checks_steady.relative_to` the RMS of its storage-rate
+        term (``*_relative``).
 
     Notes
     -----
@@ -419,7 +424,6 @@ def sorption_residuals(case: TransientReferenceCase) -> pd.DataFrame:
     """
     scalars = case.scalars
     fraction = scalars["f_surf"]
-    exchange_rate = scalars["r_int_surf"] * scalars["r_surf_0"]
     seconds = np.diff(case.time_hours) * SECONDS_PER_HOUR
     rows = []
     previous: dict[str, np.ndarray] | None = None
@@ -430,7 +434,7 @@ def sorption_residuals(case: TransientReferenceCase) -> pd.DataFrame:
         current = {
             "w_surf": surface,
             "w_int": internal,
-            "j_int": (1.0 - fraction) * exchange_rate * (internal - surface),
+            "j_int": (1.0 - fraction) * scalars["r_int_surf"] * surface_rate(case, index) * (internal - surface),
             "m_evap": evaporation,
         }
         if previous is not None:
@@ -453,7 +457,7 @@ def sorption_residuals(case: TransientReferenceCase) -> pd.DataFrame:
                     rms = float(np.sqrt(np.mean(np.square(value))))
                     scale = float(np.sqrt(np.mean(np.square(storage[name]))))
                     row[f"{name}_rms"] = rms
-                    row[f"{name}_relative"] = rms / scale if scale > 0 else np.inf
+                    row[f"{name}_relative"] = float(steady.relative_to(rms, scale))
                 rows.append(row)
         previous = current
     return pd.DataFrame(rows)
@@ -494,7 +498,7 @@ def summarize_case(
 
     total = float(balance["total_closure_kg"].sum())
     summary: dict[str, object] = {
-        "case": case.label,
+        "case": case.case_id,
         "end_h": float(balance["end_h"].iloc[-1]),
         "net_vapour_removed_kg": removed,
         "total_closure_kg": total,
@@ -541,7 +545,7 @@ def evaluate_case(case: TransientReferenceCase) -> CaseBalanceDiagnostics:
     sorption = sorption_residuals(case)
     summary = summarize_case(case, integrals=integrals, comparison=comparison, balance=balance, reconstructed=closure, sorption=sorption)
     return CaseBalanceDiagnostics(
-        label=case.label,
+        case_id=case.case_id,
         integrals=integrals,
         comparison=comparison,
         balance=balance,
@@ -558,7 +562,7 @@ def evaluate_dataset(
     storage_root: Path | str | None = None,
     max_cases: int | None = None,
 ) -> list[CaseBalanceDiagnostics]:
-    """Evaluate every balance diagnostic for the leading cases of one transient Dataset membership."""
+    """Evaluate every balance diagnostic for the selected cases of one transient Dataset membership."""
     cases = sources.iter_transient_reference_cases(dataset_id, membership=membership, storage_root=storage_root, max_cases=max_cases)
     return [evaluate_case(case) for case in cases]
 
@@ -589,7 +593,7 @@ def balance_term_availability() -> pd.DataFrame:
         (
             "evaporation m_dot_evap",
             "m_dot_evap",
-            ("w_surf", "T", "phi", "rho_bu_dry", "f_surf", "r_surf_0", "A_osw", "B_osw", "C_osw"),
+            ("w_surf", "T", "phi", "rho_bu_dry", "f_surf", "r_surf_0", "E_a", "A_osw", "B_osw", "C_osw"),
             "exact up to quadrature",
         ),
         ("pore-gas vapour m_v_gas", "m_v_gas", ("T", "phi", "eps_bed"), "COMSOL saturation concentration not recorded; Magnus used"),

@@ -24,9 +24,9 @@ from src.learning.transient.learning_transient_contracts import TransientTensori
 if TYPE_CHECKING:
     from src.learning.learning_temporal import TemporalConditioningKind
 
-# Stored scalars in contract order (r_surf_0, r_int_surf, f_surf, A_osw, B_osw, C_osw, k_gr, cp_gr_dry), each inside the
+# Stored scalars in contract order (r_surf_0, r_int_surf, f_surf, E_a, A_osw, B_osw, C_osw, k_gr, cp_gr_dry), each inside the
 # domain of its transform. C_osw = 0.5 makes the isotherm's power a square root, so equilibrium values follow by hand.
-STORED_SCALARS = (1.0e-4, 0.2, 0.25, 12.0, -0.05, 0.5, 0.3, 2000.0)
+STORED_SCALARS = (1.0e-4, 0.2, 0.25, 25000.0, 12.0, -0.05, 0.5, 0.3, 2000.0)
 
 
 def model_inputs(**changes: Any) -> dict[str, Any]:
@@ -55,19 +55,21 @@ def _scaling(
     dataset_identity: dict[str, Any],
     tensorizer: dict[str, Any] | None = None,
     horizon: float | None = None,
+    flow_reference: str = "pressure",
+    inlet_pressure: str = "inlet_row",
 ) -> datasets.preprocessing.normalization.TrainScaling:
     """Return one scaling with constant (encoded and physical) state statistics and zero-mean unit statistics elsewhere."""
     normalization = datasets.preprocessing.normalization
-    task = domain.tasks.registry.get_task(task_id)
+    steady = {"flow_reference": flow_reference, "inlet_pressure": inlet_pressure} if task_id == normalization.STEADY_TASK else {}
+    preprocessing = normalization.preprocessing_spec(task_id, spatial_view=view, tensorizer=tensorizer, **steady)
     groups = {}
-    for name, names in normalization.expected_groups(task_id, tensorizer).items():
+    for name, names in normalization.expected_groups(task_id, preprocessing).items():
         mean, std = (state_mean, state_std) if name in {"state", "physical_state"} else (0.0, 1.0)
         groups[name] = normalization.ChannelStatistics(names=names, mean=torch.full((len(names),), mean), std=torch.full((len(names),), std))
     return normalization.TrainScaling(
         task=task_id,
-        task_contract_digest=task.contract_digest,
-        data_contract_digest=task.data_contract_digest,
-        preprocessing=normalization.preprocessing_spec(task_id, spatial_view=view, tensorizer=tensorizer),
+        task_contract_digest=domain.tasks.registry.get_task(task_id).contract_digest,
+        preprocessing=preprocessing,
         dataset_identity=dataset_identity,
         train_membership_digest=membership_digest,
         train_case_count=1,
@@ -83,6 +85,8 @@ def steady_scaling(
     state_mean: float = 0.0,
     state_std: float = 1.0,
     membership_digest: str = "a" * 64,
+    flow_reference: str = "pressure",
+    inlet_pressure: str = "inlet_row",
 ) -> datasets.preprocessing.normalization.TrainScaling:
     """Return a steady scaling with constant state statistics and zero-mean unit static statistics."""
     return _scaling(
@@ -92,6 +96,8 @@ def steady_scaling(
         state_std=state_std,
         membership_digest=membership_digest,
         dataset_identity={"dataset_id": "synthetic"},
+        flow_reference=flow_reference,
+        inlet_pressure=inlet_pressure,
     )
 
 
@@ -107,6 +113,7 @@ def steady_inputs(batch: int, shape: tuple[int, int], *, inlet_pressure: float =
 def transient_scaling(
     view: dict[str, int],
     *,
+    state_mean: float = 0.0,
     state_std: float = 1.0,
     membership_digest: str = "a" * 64,
     dataset_identity: dict[str, Any] | None = None,
@@ -119,7 +126,7 @@ def transient_scaling(
     return _scaling(
         datasets.preprocessing.normalization.TRANSIENT_TASK,
         view=view,
-        state_mean=0.0,
+        state_mean=state_mean,
         state_std=state_std,
         membership_digest=membership_digest,
         dataset_identity={"synthetic": "transient"} if dataset_identity is None else dataset_identity,

@@ -2,9 +2,9 @@
 
 Responsibilities:
   - Validate seed inputs and derive stable unsigned 32-bit substream seeds
-  - Derive the seed of one fixed design from the seed base, design recipe, material, design kind and the units a parameter-OOD design deals
+  - Derive the seed of one fixed design from the seed base, design recipe, material and design kind
   - Derive the scientific campaign seed key that recorded candidate identity seeds depend on, bound to a point list's digest
-    or to the ordered units of parameter-OOD designs
+  - Name the one error of an infeasible draw, which the sampling and field generators and the startup state raise
 
 Design principles:
   - Semantic labels make random substreams independent of execution ordering
@@ -25,9 +25,16 @@ from typing import TYPE_CHECKING
 from src import common
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
 UINT32_MAX = 2**32 - 1
+
+
+class InfeasibleDrawError(ValueError):
+    """A valid configuration has drawn an infeasible case: its values, or the fields or startup state drawn from them.
+
+    The same seeds always draw it again, so it is never retried. An error of the structure or the configuration never has this type.
+    """
 
 
 def derive_seed(seed_base: int, *labels: str) -> int:
@@ -42,13 +49,13 @@ def derive_seed(seed_base: int, *labels: str) -> int:
     return int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:4], byteorder="big", signed=False)
 
 
-def design_seed(seed_base: int, material: str, design_kind: str, *, recipe: str, ood_units: Sequence[str] = ()) -> int:
+def design_seed(seed_base: int, material: str, design_kind: str, *, recipe: str) -> int:
     """Return the seed of one fixed design, from the task's seed base, the design recipe, the material and the design kind only.
 
-    No plan, role, count or campaign enters it, so point i of a design is the same physical case in every plan. The points of
-    a Sobol parameter-OOD design are dealt over ``ood_units`` in order, so that ordered list defines the design as well.
+    No plan, role, count or campaign enters it, so point i of a design is the same physical case in every plan. The twins of a
+    parameter-OOD batch take the seed of the test design whose points they repeat.
     """
-    return derive_seed(seed_base, "design", recipe, material, design_kind, *ood_units)
+    return derive_seed(seed_base, "design", recipe, material, design_kind)
 
 
 def campaign_seed_key(
@@ -60,20 +67,17 @@ def campaign_seed_key(
     seed_base: int,
     purpose: str,
     point_list_sha256: str | None = None,
-    ood_units: Sequence[str] = (),
 ) -> str:
     """Return the stable scientific key that campaign-level identity seeds derive from.
 
     The key hashes the task, the original design size per material and design kind, the domain profile, the
-    design recipe with its seed base (and the digest of an authored point list, or the ordered OOD units of Sobol
-    parameter-OOD designs), and the campaign purpose. It is independent of the display name, the storage layout, and the
-    producing implementation; no per-case random stream derives from it.
+    design recipe with its seed base (and the digest of an authored point list), and the campaign purpose. It is
+    independent of the display name, the storage layout, and the producing implementation; no per-case random stream
+    derives from it.
     """
     sampling: dict[str, object] = {"recipe": design_recipe, "seed_base": seed_base}
     if point_list_sha256 is not None:
         sampling["point_list_sha256"] = point_list_sha256
-    if ood_units:
-        sampling["parameter_ood_units"] = list(ood_units)
     return common.serialization.canonical_json_sha256(
         {
             "task": task,

@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Draw every plot entry once through its real builder and check that it shows something
-  - Check the entry contract (base type, key form), unique keys, resolvable builder names and the panel build
+  - Check unique keys in base-type order, resolvable builder names and the panel build
   - Check on the draw of the transient error and horizon entries that they carry the edge cases the walk must show: a zero-width
     whisker, a horizon some series lack and every fixed horizon of the frames' step, inapplicable ones included
 
@@ -107,19 +107,5 @@ def test_keys_are_unique_ordered_by_base_type_and_builders_resolve() -> None:
             assert callable(getattr(importlib.import_module(module_name), function_name)), builder
 
 
-def test_entry_contract_refuses_an_unknown_base_type_a_bad_number_and_no_builder() -> None:
-    assert entries.CatalogPlot("map-plus-lines_02", "x", ("src.x.f",), lambda: None).base_type == "map-plus-lines"
-    with pytest.raises(ValueError, match="base type"):
-        entries.CatalogPlot("heatmap_01", "x", ("src.x.f",), lambda: None)
-    with pytest.raises(ValueError, match="base type"):
-        entries.CatalogPlot("table_1", "x", ("src.x.f",), lambda: None)
-    with pytest.raises(ValueError, match="names no builder"):
-        entries.CatalogPlot("table_01", "x", (), lambda: None)
-
-
-def test_lookup_names_the_known_keys_and_the_panel_builds_collapsed() -> None:
-    with pytest.raises(KeyError, match="known entries"):
-        catalog.panel.plot_entry("no-such_01")
-    if ENTRIES:
-        assert catalog.panel.plot_entry(ENTRIES[0].key) is ENTRIES[0]
-        assert isinstance(catalog.panel.plot_panel(), widgets.Widget)
+def test_the_panel_builds_collapsed() -> None:
+    assert isinstance(catalog.panel.plot_panel(), widgets.Widget)

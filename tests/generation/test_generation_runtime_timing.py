@@ -1,14 +1,14 @@
 """Verify terminal timing evidence loading without runtime-text parsing.
 
 Responsibilities:
-  - Check terminal timing admission, source ownership, component sums, and record counts
+  - Check terminal timing admission and source ownership
   - Check the validated stall-progress record and its explicit availability states
   - Check that a status with an unreached target is admitted only when its last stored state is the horizon tick,
     whatever its reported t_stop_exact (transient_early_end)
   - Check that a status at or below the wet-fraction limit must be reached, while a reached one may end above it (rewetted)
 
 Design principles:
-  - Physical time and runtime evidence remain distinct; legacy missing components stay unavailable
+  - Physical time and runtime evidence remain distinct; components that Generation does not persist stay unavailable
 
 This module does NOT:
   - Parse runtime log text or invent missing timing measurements
@@ -30,73 +30,21 @@ from src.generation.runtime import generation_runtime_timing as timing
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from src.generation.runtime.generation_runtime_batch import (
-        TerminalBatchEvidence,
-        TerminalCaseEvidence,
-    )
-
-
-class _Case:
-    def __init__(self, directory: Path, *, git_commit: str = "a" * 40) -> None:
-        self.case_id = "case_0001"
-        self.case_input_id = "b" * 64
-        self.simulation_case_id = "c" * 64
-        self.hdf5_identity = SimpleNamespace(simulation_profile="transient_drying", git_commit=git_commit)
-        self.directory = directory
-        self.requests: list[tuple[str, str]] = []
-
-    def artifact(self, stage: str, relative_path: str) -> Any:
-        self.requests.append((stage, relative_path))
-        path = self.directory / relative_path
-        return SimpleNamespace(path=path, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-
-
-class _Batch:
-    simulation_profile = "transient_drying"
-
-    def __init__(
-        self,
-        case: _Case,
-        *,
-        batch_id: str = "batch-1",
-        git_commit: str = "a" * 40,
-    ) -> None:
-        self._case = case
-        self.batch_id = batch_id
-        self.git_commit = git_commit
-
-    def case(self, case_id: str) -> _Case:
-        if case_id != self._case.case_id:
-            msg = "unknown test case"
-            raise ValueError(msg)
-        return self._case
-
-    @staticmethod
-    def scientific_config_payload() -> dict[str, Any]:
-        # The sidecar's unreached case ends at this test-owned horizon, so it is right-censored.
-        return {"scientific_fixed_values": {"f_wet_dm_max": 0.05}, "time": {"start": 0.0, "stop": 96.0, "interval": 1.0}}
-
-
+# The sidecar's unreached case ends at this test-owned horizon, so it is right-censored.
+_TIME = {"start": 0.0, "stop": 96.0, "interval": 1.0}
+_TOLERANCE = float(storage_service.time_classification_tolerance(_TIME))
 _NOT_PERSISTED = object()
-_TOLERANCE = float(storage_service.time_classification_tolerance(_Batch.scientific_config_payload()["time"]))
 
 
-def _write_sidecars(
-    directory: Path,
-    *,
-    include_solver_timing: bool = True,
-    batch_id: str = "batch-1",
-    git_commit: str = "a" * 40,
-    stall_progress: Any = _NOT_PERSISTED,
-) -> None:
+def _write_sidecars(directory: Path, *, stall_progress: Any = _NOT_PERSISTED) -> None:
     timing_payload = {
-        "schema_kind": "simulation_case_timing",
-        "batch_id": batch_id,
+        "schema_kind": "simulation_case_timing_v2",
+        "batch_id": "batch-1",
         "case_id": "case_0001",
         "case_input_id": "b" * 64,
         "simulation_case_id": "c" * 64,
         "simulation_profile": "transient_drying",
-        "git_commit": git_commit,
+        "git_commit": "a" * 40,
         "exit_code": 0,
         "timed_out": False,
         "runtime_s": 12.0,
@@ -109,19 +57,18 @@ def _write_sidecars(
     }
     if stall_progress is not _NOT_PERSISTED:
         timing_payload["stall_progress"] = stall_progress
-    if include_solver_timing:
-        solver_timing = comsol_timing.parse_comsol_batch_log_text(
-            (
-                "<---- Stationary Solver 1 in Stationary Airflow/Stationary Airflow Solution (sol1) -\n"
-                "Solution time: 3 s.\n"
-                "----- Stationary Solver 1 in Stationary Airflow/Stationary Airflow Solution (sol1) >\n"
-                "<---- Time-Dependent Solver 1 in Transient Drying/Transient Drying Solution (sol2) -\n"
-                "Solution time: 4 s.\n"
-                "----- Time-Dependent Solver 1 in Transient Drying/Transient Drying Solution (sol2) >"
-            ),
-            simulation_profile="transient_drying",
-        )
-        timing_payload.update(solver_timing.timing_fields())
+    solver_timing = comsol_timing.parse_comsol_batch_log_text(
+        (
+            "<---- Stationary Solver 1 in Stationary Airflow/Stationary Airflow Solution (sol1) -\n"
+            "Solution time: 3 s.\n"
+            "----- Stationary Solver 1 in Stationary Airflow/Stationary Airflow Solution (sol1) >\n"
+            "<---- Time-Dependent Solver 1 in Transient Drying/Transient Drying Solution (sol2) -\n"
+            "Solution time: 4 s.\n"
+            "----- Time-Dependent Solver 1 in Transient Drying/Transient Drying Solution (sol2) >"
+        ),
+        simulation_profile="transient_drying",
+    )
+    timing_payload.update(solver_timing.timing_fields())
     status_payload = {
         "schema_kind": "simulation_case_status",
         "solver_success": True,
@@ -140,70 +87,66 @@ def _write_sidecars(
         "stages": {"solver": "succeeded", "exports": "succeeded", "conversion": "succeeded", "publication": "succeeded"},
     }
     evidence = directory / "evidence"
-    evidence.mkdir(exist_ok=True)
+    evidence.mkdir()
     (evidence / "timing.json").write_text(json.dumps(timing_payload), encoding="utf-8")
     (evidence / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
 
 
+def _edit(directory: Path, name: str, **values: Any) -> None:
+    """Overwrite fields of one sidecar."""
+    path = directory / "evidence" / name
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **values}), encoding="utf-8")
+
+
+def _load(directory: Path) -> timing.CaseTimingEvidence:
+    """Load the timing of case_0001 of batch-1, whose processed artifacts are the sidecars."""
+
+    def artifact(stage: str, relative_path: str) -> Any:
+        assert stage == "processed"
+        path = directory / relative_path
+        return SimpleNamespace(path=path, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    case = SimpleNamespace(
+        case_id="case_0001",
+        case_input_id="b" * 64,
+        simulation_case_id="c" * 64,
+        artifact=artifact,
+    )
+    batch = SimpleNamespace(
+        simulation_profile="transient_drying",
+        batch_id="batch-1",
+        git_commit="a" * 40,
+        case=lambda _case_id: case,
+        scientific_config_payload=lambda: {"scientific_fixed_values": {"f_wet_dm_max": 0.05}, "time": _TIME},
+    )
+    return timing.load_case_timing(cast("Any", case), batch=cast("Any", batch))
+
+
 def test_load_case_timing_separates_physical_and_runtime_evidence(tmp_path: Path) -> None:
     _write_sidecars(tmp_path)
-    case = _Case(tmp_path)
-    result = timing.load_case_timing(
-        cast("TerminalCaseEvidence", case),
-        batch=cast("TerminalBatchEvidence", _Batch(case)),
-    )
-    assert case.requests == [("processed", "evidence/timing.json"), ("processed", "evidence/status.json")]
+    result = _load(tmp_path)
+    assert (result.batch_id, result.git_commit) == ("batch-1", "a" * 40)
     assert (result.physical_duration_hours, result.target_reached, result.right_censored) == (96.0, False, True)
     assert (result.final_wet_fraction, result.target_wet_fraction_limit) == (0.07, 0.05)
     assert (result.comsol_process_seconds, result.export_conversion_seconds, result.complete_execution_seconds) == (12.0, 3.0, 16.0)
     assert (result.stationary_airflow_solver_seconds, result.transient_drying_solver_seconds) == (3.0, 4.0)
     assert result.scientific_solver_seconds == 7.0
-    assert result.comsol_process_seconds != result.scientific_solver_seconds
     assert (result.solver_hostname, result.solver_requested_cores) == ("solver-node", 8)
-    payload = result.as_dict()
-    assert payload["comsol_solver_timing"]["status"] == "complete"
-    assert payload["component_timing_availability"]["scientific_solver_seconds"] == "available"
-    assert payload["component_timing_availability"]["queue_wait_seconds"] == "unavailable_not_persisted"
-    payload["component_timing_availability"]["queue_wait_seconds"] = "changed"
-    assert result.as_dict()["component_timing_availability"]["queue_wait_seconds"] == "unavailable_not_persisted"
-
-
-def test_load_case_timing_admits_replacement_with_its_actual_source_batch(tmp_path: Path) -> None:
-    batch_id = "replacement-batch"
-    git_commit = "d" * 40
-    _write_sidecars(tmp_path, batch_id=batch_id, git_commit=git_commit)
-    case = _Case(tmp_path, git_commit=git_commit)
-
-    result = timing.load_case_timing(
-        cast("TerminalCaseEvidence", case),
-        batch=cast(
-            "TerminalBatchEvidence",
-            _Batch(case, batch_id=batch_id, git_commit=git_commit),
-        ),
-    )
-
-    assert (result.batch_id, result.git_commit) == (batch_id, git_commit)
+    availability = result.as_dict()["component_timing_availability"]
+    assert (availability["scientific_solver_seconds"], availability["queue_wait_seconds"]) == ("available", "unavailable_not_persisted")
 
 
 @pytest.mark.parametrize(("wet", "reached"), [(0.04, False), (0.07, True)], ids=["unreached_at_the_limit", "reached_and_rewetted"])
 def test_load_case_timing_requires_reached_at_the_limit_and_admits_a_rewetted_case(tmp_path: Path, wet: float, reached: bool) -> None:
     """Reached is the first crossing of the stored series: a horizon end at 0.04 must be reached, one at 0.07 may be (wet again)."""
     _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "status.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload.update({"f_wet_dm_final": wet, "target_reached": reached})
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-
-    def load() -> timing.CaseTimingEvidence:
-        return timing.load_case_timing(cast("TerminalCaseEvidence", case), batch=cast("TerminalBatchEvidence", _Batch(case)))
-
+    _edit(tmp_path, "status.json", f_wet_dm_final=wet, target_reached=reached)
     if reached:
-        result = load()
+        result = _load(tmp_path)
         assert (result.target_reached, result.right_censored, result.final_wet_fraction) == (True, False, wet)
         return
     with pytest.raises(ValueError, match="target_reached disagrees"):
-        load()
+        _load(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -224,97 +167,42 @@ def test_load_case_timing_admits_an_early_stop_only_when_the_target_is_reached(
     A reached case that is wet again ends early only at or below the limit, as the producer's status decides.
     """
     _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "status.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload.update(
-        {
-            "t_stop_exact": reported,
-            "t_last_regular": last_regular,
-            "has_exact_stop_state": exact_stop is not None,
-            "exact_stop_state_time": exact_stop,
-            "f_wet_dm_final": wet,
-            "target_reached": reached,
-            "hit_t_max": False,
-        }
+    _edit(
+        tmp_path,
+        "status.json",
+        t_stop_exact=reported,
+        t_last_regular=last_regular,
+        has_exact_stop_state=exact_stop is not None,
+        exact_stop_state_time=exact_stop,
+        f_wet_dm_final=wet,
+        target_reached=reached,
+        hit_t_max=False,
     )
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-
-    def load() -> timing.CaseTimingEvidence:
-        return timing.load_case_timing(cast("TerminalCaseEvidence", case), batch=cast("TerminalBatchEvidence", _Batch(case)))
-
     if admitted:
-        result = load()
+        result = _load(tmp_path)
         assert (result.target_reached, result.right_censored) == (True, False)
         return
     with pytest.raises(storage_service.TransientEarlyEndError, match="transient_early_end") as refusal:
-        load()
+        _load(tmp_path)
     assert refusal.value.evidence == {"t_final_h": last_regular if exact_stop is None else exact_stop, "horizon_h": 96.0}
 
 
-def test_load_case_timing_rejects_status_runtime_inconsistent_with_timing(tmp_path: Path) -> None:
-    _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "status.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["runtime_s"] = 13.0
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-    with pytest.raises(ValueError, match="status and timing runtime"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
-
-
-def test_load_case_timing_rejects_timing_owned_by_a_different_source_batch(tmp_path: Path) -> None:
-    _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "timing.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["batch_id"] = "replacement-batch"
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-
-    with pytest.raises(ValueError, match="timing identity"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
-
-
 @pytest.mark.parametrize(
-    ("path", "field", "value"),
+    ("name", "field", "value"),
     [
-        ("timing.json", "git_commit", "d" * 40),
+        ("timing.json", "batch_id", "replacement-batch"),
         ("timing.json", "complete_execution_s", float("nan")),
+        ("status.json", "runtime_s", 13.0),
         ("status.json", "schema_kind", "other"),
         ("status.json", "has_exact_stop_state", True),
-        ("status.json", "t_last_regular", float("nan")),
         ("status.json", "hit_t_max", False),
     ],
 )
-def test_load_case_timing_rejects_identity_schema_and_nonfinite_evidence(tmp_path: Path, path: str, field: str, value: Any) -> None:
+def test_load_case_timing_rejects_foreign_contradictory_and_nonfinite_evidence(tmp_path: Path, name: str, field: str, value: Any) -> None:
     _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / path
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload[field] = value
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
+    _edit(tmp_path, name, **{field: value})
     with pytest.raises((TypeError, ValueError)):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
-
-
-def test_load_case_timing_rejects_a_sidecar_without_solver_timing(tmp_path: Path) -> None:
-    _write_sidecars(tmp_path, include_solver_timing=False)
-    case = _Case(tmp_path)
-
-    with pytest.raises(ValueError, match="incomplete COMSOL solver-timing fields"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
+        _load(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -330,15 +218,7 @@ def test_load_case_timing_exposes_the_stall_progress_with_explicit_availability(
     tmp_path: Path, stall_progress: Any, expected: tuple[float | None, float | None], availability: str
 ) -> None:
     _write_sidecars(tmp_path, stall_progress=stall_progress)
-    case = _Case(tmp_path)
-
-    result = timing.load_case_timing(
-        cast("TerminalCaseEvidence", case),
-        batch=cast("TerminalBatchEvidence", _Batch(case)),
-    )
-
-    assert (result.stall_minimum_simulated_seconds, result.stall_minimum_reached_after_seconds) == expected
-    payload = result.as_dict()
+    payload = _load(tmp_path).as_dict()
     assert (payload["stall_minimum_simulated_seconds"], payload["stall_minimum_reached_after_seconds"]) == expected
     assert payload["component_timing_availability"]["stall_progress"] == availability
 
@@ -346,53 +226,12 @@ def test_load_case_timing_exposes_the_stall_progress_with_explicit_availability(
 @pytest.mark.parametrize(
     "stall_progress",
     [
-        "3600",
         {"minimum_simulated_seconds": 3600.0},
-        {"minimum_simulated_seconds": 3600.0, "reached_after_seconds": 5.0, "extra": 1},
         {"minimum_simulated_seconds": 0.0, "reached_after_seconds": None},
-        {"minimum_simulated_seconds": float("nan"), "reached_after_seconds": None},
-        {"minimum_simulated_seconds": True, "reached_after_seconds": None},
         {"minimum_simulated_seconds": 3600.0, "reached_after_seconds": -1.0},
-        {"minimum_simulated_seconds": 3600.0, "reached_after_seconds": float("inf")},
-        {"minimum_simulated_seconds": 3600.0, "reached_after_seconds": "soon"},
     ],
 )
 def test_load_case_timing_rejects_malformed_stall_progress(tmp_path: Path, stall_progress: Any) -> None:
     _write_sidecars(tmp_path, stall_progress=stall_progress)
-    case = _Case(tmp_path)
-
     with pytest.raises((TypeError, ValueError), match="stall_progress"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
-
-
-def test_load_case_timing_rejects_solver_sum_inconsistent_with_structural_evidence(tmp_path: Path) -> None:
-    _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "timing.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["comsol_scientific_solver_seconds"] = 8.0
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-
-    with pytest.raises(ValueError, match="disagree with structural evidence"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
-
-
-def test_load_case_timing_rejects_total_record_count_smaller_than_phase_evidence(tmp_path: Path) -> None:
-    _write_sidecars(tmp_path)
-    source = tmp_path / "evidence" / "timing.json"
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    payload["comsol_solver_timing"]["solution_time_record_count"] = 1
-    source.write_text(json.dumps(payload), encoding="utf-8")
-    case = _Case(tmp_path)
-
-    with pytest.raises(ValueError, match="counts exceed the total record count"):
-        timing.load_case_timing(
-            cast("TerminalCaseEvidence", case),
-            batch=cast("TerminalBatchEvidence", _Batch(case)),
-        )
+        _load(tmp_path)

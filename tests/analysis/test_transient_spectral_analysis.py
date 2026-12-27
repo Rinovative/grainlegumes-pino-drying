@@ -1,10 +1,10 @@
 """Protect transient spectral reductions and nonuniform-time admission.
 
 Responsibilities:
-  - Check mixed-task channel selection and spectra from final valid stored states
+  - Check mixed-task channel selection and spectra from the last stored states
   - Check the spectral display: power and cumulative energy in panels of their own per direction, squared
-    display units, row headers without unit, one colour-bar label per row of maps, the $k_x$ and $k_y$ of
-    the directional and both evolution frequency labels, and case bands outlined in their keyed median's line style
+    display units, row headers and the evolution's power fraction without unit, the $k_x$ and $k_y$ of the
+    directional and both evolution frequency labels, and case bands outlined in their keyed median's line style
   - Check that a stored ratio header is one formula of symbols with the name outside it in every label style, and
     that a summary counts only the cases of the Datasets it draws
 
@@ -39,12 +39,11 @@ def _transient_frame() -> eda_tables.EDATable:
     shape = (4, 4)
     x, y = np.meshgrid(np.arange(shape[1], dtype=float), np.arange(shape[0], dtype=float))
     first = np.zeros(shape)
-    final_valid = np.add.outer(np.arange(shape[0], dtype=float), np.arange(shape[1], dtype=float))
-    invalid_tail = np.full(shape, 99.0)
+    last = np.add.outer(np.arange(shape[0], dtype=float), np.arange(shape[1], dtype=float))
     row = {
         "state_trajectories": {
-            "T": np.stack((first, final_valid, invalid_tail)),
-            "phi": np.stack((first + 1.0, final_valid + 2.0, invalid_tail + 3.0)),
+            "T": np.stack((first, last)),
+            "phi": np.stack((first + 1.0, last + 2.0)),
         },
         "static_fields": {
             "x": x,
@@ -56,10 +55,7 @@ def _transient_frame() -> eda_tables.EDATable:
             "X_0_db_field": np.full(shape, 0.2),
             "rho_bu_dry": np.full(shape, 650.0),
         },
-        "time": {
-            "regular_state_hours": np.array((0.0, 1.0, 2.0)),
-            "valid_state_mask": np.array((True, True, False)),
-        },
+        "time": {"regular_state_hours": np.array((0.0, 1.0))},
     }
     metadata = eda_tables.EDAMetadata(
         task_id="transient_drying",
@@ -194,7 +190,7 @@ def test_mixed_steady_transient_field_union_keeps_compatible_subsets() -> None:
     assert tuple(capabilities.compatible_frames(selected, resolution, "T")) == ("Drying",)
 
 
-def test_transient_spectra_use_final_valid_stored_state_and_shared_channels() -> None:
+def test_transient_spectra_use_the_last_stored_state_and_shared_channels() -> None:
     frame = _transient_frame()
 
     expected_order = (
@@ -210,7 +206,7 @@ def test_transient_spectra_use_final_valid_stored_state_and_shared_channels() ->
     )
     for view in ("field_statistics", "spatial_map", "spectral", "state_snapshot"):
         assert capabilities.resolve_fields({"Drying": frame}, view=view).fields == expected_order
-    assert tuple(capabilities.field_group(frame, field) for field in expected_order) == (
+    assert tuple(capabilities._field_presentation_metadata(frame, field).category for field in expected_order) == (
         "airflow_input",
         "airflow_output",
         "airflow_output",
@@ -224,7 +220,7 @@ def test_transient_spectra_use_final_valid_stored_state_and_shared_channels() ->
     row = frame.rows.iloc[0]
     np.testing.assert_allclose(
         spectra._field_values(frame, row, "T"),
-        row["state_trajectories"]["T"][1] - 273.15,  # the final valid state on its display scale; the mean removal drops the offset
+        row["state_trajectories"]["T"][-1] - 273.15,  # the last stored state on its display scale; the mean removal drops the offset
     )
     np.testing.assert_allclose(
         spectra._field_values(frame, row, "U"),
@@ -232,44 +228,12 @@ def test_transient_spectra_use_final_valid_stored_state_and_shared_channels() ->
     )
 
 
-def test_position_resolved_spectral_plot_builds_without_mutating_temperature() -> None:
-    """Build 2-3 without drawing and preserve its authoritative stored field."""
-    frame = _transient_frame()
-    source = np.array(frame.rows.iloc[0]["state_trajectories"]["T"], copy=True)
-
-    figure = spectra.plot_vertical_spectral_case(
-        datasets={"Drying · Lentil · ID": frame},
-        case_number=1,
-        channels=("T",),
-    )
-    try:
-        np.testing.assert_array_equal(
-            frame.rows.iloc[0]["state_trajectories"]["T"],
-            source,
-        )
-    finally:
-        plt.close(figure)
-
-
-def test_directional_spectra_carry_their_units_and_keep_one_color_per_dataset() -> None:
-    """Power and cumulative energy name their quantity and unit; both lines of a dataset share its color; one legend keys them."""
-    label = "Drying · Lentil · ID"
-    figure = spectra.plot_directional_spectral_case(
-        datasets={label: _transient_frame()}, styles=transient_plots.batch_styles({label: None}), case_number=1, channels=("T", "phi")
-    )
-    try:
-        labels = [axis.get_ylabel() for axis in figure.axes]
-        assert any(label.startswith("Mean spectral power") for label in labels)
-        assert "Cumulative energy [-]" in labels
-        lines = [line for axis in figure.axes for line in axis.get_lines()]
-        assert {line.get_color() for line in lines} == {lines[0].get_color()}
-        assert len(figure.legends) == 1
-    finally:
-        plt.close(figure)
-
-
 def test_directional_frequency_labels_name_k_x_and_k_y_in_the_spectra_and_both_evolution_orientations() -> None:
-    """The directional spectra and either spectral-evolution orientation name the frequency of their physical direction, k_y or k_x."""
+    """
+    The directional spectra and either spectral-evolution orientation name the frequency of their physical direction, k_y or k_x.
+
+    The evolution's colour bar names the row-normalized power fraction without a unit, and no drawing changes the stored temperature.
+    """
     label = "Drying · Lentil · ID"
     frame = _transient_frame()
     figure = spectra.plot_directional_spectral_case(
@@ -290,8 +254,10 @@ def test_directional_frequency_labels_name_k_x_and_k_y_in_the_spectra_and_both_e
             labels = {axis.get_xlabel() for axis in figure.axes if axis.get_xlabel()}
             assert any(symbol in text for text in labels)
             assert not any(other in text for text in labels)
+            assert [axis.get_ylabel() for axis in figure.axes if axis.get_label() == "<colorbar>"] == ["Row-normalized power fraction [-]"]
         finally:
             plt.close(figure)
+    np.testing.assert_array_equal(frame.rows.iloc[0]["state_trajectories"]["T"], _transient_frame().rows.iloc[0]["state_trajectories"]["T"])
 
 
 def test_spectral_power_squares_the_displayed_unit_and_row_headers_name_the_quantity_without_unit() -> None:
@@ -301,8 +267,12 @@ def test_spectral_power_squares_the_displayed_unit_and_row_headers_name_the_quan
         datasets={label: _transient_frame()}, styles=transient_plots.batch_styles({label: None}), case_number=1, channels=("T", "eps_bed")
     )
     try:
-        labels = [axis.get_ylabel() for axis in figure.axes if axis.get_ylabel().startswith("Mean spectral power")]
-        assert sorted(labels) == ["Mean spectral power [(°C)²]", "Mean spectral power [-]"]
+        labels = [axis.get_ylabel() for axis in figure.axes]
+        assert sorted(label for label in labels if label.startswith("Mean spectral power")) == [
+            "Mean spectral power [(°C)²]",
+            "Mean spectral power [-]",
+        ]
+        assert "Cumulative energy [-]" in labels
         headers = [text.get_text() for axis in figure.axes for text in axis.texts if text.get_fontweight() == "bold"]
         assert len(headers) == 2
         assert not any("[" in header for header in headers)
@@ -349,7 +319,7 @@ def test_a_summary_counts_the_cases_of_the_datasets_it_draws_and_names_each_when
     figure = spectra.plot_isotropic_spectral_summary(datasets=datasets, styles=transient_plots.batch_styles(dict.fromkeys(datasets)), channels=("T",))
     try:
         texts = [" ".join(text.get_text().split()) for text in figure.findobj(Text)]
-        assert "Isotropic spectra — A: 2 cases, B: 3 cases — final valid stored state" in texts
+        assert "Isotropic spectra — A: 2 cases, B: 3 cases — last stored state" in texts
         assert any(text.startswith("First cases drawn of the eligible ones — A: 2 of 5.") for text in texts)
     finally:
         plt.close(figure)
@@ -423,40 +393,5 @@ def test_the_bands_of_one_material_take_the_line_style_of_their_median_and_the_k
         handles = [cast("Line2D", handle) for handle in legend.legend_handles]
         keyed = {text.get_text(): handle.get_linestyle() for text, handle in zip(legend.get_texts(), handles, strict=True)}
         assert keyed == {"A": styles["A"].linestyle, "B": styles["B"].linestyle}
-    finally:
-        plt.close(figure)
-
-
-def test_spectral_evolution_row_label_skips_an_unavailable_panel() -> None:
-    """A panel of a missing field is axis-off and carries no y label; the row's label stands on the first panel that shows data."""
-    full = _transient_frame()
-    figure = spectra.plot_vertical_spectral_case(datasets={"A": _without_phi(full), "B": full}, case_number=1, channels=("T", "phi"))
-    try:
-        assert all(axis.get_ylabel() == "" for axis in figure.axes if not axis.axison)
-        row_labels = [axis for axis in figure.axes if axis.axison and axis.get_ylabel() and "power fraction" not in axis.get_ylabel()]
-        assert len(row_labels) == 2  # one per field row, though phi is missing in the first column
-    finally:
-        plt.close(figure)
-
-
-def test_spectral_evolution_column_title_and_x_label_stand_on_available_panels() -> None:
-    """A column whose lowest cell is unavailable still carries its x label, and each column its title, on available panels."""
-    full = _transient_frame()
-    figure = spectra.plot_vertical_spectral_case(datasets={"A": _without_phi(full), "B": full}, case_number=1, channels=("T", "phi"))
-    try:
-        shown = [axis for axis in figure.axes if axis.axison]
-        assert sum(bool(axis.get_xlabel()) for axis in shown) == 2  # one per dataset column, A's on its only panel
-        assert sum(bool(axis.get_title()) for axis in shown) == 2
-    finally:
-        plt.close(figure)
-
-
-def test_spectral_evolution_keeps_a_colorbar_per_map_and_names_the_rows_shared_quantity_once_at_the_right() -> None:
-    """Every map of the position-resolved spectra keeps its colour bar; the bars of a row share quantity and unit, which the rightmost names."""
-    frame = _transient_frame()
-    figure = spectra.plot_vertical_spectral_case(datasets={"A": frame, "B": frame}, case_number=1, channels=("T",))
-    try:
-        bars = [axis for axis in figure.axes if axis.get_label() == "<colorbar>"]
-        assert [axis.get_ylabel() for axis in bars] == ["", "Row-normalized power fraction [-]"]
     finally:
         plt.close(figure)

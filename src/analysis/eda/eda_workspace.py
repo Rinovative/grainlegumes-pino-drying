@@ -8,7 +8,7 @@ Responsibilities:
     in the summary, and open the first view in manifest order
   - Bind lazy table loaders, which also record each dataset's label without its package alias in the table's metadata for
     the figures, shared selection, summary, and one outer panel
-  - Report selected, failed, pending, and invalid source accounting
+  - Report successful, selected, failed and incomplete cases per source, and the discovery issues
 
 Design principles:
   - Source discovery and exact case admission remain independent of Dataset publication
@@ -99,15 +99,13 @@ def _summary(catalog: selection.GeneratedOutputEDACatalog, *, storage_root: Path
     admitted = sum(batch.available_case_count for batch in batches)
     failed = sum(batch.failed_case_count for batch in batches)
     incomplete = sum(batch.incomplete_case_count for batch in batches)
-    invalid = sum(batch.invalid_case_count for batch in batches)
     labels = _batch_labels(batches)
     rows = [
         (
             f"- {labels[batch.batch_id]} "
             f"[campaign={batch.campaign_name}; profile={batch.simulation_profile}; domain={batch.domain_profile}] "
             f"{batch.available_case_count} successful, {batch.selected_case_count} selected, "
-            f"{batch.failed_case_count} failed, {batch.incomplete_case_count} incomplete, "
-            f"{batch.invalid_case_count} invalid"
+            f"{batch.failed_case_count} failed, {batch.incomplete_case_count} incomplete"
         )
         for batch in batches
     ]
@@ -122,7 +120,6 @@ def _summary(catalog: selection.GeneratedOutputEDACatalog, *, storage_root: Path
         "Scientific payloads materialized during preparation: 0\n"
         f"Failed cases: {failed}\n"
         f"Incomplete or running cases: {incomplete}\n"
-        f"Invalid or corrupt cases: {invalid}\n"
         f"Discovery issues: {source_catalog.total_issue_count}\n\n"
         f"Campaign views:\n{body}"
     )

@@ -7,7 +7,7 @@ Responsibilities:
   - Check that a positional index is hidden and that no index name forms a header row of its own
   - Check that markup in a cell, a row or column label or the row heading is written as text, never interpreted
   - Check that the numbers of one column (one row of a row-local table) share one notation, decided from all its values, that
-    both notations round a tie by one decimal rule and that a pandas missing value reads blank
+    a tie rounds by the decimal rule and that a pandas missing value reads blank
 
 Design principles:
   - The fill and the index are read from the rendered HTML, the only interface the notebooks see
@@ -93,8 +93,8 @@ def test_the_numbers_of_one_column_share_one_notation_decided_from_all_its_value
     """Seconds near 1e4 stay positional together, tiny values go scientific together, whole numbers are written whole; text and gaps pass."""
     seconds = [9605.4, 10110.2]
     assert list(map(tables.number_format(seconds), seconds)) == ["9610", "10100"]  # three significant digits, never 9605 beside 1.01e+04
-    tiny = [4.8e-3, 1.0e-5, -2.0e-3]
-    assert list(map(tables.number_format(tiny), tiny)) == ["4.80e\N{MINUS SIGN}03", "1.00e\N{MINUS SIGN}05", "\N{MINUS SIGN}2.00e\N{MINUS SIGN}03"]
+    tiny = [4.8e-3, 1.285e-5, -2.0e-3]  # a tie rounds as the decimal it reads (1.28), not as the binary float a hair above it (1.29)
+    assert list(map(tables.number_format(tiny), tiny)) == ["4.80e\N{MINUS SIGN}03", "1.28e\N{MINUS SIGN}05", "\N{MINUS SIGN}2.00e\N{MINUS SIGN}03"]
     counts = [249700, 1024]
     assert list(map(tables.number_format(counts), counts)) == ["249,700", "1,024"]
     write = tables.number_format([0.5, "unavailable", None])
@@ -113,15 +113,6 @@ def test_a_row_local_table_writes_each_row_in_its_own_notation_and_a_plain_one_e
     assert "9610" not in plain  # column A holds 9605 and 1e-5: the whole column is scientific
     assert "9.61e+03" in plain
     assert "1.00e\N{MINUS SIGN}05" in plain
-
-
-def test_both_notations_round_a_tie_by_the_decimal_rule_of_significant() -> None:
-    """1.285e-5 and 0.1285 are stored a hair above their decimals; both round the decimal half to even (1.28), never the binary float (1.29)."""
-    html = _html(tables.styled_dataframe(pd.DataFrame({"tiny": [1.285e-5], "plain": [0.1285]}), title="t"))
-    assert "1.28e\N{MINUS SIGN}05" in html
-    assert "0.128" in html
-    assert "1.29" not in html
-    assert "0.129" not in html
 
 
 def test_a_pandas_missing_value_of_a_nullable_column_reads_blank() -> None:

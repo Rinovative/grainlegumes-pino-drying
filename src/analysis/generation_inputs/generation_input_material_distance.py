@@ -4,11 +4,12 @@ Responsibilities:
   - Draw a fixed number of natural cases of every material of one transient Dataset plan through the Generation sampler
   - Reduce every case to the values of its material properties, each in the space it is drawn in
   - Return per property the distance of a material's mean from the Train mean in units of the Train spread, and per material
-    their mean, maximum and number with the target moisture beside them
+    their mean, over all properties and over the two the airflow network sees, maximum and number with the target moisture
+    beside them
 
 Design principles:
   - The drawn values carry the sampling law, conditional ranges and packing scatter included; no moment is written by hand
-  - The distances need no Source and generate no field
+  - The distances are distances of the design, never of single cases: they need no Source and generate no field
   - The Train spread holds the spread between the Train materials and inside them, each material weighing one
   - The isotherm enters as the logarithm of its equilibrium moisture, because its fitted coefficients have no meaning on their own
 
@@ -32,7 +33,11 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-_SAMPLED_PROPERTIES: Final = ("kappa_mean", "rho_bu_dry_ref", "k_gr", "cp_gr_dry", "initial_moisture.mean_db", "r_surf_0", "r_int_surf", "f_surf")
+_SAMPLED_PROPERTIES: Final = (
+    *("kappa_mean", "rho_bu_dry_ref", "k_gr", "cp_gr_dry", "initial_moisture.mean_db"),
+    *("r_surf_0", "r_int_surf", "f_surf", "E_a"),
+)
+_AIRFLOW_PROPERTIES: Final = ("Permeability · Scale", "Porosity · Mean of the bed")  # all that the airflow network sees of a material
 # The isotherm is compared at these relative humidities and at a temperature inside the inlet range of the heated operation.
 _ISOTHERM_HUMIDITIES: Final = (0.3, 0.6, 0.85)
 _ISOTHERM_TEMPERATURE_K: Final = 308.15
@@ -107,7 +112,8 @@ def material_distances(samples: Mapping[str, pd.DataFrame], *, train: Sequence[s
     -------
     MaterialDistances
         Absolute distances of the material means, ``"unavailable"`` for a property that does not vary over the Train cases,
-        and per material the mean, the maximum and the number of the distances that are available.
+        and per material the mean, the maximum and the number of the distances that are available, with a second mean over
+        the permeability and the porosity alone, which are all the airflow network sees of a material.
 
     Raises
     ------
@@ -123,6 +129,7 @@ def material_distances(samples: Mapping[str, pd.DataFrame], *, train: Sequence[s
     varying = pooled.columns[spread > _SPREAD_FLOOR * mean.abs().clip(lower=1.0)]
     distances = pd.DataFrame({material: ((drawn.mean() - mean).abs() / spread)[varying] for material, drawn in samples.items()})
     summary = pd.DataFrame({"Mean": distances.mean(), "Maximum": distances.max(), "Contributing properties": distances.count()})
+    summary.insert(1, "Mean, permeability and porosity", distances.reindex(_AIRFLOW_PROPERTIES).mean())
     return MaterialDistances(distances.astype(object).reindex(pooled.columns, fill_value=_UNAVAILABLE), summary)
 
 
@@ -135,7 +142,7 @@ def plan_material_distances(plan_path: Path) -> MaterialDistances:
     authored = datasets.dataset_plan.authored_campaign(plan)
     designs = {material: {"test": _CASES_PER_MATERIAL} for material in plan["materials"]}
     authored["sampling"] = {"seed_base": authored["sampling"]["seed_base"], "designs": designs}
-    campaign = generation.cases.config.load_campaign_config(plan_path, require_executable=False, authored_value=authored)
+    campaign = generation.cases.config.load_campaign_config(plan_path, authored_value=authored)
     batches = {batch.material_family: batch for batch in campaign.batches}
     result = material_distances(
         {material: drawn_properties(batches[material]) for material in plan["materials"]},

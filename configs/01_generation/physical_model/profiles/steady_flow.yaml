@@ -3,10 +3,9 @@
 schema_kind: generation_profile
 simulation_profile: steady_flow
 template: simulation/steady_flow/steady_flow_template.mph
-# Artifact roles, source filenames, temporal meaning, and column mapping emitted by this profile.
+# Artifact roles, source filenames, and column mapping emitted by this profile.
 exports:
 - role: steady_flow_fields
-  temporal_kind: stationary
   source: stationary_fields.csv
   delimiter: ','
   columns:

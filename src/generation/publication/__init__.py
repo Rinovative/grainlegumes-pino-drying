@@ -2,10 +2,10 @@
 Canonical Generation storage and campaign-evidence publication.
 
 Provides:
-- attempt: unsuccessful-attempt retention and evidence admission
+- attempt: unsuccessful-attempt retention and receipt loading
 - campaign_evidence: terminal campaign and transfer evidence admission
 - catalog: bounded case-outcome and exact raw-source inspection
-- storage: canonical HDF5 conversion and admission
+- storage: canonical HDF5 conversion and per-case QA records
 """
 
 from __future__ import annotations

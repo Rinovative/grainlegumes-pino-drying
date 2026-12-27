@@ -95,7 +95,7 @@ def fit_transient_scaling(
     state_names = tuple(field.name for field in contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
     f_surf_index = tuple(field.name for field in contract.TRANSIENT_STEP_CONTRACT.scalar_conditioning).index("f_surf")
     omega_column = contract.INLET_SCHEDULE_PRIMITIVES.index("omega_in_bc")
-    groups = normalization.expected_groups(_TASK, preprocessing.get("tensorizer"))
+    groups = normalization.expected_groups(_TASK, preprocessing)
     moments = {name: normalization.CaseWeightedMoments(len(channels)) for name, channels in groups.items()}
     seen: set[str] = set()
     spatial_shape: tuple[int, int] | None = None

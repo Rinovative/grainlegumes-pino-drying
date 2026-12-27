@@ -90,6 +90,7 @@ _FIELD_DISPLAY: Final = {
     "r_surf_0": FieldDisplayMetadata("r_surf,0", r"$r_{\mathrm{surf},0}$", "Surface drying rate"),
     "r_int_surf": FieldDisplayMetadata("r_int/r_surf", r"$r_{\mathrm{int}}/r_{\mathrm{surf}}$", "Interior-to-surface rate ratio"),
     "f_surf": FieldDisplayMetadata("f_s", r"$f_{\mathrm{s}}$", "Surface water fraction"),
+    "E_a": FieldDisplayMetadata("E_a", r"$E_{\mathrm{a}}$", "Activation energy of drying"),
     "A_osw": FieldDisplayMetadata("A", r"$A$", "Oswin coefficient A"),
     "B_osw": FieldDisplayMetadata("B", r"$B$", "Oswin coefficient B"),
     "C_osw": FieldDisplayMetadata("C", r"$C$", "Oswin exponent C"),

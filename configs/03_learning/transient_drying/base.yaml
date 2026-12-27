@@ -18,6 +18,7 @@ training:
       milestone_fractions: [0.0, 0.2, 0.4, 0.6, 0.8]  # Fractions of the stage budget at which curriculum lengths advance.
   a1:  # Teacher-forced continuation with A0's sampling, from the same A0 checkpoint for exactly B's committed supervised transitions (B's receipt), on B's GPU type.
     lr_scale: 1.0  # A1 restarts its own schedule at lr_scale times A0's start rate; keep equal to B's unless a sweep selected otherwise.
+    units_per_update: null  # A1's own k; null shares training.units_per_update. With one-step transitions, supervised_transitions / optimizer_steps of the finished B's receipt estimates the k for as many updates as B (B's k times the calls per window does so only at B's full horizon); whether they are equal is read from the recorded optimizer steps of both runs.
 
 data:
   train_dataset: null  # Exact built Dataset ID; null needs --train-dataset.
@@ -49,10 +50,13 @@ evaluation:
     id: normalized_drying_group_macro_rmse  # Metric that compares trials and checkpoints and is the study objective.
 
 model:
+  output: increment  # What the network predicts per model step: increment (the change of the state, scaled without the mean and added to the current state) or state (the next state itself, in the scaling of the state inputs); loss, bound, rollout and metrics see the next state either way.
   nonnegative_water: false  # true sets negative w_surf and w_int to zero wherever a next state is formed: loss, self-fed training, validation, rollout and inference.
   params:
     positional_embedding: null  # No positional embedding: x and y are explicit input channels, and an embedding grid would give one physical point different coordinates at different strides.
     domain_padding: 0.1  # Symmetric zero padding of 10 % per side of the lifted field; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
+    norm: null  # Normalization inside every Fourier block; null trains without one, group_norm normalizes each case over all channels and points together (one group).
+    channel_mlp_expansion: 0.5  # Width of the channel MLP in every Fourier block, relative to hidden_channels.
 
 model_inputs:  # Which fields the network sees; the Dataset, the physics loss and the artifacts are the same for every choice.
   pressure: true  # Whether the static pressure p is an input channel.

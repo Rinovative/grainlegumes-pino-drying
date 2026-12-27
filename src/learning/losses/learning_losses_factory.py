@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Resolve the semantic data-loss identifiers shared by both tasks
-  - Own the transient physics term names and admitted time schemes
+  - Own the physics term names of both tasks and the admitted transient time schemes
   - Build the task's group-weighted state loss with its error terms and, for H1, its physical grid
   - Build one named composition interface for supervised and physics training
   - Own the rule whether a stage's physics weights ramp over their warm-up and how many passes its budget share is, for
@@ -10,7 +10,7 @@ Responsibilities:
 
 Design principles:
   - Resolved semantic identifiers select implementations without exposing class names
-  - Construction is explicit, task-aware, and placed on the caller-selected device
+  - Construction is explicit and task-aware; the loss follows the device of its arguments
   - One state-loss definition and one config shape serve both tasks
   - B and A1 continue A0's training, so their physics weights apply their targets without a warm-up
 
@@ -30,15 +30,14 @@ from src import domain
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import torch
-
     from . import learning_losses_pino as pino
     from . import learning_losses_state as state
     from . import learning_losses_transient as transient
     from . import learning_losses_warmup as warmup
 
 DATA_LOSS_KINDS: tuple[str, ...] = ("h1", "mse")
-# The transient physics terms in name order (config weights ``<term>_weight``) and the admitted time discretizations.
+# The physics terms of each task in name order (config weights ``<term>_weight``) and the admitted transient time discretizations.
+STEADY_PHYSICS_TERMS: tuple[str, ...] = ("momentum", "continuity", "boundary")
 TRANSIENT_PHYSICS_TERMS: tuple[str, ...] = ("heat", "vapour", "surface_water", "internal_water", "total_water", "boundary")
 TRANSIENT_TIME_SCHEMES: tuple[str, ...] = ("trapezoid", "backward_euler")
 
@@ -119,7 +118,6 @@ def _resolved_weight(config: dict[str, Any], name: str) -> warmup.LinearWarmup:
 def build_training_loss(
     config: dict[str, Any],
     *,
-    device: torch.device,
     grid_spacing: Sequence[float] | None = None,
     fixed_values: Mapping[str, Any] | None = None,
 ) -> pino.SemanticComposedLoss | transient.TransientStateLoss:
@@ -129,43 +127,37 @@ def build_training_loss(
     Both tasks train the same group-weighted state loss. Supervised and
     physics-informed steady configurations return the same type and named
     component interface; the task contract owns the equation, continuity, and
-    boundary formulations. The caller supplies the already resolved concrete
-    runtime device and binds the Train scaling with ``set_scaling``. This factory
-    never performs availability fallback.
+    boundary formulations. The caller binds the Train scaling with
+    ``set_scaling``. The loss computes on the device of its arguments; its only
+    own state, the warmup position, stays on the host, where it is read.
 
     Parameters
     ----------
     config : dict[str, Any]
         Fully resolved task, loss, and physics configuration.
-    device : torch.device
-        Concrete CPU or CUDA device selected by the service boundary.
     grid_spacing : Sequence[float] | None, optional
-        Physical grid spacing in metres, rows then columns; required when the
-        data loss is ``h1`` and for transient physics.
+        Physical grid spacing in metres, rows then columns, checked by the caller;
+        required when the data loss is ``h1`` and for physics.
     fixed_values : Mapping[str, Any] | None, optional
         Resolved ``scientific_fixed_values`` of the training Dataset's Sources; required for transient physics.
 
     Returns
     -------
     learning_losses_pino.SemanticComposedLoss | learning_losses_transient.TransientStateLoss
-        Device-bound composition with a stable named-component interface.
+        Composition with a stable named-component interface.
 
     Raises
     ------
     TypeError
-        If the device or required resolved mappings have invalid types.
+        If required resolved mappings have invalid types.
     ValueError
         If task physics, derivatives, weights, or crop settings contradict
-        their registered semantic contracts.
+        their registered semantic contracts, or a needed grid spacing or
+        fixed value is missing.
 
     """
-    import torch  # noqa: PLC0415
-
     from . import learning_losses_pino as pino  # noqa: PLC0415
 
-    if not isinstance(device, torch.device) or device.type not in {"cpu", "cuda"}:
-        msg = f"Loss construction requires one concrete CPU or CUDA torch.device, got {device!r}."
-        raise TypeError(msg)
     task = domain.tasks.registry.get_task(str(config["task"]))
     loss_config = config.get("loss")
     if not isinstance(loss_config, dict):
@@ -184,11 +176,11 @@ def build_training_loss(
         from . import learning_losses_transient as transient  # noqa: PLC0415
 
         if physics_config.get("enabled") is False:
-            return transient.TransientStateLoss(data_loss=data_loss, data_weight=float(data_config["weight"])).to(device)
+            return transient.TransientStateLoss(data_loss=data_loss, data_weight=float(data_config["weight"]))
         if fixed_values is None or grid_spacing is None:
             msg = "Transient physics needs the training Dataset's fixed physical values and the grid spacing."
             raise ValueError(msg)
-        physics_loss = transient.TransientPhysicsLoss(
+        return transient.TransientPhysicsLoss(
             data_loss=data_loss,
             data_weight=float(data_config["weight"]),
             fixed=drying.drying_fixed_values(fixed_values),
@@ -200,15 +192,17 @@ def build_training_loss(
             start_h=float(physics_config["start_h"]),
             weights={term: _resolved_weight(config, f"{term}_weight") for term in TRANSIENT_PHYSICS_TERMS},
         )
-        return physics_loss.to(device)
 
+    if physics_config["enabled"] and grid_spacing is None:
+        msg = "Steady physics needs the grid spacing."
+        raise ValueError(msg)
     task_physics = domain.tasks.registry.resolve_physics(task.physics.kind)
     derivatives_config = physics_config.get("derivatives")
     if not isinstance(derivatives_config, dict):
         msg = "loss.physics.derivatives must be a mapping."
         raise TypeError(msg)
     derivatives = domain.physics.derivatives.build_derivative_operator(str(derivatives_config["kind"]))
-    steady_loss = pino.SemanticComposedLoss(
+    return pino.SemanticComposedLoss(
         data_loss=data_loss,
         data_weight=float(data_config["weight"]),
         physics_enabled=bool(physics_config["enabled"]),
@@ -217,9 +211,7 @@ def build_training_loss(
         output_fields=task.output_names,
         boundary=task_physics.boundary,
         derivatives=derivatives,
-        momentum_weight=_resolved_weight(config, "momentum_weight"),
-        continuity_weight=_resolved_weight(config, "continuity_weight"),
-        boundary_weight=_resolved_weight(config, "boundary_weight"),
+        grid_spacing=None if grid_spacing is None else (float(grid_spacing[0]), float(grid_spacing[1])),
         interior_crop=int(physics_config["interior_crop"]),
+        **{f"{term}_weight": _resolved_weight(config, f"{term}_weight") for term in STEADY_PHYSICS_TERMS},
     )
-    return steady_loss.to(device)

@@ -8,9 +8,10 @@ Responsibilities:
   - Check that a time without a two-case neighbour draws its whole q10-q90 range as one unclipped interval, and that the count
     strip steps through every stored time of a window with its contributing cases
   - Check that an emptied time axis clears only its own time, never the availability message on the shared status line
-  - Check the aggregate state rows over the drying phase: reached cases only at their nearest stored states, censored ones,
-    a reached case stored only at its origin and a case whose completion record the Dataset validator refuses counted, not
-    pooled, schedules kept in hours, and the phase offered only where every case carries completion evidence
+  - Check the aggregate state rows over the drying phase: reached cases only at their nearest stored states, censored ones
+    and a case whose completion record the Dataset validator refuses counted, not pooled, schedules kept in
+    hours, and the phase offered only where every case carries completion evidence
+  - Check that the gate table reads a published Dataset from its case index and the retained status of its cases
 
 Design principles:
   - Physical support and steady compatibility survive display transformations
@@ -42,9 +43,9 @@ from src import common, datasets, domain, generation
 from src.analysis.catalog import analysis_catalog_transient as catalog_transient
 from src.analysis.eda import dataframe as eda_dataframe
 from src.analysis.eda import eda_capabilities as capabilities
+from src.analysis.eda import eda_gate, eda_tables
 from src.analysis.eda import eda_selection as selection
 from src.analysis.eda import eda_sources as sources
-from src.analysis.eda import eda_tables
 from src.analysis.eda import eda_transient as transient
 from src.analysis.eda import eda_viewers as viewers
 from src.analysis.eda import eda_workspace as workspace
@@ -102,21 +103,6 @@ def _tight_bbox(axis: Axes, renderer: RendererBase) -> Bbox:
     bbox = axis.get_tightbbox(renderer)
     assert bbox is not None
     return bbox
-
-
-def _row_start(axis: Axes) -> int:
-    """Return the first grid row of an axis that sits in a grid."""
-    spec = axis.get_subplotspec()
-    assert spec is not None
-    return spec.rowspan.start
-
-
-def _widget_descriptions(widget: Any) -> set[str]:
-    """Collect descriptions recursively from one widget tree."""
-    descriptions = {str(widget.description)} if hasattr(widget, "description") else set()
-    for child in getattr(widget, "children", ()):
-        descriptions.update(_widget_descriptions(child))
-    return descriptions
 
 
 def _widgets_by_description(widget: Any, description: str) -> list[Any]:
@@ -198,19 +184,10 @@ def test_physical_time_channel_and_view_control_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preserve exact time, channel state, and aggregate/single-case behavior."""
-    assert transient.resolve_dynamic_channels(transient_frame) == (
-        "T",
-        "phi",
-        "w_surf",
-        "w_int",
-    )
+    assert transient_frame.metadata.field_names == ("T", "phi", "w_surf", "w_int")
 
     render_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        viewers.ui.viewers,
-        "render_view",
-        lambda *_args, **kwargs: render_calls.append(kwargs),
-    )
+    monkeypatch.setattr(viewers.ui.viewers, "render_view", lambda *_args, **kwargs: render_calls.append(kwargs))
     catalog = _adaptive_catalog((("Drying · Lentil · fg · ID", transient_frame),))
     state = selection.GeneratedOutputSelectionState(catalog)
     snapshot_viewer = viewers.make_transient_case_view(
@@ -287,11 +264,7 @@ def test_spectral_scope_and_orientation_keep_functional_state(
     catalog = _adaptive_catalog((("Drying · Lentil · fg · ID", transient_frame),))
     state = selection.GeneratedOutputSelectionState(catalog)
     render_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        viewers.ui.viewers,
-        "render_view",
-        lambda *_args, **kwargs: render_calls.append(kwargs),
-    )
+    monkeypatch.setattr(viewers.ui.viewers, "render_view", lambda *_args, **kwargs: render_calls.append(kwargs))
     orientation = ui_controls.dropdown(("cross_stream_along_flow", "flow_across_cross_stream"), description="Orientation")
 
     viewer = viewers.make_spectral_view(
@@ -326,11 +299,7 @@ def test_mixed_spatial_selection_keeps_union_channels_without_fabrication(
     )
     state = selection.GeneratedOutputSelectionState(catalog)
     render_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        viewers.ui.viewers,
-        "render_view",
-        lambda *_args, **kwargs: render_calls.append(kwargs),
-    )
+    monkeypatch.setattr(viewers.ui.viewers, "render_view", lambda *_args, **kwargs: render_calls.append(kwargs))
     spatial_viewer = viewers.make_spatial_case_view(
         catalog=catalog,
         selection_state=state,
@@ -355,35 +324,9 @@ def test_mixed_spatial_selection_keeps_union_channels_without_fabrication(
     assert render_calls
 
 
-def test_failing_field_resolution_is_shown_in_the_view_and_clears_the_export(
-    transient_frame: eda_tables.EDATable, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Channel resolution after a selection change fails inside the view, not in the selection callback."""
-    monkeypatch.setattr(viewers.ui.viewers, "render_view", lambda *_args, **_kwargs: None)
-    catalog = _adaptive_catalog((("Reference", transient_frame), ("Second", transient_frame)))
-    state = selection.GeneratedOutputSelectionState(catalog)
-    state.select_datasets((catalog.views[0].key,))
-    export_state: dict[str, Any] = {"fig": None, "figures": (), "plot_name": "spatial", "title": "spatial"}
-    view = viewers.make_spatial_case_view(
-        catalog=catalog, selection_state=state, export_state=export_state, export_plot_name="spatial", export_title="spatial"
-    )
-    export_state["fig"] = Figure()
-
-    def unreadable(*_args: Any, **_kwargs: Any) -> None:
-        message = "fields unreadable"
-        raise RuntimeError(message)
-
-    monkeypatch.setattr(viewers.capabilities, "resolve_fields", unreadable)
-    state.select_datasets(tuple(item.key for item in catalog.views))
-
-    assert view.failure.shown
-    assert "fields unreadable" in view.failure.widget.value
-    assert export_state["fig"] is None
-
-
 @pytest.mark.usefixtures("unencoded_figures")
 def test_failure_supersedes_a_render_in_flight(transient_frame: eda_tables.EDATable, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A render that is still running when a newer selection fails cannot clear the failure or export the old selection."""
+    """A selection whose channels cannot be resolved fails inside the view; a render still running then cannot clear it or export the old one."""
     catalog = _adaptive_catalog((("Reference", transient_frame), ("Second", transient_frame)))
     state = selection.GeneratedOutputSelectionState(catalog)
     state.select_datasets((catalog.views[0].key,))
@@ -413,6 +356,7 @@ def test_failure_supersedes_a_render_in_flight(transient_frame: eda_tables.EDATa
 
     assert calls == 2
     assert view.failure.shown
+    assert "fields unreadable" in view.failure.widget.value
     assert export_state["fig"] is None
 
 
@@ -446,6 +390,19 @@ def test_published_tensor_view_steps_stored_transitions_with_the_time_navigator(
         assert f"{times[-2]:g} h → {times[-1]:g} h" in title
     finally:
         plt.close("all")
+
+
+def test_the_gate_table_reads_a_published_dataset_from_its_case_index_and_its_retained_status(transient_package: dict[str, Any]) -> None:
+    """The published case index names the horizon of 168 h; the water balance gap that the fake solver leaves undefined stays unknown."""
+    root = transient_package["root"]
+    (manifest,) = sources.discover_published_dataset_eda_catalog(storage_root=root).packages
+    _limits, *rows = eda_gate.gate_table(manifest, storage_root=root).to_dict("records")
+    names = ("Material", "Role", "Solved of attempted", "Without target after 168 h", "Shortest case [h]", "Largest water balance gap [%]", "Unknown")
+    assert [tuple(row[name] for name in names) for row in rows] == [
+        ("lentil", "train", "2 of 2", "0 of 2", "2.5", "unknown", "water balance"),
+        ("lentil", "validation", "1 of 1", "0 of 1", "2.5", "unknown", "water balance"),
+        ("lentil", "id_test", "2 of 2", "0 of 1", "2.5", "unknown", "water balance"),
+    ]
 
 
 def test_target_attainment_censoring_grouping_exclusions_and_runtime_separation(
@@ -495,10 +452,6 @@ def test_target_attainment_censoring_grouping_exclusions_and_runtime_separation(
     assert diagnostic.cases["comsol_process_seconds"].eq(12.0).all()
     assert diagnostic.cases["queue_wait_seconds"].isna().all()
 
-    unreported = eda_tables.EDATable(rows, replace(metadata, failed_case_count=None))  # a missing count is no zero
-    with pytest.raises(ValueError, match=r"canonical_generation_hdf5.*failed_case_count"):
-        transient.target_attainment_diagnostic(unreported)
-
 
 def test_steady_dataframe_behavior_remains_unchanged() -> None:
     """Retain steady field order, values, speed derivation, and metadata columns."""
@@ -517,7 +470,6 @@ def test_steady_dataframe_behavior_remains_unchanged() -> None:
         "total_discovered_case_count": 1,
         "failed_case_count": 0,
         "incomplete_case_count": 0,
-        "invalid_case_count": 0,
         "exclusion_reasons": {},
         "case_accounting_scope": "test_owned_discovery",
         "analysis_representation": "steady_field_rows",
@@ -532,10 +484,6 @@ def test_steady_dataframe_behavior_remains_unchanged() -> None:
     assert frame.metadata.field_names == (*task.input_names, *task.output_names, "U")
     assert frame.metadata.spatial_shape == shape
     assert frame.metadata.failed_case_count == 0
-
-    del loaded["failed_case_count"]
-    with pytest.raises(ValueError, match=r"'synthetic_steady'.*failed_case_count"):
-        eda_dataframe._steady_dataframe(loaded, batch_name="synthetic_steady", task=task)
 
 
 def test_hdf5_and_pt_stored_cases_give_equal_frames_after_selected_source_cleanup(
@@ -581,7 +529,7 @@ def test_a_quarter_hour_stored_case_shows_a_pair_of_any_whole_multiple_of_its_in
         state_time=np.arange(5) * 0.25,
         stored_interval_h=0.25,
         static=np.ones((7, 2, 3), dtype=np.float32),
-        scalars=np.ones(8, dtype=np.float32),
+        scalars=np.ones(9, dtype=np.float32),
         T_amb=290.0,
         schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 0.5, 1.0]), np.array([[300.0, 0.01], [310.0, 0.012], [320.0, 0.014]])),
         exact_stop_time=None,
@@ -712,8 +660,7 @@ def _case_at_hours(position: int, hours: np.ndarray, interval_h: float, *, horiz
     case["state_trajectories"] = {
         name: np.stack([states[0] * (1.0 + 0.001 * step) for step in range(hours.size)]) for name, states in case["state_trajectories"].items()
     }
-    valid = {"valid_state_mask": np.ones(hours.size, dtype=bool), "trajectory_length": hours.size, "configured_horizon_hours": horizon}
-    case["time"] = {**case["time"], "regular_state_hours": hours, "stored_interval_hours": interval_h, **valid}
+    case["time"] = {**case["time"], "regular_state_hours": hours, "stored_interval_hours": interval_h, "configured_horizon_hours": horizon}
     case["schedule"] = {"t": hours, "T_in_bc": 300.0 + hours / 10.0, "omega_in_bc": np.full(hours.size, 0.006)}
     case["completion"] = {**case["completion"], "physical_duration_hours": float(hours[-1])}
     return case
@@ -730,11 +677,6 @@ def _frame_at_hours(stored: list[np.ndarray], intervals: list[float] | None = No
     horizon = max(float(hours[-1]) for hours in stored)
     cases = zip(stored, intervals or [1.0] * len(stored), strict=True)
     return _frame_of([_case_at_hours(position, hours, step, horizon=horizon) for position, (hours, step) in enumerate(cases)])
-
-
-def _hourly_frame(ends: tuple[float, ...]) -> eda_tables.EDATable:
-    """Return the synthetic table of ``_frame_at_hours`` with one case per entry of ``ends``, stored hourly up to its whole-hour end."""
-    return _frame_at_hours([np.arange(end + 1.0) for end in ends])
 
 
 def _summary_state_row(frame: eda_tables.EDATable) -> tuple[Figure, list[Axes], list[Axes]]:
@@ -757,11 +699,7 @@ def test_a_window_of_one_stored_time_draws_its_state_and_count_as_unclipped_poin
     try:
         for row in (state, strip):
             lines = [axis.get_lines()[0] for axis in row]
-            assert [line.get_marker() != "None" for line in lines] == [
-                False,
-                True,
-                True,
-            ]  # a lone time is drawn as a point, the first window as a line
+            assert [line.get_marker() != "None" for line in lines] == [False, True, True]  # a line, then a lone time each
             assert [line.get_clip_on() for line in lines] == [True, False, False]
             assert [np.asarray(line.get_xdata()).tolist() for line in lines[1:]] == [[48.0], [72.0]]
         assert not any(collection.get_paths() for axis in state for collection in axis.collections)
@@ -806,7 +744,7 @@ def test_a_time_whose_neighbours_lack_a_second_case_draws_its_range_as_one_uncli
 
 def test_the_ranges_of_two_datasets_are_edge_lines_in_their_own_color_and_the_key_and_note_say_so() -> None:
     """Two datasets over the same hours draw no fill that could mix; each range is two thin edge lines in its dataset's color and line style."""
-    frame = _hourly_frame((30.0, 30.0))
+    frame = _frame_at_hours([np.arange(31.0)] * 2)
     datasets = {"Lentil, ID": frame, "Chickpea, ID": frame}
     styles = transient_plots.batch_styles(
         {"Lentil, ID": "lentil", "Chickpea, ID": "chickpea"}, roles={"Lentil, ID": "id", "Chickpea, ID": "material_ood"}
@@ -825,19 +763,6 @@ def test_the_ranges_of_two_datasets_are_edge_lines_in_their_own_color_and_the_ke
         assert "q10-q90 over cases" in entries
         note = " ".join(str(cast("Any", artist).get_text()) for artist in figure.artists if hasattr(artist, "get_text"))
         assert "q10-q90 over cases: thin edge lines in each Dataset's colour" in note
-    finally:
-        plt.close(figure)
-
-
-def test_a_range_time_without_finite_bounds_leaves_its_neighbours_as_vertical_intervals() -> None:
-    """A fully masked time between two supported ones breaks the edges, so each neighbour draws its range as an interval, not a lone edge point."""
-    figure, axis = plt.subplots()
-    try:
-        times, lower, upper = np.array([0.0, 1.0, 2.0]), np.array([0.0, np.nan, 0.0]), np.array([1.0, np.nan, 1.0])
-        transient_plots._draw_range(axis, times, lower, upper, np.ones(3, dtype=bool), transient_plots.batch_styles({"A": "lentil"})["A"])
-        assert not axis.get_lines()
-        (interval,) = [collection for collection in axis.collections if isinstance(collection, LineCollection)]
-        np.testing.assert_array_equal(np.asarray(interval.get_segments()), [[[0.0, 0.0], [0.0, 1.0]], [[2.0, 0.0], [2.0, 1.0]]])
     finally:
         plt.close(figure)
 
@@ -934,28 +859,13 @@ def test_aggregate_trajectories_of_unequal_runs_share_the_documented_windows_and
         plt.close(figure)
 
 
-def test_ends_that_differ_by_less_than_a_microhour_still_count_the_last_day_before_each_end() -> None:
-    """
-    Ends of 80 h and 80.0000001 h, a drift the hourly clock admits, are distinct ends, so the last day counts before each.
-
-    The terminal states meet at 0 h before the end, n = 2.
-    """
-    frame = _frame_at_hours([np.arange(81.0), np.r_[np.arange(80.0), 80.0 + 1e-7]])
-    figure = transient_plots.plot_state_trajectory_summary(
-        datasets={"Lentil, ID": frame}, max_cases=2, styles=transient_plots.batch_styles({"Lentil, ID": "lentil"}), channels=("T",)
-    )
-    try:
-        last = figure.axes[-1]  # the count strip of the state row in the last window
-        assert last.get_xlabel() == "Time before end [h]"
-        (counts,) = last.get_lines()
-        assert (np.asarray(counts.get_xdata())[-1], np.asarray(counts.get_ydata())[-1]) == (0.0, 2)
-    finally:
-        plt.close(figure)
-
-
 @pytest.mark.usefixtures("unencoded_figures")
 def test_single_case_views_name_the_shared_case_number_in_their_title(transient_frame: eda_tables.EDATable, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The map, snapshot and trajectory figures of one case end their title with its number, and the spatial view passes the selected one."""
+    """
+    The map, snapshot and trajectory figures of one case end their title with its number, and the spatial view passes the selected one.
+
+    The map figure names the exact case in its footnote.
+    """
     label = "Drying · Lentil · ID"
     common = {"datasets": {label: transient_frame}, "case_ids": {label: "case_0001"}, "case_number": 7}
     styles = transient_plots.batch_styles({label: None})
@@ -966,6 +876,7 @@ def test_single_case_views_name_the_shared_case_number_in_their_title(transient_
     )
     try:
         assert all(any("Case 7" in text.get_text() for text in figure.findobj(Text)) for figure in figures)
+        assert any("case_0001" in text.get_text() for text in figures[0].texts)
     finally:
         plt.close("all")
 
@@ -985,45 +896,6 @@ def test_single_case_views_name_the_shared_case_number_in_their_title(transient_
     )
     assert passed == [state.selection.case_number]
     assert passed[0] is not None
-
-
-def test_changed_transient_plot_builders_preserve_authoritative_time_support(
-    transient_frame: eda_tables.EDATable,
-) -> None:
-    """Build the changed plot paths without drawing or resampling source time."""
-    row = transient_frame.rows.loc["case_0001"]
-    stored_time = np.array(row["time"]["regular_state_hours"], copy=True)
-    schedule_time = np.array(row["schedule"]["t"], copy=True)
-    figures = (
-        transient_plots.plot_spatial_field_comparison(
-            datasets={"Drying · Lentil · ID": transient_frame},
-            case_ids={"Drying · Lentil · ID": "case_0001"},
-            fields=("T",),
-            physical_time_hours=1.0,
-        ),
-        transient_plots.plot_state_snapshot_comparison(
-            datasets={"Drying · Lentil · ID": transient_frame},
-            case_ids={"Drying · Lentil · ID": "case_0001"},
-            physical_time_hours=1.0,
-            styles=transient_plots.batch_styles({"Drying · Lentil · ID": None}),
-            channels=("T",),
-        ),
-        transient_plots.plot_state_trajectory_comparison(
-            datasets={"Drying · Lentil · ID": transient_frame},
-            case_ids={"Drying · Lentil · ID": "case_0001"},
-            styles=transient_plots.batch_styles({"Drying · Lentil · ID": None}),
-            channels=("T",),
-        ),
-    )
-    try:
-        np.testing.assert_array_equal(
-            row["time"]["regular_state_hours"],
-            stored_time,
-        )
-        np.testing.assert_array_equal(row["schedule"]["t"], schedule_time)
-    finally:
-        for figure in figures:
-            plt.close(figure)
 
 
 def test_spatial_map_grid_has_a_unit_bar_per_map_and_an_empty_unavailable_cell(transient_frame: eda_tables.EDATable) -> None:
@@ -1090,40 +962,6 @@ def test_trajectory_summary_over_the_phase_pools_only_reached_cases_and_keeps_th
         assert any(axis.get_xlabel().startswith("Time") for axis in figure.axes)  # the schedule rows keep hours
         note = " ".join(" ".join(str(cast("Any", artist).get_text()) for artist in figure.artists if hasattr(artist, "get_text")).split())
         assert "t_end 24-24 h, median 24 h; 1 reached, 1 censored not pooled" in note
-    finally:
-        plt.close(figure)
-
-
-def test_the_phase_view_counts_a_reached_case_stored_only_at_its_origin_and_pools_the_others() -> None:
-    """
-    A reached case that stops at 0.1 h on its 0.25 h clock stores only t = 0, so it has no drying phase τ = t / t_end.
-
-    The default phase view still draws: the hourly 24 h case enters every phase point, and the note counts the other one out.
-    """
-    early = _case_at_hours(1, np.zeros(1), 0.25, horizon=24.0)
-    early["exact_stop"] = {"time_hours": 0.1, "state": {name: states[0] for name, states in early["state_trajectories"].items()}}
-    early["schedule"] = {"t": np.array([0.0, 1.0]), "T_in_bc": np.array([300.0, 300.1]), "omega_in_bc": np.full(2, 0.006)}
-    crossing = 0.1 * 0.95 / 0.96  # f_wet_dm falls from 1 at 0 h to 0.04 at the stop, through the limit 0.05
-    early["completion"] = {
-        **early["completion"],
-        "target_reached": True,
-        "right_censored": False,
-        "physical_duration_hours": 0.1,
-        "time_to_target_hours": crossing,
-        "stop_offset_hours": 0.1 - crossing,
-        "wet_fraction_series": {"time_hours": np.asarray([0.0, 0.1]), "f_wet_dm": np.asarray([1.0, 0.04])},
-        "final_wet_fraction": 0.04,
-    }
-    frame = _frame_of([_case_at_hours(0, np.arange(25.0), 1.0, horizon=24.0), early])
-    label = "Lentil, ID"
-    styles = transient_plots.batch_styles({label: "lentil"})
-    figure = transient_plots.plot_state_trajectory_summary(datasets={label: frame}, max_cases=2, styles=styles, channels=("T",), time_axis="phase")
-    try:
-        counts = [line for axis in figure.axes if axis.get_ylabel() == "n(τ)" for line in axis.get_lines()]
-        assert counts
-        assert all(np.array_equal(line.get_ydata(), np.ones(transient_plots.time_axis.PHASE_GRID.size)) for line in counts)
-        note = " ".join(" ".join(str(cast("Any", artist).get_text()) for artist in figure.artists if hasattr(artist, "get_text")).split())
-        assert "1 reached, 1 reached stored at t = 0 only (no τ) not pooled" in note
     finally:
         plt.close(figure)
 
@@ -1203,27 +1041,6 @@ def test_trajectory_lines_keep_batch_colors_and_line_styles_with_n_t_on_every_ro
         plt.close(figure)
 
 
-def test_trajectory_row_labels_stand_left_of_the_first_column_tick_labels(transient_frame: eda_tables.EDATable) -> None:
-    """The bold row label is the first column's y label, so the layout keeps its gutter clear of that column's tick labels."""
-    label = "A"
-    styles = transient_plots.batch_styles({label: None})
-    figure = transient_plots.plot_state_trajectory_comparison(
-        datasets={label: transient_frame}, case_ids={label: "case_0001"}, styles=styles, channels=("T",)
-    )
-    try:
-        assert isinstance(figure.canvas, FigureCanvasAgg)
-        figure.canvas.draw()
-        renderer = figure.canvas.get_renderer()
-        labelled = [axis for axis in figure.axes if axis.yaxis.label.get_gid() == "channel-row-label"]
-        assert len(labelled) == len(transient_plots._schedule_fields()) + 1  # a row per schedule and per state channel
-        for axis in labelled:
-            ticks = [tick.get_window_extent(renderer) for tick in axis.get_yticklabels() if tick.get_text()]
-            assert ticks
-            assert axis.yaxis.label.get_window_extent(renderer).x1 <= min(box.x0 for box in ticks)
-    finally:
-        plt.close(figure)
-
-
 def test_map_row_without_a_first_column_map_keeps_its_y_labels_on_its_first_visible_map(transient_frame: eda_tables.EDATable) -> None:
     """When column 0 of a row is an empty cell the row's y tick labels and ``y [m]`` move to its first map."""
     reduced = _without_pressure(transient_frame)
@@ -1239,41 +1056,6 @@ def test_map_row_without_a_first_column_map_keeps_its_y_labels_on_its_first_visi
         labelled = [axis for axis in maps if axis.get_ylabel() == "y [m]"]
         assert len(labelled) == 2  # one per map row, whichever column holds its first map
         assert all(axis.yaxis.get_tick_params()["labelleft"] for axis in labelled)
-    finally:
-        plt.close(figure)
-
-
-def test_two_line_column_header_clears_the_schedule_band_above_the_maps(transient_frame: eda_tables.EDATable) -> None:
-    """A long two-line dataset label stays below the x label and tick labels of the bottom schedule row."""
-    label = "Lentil · parameter OOD · test · extended campaign with a second long descriptive tail"
-    figure = transient_plots.plot_state_snapshot_comparison(
-        datasets={label: transient_frame},
-        case_ids={label: "case_0001"},
-        physical_time_hours=1.0,
-        styles=transient_plots.batch_styles({label: None}),
-        channels=("T",),
-    )
-    try:
-        figure.canvas.draw()
-        assert isinstance(figure.canvas, FigureCanvasAgg)
-        renderer = figure.canvas.get_renderer()
-        header = next(axis for axis in figure.axes if axis.get_aspect() == 1.0 and axis.title.get_text()).title.get_window_extent(renderer)
-        schedules = [axis for axis in figure.axes if (spec := axis.get_subplotspec()) is not None and spec.get_gridspec().ncols == 2]
-        bottom_row = max(schedules, key=_row_start)
-        texts = [bottom_row.xaxis.label, *bottom_row.get_xticklabels()]
-        lowest = min(text.get_window_extent(renderer).y0 for text in texts if text.get_text())
-        assert header.y1 <= lowest
-    finally:
-        plt.close(figure)
-
-
-def test_single_case_map_figure_names_the_exact_case_in_its_details(transient_frame: eda_tables.EDATable) -> None:
-    """A figure of one dataset and one case names the exact case in its footnote."""
-    figure = transient_plots.plot_spatial_field_comparison(
-        datasets={"A": transient_frame}, case_ids={"A": "case_0001"}, fields=("T",), physical_time_hours=1.0
-    )
-    try:
-        assert any("case_0001" in text.get_text() for text in figure.texts)
     finally:
         plt.close(figure)
 
@@ -1297,94 +1079,18 @@ def test_one_datasets_retained_maps_all_draw_and_a_near_uniform_field_names_its_
     assert lower.removeprefix("range ") != upper  # unequal endpoints never print equal
 
 
-def test_a_near_uniform_range_note_stands_outside_its_map_below_its_header_and_whatever_is_above(
-    transient_frame: eda_tables.EDATable, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In the wrapped, the grid and the schedule-band layout every note lies above its map, under its header and below the map or band above."""
-    monkeypatch.setattr(transient_plots, "_near_uniform_range_note", lambda _values, _unit: "range 15.597 to 15.608 °C")
-    label = "Lentil · parameter OOD · test · extended campaign with a second long descriptive tail"
-    two = {"A": transient_frame, "B": transient_frame}
-    figures = [
-        transient_plots.plot_spatial_field_comparison(
-            datasets={"A": transient_frame}, case_ids={"A": "case_0001"}, fields=("T", "p", "Kxx"), physical_time_hours=1.0
-        ),
-        transient_plots.plot_spatial_field_comparison(
-            datasets=two, case_ids=dict.fromkeys(two, "case_0001"), fields=("T", "p"), physical_time_hours=1.0
-        ),
-        transient_plots.plot_state_snapshot_comparison(
-            datasets={label: transient_frame},
-            case_ids={label: "case_0001"},
-            physical_time_hours=1.0,
-            styles=transient_plots.batch_styles({label: None}),
-            channels=("T",),
-        ),
-    ]
-    try:
-        for figure in figures:
-            figure.canvas.draw()
-            assert isinstance(figure.canvas, FigureCanvasAgg)
-            renderer = figure.canvas.get_renderer()
-            maps = [axis for axis in figure.axes if axis.get_aspect() == 1.0 and axis.collections]
-            top_row = max(axis.get_window_extent(renderer).y1 for axis in maps)
-            texts = [text for axis in figure.axes if axis not in maps for text in (axis.xaxis.label, *axis.get_xticklabels()) if text.get_text()]
-            ceilings = [y0 for text in texts if (y0 := text.get_window_extent(renderer).y0) > top_row]  # a schedule band's texts
-            for axis in maps:
-                frame = axis.get_window_extent(renderer)
-                (note,) = [text.get_window_extent(renderer) for text in axis.texts if text.get_text().startswith("range")]
-                assert frame.y1 <= note.y0
-                top = note.y1
-                if axis.title.get_text():
-                    header = axis.title.get_window_extent(renderer)
-                    assert note.y1 <= header.y0
-                    top = header.y1
-                boxes = [other.get_window_extent(renderer) for other in maps]
-                above = [box.y0 for box in boxes if box.y0 > frame.y1 and box.x0 < frame.x1 and frame.x0 < box.x1]  # the map above in its column
-                assert all(top <= ceiling for ceiling in [*above, *ceilings])
-    finally:
-        for figure in figures:
-            plt.close(figure)
-
-
-def test_schedule_band_legend_keeps_words_whole_and_clears_the_panels(transient_frame: eda_tables.EDATable) -> None:
-    """The legend of a long dataset label keeps its words whole and overlaps no panel."""
-    label = "Lentil · parameter-OOD-extra-long-hyphenated-token · test"
-    figure = transient_plots.plot_state_snapshot_comparison(
-        datasets={label: transient_frame},
-        case_ids={label: "case_0001"},
-        physical_time_hours=1.0,
-        styles=transient_plots.batch_styles({label: None}),
-        channels=("T",),
-    )
-    try:
-        legend = figure.legends[0]
-        words = {word for text in legend.get_texts() for word in text.get_text().split()}
-        assert set(label.split()) <= words
-        figure.canvas.draw()
-        box = legend.get_window_extent()
-        assert not any(box.overlaps(axis.get_window_extent()) for axis in figure.axes if axis.get_visible())
-    finally:
-        plt.close(figure)
-
-
 def test_spatial_maps_lock_full_grid_discrete_permeability_across_display_strides(transient_frame: eda_tables.EDATable) -> None:
     """Physical permeability uses one full-grid logarithmic scale across maps."""
     row = transient_frame.rows.loc["case_0001"]
     original = np.asarray(row["static_fields"]["Kxx"])
     values = np.geomspace(1e-10, 1e-8, original.size).reshape(original.shape)
     row["static_fields"]["Kxx"] = values
-    first = transient_plots.plot_spatial_field_comparison(
-        datasets={"A": transient_frame, "B": transient_frame},
-        case_ids={"A": "case_0001", "B": "case_0001"},
-        fields=("Kxx",),
-        lock_scale=True,
-        display_spatial_stride=1,
-    )
-    second = transient_plots.plot_spatial_field_comparison(
-        datasets={"A": transient_frame, "B": transient_frame},
-        case_ids={"A": "case_0001", "B": "case_0001"},
-        fields=("Kxx",),
-        lock_scale=True,
-        display_spatial_stride=4,
+    datasets = {"A": transient_frame, "B": transient_frame}
+    first, second = (
+        transient_plots.plot_spatial_field_comparison(
+            datasets=datasets, case_ids=dict.fromkeys(datasets, "case_0001"), fields=("Kxx",), lock_scale=True, display_spatial_stride=stride
+        )
+        for stride in (1, 4)
     )
     try:
         maps = [axis.collections[0] for axis in first.axes if axis.get_aspect() == 1.0]

@@ -1,6 +1,6 @@
 # Role: reference data of the physical model. Edit: only with new physical evidence or a deliberate model change.
 # Shared Generation model and storage settings: grid, output times, fixed physical values, then tolerances. The formula contract,
-# input-file adapters and the fixed time and storage fields are owned by the loader (src/generation/cases/generation_cases_config.py).
+# input-file adapters, the linear schedule interpolation and the fixed grid, time and storage fields are owned by the loader (src/generation/cases/generation_cases_config.py).
 schema_kind: generation_common
 # Boundary-inclusive output grid: nx and ny are point counts; Lx, Ly, and Lz are physical dimensions in metres.
 grid:
@@ -9,7 +9,6 @@ grid:
   Lx: 1.2
   Ly: 0.75
   Lz: 0.8
-  boundaries_included: true
 grid_provenance:
   nx:
     evidence: synthetic_design
@@ -46,10 +45,6 @@ grid_provenance:
     - transient_comsol_model_report
     method: Boundary-inclusive output spacing Ly/(Ny-1).
     verification: mathematically_reproduced
-  boundaries_included:
-    evidence: project_baseline
-    source_refs:
-    - pino_airflow_project
 # Physical output horizon and sampling interval in hours: saved output times, not internal (adaptive) solver steps.
 # The inlet schedule knots use this clock too; an optional schedule_time block (start 0, own interval, stop covering
 # this horizon, with schedule_time_provenance) gives the knots their own clock. The startup ramp in fixed_bed.yaml
@@ -57,7 +52,7 @@ grid_provenance:
 time:
   start: 0.0
   stop: 168.0
-  interval: 0.25
+  interval: 1.0
 schedule_time:
   start: 0.0
   stop: 168.0
@@ -115,63 +110,27 @@ scientific_fixed_values:
       source_refs:
       - ba
       note: Bachelor thesis pages 19 and 23.
-  # Lower admissible inlet temperature for the regular operating schedule.
-  T_in_min:
-    value: 290.15
-    unit: K
+  # Time after which the autocorrelation of the daily mean temperature falls to 1/e: exp(-(lag/weather_timescale)^2).
+  weather_timescale:
+    value: 35.0
+    unit: h
     provenance:
-      evidence: synthetic_design
+      evidence: literature_fit
       source_refs:
-      - ba
-      note: Regular inlet lower bound selected to admit stochastic lower-heating intervals while retaining heater-only and psychrometric rejection.
-  # Upper admissible inlet temperature for the regular operating schedule.
-  T_in_max:
-    value: 313.15
-    unit: K
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - saskpulse_storage
-      - usapulses_storage_manual
-      method: Design bound of 40 degC below the grain-quality limits of SaskPulse (peas and lentils at most 45 degC) and USA Pulses (below 43 degC); SaskPulse gives beans 27-32 degC.
-      applicability:
-        general: grain-quality limit for whole pulses, not modelled; no quality criterion is evaluated
-  # Lower hard bound on inlet humidity ratio, in kg water/kg dry air.
-  omega_min:
-    value: 0.0025
-    unit: kg/kg
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
       - harvest_climate_meteoswiss_swissmetnet
-      note: Stress bound (dew point -5.5 degC at p_ref) below every observed harvest day (driest July-September daily mean 1991-2020 at three MeteoSwiss stations 0.0042 kg/kg, dew point 1.5 degC); not an observed harvest condition.
-  # Upper hard bound on inlet humidity ratio, in kg water/kg dry air.
-  omega_max:
-    value: 0.0145
-    unit: kg/kg
-    provenance:
-      evidence: engineering_estimate
-      source_refs:
-      - transient_comsol_model_report
-      - harvest_climate_meteoswiss_swissmetnet
-      method: Envelope just above the wettest July-September daily mean humidity ratio 1991-2020 at three MeteoSwiss stations (0.0137 kg/kg at p_ref, dew point 18.9 degC); 0.0145 kg/kg is a dew point of 19.8 degC at p_ref.
-  # Physical operating lower bound for relative humidity.
-  phi_operational_min:
-    value: 0.05
+      method: Set so that simulated weeks have the lag-one-day correlation of the measured ones. With a_1 to a_7 the daily means of
+        a week minus their mean, sum(a_i*a_(i+1))/sum(a_i^2) averages 0.30 over the 7740 windows of seven days of July to September
+        1991 to 2020; 100000 simulated weeks of the process give 0.286, 0.297 and 0.308 for 34, 35 and 36 h.
+  # Highest humidity ratio of the ambient air as a fraction of saturation; at night the excess falls out as dew.
+  weather_saturation_limit:
+    value: 0.95
     unit: '1'
     provenance:
       evidence: synthetic_design
       source_refs:
-      - transient_comsol_model_report
-  # Physical operating upper bound for relative humidity.
-  phi_operational_max:
-    value: 0.85
-    unit: '1'
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
+      - harvest_climate_meteoswiss_swissmetnet
+      method: Owner decision of 2026-12-23 (item 275). On half of the harvest days the mean vapour pressure exceeds saturation at the
+        daily minimum temperature, so dew falls at night; the limit also keeps the relative humidity below one between hourly knots.
   # Numerical relative-humidity lower clip used in equilibrium and model expressions; phi is RH (dimensionless).
   phi_clip_min:
     value: 1.0e-06
@@ -208,6 +167,15 @@ scientific_fixed_values:
       - transient_comsol_model_report
       applicability:
         general: representative near 35 degC; deterministic T function is optional later, not sampled
+  # Reference temperature of the drying kinetics: r_surf equals the material's r_surf_0 there.
+  T_kin_ref:
+    value: 308.15
+    unit: K
+    provenance:
+      evidence: synthetic_design
+      source_refs:
+      - transient_comsol_model_report
+      method: The temperature 35 degC at which the r_surf_0 of the materials are calibrated (materials/*.yaml, two_compartment_kinetics); that of rapeseed is matched at 40 degC and converted with its nominal activation energy.
   # Water-vapour diffusivity in air at the stated reference state.
   D_v_air:
     value: 2.592e-05
@@ -278,13 +246,6 @@ scientific_fixed_values:
       source_refs:
       - transient_comsol_model_report
       method: A transient run stops at the first multiple of this grid at which the wet-fraction criterion holds, so the time to target is visible to model steps up to this grid; owner decision 250 (7) b of 2026-12-12; measured 2026-12-13 on two cases, the extra simulated stretch costs 10 to 15 s.
-  # Interpolation rule for the persisted inlet schedule between its tabulated times.
-  schedule_interpolation:
-    value: linear
-    unit: method
-    provenance:
-      evidence: synthetic_design
-      source_refs: []
 # Global physical admissibility bounds used alongside material-specific support; they do not replace those material records.
 parameter_values:
   eps_min_global:

@@ -196,16 +196,16 @@ density_calibration:
       (15 percent gap plus 25 percent width) above and below that band, and their dry
       bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
-# Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
+# Coupled Oswin equilibrium-isotherm coefficients (A_osw and B_osw of a case are the reference values times its isotherm factor); preserve each material record and its stated units/evidence as one parameter set.
 oswin:
-  record_id: kidney_bean_production_oswin_v1
+  record_id: kidney_bean_production_oswin_v2
   components:
-    A_osw: 19.9325
-    B_osw: -0.1961
-    C_osw: 0.36196474
+    A_osw_ref: 14.75937
+    B_osw_ref: -0.08473
+    C_osw: 0.45907780450630775
   units:
-    A_osw: '1'
-    B_osw: 1/K
+    A_osw_ref: '1'
+    B_osw_ref: 1/K
     C_osw: '1'
   equation: X_eq_db=0.01*(A_osw+B_osw*(T-273.15[K]))*(phi_eff/(1-phi_eff))^C_osw
   temperature_variable: T_C=T_K-273.15 K; numerical coefficient B is per kelvin or
@@ -213,16 +213,17 @@ oswin:
   provenance:
     evidence: literature_convention_conversion
     source_refs:
+    - kidney_oswin_source
     - kidney_sorption_resende_2006
     - bean_drying_correa_2007
-    - kidney_oswin_source
-    method: Resende et al. (2006, Table 2, Oswin model, red-group beans, desorption, 25-55 degC, aw 0.20-0.75) give Ue(% db)=(a+b*T)/[(1-aw)/aw]^(1/c) with T in degC, a=19.9325, b=-0.1961 and c=2.7627; R2=97.53 %, SE=0.723 percentage points db, P=5.08 %. Exact convention conversion into the binding form X_eq_db=0.01*(A+B*T_C)*(aw/(1-aw))^C gives A=a, B=b and C=1/c=0.36196474; no new fit. The same-group cross-check of Correa et al. (2007, red-group beans dried at 35 degC and relative humidity 0.40 +-0.02, equilibrium 0.108 kg/kg db; same authors and laboratory, sample independence from the Resende fit not stated) is reproduced as 0.1129 kg/kg against the measured 0.108 (+0.0049, +4.5 %), comparable to the fit residual statistics of the source (SE 0.00723, P 5.08 %). The replaced record of Campos et al. (2016, common bean, A=14.07605, B=-0.0763 and c=2.164) lies 20 % lower at aw 0.3 (0.0771 against 0.0962 kg/kg at 35 degC), 13 % lower at 0.5 and agrees within 5 % at aw 0.7 to 0.8, and 12 % below the Correa point; it is not used.
+    - bean_quality_hellevang_henson_2000
+    method: Campos et al. (2016, Table 2, modified Oswin model, intact control beans of the red cultivar Vermelho 2157, desorption, 20-50 degC, aw 0.3-0.9) give Xe(% db)=(a+b*T)/[(1-aw)/aw]^(1/c) with T in degC, a=14.75937, b=-0.08473 and c=2.17828; R2=0.986, SE=0.975 percentage points db, P=4.935 %. Exact convention conversion into the binding form X_eq_db=0.01*(A+B*T_C)*(aw/(1-aw))^C gives A=a, B=b and C=1/c=0.45907780450630775; no new fit. Table 3 (a=14.07605, b=-0.0763, c=2.164) holds mechanically damaged beans and is not used. The record replaces Resende et al. (2006, Table 2, Oswin model, red-group beans, desorption, 25-55 degC, aw 0.20-0.75, A=19.9325, B=-0.1961, C=1/2.7627), because ambient air with a heater keeps the bed at about 21 degC in the median, where the steep temperature term of Resende gives very moist equilibria. At 20 degC and aw 0.75 Resende gives 19.2 % wb and this record 17.8 %; Hellevang and Henson (2000) give 16.3 to 16.7 % as the equilibrium of dry beans at relative humidity 0.75 (after Swanson et al. 1977, temperature not stated) and 16 % in a passage on mould growth. Drawback of the change is the warm, dry side. At 35 degC and relative humidity 0.40 +-0.02 Correa et al. (2007, red-group beans) measured 0.108 kg/kg db, which Resende meets with 0.1129 (+4.5 %) and this record with 0.0979 (-9.4 %). At 35 degC this record lies 17, 10 and 2 % below Resende at aw 0.3, 0.5 and 0.7 and 3 % above it at 0.8; at 20 degC it lies 25, 18, 11 and 7 % below.
     applicability:
       moisture_basis: kg water/kg dry solids; source percent-db prefactor converted
         by 0.01
-      evidence_scope: 25-55 degC, aw 0.20-0.75, 10.1-21.7 % db, red-group common
+      evidence_scope: 20-50 degC, aw 0.3-0.9, 7.4-33.0 % db, red-cultivar common
         bean, desorption, % db
-      limitation: Resende, Correa and the replaced Campos record come from the same research group (UFV Vicosa), so no independent laboratory is available; the generated temperatures down to about 17 degC extrapolate the 25-55 degC range slightly; Resende recommends the modified Halsey form (P=3.90 %), which agrees with the Oswin fit within 2.3 % at 35 degC and aw 0.3 to 0.8.
+      limitation: Campos, Correa and the replaced Resende record come from the same research group (UFV Vicosa); the independent values at relative humidity 0.75 lie 1.1 to 1.5 percentage points wb lower. The published SE and P are not reproduced from the tabulated means of Table 1 (1.55 percentage points db and 6.2 %); the fit is close at 20 degC and aw 0.5 to 0.7 (within 0.2 points db), but 3.2 points db low at aw 0.3 and 4.3 high at 0.9. Air below aw 0.3, such as the pilot air of 0.215, and beds below 20 degC are extrapolated; in natural cases the grain starts from 12 degC and the unheated inlet air of the coldest nights falls to about 0 degC, 8 and 20 K below the range, in the cold tail of weather.T_mean from 7.5 degC and to about -6 degC, 12.5 and 26 K below it.
 # Single operational drying target on a wet basis; it is a material target, not an initial-moisture support.
 target_moisture:
   target_moisture_wb: 0.14
@@ -230,7 +231,7 @@ target_moisture:
     evidence: official_industry_target
     source_refs:
     - saskpulse_storage
-    method: The target is fixed at 14 % wb, the SaskPulse long-term storage moisture of 14 % for beans (section Seed Moisture Content at Harvest), and is not derived from the isotherm. For reference, the Oswin record of this material gives 0.1669 wb at water activity 0.65 and 20 degC, the storage condition of swiss granum chapter 3 (stated for cereals; Phaseolus beans do not appear there), and the replaced record of Campos et al. (2016) gave 0.14315 wb, so the 14 % does not depend on the choice of isotherm.
+    method: The target is fixed at 14 % wb, the SaskPulse long-term storage moisture of 14 % for beans (section Seed Moisture Content at Harvest), and is not derived from the isotherm. For reference, the Oswin record of this material gives 0.1479 wb at water activity 0.65 and 20 degC, the storage condition of swiss granum chapter 3 (stated for cereals; Phaseolus beans do not appear there), and the replaced record of Resende et al. (2006) gave 0.1669 wb; the 14 % does not depend on the choice of isotherm.
     note: Single practical safe-storage drying target; market acceptance is not
       an operational target.
 # Surface/internal moisture-transfer prior: r_surf_0 is a rate, r_int_surf a rate ratio, f_surf a fraction; the loader derives the two OOD records from the nominals.
@@ -238,10 +239,10 @@ two_compartment_kinetics:
   record_id: kidney_bean_two_compartment_kinetics_v1
   components:
     r_surf_0:
-      nominal: 1.18e-04
+      nominal: 1.13e-04
       support:
-        lower: 4.94e-05
-        upper: 1.85e-04
+        lower: 4.75e-05
+        upper: 1.77e-04
       transform: log
     r_int_surf:
       nominal: 0.1
@@ -261,9 +262,9 @@ two_compartment_kinetics:
     source_refs:
     - kidney_drying
     - bean_drying_afonso_correa_1999
-    - kidney_sorption_resende_2006
+    - kidney_oswin_source
     - ba
-    method: No comparable kidney-bean drying time exists (Doymaz 2016 starts at 53 % wb). r_surf_0 is taken from the same genus (fresh black bean Phaseolus vulgaris, 35 degC, Afonso Junior and Correa 1999, Table 1), matched with the two-compartment model at the moisture ratio of the target at the pilot air (35 degC, relative humidity 0.215) under the kidney isotherm (Resende 2006, target moisture ratio 0.588) at the black bean's initial moisture 0.2195 kg/kg db, 1.65e-04, and scaled to the kidney Sauter diameter 6.51 mm (BA Table 7) against about 5.2 mm of the black bean with an exponent of 1 to 2, giving 1.05-1.31e-04 and 1.18e-04 as the geometric centre. The support 4.94e-05 to 1.85e-04 (the nominal value times 0.42 and 1.57) covers the range of the scaling exponent and of the black bean's initial moisture (0.206-0.235 kg/kg db), 0.98-1.41e-04. The thin-layer time to the target at pilot air is 6.5 h. r_int_surf and f_surf are unchanged; the shape fit of the black-bean curve (0.115 and 0.33) is consistent with them.
+    method: No comparable kidney-bean drying time exists (Doymaz 2016 starts at 53 % wb). r_surf_0 is taken from the same genus (fresh black bean Phaseolus vulgaris, 35 degC, Afonso Junior and Correa 1999, Table 1), matched with the two-compartment model at the moisture ratio of the target at the pilot air (35 degC, relative humidity 0.215) under the kidney isotherm (Campos 2016, target moisture ratio 0.633) with the black bean's Page equation evaluated at an initial moisture of 0.2195 kg/kg db (an interpolation; tested were 0.206, 0.373 and 0.596), 1.58e-04, and scaled to the kidney Sauter diameter 6.51 mm (BA Table 7) against about 5.2 mm of the black bean with an exponent of 1 to 2, giving 1.01-1.26e-04 and 1.13e-04 as the geometric centre. The support 4.75e-05 to 1.77e-04 (the nominal value times 0.42 and 1.57) covers the range of the scaling exponent and of that Page input (0.206-0.235 kg/kg db) at the fixed target moisture ratio 0.633, 0.94-1.36e-04 (0.91-1.43e-04 when the ratio is recomputed at each end). The thin-layer time to the target at pilot air is 5.2 h. r_int_surf and f_surf are unchanged; the shape fit of the black-bean curve (0.115 and 0.33) is consistent with them.
     applicability:
       evidence_scope: independent whole-particle X_db(t) or moisture-ratio curves
         at known T, RH/omega, airflow and product state; T(t) if available
@@ -273,4 +274,34 @@ two_compartment_kinetics:
     source_refs: []
     method: Complete slow and fast records follow the common nominal-multiplier kinetics
       stress design equation.
+    verification: mathematically_reproduced
+# Activation energy E_a of the surface rate in J/mol: r_surf = r_surf_0*exp(-E_a/R*(1/T-1/T_kin_ref)), T_kin_ref in common.yaml; r_int follows r_surf.
+activation_energy:
+  nominal: 25000.0
+  support:
+    lower: 15000.0
+    upper: 40000.0
+  transform: linear
+  distribution: uniform
+  ood_supports:
+  - lower: 5000.0
+    upper: 11250.0
+  - lower: 43750.0
+    upper: 50000.0
+  provenance:
+    evidence: engineering_estimate
+    source_refs:
+    - kidney_drying_tagawa_1998
+    - kidney_drying_muramatsu_2007
+    - bean_drying_resende_2007
+    - lentil_drying_tang_sokhansanj_1994
+    - lentil_drying_melo_2021
+    method: One range for the four pulses. Activation energies in kJ/mol of the lumped thin-layer rate at a fixed isotherm, computed in this project from published drying data, are 25 (Tagawa 1998, 25 to 45 degC) and 25 to 28 (Muramatsu 2007, 30 to 60 degC) for kidney bean with the isotherm of its record, 38 for wet common bean (Resende 2007, 25 to 55 degC) and 24 to 26 for lentil (Tang and Sokhansanj 1994 at 40 and 60 degC, digitised from Melo et al. 2021, Fig. 4). The nominal is the value of lentil and kidney bean; the support is one range for the four pulses, whose lower end covers the 14 kJ/mol of an uncertain chickpea source.
+    applicability:
+      limitation: No drying data below 25 degC; cooler air extrapolates.
+  ood_provenance:
+    evidence: synthetic_design
+    source_refs: []
+    method: Explicit synthetic stress intervals admitted by the registry-wide transformed
+      gap and width policy.
     verification: mathematically_reproduced

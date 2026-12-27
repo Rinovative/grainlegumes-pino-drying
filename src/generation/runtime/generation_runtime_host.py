@@ -5,19 +5,18 @@ Responsibilities:
   - Freeze the source of an existing snapshot again when a bound unit continues in its old code state
   - Resolve the storage, runtime, and native Python paths of a live checkout or of a frozen source tree
   - Invoke Generation service commands and submit native Slurm work from the admitted tree
-  - Submit a launcher command to run from its chosen tree as its own Slurm job with an unbuffered live log and lease the tree for the returned job
+  - Submit a launcher command to run from its chosen tree as its own Slurm job with an unbuffered live log
   - Hard-link a job's own Slurm logs and its helper logs into the logs/ of their existing campaign
 
 Design principles:
   - A log link never creates its campaign folder and never fails a job: every problem is one warning on stderr
-  - A job finds its own logs from the sbatch templates that submitted it and keeps a link only to the file it checked
+  - A job finds its own logs from the sbatch templates that submitted it
   - Keep source identity checks ahead of scheduled worker execution
   - A successful operation returning one JSON result prints a summary line to the driver log and leaves no file; other output stays raw
   - Every scheduled worker command, launcher, and child environment names the tree, never the live checkout
   - Uncommitted changes are always admitted: the snapshot captures them and the admission reports whether it carries any
   - Read-only commands never capture snapshots or trees, so inspection leaves no durable evidence behind
   - Freezing runs only on the login node: a Slurm allocation never captures or archives source through Git
-  - A lease failure after a successful submission never loses the job: it warns, tells the caller, and the tree stays protected by its recency
   - Inside a tree no sibling root is inferred and Git is never called
   - Pass scheduler arguments as vectors without selecting physical hardware
   - Preserve worker-owned validation, simulation, and publication semantics
@@ -454,34 +453,6 @@ def _child_environment(layout: HostLayout, admission: SourceAdmission) -> dict[s
     }
 
 
-def lease_submitted_job(
-    trees_root: Path, source_script: Path | str, tree_id: str, job_id: str, *, environment: Mapping[str, str] | None = None
-) -> bool:
-    """
-    Lease a source tree for a job that was already submitted, so tree pruning keeps it while the job is queued or running.
-
-    A lease failure never loses the job: it prints one warning and returns False, because a tree
-    younger than 24 hours or with a newer lease stays protected by its recency
-    and the caller still records the job ID. The caller owns what an unleased job means.
-
-    Returns
-    -------
-    bool
-        Whether the lease was recorded.
-
-    """
-    try:
-        _run_checked(("python3", str(source_script), "--lease", str(trees_root), tree_id, job_id), environment=environment)
-    except RuntimeError as error:
-        reason = str(error).strip().splitlines()[-1] if str(error).strip() else "unknown error"
-        print(
-            f"Warning: could not lease source tree {tree_id} for job {job_id} ({reason}); the tree stays protected by its 24-hour recency.",
-            file=sys.stderr,
-        )
-        return False
-    return True
-
-
 def _launch_plan(layout: HostLayout, admission: SourceAdmission, *, module: str, arguments: Sequence[str], explicit_transition: bool) -> _LaunchPlan:
     """
     Prune unused trees and plan the command and environment that run a launcher from its chosen tree.
@@ -534,10 +505,8 @@ def submit_source_tree(
     Submit one launcher command to run from its chosen frozen source tree as its own Slurm job.
 
     The job runs ``python -m module arguments`` from the tree with the tree
-    environment, live checkout paths mapped into the tree, writes
-    ``RUNTIME_ROOT/logs/<log_area>/<name>-<job id>.log``, and holds a lease on the
-    tree under the returned job ID, so pruning keeps the tree while the job is
-    queued or running. A failing lease only warns; the job ID is always returned.
+    environment and live checkout paths mapped into the tree, and writes
+    ``RUNTIME_ROOT/logs/<log_area>/<name>-<job id>.log``.
 
     Raises
     ------
@@ -574,7 +543,6 @@ def submit_source_tree(
     if re.fullmatch(r"[0-9]+", job_id) is None:
         message = f"Slurm returned an invalid parsable job identifier: {output!r}."
         raise RuntimeError(message)
-    lease_submitted_job(layout.trees, _source_script(layout), plan.tree_id, job_id, environment=layout.environment)
     return SubmittedLauncher(job_id, plan.tree_id, Path(str(launcher_log_template(layout.runtime, job.log_area, job.name)).replace("%j", job_id)))
 
 
@@ -614,32 +582,22 @@ def link_job_logs(owner_directory: Path, files: Sequence[Path]) -> None:
 
     An ``.err`` file that is empty when it is linked tells nothing and is not linked. The owner, a campaign folder,
     must already exist and is never created here. A link to the same file is kept, a different existing file is
-    left alone with a warning, a new link whose inode differs from the file checked
-    before linking is removed again, and any failure is one warning on stderr, never an error.
+    left alone with a warning, and any failure is one warning on stderr, never an error.
     """
     if not files:
         return
     logs = common.paths.resolve_generation_campaign_logs_directory(owner_directory)
-    if owner_directory.is_symlink() or logs.parent.is_symlink() or logs.is_symlink():
-        print(f"Warning: could not link job logs into {logs}: the owner, its _record/ or logs/ is a symbolic link", file=sys.stderr, flush=True)
-        return
     try:
         logs.mkdir(exist_ok=True)
         for source in files:
             target = logs / source.name
-            checked = source.lstat()
-            if source.suffix == ".err" and checked.st_size == 0:
+            if source.suffix == ".err" and source.stat().st_size == 0:
                 continue
             try:
                 target.hardlink_to(source)
             except FileExistsError:
                 if not target.samefile(source):
                     print(f"Warning: {target} is a different file; {source} was not linked.", file=sys.stderr, flush=True)
-                continue
-            linked = target.lstat()
-            if (linked.st_dev, linked.st_ino) != (checked.st_dev, checked.st_ino):
-                target.unlink()
-                print(f"Warning: {source} changed while it was linked; the link was removed.", file=sys.stderr, flush=True)
     except OSError as error:
         print(f"Warning: could not link job logs into {logs}: {error}", file=sys.stderr, flush=True)
 
@@ -850,14 +808,10 @@ class GenerationHost:
         scheduled: bool | None = None,
         partition: str = "standard",
         wall_time: str = "02:00:00",
-        module: str = _CLI_MODULE,
     ) -> str:
-        """Invoke one existing Generation CLI command on the host or through Slurm; another ``module`` runs on the host only."""
+        """Invoke one existing Generation CLI command on the host or through Slurm."""
         layout, admission = self.layout, self.admission
         environment = _child_environment(layout, admission)
-        if scheduled and module != _CLI_MODULE:
-            message = f"Only {_CLI_MODULE} commands run through the scheduled node launcher, not {module}."
-            raise ValueError(message)
         if scheduled:
             if not admission.frozen:
                 message = "Scheduled Generation work runs only from a frozen source tree; this command was admitted read-only."
@@ -902,7 +856,7 @@ class GenerationHost:
         else:
             output_path = None
             error_path = None
-            command = (str(layout.python), "-m", module, operation, *arguments)
+            command = (str(layout.python), "-m", _CLI_MODULE, operation, *arguments)
         if output_path is not None:
             status, stdout, stderr = _run_scheduled(command, self.execution_root, environment, output_path, operation)
         else:

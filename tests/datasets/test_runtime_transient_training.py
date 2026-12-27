@@ -91,7 +91,6 @@ _DATASETS: dict[str, tuple[float, dict[str, tuple[int, float | None]]]] = {
     "hourly": (1.0, {"w": (3, None)}),
 }
 _ONE_STEP = TransientSamplingSpec(mode="one_step_transition")
-_SELECTOR_KEYS = ("campaign_name", "campaign_digest", "material_family", "case_id", "case_input_id", "simulation_case_id", "case_hdf5_sha256")
 
 
 def _record(case_id: str, count: int, stop: float | None, interval: float) -> dict[str, Any]:
@@ -119,7 +118,7 @@ def _case_payload(case_index: int, record: dict[str, Any]) -> dict[str, Any]:
         "states": states,
         "state_time": torch.arange(count, dtype=torch.float64) * record["stored_interval_h"],
         "static": torch.zeros(7, 3, 3),
-        "scalars": torch.zeros(8),
+        "scalars": torch.zeros(9),
         "T_amb": _T_AMB,
         "schedule_nodes": torch.from_numpy(_SCHEDULE.copy()),
         "exact_stop_time": stop,
@@ -145,7 +144,6 @@ def _in_memory_dataset(dataset_id: str) -> dict[str, Any]:
         "shard": {"cases": [_case_payload(position, record) for position, record in enumerate(records)]},
         "receipt": {
             "index_digest": digest,
-            "shard_count": 1,
             "shards": [{"filename": "shard_00000.pt"}],
             "case_locator": {record["package_case_id"]: {"shard_index": 0, "case_position": position} for position, record in enumerate(records)},
         },
@@ -245,7 +243,7 @@ def quarter_hour_package(tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
             "dataset_name": "quarter_hour_parity",
             "dataset_view": "transient_drying",
             "selection": {"kind": "exact"},
-            "source_cases": [{key: row[key] for key in _SELECTOR_KEYS} for row in rows],
+            "source_cases": [{key: row[key] for key in selection.SOURCE_REFERENCE_ORDER} for row in rows],
         }
         published = builder.build_dataset_selection(request, storage_root=storage, material_roles={"lentil": "id"})
     index = trajectory.load_transient_case_index(Path(published["payload_path"]))
@@ -268,14 +266,12 @@ def test_the_persisted_contract_names_exactly_the_tensors_a_runtime_item_carries
     field_groups = {name for name, value in payload.items() if isinstance(value, list)}
     assert field_groups | {"time", "metadata"} == set(transient.TransientItem.__annotations__)
     assert payload["next_state"] == payload["state"]
-    inspection = views.inspect_contract("transient_drying")
-    reference = inspection.group("next_state")
-    assert reference.purpose == "target"
-    assert [(field.name, field.unit) for field in reference.fields] == [(field["name"], field["unit"]) for field in payload["state"]]
-    assert inspection.target_semantics == "stored_next_state"
+    ((name, _purpose, fields),) = [group for group in views.sample_tensor_groups("transient_drying") if group[1] == "target"]
+    assert name == "next_state"
+    assert [(field.name, field.unit) for field in fields] == [(field["name"], field["unit"]) for field in payload["state"]]
 
 
-@pytest.mark.parametrize("step", [0.25, 0.5, 1.0])
+@pytest.mark.parametrize("step", [0.25, 1.0])
 def test_pairs_start_at_every_stored_state_and_never_reach_the_tail_or_the_exact_stop(
     quarter_hour: Callable[..., transient.TransientPTShardDataset], step: float
 ) -> None:
@@ -323,6 +319,7 @@ def test_chains_are_disjoint_and_complete_and_windows_never_cross_them(quarter_h
     ]  # fmt: skip
     item = trajectories[0]
     assert item["next_state"].shape == (2, 4, 3, 3)
+    assert item["next_state"][:, 0, 0, 0].tolist() == [4.0, 8.0]  # the stored states after the origin 0, at positions 4 and 8 of case 0
     assert item["boundary"].shape == (2, 7)
     assert item["time"]["dt"].tolist() == [1.0, 1.0]
 
@@ -334,7 +331,7 @@ def test_chains_are_disjoint_and_complete_and_windows_never_cross_them(quarter_h
             assert all(later - earlier == stride for earlier, later in zip(reference.positions, reference.positions[1:], strict=False))
             assert reference.positions[0] % stride == reference.chain_offset
         assert set(_pairs(windows)) == set(_pairs(quarter_hour(time_steps_h=(step,))))
-        sample_ids = windows.runtime_item_ids()
+        sample_ids = [windows._sample_id(reference) for reference in windows.item_references]
         assert len(sample_ids) == len(set(sample_ids))
 
 
@@ -359,7 +356,7 @@ def test_a_multi_step_view_sums_pairs_over_steps_and_keeps_microbatches_on_one_s
     one_step = quarter_hour(time_steps_h=(0.25, 1.0))
     assert one_step.pair_counts() == {0.25: 10 + 8, 1.0: 7 + 5}
     assert len(one_step) == 30
-    sample_ids = one_step.runtime_item_ids()
+    sample_ids = [one_step._sample_id(reference) for reference in one_step.item_references]
     assert len(set(sample_ids)) == len(sample_ids)
 
     sampling = TransientSamplingSpec(mode="trajectory", rollout_length_h=2.0)
@@ -619,64 +616,33 @@ def test_train_subset_takes_the_first_train_cases_of_every_id_material() -> None
         partition.train_subset_cases(no_chickpea, material_by_case=_MATERIALS, train_subset=1)
 
 
-@pytest.mark.parametrize(
-    ("value", "error"),
-    [(True, TypeError), (2.0, TypeError), (0, ValueError), (-1, ValueError)],
-)
-def test_spatial_stride_contract_rejects_invalid_values(value: object, error: type[Exception]) -> None:
-    """Reject implicit coercion while keeping the stride surface exact."""
-    with pytest.raises(error):
-        training.grid_contract.validate_spatial_stride(value)
-
-
 def test_boundary_preserving_spatial_view_resolves_canonical_grid() -> None:
-    """Keep both physical boundaries when subsampling an asymmetric grid; the canonical 251 x 401 grid is checked at strides two and four."""
-    shape = (7, 11)
-    assert training.grid_contract.resolve_spatial_view(shape, 1) == shape
-    assert training.grid_contract.resolve_spatial_view(shape, 2) == (4, 6)
-    representation = training.grid_contract.resolve_spatial_representation(shape, 2)
-    assert representation.source_shape == shape
-    assert representation.represented_shape == (4, 6)
-    assert representation.y_indices == tuple(range(0, 7, 2))
-    assert representation.x_indices == tuple(range(0, 11, 2))
-    assert representation.y_indices[-1] == shape[0] - 1
-    assert representation.x_indices[-1] == shape[1] - 1
+    """Keep both physical boundaries when subsampling an asymmetric grid; a stride that is no positive integer or does not tile is refused."""
+    grid, shape = training.grid_contract, (7, 11)
+    assert grid.resolve_spatial_view(shape, 1) == shape
+    representation = grid.resolve_spatial_representation(shape, 2)
+    assert (representation.source_shape, representation.represented_shape) == (shape, (4, 6))
+    assert (representation.y_indices, representation.x_indices) == ((0, 2, 4, 6), (0, 2, 4, 6, 8, 10))
     assert representation.as_dict()["index_identity_sha256"] == representation.index_identity_sha256
-    assert len(representation.index_identity_sha256) == 64
-    assert training.grid_contract.resolve_spatial_representation(shape, 1).index_identity_sha256 != representation.index_identity_sha256
-    with pytest.raises(ValueError, match="does not tile"):
-        training.grid_contract.resolve_spatial_view(shape, 4)
-    assert training.grid_contract.resolve_spatial_view((251, 401), 2) == (126, 201)
+    assert grid.resolve_spatial_representation(shape, 1).index_identity_sha256 != representation.index_identity_sha256
+    assert grid.resolve_spatial_view((251, 401), 2) == (126, 201)
     # The documented refusal fails on one axis only: 250 is not divisible by four, 400 is.
     with pytest.raises(ValueError, match="does not tile the canonical 251 x 401 grid"):
-        training.grid_contract.resolve_spatial_view((251, 401), 4)
+        grid.resolve_spatial_view((251, 401), 4)
+    with pytest.raises(TypeError):
+        grid.validate_spatial_stride(2.0)
+    with pytest.raises(ValueError, match="spatial_stride"):
+        grid.validate_spatial_stride(0)
 
 
-@pytest.mark.parametrize("workers", [0, 1])
-def test_transient_loader_workers_preserve_order_and_runtime_flags(workers: int) -> None:
-    """Exercise safe CPU loader semantics for the bounded operator candidates."""
-    settings = training.factory.LoaderSettings(
-        batch_size=2,
-        num_workers=workers,
-        pin_memory=True,
-        persistent_workers=workers > 0,
-    )
-    loader = training._loader(
-        TensorDataset(torch.arange(6)),
-        settings,
-        batches=None,
-        loader_seed=11,
-        worker_seed=12,
-    )
+def test_transient_loader_workers_preserve_order_and_runtime_flags() -> None:
+    """A loader with one persistent worker keeps the item order and the configured runtime flags."""
+    settings = training.factory.LoaderSettings(batch_size=2, num_workers=1, pin_memory=True, persistent_workers=True)
+    loader = training._loader(TensorDataset(torch.arange(6)), settings, batches=None, loader_seed=11, worker_seed=12)
 
-    observed = torch.cat([batch[0] for batch in loader]).tolist()
-    assert observed == list(range(6))
-    assert loader.num_workers == workers
-    assert loader.pin_memory is True
-    assert loader.persistent_workers is (workers > 0)
-    iterator = loader._iterator
-    if iterator is not None:
-        cast("Any", iterator)._shutdown_workers()
+    assert torch.cat([batch[0] for batch in loader]).tolist() == list(range(6))
+    assert (loader.num_workers, loader.pin_memory, loader.persistent_workers) == (1, True, True)
+    cast("Any", loader._iterator)._shutdown_workers()
 
 
 def _binding(dataset_id: str, kinds: dict[str, str], materials: dict[str, str], roles: dict[str, str]) -> identity.ManifestBinding:

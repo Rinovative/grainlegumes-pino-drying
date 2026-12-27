@@ -1,7 +1,7 @@
 """Compose one Dataset plan through the maintained Generation and Dataset services.
 
 Responsibilities:
-  - Validate a readable plan, its per-material design counts, its named OOD units and explicit temporary execution overrides
+  - Validate a readable plan, its per-material design counts and explicit temporary execution overrides
   - Admit the plan's minimum success rate, from which the Generation campaign derives its admission cap unless one is explicit
   - Compute the Dataset name and the physical Source name from the resolved plan, never from authored text
   - Describe the Slurm footprint and Source run identity of a plan run for read-only preview
@@ -18,8 +18,8 @@ Design principles:
   - Physical Sources never receive Dataset evaluation roles
   - The minimum success rate is authored policy: it changes neither the Dataset name nor the Generation seeds
   - Every count is a power of two, so each design prefix keeps the balance of scrambled Sobol points
-  - Membership and roles follow the fixed designs: the Generation seed, the design kinds, the counts and the ordered OOD units
-    shape a Dataset; no split seed
+  - Membership and roles follow the fixed designs: the Generation seed, the design kinds and the counts shape a Dataset; no
+    split seed
   - The source is frozen on the login node only; the driver job runs from the tree and never calls Git
   - Existing stage implementations own their atomic evidence and failures
   - A published Dataset folder is complete at its rename; the driver's still-growing job log stays in its log area
@@ -32,7 +32,6 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
-import hashlib
 import os
 import shlex
 from pathlib import Path
@@ -57,8 +56,6 @@ _CONFIG_KEYS: Final = (
     "execution_config",
 )
 _PLAN_KEYS: Final = frozenset({"schema_kind", "task", "materials", "generation"})
-# The named OOD units over which every material's parameter-OOD points are dealt in turn, in list order.
-_OOD_UNITS_KEY: Final = "parameter_ood_units"
 _GENERATION_KEYS: Final = frozenset({"seed_base", "minimum_success_rate", *_CONFIG_KEYS})
 _PLAN_TASKS: Final = ("steady_flow", "transient_drying")
 _HORIZON_TASKS: Final = ("transient_drying",)
@@ -119,13 +116,12 @@ def load_dataset_plan(
     campaign also carries ``revision``, so the Source is
     ``<default Source name>__rev-<label>`` and is simulated afresh.
     """
-    raw_plan = Path(path).read_bytes()
-    value = yaml.safe_load(raw_plan.decode("utf-8"))
+    value = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(value, dict) or value.get("schema_kind") != "dataset_plan":
         msg = "Dataset plan must be a mapping with schema_kind dataset_plan."
         raise ValueError(msg)
-    if set(value) - {_OOD_UNITS_KEY} != _PLAN_KEYS:
-        msg = f"Dataset plan must use exactly the fields {sorted(_PLAN_KEYS)} and optionally {_OOD_UNITS_KEY}, got {sorted(value)}."
+    if set(value) != _PLAN_KEYS:
+        msg = f"Dataset plan must use exactly the fields {sorted(_PLAN_KEYS)}, got {sorted(value)}."
         raise ValueError(msg)
     plan = copy.deepcopy(value)
     if plan["task"] not in _PLAN_TASKS:
@@ -145,11 +141,6 @@ def load_dataset_plan(
         msg = "Dataset plan generation.seed_base must be a uint32 integer."
         raise ValueError(msg)
     plan["designs"] = _designs(plan["materials"])
-    # Generation validates the names against every material's OOD units; here only the presence of a list is a plan rule.
-    dealt = any("parameter_ood" in kinds for kinds in plan["designs"].values())
-    if dealt != (_OOD_UNITS_KEY in plan) or not isinstance(plan.get(_OOD_UNITS_KEY, []), list):
-        msg = f"Dataset plan {_OOD_UNITS_KEY} must list the named OOD units exactly when a material has a parameter_ood count."
-        raise ValueError(msg)
     plan["domain_profile"] = generation.contracts.campaign_identity.domain_profile(plan["designs"])
     generation_plan["minimum_success_rate"] = generation.cases.config.validate_minimum_success_rate(
         generation_plan["minimum_success_rate"], label="generation.minimum_success_rate"
@@ -159,12 +150,11 @@ def load_dataset_plan(
     plan["name"] = derive_dataset_name(plan, revision=revision)
     if new_source:
         generation_plan["revision"] = generation.contracts.campaign_identity.revision_label(revision)
-    plan["_authored_sha256"] = hashlib.sha256(raw_plan).hexdigest()
     return plan
 
 
 def derive_dataset_name(plan: Mapping[str, Any], *, revision: str | None = None) -> str:
-    """Name a resolved plan by its materials, design counts, physical domain, OOD units and Generation seed.
+    """Name a resolved plan by its materials, design counts, physical domain and Generation seed.
 
     Parameters
     ----------
@@ -178,7 +168,7 @@ def derive_dataset_name(plan: Mapping[str, Any], *, revision: str | None = None)
     -------
     str
         ``<material>-train<a>-val<b>-test<c>[-pood<d>]`` (``<material>-ood<n>`` for a held-out
-        material) joined by ``+`` in plan order, then ``__<domain>__sobol2-[ood-<digest>-]seed-<seed>``
+        material) joined by ``+`` in plan order, then ``__<domain>__sobol3-seed-<seed>``
         (the design token of the Source name), ``__h-<hours>`` for a deviating transient horizon and
         the optional revision.
 
@@ -196,7 +186,7 @@ def derive_dataset_name(plan: Mapping[str, Any], *, revision: str | None = None)
         else:
             members.append("-".join((slug, *(f"{_NAME_LABELS[kind]}{count}" for kind, count in designs.items()))))
     domain = generation.contracts.campaign_identity.domain_token(plan["domain_profile"])
-    design = generation.contracts.campaign_identity.sobol_design_token(plan["generation"]["seed_base"], plan.get(_OOD_UNITS_KEY, ()))
+    design = generation.contracts.campaign_identity.sobol_design_token(plan["generation"]["seed_base"])
     name = f"{'+'.join(members)}__{domain}__{design}"
     if plan["horizon_override_hours"] is not None:
         name += f"__{generation.contracts.campaign_identity.horizon_token(plan['horizon_override_hours'])}"
@@ -217,7 +207,7 @@ def derive_source_name(plan: Mapping[str, Any]) -> str:
     Returns
     -------
     str
-        The canonical design name ``<material>-<n>...+...__<domain>__sobol2-[ood-<digest>-]seed-<seed>`` with each
+        The canonical design name ``<material>-<n>...+...__<domain>__sobol3-seed-<seed>`` with each
         material's design sizes in design-kind order (plus ``__h-<hours>`` for a deviating horizon) that Generation gives
         an unrevised campaign, then ``__rev-<label>`` when the plan asks for a new Source. Seeds and the campaign digest
         do not change.
@@ -232,7 +222,6 @@ def derive_source_name(plan: Mapping[str, Any]) -> str:
         plan["designs"],
         root_seed=plan["generation"]["seed_base"],
         horizon_hours=plan["horizon_override_hours"],
-        ood_units=plan.get(_OOD_UNITS_KEY, ()),
     )
     revision = plan["generation"].get("revision")
     return name if revision is None else generation.contracts.campaign_identity.revised_source_label(name, revision)
@@ -279,7 +268,6 @@ def authored_campaign(plan: Mapping[str, Any]) -> dict[str, Any]:
         "sampling": {
             "seed_base": generation_plan["seed_base"],
             "designs": copy.deepcopy(plan["designs"]),
-            **({_OOD_UNITS_KEY: copy.deepcopy(plan[_OOD_UNITS_KEY])} if _OOD_UNITS_KEY in plan else {}),
         },
         "materials": list(plan["materials"]),
         "minimum_success_rate": generation_plan["minimum_success_rate"],
@@ -318,7 +306,6 @@ def preview_dataset_plan(plan: Mapping[str, Any], *, execution_overrides: Mappin
         "task": plan["task"],
         "directory": f"02_datasets/{plan['task']}/{plan['name']}",
         "materials": copy.deepcopy(plan["materials"]),
-        **({_OOD_UNITS_KEY: copy.deepcopy(plan[_OOD_UNITS_KEY])} if _OOD_UNITS_KEY in plan else {}),
         "minimum_success_rate": plan["generation"]["minimum_success_rate"],
         "generation_seed_base": plan["generation"]["seed_base"],
         "domain_profile": plan["domain_profile"],
@@ -364,7 +351,7 @@ def preview_scheduler_footprint(
     )
     return {
         "identity": f"source~{plan['task']}~{derive_source_name(plan)}",
-        "scheduler_footprint": generation.controller.scheduler_footprint([execution], driver_time=driver_time, driver_partition=driver_partition),
+        "scheduler_footprint": generation.controller.scheduler_footprint(execution, driver_time=driver_time, driver_partition=driver_partition),
     }
 
 
@@ -379,7 +366,6 @@ def _controller() -> GenerationController:
 
 
 def _admitted_execution(
-    path: Path | str,
     plan: Mapping[str, Any],
     *,
     execution_overrides: Mapping[str, Any] | None,
@@ -393,9 +379,6 @@ def _admitted_execution(
             "or use --dry-run for read-only login inspection."
         )
         raise RuntimeError(msg)
-    if hashlib.sha256(Path(path).read_bytes()).hexdigest() != plan.get("_authored_sha256"):
-        msg = "Authored plan changed since preview; reload and preview the current plan before running."
-        raise ValueError(msg)
     return effective_execution_overrides(execution_overrides)
 
 
@@ -426,7 +409,7 @@ def submit_dataset_plan(
         partition=driver_partition,
         wall_time=driver_time,
     )
-    execution = _admitted_execution(path, plan, execution_overrides=execution_overrides, require_allocation=False)
+    execution = _admitted_execution(plan, execution_overrides=execution_overrides, require_allocation=False)
     controller = _controller()
     campaign_plan = controller.authored_campaign_plan(
         str(path),
@@ -452,7 +435,7 @@ def run_dataset_plan(
     execution_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run/reuse the existing stages from the frozen source tree inside the driver job; incomplete Sources never publish a Dataset."""
-    execution = _admitted_execution(path, plan, execution_overrides=execution_overrides, require_allocation=True)
+    execution = _admitted_execution(plan, execution_overrides=execution_overrides, require_allocation=True)
     controller = _controller()
     result = controller.run_authored_campaign(
         str(path),

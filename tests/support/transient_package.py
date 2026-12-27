@@ -19,7 +19,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import os
 import shutil
@@ -57,8 +56,7 @@ _SOLVER = "solver"
 def patch_dataset_producer_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide test-owned producer metadata; full source recovery has dedicated tests."""
     producer = build_synthetic_selection_provenance(dataset_name="integration", sample_ids=("case_1",))["producer_evidence"]
-    monkeypatch.setattr(datasets.packages.reproduction, "held_producer_evidence", lambda **_kwargs: contextlib.nullcontext(copy.deepcopy(producer)))
-    monkeypatch.setattr(datasets.packages.reproduction, "verify_current_producer", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(datasets.packages.reproduction, "producer_evidence", lambda **_kwargs: copy.deepcopy(producer))
 
 
 @pytest.fixture
@@ -98,9 +96,7 @@ def read_source_case(storage_root: Path, index: dict[str, Any], case_index: int,
     case = index["cases"][case_index]
     path = storage_root / case["source_relative_path"]
     with h5py.File(path, "r") as handle:
-        return trajectory.read_stored_transient_case(
-            handle, path, case, expected_regular_horizon=index["configured_regular_horizon"]["value"], spatial_stride=spatial_stride
-        )
+        return trajectory.read_stored_transient_case(handle, path, case["package_case_id"], spatial_stride=spatial_stride)
 
 
 def assert_same_stored_case(observed: StoredTransientCase, expected: StoredTransientCase) -> None:

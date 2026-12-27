@@ -1,7 +1,7 @@
 """Resolve compact role-neutral material records into typed scientific registries.
 
 Responsibilities:
-  - Discover material identifiers and resolve profile-specific coordinate contracts
+  - Resolve profile-specific coordinate contracts of the material identifiers
   - Merge disjoint common, operation, and family-specific scientific owners
   - Resolve atomic density, Oswin, and kinetics records with effective provenance
 
@@ -25,8 +25,6 @@ from decimal import ROUND_HALF_UP, Decimal
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
-import yaml
-
 from src import common
 
 from . import generation_contracts_porosity as porosity_service
@@ -40,10 +38,6 @@ _MATERIAL_FAMILY_PATTERN: Final = re.compile(r"[a-z][a-z0-9_]*")
 _MATERIAL_CONFIG_PARTS: Final = ("configs", "01_generation", "physical_model", "materials")
 # Practical target moistures sit on a grid of half wet-basis percentage points (the swiss granum 13.5 % limit is one).
 _TARGET_MOISTURE_GRID_PERCENT: Final = Decimal("0.5")
-POROSITY_GENERATOR_PARAMETERS: Final = (
-    "porosity.smooth_len_rel",
-    "porosity.texture_amp",
-)
 # The two fine lengths of a texture share their first factor; sampling draws the second one conditionally on the first one.
 FINE_LENGTH_PAIRS: Final = (
     ("bed.structure.fine_len_x_rel", "bed.structure.fine_len_y_rel"),
@@ -53,6 +47,8 @@ INITIAL_MOISTURE_LEVEL_PARAMETERS: Final = (
     "initial_moisture.mean_db",
     "initial_moisture.amplitude_db",
 )
+# The isotherm record of a material; A_osw and B_osw of a case are the first two times its drawn isotherm factor.
+_OSWIN_UNITS: Final = {"A_osw_ref": "1", "B_osw_ref": "1/K", "C_osw": "1"}
 # Common kinetics stress design: each complete OOD record is (r_surf_0 factor, r_int_surf factor, f_surf shift) applied to the nominals.
 _KINETICS_OOD_DESIGN: Final = MappingProxyType({"slow_internal_limited": (0.25, 0.5, -0.15), "fast_surface_exposed": (3.5, 1.5, 0.15)})
 
@@ -85,37 +81,6 @@ def validate_material_family(value: object) -> str:
 def material_config_directory() -> Path:
     """Return the maintained directory holding one YAML file per material family."""
     return common.paths.get_project_root().joinpath(*_MATERIAL_CONFIG_PARTS)
-
-
-def available_material_families() -> tuple[str, ...]:
-    """Discover validated role-neutral material identifiers from configuration files."""
-    root = material_config_directory()
-    paths = tuple(sorted(root.glob("*.yaml")))
-    if not paths:
-        message = f"Generation material configuration directory contains no YAML files: {root}."
-        raise FileNotFoundError(message)
-    families: list[str] = []
-    for path in paths:
-        try:
-            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except yaml.YAMLError as error:
-            message = f"Generation material configuration is not valid YAML: {path}."
-            raise ValueError(message) from error
-        if not isinstance(payload, Mapping):
-            message = f"Generation material configuration must be a mapping: {path}."
-            raise TypeError(message)
-        family = validate_material_family(payload.get("material_family"))
-        if payload.get("schema_kind") != "generation_material":
-            message = f"Unsupported generation material schema: {path}."
-            raise ValueError(message)
-        if family != path.stem:
-            message = f"Generation material filename and material_family disagree: {path}."
-            raise ValueError(message)
-        families.append(family)
-    if len(families) != len(set(families)):
-        message = f"Generation material configurations contain duplicate identifiers: {families}."
-        raise ValueError(message)
-    return tuple(families)
 
 
 def _profile_applicability(entry: Mapping[str, Any], *, name: str) -> tuple[str, ...]:
@@ -578,13 +543,13 @@ def _validate_oswin_record(
     _exact_keys(oswin, {"record_id", "components", "units", "equation", "temperature_variable", "provenance"}, label=label)
     components = _mapping(oswin["components"], label=f"{label}.components")
     units = _mapping(oswin["units"], label=f"{label}.units")
-    names = ("A_osw", "B_osw", "C_osw")
-    if tuple(components) != names or tuple(units) != names or units != {"A_osw": "1", "B_osw": "1/K", "C_osw": "1"}:
-        message = f"{label} must contain exact A_osw/B_osw/C_osw components and units."
+    names = tuple(_OSWIN_UNITS)
+    if tuple(components) != names or tuple(units) != names or units != _OSWIN_UNITS:
+        message = f"{label} must contain exact {'/'.join(names)} components and units."
         raise ValueError(message)
     values = {name: _finite(components[name], label=f"{label}.components.{name}") for name in names}
-    if values["A_osw"] <= 0 or values["C_osw"] <= 0:
-        message = f"{label} has nonpositive A_osw or C_osw."
+    if values["A_osw_ref"] <= 0 or values["C_osw"] <= 0:
+        message = f"{label} has nonpositive A_osw_ref or C_osw."
         raise ValueError(message)
     if not isinstance(oswin["record_id"], str) or not oswin["record_id"]:
         message = f"{label}.record_id must be non-empty text."
@@ -677,6 +642,7 @@ def _validate_material_ood_inventory(registry: Mapping[str, Mapping[str, Any]]) 
         "kappa_mean": (True, True),
         "k_gr": (True, True),
         "cp_gr_dry": (True, True),
+        "E_a": (True, True),
         "initial_moisture.mean_db": (False, True),
         "initial_moisture.amplitude_db": (False, True),
     }
@@ -743,7 +709,7 @@ def _derived_provenance(
     """Build deterministic inherited provenance for one configured derivation rule."""
     source_refs: list[str] = []
     for source_name in registry[name]["sources"]:
-        source_entry = registry.get(source_name)
+        source_entry = registry.get("oswin" if source_name in _OSWIN_UNITS else source_name)  # the record holds the sources of its components
         provenance = None if source_entry is None else source_entry.get("provenance")
         if isinstance(provenance, Mapping):
             for source_ref in provenance.get("source_refs", []):
@@ -758,36 +724,19 @@ def _derived_provenance(
     return provenance_service.resolve_provenance(value, sources=sources, label=f"derived parameter {name} provenance")
 
 
-def validate_profile_registry(
-    registry: Mapping[str, Mapping[str, Any]],
-    profile_id: str,
-) -> dict[str, int]:
-    """Validate one registry projection against authored profile applicability."""
-    applicable = set(profile_parameter_names(registry, profile_id))
-    inapplicable = sorted(set(registry).difference(applicable))
-    if inapplicable:
-        message = f"Profile {profile_id!r} registry contains inapplicable parameters {inapplicable}."
-        raise ValueError(message)
-    blocks = active_sampling_blocks(registry, profile_id)
-    if not blocks:
-        message = f"Profile {profile_id!r} registry has no active sampling block."
-        raise ValueError(message)
-    return sampling_block_dimensions(registry, blocks=blocks)
-
-
 def validate_vp2_registry(registry: Mapping[str, Mapping[str, Any]]) -> str:
     """Validate the algorithm-bound coupled and derived parameter contracts."""
     expected_derived = {
         "bed.structure.fine_weight": ("complement_of_one", ("bed.structure.coarse_weight",)),
         "initial_moisture.structure.fine_weight": ("complement_of_one", ("initial_moisture.structure.coarse_weight",)),
-        "T_init": ("copy", ("T_amb",)),
-        "r_surf": ("copy", ("r_surf_0",)),
-        "r_int": ("product", ("r_int_surf", "r_surf")),
+        "T_amb": ("identity", ("weather.T_mean",)),
+        "T_init": ("sum", ("T_amb", "dT_init")),
+        "A_osw": ("product", ("isotherm_factor", "A_osw_ref")),
+        "B_osw": ("product", ("isotherm_factor", "B_osw_ref")),
     }
     required = {
         "rho_bu_dry_ref",
         "eps_bed_ref",
-        "schedule.component_weights",
         "oswin",
         *expected_derived,
     }
@@ -804,22 +753,18 @@ def validate_vp2_registry(registry: Mapping[str, Mapping[str, Any]]) -> str:
     ):
         message = "Density components must declare one density_calibration atomic record."
         raise ValueError(message)
-    simplex = registry["schedule.component_weights"]
-    if (
-        simplex["kind"] != "simplex"
-        or tuple(simplex["components"]) != ("smooth", "event", "trend")
-        or simplex.get("selection") != "truncated_dirichlet"
-    ):
-        message = "schedule.component_weights must use the supported ordered smooth/event/trend truncated-Dirichlet protocol."
-        raise ValueError(message)
     for pair in FINE_LENGTH_PAIRS:
         fine_x, fine_y = (registry.get(name, {}).get("factors") for name in pair)
         if not fine_x or not fine_y or fine_x[0] != fine_y[0]:
             message = f"{list(pair)} must declare factors with one common first factor."
             raise ValueError(message)
+        if any(registry[name]["transform"] != "log" for name in pair):
+            # Given one length, the common factor stays uniform only in log space, which the conditional draw of the other assumes.
+            message = f"{list(pair)} must use the log transform, under which one length leaves their common factor log-uniform."
+            raise ValueError(message)
     oswin = registry["oswin"]
-    if oswin["kind"] != "parameter_set" or tuple(oswin["components"]) != ("A_osw", "B_osw", "C_osw"):
-        message = "oswin must be one complete A_osw/B_osw/C_osw parameter set."
+    if oswin["kind"] != "parameter_set" or tuple(oswin["components"]) != tuple(_OSWIN_UNITS):
+        message = f"oswin must be one complete {'/'.join(_OSWIN_UNITS)} parameter set."
         raise ValueError(message)
     for name, (derivation, source_names) in expected_derived.items():
         entry = registry[name]
@@ -844,25 +789,6 @@ def sampling_block_dimensions(
     return {block: sum(registry_service.effective_dimension(registry[name]) for name in membership[block]) for block in selected}
 
 
-def sampling_coordinate_labels(
-    registry: Mapping[str, Mapping[str, Any]],
-    profile_id: str,
-    *,
-    block_parameters: Mapping[str, tuple[str, ...]] | None = None,
-) -> tuple[str, ...]:
-    """Return profile-qualified numerical coordinate labels in configured order."""
-    membership = sampling_blocks(registry) if block_parameters is None else block_parameters
-    labels: list[str] = []
-    for block in active_sampling_blocks(registry, profile_id):
-        for name in membership[block]:
-            dimension = registry_service.effective_dimension(registry[name])
-            if dimension == 1:
-                labels.append(name)
-            else:
-                labels.extend(f"{name}[{index}]" for index in range(1, dimension + 1))
-    return tuple(labels)
-
-
 def project_material_for_profile(
     material: Mapping[str, Any],
     profile_id: str,
@@ -876,7 +802,7 @@ def project_material_for_profile(
     projected_registry = {name: copy.deepcopy(entry) for name, entry in full_registry.items() if name in active_name_set}
     blocks = tuple(block for block, names in sampling_block_contract.items() if active_name_set.intersection(names))
     active_block_parameters = {block: tuple(name for name in sampling_block_contract[block] if name in active_name_set) for block in blocks}
-    extra_provenance = {"A_osw", "B_osw", "C_osw"} if "oswin" in active_name_set else set()
+    extra_provenance = set(_OSWIN_UNITS) if "oswin" in active_name_set else set()
     projected = {
         "material_family": material["material_family"],
         "material_scope": copy.deepcopy(material["material_scope"]),
@@ -968,6 +894,7 @@ def resolve_material_definition(
         "target_moisture",
         "oswin",
         "two_compartment_kinetics",
+        "activation_energy",
     }
     _exact_keys(material, expected, label="material configuration")
     family = validate_material_family(material["material_family"])
@@ -981,31 +908,16 @@ def resolve_material_definition(
         label=f"material {family}.packing_porosity_mean_support",
     )
     owners: dict[str, Mapping[str, Any]] = {}
-    schedule_record_id: str | None = None
     for source_name, raw_owner in (("common", common_values), ("operation", operation_values)):
         raw_values = _mapping(raw_owner, label=f"{source_name} parameter values")
         owner: dict[str, dict[str, Any]] = {}
         for name, raw_entry in raw_values.items():
-            entry = resolve_value_record(
-                raw_entry,
-                sources=sources,
-                label=f"{source_name} parameter values.{name}",
-            )
-            if name == "schedule.component_weights":
-                record_id = entry.pop("record_id", None)
-                if source_name != "operation" or not isinstance(record_id, str) or not record_id:
-                    message = "The operation-owned schedule simplex must declare one non-empty record_id."
-                    raise ValueError(message)
-                schedule_record_id = record_id
-            owner[name] = entry
+            owner[name] = resolve_value_record(raw_entry, sources=sources, label=f"{source_name} parameter values.{name}")
         overlap = set(owners).intersection(owner)
         if overlap:
             message = f"Scientific parameter values have duplicate owners: {sorted(overlap)}."
             raise ValueError(message)
         owners.update(owner)
-    if schedule_record_id is None:
-        message = "Operation parameter values must own the schedule simplex atomic record."
-        raise ValueError(message)
     owners["kappa_mean"] = _support_record(material["permeability"], sources=sources, label=f"material {family}.permeability")
     thermal = _mapping(material["thermal_properties"], label=f"material {family}.thermal_properties")
     _exact_keys(thermal, {"k_gr", "cp_gr_dry"}, label=f"material {family}.thermal_properties")
@@ -1050,6 +962,7 @@ def resolve_material_definition(
         label=f"material {family}.two_compartment_kinetics",
     )
     owners.update(kinetics_owners)
+    owners["E_a"] = _support_record(material["activation_energy"], sources=sources, label=f"material {family}.activation_energy")
     target = resolve_value_record(material["target_moisture"], sources=sources, label=f"material {family}.target_moisture")
     _exact_keys(
         target,
@@ -1120,7 +1033,7 @@ def resolve_material_definition(
         else:
             message = f"Resolved parameter {name!r} has no effective provenance."
             raise ValueError(message)
-    for component in ("A_osw", "B_osw", "C_osw"):
+    for component in _OSWIN_UNITS:
         effective[component] = copy.deepcopy(effective["oswin"])
     return {
         "material_family": family,
@@ -1139,10 +1052,6 @@ def resolve_material_definition(
             "density_calibration": density,
             "oswin": oswin,
             "two_compartment_kinetics": kinetics,
-            "schedule_simplex": {
-                "record_id": schedule_record_id,
-                "provenance": copy.deepcopy(registry["schedule.component_weights"]["provenance"]),
-            },
         },
         "target_moisture": target,
         "initial_moisture_field_provenance": field_support["provenance"],

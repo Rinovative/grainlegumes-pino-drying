@@ -25,7 +25,7 @@ Notes:
     backward_euler  R = storage(s_{n+1}) + operator(s_{n+1})
     trapezoid       R = (storage(s_n) + operator(s_n) + storage(s_{n+1}) + operator(s_{n+1})) / 2
     boundary        edge residuals of s_{n+1} with the inlet values at t_{n+1}, one-sided finite differences always.
-  Scales per case from inputs only: S_w = r_surf_0 * mean(rho_bu_dry) for the four water equations,
+  Scales per case from inputs only: S_w = r_surf_0 * mean(rho_bu_dry), the rate at T_kin_ref, for the four water equations,
   S_T = h_fg * S_w for heat, and S * L_y for the boundary fluxes. A term is the mean of (R / S)^2 over the
   cropped interior (boundary: over the edges) and the unit's transitions.
   Start time: a transition counts when its stored start t_n >= start_h - TIME_TOLERANCE_H, compared in float64;
@@ -72,7 +72,7 @@ class TransientPhysicsInputs:
     Hold the physical evidence of one rollout the drying residuals need.
 
     ``current`` and ``prediction`` are ``[U, L, 4, Y, X]`` start and predicted end states of every transition;
-    ``static`` is ``[U, 7, Y, X]``, ``scalars`` ``[U, 8]``, ``boundary`` ``[U, L, 7]`` and ``dt_hours`` ``[U, L]``,
+    ``static`` is ``[U, 7, Y, X]``, ``scalars`` ``[U, 9]``,``boundary`` ``[U, L, 7]`` and ``dt_hours`` ``[U, L]``,
     in the channel order of the transient step contract; ``start_hours`` ``[U, L]`` is each transition's stored start
     time t_n in hours. ``stored_current`` is true when every start state is a stored reference state (teacher forcing)
     and false when only the first one is (self-fed rollouts).

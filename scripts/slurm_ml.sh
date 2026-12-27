@@ -143,7 +143,7 @@ translate_path() {
 }
 
 semantic_args=()
-preflight_override_args=()
+preflight_args=()
 config_host=""
 config_container=""
 config_sha="none"
@@ -158,20 +158,21 @@ if [[ "${operation}" == probe ]]; then
   (( $# == 0 )) || fail 2 "probe accepts no arguments."
 elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
   (( $# > 0 )) || fail 2 "${operation} requires one config."
-  resume_only=false
-  resume_only_container=""
   if [[ "${operation}" == train && "$1" == --resume ]]; then
     (( $# >= 2 )) || fail 2 "--resume requires a stage run directory."
-    resume_only_container="$(translate_path "$2")"
-    [[ "${resume_only_container}" == /workspace/storage/* ]] || fail 2 "--resume must name a stage below durable storage."
+    resume_container="$(translate_path "$2")"
+    [[ "${resume_container}" == /workspace/storage/* ]] || fail 2 "--resume must name a stage below durable storage."
     config_requested="${2%/}/config.yaml"
-    config_container="${resume_only_container%/}/config.yaml"
-    resume_only=true
+    config_container="${resume_container%/}/config.yaml"
+    # The training CLI reads the saved config of the stage itself and refuses a config beside --resume.
+    semantic_args+=("--resume" "${resume_container}")
+    preflight_args+=("--resume" "${resume_container}")
     shift 2
   else
     config_requested="$1"
     shift
     config_container="$(translate_path "${config_requested}")"
+    semantic_args+=("${config_container}")
   fi
   if [[ "${config_container}" == /workspace/repo/* ]]; then
     config_host="${PROJECT_ROOT}/${config_container#/workspace/repo/}"
@@ -181,140 +182,31 @@ elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
   [[ -f "${config_host}" && -r "${config_host}" ]] || fail 2 "${operation} config must be a readable file: ${config_requested}"
   config_host="$(realpath -e -- "${config_host}")"
   [[ "${config_host}" == "${PROJECT_ROOT}/"* || "${config_host}" == "${STORAGE_ROOT}/"* ]] || fail 2 "Config must remain below the repository or storage root."
-  semantic_args+=("${config_container}")
-  if [[ "${resume_only}" == true ]]; then
-    semantic_args+=("--resume" "${resume_only_container}")
-    preflight_override_args+=("--resume" "${resume_only_container}")
-  fi
-  revision_seen=false
-  train_stages_seen=false
-  epochs_seen=false
-  train_dataset_seen=false
-  lr_scale_seen=false
-  rollout_length_seen=false
-  seed_seen=false
+  # The preflight below judges every option before submission; the launcher keeps only what the preflight does not know.
   while (( $# > 0 )); do
-    if [[ "${operation}" == optuna ]]; then
-      case "$1" in
-        --epochs)
-          (( $# >= 2 )) || fail 2 "--epochs requires a positive integer."
-          [[ "$2" =~ ^[1-9][0-9]*$ ]] || fail 2 "--epochs requires a positive integer."
-          [[ "${epochs_seen}" == false ]] || fail 2 "Duplicate --epochs."
-          semantic_args+=("$1" "$2")
-          preflight_override_args+=("--epochs" "$2")
-          epochs_seen=true
-          shift 2
-          continue
-          ;;
-        --train-dataset)
-          (( $# >= 2 )) || fail 2 "--train-dataset requires an exact Dataset ID."
-          [[ -n "$2" ]] || fail 2 "--train-dataset requires an exact Dataset ID."
-          [[ "${train_dataset_seen}" == false ]] || fail 2 "Duplicate --train-dataset."
-          semantic_args+=("$1" "$2")
-          preflight_override_args+=("--train-dataset" "$2")
-          train_dataset_seen=true
-          shift 2
-          continue
-          ;;
-        --n-trials)
-          (( $# >= 2 )) || fail 2 "--n-trials requires a value."
-          [[ "$2" =~ ^[1-9][0-9]*$ ]] || fail 2 "--n-trials must be a positive integer."
-          semantic_args+=("$1" "$2")
-          shift 2
-          continue
-          ;;
-        --dry-run)
-          semantic_args+=("$1")
-          shift
-          continue
-          ;;
-      esac
-    fi
-    case "$1" in
-      --resume)
+    case "${operation} $1" in
+      *" --resume="*|*" --revision="*|*" --n-trials="*) fail 2 "Pass the value of ${1%%=*} as a separate argument." ;;
+      *" --resume")
         fail 2 "--resume takes a stage directory instead of CONFIG (train --resume STAGE); rerun CONFIG without --resume to continue a run."
         ;;
-      --revision)
-        (( $# >= 2 )) || fail 2 "--revision requires a label."
-        [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail 2 "--revision requires a label of the form [A-Za-z0-9][A-Za-z0-9._-]{0,63}."
-        [[ "${revision_seen}" == false ]] || fail 2 "Duplicate --revision."
+      *" --continue-with-current-code") continue_with_current_code=true ;;
+      "optuna --dry-run") semantic_args+=("$1") ;;
+      "optuna --n-trials")
+        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || fail 2 "--n-trials must be a positive integer."
         semantic_args+=("$1" "$2")
-        preflight_override_args+=("--revision" "$2")
-        revision_seen=true
-        shift 2
-        ;;
-      --continue-with-current-code)
-        [[ "${continue_with_current_code}" == false ]] || fail 2 "Duplicate --continue-with-current-code."
-        continue_with_current_code=true
         shift
         ;;
-      --train-stages)
-        [[ "${operation}" == train ]] || fail 2 "$1 is training-only."
-        (( $# >= 2 )) || fail 2 "$1 requires a selection."
-        [[ "${train_stages_seen}" == false ]] || fail 2 "Duplicate --train-stages."
-        train_stages_seen=true
-        [[ "$2" =~ ^(all|a0|b|a1)(,(a0|b|a1))*$ ]] || fail 2 "Invalid stage selection."
-        semantic_args+=("$1" "$2")
-        # Only the trained stages' leaves bind the source tree; unselected stages are read-only prerequisites.
-        preflight_override_args+=("$1" "$2")
-        shift 2
+      *)
+        [[ "$1" != --revision || "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+          || fail 2 "--revision requires a label of the form [A-Za-z0-9][A-Za-z0-9._-]{0,63}."
+        semantic_args+=("$1")
+        preflight_args+=("$1")
         ;;
-      --epochs)
-        [[ "${operation}" == train ]] || fail 2 "--epochs is training-only for this parser branch."
-        (( $# >= 2 )) || fail 2 "--epochs requires a positive integer."
-        [[ "$2" =~ ^[1-9][0-9]*$ ]] || fail 2 "--epochs requires a positive integer."
-        [[ "${epochs_seen}" == false ]] || fail 2 "Duplicate --epochs."
-        semantic_args+=("$1" "$2")
-        preflight_override_args+=("--epochs" "$2")
-        epochs_seen=true
-        shift 2
-        ;;
-      --train-dataset)
-        (( $# >= 2 )) || fail 2 "--train-dataset requires an exact Dataset ID."
-        [[ -n "$2" ]] || fail 2 "--train-dataset requires an exact Dataset ID."
-        [[ "${train_dataset_seen}" == false ]] || fail 2 "Duplicate --train-dataset."
-        semantic_args+=("$1" "$2")
-        preflight_override_args+=("--train-dataset" "$2")
-        train_dataset_seen=true
-        shift 2
-        ;;
-      --rollout-length-h)
-        # The value goes unchanged to the preflight, which parses and validates it as the training CLI does: positive hours,
-        # a whole multiple of every model step.
-        [[ "${operation}" == train ]] || fail 2 "--rollout-length-h is training-only."
-        (( $# >= 2 )) || fail 2 "--rollout-length-h requires a number of hours."
-        [[ "${rollout_length_seen}" == false ]] || fail 2 "Duplicate --rollout-length-h."
-        semantic_args+=("$1" "$2")
-        preflight_override_args+=("--rollout-length-h" "$2")
-        rollout_length_seen=true
-        shift 2
-        ;;
-      --lr-scale)
-        [[ "${operation}" == train ]] || fail 2 "--lr-scale is training-only."
-        (( $# >= 2 )) || fail 2 "--lr-scale requires a positive number."
-        [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 2 "--lr-scale requires a positive number."
-        [[ ! "$2" =~ ^0+([.]0+)?$ ]] || fail 2 "--lr-scale requires a positive number."
-        [[ "${lr_scale_seen}" == false ]] || fail 2 "Duplicate --lr-scale."
-        semantic_args+=("$1" "$2")
-        preflight_override_args+=("--lr-scale" "$2")
-        lr_scale_seen=true
-        shift 2
-        ;;
-      --seed)
-        [[ "${operation}" == train ]] || fail 2 "--seed is training-only."
-        (( $# >= 2 )) || fail 2 "--seed requires a non-negative integer."
-        [[ "$2" =~ ^(0|[1-9][0-9]*)$ ]] || fail 2 "--seed requires a non-negative integer."
-        [[ "${seed_seen}" == false ]] || fail 2 "Duplicate --seed."
-        semantic_args+=("$1" "$2")
-        preflight_override_args+=("--seed" "$2")
-        seed_seen=true
-        shift 2
-        ;;
-      *) fail 2 "Unsupported ${operation} argument: $1" ;;
     esac
+    shift
   done
   [[ "${mode}" == cpu ]] && semantic_args+=("--device" "cpu") || semantic_args+=("--device" "cuda")
-  preflight="$("${EXECUTOR}" python -m src.experiments.cli.cli_config_preflight "${operation}" "${config_container}" "${preflight_override_args[@]}")" || fail 2 "${operation} config preflight failed."
+  preflight="$("${EXECUTOR}" python -m src.experiments.cli.cli_config_preflight "${operation}" "${config_container}" "${preflight_args[@]}")" || fail 2 "${operation} config preflight failed."
   IFS=$'\t' read -r family task canonical_path run_label bound_tree extra <<< "${preflight}"
   expected_family=experiment
   [[ "${operation}" == optuna ]] && expected_family=optuna
@@ -372,14 +264,12 @@ else
     || fail 1 "Cannot freeze the current source state."
   tree_origin="current code"
 fi
-read -r tree_id tree_path source_commit source_sha < <(
+read -r tree_id tree_path < <(
   python3 -c 'import json, sys
 receipt = json.load(sys.stdin)
-print(*(receipt[key] for key in ("tree_id", "tree_path", "git_commit", "source_fingerprint_sha256")))' <<<"${receipt}"
+print(receipt["tree_id"], receipt["tree_path"])' <<<"${receipt}"
 ) || fail 1 "Cannot read the source tree receipt."
 [[ "${tree_id}" =~ ^[0-9a-f]{12}-[0-9a-f]{12}$ && "${tree_path}" == "${trees_root}/${tree_id}" ]] || fail 1 "The source tree receipt is invalid."
-[[ "${source_commit}" =~ ^[0-9a-f]{40}$ ]] || fail 1 "Cannot identify the source tree commit."
-[[ "${source_sha}" =~ ^[0-9a-f]{64}$ ]] || fail 1 "Cannot fingerprint the source tree."
 [[ "${bound_tree}" == - || "${tree_origin}" != "bound to the unit" || "${tree_id}" == "${bound_tree}" ]] || fail 1 "Restored source tree ${tree_id} differs from the bound tree ${bound_tree}."
 
 # Switching a bound unit to different code is a deliberate, recorded transition.
@@ -403,9 +293,6 @@ fi
 
 worker="${tree_path}/scripts/slurm_ml_worker.sh"
 [[ -x "${worker}" ]] || fail 1 "Source tree ${tree_id} lacks an executable Slurm worker."
-sif_identity="$(stat -c '%s:%Y' -- "${RUNTIME_ROOT}/containers/grainlegumes-pino-drying.sif")"
-sif_sha="$(sha256sum -- "${RUNTIME_ROOT}/containers/grainlegumes-pino-drying.sif")"
-sif_sha="${sif_sha%% *}"
 log_directory="${RUNTIME_ROOT}/logs/ml"
 mkdir -p -- "${log_directory}"
 # The one definition of the log names: sbatch expands %j, and the job links the files into its run and study folders.
@@ -425,8 +312,7 @@ submission=(
 if [[ "${mode}" == gpu ]]; then
   submission+=("--gres=${gres}")
 fi
-submission+=("${worker}" "${mode}" "${gres:-none}" "${source_commit}" "${source_sha}" "${config_sha}" "${sif_identity}" "${sif_sha}" \
-  "${cpus}" "${memory}" "${wall_time}" "${partition}" "${operation}" "${semantic_args[@]}")
+submission+=("${worker}" "${mode}" "${gres:-none}" "${config_sha}" "${memory}" "${wall_time}" "${operation}" "${semantic_args[@]}")
 # The job inherits this environment: explicit roots for the tree, and the transition marker only when the switch is explicit.
 if [[ "${source_transition}" == explicit ]]; then
   job_environment=("ML_SOURCE_TRANSITION=explicit")
@@ -438,7 +324,5 @@ job_environment+=("ML_JOB_LOG_TEMPLATES=${stdout_template}"$'\n'"${stderr_templa
 job_reference="$(env "${job_environment[@]}" "${submission[@]}")" || fail 1 "Slurm ML submission failed."
 [[ "${job_reference}" =~ ^[0-9]+(;[A-Za-z0-9._-]+)?$ ]] || fail 1 "Slurm returned an invalid job reference: ${job_reference}"
 job_id="${job_reference%%;*}"
-python3 "${tree_path}/scripts/source_fingerprint.py" --lease "${trees_root}" "${tree_id}" "${job_id}" > /dev/null \
-  || fail 1 "Slurm job ${job_id} was submitted, but leasing its source tree ${tree_id} failed; the tree stays protected from pruning for 24 hours."
 printf 'Slurm job ID: %s\nMode: %s\nOperation: %s\nSource tree: %s (%s)\nStdout: %s\nStderr: %s\n' \
   "${job_id}" "${mode}" "${operation}" "${tree_id}" "${tree_origin}" "${stdout_template//%j/${job_id}}" "${stderr_template//%j/${job_id}}"

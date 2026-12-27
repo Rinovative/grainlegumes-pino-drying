@@ -5,6 +5,7 @@ Provides:
 - artifact_loader: strict path-based evaluable-run artifact access
 - case: case-level prediction artifact access
 - dataframe: aggregate evaluation-table construction
+- ood: parameter-OOD twins against their ID-test partners
 - panel: interactive evaluation notebook panel
 - presentation: current-native field, grid, and metadata presentation data
 - plots: scientific evaluation visualizations
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from . import evaluation_artifact_loader as artifact_loader
     from . import evaluation_case as case
     from . import evaluation_dataframe as dataframe
+    from . import evaluation_ood as ood
     from . import evaluation_panel as panel
     from . import evaluation_plot as plots
     from . import evaluation_presentation as presentation
@@ -53,6 +55,7 @@ _MODULES = {
     "artifact_loader": "evaluation_artifact_loader",
     "case": "evaluation_case",
     "dataframe": "evaluation_dataframe",
+    "ood": "evaluation_ood",
     "panel": "evaluation_panel",
     "plots": "evaluation_plot",
     "presentation": "evaluation_presentation",
@@ -74,6 +77,7 @@ __all__ = [
     "artifact_loader",
     "case",
     "dataframe",
+    "ood",
     "panel",
     "plots",
     "presentation",

@@ -46,15 +46,26 @@ HANDOFF_DIRECTORY = "handoff"
 _MANIFEST_FILENAME = "manifest.json"
 _CHECKPOINT_FILENAME = "best_checkpoint.pt"
 _SCALING_FILENAME = "normalizer.pt"
-
-
-def _canonical_digest(value: Mapping[str, Any]) -> str:
-    """Return the stable digest of one JSON-compatible compatibility payload."""
-    return common.serialization.canonical_json_sha256(dict(value))
+_MANIFEST_KEYS = frozenset(
+    {
+        "source_run_name",
+        "files",
+        "scaling_semantic_digest",
+        "task_contract_digest",
+        "tensorizer_digest",
+        "model_kind",
+        "checkpoint_identity",
+        "best_epoch",
+        "global_step",
+        "device",
+        "compatibility",
+        "target_reset_policy",
+    }
+)
 
 
 def device_evidence(device: Mapping[str, Any]) -> dict[str, str | None]:
-    """Return the exact device type and CUDA GPU model of a device record (a resolution, a runtime session or a manifest)."""
+    """Return the exact device type and CUDA GPU model of a device record (a resolution or a runtime session)."""
     device_type = device.get("device_type")
     gpu_model = device.get("cuda_device_name")
     if (
@@ -129,8 +140,7 @@ def publish_stage_a_handoff(
     if not isinstance(best_epoch, int) or best_epoch < 1 or not isinstance(global_step, int) or global_step < 0:
         msg = "Stage-A handoff best epoch and global step are invalid."
         raise ValueError(msg)
-    compatibility = compatibility_payload(config)
-    manifest = {
+    manifest: dict[str, Any] = {
         "source_run_name": source_run_name,
         "files": {
             "checkpoint": {"filename": _CHECKPOINT_FILENAME, "sha256": common.serialization.file_sha256(checkpoint)},
@@ -144,16 +154,13 @@ def publish_stage_a_handoff(
         "best_epoch": best_epoch,
         "global_step": global_step,
         "device": device_evidence(device),
-        "compatibility": compatibility,
-        "compatibility_digest": _canonical_digest(compatibility),
+        "compatibility": compatibility_payload(config),
         "target_reset_policy": {"adapter": "fresh", "selection": "fresh", "global_step": "fresh", "history": "fresh"},
     }
     destination = source / HANDOFF_DIRECTORY
     if destination.exists():
         existing = validate_stage_a_handoff(destination, target_config=config, expected_source_run_name=source_run_name)
-        if existing["files"]["checkpoint"]["sha256"] != common.serialization.file_sha256(checkpoint) or existing["files"]["scaling"][
-            "sha256"
-        ] != common.serialization.file_sha256(scaling):
+        if existing["files"] != manifest["files"]:
             msg = "Existing Stage-A handoff is not byte-identical to the selected source artifacts."
             raise FileExistsError(msg)
         return existing
@@ -167,7 +174,23 @@ def publish_stage_a_handoff(
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
-    return validate_stage_a_handoff(destination, target_config=config, expected_source_run_name=source_run_name)
+    return manifest
+
+
+def _validated_manifest(manifest_path: Path, *, files: Mapping[str, Path], target_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a manifest whose listed ``files`` match its digests and whose science is the target's; the one validation of both readers."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or set(manifest) != _MANIFEST_KEYS:
+        msg = "Transient handoff manifest schema is invalid."
+        raise ValueError(msg)
+    for name, path in files.items():
+        if common.serialization.file_sha256(path) != manifest["files"][name]["sha256"]:
+            msg = f"Transient handoff {name} bytes do not match its manifest."
+            raise ValueError(msg)
+    if manifest["compatibility"] != compatibility_payload(target_config):
+        msg = "Transient handoff is scientifically incompatible with the target configuration."
+        raise ValueError(msg)
+    return manifest
 
 
 def validate_local_teacher_handoff(
@@ -177,60 +200,7 @@ def validate_local_teacher_handoff(
     target_config: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Validate a target-local teacher identity without reopening its source run."""
-    path = Path(manifest_path)
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise
-    except json.JSONDecodeError as error:
-        msg = "Local teacher handoff manifest is invalid JSON."
-        raise ValueError(msg) from error
-    required = {
-        "source_run_name",
-        "files",
-        "scaling_semantic_digest",
-        "task_contract_digest",
-        "tensorizer_digest",
-        "model_kind",
-        "checkpoint_identity",
-        "best_epoch",
-        "global_step",
-        "device",
-        "compatibility",
-        "compatibility_digest",
-        "target_reset_policy",
-    }
-    if not isinstance(manifest, Mapping) or set(manifest) != required:
-        msg = "Local teacher handoff manifest schema is invalid."
-        raise ValueError(msg)
-    files = manifest["files"]
-    if not isinstance(files, Mapping) or set(files) != {"checkpoint", "scaling"}:
-        msg = "Local teacher handoff file manifest is invalid."
-        raise ValueError(msg)
-    scaling = files["scaling"]
-    checkpoint = files["checkpoint"]
-    if (
-        not isinstance(scaling, Mapping)
-        or scaling.get("filename") != _SCALING_FILENAME
-        or not isinstance(scaling.get("sha256"), str)
-        or not isinstance(checkpoint, Mapping)
-        or checkpoint.get("filename") != _CHECKPOINT_FILENAME
-        or not isinstance(checkpoint.get("sha256"), str)
-    ):
-        msg = "Local teacher handoff file entries are invalid."
-        raise ValueError(msg)
-    if common.serialization.file_sha256(Path(local_normalizer_path)) != scaling["sha256"]:
-        msg = "Local teacher scaling bytes do not match the teacher handoff manifest."
-        raise ValueError(msg)
-    compatibility = manifest["compatibility"]
-    if not isinstance(compatibility, Mapping) or manifest["compatibility_digest"] != _canonical_digest(compatibility):
-        msg = "Local teacher handoff compatibility digest is invalid."
-        raise ValueError(msg)
-    if dict(compatibility) != compatibility_payload(target_config):
-        msg = "Local teacher handoff is scientifically incompatible with the target configuration."
-        raise ValueError(msg)
-    device_evidence(manifest["device"])
-    return copy.deepcopy(dict(manifest))
+    return _validated_manifest(Path(manifest_path), files={"scaling": Path(local_normalizer_path)}, target_config=target_config)
 
 
 def validate_stage_a_handoff(
@@ -239,55 +209,14 @@ def validate_stage_a_handoff(
     target_config: Mapping[str, Any],
     expected_source_run_name: str | None = None,
 ) -> dict[str, Any]:
-    """Validate immutable snapshot bytes, the recorded source device, and scientific compatibility."""
+    """Validate a published snapshot's bytes, its source run and its scientific compatibility."""
     path = Path(handoff_dir)
-    manifest_path = path / _MANIFEST_FILENAME
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise
-    except json.JSONDecodeError as error:
-        msg = "Transient handoff manifest is invalid JSON."
-        raise ValueError(msg) from error
-    required = {
-        "source_run_name",
-        "files",
-        "scaling_semantic_digest",
-        "task_contract_digest",
-        "tensorizer_digest",
-        "model_kind",
-        "checkpoint_identity",
-        "best_epoch",
-        "global_step",
-        "device",
-        "compatibility",
-        "compatibility_digest",
-        "target_reset_policy",
-    }
-    if not isinstance(manifest, Mapping) or set(manifest) != required:
-        msg = "Transient handoff manifest schema is invalid."
-        raise ValueError(msg)
+    manifest = _validated_manifest(
+        path / _MANIFEST_FILENAME,
+        files={"checkpoint": path / _CHECKPOINT_FILENAME, "scaling": path / _SCALING_FILENAME},
+        target_config=target_config,
+    )
     if expected_source_run_name is not None and manifest["source_run_name"] != expected_source_run_name:
         msg = "Transient handoff source run name disagrees with target configuration."
         raise ValueError(msg)
-    files = manifest["files"]
-    if not isinstance(files, Mapping) or set(files) != {"checkpoint", "scaling"}:
-        msg = "Transient handoff file manifest is invalid."
-        raise ValueError(msg)
-    for name, filename in (("checkpoint", _CHECKPOINT_FILENAME), ("scaling", _SCALING_FILENAME)):
-        entry = files[name]
-        if not isinstance(entry, Mapping) or entry.get("filename") != filename or not isinstance(entry.get("sha256"), str):
-            msg = "Transient handoff file entry is invalid."
-            raise ValueError(msg)
-        if common.serialization.file_sha256(path / filename) != entry["sha256"]:
-            msg = f"Transient handoff {name} bytes do not match its manifest."
-            raise ValueError(msg)
-    compatibility = manifest["compatibility"]
-    if not isinstance(compatibility, Mapping) or manifest["compatibility_digest"] != _canonical_digest(compatibility):
-        msg = "Transient handoff compatibility digest is invalid."
-        raise ValueError(msg)
-    if dict(compatibility) != compatibility_payload(target_config):
-        msg = "Transient handoff is scientifically incompatible with the target configuration."
-        raise ValueError(msg)
-    device_evidence(manifest["device"])
-    return copy.deepcopy(dict(manifest))
+    return manifest

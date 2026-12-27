@@ -7,8 +7,8 @@ Responsibilities:
   - Own the rollout-window placement shared by Dataset items and trajectory windows
   - Own the step-independent stored case handed from storage readers to the runtime
   - Own the step boundary rows derived from a case's piecewise-linear inlet schedule
-  - Build a stored case's completion record on its stored axis, the one builder of the Dataset build and the field tests
-  - Admit a case's completion record with the one validator the Dataset build, Evaluation, EDA and the field tests share
+  - Build a stored case's completion record on its stored axis
+  - Admit a case's completion record with the one validator the Dataset build, Evaluation and EDA share
   - Serialize and digest the exact persisted transient sample contract, its completion semantics included
   - Name the republication guidance every Dataset admission path gives a Dataset of another schema or contract
 
@@ -372,6 +372,7 @@ TRANSIENT_STEP_CONTRACT: Final = TransientStepContract(
             "r_surf_0",
             "r_int_surf",
             "f_surf",
+            "E_a",
             "A_osw",
             "B_osw",
             "C_osw",

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Final, cast
 
 _SPATIAL_AXIS_COUNT: Final = 2
@@ -57,36 +57,10 @@ class SpatialRepresentation:
     represented_shape: tuple[int, int]
     y_indices: tuple[int, ...]
     x_indices: tuple[int, ...]
-    _index_identity_sha256: str = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        """Reject shape, stride, endpoint, or index-map drift."""
-        stride = validate_spatial_stride(self.spatial_stride)
-        source_shape = _validate_spatial_shape(
-            self.source_shape,
-            label="source_shape",
-        )
-        expected_y = tuple(range(0, source_shape[0], stride))
-        expected_x = tuple(range(0, source_shape[1], stride))
-        represented_shape = (len(expected_y), len(expected_x))
-        if represented_shape != self.represented_shape:
-            message = "represented_shape does not match the source grid and spatial stride."
-            raise ValueError(message)
-        if self.y_indices != expected_y or self.x_indices != expected_x:
-            message = "Spatial indices must be the exact endpoint-preserving strided source indices."
-            raise ValueError(message)
-        if expected_y[-1] != source_shape[0] - 1 or expected_x[-1] != source_shape[1] - 1:
-            message = "Spatial indices must retain both physical endpoints."
-            raise ValueError(message)
-        object.__setattr__(self, "_index_identity_sha256", self._compute_index_identity_sha256())
 
     @property
     def index_identity_sha256(self) -> str:
         """Return the exact source-index-map identity."""
-        return self._index_identity_sha256
-
-    def _compute_index_identity_sha256(self) -> str:
-        """Compute the immutable exact source-index-map identity once."""
         encoded = json.dumps(
             {
                 "source_shape": list(self.source_shape),

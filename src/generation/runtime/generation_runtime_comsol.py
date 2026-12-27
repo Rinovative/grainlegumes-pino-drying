@@ -9,7 +9,7 @@ Responsibilities:
 Design principles:
   - Template job identity and workspace filenames are internal conventions
   - Core allocation remains explicit in every invocation
-  - Runtime-owned flags cannot be supplied through user configuration
+  - No COMSOL flag comes from user configuration
   - Every invocation, local or Slurm, requests the COMSOL batch licence
   - COMSOL general options precede the batch target so recovery files and temporaries never leave the case workspace
 
@@ -53,6 +53,7 @@ TRANSIENT_FIXED_VALUE_PARAMETERS: Final = (
     "M_v",
     "f_wet_dm_max",
     "T_flow_ref",
+    "T_kin_ref",
     "t_stop_grid",
 )
 
@@ -76,29 +77,16 @@ def resolve_comsol_executable(config: config_contract.GenerationConfig) -> str:
 
 def _comsol_parameter_arguments(
     config: config_contract.GenerationConfig,
-    scalar_handoff: scalar_handoff_contract.ScalarHandoffAdmission | None,
+    scalar_entries: tuple[scalar_handoff_contract.ScalarHandoffEntry, ...],
 ) -> list[str]:
-    """Return the exact admitted transient runtime vector or no steady flags."""
+    """Return the transient runtime vector of the case scalars, grid, time plan and fixed values, or no steady flags."""
+    names = tuple(entry.name for entry in scalar_entries)
+    if names != profiles.scalar_input_fields(config.profile.id):
+        message = f"COMSOL runtime overrides {list(names)} do not match the case-dependent scalars of {config.profile.id!r}."
+        raise ValueError(message)
     if config.profile.id == profiles.STEADY_FLOW_PROFILE:
-        if scalar_handoff is not None:
-            message = "Steady-flow COMSOL commands cannot receive a transient scalar handoff."
-            raise ValueError(message)
         return []
-    if config.profile.id != profiles.TRANSIENT_DRYING_PROFILE:
-        message = f"Unsupported simulation profile for COMSOL execution: {config.profile.id!r}."
-        raise ValueError(message)
-    if scalar_handoff is None:
-        message = "Transient COMSOL commands require one admitted scalar handoff."
-        raise ValueError(message)
-    if scalar_handoff.profile_id != config.profile.id:
-        message = "Scalar-handoff profile identity disagrees with the generation configuration."
-        raise ValueError(message)
-    entries = scalar_handoff.entries
-    names = tuple(entry.name for entry in entries)
-    if names != profiles.TRANSIENT_SCALAR_INPUT_FIELDS:
-        message = "Transient COMSOL runtime overrides do not match the canonical case-dependent contract."
-        raise ValueError(message)
-    values = tuple(scalar_handoff_contract.format_comsol_parameter(entry) for entry in entries)
+    values = tuple(scalar_handoff_contract.format_comsol_parameter(entry) for entry in scalar_entries)
     grid = config.scientific_values["grid"]
     time = config.scientific_values["time"]
     if time["start"] != 0.0 or time["regular_times"][0] != 0.0 or time["regular_times"][-1] != time["stop"]:
@@ -152,7 +140,7 @@ def build_comsol_command(
     config: config_contract.GenerationConfig,
     *,
     cores_per_case: int,
-    scalar_handoff: scalar_handoff_contract.ScalarHandoffAdmission | None = None,
+    scalar_entries: tuple[scalar_handoff_contract.ScalarHandoffEntry, ...] = (),
     batch_log_path: str = comsol_timing.COMSOL_BATCH_LOG_FILENAME,
     scratch_directory: str = SCRATCH_DIRNAME,
 ) -> list[str]:
@@ -165,18 +153,12 @@ def build_comsol_command(
     if isinstance(cores_per_case, bool) or not isinstance(cores_per_case, int) or cores_per_case < 1:
         message = f"cores_per_case must be a positive integer, got {cores_per_case!r}."
         raise ValueError(message)
-    extra_arguments = config.execution_values["runtime"]["extra_arguments"]
     for label, value in (("batch_log_path", batch_log_path), ("scratch_directory", scratch_directory)):
         if not isinstance(value, str):
             message = f"{label} must be a string."
             raise TypeError(message)
         if not value or "\x00" in value:
             message = f"{label} must be one safe non-empty path."
-            raise ValueError(message)
-    for value in extra_arguments:
-        normalized = str(value).strip().casefold()
-        if normalized in {"-batchlog", "-batchlogout"} or normalized.startswith(("-batchlog=", "-batchlogout=")):
-            message = "Runtime-owned COMSOL batch logging conflicts with configured extra arguments."
             raise ValueError(message)
     return [
         resolve_comsol_executable(config),
@@ -192,13 +174,12 @@ def build_comsol_command(
         "-job",
         COMSOL_JOB_TAG,
         *_save_arguments(config),
-        *_comsol_parameter_arguments(config, scalar_handoff),
+        *_comsol_parameter_arguments(config, scalar_entries),
         "-np",
         str(cores_per_case),
         "-batchlog",
         batch_log_path,
         "-batchlogout",
-        # Every launch, local or Slurm, draws the batch licence seat; no configuration can drop or replace it.
+        # Every launch, local or Slurm, draws the batch licence seat.
         "-usebatchlic",
-        *extra_arguments,
     ]

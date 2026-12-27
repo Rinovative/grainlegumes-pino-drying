@@ -12,16 +12,14 @@ Provides:
 - profiles: canonical simulation-profile schemas
 - provenance: scientific-source provenance admission
 - registry: typed scientific parameter registry
-- scalar_handoff: exact transient scalar-source admission and immutable entries
+- scalar_handoff: ordered transient scalar entries and their number formats
 - source: source-repository provenance validation
 - templates: configured COMSOL template byte identity
-- vocabulary: campaign, evaluation, and membership vocabulary
-- EvaluationRegime: canonical package evaluation-regime type
+- vocabulary: design and membership vocabulary
 - FieldContract: immutable named physical-field descriptor
 - IdMembership: canonical learned-membership type
 - ProfileContract: immutable profile-level field contract
 - available_profile_ids: supported simulation-profile vocabulary
-- evaluation_regimes: canonical package evaluation regimes
 - get_profile_contract: immutable profile-contract resolution
 - id_memberships: canonical learned-membership vocabulary
 """
@@ -47,12 +45,10 @@ if TYPE_CHECKING:
     from . import generation_contracts_templates as templates
     from . import generation_contracts_vocabulary as vocabulary
     from .generation_contracts_descriptors import (
-        EvaluationRegime,
         FieldContract,
         IdMembership,
         ProfileContract,
         available_profile_ids,
-        evaluation_regimes,
         get_profile_contract,
         id_memberships,
     )
@@ -75,18 +71,15 @@ _MODULES = {
 }
 _DESCRIPTOR_EXPORTS = frozenset(
     {
-        "EvaluationRegime",
         "FieldContract",
         "IdMembership",
         "ProfileContract",
         "available_profile_ids",
-        "evaluation_regimes",
         "get_profile_contract",
         "id_memberships",
     }
 )
 __all__ = [
-    "EvaluationRegime",
     "FieldContract",
     "IdMembership",
     "ProfileContract",
@@ -94,7 +87,6 @@ __all__ = [
     "campaign_identity",
     "comsol_spreadsheet",
     "descriptors",
-    "evaluation_regimes",
     "get_profile_contract",
     "id_memberships",
     "material_registry",

@@ -1,8 +1,7 @@
 """Evaluate the residuals of the transient COMSOL drying equations on gridded torch states.
 
 Responsibilities:
-  - Provide differentiable moist-air, bed and grain-moisture property functions of the transient template
-  - Name the signed two-way sorption law a Source must record for these equations to apply
+  - Provide differentiable bed and grain-moisture property functions of the transient template
   - Split the vapour, heat, surface-water, internal-water and total-water equations into storage and operator parts,
     evaluating only the equations a caller requests
   - Evaluate diffusion as a compact conservative face-flux divergence on local differences
@@ -21,7 +20,8 @@ Design principles:
 This module does NOT:
   - Choose a time discretization, residual scales, crops, reductions or loss weights
   - Bind task channel names, read configuration files or select derivative backends
-  - Own the modified-Oswin expression, which ``domain_moisture`` holds for every caller, or its numpy moisture conversions
+  - Own the modified-Oswin or the surface-rate expression or the recorded text of the laws, which ``domain_moisture`` holds for
+    every caller, or its numpy moisture conversions, or the moist-air properties, which ``domain_moist_air`` holds
 
 Notes:
   Grid:
@@ -32,9 +32,10 @@ Notes:
     heat    (rho C_p)_eff d_t T + rho_g C_p,g u . grad T - div(k_eff grad T) + h_fg m_evap
     surface f_s d_t w_s - j_int + m_evap;  internal (1 - f_s) d_t w_i + j_int
     total   the sum of the three water residuals, free of m_evap.
-  Two-way sorption (EVAPORATION_FORMULA):
-    m_evap = f_s r_s0 (w_surf - w_eq) is signed: positive evaporates surface water, negative sorbs vapour (rewetting).
+  Two-way sorption (``domain_moisture.RECORDED_LAWS``):
+    m_evap = f_s r_s (w_surf - w_eq) is signed: positive evaporates surface water, negative sorbs vapour (rewetting).
     Every equation above reads this one rate, so the vapour source, latent cooling and surface-water loss reverse with it.
+    r_s = r_s0 exp(-E_a/R (1/T - 1/T_kin_ref)) at the local T; j_int = (1 - f_s) r_is r_s (w_int - w_surf) follows it.
   Boundary residuals (W/m^2 for heat, kg/(m^2 s) for vapour), one-sided normal derivatives:
     walls x = 0 / L_x: k_eff d_x T -/+ U_wall (T - T_amb), rho_g D_eff d_x omega_v
     inlet y = 0: k_eff d_y T - rho_g C_p,g v (T - T_in), rho_g D_eff d_y omega_v - v (rho_v - rho_v,in)
@@ -48,10 +49,11 @@ Notes:
     Constant fields therefore give exactly zero, and float32 cancellation scales with the local differences, not the field level.
     float32 resolves T near 300 K only to 3.05e-5 K, about 1 W/m^3 of conduction at 3 mm spacing; residual floors need float64 states.
   Physical domain, refused outside with ``DryingDomainError`` because a property can turn non-finite there:
-    T and T_in within AIR_TEMPERATURE_RANGE, p + p_ref > 0 and the vapour mole fraction phi p_sat(T) / (p + p_ref) below 1.
+    T and T_in within ``moist_air.AIR_TEMPERATURE_RANGE``, p + p_ref > 0 and the vapour mole fraction phi p_sat(T) / (p + p_ref) below 1.
     eps_bed within [0, 1], k_gr > 0, omega_in >= 0, and the phi clip strictly inside (0, 1) after rounding to the evaluation dtype.
-    No input bound keeps w_eq and C_p,g finite, so the same check evaluates both and requires them finite.
-    The Oswin power of the clipped phi in w_eq grows with C_osw; the molar mass M_a X_a + M_v X_v of C_p,g vanishes at negative X_v if M_v > M_a.
+    No input bound keeps r_s, w_eq and C_p,g finite, so the same check evaluates them and requires them finite.
+    The exponent of r_s grows with E_a and the Oswin power of the clipped phi in w_eq with C_osw.
+    The molar mass M_a X_a + M_v X_v of C_p,g vanishes at negative X_v if M_v > M_a.
     That molar mass is also a factor of rho_g, the denominator of omega_v.
     Every other property then has bounded exponents and nonzero denominators; it turns non-finite only where arithmetic leaves the dtype range.
   Vapour convection:
@@ -73,11 +75,12 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import Tensor
 
+from src.domain import domain_moist_air as moist_air
 from src.domain import domain_moisture
 
 from .domain_physics_derivatives import PhysicalDerivatives, SpectralDerivatives, normalize_spatial_axes
@@ -87,28 +90,7 @@ if TYPE_CHECKING:
 
     from .domain_physics_derivatives import DerivativeOperator
 
-GAS_CONSTANT = 8.314462618  # J/(mol K), COMSOL R_const
-DRY_AIR_MOLAR_MASS = 0.02897  # kg/mol, template material mat1
-CELSIUS_OFFSET = 273.15
-# COMSOL saturation pressure (Heat Transfer Module Eq. 4-29): 610.7 Pa * 10^(7.5 (T - 273.15) / (T - 35.85)).
-PSAT_REFERENCE = 610.7
-PSAT_EXPONENT = 7.5
-PSAT_TEMPERATURE_OFFSET = 35.85
-# Magnus saturation pressure and humidity-ratio constant of the template's inlet conversion.
-MAGNUS_REFERENCE = 610.94
-MAGNUS_FACTOR = 17.625
-MAGNUS_OFFSET = 243.04
-HUMIDITY_RATIO_CONSTANT = 0.621945
-# Built-in Air polynomials of template material mat1 in kelvin, lowest order first.
-DRY_AIR_HEAT_CAPACITY_COEFFICIENTS = (1047.63657, -0.372589265, 9.45304214e-4, -6.02409443e-7, 1.2858961e-10)
-AIR_CONDUCTIVITY_COEFFICIENTS = (-0.00227583562, 1.15480022e-4, -7.90252856e-8, 4.11702505e-11, -7.43864331e-15)
-# Validity range in K of those polynomials; both saturation-pressure forms stay finite and positive inside it.
-AIR_TEMPERATURE_RANGE = (200.0, 1600.0)
-STEAM_HEAT_CAPACITY = 1865.0  # J/(kg K), ideal-gas steam near 300 K (assumption)
 BRUGGEMAN_EXPONENT = 1.5
-# The two-way sorption law of ``evaporation_rate``, exactly as a Source records it in ``physical_formulas["m_evap"]``.
-EVAPORATION_FORMULA: Final = "f_surf*r_surf*(w_surf-w_eq)"
-_LN_10 = math.log(10.0)
 _FIELD_RANK = 3
 _TRAILING_AXES = (1, 2)
 # The edge rule of the face-flux divergence reads three faces, and the one-sided backend stencil four nodes.
@@ -129,6 +111,7 @@ class DryingFixedValues:
     p_ref: float
     phi_clip_min: float
     phi_clip_max: float
+    T_kin_ref: float
 
     def __post_init__(self) -> None:
         """Refuse a value that is not a finite positive real number and a humidity clip not inside (0, 1)."""
@@ -169,6 +152,7 @@ class DryingCase:
     r_surf_0: Tensor
     r_int_surf: Tensor
     f_surf: Tensor
+    E_a: Tensor
     A_osw: Tensor
     B_osw: Tensor
     C_osw: Tensor
@@ -263,74 +247,6 @@ def drying_fixed_values(values: Mapping[str, Any]) -> DryingFixedValues:
     return DryingFixedValues(**resolved)
 
 
-def _polynomial(T: Tensor, coefficients: tuple[float, ...]) -> Tensor:
-    """Evaluate a polynomial with lowest-order-first coefficients by Horner's rule."""
-    result = torch.full_like(T, coefficients[-1])
-    for coefficient in reversed(coefficients[:-1]):
-        result = result * T + coefficient
-    return result
-
-
-def saturation_pressure(T: Tensor) -> Tensor:
-    """Return COMSOL's saturation pressure in Pa at temperature ``T`` in K."""
-    return PSAT_REFERENCE * torch.exp(_LN_10 * PSAT_EXPONENT * (T - CELSIUS_OFFSET) / (T - PSAT_TEMPERATURE_OFFSET))
-
-
-def saturation_pressure_magnus(T: Tensor) -> Tensor:
-    """Return the Magnus saturation pressure in Pa of the template's inlet conversion."""
-    celsius = T - CELSIUS_OFFSET
-    return MAGNUS_REFERENCE * torch.exp(MAGNUS_FACTOR * celsius / (celsius + MAGNUS_OFFSET))
-
-
-def saturation_concentration(T: Tensor) -> Tensor:
-    """Return the saturation vapour concentration ``p_sat / (R T)`` in mol/m^3."""
-    return saturation_pressure(T) / (GAS_CONSTANT * T)
-
-
-def _saturation_concentration_log_slope(T: Tensor) -> Tensor:
-    """Return ``d ln(c_sat) / dT`` in 1/K."""
-    return _LN_10 * PSAT_EXPONENT * (CELSIUS_OFFSET - PSAT_TEMPERATURE_OFFSET) / (T - PSAT_TEMPERATURE_OFFSET).square() - 1.0 / T
-
-
-def vapour_density(phi: Tensor, T: Tensor, M_v: float) -> Tensor:
-    """Return the vapour mass concentration ``rho_v = M_v phi c_sat(T)`` in kg/m^3."""
-    return M_v * phi * saturation_concentration(T)
-
-
-def vapour_mole_fraction(phi: Tensor, T: Tensor, p_abs: Tensor) -> Tensor:
-    """Return ``X_v = phi p_sat(T) / p_A`` for absolute pressure ``p_abs`` in Pa."""
-    return phi * saturation_pressure(T) / p_abs
-
-
-def moist_air_density(phi: Tensor, T: Tensor, p_abs: Tensor, M_v: float) -> Tensor:
-    """Return the ideal-gas moist-air density ``p_A (M_a X_a + M_v X_v) / (R T)`` in kg/m^3."""
-    X_v = vapour_mole_fraction(phi, T, p_abs)
-    return p_abs / (GAS_CONSTANT * T) * (DRY_AIR_MOLAR_MASS * (1.0 - X_v) + M_v * X_v)
-
-
-def vapour_mass_fraction(phi: Tensor, T: Tensor, p_abs: Tensor, M_v: float) -> Tensor:
-    """Return ``omega_v = rho_v / rho_g``."""
-    return vapour_density(phi, T, M_v) / moist_air_density(phi, T, p_abs, M_v)
-
-
-def dry_air_heat_capacity(T: Tensor) -> Tensor:
-    """Return the template's dry-air ``C_p,a(T)`` in J/(kg K)."""
-    return _polynomial(T, DRY_AIR_HEAT_CAPACITY_COEFFICIENTS)
-
-
-def air_conductivity(T: Tensor) -> Tensor:
-    """Return the template's dry-air conductivity ``k_air(T)`` in W/(m K)."""
-    return _polynomial(T, AIR_CONDUCTIVITY_COEFFICIENTS)
-
-
-def moist_air_heat_capacity(phi: Tensor, T: Tensor, p_abs: Tensor, M_v: float) -> Tensor:
-    """Return the mass-weighted mixture ``C_p,g = (M_a X_a C_p,a + M_v X_v C_p,v) / M_m`` in J/(kg K)."""
-    X_v = vapour_mole_fraction(phi, T, p_abs)
-    X_a = 1.0 - X_v
-    molar_mass = X_a * DRY_AIR_MOLAR_MASS + X_v * M_v
-    return (DRY_AIR_MOLAR_MASS * X_a * dry_air_heat_capacity(T) + M_v * X_v * STEAM_HEAT_CAPACITY) / molar_mass
-
-
 def effective_diffusivity(eps_bed: Tensor, D_v_air: float) -> Tensor:
     """Return the Bruggeman effective vapour diffusivity ``eps^1.5 D_v_air`` in m^2/s."""
     return eps_bed.pow(BRUGGEMAN_EXPONENT) * D_v_air
@@ -338,7 +254,7 @@ def effective_diffusivity(eps_bed: Tensor, D_v_air: float) -> Tensor:
 
 def effective_conductivity(T: Tensor, eps_bed: Tensor, k_gr: Tensor) -> Tensor:
     """Return the Maxwell-Eucken bed conductivity in W/(m K), grain continuous and air dispersed."""
-    k_air = air_conductivity(T)
+    k_air = moist_air.air_conductivity(T)
     difference = k_gr - k_air
     return k_gr * (2.0 * k_gr + k_air - 2.0 * eps_bed * difference) / (2.0 * k_gr + k_air + eps_bed * difference)
 
@@ -356,7 +272,7 @@ def effective_heat_capacity(
     M_v: float,
 ) -> Tensor:
     """Return ``(rho C_p)_eff = rho_bd c_p,gr + c_p,w w_gr + eps rho_g C_p,g`` in J/(m^3 K)."""
-    gas = moist_air_density(phi, T, p_abs, M_v) * moist_air_heat_capacity(phi, T, p_abs, M_v)
+    gas = moist_air.moist_air_density(phi, T, p_abs, M_v) * moist_air.moist_air_heat_capacity(phi, T, p_abs, M_v)
     return rho_bu_dry * cp_gr_dry + cp_w * w_gr + eps_bed * gas
 
 
@@ -379,24 +295,29 @@ def equilibrium_water(phi: Tensor, T: Tensor, case: DryingCase, fixed: DryingFix
     return case.rho_bu_dry * oswin_dry_basis_moisture(phi, T, case.A_osw, case.B_osw, case.C_osw, clip=clip)
 
 
-def internal_transfer(state: DryingState, case: DryingCase) -> Tensor:
-    """Return ``j_int = (1 - f_s) r_is r_s0 (w_int - w_surf)`` in kg/(m^3 s), internal to surface."""
-    return (1.0 - case.f_surf) * case.r_int_surf * case.r_surf_0 * (state.w_int - state.w_surf)
+def surface_rate(state: DryingState, case: DryingCase, fixed: DryingFixedValues) -> Tensor:
+    """Return the surface rate ``r_s = r_s0 exp(-E_a/R (1/T - 1/T_kin_ref))`` in 1/s at the local temperature."""
+    return domain_moisture.surface_rate(state.T, case.r_surf_0, case.E_a, fixed.T_kin_ref)
+
+
+def internal_transfer(state: DryingState, case: DryingCase, fixed: DryingFixedValues) -> Tensor:
+    """Return ``j_int = (1 - f_s) r_is r_s (w_int - w_surf)`` in kg/(m^3 s), internal to surface."""
+    return (1.0 - case.f_surf) * case.r_int_surf * surface_rate(state, case, fixed) * (state.w_int - state.w_surf)
 
 
 def evaporation_rate(state: DryingState, case: DryingCase, fixed: DryingFixedValues) -> Tensor:
-    """Return the signed two-way sorption ``m_evap = f_s r_s0 (w_surf - w_eq)`` in kg/(m^3 s) of ``EVAPORATION_FORMULA``.
+    """Return the signed two-way sorption ``m_evap = f_s r_s (w_surf - w_eq)`` in kg/(m^3 s) of ``domain_moisture.RECORDED_LAWS``.
 
     Positive is evaporation, negative is sorption from the vapour (rewetting).
     """
-    return case.f_surf * case.r_surf_0 * (state.w_surf - equilibrium_water(state.phi, state.T, case, fixed))
+    return case.f_surf * surface_rate(state, case, fixed) * (state.w_surf - equilibrium_water(state.phi, state.T, case, fixed))
 
 
 def inlet_vapour_density(T_in: Tensor, omega_in: Tensor, fixed: DryingFixedValues) -> Tensor:
     """Return ``rho_v,in`` from the inlet humidity ratio: Magnus relative humidity, then COMSOL's ``c_sat``."""
-    vapour_pressure = fixed.p_ref * omega_in / (HUMIDITY_RATIO_CONSTANT + omega_in)
-    phi_in = vapour_pressure / saturation_pressure_magnus(T_in)
-    return vapour_density(phi_in, T_in, fixed.M_v)
+    vapour_pressure = fixed.p_ref * omega_in / (moist_air.HUMIDITY_RATIO_CONSTANT + omega_in)
+    phi_in = vapour_pressure / moist_air.saturation_pressure_magnus(T_in)
+    return moist_air.vapour_density(phi_in, T_in, fixed.M_v)
 
 
 def _require_backend(derivatives: DerivativeOperator, *, boundary: bool) -> None:
@@ -468,17 +389,18 @@ def validate_inputs(
     if not 0.0 < clip[0] < clip[1] < 1.0:
         msg = f"The phi clip ({fixed.phi_clip_min}, {fixed.phi_clip_max}) rounds to {tuple(clip)} in {reference.dtype}, not strictly inside (0, 1)."
         raise ValueError(msg)
-    low, high = AIR_TEMPERATURE_RANGE
+    low, high = moist_air.AIR_TEMPERATURE_RANGE
     p_abs = case.p + fixed.p_ref
     domain = {
         f"state.T within {low:g}-{high:g} K": _within(state.T, low, high),
         "absolute pressure case.p + p_ref > 0": p_abs > 0,
-        "vapour mole fraction phi p_sat(T) / (case.p + p_ref) < 1": vapour_mole_fraction(state.phi, state.T, p_abs) < 1,
+        "vapour mole fraction phi p_sat(T) / (case.p + p_ref) < 1": moist_air.vapour_mole_fraction(state.phi, state.T, p_abs) < 1,
         "case.eps_bed within [0, 1]": _within(case.eps_bed, 0.0, 1.0),
         "case.k_gr > 0": case.k_gr > 0,
-        # No input bound keeps these two properties finite; see the module Notes.
+        # No input bound keeps these three properties finite; see the module Notes.
+        "surface rate r_surf finite": torch.isfinite(surface_rate(state, case, fixed)),
         "Oswin equilibrium water w_eq finite": torch.isfinite(equilibrium_water(state.phi, state.T, case, fixed)),
-        "moist-air heat capacity C_p,g finite": torch.isfinite(moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v)),
+        "moist-air heat capacity C_p,g finite": torch.isfinite(moist_air.moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v)),
     }
     if inlet is not None:
         domain |= {f"inlet T_in within {low:g}-{high:g} K": _within(inlet[0], low, high), "inlet omega_in >= 0": inlet[1] >= 0}
@@ -602,8 +524,8 @@ def interior_storage(
     # Parts several equations share are evaluated once, and only for a requested equation.
     @functools.cache
     def vapour() -> Tensor:
-        T_rate_part = chi * state.phi * _saturation_concentration_log_slope(state.T) * rates.T
-        return case.eps_bed * fixed.M_v * saturation_concentration(state.T) * (rates.phi + T_rate_part)
+        T_rate_part = chi * state.phi * moist_air.saturation_concentration_log_slope(state.T) * rates.T
+        return case.eps_bed * fixed.M_v * moist_air.saturation_concentration(state.T) * (rates.phi + T_rate_part)
 
     def heat() -> Tensor:
         w_gr = case.f_surf * state.w_surf + (1.0 - case.f_surf) * state.w_int
@@ -678,13 +600,13 @@ def interior_operator(
     step_y = _grid_spacing(spacing_y, state.T, "spacing_y")
     p_abs = case.p + fixed.p_ref
     # Parts several equations share are evaluated once, and only for a requested equation.
-    rho_g = functools.cache(lambda: moist_air_density(state.phi, state.T, p_abs, fixed.M_v))
-    j_int = functools.cache(lambda: internal_transfer(state, case))
+    rho_g = functools.cache(lambda: moist_air.moist_air_density(state.phi, state.T, p_abs, fixed.M_v))
+    j_int = functools.cache(lambda: internal_transfer(state, case, fixed))
     m_evap = functools.cache(lambda: evaporation_rate(state, case, fixed))
 
     @functools.cache
     def vapour_transport() -> Tensor:
-        rho_v = vapour_density(state.phi, state.T, fixed.M_v)
+        rho_v = moist_air.vapour_density(state.phi, state.T, fixed.M_v)
         rho_v_x, rho_v_y = _advective_gradient(derivatives, rho_v, step_x, step_y)
         vapour_diffusion = _face_flux_divergence(rho_g() * effective_diffusivity(case.eps_bed, fixed.D_v_air), rho_v / rho_g(), step_x, step_y)
         return case.u * rho_v_x + case.v * rho_v_y - vapour_diffusion
@@ -692,7 +614,7 @@ def interior_operator(
     def heat() -> Tensor:
         T_x, T_y = _advective_gradient(derivatives, state.T, step_x, step_y)
         conduction = _face_flux_divergence(effective_conductivity(state.T, case.eps_bed, case.k_gr), state.T, step_x, step_y)
-        volumetric_capacity = rho_g() * moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v)
+        volumetric_capacity = rho_g() * moist_air.moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v)
         heat_transport = volumetric_capacity * (case.u * T_x + case.v * T_y) - conduction
         return heat_transport + fixed.h_fg * m_evap()
 
@@ -755,14 +677,14 @@ def boundary_residuals(
     step_x = _grid_spacing(spacing_x, state.T, "spacing_x")
     step_y = _grid_spacing(spacing_y, state.T, "spacing_y")
     p_abs = case.p + fixed.p_ref
-    rho_v = vapour_density(state.phi, state.T, fixed.M_v)
-    rho_g = moist_air_density(state.phi, state.T, p_abs, fixed.M_v)
+    rho_v = moist_air.vapour_density(state.phi, state.T, fixed.M_v)
+    rho_g = moist_air.moist_air_density(state.phi, state.T, p_abs, fixed.M_v)
     diffusion = rho_g * effective_diffusivity(case.eps_bed, fixed.D_v_air)
     conductivity = effective_conductivity(state.T, case.eps_bed, case.k_gr)
     T_left, T_right, T_inlet, T_outlet = _edge_normal_derivatives(derivatives, state.T, step_x, step_y)
     omega_left, omega_right, omega_inlet, omega_outlet = _edge_normal_derivatives(derivatives, rho_v / rho_g, step_x, step_y)
     wall_loss = fixed.U_wall * (state.T - case.T_amb)
-    inflow_enthalpy = rho_g * moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v) * case.v * (state.T - T_in)
+    inflow_enthalpy = rho_g * moist_air.moist_air_heat_capacity(state.phi, state.T, p_abs, fixed.M_v) * case.v * (state.T - T_in)
     inflow_vapour = case.v * (rho_v - inlet_vapour_density(T_in, omega_in, fixed))
     return DryingBoundaryResiduals(
         left_wall_heat=conductivity[..., 1:-1, 0] * T_left - wall_loss[..., 1:-1, 0],

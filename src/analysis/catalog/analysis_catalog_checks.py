@@ -25,7 +25,6 @@ import pandas as pd
 import torch
 
 from src import domain
-from src.analysis.component_checks import component_checks_increments as increments
 from src.analysis.component_checks import component_checks_plots as plots
 from src.analysis.component_checks import component_checks_sources as sources
 from src.analysis.component_checks import component_checks_steady as steady
@@ -72,6 +71,7 @@ def _reference() -> sources.SteadyReference:
         membership="train",
         case_ids=tuple(f"lentil__case_{index:04d}__digest" for index in range(cases)),
         material_families=("lentil",) * cases,
+        template_sha256=("0" * 64,) * cases,
         input_fields=tuple(task.input_names),
         output_fields=tuple(task.output_names),
         inputs=inputs,
@@ -89,7 +89,7 @@ def _backend_fields() -> dict[str, steady.SteadyResidualFields]:
 
 def _draw_map_grid_03() -> object:
     fields = list(_backend_fields().values())
-    return plots.plot_residual_maps(fields, case_index=0, case_label=_reference().case_labels[0], extent=_EXTENT)
+    return plots.plot_residual_maps(fields, case_index=0, case_label="lentil/case_0000", extent=_EXTENT)
 
 
 def _draw_time_series_03() -> object:
@@ -176,6 +176,11 @@ def _draw_line_relationship_06() -> object:
     return training.plot_break_even(costs)
 
 
+def _draw_line_relationship_07() -> object:
+    profiles = pd.DataFrame({"nominal": [6.0, 12.0, 17.0], "slow": [7.0, 11.0, 16.5], "fast": [6.0, 13.0, 17.0]}, index=[0.0, 45.0, 120.0])
+    return plots.plot_measured_column(profiles, ((5.0, 6.2), (45.0, 11.5), (115.0, 17.2)))
+
+
 def _draw_scatter_parity_02() -> object:
     residuals = steady.summarize_reference_residuals(_reference(), crops=(0, 1, 2))
     return plots.plot_reference_terms(residuals, settings=_SETTINGS)
@@ -186,7 +191,7 @@ def _draw_scatter_parity_03() -> object:
 
 
 def _draw_bar_compare_01() -> object:
-    terms = steady.momentum_term_table(_backend_fields(), case_labels=_reference().case_labels, crops=(2,))
+    terms = steady.momentum_term_table(_backend_fields(), case_ids=_reference().case_ids, crops=(2,))
     return plots.plot_term_decomposition(terms)
 
 
@@ -202,24 +207,11 @@ def _draw_spectral_04() -> object:
 
 
 def _draw_table_03() -> object:
-    index = pd.MultiIndex.from_product([("fd", "fc"), (0, 1, 2)], names=["backend", "crop"])
-    crop = pd.DataFrame(
-        {"momentum_floor_median": [3.0, 2.0, 1.0, 3.0, 2.0, 1.0], "smooth_1pct_ratio_median": [10.0, 100.0, 300.0, 5.0, 50.0, 99.9]}, index=index
-    )
-    timed = pd.DataFrame({"device": ["cpu", "cpu"], "backend": ["fd", "fc"], "status": ["measured"] * 2, "median_ms": [10.0, 20.0]})
-    modes = pd.DataFrame(
-        [
-            {"field": "p", "axis": axis, "config": None, "modes_y": count if axis == "y" else None, "modes_x": count if axis == "x" else None}
-            | {"padding": 0.0, "relative_l2": error, "edge_relative": error}
-            for axis in ("y", "x")
-            for count, error in ((8, 2e-3), (16, 1e-3), (32, 1e-4))
-        ]
-    )
-    stride = pd.DataFrame(
-        {"stride": [1, 2, 4], "status": ["admissible", "admissible", "refused: endpoint"], "max_normalized_rmse": [0.0, 1e-3, math.nan]}
-    )
-    tables = increments.TransientComponentTables(spectral=modes, stride=stride, increments=pd.DataFrame(), time_steps=pd.DataFrame())
-    return summary.summary_table(crop=crop, timing=timed, steady_modes=modes, transient=tables)
+    crops = pd.MultiIndex.from_product([("fc", "fd"), (0, 1, 2)], names=["backend", "crop"])
+    shares = pd.DataFrame([[0.5, 0.1, 0.05, 0.005, 1e-3, 9e-4]], index=["case 1"], columns=crops)
+    modes = pd.MultiIndex.from_product([("48 x 48", "64 x 64"), (0.0, 0.05, 0.1)], names=["modes", "padding"])
+    approximation = pd.DataFrame([[0.09, 0.02, 0.02, 0.08, 0.006, 0.007]], index=["case 1"], columns=modes)
+    return summary.steady_decisions(shares=shares, approximation=approximation, solver=pd.DataFrame({"mirror": [1e-13]}), walls=(None, 0.98, 0.0))
 
 
 def _draw_table_04() -> object:
@@ -246,10 +238,11 @@ ENTRIES: Final[tuple[CatalogPlot, ...]] = (
     ),
     CatalogPlot("line-relationship_05", "Learning curve", (f"{_TRAINING}.plot_learning_curve",), _draw_line_relationship_05),
     CatalogPlot("line-relationship_06", "Break-even", (f"{_TRAINING}.plot_break_even",), _draw_line_relationship_06),
+    CatalogPlot("line-relationship_07", "Measured profile with solution and range", (f"{_PLOTS}.plot_measured_column",), _draw_line_relationship_07),
     CatalogPlot("scatter-parity_02", "Reference residual terms", (f"{_PLOTS}.plot_reference_terms",), _draw_scatter_parity_02),
     CatalogPlot("scatter-parity_03", "Perturbation sensitivity ranges", (f"{_PLOTS}.plot_sensitivity",), _draw_scatter_parity_03),
     CatalogPlot("bar-compare_01", "Reference momentum decomposition", (f"{_PLOTS}.plot_term_decomposition",), _draw_bar_compare_01),
     CatalogPlot("spectral_04", "Retained-mode error", (f"{_PLOTS}.plot_mode_curves",), _draw_spectral_04),
-    CatalogPlot("table_03", "Component checks", ("src.analysis.component_checks.component_checks_summary.summary_table",), _draw_table_03),
+    CatalogPlot("table_03", "Component checks", ("src.analysis.component_checks.component_checks_summary.steady_decisions",), _draw_table_03),
     CatalogPlot("table_04", "Training inspection", ("src.experiments.experiments_notebook_support.prepare_run_inspection_tables",), _draw_table_04),
 )

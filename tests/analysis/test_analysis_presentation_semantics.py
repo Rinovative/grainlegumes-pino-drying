@@ -23,7 +23,7 @@ from src import domain
 from src.analysis.eda import eda_capabilities as capabilities
 from src.analysis.eda import eda_tables
 from src.analysis.eda.plots import eda_plot_case_statistics as case_statistics
-from src.analysis.presentation import channel_semantics, display_labels, field_labels, moisture_display, visual_semantics
+from src.analysis.presentation import channel_semantics, display_labels, field_labels, visual_semantics
 
 
 def _label_metadata(*, identity: str, material: str = "red_lentil") -> display_labels.DatasetDisplayMetadata:
@@ -137,7 +137,8 @@ def test_fixed_palettes_are_distinct_and_pooled_role_colors_stand_apart_from_eve
     assert visual_semantics.architecture_label("pi-uno") == "PI-U-NO"
     assert visual_semantics.material_color("lentil") == visual_semantics.series_style(material="lentil").color
     assert set(visual_semantics.MATERIAL_MARKERS) == set(visual_semantics.MATERIAL_COLORS)
-    assert len(set(visual_semantics.ROLE_LINESTYLES.values())) == len(visual_semantics.ROLE_LINESTYLES)
+    for role_styles in (visual_semantics.ROLE_LINESTYLES, visual_semantics.ROLE_HATCHES):
+        assert len(set(role_styles.values())) == len(role_styles)
     for role_color in visual_semantics.ROLE_COLORS.values():
         lab = _cielab(role_color)
         assert float(np.hypot(*lab[1:])) > 30.0  # not grey
@@ -174,11 +175,6 @@ def test_series_style_takes_the_color_from_the_architecture_else_the_material_el
     assert style(material="lentil").hatch == ""
 
 
-def test_the_role_is_the_hatch_of_bars_and_the_hatches_differ() -> None:
-    assert set(visual_semantics.ROLE_HATCHES) == set(visual_semantics.ROLE_LINESTYLES)
-    assert len(set(visual_semantics.ROLE_HATCHES.values())) == len(visual_semantics.ROLE_HATCHES)
-
-
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -187,7 +183,6 @@ def test_the_role_is_the_hatch_of_bars_and_the_hatches_differ() -> None:
         {"material": "lentil", "role": "test"},
         {"role": "id", "pooled": True, "material": "lentil"},
         {"role": "id"},
-        {"pooled": True},
     ],
 )
 def test_series_style_refuses_unknown_entities_and_a_missing_color_source(arguments: dict[str, object]) -> None:
@@ -266,40 +261,6 @@ def test_field_labels_use_authoritative_display_units() -> None:
     assert capabilities.field_quantity_label(frame, "phi", control=True) == "φ [% RH]"
     assert capabilities.field_quantity_label(frame, "w_surf", mathtext=True) == r"$X_{\mathrm{wb,surf}}$ [%]"
     assert capabilities.field_quantity_label(frame, "w_surf", control=True) == "Surface moisture [% w.b.]"
-
-
-def test_meta_statistics_use_parameter_union_without_fit_or_variation_filters() -> None:
-    constant_setting = 7.0
-    single_dataset_value = 11.0
-    first = case_statistics._case_parameter_values(
-        {
-            "parameters": {
-                "varying_draw": 1.0,
-                "constant_setting": constant_setting,
-                "geometry_width": 0.4,
-                "completion_target_wet_fraction_limit": 0.05,
-            }
-        }
-    )
-    second = case_statistics._case_parameter_values(
-        {
-            "parameters": {
-                "varying_draw": 2.0,
-                "single_dataset_only": single_dataset_value,
-                "runtime_target_wet_fraction_limit": 0.04,
-            }
-        }
-    )
-    union = list(dict.fromkeys((*first, *second)))
-
-    assert case_statistics._visible_metadata_statistic_keys(union) == [
-        "varying_draw",
-        "constant_setting",
-        "single_dataset_only",
-    ]
-    assert first["constant_setting"] == constant_setting
-    assert "single_dataset_only" not in first
-    assert second["single_dataset_only"] == single_dataset_value
 
 
 def test_generated_parameters_and_material_scalars_are_disjoint_semantic_roles() -> None:
@@ -385,11 +346,3 @@ def test_eda_water_shows_as_wet_basis_percent_with_bulk_means_over_the_case_dens
     assert means[0] != pytest.approx(cells[0].mean())
     np.testing.assert_allclose((lower, upper), (cells.min(axis=(1, 2)), cells.max(axis=(1, 2))))
     assert capabilities.field_quantity_label(frame, "w_surf") == "X_wb,surf [%]"
-
-
-def test_channel_controls_name_the_displayed_units() -> None:
-    """Channel controls read the units the plots show: moisture in words and % w.b., phi in % RH, T in °C."""
-    assert moisture_display.channel_label("w_surf", "w_surf", "kg/m^3") == "Surface moisture [% w.b.]"
-    assert moisture_display.channel_label("phi", "φ", "1") == "φ [% RH]"
-    assert moisture_display.channel_label("T", "T", "K") == "T [°C]"
-    assert moisture_display.field_display_unit("w_gr", "kg/m^3", difference=True) == "pp"

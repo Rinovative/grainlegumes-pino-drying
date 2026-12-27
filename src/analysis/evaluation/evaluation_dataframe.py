@@ -1,10 +1,9 @@
 """Build and compare steady evaluation tables from the current artifact contract.
 
 Responsibilities:
-  - Admit only exact current artifact tables and provenance metadata
+  - Admit only tables with exactly the current artifact columns
   - Treat complete provenance as table and attached provenance agreeing, not as run, timing, or role admission
-  - Preserve exact normalized_group_macro_rmse sufficient-statistic aggregates
-  - Admit per-case prediction validity: NaN metrics only for non-finite predictions
+  - Recompute the normalized_group_macro_rmse aggregate and the prediction validity from the rows and match the recorded ones
   - Flatten source metadata without colliding with authoritative columns
   - Validate task, objective, units, formulas, role, membership and recorded analysis producer before plots
   - Hold the material cuts of a pooled series to one exact grid, as the cases of one artifact are
@@ -12,7 +11,7 @@ Responsibilities:
 Design principles:
   - An evaluation table pairs its rows with one immutable SteadyEvaluationMetadata record; nested documents are
     read-only snapshots shared by reference
-  - An exact-grid proof is reused only through the session that binds the table, after its payload witnesses still match
+  - Exact grids are read once per session that binds the table; every read checks the payload digest
   - Plot modules consume this module instead of recreating scientific identities
   - Per-case relative metrics remain secondary to the runtime primary objective
   - Architecture and physics enablement are comparison dimensions
@@ -28,8 +27,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
-from numbers import Integral, Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -96,15 +93,6 @@ _STEADY_PHYSICS_COLUMNS = frozenset(
         *PRESSURE_BOUNDARY_METRICS,
     }
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _ExactGridCache:
-    """Exact grids admitted against a table's payload witnesses, held in the binding of the session that owns the table."""
-
-    witnesses: tuple[tuple[str, int, int], ...]
-    members: tuple[tuple[int, int, int], ...]
-    grids: tuple[display_grid.SpatialGridIdentity, ...]
 
 
 class ComparisonCompatibilityError(ValueError):
@@ -188,109 +176,23 @@ def _mapping(value: Any, *, label: str) -> Mapping[str, Any]:
     return value
 
 
-def _string_sequence(
-    value: Any,
-    *,
-    label: str,
-    require_unique: bool = False,
-) -> tuple[str, ...]:
-    """
-    Normalize one list/tuple/NumPy sequence to non-empty strings.
-
-    Scalars, blank elements, and malformed containers fail. Callers may request
-    duplicate rejection for semantic field-name contracts while units may repeat.
-    """
-    if isinstance(value, np.ndarray):
-        value = value.tolist()
-    if not isinstance(value, (list, tuple)) or not value or any(not isinstance(item, str) or not item for item in value):
-        msg = f"{label} must be a non-empty sequence of strings."
-        raise TypeError(msg)
-    result = tuple(value)
-    if require_unique and len(result) != len(set(result)):
-        msg = f"{label} contains duplicate names."
-        raise ValueError(msg)
-    return result
-
-
-def _validate_metric_values(frame: pd.DataFrame, columns: set[str], *, counts: frozenset[str], valid: np.ndarray) -> None:
-    """
-    Require finite non-negative metrics for valid predictions, and NaN for every non-count metric otherwise.
-
-    A per-case relative norm may also be NaN for a valid prediction: its reference is below the floor.
-    """
-    for column in sorted(columns):
-        values = frame[column].tolist()
-        if any(isinstance(value, bool) or not isinstance(value, Real) for value in values):
-            msg = f"Evaluation artifact metric {column!r} must contain real scalar values."
-            raise TypeError(msg)
-        numeric = np.asarray(values, dtype=float)
-        reported = (valid & ~np.isnan(numeric)) if column in contracts.RELATIVE_CASE_COLUMNS else valid | (column in counts)
-        if not np.isfinite(numeric[reported]).all() or (numeric[reported] < 0.0).any() or not np.isnan(numeric[~reported]).all():
-            msg = f"Evaluation artifact metric {column!r} must be finite and non-negative for valid predictions and NaN otherwise."
-            raise ValueError(msg)
-
-
-def _validate_membership(frame: pd.DataFrame) -> None:
-    """
-    Prove source, split-local, and case identity columns encode saved membership.
-
-    Values must be exact integers. Split-local positions are contiguous from zero,
-    case IDs equal source index plus one, and source membership has no duplicates.
-    """
-    values = {name: frame[name].tolist() for name in ("source_index", "split_local_index", "case_index")}
-    flattened = tuple(value for column in values.values() for value in column)
-    if any(isinstance(value, bool) or not isinstance(value, (int, np.integer)) for value in flattened):
-        msg = "Artifact identity columns must contain integers."
-        raise TypeError(msg)
-    source = tuple(int(value) for value in values["source_index"])
-    local = tuple(int(value) for value in values["split_local_index"])
-    cases = tuple(int(value) for value in values["case_index"])
-    if local != tuple(range(len(frame))):
-        msg = "Artifact split_local_index values must preserve contiguous membership order."
-        raise ValueError(msg)
-    if cases != tuple(value + 1 for value in source):
-        msg = "Artifact case_index values must equal source_index + 1."
-        raise ValueError(msg)
-    if len(set(source)) != len(source):
-        msg = "Artifact source_index membership contains duplicates."
-        raise ValueError(msg)
-
-
 def _declared_group_metric_columns(provenance: Mapping[str, Any] | None) -> tuple[str, ...]:
     """Return persisted per-case group metric ids from evaluator provenance."""
     if provenance is None:
         return ()
-    evaluator = _mapping(provenance.get("evaluator"), label="provenance.evaluator")
-    metrics = evaluator.get("metrics")
-    if not isinstance(metrics, list):
-        msg = "Artifact evaluator metrics must be a list."
-        raise TypeError(msg)
-    columns: list[str] = []
-    for metric in metrics:
-        if not isinstance(metric, Mapping) or metric.get("kind") not in {"group_rmse", "vector_rmse"}:
-            continue
-        metric_id = metric.get("id")
-        if not isinstance(metric_id, str) or not metric_id:
-            msg = "Artifact evaluator group metric ids must be non-empty strings."
-            raise TypeError(msg)
-        columns.append(metric_id)
-    if len(columns) != len(set(columns)):
-        msg = "Artifact evaluator contains duplicate group metric ids."
-        raise ValueError(msg)
-    return tuple(columns)
+    return tuple(metric["id"] for metric in provenance["evaluator"]["metrics"] if metric.get("kind") in {"group_rmse", "vector_rmse"})
 
 
-def _validate_artifact_table(
+def _table_contract(
     frame: pd.DataFrame,
     *,
     provenance: Mapping[str, Any] | None,
 ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """
-    Admit one non-empty Parquet frame against the closed current contract.
+    Return the task, output fields and units of one non-empty Parquet frame that has exactly the current columns.
 
-    The validator fixes task/output semantics from the first row, requires them
-    on every row, rejects every unexpected column, verifies finite non-negative
-    metrics, and proves exact saved membership order.
+    The writer checked the values and records them in every row alike, and the
+    manifest digest binds them, so only the column set is checked here.
     """
     if not frame.columns.is_unique:
         duplicates = sorted(set(frame.columns[frame.columns.duplicated()].tolist()))
@@ -304,54 +206,24 @@ def _validate_artifact_table(
         msg = f"Evaluation artifact table is missing required schema columns: {missing_base}."
         raise ValueError(msg)
 
-    task_values = frame["task_id"].tolist()
-    if any(not isinstance(value, str) or not value for value in task_values) or len(set(task_values)) != 1:
-        msg = "Evaluation artifact table must contain one non-empty task_id."
-        raise ValueError(msg)
-    task_id = str(task_values[0])
-    output_fields = _string_sequence(
-        frame.iloc[0].loc["output_fields"],
-        label="output_fields",
-        require_unique=True,
-    )
-    output_units = _string_sequence(frame.iloc[0].loc["output_units"], label="output_units")
-    if len(output_fields) != len(output_units):
-        msg = "Evaluation artifact output_fields and output_units lengths differ."
-        raise ValueError(msg)
-    for row_index in range(len(frame)):
-        row_fields = _string_sequence(
-            frame.iloc[row_index].loc["output_fields"],
-            label=f"row {row_index} output_fields",
-            require_unique=True,
-        )
-        row_units = _string_sequence(
-            frame.iloc[row_index].loc["output_units"],
-            label=f"row {row_index} output_units",
-        )
-        if row_fields != output_fields or row_units != output_units:
-            msg = "Evaluation artifact output fields or units change across case rows."
-            raise ValueError(msg)
+    first = frame.iloc[0]
+    task_id = str(first.loc["task_id"])
+    output_fields = tuple(str(field) for field in first.loc["output_fields"])
+    output_units = tuple(str(unit) for unit in first.loc["output_units"])
 
-    statistics = {column for field in output_fields for column in contracts.case_statistic_columns(field)}
-    metrics = {*statistics, *contracts.case_metric_columns(output_fields), *_declared_group_metric_columns(provenance)}
-    expected = set(_BASE_ARTIFACT_COLUMNS | metrics)
+    expected = {
+        *_BASE_ARTIFACT_COLUMNS,
+        *(column for field in output_fields for column in contracts.case_statistic_columns(field)),
+        *contracts.case_metric_columns(output_fields),
+        *_declared_group_metric_columns(provenance),
+    }
     if task_id == "steady_flow":
-        steady = set(_STEADY_PHYSICS_COLUMNS | {"physical_rmse_speed_magnitude", "kappa_names"})
-        expected.update(steady)
-        metrics.update(_STEADY_PHYSICS_COLUMNS | {"physical_rmse_speed_magnitude"})
+        expected.update(_STEADY_PHYSICS_COLUMNS | {"physical_rmse_speed_magnitude", "kappa_names"})
     missing = sorted(expected.difference(frame.columns))
     unexpected = sorted(set(frame.columns).difference(expected))
     if missing or unexpected:
         msg = f"Evaluation artifact table schema mismatch: missing={missing}, unexpected={unexpected}."
         raise ValueError(msg)
-    documents = [validity_contract.admit_field_prediction_validity(text, channels=output_fields) for text in frame["prediction_validity"]]
-    _validate_metric_values(
-        frame,
-        metrics,
-        counts=contracts.element_count_columns(output_fields),
-        valid=np.asarray([document["status"] == validity_contract.VALID for document in documents], dtype=bool),
-    )
-    _validate_membership(frame)
     return task_id, output_fields, output_units
 
 
@@ -432,169 +304,65 @@ def flatten_meta_scalars(
     return result
 
 
-def _aggregate_contract(
+def _provenance_record(
     provenance: Mapping[str, Any],
     *,
-    output_fields: tuple[str, ...],
-) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, float]]:
-    """Return task groups, the saved Train state scales and the reference floors from provenance."""
-    evaluator = _mapping(provenance.get("evaluator"), label="provenance.evaluator")
-    groups = contracts.output_group_payload(evaluator.get("output_groups", ()))
-    grouped_fields = tuple(field for group in groups for field in group["fields"])
-    if grouped_fields != output_fields:
-        msg = "Artifact output groups do not partition TaskSpec output fields in order."
-        raise ComparisonCompatibilityError(msg)
-    normalizer = _mapping(provenance.get("normalizer"), label="provenance.normalizer")
-    raw_scales = _mapping(normalizer.get("output_scales"), label="provenance.normalizer.output_scales")
-    if set(raw_scales) != set(output_fields):
-        msg = "Artifact Train scales do not map exactly the output fields."
-        raise ComparisonCompatibilityError(msg)
-    evidence = _mapping(evaluator.get("metric_evidence"), label="provenance.evaluator.metric_evidence")
-    floors = contracts.validated_train_scales(evidence.get("reference_floors"), fields=output_fields, label="reference floor")
-    return groups, contracts.validated_train_scales(raw_scales, fields=output_fields), floors
-
-
-def _validated_provenance(
-    provenance: Mapping[str, Any],
-    *,
+    rows: pd.DataFrame,
     task_id: str,
     output_fields: tuple[str, ...],
     output_units: tuple[str, ...],
-    aggregate: Mapping[str, Any],
-) -> dict[str, Any]:
+    artifact_root: str | None,
+) -> table_records.SteadyEvaluationMetadata:
     """
-    Admit the provenance fields consumed by the public analysis surface.
+    Return the record of a table with complete provenance, once both describe the same task, fields, objective and role.
 
-    Task/field/unit contracts, group objective, aggregate evidence, split
-    role, dataset fingerprint, and positive model counts must agree with the
-    already validated Parquet table. Scientific contradictions raise
-    :class:`ComparisonCompatibilityError`.
+    The aggregate and the prediction validity are recomputed from the rows and must equal the recorded ones.
     """
-    payload = dict(provenance)
-    run = _mapping(payload.get("run"), label="provenance.run")
-    evaluator = _mapping(payload.get("evaluator"), label="provenance.evaluator")
-    if run.get("task") != task_id:
+    evaluator = provenance["evaluator"]
+    if provenance["run"]["task"] != task_id:
         msg = "Artifact provenance task identity contradicts the Parquet table."
         raise ComparisonCompatibilityError(msg)
-    input_fields = _string_sequence(
-        evaluator.get("input_fields"),
-        label="provenance.evaluator.input_fields",
-        require_unique=True,
-    )
-    raw_input_units = _mapping(evaluator.get("input_units"), label="provenance.evaluator.input_units")
-    input_units = tuple(raw_input_units.get(field) for field in input_fields)
-    if any(not isinstance(unit, str) or not unit for unit in input_units):
-        msg = "Artifact provenance input units must cover every declared input field."
+    if tuple(evaluator["output_fields"]) != output_fields or tuple(evaluator["output_units"][field] for field in output_fields) != output_units:
+        msg = "Artifact provenance output fields or units contradict the Parquet table."
         raise ComparisonCompatibilityError(msg)
-    if _string_sequence(evaluator.get("output_fields"), label="provenance.evaluator.output_fields", require_unique=True) != output_fields:
-        msg = "Artifact provenance output fields contradict the Parquet table."
-        raise ComparisonCompatibilityError(msg)
-    raw_units = _mapping(evaluator.get("output_units"), label="provenance.evaluator.output_units")
-    if tuple(raw_units.get(field) for field in output_fields) != output_units:
-        msg = "Artifact provenance output units contradict the Parquet table."
-        raise ComparisonCompatibilityError(msg)
-
-    objective = _mapping(evaluator.get("objective"), label="provenance.evaluator.objective")
+    objective = evaluator["objective"]
     actual_objective = {key: objective.get(key) for key in PRIMARY_OBJECTIVE_DEFINITION}
     if actual_objective != PRIMARY_OBJECTIVE_DEFINITION:
         msg = f"Artifact primary objective is incompatible: {actual_objective!r}."
         raise ComparisonCompatibilityError(msg)
-    objective_fields = objective.get("fields")
-    resolved_fields = output_fields if objective_fields == "all" else _string_sequence(objective_fields, label="provenance objective fields")
-    if resolved_fields != output_fields:
-        msg = "Artifact primary objective fields do not match TaskSpec output semantics."
+    groups = contracts.output_group_payload(evaluator["output_groups"])
+    objective_fields = output_fields if objective.get("fields") == "all" else tuple(objective.get("fields") or ())
+    if objective_fields != output_fields or tuple(field for group in groups for field in group["fields"]) != output_fields:
+        msg = "Artifact primary objective and output groups do not cover the output fields in order."
         raise ComparisonCompatibilityError(msg)
-    output_groups, _train_scales, _floors = _aggregate_contract(payload, output_fields=output_fields)
-    if output_groups != aggregate.get("groups"):
-        msg = "Artifact aggregate output groups contradict evaluator provenance."
-        raise ComparisonCompatibilityError(msg)
-
-    stored_aggregate = _mapping(payload.get("aggregate"), label="provenance.aggregate")
-    if dict(stored_aggregate) != dict(aggregate):
-        msg = "Artifact provenance aggregate does not match exact Parquet sufficient statistics."
-        raise ComparisonCompatibilityError(msg)
-
-    split_role = payload.get("split_role")
+    split_role = provenance["split_role"]
     if split_role not in _STORED_ROLES:
         msg = f"Artifact split_role must be explicit eval, material_ood, parameter_ood or validation, got {split_role!r}."
         raise ComparisonCompatibilityError(msg)
-    selection = _mapping(payload.get("selection"), label="provenance.selection")
-    effective_count = selection.get("effective_case_count")
-    if isinstance(effective_count, bool) or not isinstance(effective_count, Integral) or int(effective_count) <= 0:
-        msg = "Artifact selection effective_case_count must be positive."
-        raise TypeError(msg)
-    dataset = _mapping(payload.get("dataset"), label="provenance.dataset")
-    if not isinstance(dataset.get("source_identities"), list) or not dataset["source_identities"]:
-        msg = "Artifact provenance dataset must bind at least one source Dataset identity."
-        raise TypeError(msg)
-    if payload.get("physics") is not None:
-        _mapping(payload["physics"], label="provenance.physics")
 
-    model = _mapping(payload.get("model"), label="provenance.model")
-    counts = _mapping(model.get("parameter_counts"), label="provenance.model.parameter_counts")
-    for name in ("total", "trainable"):
-        value = counts.get(name)
-        if isinstance(value, bool) or not isinstance(value, Integral) or int(value) <= 0:
-            msg = f"Exact model parameter count {name!r} must be a positive integer."
-            raise TypeError(msg)
-    if int(counts["trainable"]) > int(counts["total"]):
-        msg = "Trainable parameter count cannot exceed total parameter count."
-        raise ValueError(msg)
-    return payload
-
-
-def _build_steady_metadata(
-    *,
-    task_id: str,
-    output_fields: tuple[str, ...],
-    output_units: tuple[str, ...],
-    aggregate: Mapping[str, Any] | None,
-    provenance: Mapping[str, Any] | None,
-    artifact_root: str | None,
-) -> table_records.SteadyEvaluationMetadata:
-    """
-    Return the authoritative analysis contract of one evaluation table.
-
-    A table-only record carries task and field evidence and ``provenance_complete=False``. Complete provenance
-    additionally binds input fields and units, output groups, scales, floors and split role after validation; its nested
-    documents are read-only snapshots that derived tables share by reference.
-    """
-    if provenance is None:
-        return table_records.SteadyEvaluationMetadata(
-            task_id=task_id,
-            output_fields=output_fields,
-            output_units=output_units,
-            provenance_complete=False,
-            artifact_root=artifact_root,
-            normalized_group_macro_rmse=aggregate,
-        )
-    if aggregate is None:
-        msg = "Complete artifact provenance requires a finalized group objective."
-        raise RuntimeError(msg)
-    validated = _validated_provenance(
-        provenance,
-        task_id=task_id,
-        output_fields=output_fields,
-        output_units=output_units,
-        aggregate=aggregate,
-    )
-    evaluator = _mapping(validated["evaluator"], label="provenance.evaluator")
-    input_fields = _string_sequence(evaluator["input_fields"], label="provenance.evaluator.input_fields", require_unique=True)
-    input_units = _mapping(evaluator["input_units"], label="provenance.evaluator.input_units")
-    output_groups, train_scales, reference_floors = _aggregate_contract(validated, output_fields=output_fields)
+    train_scales = contracts.validated_train_scales(provenance["normalizer"]["output_scales"], fields=output_fields)
+    floors = contracts.validated_train_scales(evaluator["metric_evidence"]["reference_floors"], fields=output_fields, label="reference floor")
+    aggregate = contracts.aggregate_normalized_group_macro_rmse(rows, output_groups=groups, train_scales=train_scales, reference_floors=floors)
+    if provenance["aggregate"] != aggregate:
+        msg = "Artifact provenance aggregate does not match exact Parquet sufficient statistics."
+        raise ComparisonCompatibilityError(msg)
+    if provenance["evaluation"] != {"prediction_validity": validity_contract.table_role_prediction_validity(rows)}:
+        msg = "Artifact provenance prediction validity does not match the Parquet validity documents."
+        raise ComparisonCompatibilityError(msg)
+    input_fields = tuple(evaluator["input_fields"])
     return table_records.SteadyEvaluationMetadata(
         task_id=task_id,
         output_fields=output_fields,
         output_units=output_units,
         provenance_complete=True,
         artifact_root=artifact_root,
-        artifact_provenance=validated,
+        artifact_provenance=provenance,
         input_fields=input_fields,
-        input_units=tuple(str(input_units[field]) for field in input_fields),
-        output_groups=tuple((str(group["id"]), tuple(group["fields"])) for group in output_groups),
+        input_units=tuple(evaluator["input_units"][field] for field in input_fields),
+        output_groups=tuple((group["id"], tuple(group["fields"])) for group in groups),
         train_scales=train_scales,
-        reference_floors=reference_floors,
-        dataset_role=validated["split_role"],
+        reference_floors=floors,
+        dataset_role=split_role,
         normalized_group_macro_rmse=aggregate,
     )
 
@@ -619,13 +387,14 @@ def build_eval_df(frame_raw: pd.DataFrame | RawSteadyTable) -> SteadyTable:
     Raises
     ------
     KeyError, TypeError, ValueError, ComparisonCompatibilityError
-        If the closed table schema, membership, metric evidence, metadata names,
-        provenance, or aggregate contract is invalid.
+        If the closed table schema or the metadata names are invalid, or the
+        provenance describes another table.
 
     Notes
     -----
     Metadata may not collide with authoritative table columns. The input frame is
-    not mutated. Provenance-free inputs remain explicitly table-only. Complete
+    not mutated. Provenance-free inputs remain explicitly table-only
+    (``provenance_complete=False``, without an aggregate). Complete
     provenance means table and attached provenance agree; admission against the
     run, timing, and role happens only in ``evaluation_artifact_loader``.
 
@@ -635,30 +404,20 @@ def build_eval_df(frame_raw: pd.DataFrame | RawSteadyTable) -> SteadyTable:
     else:
         provenance, artifact_root = None, None
     frame_raw = tables.detached_rows(frame_raw)  # before the first column access, which would deep-copy incidental attrs
-    task_id, output_fields, output_units = _validate_artifact_table(
-        frame_raw,
-        provenance=provenance,
-    )
-    aggregate: dict[str, Any] | None = None
-    if provenance is not None:
-        groups, train_scales, reference_floors = _aggregate_contract(provenance, output_fields=output_fields)
-        aggregate = contracts.aggregate_normalized_group_macro_rmse(
-            frame_raw,
-            output_groups=groups,
-            train_scales=train_scales,
-            reference_floors=reference_floors,
+    task_id, output_fields, output_units = _table_contract(frame_raw, provenance=provenance)
+    if provenance is None:
+        metadata = table_records.SteadyEvaluationMetadata(
+            task_id=task_id, output_fields=output_fields, output_units=output_units, provenance_complete=False
         )
-        if provenance.get("evaluation") != {"prediction_validity": validity_contract.table_role_prediction_validity(frame_raw)}:
-            msg = "Artifact provenance prediction validity does not match the Parquet validity documents."
-            raise ComparisonCompatibilityError(msg)
-    metadata = _build_steady_metadata(
-        task_id=task_id,
-        output_fields=output_fields,
-        output_units=output_units,
-        aggregate=aggregate,
-        provenance=provenance,
-        artifact_root=None if artifact_root is None else str(artifact_root),
-    )
+    else:
+        metadata = _provenance_record(
+            provenance,
+            rows=frame_raw,
+            task_id=task_id,
+            output_fields=output_fields,
+            output_units=output_units,
+            artifact_root=None if artifact_root is None else str(artifact_root),
+        )
 
     frame = frame_raw.copy()
     meta_features = frame["meta"].apply(lambda value: flatten_meta_scalars(_parse_meta(value)))
@@ -809,58 +568,33 @@ def _require_one_artifact_grid(members: tuple[tuple[int, int, int], ...], grids:
             raise ComparisonCompatibilityError(msg) from error
 
 
-def _exact_comparison_grids(
-    frame: SteadyTable, *, session: EvaluationSession | None
-) -> tuple[tuple[tuple[int, int, int], ...], tuple[display_grid.SpatialGridIdentity, ...]]:
-    """Read each exact coordinate member once, reusing a proof the binding session holds after checking payload witnesses."""
+def _read_exact_grids(frame: SteadyTable) -> tuple[tuple[tuple[int, int, int], ...], tuple[display_grid.SpatialGridIdentity, ...]]:
+    """Read every case's exact coordinate member and refuse a table whose cases mix grids."""
     rows, metadata = frame.rows, frame.metadata
-    paths = tuple(Path(value).resolve() for value in rows["npz_path"])
-    witnesses = tuple((str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in paths)
     members = tuple(
         (int(case), int(source), int(split))
         for case, source, split in zip(rows["case_index"], rows["source_index"], rows["split_local_index"], strict=True)
     )
-    cached = None if session is None else session.grid_proof(frame)
-    if cached is not None:
-        if not isinstance(cached, _ExactGridCache):
-            msg = "Evaluation exact-grid cache is malformed; reload the artifact."
-            raise ComparisonCompatibilityError(msg)
-        if cached.witnesses != witnesses or cached.members != members:
-            msg = "Evaluation payloads or case membership changed after exact grid admission; reload the artifact."
-            raise ComparisonCompatibilityError(msg)
-        _require_one_artifact_grid(cached.members, cached.grids)
-        return cached.members, cached.grids
     grids: list[display_grid.SpatialGridIdentity] = []
-    coordinate_units = cases._coordinate_units(frame)  # noqa: SLF001
-    field_order = metadata.output_fields
-    artifact_root = metadata.artifact_root or ""
-    for path, witness in zip(paths, witnesses, strict=True):
+    coordinate_units = cases.coordinate_units(frame)
+    for path in rows["npz_path"]:
         try:
-            with (
-                contracts.open_verified_case_payload(artifact_root, metadata.artifact_provenance or {}, path) as handle,
-                np.load(handle, allow_pickle=False) as payload,
-            ):
-                if "coordinates" not in payload.files:
-                    msg = f"Current Evaluation artifact {path} lacks its exact coordinate member; rebuild the artifact."
-                    raise ComparisonCompatibilityError(msg)
+            verified = contracts.verified_case_payload(metadata.artifact_root or "", metadata.artifact_provenance or {}, Path(path))
+            with np.load(verified, allow_pickle=False) as payload:
                 coordinates = payload["coordinates"]
-            current = path.stat()
-            if (str(path), current.st_size, current.st_mtime_ns) != witness:
-                msg = f"Evaluation payload changed during exact grid admission: {path}"
-                raise ComparisonCompatibilityError(msg)
-        except (OSError, ValueError) as error:
+            grids.append(display_grid.spatial_grid_identity(coordinates, coordinate_units=coordinate_units, field_order=metadata.output_fields))
+        except ValueError as error:
             msg = f"Evaluation coordinate member cannot be admitted from {path}: {error}"
             raise ComparisonCompatibilityError(msg) from error
-        try:
-            grids.append(display_grid.spatial_grid_identity(coordinates, coordinate_units=coordinate_units, field_order=field_order))
-        except ValueError as error:
-            msg = f"Evaluation coordinate member has an invalid grid in {path}: {error}"
-            raise ComparisonCompatibilityError(msg) from error
-    result = (members, tuple(grids))
-    _require_one_artifact_grid(*result)
-    if session is not None:
-        session.remember_grid_proof(frame, _ExactGridCache(witnesses, *result))
-    return result
+    _require_one_artifact_grid(members, tuple(grids))
+    return members, tuple(grids)
+
+
+def _exact_comparison_grids(
+    frame: SteadyTable, *, session: EvaluationSession | None
+) -> tuple[tuple[tuple[int, int, int], ...], tuple[display_grid.SpatialGridIdentity, ...]]:
+    """Return a table's case members and exact grids, read once per session that binds the table."""
+    return _read_exact_grids(frame) if session is None else session.once(frame, "exact grids", lambda: _read_exact_grids(frame))
 
 
 def validate_comparison(
@@ -884,8 +618,7 @@ def validate_comparison(
         Compare every matched steady case's exact coordinate member before a
         numerical comparison. Panel construction may defer this payload work.
     session : EvaluationSession | None, optional
-        Session binding every table, whose exact-grid proofs are reused after their witnesses still match; without
-        one, the grids are proved anew.
+        Session binding every table, which reads each table's exact grids once; without one, they are read anew.
 
     Raises
     ------
@@ -990,7 +723,7 @@ def validate_pooled_grids(datasets: Mapping[str, SteadyTable], pools: Iterable[S
 
     ``pools`` lists the keys of each pooled series: one cut per material of one model's role. Each cut passes
     ``validate_comparison`` alone, so the cases of all cuts of a series are held to one grid together, as the cases of one
-    artifact are. A supplied session that binds the cuts serves their exact-grid proofs, as in ``validate_comparison``.
+    artifact are. A supplied session that binds the cuts reads their grids once, as in ``validate_comparison``.
 
     Raises
     ------

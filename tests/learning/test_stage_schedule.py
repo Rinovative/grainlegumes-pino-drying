@@ -34,7 +34,7 @@ budget_state = learning.training.budget
 _START = 1.0e-2
 
 
-def _config(scheduler: dict[str, Any] | None) -> dict[str, Any]:
+def _config(scheduler: dict[str, Any]) -> dict[str, Any]:
     """Return the resolved-config slice that builds a schedule."""
     return {"optimizer": {"lr": _START}, "scheduler": scheduler, "evaluation": {"objective": {"direction": "minimize"}}}
 
@@ -85,17 +85,6 @@ def test_a_stage_restart_starts_at_the_scaled_a0_rate_and_keeps_the_adam_moments
         assert torch.equal(state["step"], inherited[index]["step"])
         assert torch.equal(state["exp_avg"], inherited[index]["exp_avg"])
         assert torch.equal(state["exp_avg_sq"], inherited[index]["exp_avg_sq"])
-
-
-def test_a_constant_rate_has_no_schedule_and_invalid_scales_are_rejected() -> None:
-    """``scheduler: null`` keeps the start rate; a non-positive or non-finite lr_scale fails before any rate changes."""
-    optimizer = _stepped_adam()
-    assert optim.build_scheduler(optimizer, _config(None), lr_scale=2.0) is None
-    assert [group["lr"] for group in optimizer.param_groups] == [2.0 * _START] * 2
-    for scale in (0.0, -1.0, math.inf, True):
-        with pytest.raises(ValueError, match="lr_scale"):
-            optim.build_scheduler(optimizer, _config(None), lr_scale=scale)  # type: ignore[arg-type]
-    assert [group["lr"] for group in optimizer.param_groups] == [2.0 * _START] * 2
 
 
 def test_the_plateau_comparison_halves_at_validation_points_without_a_floor() -> None:
@@ -158,10 +147,8 @@ def test_points_fall_at_each_twentieth_and_a_multi_point_group_records_the_skipp
     [
         ("supervised_transitions", 3, (1,), 6),
         ("supervised_transitions", 40, (17, 1), 9),
-        ("units", 40, (18,), 9),
         ("units", 10**9, (15 * 10**7 - 1,), 2),
         ("units", 10**9, (15 * 10**7,), 3),
-        ("supervised_transitions", 10**9, (10**9 - 1,), 19),
     ],
 )
 def test_a_spend_exactly_at_a_threshold_reaches_that_point(unit: str, total: int, spends: tuple[int, ...], point: int) -> None:

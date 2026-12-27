@@ -686,9 +686,6 @@ def plot_permeability_error_overlay(
     suffix, frame = _single_dataset(datasets, session=session)
     position = _selected_position(frame, row_position)
     case = cases.load_case(frame, position, session=session)
-    if case.permeability is None:
-        msg = "Permeability context is unavailable."
-        raise dataframe.ComparisonCompatibilityError(msg)
     selected = _resolve_display_field(frame, channel)
     reference = presentation.case_field(case, selected, source="reference")
     prediction = presentation.case_field(case, selected, source="prediction")

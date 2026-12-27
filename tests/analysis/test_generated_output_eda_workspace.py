@@ -6,7 +6,7 @@ Responsibilities:
   - Check the «material, role» labels and evaluation order of published views and the summary naming each package once
   - Check that views no token separates take their exact package key, and that the first view in manifest order opens
   - Check that a case with one regular state before its exact stop opens and its tensor inspection names the missing pair,
-    while frame admission refuses a one-state clock off its origin or without its declared interval
+    while frame admission refuses a one-state clock off its origin
 
 Design principles:
   - Failed and pending candidates stay visible without fabricated success
@@ -86,6 +86,13 @@ def _campaign() -> dict:
     }
 
 
+def _publish_campaign(monkeypatch: pytest.MonkeyPatch, rows: tuple[dict, ...], **changes: str) -> None:
+    """Let the Source catalog list one transient campaign, its description with ``changes``, whose candidates are ``rows``."""
+    catalog = sources.generation.publication.catalog
+    monkeypatch.setattr(catalog, "list_campaigns", lambda task, **_kwargs: ({**_campaign(), **changes},) if task == "transient_drying" else ())
+    monkeypatch.setattr(catalog, "list_campaign_cases", lambda *_args, **_kwargs: rows)
+
+
 def test_a_point_list_source_is_grouped_under_its_own_label_not_under_a_design_regime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A point list's ``test`` and ``parameter_ood`` support batches are bookkeeping: its cases show one label and stay admittable."""
     rows = (
@@ -94,12 +101,7 @@ def test_a_point_list_source_is_grouped_under_its_own_label_not_under_a_design_r
     )
 
     def regimes(recipe: str) -> list[str]:
-        monkeypatch.setattr(
-            sources.generation.publication.catalog,
-            "list_campaigns",
-            lambda task, **_kwargs: ({**_campaign(), "design_recipe": recipe},) if task == "transient_drying" else (),
-        )
-        monkeypatch.setattr(sources.generation.publication.catalog, "list_campaign_cases", lambda *_args, **_kwargs: rows)
+        _publish_campaign(monkeypatch, rows, design_recipe=recipe)
         return [batch.sampling_regime for batch in sources.discover_generated_output_eda_catalog(storage_root=tmp_path).batches]
 
     assert sorted(regimes(DESIGN_RECIPE)) == sorted(regimes(FORMER_DESIGN_RECIPE)) == ["parameter_ood", "test"]
@@ -112,16 +114,7 @@ def test_catalog_preserves_current_campaign_decisions_without_opening_arrays(mon
         _row("case_0002", outcome="failed"),
         _row("case_0003", outcome="pending"),
     )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaigns",
-        lambda task, **_kwargs: (_campaign(),) if task == "transient_drying" else (),
-    )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaign_cases",
-        lambda *_args, **_kwargs: rows,
-    )
+    _publish_campaign(monkeypatch, rows)
     monkeypatch.setattr(
         sources.generation.publication.catalog,
         "resolve_raw_case_reference",
@@ -132,12 +125,7 @@ def test_catalog_preserves_current_campaign_decisions_without_opening_arrays(mon
     assert catalog.discovered_candidate_count == 3
     assert len(catalog.batches) == 1
     batch = catalog.batches[0]
-    assert (
-        batch.available_case_count,
-        batch.selected_case_count,
-        batch.failed_case_count,
-        batch.incomplete_case_count,
-    ) == (1, 1, 1, 1)
+    assert (batch.available_case_count, batch.selected_case_count, batch.failed_case_count, batch.incomplete_case_count) == (1, 1, 1, 1)
     assert batch.cases[0].selector == {
         "campaign_name": "campaign-1",
         "campaign_digest": "a" * 64,
@@ -151,16 +139,7 @@ def test_catalog_preserves_current_campaign_decisions_without_opening_arrays(mon
 
 def test_workspace_uses_role_neutral_labels_and_lazy_exact_source_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     rows = (_row("case_0001", outcome="successful", selected=True),)
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaigns",
-        lambda task, **_kwargs: (_campaign(),) if task == "transient_drying" else (),
-    )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaign_cases",
-        lambda *_args, **_kwargs: rows,
-    )
+    _publish_campaign(monkeypatch, rows)
     calls = []
     admitted = SimpleNamespace(
         source_identity={"case_id": "case_0001"},
@@ -211,16 +190,7 @@ def test_failed_and_pending_source_candidates_remain_visible_without_successes(m
         _row("case_0001", outcome="failed"),
         _row("case_0002", outcome="pending"),
     )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaigns",
-        lambda task, **_kwargs: (_campaign(),) if task == "transient_drying" else (),
-    )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaign_cases",
-        lambda *_args, **_kwargs: rows,
-    )
+    _publish_campaign(monkeypatch, rows)
     monkeypatch.setattr(
         sources.generation.publication.catalog,
         "resolve_raw_case_reference",
@@ -272,32 +242,15 @@ def test_published_transient_eda_uses_actual_inputs_targets_and_bounded_cases(tr
     expected = datasets.contracts.transient.boundary_rows(inlet["schedule"], times[0], times[2], T_amb=inlet["T_amb"])
     boundary_names = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning]
     np.testing.assert_array_equal([values["boundary", name].array for name in boundary_names], expected)
-    assert {group for group, _name in values} == {
-        "state",
-        "static",
-        "boundary",
-        "scalars",
-        "next_state",
-    }
-    state_trajectories = frame.rows.loc[view.case_ids[0], "state_trajectories"]
-    assert isinstance(state_trajectories, dict)
-    states = cast("dict[str, np.ndarray]", state_trajectories)["T"]
+    assert {group for group, _name in values} == {"state", "static", "boundary", "scalars", "next_state"}
+    states = cast("dict[str, np.ndarray]", frame.rows.loc[view.case_ids[0], "state_trajectories"])["T"]
     np.testing.assert_array_equal(values["next_state", "T"].array, states[2])
     assert values["next_state", "T"].unit == "K"
-    static_fields = frame.rows.loc[view.case_ids[0], "static_fields"]
-    assert isinstance(static_fields, dict)
-    np.testing.assert_array_equal(
-        values["static", "rho_bu_dry"].array,
-        cast("dict[str, np.ndarray]", static_fields)["rho_bu_dry"],
-    )
+    static_fields = cast("dict[str, np.ndarray]", frame.rows.loc[view.case_ids[0], "static_fields"])
+    np.testing.assert_array_equal(values["static", "rho_bu_dry"].array, static_fields["rho_bu_dry"])
     assert values["static", "rho_bu_dry"].array.shape == (16, 16)
     assert all(value.array.ndim == 0 for (group, _), value in values.items() if group in {"scalars", "boundary"})
-    assert (frame.metadata.field_categories or {})["dynamic_state"] == (
-        "T",
-        "phi",
-        "w_surf",
-        "w_int",
-    )
+    assert (frame.metadata.field_categories or {})["dynamic_state"] == ("T", "phi", "w_surf", "w_int")
     assert "schedule" not in view.capabilities
     figures = (
         transient_plots.plot_state_snapshot_comparison(
@@ -437,7 +390,11 @@ def test_published_views_read_material_and_role_in_the_evaluation_order_and_name
 def test_a_case_stopping_within_its_first_stored_interval_opens_and_explains_its_missing_pair(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A case that stops at 0.1 h on a 0.25 h clock stores one regular state: its frame opens, and tensor inspection says why it has no pair."""
+    """
+    A case that stops at 0.1 h on a 0.25 h clock stores one regular state: its frame opens, and tensor inspection says why it has no pair.
+
+    The same one-state clock off its origin is refused at frame admission, the case named.
+    """
     shape = (16, 16)
     stored = datasets.contracts.transient.StoredTransientCase(
         package_case_id="c1",
@@ -445,13 +402,18 @@ def test_a_case_stopping_within_its_first_stored_interval_opens_and_explains_its
         state_time=np.zeros(1),
         stored_interval_h=0.25,
         static=np.ones((7, *shape), dtype=np.float32),
-        scalars=np.ones(8, dtype=np.float32),
+        scalars=np.ones(9, dtype=np.float32),
         T_amb=290.0,
         schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 1.0]), np.array([[300.0, 0.01], [310.0, 0.012]])),
         exact_stop_time=0.1,
         exact_stop_state=np.zeros((4, *shape), dtype=np.float32),
     )
     frame = transient.frame_from_stored_cases([(stored, {"simulation_case_id": "1" * 64})], backend="test", configured_horizon_hours=1.0)
+    clock = frame.rows.iloc[0]["time"]
+    clock["regular_state_hours"] = np.ones(1)
+    with pytest.raises(ValueError, match=r"'1{64}'.*start at t=0"):
+        transient.validate_transient_frame(frame)
+    clock["regular_state_hours"] = np.zeros(1)
     catalog = sources.PublishedDatasetEDACatalog((_package("early", ("lentil",)),), ())
     monkeypatch.setattr(sources, "discover_published_dataset_eda_catalog", lambda **_kwargs: catalog)
     monkeypatch.setattr(dataframe, "load_published_dataset_frame", lambda _manifest, **_kwargs: frame)
@@ -477,36 +439,6 @@ def test_a_case_stopping_within_its_first_stored_interval_opens_and_explains_its
         assert "one regular state" in shown
     finally:
         plt.close("all")
-
-
-def test_frame_admission_refuses_a_one_state_clock_off_its_origin_or_without_its_declared_interval() -> None:
-    """A case stored only at 1 h, or without its declared stored interval or stored times, is refused at frame admission, the case named."""
-    shape = (4, 4)
-    stored = datasets.contracts.transient.StoredTransientCase(
-        package_case_id="c1",
-        states=np.zeros((1, 4, *shape), dtype=np.float32),
-        state_time=np.zeros(1),
-        stored_interval_h=0.25,
-        static=np.ones((7, *shape), dtype=np.float32),
-        scalars=np.ones(8, dtype=np.float32),
-        T_amb=290.0,
-        schedule=domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 1.0]), np.array([[300.0, 0.01], [310.0, 0.012]])),
-        exact_stop_time=0.1,
-        exact_stop_state=np.zeros((4, *shape), dtype=np.float32),
-    )
-    frame = transient.frame_from_stored_cases([(stored, {"simulation_case_id": "early"})], backend="test", configured_horizon_hours=1.0)
-    time = frame.rows.iloc[0]["time"]
-    time["regular_state_hours"] = np.ones(1)
-    with pytest.raises(ValueError, match=r"'early'.*start at t=0"):
-        transient.validate_transient_frame(frame)
-    time["regular_state_hours"] = np.zeros(1)
-    interval = time.pop("stored_interval_hours")
-    with pytest.raises(ValueError, match=r"'early'.*stored_interval_hours"):
-        transient.validate_transient_frame(frame)
-    time["stored_interval_hours"] = interval
-    del time["regular_state_hours"]
-    with pytest.raises(ValueError, match=r"'early'.*regular_state_hours"):
-        transient.validate_transient_frame(frame)
 
 
 def _empty_partition() -> dict[str, Any]:
@@ -608,18 +540,8 @@ def test_published_steady_eda_preserves_encoded_inputs_and_boundary_support(
         generation.publication.campaign_evidence.campaign_run_manifest_path(run_id, storage_root=storage), manifest
     )
     row = generation.publication.catalog.list_campaign_cases("steady_flow", campaign.source_name, storage_root=storage)[0]
-    selector = {
-        key: row[key]
-        for key in (
-            "campaign_name",
-            "campaign_digest",
-            "material_family",
-            "case_id",
-            "case_input_id",
-            "simulation_case_id",
-            "case_hdf5_sha256",
-        )
-    }
+    keys = ("campaign_name", "campaign_digest", "material_family", "case_id", "case_input_id", "simulation_case_id", "case_hdf5_sha256")
+    selector = {key: row[key] for key in keys}
     result = datasets.packages.build_dataset_selection(
         {
             "schema_kind": "dataset_selection_request",
@@ -664,10 +586,7 @@ def test_output_workspace_uses_normal_campaign_catalog_and_case_accounting(
     generation_config_factory: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Expose normal campaign outcomes with complete case accounting."""
-    config_path, _template = generation_config_factory(
-        simulation_profile="transient_drying",
-        natural_count=1,
-    )
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying", natural_count=1)
     campaign = generation.cases.config.load_campaign_config(config_path)
     generation.lifecycle.create_campaign(campaign, storage_root=tmp_path)
     rows = tuple(
@@ -675,28 +594,15 @@ def test_output_workspace_uses_normal_campaign_catalog_and_case_accounting(
         | {"campaign_digest": campaign.campaign_digest, "source_name": campaign.source_name}
         for index, outcome in enumerate(("successful", "failed", "pending"), start=1)
     )
-    monkeypatch.setattr(
-        sources.generation.publication.catalog,
-        "list_campaign_cases",
-        lambda *_args, **_kwargs: rows,
-    )
+    monkeypatch.setattr(sources.generation.publication.catalog, "list_campaign_cases", lambda *_args, **_kwargs: rows)
     monkeypatch.setattr(workspace.panel, "build_eda_panel", lambda **_kwargs: None)
-    included = workspace.prepare_generated_output_eda_workspace(storage_root=tmp_path)
-    assert len(included.catalog.views) == 1
-    view = included.catalog.views[0]
+    (view,) = workspace.prepare_generated_output_eda_workspace(storage_root=tmp_path).catalog.views
     assert isinstance(view, selection.GeneratedOutputEDAView)
     batch = view.batch
-    assert (
-        batch.available_case_count,
-        batch.failed_case_count,
-        batch.incomplete_case_count,
-    ) == (1, 1, 1)
+    assert (batch.available_case_count, batch.failed_case_count, batch.incomplete_case_count) == (1, 1, 1)
 
 
-def test_source_versions_with_one_design_name_remain_separately_selectable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_source_versions_with_one_design_name_remain_separately_selectable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Distinguish changed Source content without changing its scientific design label."""
     campaigns = tuple({**_campaign(), "campaign_digest": digit * 64, "source_name": "campaign-1__" + digit * 16} for digit in ("a", "b"))
     by_source = {

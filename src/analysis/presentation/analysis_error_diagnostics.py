@@ -7,7 +7,7 @@ Responsibilities:
   - Name the normalized error once for every plot: its symbol and its error-map column header
 
 Design principles:
-  - Normalization divides by the saved Train scale max(sigma, floor) that training and selection use; transient w_gr uses
+  - Normalization divides by the saved Train scale that training and selection use; transient w_gr uses
     its grain-moisture group
   - Missing or invalid scale provenance yields explicit unavailability
   - A relative map whose reference RMS lies below the field's floor is unavailable, never stabilised
@@ -35,7 +35,7 @@ ErrorMode = SteadyErrorMode | TransientErrorMode
 
 NORMALIZED_ABSOLUTE_ERROR: Literal["Normalized absolute error"] = "Normalized absolute error"
 SIGNED_ERROR: Literal["Signed error"] = "Signed error"
-NORMALIZED_ERROR_SYMBOL = r"$|e|/\sigma_\mathrm{train}$"  # plot label: absolute error over the saved Train scale max(sigma, floor)
+NORMALIZED_ERROR_SYMBOL = r"$|e|/\sigma_\mathrm{train}$"  # plot label: absolute error over the saved Train scale
 NORMALIZED_ERROR_HEADER = f"Absolute error / train std {NORMALIZED_ERROR_SYMBOL}"  # error-map column header
 STEADY_ERROR_MODES: tuple[SteadyErrorMode, ...] = (SIGNED_ERROR, "MAE", "Relative [%]", NORMALIZED_ABSOLUTE_ERROR)
 TRANSIENT_ERROR_MODES: tuple[TransientErrorMode, ...] = (SIGNED_ERROR, "Absolute error", NORMALIZED_ABSOLUTE_ERROR)
@@ -44,7 +44,7 @@ DEFAULT_ERROR_MODE = SIGNED_ERROR  # owner 14.11.: error maps show the signed er
 
 @dataclass(frozen=True, slots=True)
 class ReferenceScale:
-    """Fixed physical-difference scale with its train-only comparison context."""
+    """Fixed physical-difference scale with its train-only comparison context, as the two scale readers admit it."""
 
     field: str
     unit: str
@@ -53,20 +53,6 @@ class ReferenceScale:
     fit_split: str
     dataset_identity: str
     scaler_identity: str
-
-    def __post_init__(self) -> None:
-        """Admit only an identifiable positive train-only physical scale."""
-        labels = (self.field, self.unit, self.source, self.dataset_identity, self.scaler_identity)
-        if (
-            not all(isinstance(value, str) and value for value in labels)
-            or self.fit_split != "train"
-            or isinstance(self.value, bool)
-            or not isinstance(self.value, Real)
-            or not np.isfinite(float(self.value))
-            or float(self.value) <= 0.0
-        ):
-            msg = "Reference scales require a positive finite train-only value and explicit field, unit, Dataset, and scaler provenance."
-            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +108,7 @@ def transient_reference_scale(
     dataset_identity: str,
     expected_scaler_identity: str | None = None,
 ) -> ReferenceScale | str:
-    """Use the saved Train scale max(sigma, floor) of the state group, or of the grain-moisture group for w_gr."""
+    """Use the saved Train scale of the state group, or of the grain-moisture group for w_gr."""
     try:
         scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(scaling_state)
     except (TypeError, ValueError) as error:

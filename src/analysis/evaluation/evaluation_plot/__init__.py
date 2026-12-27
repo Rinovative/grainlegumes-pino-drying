@@ -4,6 +4,7 @@ Scientific plots for model-evaluation sections.
 Provides:
 - error_behavior: predictive-error distributions, maps, and decompositions
 - layout: title, case-count and unavailable-panel helpers of evaluation figures and the text of their map grids
+- ood: twin pairs per group of quantities
 - physical_consistency: residual and boundary-consistency plots
 - run_summary: completed-run overview plots
 - samples_outliers: sample, outlier, and extreme-case plots
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from . import evaluation_plot_error_behavior as error_behavior
     from . import evaluation_plot_layout as layout
+    from . import evaluation_plot_ood as ood
     from . import evaluation_plot_physical_consistency as physical_consistency
     from . import evaluation_plot_run_summary as run_summary
     from . import evaluation_plot_samples_outliers as samples_outliers
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
 _MODULES = {
     "error_behavior": "evaluation_plot_error_behavior",
     "layout": "evaluation_plot_layout",
+    "ood": "evaluation_plot_ood",
     "physical_consistency": "evaluation_plot_physical_consistency",
     "run_summary": "evaluation_plot_run_summary",
     "samples_outliers": "evaluation_plot_samples_outliers",
@@ -46,6 +49,7 @@ _MODULES = {
 __all__ = [
     "error_behavior",
     "layout",
+    "ood",
     "physical_consistency",
     "run_summary",
     "samples_outliers",

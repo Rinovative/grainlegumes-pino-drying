@@ -225,9 +225,6 @@ def validate_manifest_content(
     ):
         msg = f"Dataset manifest does not bind exact identity for {dataset_id!r}."
         raise ValueError(msg)
-    from . import dataset_packages_selection as selection  # noqa: PLC0415 -- selection imports the Generation catalog
-
-    selection.validate_selection_request(reproduction.manifest_selection_request(manifest))
     derived = manifest["derived_payload_sha256"]
     if (derived is None) == (task == "transient_drying") or (derived is not None and _SHA256_PATTERN.fullmatch(str(derived)) is None):
         msg = f"Dataset manifest for {dataset_id!r} must bind the transient PT shard receipt digest exactly for the transient view."
@@ -235,11 +232,10 @@ def validate_manifest_content(
     if validate_payload_hash:
         from . import dataset_packages_transient_shards as shards  # noqa: PLC0415 -- the shard module imports this validator
 
-        # A missing payload raises FileNotFoundError naming its path, and so does a receipt that is missing or no regular
-        # file, before anything opens it; only differing bytes are refused here.
+        # A missing payload or receipt raises FileNotFoundError naming its path; only differing bytes are refused here.
         receipt = payload_path.parent / shards.TRANSIENT_PT_SHARD_DIRECTORY / shards.TRANSIENT_PT_RECEIPT_FILENAME
         if common.serialization.file_sha256(payload_path) != manifest["payload_sha256"] or (
-            derived is not None and common.serialization.file_sha256(shards.require_receipt_file(receipt)) != derived
+            derived is not None and common.serialization.file_sha256(receipt) != derived
         ):
             msg = f"Dataset payload bytes disagree with manifest for {dataset_id!r}."
             raise ValueError(msg)

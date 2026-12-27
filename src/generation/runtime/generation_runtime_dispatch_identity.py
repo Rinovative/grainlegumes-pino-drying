@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Define the dispatch-key syntax ``<allocation>-<submission_index>``
-  - Build and parse dispatch keys with fail-closed validation
+  - Build dispatch keys with fail-closed validation
   - Resolve the dispatch identity of the running campaign case from its step environment
 
 Design principles:
@@ -51,15 +51,6 @@ def dispatch_key(allocation_id: str, submission_index: int) -> str:
         message = f"Dispatch submission index must be positive: {submission_index}."
         raise ValueError(message)
     return f"{allocation_id}-{submission_index}"
-
-
-def parse_dispatch_key(key: str) -> tuple[str, int]:
-    """Return ``(allocation_id, submission_index)`` of one canonical dispatch key."""
-    if not isinstance(key, str) or DISPATCH_KEY_PATTERN.fullmatch(key) is None:
-        message = f"Dispatch key must match '<allocation>-<submission_index>': {key!r}."
-        raise ValueError(message)
-    allocation_id, _separator, index = key.partition("-")
-    return allocation_id, int(index)
 
 
 @dataclass(frozen=True, slots=True)

@@ -98,6 +98,8 @@ def direct_config(
             "pin_memory": True,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "flow_reference": "pressure",
+            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "model": {"kind": model_kind, "params": model_params},
@@ -211,6 +213,7 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
         },
         "model": {
             "kind": model_kind,
+            "output": "increment",
             "nonnegative_water": False,
             "params": _transient_model_params(model_kind),
         },
@@ -247,7 +250,7 @@ def transient_matched_config(
         "weight_average": None,
         "a0": a0,
         "b": b,
-        "a1": {"lr_scale": 1.0, "memory_batch": 2},
+        "a1": {"lr_scale": 1.0, "memory_batch": 2, "units_per_update": None},
     }
     return config
 
@@ -298,25 +301,9 @@ def optuna_config(
     *,
     model_kind: str = "fno",
     physics_enabled: bool = False,
-    multivariate: bool = True,
-    role: str | None = None,
 ) -> dict[str, Any]:
     """Return a compact artificial Optuna request with explicit search semantics; its trials train the whole budget K."""
-    study: dict[str, Any] = {
-        "seed": 29,
-        "n_trials": 2,
-        "budget_fraction": 1.0,
-        "sampler": {"kind": "tpe", "multivariate": multivariate},
-        "pruner": {
-            "kind": "median",
-            "n_startup_trials": 1,
-            "n_warmup_steps": 1,
-            "interval_steps": 1,
-        },
-    }
-    if role is not None:
-        study["role"] = role
-
+    study: dict[str, Any] = {"seed": 29, "n_trials": 2, "budget_fraction": 1.0, "n_warmup_steps": 1}
     experiment = direct_config(
         model_kind=model_kind,
         physics_enabled=physics_enabled,
@@ -343,9 +330,8 @@ def optuna_config(
 
 
 def optuna_transient_a0_config(*, model_kind: str = "fno") -> dict[str, Any]:
-    """Return a compact artificial transient A0 Optuna request: the stage_a_only study mode over a matched plan."""
+    """Return a compact artificial transient A0 Optuna request: a study over a matched plan."""
     request = optuna_config()
-    request["study"]["mode"] = "stage_a_only"
     request["experiment"] = transient_matched_config(model_kind=model_kind)
     request["experiment"]["data"]["material_ood_datasets"] = []
     request["experiment"]["tracking"]["wandb"]["workflow"] = "optuna_trial"
@@ -370,6 +356,11 @@ def source_for(raw: Mapping[str, Any]) -> config_naming.ConfigSource:
 def resolve(raw: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """Resolve a test request under its test-family source."""
     return config_loader.resolve_config(raw, source=source_for(raw), **kwargs)
+
+
+def resolve_file(path: Path) -> dict[str, Any]:
+    """Load and resolve one experiment YAML under the source its path names."""
+    return config_loader.resolve_config(config_loader.load_authored_config(path), source=config_naming.config_source_from_path(path))
 
 
 def resolve_plan(raw: Mapping[str, Any], **kwargs: Any) -> transient_plan.MatchedA1BPlan:

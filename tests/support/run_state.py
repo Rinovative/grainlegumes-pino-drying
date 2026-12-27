@@ -1,22 +1,27 @@
-"""Publish metadata-only existing-run state for admission tests and simulate later training-code changes.
+"""Publish metadata-only existing-run state for admission tests, simulate later training-code changes and resume the training loop.
 
 Responsibilities:
   - Write the config, summary and placeholder files that read-only run admission inspects
   - Build a complete checkpoint identity that a summary records for its producer
   - Replace one task's training projection, as if its training code had changed after a run recorded it
+  - Restore a last checkpoint into a training loop's components and continue it, as an attempt does
 
 Design principles:
   - Placeholders are empty files, so admission sees existing state without any trained weights
   - Code drift is simulated through the declared projection only, so every owner that reads it sees the same change
 
 This module does NOT:
-  - Train, validate checkpoints or allocate registry entries
+  - Build models or data, validate checkpoints or allocate registry entries
 """
 
 from __future__ import annotations
 
 import hashlib
+import random
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
 
 from src import common, experiments, learning
 
@@ -32,6 +37,32 @@ def drift_training_code(monkeypatch: pytest.MonkeyPatch, task: str) -> None:
     projections = learning.training.checkpoint.TRAINING_PROJECTIONS
     drifted = common.code_identity.CodeProjection(name=projections[task].name, files=("common/common_names.py",))
     monkeypatch.setitem(projections, task, drifted)
+
+
+def resume_training(**arguments: Any) -> dict[str, Any]:
+    """
+    Continue the training loop of ``arguments`` from the last checkpoint in its ``save_dir``.
+
+    Like an attempt it loads and restores the checkpoint once, and the global random streams move before the loop starts.
+    """
+    payload = torch.load(arguments["save_dir"] / "last_checkpoint.pt", map_location="cpu", weights_only=False)
+    learning.training.checkpoint.restore_checkpoint(
+        payload,
+        expected_identity=arguments["checkpoint_identity"],
+        model=arguments["model"],
+        optimizer=arguments["optimizer"],
+        scheduler=arguments.get("scheduler"),
+        loss=arguments["train_loss"],
+        train_loader=arguments["train_loader"],
+        budget=arguments["budget"],
+        adapter=arguments.get("adapter"),
+        adapter_expected=arguments.get("adapter") is not None,
+        weight_average=arguments.get("weight_average"),
+    )
+    random.seed(0)
+    np.random.seed(0)  # noqa: NPY002 -- the legacy global state a checkpoint holds
+    torch.manual_seed(0)
+    return learning.training.loop.train_loop(**arguments, resume_from=payload)
 
 
 def producer_identity(task: str = "steady_flow", *, numerical_environment: Mapping[str, Any] | None = None) -> dict[str, Any]:

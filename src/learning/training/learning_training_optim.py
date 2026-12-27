@@ -5,7 +5,6 @@ Responsibilities:
   - Start every stage at its own start rate: optimizer.lr, times lr_scale for B and A1
   - Anneal the rate by a half cosine over the completed stage budget fraction
   - Provide the halve-on-plateau comparison variant stepped at validation points
-  - Return no schedule for a constant rate (``scheduler: null``)
   - Build the exponential weight average a run validates beside its current weights
 
 Design principles:
@@ -158,10 +157,9 @@ class PlateauSchedule:
     """
     Halve-on-plateau comparison variant: reduce every rate after validation points without improvement.
 
-    It exists only until the scheduler comparison of the research plan decides between it,
-    the cosine and a constant rate. It is stepped at the stage's validation points with
-    the selection objective, has no floor, and every stage starts it fresh at its own
-    start rate.
+    It exists only until the scheduler comparison of the research plan decides between it
+    and the cosine. It is stepped at the stage's validation points with the selection
+    objective, has no floor, and every stage starts it fresh at its own start rate.
     """
 
     kind: Final = "reduce_on_plateau"
@@ -200,7 +198,7 @@ class PlateauSchedule:
 LearningRateSchedule = CosineSchedule | PlateauSchedule
 
 
-def build_scheduler(optimizer: Optimizer, config: Mapping[str, Any], *, lr_scale: float = 1.0) -> LearningRateSchedule | None:
+def build_scheduler(optimizer: Optimizer, config: Mapping[str, Any], *, lr_scale: float = 1.0) -> LearningRateSchedule:
     """
     Start one stage's learning-rate schedule at its start rate.
 
@@ -209,15 +207,15 @@ def build_scheduler(optimizer: Optimizer, config: Mapping[str, Any], *, lr_scale
     optimizer : Optimizer
         Optimizer of the stage; a continuation passes it after its A0 moments and step counters were restored.
     config : Mapping[str, Any]
-        Resolved config with ``optimizer.lr`` and ``scheduler`` (``kind: cosine``, ``kind: reduce_on_plateau``
-        with ``factor`` and ``patience``, or ``null`` for a constant rate).
+        Resolved config with ``optimizer.lr`` and ``scheduler`` (``kind: cosine``, or ``kind: reduce_on_plateau``
+        with ``factor`` and ``patience``).
     lr_scale : float, optional
         Factor on the A0 start rate ``optimizer.lr``; B and A1 pass their configured ``lr_scale``.
 
     Returns
     -------
-    LearningRateSchedule | None
-        The stage schedule, or ``None`` for a constant rate.
+    LearningRateSchedule
+        The stage schedule.
 
     Raises
     ------
@@ -237,9 +235,7 @@ def build_scheduler(optimizer: Optimizer, config: Mapping[str, Any], *, lr_scale
     start_rate = float(config["optimizer"]["lr"]) * float(lr_scale)
     for group in optimizer.param_groups:
         group["lr"] = start_rate
-    sched_config = config.get("scheduler")
-    if sched_config is None:
-        return None
+    sched_config = config["scheduler"]
     if sched_config["kind"] == CosineSchedule.kind:
         return CosineSchedule(optimizer, start_rate=start_rate)
     if sched_config["kind"] == PlateauSchedule.kind:

@@ -8,20 +8,20 @@ Every YAML file starts with a `# Role:` line that says what it controls and when
 | --- | --- | --- | --- |
 | For every Dataset | `02_datasets/<task>/*.yaml` | Materials with their role (`id` or `ood`) and power-of-two counts per design kind (Train, validation, test, parameter OOD), the Generation `seed_base` and minimum success rate of one Dataset; case roles follow from the material role and the design kind (a test design is `id_test` for an ID material and `ood` for an OOD material), the domain profile and the Dataset name are computed; `smoke.yaml` is the acceptance smoke and never edited | [Datasets](../docs/04_datasets.md) |
 | For every experiment | `03_learning/<task>/experiments/<family>/<config name>.yaml` ([naming](#reading-a-config-name)) | Model, loss and the training values that differ from the task base | [Training](../docs/05_training.md) |
-| For every study | `03_learning/<task>/optuna/<study>.yaml` | Trial count, trial budget as a fraction of K, sampler and pruner with its start point, the fixed experiment values and the search space of one Optuna study | [Training](../docs/05_training.md) |
+| For every study | `03_learning/<task>/optuna/<study>.yaml` | Trial count, trial budget as a fraction of K, the pruner's start point, the fixed experiment values and the search space of one Optuna study | [Training](../docs/05_training.md) |
 | Occasionally | `03_learning/<task>/base.yaml` | Values every experiment and study of the task shares: seed, data, units per update, loss, optimizer, scheduler, training budget, tracking | [Training](../docs/05_training.md) |
-| When ranges, materials or OOD units change, before a production campaign | `01_generation/transient_drying_corner_test.yaml` | The transient corner test as a point-list Source campaign: per material an ID corner set to the established slow ends, variants at the other moisture-amplitude end, at both ends of the permeability variation and at the steepest inlet profile, and one OOD unit each on the corner | [Point lists](../docs/03_generation.md#point-lists) |
+| When ranges, materials or OOD units change, before a production campaign | `01_generation/transient_drying_corner_test.yaml` | The transient corner test as a point-list Source campaign: per material a slow corner (coldest and most humid week, heater off, wettest bed, slowest kinetics) and a fast corner (hottest week, strongest and most rapidly changing heating), both at the lowest and the highest velocity, the slow one also at both ends of the permeability variation and at the steepest inlet profile, and six points with one OOD unit each; lentil adds the slow OOD kinetics and chickpea the loose OOD density, two records that the twins of the reduced plan do not reach, and kidney bean the largest ID spread of the heater rise; field pea, rapeseed and sunflower seed run the two corners at both velocities only (54 points in total). Every fast corner is expected to reach its target well before 168 h | [Point lists](../docs/03_generation.md#point-lists) |
 | When cluster use changes | `01_generation/execution.yaml` | Slurm resources, timeouts, retries and retention of the Generation node jobs; no physics | [Generation](../docs/03_generation.md) |
-| Only with new physical evidence or a deliberate model change | `01_generation/physical_model/` | The simulated physics: grid and time (`common.yaml`), parameter definitions (`registry.yaml`), bibliography (`sources.yaml`), operation and inlet schedule (`fixed_bed.yaml`), bed and field statistics (`bed_fields.yaml`), one record per material (`materials/`), COMSOL template and exported fields per task (`profiles/`) | [Physical model](../docs/02_physical_model.md) |
+| Only with new physical evidence or a deliberate model change | `01_generation/physical_model/` | The simulated physics: grid and time (`common.yaml`), parameter definitions (`registry.yaml`), bibliography (`sources.yaml`), weather, heater and start temperature (`fixed_bed.yaml`), bed and field statistics (`bed_fields.yaml`), one record per material (`materials/`), COMSOL template and exported fields per task (`profiles/`) | [Physical model](../docs/02_physical_model.md) |
 
 ## How the files combine
 
 - A Generation campaign of chosen cases authors `sampling.kind: point_list` with its points instead of Sobol design sizes ([Point lists](../docs/03_generation.md#point-lists)); omitted values come from the `nominal` entries of `physical_model/`, which therefore also define such points.
 - A Dataset plan names the Generation files it uses (six `physical_model/` files plus `execution.yaml`) and adds only what defines the Dataset; material records are found by family name in `physical_model/materials/`. A change in `physical_model/` reaches the Sources generated afterwards whose campaign uses the changed setting (a material record only those that list the material).
-- An experiment or study names its task base with `base:` (every maintained file does; the loader also accepts a complete mapping without it) and states only what differs from it, such as the model, `optimizer.lr` and the physics settings; a test rejects a restated base value or a restated registered model default (`model_defaults`). The study's `experiment` block holds the search base values and the trial-only `tracking.wandb.workflow: optuna_trial`; its trials train `study.budget_fraction` of the budget K the chain states. A transient A0 study's experiment is the architecture's matched A0 -> {B, A1} plan on `base.yaml`, of which the study trains A0 alone.
+- An experiment or study names its task base with `base:` (every maintained file does; the loader also accepts a complete mapping without it) and states only what differs from it, such as the model, `optimizer.lr` and the physics settings; a test rejects a restated base value or a restated registered model default (`model_defaults`). The study's `experiment` block holds the search base values and the trial-only `tracking.wandb.workflow: optuna_trial`; its trials train `study.budget_fraction` of the budget K the chain states. A transient A0 study's experiment is the architecture's whole matched A0 -> {B, A1} plan on `base.yaml`: the study trains A0 alone, and its exported best config is again a whole plan.
 - Each file lists first what you change (model sizes, `optimizer.lr`, physics weights; in a study `n_trials` and `search_space` before the experiment block), then the rest.
-- Values set in no file of the chain come from the code defaults of the keys the base does not state (`run.revision` and `evaluation.metrics`; steady flow also the whole `loss.physics` block and `tracking.wandb.monitor.enabled` and `max_cases`; transient drying also `data.pin_memory`, `temporal.sampling`, `optimizer.betas`, `optimizer.second_moment_floor` and the single-stage `training` constants) and from the model factory (the channel ratios and skip types of the FNO, U-NO, RNO and U-RNO, the FNO `implementation`, the RNO depth of 4 and flags); the resolved run configuration records all of these. The U-NO and U-RNO `mode_ratio` (0.5) and, without `uno_scalings`, the scalings derived from its 5 or 7 layers are constructor fallbacks that the saved parameters do not hold.
-- An experiment's folder below `experiments/` is its family and its file stem is its config name, which the loader computes and enforces (any other name is rejected). The maintained family is `architecture_comparison`: steady flow has a supervised and a physics-informed config per architecture (FNO, U-NO), transient drying a supervised and a physics-informed matched-plan config per architecture (FNO, U-NO, RNO, U-RNO); the four transient physics-informed configs share one physics block (term set, start weights and the 2 h physics start time of decision 245, calibrated on the U-NO). The transient family `time_step_comparison` holds the U-NO at a 0.25 h model step, compared with the hourly U-NO of `architecture_comparison` at the same budget (every stored state is an origin at either step) and with B's window, stride and curriculum set to the hourly arm's model-call counts (8 h, 0.5 to 8 h).
+- Values set in no file of the chain come from the code defaults of the keys the base does not state (`run.revision`; steady flow also the whole `loss.physics` block and `tracking.wandb.monitor.enabled` and `max_cases`; transient drying also `data.pin_memory`, `temporal.sampling`, `optimizer.betas`, `optimizer.second_moment_floor` and the single-stage `training` constants) and from the model factory (the channel ratios and skip types of the FNO, U-NO, RNO and U-RNO, the FNO `implementation`, the RNO depth of 4 and flags); the evaluation metrics are always those of the task. The resolved run configuration records all of these. The U-NO and U-RNO `mode_ratio` (0.5) and, without `uno_scalings`, the scalings derived from its 5 or 7 layers are constructor fallbacks that the saved parameters do not hold.
+- An experiment's folder below `experiments/` is its family and its file stem is its config name, which the loader computes and enforces (any other name is rejected). In the family `architecture_comparison` steady flow has a supervised and a physics-informed config per architecture (FNO, U-NO), transient drying a supervised and a physics-informed matched-plan config per architecture (FNO, U-NO, RNO, U-RNO); the four transient physics-informed configs share one physics block (term set, start weights and the 2 h physics start time of decision 245, calibrated on the U-NO). `scheduler_comparison` and `screening` serve the first steps of the experiment plan in both tasks, and the transient family `output_comparison` holds the U-NO that predicts the next state instead of the increment ([Steps](#steps-of-the-experiment-plan)).
 - The loader checks every experiment YAML, also one outside `configs/03_learning/` (the loader takes any path; `scripts/slurm_ml.sh` refuses a config outside the repository and storage roots); Optuna studies and in-memory sources without a file are exempt, and the `optuna/` directory holds only studies (a file with an `experiment` block) and refuses an experiment. Family and name appear in the run path, and the stem of a study file is its study name.
 
 <details>
@@ -33,6 +33,46 @@ Every YAML file starts with a `# Role:` line that says what it controls and when
 - A leaf that is neither shown by a token nor on the short exclusion list of that module (seed, revision, device, Dataset selection, loader and tracking settings, memory batches, the single admitted optimizer and warm-up kinds, stage markers; budget epochs, units per update and scheduler kind go to the seed group) is refused with the key named.
 - The run name adds seed, A0 epoch budget and the B/A1 pair; the stored identity digest decides a run's identity, never a name.
 - Each path component (config name, seed group, pair folder, stage, study and trial folders) is at most 255 bytes, tested for every maintained config and a worst-case config; one that exceeds it is rejected at load with the byte count. The composed run name is a label (W&B display name, records), never one path component, and has no byte limit.
+
+</details>
+
+## Steps of the experiment plan
+
+`CONFIG` is a file of the named family, `D` the Dataset and `K` the task's epoch budget: the one of `base.yaml` until S2 has chosen it, so every command states `--epochs`. The commands run through `scripts/slurm_ml.sh <resources>`. Drying commands add `--train-stages a0` where only A0 is trained.
+
+| Step | Family | Command |
+| --- | --- | --- |
+| S1 schedule | `scheduler_comparison` (plateau); the cosine arm is the U-NO of `architecture_comparison` | `train CONFIG --train-dataset D --seed 9` and `19`, `--epochs` K/2; drying A0 alone |
+| S2 budget | the U-NO with the schedule that won S1: cosine in `architecture_comparison`, plateau in `scheduler_comparison` | `train CONFIG --train-dataset D --seed 9` and `19`, `--epochs` K (its runs at K/2 are those of S1; twice K if it still gains); drying A0 alone |
+| S3 screening | `screening`: 32 factorial runs and one centre file, listed in its `design.csv` | `train CONFIG --train-dataset D --epochs` K/8 rounded to a multiple of 3, at least 3 (one third of it for the steps 1, 2 and 4 h, see below); the centre file four times with `--seed 9`, `19`, `29`, `39`; drying A0 alone |
+| S3 output (drying) | `output_comparison` (next state); the increment arm is the U-NO of `architecture_comparison` | `train CONFIG --train-dataset D --train-stages a0 --seed 9` and `19`, `--epochs` K/2 |
+| S4 rollout (drying) | U-NO and PI-U-NO of `architecture_comparison` | `train CONFIG --train-dataset D --epochs` K/2 `--rollout-length-h` 8, 16 or 32 |
+| S5 networks (drying) | `architecture_comparison` | `train CONFIG --train-dataset D --train-stages a0,b --epochs` K/2 |
+| S6 exact values | `optuna/*.yaml`: the supervised studies (in drying of the networks S5 keeps), then the physics-weight studies of their twins; between them the best trials as configs in `shortlist` | `optuna STUDY --train-dataset D --epochs` K; a trial trains K/4 and the study refuses a broken number of passes, so round K up to a multiple of 4. Then the best trials of these supervised studies (4 steady, 8 drying in total) as `train CONFIG --train-dataset D --epochs` K/2 of the same K; drying A0 alone. How a trial becomes a config: [Study rules](../docs/05_training.md#optuna-and-tracking) |
+| S7 final models, S8 learning curve | the selected configs in `architecture_comparison`; S8 copies with `data.train_subset` | `train CONFIG --train-dataset D --seed 9`, `19` and `29`, `--epochs` K |
+
+<details>
+<summary><strong>The screening design</strong></summary>
+
+- `design.csv` has one row per run: the config name, one column per factor with its level, the seed and whether it is a centre run. The 32 factorial rows form a two-level design of resolution IV: every factor is low and high 16 times, and no main effect mixes with another one or with a two-factor interaction; the interactions the plan expects (9 in steady flow, 13 in drying) lie in different columns, each shared with interactions it does not expect. Everything that is no factor equals the maintained U-NO, with physics its twin. A test holds the files, the table and these two experiments together, so never edit one file alone. The files of seed 19 state `run.seed: 19`.
+- **Mixed model steps.** A pass over the steps 1, 2 and 4 h holds more units than one at 1 h: with hourly states and an estimated mean duration of 79 h, a pass at 1 h holds about 5 060 transitions for the 64 Train cases of the reduced plan and 30 300 for the 384 of the production plan, over 1, 2 and 4 h about 14 900 and 89 500; 100 passes at 1 h are then 0.5 and 3.0 million transitions against 1.06 million in the December demo, whose states lay 15 min apart. Equal updates at the same k need 0.339 times the epochs. `--epochs` is a whole number: take K/8 rounded to a multiple of 3 (at least 3) for the 1 h runs and a third of it for the mixed ones, which then make 2 % fewer updates.
+- **Coarsening** (steady flow) depends on the depth: 1/2 against 1/4 with 5 layers, 1/4 against 1/8 with 7. An eighth of the unpadded grid keeps 32 rows, so the four runs with 1/8 and 96 modes set `mode_ratio` to 1/3 (32 inner modes) instead of 0.495 (47).
+- **`flow_reference`** (steady flow) is a factor like the others: the 16 files with `permeability` set `data.flow_reference`. The physics weights of the 8 of them that also have physics still hold the values calibrated for `pressure` and are calibrated anew before S3 ([Scaling and grid](../docs/05_training.md#scaling-and-grid) says why).
+- **`inlet_pressure`** (steady flow) is one too: the 16 files with `full_height` set `data.inlet_pressure`. Every run of the screening trains on the full Train set.
+- **Drying files** are complete matched plans because the loader requires B and A1, of which the screening trains neither; with a 4 h step B's curriculum starts at 4 h instead of 2 h, which is less than one call.
+- **Noise** 0.17 is the one-step error of the demo U-NO in units of the increment's Train standard deviation (0.15 to 0.19 over the four states at 1 h).
+
+</details>
+
+<details>
+<summary><strong>Where the study ranges differ from the plan</strong></summary>
+
+The plan names its ranges per task, not per architecture. The studies of S6 search them except in these points. Weight decay, padding and normalization are decided in S3, so no study searches them.
+
+- **Modes.** A study's space must hold the value its architecture is configured with. The drying FNO, U-NO and U-RNO therefore end at 64 modes along the flow instead of 60, which covers the planned end; across the flow the steady FNO keeps 160 beyond the planned 128 and the RNO 24 below the planned 32. The steady U-NO ends at 126 along the flow instead of 128, because its last layer gets 126 rows of the unpadded grid.
+- **Widths and depths.** The planned 16 to 48 channels and 5 or 7 layers are the U-NO's. The FNO searches 32 and 64 channels: it is configured wider than the U-NO on purpose, at 64, the most its GPU probes admit. It has 3 or 4 layers in steady flow and 3 in drying. The RNO searches 16 and 24 channels with 2 or 3 layers, because 32 channels or 4 layers exceed the 85 % of the GPU memory a study may use.
+- **Memory window of the RNO.** It ends at 32 h instead of 64 h. 32 h take 20 to 21 GiB per trajectory on a 48 GB card, so 64 h should exceed the 85 %; this is extrapolated, not measured. The U-RNO keeps 64 h until its own probe.
+- **Coarsening 1/8.** The U-NO and U-RNO studies search 1/2 and 1/4 with 5 or 7 layers. Whether 1/8 joins them is decided after S3. It needs 7 layers, so such a study fixes the depth at 7, searches the coarsenings 2, 4 and 8 and cuts the modes to what an eighth of the grid holds; its comment names the values.
 
 </details>
 
@@ -79,7 +119,10 @@ A config name reads `<model label>__<token>-<value>__...`. For example `pi-fno_m
 | `stride` | grid stride of training, scaling fit and checkpoint selection | `data.spatial_stride` |
 | `dt` | transient model steps in hours, ascending whatever order the file lists them in (`dt-0p25-1` trains on 0.25 h and 1 h steps) | `data.time_steps_h` |
 | `sub` | Train subset per ID material | `data.train_subset` |
+| `fref` | steady per-case reference the flow is learned relative to (`pressure`, `permeability`) | `data.flow_reference` |
+| `inlet` | rows on which the steady network sees the inlet pressure (`inlet-row`, `full-height`) | `data.inlet_pressure` |
 | `mir` | left-right mirroring of the drawn Train units | `data.mirror` |
+| `out` | what the transient network predicts (`increment`, `state`) | `model.output` |
 | `nnw` | transient hard bound of non-negative grain water | `model.nonnegative_water` |
 | `lr` | learning rate | `optimizer.lr` |
 | `wd` | weight decay | `optimizer.weight_decay` |
@@ -91,11 +134,11 @@ A config name reads `<model label>__<token>-<value>__...`. For example `pi-fno_m
 | `det` | deterministic algorithms | `run.deterministic` |
 | `pres` | whether the transient network sees the pressure field | `model_inputs.pressure` |
 | `eqd` | whether the transient network sees the distance of the surface water to equilibrium | `model_inputs.equilibrium_distance` |
-| `kin` | transient kinetics as drawn scalars (`drawn`) or as the two rates of the equations (`rates`) | `model_inputs.kinetics` |
+| `kin` | transient kinetics as drawn scalars (`drawn`) or as the two rates of the equations at 35 °C, the reference temperature `T_kin_ref` (`rates`); the activation energy `E_a` is an input beside either, while `isotherm_factor` and `dT_init` are none and act through the equilibrium water and the start state | `model_inputs.kinetics` |
 | `tcond` | transient temporal conditioning | `temporal.temporal_conditioning.kind` |
 | `obj` | selection objective | `evaluation.objective.id` |
 
-The budget epochs (`training.budget_epochs`, `training.a0.budget_epochs`), the units per update (`training.units_per_update`) and the scheduler kind (`scheduler.kind`, constant for `scheduler: null`) have no config-name token: the seed group of every training run names them, authored or inherited (see below; an Optuna trial lives in its study folder instead).
+The budget epochs (`training.budget_epochs`, `training.a0.budget_epochs`), the units per update (`training.units_per_update`) and the scheduler kind (`scheduler.kind`) have no config-name token: the seed group of every training run names them, authored or inherited (see below; an Optuna trial lives in its study folder instead).
 
 </details>
 
@@ -114,7 +157,7 @@ A stage token is the stage prefix plus a suffix, for example `a0smp` or `bws`. A
 | `<stage>lrs` | learning-rate scale | `training.<stage>.lr_scale` | `a0` (B and A1: the pair folder's `lrs` below) |
 | `<stage>ssn` | strength of the start-state noise | `training.<stage>.start_state_noise` | `a0` |
 
-The Stages column lists the tokens the code defines. A plan file authors only A0 `budget_epochs`, `sampling`, `start_state_noise` and `memory_batch`, B `sampling`, `curriculum`, `lr_scale` and `memory_batch`, and A1 `lr_scale` and `memory_batch`: A1 takes A0's sampling and A0 has no `lr_scale`, so the plan loader rejects those keys ([Training](../docs/05_training.md)).
+The Stages column lists the tokens the code defines. A plan file authors only A0 `budget_epochs`, `sampling`, `start_state_noise` and `memory_batch`, B `sampling`, `curriculum`, `lr_scale` and `memory_batch`, and A1 `lr_scale`, `memory_batch` and `units_per_update`: A1 takes A0's sampling and A0 has no `lr_scale`, so the plan loader rejects those keys ([Training](../docs/05_training.md)).
 
 </details>
 
@@ -127,31 +170,33 @@ The B/A1 pair folder sits beside `a0/` in the seed-group folder and reads `b-a1_
 | --- | --- | --- |
 | `b<suffix>`, `a1<suffix>` | the stage tokens above | `training.b.<leaf>`, `training.a1.<leaf>` |
 
+An A1 whose own `training.a1.units_per_update` differs from the plan's k adds no token here: it has its own folder `a1k-<k>` in the pair folder, beside `b/` and `a1/`. The seed group keeps naming the k of A0 and B, so another k of A1 finds both again.
+
 </details>
 
-The run name adds the seed group `__seed-<N>__ep-<E>__k-<k>__sch-<schedule>` (budget epochs, A0's in a transient run; units per update; `cosine`, `reduce-on-plateau` or `constant`), an optional `__rev-<label>`, the pair folder and the stage ([Results layout](../docs/05_training.md#results-layout)); Optuna trial folders are explained under [Optuna and tracking](../docs/05_training.md#optuna-and-tracking).
+The run name adds the seed group `__seed-<N>__ep-<E>__k-<k>__sch-<schedule>` (budget epochs, A0's in a transient run; units per update; `cosine` or `reduce-on-plateau`), an optional `__rev-<label>`, the pair folder and the stage's folder, `a1k-<k>` for an A1 with its own k ([Results layout](../docs/05_training.md#results-layout)); Optuna trial folders are explained under [Optuna and tracking](../docs/05_training.md#optuna-and-tracking).
 
 ## Keys a config chain must state
 
-The code holds no default for what a task's `base.yaml` owns: a chain (the experiment or study merged over its base) that omits one of these keys is rejected with its path. Everything else in a base is optional and falls back as described above.
+The code holds no default for what a task's `base.yaml` owns: a chain (the experiment or study merged over its base) that omits one of these keys, or states a key no section has, is rejected with the section's path and the keys concerned. Two model parameters are the exception: `norm` and `channel_mlp_expansion` stand in both bases with neuraloperator's defaults (`null`, 0.5), which the model factory also holds, so that a name shows only another value. Everything else in a base is optional and falls back as described above.
 
 <details>
 <summary><strong>Required keys per task</strong></summary>
 
 | Keys | Steady flow | Transient drying |
 | --- | --- | --- |
-| Task and model | `task`, `model.kind`, the family's sizes (FNO `n_modes`, `hidden_channels`, `n_layers`; U-NO `modes_x`, `modes_y`, `hidden_channels`, `n_layers`), `model.params.positional_embedding`, `model.params.domain_padding` | the same, the RNO's `n_modes`, `hidden_channels` and `candidate_activation`, and `model.nonnegative_water`; the U-RNO states the U-NO's sizes |
+| Task and model | `task`, `model.kind`, the family's sizes (FNO `n_modes`, `hidden_channels`, `n_layers`; U-NO `modes_x`, `modes_y`, `hidden_channels`, `n_layers`), `model.params.positional_embedding`, `model.params.domain_padding` | the same, the RNO's `n_modes`, `hidden_channels` and `candidate_activation`, `model.output` (`increment` or `state`) and `model.nonnegative_water`; the U-RNO states the U-NO's sizes |
 | Run | `run.seed`, `run.device`, `run.deterministic` | the same |
-| Data | `data.train_dataset` (`null` needs `--train-dataset`), `data.material_ood_datasets` (`[]` for none), `data.train_subset`, `data.evaluation_batch_size`, `data.num_workers`, `data.pin_memory`, `data.persistent_workers`, `data.spatial_stride` (1: full grid), `data.mirror` | the same without `data.pin_memory`, plus `data.time_steps_h` (model steps in hours; steady flow refuses it) |
+| Data | `data.train_dataset` (`null` needs `--train-dataset`), `data.material_ood_datasets` (`[]` for none), `data.train_subset`, `data.evaluation_batch_size`, `data.num_workers`, `data.pin_memory`, `data.persistent_workers`, `data.spatial_stride` (1: full grid), `data.flow_reference` (`pressure` or `permeability`, [Scaling and grid](../docs/05_training.md#scaling-and-grid)), `data.inlet_pressure` (`inlet_row` or `full_height`, same section), `data.mirror` | the same without `data.pin_memory`, `data.flow_reference` and `data.inlet_pressure` (the last two refused), plus `data.time_steps_h` (model steps in hours; steady flow refuses it) |
 | Transient inputs | none | `model_inputs.pressure`, `model_inputs.equilibrium_distance`, `model_inputs.kinetics` ([Inputs, scaling and grid](../docs/05_training.md#inputs-scaling-and-grid)), `temporal.temporal_conditioning` |
 | Loss | `loss.data.kind`, `loss.data.weight` | `loss.data.kind`, `loss.data.weight`, `loss.physics.enabled`; with `enabled: true` also `derivatives.kind`, `interior_crop`, `time_scheme`, `chi`, `start_h` and the six `<term>_weight` blocks with `target` and `warmup` (`kind`, `budget_share`), none of which has a code default |
 | Objective | `evaluation.objective.id` | the same |
 | Optimizer | `optimizer.kind`, `optimizer.lr`, `optimizer.weight_decay`, `optimizer.betas`, `optimizer.second_moment_floor` | `optimizer.kind`, `optimizer.lr`, `optimizer.weight_decay` |
-| Scheduler | `scheduler.kind` (`cosine`; `reduce_on_plateau` adds `factor` and `patience` and serves only the scheduler comparison; `scheduler: null` is a constant rate) | the same |
-| Training | `training.budget_epochs`, `training.units_per_update`, `training.memory_batch`, `training.weight_average` (`null`: none) | matched plan: `training.mode`, `training.units_per_update`, `training.weight_average`, `training.a0` with `budget_epochs` (K, one for every architecture) and `start_state_noise` (0: none), `training.b` with `sampling`, `curriculum` and `lr_scale`, `training.a1` with `lr_scale`; each experiment adds `training.a0.sampling`, which A1 takes, and `memory_batch` under `a0`, `b` and `a1` (an A0 study only under `a0`, the experiment's value), and only B has a curriculum |
+| Scheduler | `scheduler.kind` (`cosine`; `reduce_on_plateau` adds `factor` and `patience` and serves only the scheduler comparison) | the same |
+| Training | `training.budget_epochs`, `training.units_per_update`, `training.memory_batch`, `training.weight_average` (`null`: none) | matched plan: `training.mode`, `training.units_per_update`, `training.weight_average`, `training.a0` with `budget_epochs` (K, one for every architecture) and `start_state_noise` (0: none), `training.b` with `sampling`, `curriculum` and `lr_scale`, `training.a1` with `lr_scale` and `units_per_update` (`null`: the plan's k); each experiment adds `training.a0.sampling`, which A1 takes, and `memory_batch` under `a0`, `b` and `a1` (an A0 study too, with the experiment's values, although it trains A0 alone), and only B has a curriculum |
 | Tracking | `tracking.wandb.mode`, `tracking.wandb.workflow` | `tracking.wandb.mode`, `tracking.wandb.workflow`, `tracking.wandb.monitor.enabled`, `tracking.wandb.monitor.max_cases` |
 
-An Optuna study also states `study.seed`, `study.budget_fraction`, a median pruner's start point `study.pruner.n_warmup_steps`, `tracking.wandb.workflow: optuna_trial` in its experiment and, for transient drying, `study.mode: stage_a_only`; a study that searches only `loss.physics` values names its supervised experiment in `study.twin_of`. Each `search_space` entry states `name` and `kind` and, by kind, `low` and `high` (`float`, `int`), `values` (`categorical`) or `value` (`fixed`).
+An Optuna study states exactly `study.seed`, `study.n_trials`, `study.budget_fraction` and the pruner's start point `study.n_warmup_steps`, and `tracking.wandb.workflow: optuna_trial` in its experiment; a study that searches only `loss.physics` values also names its supervised experiment in `study.twin_of`. Each `search_space` entry states `name` and `kind` and, by kind, `values` (`categorical`) or `low` and `high`, optionally with `log: true` (`float`). The path `model.params.coarsening` (U-NO and U-RNO) exists only there: a trial's config and the exported best config hold the `uno_scalings` it gives ([Study rules](../docs/05_training.md#optuna-and-tracking)).
 
 </details>
 
@@ -159,6 +204,6 @@ An Optuna study also states `study.seed`, `study.budget_fraction`, a median prun
 
 | Seed | Where | Value |
 | --- | --- | --- |
-| Generation `seed_base` | `02_datasets/<task>/*.yaml` | 9200 (transient), 9300 (steady); every design seed derives from it, the design recipe, the material and the design kind (parameter OOD also from the plan's ordered units), so there is no split seed; the transient pilot plan `pilot.yaml` uses 9250, so no pilot case enters a production Dataset |
-| Learning `run.seed` | `03_learning/<task>/base.yaml` | 9; the replicate runs use 9, 19 and 29 through `train --seed N`, which keeps the config name (and with it the W&B group `<family>/<config name>`) and the layout parent and lands in `seed-N__ep-E__k-k__sch-S` |
+| Generation `seed_base` | `02_datasets/<task>/*.yaml` | 9200 (transient) and 9300 (steady) in the production plans, 9260 and 9360 in the reduced and smoke plans, 9250 in the transient pilot plan `pilot.yaml`, so no case of another plan enters a production Dataset; every design seed derives from it, the design recipe, the material and the design kind (parameter-OOD twins take the test design), so there is no split seed |
+| Learning `run.seed` | `03_learning/<task>/base.yaml` | 9 (19 in the screening files whose design row says so); the replicate runs use 9, 19 and 29 through `train --seed N`, which keeps the config name (and with it the W&B group `<family>/<config name>`) and the layout parent and lands in `seed-N__ep-E__k-k__sch-S` |
 | Optuna `study.seed` | `03_learning/<task>/optuna/*.yaml` | 9 |

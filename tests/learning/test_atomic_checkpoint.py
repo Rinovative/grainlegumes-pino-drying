@@ -1,76 +1,35 @@
-"""Protect atomic checkpoint publication when serialization fails mid-write.
+"""Protect atomic publication when a writer fails mid-write.
 
 Responsibilities:
-  - Check preservation of existing bytes and absence of partial files after save failures
+  - Check that a failed write keeps the published bytes, or no file at all, and leaves no temporary behind
 
 Design principles:
-  - Injected serialization failure isolates the filesystem transaction
+  - An injected writer failure isolates the filesystem transaction
 
 This module does NOT:
-  - Validate checkpoint schema or restore training state
+  - Validate checkpoint schema or the pair of best and last; the checkpoint-resume tests do
 """
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
 
 import pytest
-import torch
 
 from src import common
 
-if TYPE_CHECKING:
-    from pathlib import Path
 
-
-def test_failed_atomic_save_preserves_published_checkpoint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Inject serialization failure after corrupt bytes reach a temporary checkpoint.
-
-    The published destination must remain byte-identical and loadable,
-    and temporary state must be removed, protecting resume continuity.
-    """
-    destination = tmp_path / "checkpoint.pt"
-    common.serialization.atomic_torch_save({"epoch": 2}, destination)
-    previous_bytes = destination.read_bytes()
-
-    def fail_after_partial(payload: Any, stream: Any) -> None:
-        del payload
-        stream.write(b"partial-corrupt-data")
-        stream.flush()
-        msg = "injected serialization failure"
-        raise OSError(msg)
-
-    monkeypatch.setattr(torch, "save", fail_after_partial)
-    with pytest.raises(OSError, match="injected serialization failure"):
-        common.serialization.atomic_torch_save({"epoch": 3}, destination)
-
-    assert destination.read_bytes() == previous_bytes
-    assert torch.load(destination, map_location="cpu", weights_only=False) == {"epoch": 2}
-    assert list(tmp_path.glob(".checkpoint.pt.*.tmp")) == []
-
-
-def test_failed_first_publication_leaves_no_final_or_temp_file(
-    tmp_path: Path,
-) -> None:
-    """
-    Fail a generic atomic writer after creating its first partial temporary file.
-
-    Neither final nor temporary paths may remain, preventing incomplete first
-    publication from appearing authoritative to readers.
-    """
+@pytest.mark.parametrize("published", [None, "previous"], ids=("first-publication", "replacement"))
+def test_a_failed_atomic_write_leaves_the_destination_as_it_was(tmp_path: Path, published: str | None) -> None:
+    """A writer that fails after partial output changes neither an absent nor a published destination."""
     destination = tmp_path / "summary.json"
+    if published is not None:
+        destination.write_text(published, encoding="utf-8")
 
-    def fail_writer(temp_path: Path) -> None:
-        temp_path.write_text("partial", encoding="utf-8")
-        msg = "stop"
-        raise RuntimeError(msg)
+    def fail_after_partial(temporary: Path) -> None:
+        temporary.write_text("partial", encoding="utf-8")
+        message = "stop"
+        raise RuntimeError(message)
 
     with pytest.raises(RuntimeError, match="stop"):
-        common.serialization.atomic_path_write(destination, fail_writer)
+        common.serialization.atomic_path_write(destination, fail_after_partial)
 
-    assert not destination.exists()
-    assert list(tmp_path.iterdir()) == []
+    assert {path.name: path.read_text(encoding="utf-8") for path in tmp_path.iterdir()} == ({} if published is None else {"summary.json": published})

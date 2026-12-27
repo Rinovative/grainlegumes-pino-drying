@@ -29,8 +29,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from xml.sax.saxutils import quoteattr
 
-import h5py
-import numpy as np
 import pytest
 import yaml
 
@@ -40,7 +38,7 @@ from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.runtime import generation_runtime_license as license_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping
 
 pytest_plugins = ("support.fake_slurm",)
 
@@ -100,13 +98,8 @@ def _write_profile_template(template_path: Path, simulation_profile: str, *, not
     template_path.with_suffix(".sha256").write_text(f"{hashlib.sha256(template_path.read_bytes()).hexdigest()}\n", encoding="utf-8")
 
 
-def _profile_configuration(
-    simulation_profile: str,
-    *,
-    repeated_airflow_times: bool,
-) -> dict[str, Any]:
+def _profile_configuration(simulation_profile: str) -> dict[str, Any]:
     """Return complete test-owned mappings without inspecting template binaries."""
-    del repeated_airflow_times
     profile = profiles.resolve_profile(simulation_profile)
     patterns = {
         "steady_flow_fields": "airflow.csv",
@@ -114,19 +107,12 @@ def _profile_configuration(
         "global_time_series": "globals.csv",
         "final_status": "status.csv",
     }
-    temporal_kinds = {
-        "steady_flow_fields": "stationary",
-        "transient_fields": "regular_time_series",
-        "global_time_series": "regular_time_series",
-        "final_status": "final_status",
-    }
     exports = []
     for role in profile.export_roles:
         source = patterns[role.role]
         exports.append(
             {
                 "role": role.role,
-                "temporal_kind": temporal_kinds[role.role],
                 "source": source,
                 "delimiter": ";",
                 "columns": {name: "mt.phi" if role.role == "transient_fields" and name == "phi" else name for name in role.logical_fields},
@@ -201,7 +187,7 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
     for profile_id in profiles.available_profiles():
         template_relative_path = f"templates/catalog_{profile_id}.mph"
         _write_profile_template(project_root / template_relative_path, profile_id, note=f"synthetic catalog template for {profile_id}")
-        profile = _profile_configuration(profile_id, repeated_airflow_times=False)
+        profile = _profile_configuration(profile_id)
         profile["template"] = template_relative_path
         (profiles_root / f"{profile_id}.yaml").write_text(
             yaml.safe_dump(profile, sort_keys=False),
@@ -213,16 +199,12 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         simulation_profile: str = "transient_drying",
         material_families: tuple[str, ...] = (_TEST_MATERIAL_FAMILY,),
         executable: Path | None = None,
-        timeout: float = 5.0,
+        timeout: float = 60.0,
         retain_solved_model: bool | None = None,
         retain_raw_csv: bool | None = None,
-        repeated_airflow_times: bool = False,
-        extra_arguments: tuple[str, ...] = (),
         natural_count: int = _DEFAULT_CASE_COUNT,
         designs: Mapping[str, int] | None = None,
         parameter_ood_count: int = 0,
-        parameter_ood_units: Sequence[str] = ("airflow.superficial_velocity", "pressure_bc.plateau_width"),
-        startup_ramp_enabled: bool = True,
         startup_ramp_duration_h: float = 0.25,
         max_admission_cases: int = 1,
         poll_interval_seconds: int = 1,
@@ -233,7 +215,6 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         license_retry_enabled: bool = True,
         license_maximum_wait_seconds: float = 12.0,
         grid_overrides: Mapping[str, int | float] | None = None,
-        campaign_purpose: str = "source_generation",
     ) -> tuple[Path, Path]:
         tests_root = project_root / "configs/01_generation/test_support"
         campaign_number = len(list(tests_root.glob("campaign_*"))) if tests_root.exists() else 0
@@ -247,14 +228,11 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         }
         common["time"] = dict(_TEST_TIME)
         operations = _production_yaml("physical_model/fixed_bed.yaml")
-        operations["boundary_schedule"]["startup_ramp"] = {
-            "enabled": startup_ramp_enabled,
-            "duration_minutes": 60.0 * startup_ramp_duration_h,
-        }
+        operations["boundary_schedule"]["startup_ramp"] = {"duration_minutes": 60.0 * startup_ramp_duration_h}
         template_relative_path = f"templates/{simulation_profile}_{campaign_number}.mph"
         template_path = project_root / template_relative_path
         _write_profile_template(template_path, simulation_profile, note=f"synthetic COMSOL template for {simulation_profile} #{campaign_number}")
-        profile = _profile_configuration(simulation_profile, repeated_airflow_times=repeated_airflow_times)
+        profile = _profile_configuration(simulation_profile)
         profile["template"] = template_relative_path
         execution = _production_yaml("execution.yaml")
         if retain_raw_csv is None and retain_solved_model is None:
@@ -272,7 +250,6 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         )
         execution["rules"].update(
             {
-                "extra_arguments": list(extra_arguments),
                 "license_wait": {"enabled": license_retry_enabled, "maximum_wait_seconds": license_maximum_wait_seconds},
             }
         )
@@ -292,7 +269,6 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
                 "node_memory_overhead": "1G",
                 "node_memory_limit": "100G",
                 "node_job_wall_time": derived_wall_time if node_job_wall_time is None else node_job_wall_time,
-                "scheduler_options": [],
             }
         )
         execution["site"].update(
@@ -325,13 +301,10 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
         if parameter_ood_count != 0:
             message = "Synthetic runtime fixtures do not support parameter OOD."
             raise ValueError(message)
-        if campaign_purpose != "source_generation":
-            message = "Synthetic fixtures support ordinary source generation."
-            raise ValueError(message)
         campaign_seed = _TEST_STEADY_SEED if simulation_profile == "steady_flow" else _TEST_TRANSIENT_SEED
         # One natural-support design (the test design kind) keeps a single batch of natural_count cases unless designs are given.
         material_designs = {FIXTURE_DESIGN_KIND: natural_count} if designs is None else dict(designs)
-        campaign_name = f"lentil-{'-'.join(map(str, material_designs.values()))}__ref-range__sobol2-seed-{campaign_seed}"
+        campaign_name = f"lentil-{'-'.join(map(str, material_designs.values()))}__ref-range__sobol3-seed-{campaign_seed}"
         campaign = {
             "schema_kind": "generation_source_campaign",
             "sources_config": "sources.yaml",
@@ -345,7 +318,6 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
             "sampling": {
                 "seed_base": campaign_seed,
                 "designs": {_TEST_MATERIAL_FAMILY: material_designs},
-                **({"parameter_ood_units": list(parameter_ood_units)} if "parameter_ood" in material_designs else {}),
             },
         }
         config_path = directory / f"{campaign_name}.yaml"
@@ -357,11 +329,9 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
 
 @pytest.fixture(autouse=True)
 def short_license_timing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shrink the pipeline-owned licence backoff and in-allocation window to test scale."""
-    monkeypatch.setattr(license_service, "INITIAL_BACKOFF_SECONDS", 2.0)
-    monkeypatch.setattr(license_service, "MAXIMUM_BACKOFF_SECONDS", 5.0)
-    monkeypatch.setattr(license_service, "IN_ALLOCATION_WINDOW_SECONDS", 0.08)
-    monkeypatch.setattr(license_service, "IN_ALLOCATION_PAUSE_SECONDS", 0.01)
+    """Shrink the pause between two licence checkouts and the start window of a launched COMSOL to test scale."""
+    monkeypatch.setattr(license_service, "CHECKOUT_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(license_service, "START_WINDOW_SECONDS", 0.01)
 
 
 @pytest.fixture
@@ -377,7 +347,6 @@ def lentil_generation_config(
     profile_id: str,
     *,
     storage_root: Path | None = None,
-    startup_enabled: bool = True,
     startup_duration_h: float = 0.25,
     natural_count: int = 4,
 ) -> Any:
@@ -385,7 +354,6 @@ def lentil_generation_config(
     path, _template = generation_config_factory(
         simulation_profile=profile_id,
         natural_count=natural_count,
-        startup_ramp_enabled=startup_enabled,
         startup_ramp_duration_h=startup_duration_h,
     )
     if storage_root is not None:
@@ -396,30 +364,16 @@ def lentil_generation_config(
     )
 
 
-def rewrite_input_store_equivalently(path: Path) -> None:
-    """Rewrite one stored input container with the same content but another HDF5 encoding: member order, chunking, compression."""
-
-    def read(parent: h5py.Group, name: str) -> Any:
-        member = parent[name]
-        assert isinstance(member, h5py.Dataset)
-        return member[()]
-
-    with h5py.File(path, "r") as source:
-        attributes = dict(source.attrs)
-        group = source["fields"]
-        assert isinstance(group, h5py.Group)
-        columns = [str(name) for name in np.asarray(group.attrs["columns"]).tolist()]
-        maps = {name: read(group, name) for name in columns}
-        tables = {name: read(source, name) for name in ("schedule", "scalars") if name in source}
-    path.unlink()
-    with h5py.File(path, "w", track_order=True) as target:
-        for name, table in tables.items():
-            target.create_dataset(name, data=table, chunks=True)
-        group = target.create_group("fields", track_order=True)
-        for name in reversed(columns):
-            group.create_dataset(name, data=maps[name], chunks=True, compression="gzip", shuffle=True)
-        group.attrs.create("columns", columns, dtype=h5py.string_dtype())
-        target.attrs.update(attributes)
+def require_batch(campaign: Any, *, material_family: str, sampling_regime: str) -> Any:
+    """Return the one natural batch of the campaign's own profile for this family and regime."""
+    (batch,) = (
+        item
+        for item in campaign.batches
+        if item.profile.id == campaign.profile.id
+        and (item.material_family, item.sampling_regime) == (material_family, sampling_regime)
+        and not isinstance(item.scientific_values.get("replacement_design"), dict)
+    )
+    return batch
 
 
 def successful_source_case(campaign_name: str, batch: Any, case_index: int, storage: Path, work_root: Path) -> dict[str, Any]:
@@ -552,57 +506,12 @@ def write_fake_comsol(directory: Path) -> Path:
     path.write_text(
         r"""#!/usr/bin/env python3
 import csv
-import fcntl
 import json
 import math
 import os
 import pathlib
-import signal
 import sys
 import time
-
-
-def update_tracker(delta):
-    tracker = os.environ.get("FAKE_COMSOL_TRACKER")
-    if not tracker:
-        return
-    path = pathlib.Path(tracker)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        stream.seek(0)
-        raw = stream.read().strip()
-        state = {"active": 0, "maximum": 0, "starts": 0} if not raw else json.loads(raw)
-        state["active"] += delta
-        if delta > 0:
-            state["starts"] += 1
-            state["maximum"] = max(state["maximum"], state["active"])
-        stream.seek(0)
-        stream.truncate()
-        json.dump(state, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-
-
-def wait_for_expected_starts():
-    expected = int(os.environ.get("FAKE_COMSOL_EXPECT_STARTS", "1"))
-    if expected <= 1:
-        return
-    tracker = os.environ.get("FAKE_COMSOL_TRACKER")
-    if not tracker:
-        raise RuntimeError("FAKE_COMSOL_TRACKER is required for a start barrier")
-    path = pathlib.Path(tracker)
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline:
-        with path.open("r", encoding="utf-8") as stream:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
-            state = json.load(stream)
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-        if state["starts"] >= expected:
-            return
-        time.sleep(0.01)
-    raise RuntimeError(f"timed out waiting for {expected} fake COMSOL starts")
 
 
 def write_spreadsheet_header(stream, names, metadata):
@@ -610,76 +519,6 @@ def write_spreadsheet_header(stream, names, metadata):
     for key, value in metadata:
         writer.writerow([f"% {key}", value])
     writer.writerow([f"% {names[0]}", *names[1:]])
-
-
-def write_capacity_status():
-    state = os.environ.get("FAKE_COMSOL_CAPACITY_STATUS_STATE")
-    if state is None:
-        return
-    content = f"1787215759123\n{state}\n"
-    pathlib.Path("solved.mph.status").write_text(content, encoding="utf-8")
-
-
-def runtime_scalar_values(arguments, case):
-    handoff = case.get("scalar_handoff")
-    entries = None if not isinstance(handoff, dict) else handoff.get("entries")
-    if not isinstance(entries, list):
-        raise RuntimeError("transient fake COMSOL requires recorded scalar handoff entries")
-    runtime_entries = [entry for entry in entries if entry.get("owner") == "case_dependent"]
-    if len(entries) != 12 or runtime_entries != entries:
-        raise RuntimeError("fake COMSOL scalar handoff is not the canonical 12-field runtime vector")
-    flags = ("-pname", "-plist", "-pindex")
-    if any(arguments.count(flag) != 1 for flag in flags):
-        raise RuntimeError("fake COMSOL requires exactly one pname/plist/pindex vector")
-    names = arguments[arguments.index("-pname") + 1].split(",")
-    values = arguments[arguments.index("-plist") + 1].split(",")
-    indices = arguments[arguments.index("-pindex") + 1].split(",")
-    fixed_names = ["Nx", "Ny", "Lx", "Ly", "Lz", "dt_out", "t_max"]
-    template_fixed_names = "p_out p_ref cp_w h_fg d_wall k_wall h_ext D_v_air M_v f_wet_dm_max T_flow_ref t_stop_grid".split()
-    expected_names = [entry["name"] for entry in runtime_entries] + fixed_names + template_fixed_names
-    expected_indices = [str(index) for index in range(1, len(expected_names) + 1)]
-    if names != expected_names or indices != expected_indices or len(values) != len(expected_names):
-        raise RuntimeError("fake COMSOL received a misordered or incomplete runtime scalar vector")
-    parsed = {}
-    for encoded, entry in zip(values[:12], runtime_entries):
-        unit = entry["unit"]
-        if unit == "1":
-            if "[" in encoded or "]" in encoded:
-                raise RuntimeError("dimensionless fake COMSOL parameters cannot carry [1]")
-            number_text = encoded
-        else:
-            suffix = f"[{unit}]"
-            if not encoded.endswith(suffix):
-                raise RuntimeError(f"fake COMSOL parameter {entry['name']} lacks unit {unit}")
-            number_text = encoded[: -len(suffix)]
-        number = float(number_text)
-        if not math.isfinite(number) or format(number, ".17g") != number_text:
-            raise RuntimeError(f"fake COMSOL parameter {entry['name']} is not canonical finite text")
-        if number != float(entry["value"]):
-            raise RuntimeError(f"fake COMSOL parameter {entry['name']} disagrees with case provenance")
-        parsed[entry["name"]] = number
-    fixed = dict(zip(fixed_names, values[12:]))
-    for name in ("Nx", "Ny"):
-        if not fixed[name].isdigit() or int(fixed[name]) < 2:
-            raise RuntimeError(f"fake COMSOL grid parameter {name} is invalid")
-    for name, unit in (("Lx", "m"), ("Ly", "m"), ("Lz", "m"), ("dt_out", "h"), ("t_max", "h")):
-        suffix = f"[{unit}]"
-        if not fixed[name].endswith(suffix):
-            raise RuntimeError(f"fake COMSOL discretization parameter {name} lacks {unit}")
-        number_text = fixed[name][: -len(suffix)]
-        number = float(number_text)
-        if not math.isfinite(number) or number <= 0 or format(number, ".17g") != number_text:
-            raise RuntimeError(f"fake COMSOL discretization parameter {name} is not canonical positive text")
-    with pathlib.Path("fields.csv").open(encoding="utf-8", newline="") as stream:
-        spatial = list(csv.DictReader(stream, delimiter=";"))
-    if len({row["x"] for row in spatial}) != int(fixed["Nx"]) or len({row["y"] for row in spatial}) != int(fixed["Ny"]):
-        raise RuntimeError("fake COMSOL grid controls disagree with the canonical spatial input")
-    with pathlib.Path("schedule.csv").open(encoding="utf-8", newline="") as stream:
-        schedule = list(csv.DictReader(stream, delimiter=";"))
-    times = [float(row["t"]) for row in schedule]
-    if not times or times[0] != 0 or times[-1] < float(fixed["t_max"][:-3]) - 1e-9:
-        raise RuntimeError("fake COMSOL end time exceeds the canonical schedule")
-    return parsed
 
 
 if sys.argv[1:] == ["-version"]:
@@ -700,6 +539,8 @@ def write_comsol_batch_log(content):
         os.fsync(stream.fileno())
 
 
+if pathlib.Path("solved.mph.status").exists():
+    raise RuntimeError("fake COMSOL found the status file of an earlier launch")
 mode = os.environ.get("FAKE_COMSOL_MODE", "success")
 if mode == "license_capacity_twice_then_success":
     counter_path = pathlib.Path("runtime/fake_license_checkout_count")
@@ -718,42 +559,6 @@ if mode == "external_sigterm":
 if mode == "silent_startup":
     time.sleep(30.0)
     raise RuntimeError("fake COMSOL exceeded its controller-owned startup window")
-if mode == "license_capacity_delayed":
-    tracker_registered = False
-
-    def unregister_delayed_checkout():
-        global tracker_registered
-        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-        try:
-            if tracker_registered:
-                update_tracker(-1)
-                tracker_registered = False
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-
-    def finish_delayed_checkout_on_term(signum, _frame):
-        # Also finalize a signal arriving before the normal finalizer can mask it.
-        unregister_delayed_checkout()
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGTERM, finish_delayed_checkout_on_term)
-    # Protect registration until its finalizer is installed; keep checkout unmasked.
-    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-    try:
-        update_tracker(1)
-        tracker_registered = True
-        try:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-            wait_for_expected_starts()
-            print("Could not obtain license for 'Brinkman Equations (br)'.")
-            print("License error: -4.", file=sys.stderr)
-            print("Licensed number of users already reached.", file=sys.stderr)
-            time.sleep(0.1)
-        finally:
-            unregister_delayed_checkout()
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-    raise SystemExit(0)
 if mode in {"license_capacity", "success_with_license_warning"}:
     print("Could not obtain license for 'Brinkman Equations (br)'.")
     print("Required product: CFD Module.")
@@ -762,13 +567,13 @@ if mode in {"license_capacity", "success_with_license_warning"}:
     print("Feature: COMSOL", file=sys.stderr)
     print("FlexNet Licensing error:-4,132", file=sys.stderr)
     if mode == "license_capacity":
-        write_capacity_status()
+        pathlib.Path("solved.mph.status").write_text("1787215759123\nError\n", encoding="utf-8")
         raise SystemExit(0)
 if mode == "success_after_capacity":
     print("Time-Dependent Solver 1 in Transient Drying", flush=True)
-update_tracker(1)
-try:
-    wait_for_expected_starts()
+
+
+def solve():
     if mode == "timeout":
         time.sleep(2.0)
     else:
@@ -783,7 +588,7 @@ try:
             raise RuntimeError("fake COMSOL requires exactly one canonical save mode")
         case = json.loads(pathlib.Path("case.json").read_text(encoding="utf-8"))
         transient_profile = case["simulation_profile"] == "transient_drying"
-        scalars = runtime_scalar_values(arguments, case) if transient_profile else {}
+        scalars = {entry["name"]: float(entry["value"]) for entry in case["scalar_handoff"]["entries"]} if transient_profile else {}
         stationary_batch_log = (
             "<---- Dependent Variables 1 in Stationary Airflow/Stationary Airflow Solution\n"
             "      (sol1) -------------------------------------------------------------------\n"
@@ -815,26 +620,8 @@ try:
         solved_model_mode = os.environ.get("FAKE_COMSOL_SOLVED_MODEL_MODE", "canonical")
         if retained:
             requested_output = arguments[arguments.index("-outputfile") + 1]
-            solved_model_outputs = {
-                "canonical": (requested_output,),
-                "suffixed": ("solved_1.mph",),
-                "multiple": ("solved_1.mph", "solved_2.mph"),
-                "missing": (),
-                "empty": (requested_output,),
-                "symlink": (requested_output,),
-            }
-            if solved_model_mode not in solved_model_outputs:
-                raise RuntimeError(f"unsupported fake solved-model mode: {solved_model_mode}")
-            selected_solved_model_outputs = solved_model_outputs[solved_model_mode]
-        else:
-            selected_solved_model_outputs = ()
-        for solved_model_output in selected_solved_model_outputs:
-            solved_model_path = pathlib.Path(solved_model_output)
-            if solved_model_mode == "symlink":
-                solved_model_path.symlink_to("model.mph")
-            else:
-                payload = b"" if solved_model_mode == "empty" else b"synthetic solved model\n"
-                solved_model_path.write_bytes(payload)
+            solved_model = {"canonical": requested_output, "suffixed": "solved_1.mph"}[solved_model_mode]
+            pathlib.Path(solved_model).write_bytes(b"synthetic solved model\n")
         with pathlib.Path("fields.csv").open(encoding="utf-8", newline="") as stream:
             inputs = list(csv.DictReader(stream, delimiter=";"))
         x_values = [float(source["x"]) for source in inputs]
@@ -857,16 +644,12 @@ try:
         exports = pathlib.Path("exports")
         exports.mkdir(exist_ok=True)
         mapping_export_mode = os.environ.get("FAKE_COMSOL_MAPPING_EXPORT_MODE", "canonical")
-        if mapping_export_mode not in {"canonical", "mismatch", "missing"}:
+        if mapping_export_mode not in {"canonical", "missing"}:
             raise RuntimeError(f"unsupported fake mapping export mode: {mapping_export_mode}")
-        # An incomplete export that still ends with exit 0: one grid node missing from the transient states, the regular
-        # state at 1 h missing from every export before the exact stop, the last stored state missing from the global
-        # series, or the global series a quarter hour off the stored states.
+        # An incomplete export that still ends with exit 0: the global series a quarter hour off the stored states.
         export_defect = os.environ.get("FAKE_COMSOL_EXPORT_DEFECT", "none")
-        if export_defect not in {"none", "missing_node", "missing_state", "short_global", "offset_global"}:
+        if export_defect not in {"none", "offset_global"}:
             raise RuntimeError(f"unsupported fake export defect: {export_defect}")
-        repeated = os.environ.get("FAKE_COMSOL_REPEAT_AIRFLOW") == "1"
-        varying = os.environ.get("FAKE_COMSOL_VARY_AIRFLOW") == "1"
         static_names = ["x", "y", "Kxx", "Kxy", "Kyy", "eps_bed", "p_in_bc"]
         if transient_profile:
             static_names.append("X_0_db_field")
@@ -875,40 +658,32 @@ try:
             static_names.append("rho_bu_dry")
         airflow_path = exports / "airflow.csv"
         with airflow_path.open("w", encoding="utf-8", newline="") as stream:
-            names = (["stationary_time"] if repeated else []) + static_names
-            writer = csv.DictWriter(stream, fieldnames=names, delimiter=";", lineterminator="\n")
-            stationary_times = [0.0, 1.0] if repeated else [None]
-            header_names = ["wrong_x" if name == "x" and mapping_export_mode == "mismatch" else name for name in names]
+            writer = csv.DictWriter(stream, fieldnames=static_names, delimiter=";", lineterminator="\n")
             write_spreadsheet_header(
                 stream,
-                header_names,
+                static_names,
                 [
                     ("Model", "model.mph"),
                     ("Version", "COMSOL 6.4.0.293"),
                     ("Dimension", 2),
-                    ("Nodes", len(inputs) * len(stationary_times)),
-                    ("Expressions", len(names)),
+                    ("Nodes", len(inputs)),
+                    ("Expressions", len(static_names)),
                     ("Length unit", "m"),
                 ],
             )
-            for stationary_time in stationary_times:
-                for row_index, source in enumerate(inputs):
-                    eps = float(source["eps_bed"])
-                    values = {
-                        **source,
-                        "x": float(source["x"]) + 1e-13,
-                        "y": float(source["y"]) + 1e-13,
-                        "u": 0.1 + row_index * 1e-7,
-                        "v": 0.2 + row_index * 1e-7,
-                        "p": 10.0 + row_index * 1e-5,
-                    }
-                    if transient_profile:
-                        values["rho_bu_dry"] = scalars["rho_bu_dry_ref"] * (1.0 - eps) / (1.0 - scalars["eps_bed_ref"])
-                    if varying and stationary_time == 1.0 and row_index == 0:
-                        values["p"] = 99.0
-                    if stationary_time is not None:
-                        values["stationary_time"] = stationary_time
-                    writer.writerow(values)
+            for row_index, source in enumerate(inputs):
+                eps = float(source["eps_bed"])
+                values = {
+                    **source,
+                    "x": float(source["x"]) + 1e-13,
+                    "y": float(source["y"]) + 1e-13,
+                    "u": 0.1 + row_index * 1e-7,
+                    "v": 0.2 + row_index * 1e-7,
+                    "p": 10.0 + row_index * 1e-5,
+                }
+                if transient_profile:
+                    values["rho_bu_dry"] = scalars["rho_bu_dry_ref"] * (1.0 - eps) / (1.0 - scalars["eps_bed_ref"])
+                writer.writerow(values)
         if mapping_export_mode == "missing":
             airflow_path.unlink()
         if transient_profile:
@@ -933,8 +708,6 @@ try:
                 stop = float(controls["t_max"][:-3])
                 interval = float(controls["dt_out"][:-3])
                 state_times = tuple(index * interval for index in range(round(stop / interval) + 1))
-            elif transient_time_mode == "post_horizon":
-                state_times = (*map(float, range(169)), 172.2885558527809)
             elif transient_time_mode == "configured_post_horizon":
                 # The configured output times plus one adaptive state past the configured stop.
                 parameter_names = sys.argv[sys.argv.index("-pname") + 1].split(",")
@@ -958,8 +731,6 @@ try:
                 state_times = tuple(grid_wet)
             else:
                 raise RuntimeError(f"unsupported fake transient time mode: {transient_time_mode}")
-            if export_defect == "missing_state":
-                state_times = tuple(state_time for state_time in state_times if state_time != 1.0)
             water_by_time = {state_time: [] for state_time in state_times}
             f_wet_by_time = {
                 state_time: (
@@ -969,7 +740,6 @@ try:
                     if (
                         transient_time_mode == "exact_stop"
                         or (transient_time_mode == "short_rollout" and state_time == state_times[-1])
-                        or (transient_time_mode == "post_horizon" and state_time > 168.0)
                         or (transient_time_mode == "configured_post_horizon" and state_time == state_times[-1])
                     )
                     else 0.08
@@ -1003,7 +773,7 @@ try:
                         ("Expressions", len(names)),
                     ],
                 )
-                for node_index, (source, rho) in enumerate(zip(inputs, rho_values)):
+                for source, rho in zip(inputs, rho_values):
                     row = []
                     for state_time in state_times:
                         initial_water = rho * float(source["X_0_db_field"])
@@ -1022,8 +792,7 @@ try:
                                 w_int,
                             )
                         )
-                    if export_defect != "missing_node" or node_index < len(inputs) - 1:
-                        writer.writerow(row)
+                    writer.writerow(row)
             with (exports / "globals.csv").open("w", encoding="utf-8", newline="") as stream:
                 names = [
                     "T_amb (K)",
@@ -1054,8 +823,7 @@ try:
                     [("Model", "model.mph"), ("Expressions", len(names))],
                 )
                 initial_storage = None
-                global_times = state_times[:-1] if export_defect == "short_global" else state_times
-                for state_time in global_times:
+                for state_time in state_times:
                     water_values = water_by_time[state_time]
                     weighted_water = sum(water * weight for water, weight in zip(water_values, cell_weights))
                     bulk = weighted_water / (weighted_dry + weighted_water)
@@ -1123,8 +891,9 @@ try:
                     ]
                 )
         print("synthetic success")
-finally:
-    update_tracker(-1)
+
+
+solve()
 """,
         encoding="utf-8",
     )

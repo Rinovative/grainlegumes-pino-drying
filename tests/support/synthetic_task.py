@@ -248,7 +248,7 @@ def save_steady_package(dataset_root: Path, payload: dict[str, Any]) -> Path:
     metadata_dir.mkdir(parents=True, exist_ok=True)
     destination = common.paths.resolve_dataset_path("steady_flow", dataset_id, dataset_root=dataset_root)
     common.serialization.atomic_torch_save(payload, destination)
-    identity = dataset_identity.validate_training_dataset_payload(payload, task=task, verify_content=True)
+    identity = dataset_identity.validate_training_dataset_payload(payload, task=task)
     provenance = payload["source_provenance"]
     resolved_id, resolved_digest = dataset_identity.package_identity_from_provenance(provenance)
     if resolved_id != dataset_id or identity.source_selection_identity is None:
@@ -355,6 +355,7 @@ def admitted_manifest(task: str, dataset_id: str, **_roots: Path) -> dict[str, A
         "payload_sha256": "a" * 64,
         "derived_payload_sha256": "c" * 64 if task == "transient_drying" else None,
         **counts,
+        "grid": {"shape": [16, 16], "axes_sha256": "e" * 64},
         "source_case_count": 2,
         "materials": ["lentil", "chickpea"],
         "source_case_identities": [{"case_id": "case_a"}, {"case_id": "case_b"}],

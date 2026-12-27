@@ -1,0 +1,32 @@
+# Role: the next-state arm of the output comparison in S3; the increment arm is the U-NO of architecture_comparison, from which this file differs only in model.output. Edit: only for this comparison.
+
+model:
+  kind: uno
+  output: state
+  params:
+    modes_x: 64
+    modes_y: 64
+    hidden_channels: 32
+    n_layers: 7
+    mode_ratio: 0.4951318201313778
+    uno_scalings: [[1, 1], [0.5, 0.5], [0.5, 0.5], [1, 1], [1, 1], [2, 2], [2, 2]]
+
+optimizer:
+  lr: 5.3e-4
+
+training:
+  a0:
+    memory_batch: 16
+    sampling:
+      mode: one_step_transition
+  b:
+    memory_batch: 2
+    sampling:
+      mode: rollout_window
+      window_stride_h: 32
+      window_offset_h: 0
+  a1:
+    memory_batch: 16
+
+task: transient_drying
+base: ../../base.yaml

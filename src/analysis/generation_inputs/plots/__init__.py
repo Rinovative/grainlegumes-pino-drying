@@ -9,7 +9,6 @@ Provides:
 - overview: A/B comparison and raw dataset overview tables
 - permeability: tensor, principal-value, and anisotropy diagnostics
 - spatial: A/B/B-minus-A map blocks and retained distributions
-- template: paired template comparison parity panels and tables
 """
 
 from __future__ import annotations
@@ -25,8 +24,6 @@ if TYPE_CHECKING:
     from . import generation_input_plot_overview as overview
     from . import generation_input_plot_permeability as permeability
     from . import generation_input_plot_spatial as spatial
-    from . import generation_input_plot_template as template
-
 _MODULES = {
     "atlas": "generation_input_plot_atlas",
     "boundaries": "generation_input_plot_boundaries",
@@ -35,7 +32,6 @@ _MODULES = {
     "overview": "generation_input_plot_overview",
     "permeability": "generation_input_plot_permeability",
     "spatial": "generation_input_plot_spatial",
-    "template": "generation_input_plot_template",
 }
 __all__ = [
     "atlas",
@@ -45,7 +41,6 @@ __all__ = [
     "overview",
     "permeability",
     "spatial",
-    "template",
 ]
 
 

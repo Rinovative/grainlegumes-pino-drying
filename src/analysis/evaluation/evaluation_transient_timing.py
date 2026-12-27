@@ -1,14 +1,15 @@
-"""Build strict transient drying timing and speedup summaries.
+"""Build transient drying timing and speedup summaries.
 
 Responsibilities:
-  - Validate bounded raw timing repetitions and disclosure metadata, including surrogate and COMSOL solver hardware
-  - Derive per-case component-composed speedups from named timing components
+  - Hold each case's raw timing repetitions with the surrogate and COMSOL solver hardware behind them
+  - Require declared components and positive finite durations, once for the writer and the reader of the persisted cases
+  - Derive per-case component-composed speedups of the surrogates and of the classical solver from named timing components
   - Aggregate speedups as ratios of summed paired durations
 
 Design principles:
   - Missing timing inputs remain unavailable with a precise reason
   - Model-only and wall-clock components remain distinct
-  - Aggregates never substitute arithmetic mean ratios for ratio-of-sums
+  - Aggregates never substitute arithmetic mean ratios for ratio-of-sums and are derived from the cases, never stored
 
 This module does NOT:
   - Measure timings, parse logs, or access persisted artifacts
@@ -17,17 +18,22 @@ This module does NOT:
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from numbers import Real
-from typing import cast
+import math
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-_MAX_RAW_REPETITIONS = 10_000
+from src.analysis import classical_solvers
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+# The component of the classical solver per setting: airflow solve plus drying solve on one CPU core.
+CLASSICAL_COMPONENTS = {setting: f"classical_{setting}_end_to_end_seconds" for setting in classical_solvers.drying.SETTINGS}
 TIMING_COMPONENTS = frozenset(
     {
+        *CLASSICAL_COMPONENTS.values(),
         "airflow_no_model_seconds",
         "drying_no_rollout_model_seconds",
         "drying_no_prepared_rollout_wall_seconds",
@@ -73,6 +79,15 @@ _SPEEDUP_BOUNDARIES = {
         "Distinct generation and surrogate pipeline boundaries; missing timings stay unavailable",
     ),
 }
+# The classical solver against the COMSOL clocks of the complete surrogate pipeline: solver and process time.
+for _setting, _component in CLASSICAL_COMPONENTS.items():
+    for _clock, _same_reference in (("solver", "full_pipeline_solver_speedup"), ("process", "comsol_process_speedup")):
+        _SPEEDUP_FORMULAS[f"classical_{_setting}_{_clock}_speedup"] = (_SPEEDUP_FORMULAS[_same_reference][0], (_component,))
+        _SPEEDUP_BOUNDARIES[f"classical_{_setting}_{_clock}_speedup"] = (
+            _SPEEDUP_BOUNDARIES[_same_reference][0],
+            f"Classical solver, {_setting} setting, on one CPU core: airflow solve plus drying solve; excludes reading the case",
+            "Distinct boundaries on different core counts: a COMSOL clock divided by the wall time of the classical solver",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,23 +149,10 @@ class SpeedupSummary:
 
 @dataclass(frozen=True, slots=True)
 class TransientTimingReport:
-    """Store all five required speedup summaries and component-composition disclosure."""
+    """Store the timing cases with every speedup summary, those of the surrogates and of the classical solver."""
 
     cases: tuple[TransientTimingCase, ...]
     speedups: Mapping[str, SpeedupSummary]
-    component_composed: bool
-
-
-def _duration(value: object, *, label: str) -> float:
-    """Validate one strictly positive finite duration."""
-    if isinstance(value, bool) or not isinstance(value, Real):
-        msg = f"{label} must be a real duration."
-        raise TypeError(msg)
-    result = float(value)
-    if not np.isfinite(result) or result <= 0.0:
-        msg = f"{label} must be finite and positive."
-        raise ValueError(msg)
-    return result
 
 
 def _case_component(case: TransientTimingCase, name: str) -> tuple[float | None, str | None]:
@@ -159,11 +161,7 @@ def _case_component(case: TransientTimingCase, name: str) -> tuple[float | None,
     if raw is None:
         reason = case.unavailable_reasons.get(name)
         return None, reason or f"not_recorded_in_timing_evidence:{name}"
-    if not isinstance(raw, tuple) or not raw:
-        msg = f"Timing repetitions for {case.case_id!r}/{name!r} must be a non-empty tuple."
-        raise ValueError(msg)
-    values = [_duration(value, label=f"{case.case_id}.{name}") for value in raw]
-    return float(np.median(np.asarray(values, dtype=np.float64))), None
+    return float(np.median(np.asarray(raw, dtype=np.float64))), None
 
 
 def component_case_medians(
@@ -248,133 +246,30 @@ def _summary(name: str, cases: Sequence[TransientTimingCase]) -> SpeedupSummary:
 
 
 def build_transient_timing_report(cases: Sequence[TransientTimingCase]) -> TransientTimingReport:
-    """Validate cases and derive all required component-composed speedup reports."""
-    if not cases:
-        msg = "Transient timing requires at least one case."
+    """Return the cases with every speedup summary, after requiring unique cases, declared components and positive finite durations."""
+    if not cases or len({case.case_id for case in cases}) != len(cases):
+        msg = "Transient timing requires at least one case and unique case identifiers."
         raise ValueError(msg)
-    identifiers: set[str] = set()
     for case in cases:
-        if not isinstance(case, TransientTimingCase) or not case.case_id or case.case_id in identifiers:
-            msg = "Timing cases require unique non-empty identifiers."
-            raise ValueError(msg)
-        identifiers.add(case.case_id)
-        if not case.device or not case.precision or not isinstance(case.pt_payload_identity, str) or not case.pt_payload_identity:
-            msg = "Timing cases must disclose device, precision, and the PT payload identity."
-            raise ValueError(msg)
-        if case.precision != "float32":
-            msg = "Transient timing currently supports only float32 Evaluation."
-            raise ValueError(msg)
-        if isinstance(case.batch_size, bool) or not isinstance(case.batch_size, int) or case.batch_size < 1:
-            msg = "batch_size must be a positive integer."
-            raise ValueError(msg)
-        if not case.cpu or (case.device.startswith("cuda") and not case.gpu):
-            msg = "Timing cases must disclose CPU and any selected GPU."
-            raise ValueError(msg)
-        host, cores = case.solver_hostname, case.solver_requested_cores
-        if not isinstance(host, str) or not host or isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
-            msg = "Timing cases must disclose the COMSOL solver host and its positive requested core count."
-            raise ValueError(msg)
-        if isinstance(case.warmup_passes, bool) or not isinstance(case.warmup_passes, int) or case.warmup_passes < 0:
-            msg = "warmup_passes must be a non-negative integer."
-            raise ValueError(msg)
-        if not isinstance(case.software_versions, Mapping) or any(
-            not isinstance(key, str) or not key or not isinstance(value, str) or not value for key, value in case.software_versions.items()
-        ):
-            msg = "software_versions must map non-empty names to non-empty versions."
-            raise ValueError(msg)
-        repeated = set(case.repetitions)
-        cold = set(case.cold_timings)
-        unavailable = set(case.unavailable_reasons)
-        if (
-            not isinstance(case.repetitions, Mapping)
-            or not isinstance(case.cold_timings, Mapping)
-            or not isinstance(case.unavailable_reasons, Mapping)
-            or not repeated.issubset(TIMING_COMPONENTS)
-            or not cold.issubset(TIMING_COMPONENTS)
-            or not unavailable.issubset(TIMING_COMPONENTS)
-            or repeated.intersection(unavailable)
+        if not {*case.repetitions, *case.cold_timings, *case.unavailable_reasons} <= TIMING_COMPONENTS or case.repetitions.keys() & (
+            case.unavailable_reasons.keys()
         ):
             msg = "Timing evidence may contain only declared components and cannot be both available and unavailable."
             raise ValueError(msg)
-        for name, value in case.cold_timings.items():
-            _duration(value, label=f"{case.case_id}.cold.{name}")
-        for name, reason in case.unavailable_reasons.items():
-            if not isinstance(reason, str) or not reason:
-                msg = f"Unavailable timing reason for {case.case_id!r}/{name!r} must be non-empty."
+        durations = {**case.repetitions, **{f"cold.{name}": (value,) for name, value in case.cold_timings.items()}}
+        for name, values in durations.items():
+            if not values or not all(math.isfinite(value) and value > 0.0 for value in values):
+                msg = f"Timing durations of {case.case_id!r}/{name!r} must be finite, positive and at least one."
                 raise ValueError(msg)
-        for name, values in case.repetitions.items():
-            if not isinstance(values, tuple) or not values or len(values) > _MAX_RAW_REPETITIONS:
-                msg = f"Timing repetitions for {case.case_id!r}/{name!r} must be bounded and non-empty."
-                raise ValueError(msg)
-            for value in values:
-                _duration(value, label=f"{case.case_id}.{name}")
     ordered = tuple(cases)
-    return TransientTimingReport(ordered, {name: _summary(name, ordered) for name in _SPEEDUP_FORMULAS}, True)
+    return TransientTimingReport(ordered, {name: _summary(name, ordered) for name in _SPEEDUP_FORMULAS})
 
 
-def admit_transient_timing_report(value: Mapping[str, object]) -> TransientTimingReport:
-    """Recompute and admit one serialized timing report without trusting aggregates."""
-    if not isinstance(value, Mapping) or set(value) != {"cases", "speedups", "component_composed"}:
-        msg = "Serialized transient timing report fields are invalid."
-        raise ValueError(msg)
-    raw_cases = value["cases"]
-    if not isinstance(raw_cases, list) or not raw_cases:
-        msg = "Serialized transient timing report requires non-empty cases."
-        raise ValueError(msg)
-    cases: list[TransientTimingCase] = []
-    expected_fields = set(TransientTimingCase.__dataclass_fields__)
-    for position, item in enumerate(raw_cases):
-        if not isinstance(item, Mapping) or set(item) != expected_fields:
-            msg = f"Serialized transient timing case {position} fields are invalid."
-            raise ValueError(msg)
-        repetitions = item["repetitions"]
-        software_versions = item["software_versions"]
-        cold_timings = item["cold_timings"]
-        unavailable_reasons = item["unavailable_reasons"]
-        text_fields = ("case_id", "device", "precision", "pt_payload_identity", "cpu", "solver_hostname")
-        if any(not isinstance(item[name], str) or not item[name] for name in text_fields):
-            msg = f"Serialized transient timing case {position} text fields are invalid."
-            raise TypeError(msg)
-        if (
-            not isinstance(repetitions, Mapping)
-            or any(not isinstance(name, str) or not name or not isinstance(values, list) for name, values in repetitions.items())
-            or not isinstance(software_versions, Mapping)
-            or not isinstance(cold_timings, Mapping)
-            or not isinstance(unavailable_reasons, Mapping)
-        ):
-            msg = f"Serialized transient timing case {position} mappings are invalid."
-            raise TypeError(msg)
-        warmup_passes = item["warmup_passes"]
-        batch_size = item["batch_size"]
-        solver_cores = item["solver_requested_cores"]
-        gpu = item["gpu"]
-        if any(isinstance(value, bool) or not isinstance(value, int) for value in (warmup_passes, batch_size, solver_cores)) or (
-            gpu is not None and (not isinstance(gpu, str) or not gpu)
-        ):
-            msg = f"Serialized transient timing case {position} scalar fields are invalid."
-            raise TypeError(msg)
-        cases.append(
-            TransientTimingCase(
-                case_id=cast("str", item["case_id"]),
-                repetitions=cast("Mapping[str, tuple[float, ...]]", {name: tuple(values) for name, values in repetitions.items()}),
-                device=cast("str", item["device"]),
-                precision=cast("str", item["precision"]),
-                pt_payload_identity=cast("str", item["pt_payload_identity"]),
-                warmup_passes=cast("int", warmup_passes),
-                solver_hostname=cast("str", item["solver_hostname"]),
-                solver_requested_cores=cast("int", solver_cores),
-                batch_size=cast("int", batch_size),
-                cpu=cast("str", item["cpu"]),
-                gpu=cast("str | None", gpu),
-                software_versions=cast("Mapping[str, str]", dict(software_versions)),
-                cold_timings=cast("Mapping[str, float]", dict(cold_timings)),
-                unavailable_reasons=cast("Mapping[str, str]", dict(unavailable_reasons)),
-            )
-        )
-    report = build_transient_timing_report(cases)
-    normalized_expected = json.loads(json.dumps(asdict(report), allow_nan=False, sort_keys=True))
-    normalized_observed = json.loads(json.dumps(dict(value), allow_nan=False, sort_keys=True))
-    if normalized_observed != normalized_expected:
-        msg = "Serialized transient timing aggregates do not match raw repetitions."
-        raise ValueError(msg)
-    return report
+def admit_transient_timing_report(value: Mapping[str, Any]) -> TransientTimingReport:
+    """Return the timing report of its persisted cases; the speedups are derived here and never stored."""
+    return build_transient_timing_report(
+        [
+            TransientTimingCase(**{**case, "repetitions": {name: tuple(values) for name, values in case["repetitions"].items()}})
+            for case in value["cases"]
+        ]
+    )

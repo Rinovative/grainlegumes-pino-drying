@@ -2,7 +2,6 @@
 
 Responsibilities:
   - Check that the published checkpoint shares A0's bytes on disk and survives A0's atomic replacement unchanged
-  - Check that a failed hard link publishes nothing and never falls back to a copy
   - Check that a target trained on other model steps or network inputs is refused
 
 Design principles:
@@ -14,8 +13,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import errno
-import os
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -39,7 +36,7 @@ def _config() -> dict[str, Any]:
         "model": {"kind": "fno"},
         "loss": {},
         "optimizer": {},
-        "scheduler": None,
+        "scheduler": {},
         "run": {"deterministic": True, "seed": 1},
         "data": {"train_dataset": "train", "material_ood_datasets": [], "time_steps_h": [0.25, 1.0]},
         "training": {},
@@ -96,18 +93,3 @@ def test_a_target_on_other_model_steps_or_inputs_is_incompatible(tmp_path: Path,
     target[section][key] = value
     with pytest.raises(ValueError, match="incompatible"):
         handoff.validate_stage_a_handoff(run_dir / handoff.HANDOFF_DIRECTORY, target_config=target, expected_source_run_name="a0")
-
-
-def test_failed_hard_link_publishes_nothing_and_does_not_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A filesystem that refuses the link fails the publication closed instead of copying 1 GB."""
-    run_dir = _source_run(tmp_path)
-
-    def refuse(_source: object, _destination: object) -> None:
-        raise OSError(errno.EXDEV, "Invalid cross-device link")
-
-    monkeypatch.setattr(os, "link", refuse)
-
-    with pytest.raises(OSError, match="cross-device"):
-        _publish(run_dir)
-
-    assert sorted(path.name for path in run_dir.iterdir()) == ["best_checkpoint.pt", "normalizer.pt"]

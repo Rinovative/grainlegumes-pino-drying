@@ -62,7 +62,8 @@ def _group_values(case: dict[str, Any]) -> _CaseValues:
         "dw_eq_dphi": (water * stored["C_osw"] / (phi * (1.0 - phi))).log(),
         "equilibrium_distance": states["w_surf"] - water,
     }
-    scalar = {name: value.logit() if name == "f_surf" else value.log() for name, value in stored.items() if not name.endswith("_osw")}
+    scalar = {name: value.log() for name, value in stored.items() if not name.endswith("_osw")}
+    scalar |= {"f_surf": stored["f_surf"].logit(), "E_a": stored["E_a"]}
     scalar["surface_evaporation_rate"] = (stored["f_surf"] * stored["r_surf_0"]).log()
     scalar["internal_exchange_rate"] = ((1.0 - stored["f_surf"]) * stored["r_int_surf"] * stored["r_surf_0"]).log()
     return {"state": states, "equilibrium": equilibrium, "scalar": scalar}
@@ -72,9 +73,9 @@ def _published_values(package: dict[str, Any]) -> dict[str, _CaseValues]:
     """Read every case's values of the checked groups from the published PT shards."""
     shards = datasets.packages.transient_shards
     root, dataset_id = package["root"], package["train_dataset"]
-    receipt = shards.load_transient_shard_receipt(dataset_id, storage_root=root, validation_depth="evidence")
+    receipt = shards.load_transient_shard_receipt(dataset_id, storage_root=root)
     values: dict[str, _CaseValues] = {}
-    for shard_index in range(receipt["shard_count"]):
+    for shard_index in range(len(receipt["shards"])):
         payload = shards.load_transient_shard_payload(dataset_id, shard_index, storage_root=root, receipt=receipt)
         for case in payload["cases"]:
             values[str(case["case_record"]["package_case_id"])] = _group_values(case)
@@ -157,7 +158,6 @@ def test_scaler_statistics_come_from_train_cases_only(transient_package: dict[st
     fit that admits validation or ID-test evidence into any one of them is visible. A run of whole chains at 1 h and 2 h
     has the same scaling identity, so it hits the cache of the 1 h one-step run.
     """
-    sampling = _ONE_STEP
     partition = transient_package["case_partition"]
     by_case = _published_values(transient_package)
     train = [by_case[case_id] for case_id in partition["train"]]
@@ -165,7 +165,7 @@ def test_scaler_statistics_come_from_train_cases_only(transient_package: dict[st
     assert train
     assert held_out
 
-    artifact, split, first_cache = _fit(transient_package, sampling)
+    artifact, split, first_cache = _fit(transient_package, _ONE_STEP)
 
     _assert_fitted_on(artifact, train, held_out)
     assert split["roles"]["train"]["case_ids"] == partition["train"]
@@ -181,7 +181,7 @@ def test_scaler_statistics_come_from_train_cases_only(transient_package: dict[st
         assert torch.equal(restored.group(name).std, statistics.std)
 
     # Other input switches are another scaling identity, never a hit of the base cache, and their channels are fitted on Train alone too.
-    switched, _, third_cache = _fit(transient_package, sampling, inputs={"equilibrium_distance": True, "kinetics": "rates"})
+    switched, _, third_cache = _fit(transient_package, _ONE_STEP, inputs={"equilibrium_distance": True, "kinetics": "rates"})
     assert third_cache == ["miss"]
     assert switched.group("equilibrium").names[-1] == "equilibrium_distance"
     assert switched.group("scalar").names[:2] == ("surface_evaporation_rate", "internal_exchange_rate")
@@ -231,19 +231,12 @@ def test_the_start_state_noise_deviation_comes_from_train_cases_only(transient_p
     assert all(deviation(case_id) != fitted for case_id in partition["train"])
 
 
-@pytest.mark.parametrize(
-    ("field", "foreign"),
-    [("dataset_identity", {"dataset_id": "foreign"}), ("train_membership_digest", "b" * 64)],
-)
-def test_restored_scaling_state_with_a_foreign_identity_is_refused(transient_package: dict[str, Any], field: str, foreign: Any) -> None:
-    """Refuse a restored artifact whose envelope identity matches while its fitted state repeats another Dataset or membership."""
-    sampling = _ONE_STEP
-    first = _create(transient_package, sampling)
-    try:
-        envelope = copy.deepcopy(first.scaling_artifact)
-    finally:
-        _close(first)
-    envelope["state"][field] = foreign
+def test_restored_scaling_artifact_with_a_foreign_identity_is_refused(transient_package: dict[str, Any]) -> None:
+    """A restored artifact must bind the whole requested identity; one fitted on another Train membership is refused."""
+    first = _create(transient_package, _ONE_STEP)
+    _close(first)
+    envelope = copy.deepcopy(first.scaling_artifact)
+    envelope["identity"]["train_membership_digest"] = "b" * 64
 
-    with pytest.raises(ValueError, match=field):
-        _create(transient_package, sampling, scaling_artifact=envelope)
+    with pytest.raises(ValueError, match="Scaling artifact identity does not match"):
+        _create(transient_package, _ONE_STEP, scaling_artifact=envelope)

@@ -3,26 +3,24 @@
 Responsibilities:
   - Validate one full lowercase Git object identifier
   - Require the launch-provided source commit from the process environment
-  - Resolve a clean repository HEAD for direct interactive generation
-  - Recheck admitted source fingerprints and optional snapshot inventories before publication
-  - Verify a frozen source tree against its admitted snapshot without Git and report its commit, fingerprint, and cleanliness
+  - Verify a frozen source tree against its admitted snapshot without Git and report its commit and fingerprint
+  - Recheck that tree before a job publishes
   - Declare the Generation input and Source code projections and bind the producer identities to them
 
 Design principles:
   - Source commit is execution provenance, not scientific case identity
   - Missing or abbreviated commit evidence fails closed before case generation
-  - Source-tree mode never calls Git and never accepts a missing admission variable
+  - Verification never calls Git and never accepts a missing admission variable
   - Producer identity hashes only the declared projections; the projection tests classify every import of a member
 
 This module does NOT:
   - Mutate, fetch, or check out a Git repository
-  - Materialize, lease, or select source trees
+  - Materialize or select source trees
   - Add source revisions to human-readable batch or dataset names
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -75,6 +73,7 @@ GENERATION_INPUT_PROJECTION = common.code_identity.CodeProjection(
 GENERATION_SOURCE_PROJECTION = common.code_identity.CodeProjection(
     name="generation_source",
     files=(
+        "domain/domain_moist_air.py",
         "generation/cases/generation_cases_admission.py",
         "generation/cases/generation_cases_input.py",
         "generation/cases/generation_cases_selection.py",
@@ -106,10 +105,6 @@ class AdmittedSourceTree:
     snapshot_sha256: str
     git_commit: str
     source_fingerprint_sha256: str
-    clean: bool
-
-
-_EMPTY_DIFF_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 def _failure_line(error: subprocess.CalledProcessError) -> str:
@@ -198,120 +193,13 @@ def verify_admitted_source_tree() -> AdmittedSourceTree:
         snapshot_sha256=snapshot_sha,
         git_commit=expected_commit,
         source_fingerprint_sha256=expected,
-        clean=manifest.get("tracked_diff_sha256") == _EMPTY_DIFF_SHA256 and manifest.get("untracked") == [],
     )
 
 
 def validate_admitted_source_before_publication() -> None:
-    """Reject changed shared source before Slurm work publishes durable evidence."""
+    """Reject a changed source tree before a job publishes durable evidence; every launcher job runs in one."""
     if common.paths.source_tree_id() is not None:
         verify_admitted_source_tree()
-    else:
-        _validate_live_source_before_publication()
-
-
-def _validate_live_source_before_publication() -> None:  # noqa: C901, PLR0912 -- one exact source admission audit
-    """Recheck the live checkout against the launch commit and fingerprint using Git."""
-    expected = os.environ.get("GENERATION_SOURCE_SHA256")
-    if expected is None:
-        return
-    if _SOURCE_SHA256_PATTERN.fullmatch(expected) is None:
-        message = "Generation source admission fingerprint is malformed."
-        raise SourceAdmissionError(message)
-    try:
-        expected_commit = required_git_commit()
-    except (RuntimeError, ValueError) as error:
-        message = "Generation source admission commit is missing or malformed."
-        raise SourceAdmissionError(message) from error
-    repository = common.paths.get_project_root().resolve()
-    try:
-        current_commit = subprocess.run(  # noqa: S603 -- fixed Git argument vector
-            ["git", "-C", str(repository), "rev-parse", "HEAD"],  # noqa: S607 -- site PATH owns Git
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        message = "Shared Generation commit cannot be verified before publication."
-        raise SourceAdmissionError(message) from error
-    if current_commit != expected_commit:
-        message = "Shared Generation commit changed after Slurm admission; publication refused."
-        raise SourceAdmissionError(message)
-    try:
-        result = subprocess.run(  # noqa: S603 -- fixed source fingerprint invocation
-            [sys.executable, str(repository / "scripts/source_fingerprint.py"), str(repository)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.CalledProcessError) as error:
-        message = "Shared Generation source cannot be fingerprinted before publication."
-        raise SourceAdmissionError(message) from error
-    if result.stdout.strip() != expected:
-        message = "Shared Generation source changed after Slurm admission; publication refused."
-        raise SourceAdmissionError(message)
-    snapshot_value = os.environ.get("GENERATION_SOURCE_SNAPSHOT")
-    snapshot_sha = os.environ.get("GENERATION_SOURCE_SNAPSHOT_SHA256")
-    if snapshot_value is None and snapshot_sha is None:
-        return
-    if snapshot_value is None or snapshot_sha is None or _SOURCE_SHA256_PATTERN.fullmatch(snapshot_sha) is None:
-        message = "Generation source snapshot evidence is incomplete or malformed."
-        raise SourceAdmissionError(message)
-    storage = common.paths.get_storage_root().resolve()
-    snapshot_root = common.paths.get_source_snapshots_root(storage_root=storage)
-    snapshot = Path(snapshot_value)
-    if (
-        not snapshot.is_absolute()
-        or not snapshot.is_relative_to(snapshot_root)
-        or not snapshot.resolve(strict=False).is_relative_to(snapshot_root)
-        or snapshot.is_symlink()
-        or snapshot.name != "snapshot.json"
-        or not snapshot.is_file()
-        or common.serialization.file_sha256(snapshot) != snapshot_sha
-    ):
-        message = "Generation source snapshot manifest is missing, unsafe, or changed."
-        raise SourceAdmissionError(message)
-    try:
-        payload = json.loads(snapshot.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        message = "Generation source snapshot manifest cannot be read."
-        raise SourceAdmissionError(message) from error
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_kind") != "generation_source_snapshot"
-        or payload.get("git_commit") != expected_commit
-        or payload.get("source_fingerprint_sha256") != expected
-    ):
-        message = "Generation source snapshot disagrees with admitted HEAD or fingerprint."
-        raise SourceAdmissionError(message)
-    diff = snapshot.parent / "tracked.diff"
-    if diff.is_symlink() or not diff.is_file() or common.serialization.file_sha256(diff) != payload.get("tracked_diff_sha256"):
-        message = "Generation source snapshot tracked diff changed."
-        raise SourceAdmissionError(message)
-    records = payload.get("untracked")
-    if not isinstance(records, list):
-        message = "Generation source snapshot untracked inventory is malformed."
-        raise SourceAdmissionError(message)
-    for record in records:
-        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
-            message = "Generation source snapshot untracked record is malformed."
-            raise SourceAdmissionError(message)
-        relative = Path(record["path"])
-        if relative.is_absolute() or ".." in relative.parts:
-            message = "Generation source snapshot untracked locator is unsafe."
-            raise SourceAdmissionError(message)
-        path = snapshot.parent / "untracked" / relative
-        if record.get("kind") == "file":
-            if path.is_symlink() or not path.is_file() or common.serialization.file_sha256(path) != record.get("sha256"):
-                message = "Generation source snapshot untracked file changed."
-                raise SourceAdmissionError(message)
-        elif record.get("kind") == "symlink":
-            if not path.is_symlink() or str(path.readlink()) != record.get("target"):
-                message = "Generation source snapshot untracked link changed."
-                raise SourceAdmissionError(message)
-        else:
-            message = "Generation source snapshot untracked kind is unsupported."
-            raise SourceAdmissionError(message)
 
 
 def validate_git_commit(value: Any) -> str:
@@ -331,54 +219,10 @@ def required_git_commit() -> str:
     return validate_git_commit(value)
 
 
-def clean_repository_git_commit(
-    repository_root: Path | str | None = None,
-) -> str:
-    """Return HEAD only when the complete repository worktree is clean.
-
-    In source-tree mode the verified snapshot is the evidence: its commit is returned
-    only if the snapshot records neither tracked changes nor untracked files.
-    """
-    root = common.paths.get_project_root() if repository_root is None else Path(repository_root).expanduser()
-    repository = root.resolve()
-    if common.paths.source_tree_id() is not None:
-        admitted = verify_admitted_source_tree()
-        if repository != admitted.tree_path.resolve():
-            message = f"Source-tree mode admits only its executing tree {admitted.tree_path}, not {repository}."
-            raise RuntimeError(message)
-        if not admitted.clean:
-            message = "Direct input generation requires a clean repository worktree for truthful source provenance."
-            raise RuntimeError(message)
-        return admitted.git_commit
-    if not repository.is_dir():
-        message = f"Generation source repository is not a directory: {repository}"
-        raise NotADirectoryError(message)
-    try:
-        status = subprocess.run(  # noqa: S603 -- fixed Git inspection command
-            ["git", "-C", str(repository), "status", "--porcelain=v1", "--untracked-files=all"],  # noqa: S607
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        if status.stdout:
-            message = "Direct input generation requires a clean repository worktree for truthful source provenance."
-            raise RuntimeError(message)
-        commit = subprocess.run(  # noqa: S603 -- fixed Git inspection command
-            ["git", "-C", str(repository), "rev-parse", "HEAD"],  # noqa: S607
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        message = f"Could not resolve exact Git source identity from {repository}."
-        raise RuntimeError(message) from error
-    return validate_git_commit(commit)
-
-
 def input_producer_identity(source_root: Path | None = None) -> dict[str, str]:
     """Bind input-producing code and numerical versions separately from seeds.
 
-    The declared projection covers sampling, scalar handoff, fields, schedules and
+    The declared projection covers sampling, scalar inputs, fields, schedules and
     their material/physics contracts. Source bytes remain separately recoverable
     through the admitted snapshot; documentation does not invalidate input reuse.
     The executing source directory is independent of configured resource paths.

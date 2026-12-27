@@ -90,10 +90,8 @@ class GenerationRunPlan:
         SHA-256 digest of the authored top-level configuration bytes.
     config_path : str
         Validated repository-contained configuration path used by the adapter.
-    children : tuple[GenerationRunPlan, ...]
-        Ordered child plans for a workflow; empty for executable leaf plans.
     units : tuple[GenerationRunUnit, ...]
-        Ordered executable work units for a leaf plan.
+        Ordered executable work units.
     retention_policy : str
         Declared source-attempt retention policy.
     collection_policy : str
@@ -109,7 +107,6 @@ class GenerationRunPlan:
     input_identity: str
     config_identity: str
     config_path: str
-    children: tuple[GenerationRunPlan, ...]
     units: tuple[GenerationRunUnit, ...]
     retention_policy: str
     collection_policy: str
@@ -133,7 +130,6 @@ class GenerationRunPlan:
             "execution_overrides": dict(self.execution_overrides),
             "execution_values": dict(self.execution_values or {}),
             "authored_value": None if self.authored_value is None else dict(self.authored_value),
-            "children": [child.to_payload() for child in self.children],
             "units": [unit.to_payload() for unit in self.units],
             "retention_policy": self.retention_policy,
             "collection_policy": self.collection_policy,
@@ -146,7 +142,6 @@ def resolve_generation_run(
     *,
     source_commit: str,
     repository_root: Path | str | None = None,
-    require_executable: bool = True,
     scientific_overrides: Mapping[str, Any] | None = None,
     execution_overrides: Mapping[str, Any] | None = None,
     authored_value: Mapping[str, Any] | None = None,
@@ -162,9 +157,6 @@ def resolve_generation_run(
         Exact lowercase Git commit bound to execution provenance.
     repository_root : Path | str | None, optional
         Repository root used for containment validation.
-    require_executable : bool, optional
-        Forwarded to the authoritative campaign loader.
-
     scientific_overrides : Mapping[str, Any] | None, optional
         Explicit campaign material, design-size, physical-duration and Source-revision overrides.
     execution_overrides : Mapping[str, Any] | None, optional
@@ -199,7 +191,6 @@ def resolve_generation_run(
         config_identity=config_identity,
         source_commit=commit,
         root=root,
-        require_executable=require_executable,
         scientific_overrides=scientific_overrides,
         execution_overrides=execution_overrides,
         authored_value=authored_value,
@@ -212,7 +203,6 @@ def _campaign_plan(
     config_identity: str,
     source_commit: str,
     root: Path,
-    require_executable: bool,
     scientific_overrides: Mapping[str, Any] | None = None,
     execution_overrides: Mapping[str, Any] | None = None,
     authored_value: Mapping[str, Any] | None = None,
@@ -220,7 +210,6 @@ def _campaign_plan(
     """Build one leaf plan from the authoritative campaign resolver."""
     campaign = config_service.load_campaign_config(
         source_path,
-        require_executable=require_executable,
         scientific_overrides=scientific_overrides,
         execution_overrides=execution_overrides,
         authored_value=authored_value,
@@ -253,7 +242,6 @@ def _campaign_plan(
         input_identity=campaign.campaign_digest,
         config_identity=config_identity,
         config_path=source_path.relative_to(root).as_posix(),
-        children=(),
         units=tuple(units),
         retention_policy=str(campaign.execution_values["retention_policy"]),
         collection_policy="deferred_allowed",

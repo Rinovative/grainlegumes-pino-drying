@@ -64,6 +64,7 @@ _TRANSIENT_INPUTS = (
     FieldSpec("r_surf_0", "material", "1/s", "log_before_train_normalization"),
     FieldSpec("r_int_surf", "material", "1", "log_before_train_normalization"),
     FieldSpec("f_surf", "material", "1", "logit_before_train_normalization"),
+    FieldSpec("E_a", "material", "J/mol", "identity_before_train_normalization"),
     # The equilibrium water of the current state replaces the stored Oswin coefficients; its humidity slope grows by decades.
     FieldSpec("w_eq", "state_derived", "kg/m^3", "identity_before_train_normalization"),
     FieldSpec("dw_eq_dT", "state_derived", "kg/(m^3*K)", "identity_before_train_normalization"),
@@ -72,7 +73,8 @@ _TRANSIENT_INPUTS = (
     FieldSpec("cp_gr_dry", "material", "J/(kg*K)", "log_before_train_normalization"),
 )
 _INPUT_ALTERNATIVES = (
-    # The coefficients of the water equations: m_evap = rate (w_surf - w_eq) and j_int = rate (w_int - w_surf).
+    # The coefficients of the water equations at T_kin_ref: m_evap = rate (w_surf - w_eq) and j_int = rate (w_int - w_surf);
+    # E_a, which stays an input beside them, takes both to the local temperature.
     FieldSpec("surface_evaporation_rate", "material", "1/s", "log_before_train_normalization"),
     FieldSpec("internal_exchange_rate", "material", "1/s", "log_before_train_normalization"),
     # w_surf - w_eq, the signed driving difference of the evaporation.
@@ -96,7 +98,8 @@ class ModelInputs:
     equilibrium_distance : bool
         Whether the network sees ``w_surf - w_eq`` of the current state.
     kinetics : {"drawn", "rates"}
-        Whether it sees the drawn scalars ``r_surf_0`` and ``r_int_surf`` or the two rates the equations form from them.
+        Whether it sees the drawn scalars ``r_surf_0`` and ``r_int_surf`` or the two rates the equations form from them at
+        ``T_kin_ref``; it sees the activation energy ``E_a`` either way.
 
     Raises
     ------

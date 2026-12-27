@@ -15,7 +15,7 @@ Design principles:
   - A study binds independently of its trials, so a study that never ran a trial keeps its tree
 
 This module does NOT:
-  - Materialize, verify or lease a source tree, or choose between the bound tree and the current code
+  - Materialize or verify a source tree, or choose between the bound tree and the current code
   - Decide whether continuing with newer code is scientifically admissible
 """
 
@@ -188,7 +188,7 @@ def record_study_session(study: Path) -> None:
     Raises
     ------
     RunLifecycleError
-        If the job's provenance or an existing study session record is malformed.
+        If an existing study session record is malformed.
 
     """
     provenance = run.slurm_runtime_provenance()

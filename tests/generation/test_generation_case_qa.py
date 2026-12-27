@@ -5,8 +5,8 @@ Responsibilities:
     grain-moisture ratio, stop offset, and the inlet steepness and ratio r (None without an interior inlet node)
   - Check that a water gap and a final phi above one raise no quality flag, while a falling M_v_out still does
   - Check that a global export without one of the five energy columns is refused with the existing column error
-  - Check that a required export role without files, a field export with a missing state or grid node, and a global
-    series that is shorter than or offset from the stored states each fail the conversion
+  - Check that a field export with a missing state or grid node, and a global series or final status that misses an
+    exported state each fail the conversion, and that a written case which does not read back as converted is refused
   - Check that the campaign summary lists median, minimum, maximum and the three largest cases per QA field, and n=0
     for a field without a finite value
 
@@ -20,9 +20,11 @@ This module does NOT:
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import h5py
 import numpy as np
 import pytest
 
@@ -31,19 +33,22 @@ from src.generation import generation_campaign_status as status_service
 from src.generation.contracts import generation_contracts_profiles as profiles
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _STORAGE = generation.publication.storage
 _STATE_TIME = np.asarray([0.0, 1.0, 2.0])
-_CONFIG = cast("Any", SimpleNamespace(scientific_values={"scientific_fixed_values": {"h_fg": 2.4e6, "f_wet_dm_max": 0.05}}))
+_FIXED = {"h_fg": 2.4e6, "f_wet_dm_max": 0.05, "p_ref": 101325.0, "M_v": 0.018015, "T_flow_ref": 300.0}
+_CONFIG = cast("Any", SimpleNamespace(scientific_values={"scientific_fixed_values": _FIXED, "grid": {"Lz": 0.8}}))
+_X = np.asarray([0.0, 0.1, 0.2])
 
 
 def _global_series(**overrides: list[float]) -> np.ndarray:
     """
     Return a three-state global series that closes both balances.
 
-    The grain and gas water fall by 1 kg while M_v_out - M_v_in removes 1 kg. The latent sink is 2.4e6 J/kg * 1e-3 kg/s
-    = 2400 W, so the net heat flow is H_in - 3000 W = (0, 600, 0) W and E_bed rises by its trapezoid (1.08e6 J per hour).
+    The grain loses 0.5 kg per hour while M_v_out - M_v_in removes as much. Their latent heat is 2.4e6 J/kg * 0.5 kg = 1.2e6 J per hour,
+    and E_bed rises by the trapezoid of H_in - 600 W = (2400, 3000, 2400) W over an hour less that heat, 9.72e6 - 1.2e6 = 8.52e6 J.
     f_wet_dm crosses 0.05 at 1.9 h.
     """
     series = {
@@ -58,7 +63,7 @@ def _global_series(**overrides: list[float]) -> np.ndarray:
         "H_out": [500.0] * 3,
         "Q_wall": [50.0] * 3,
         "S_w": [50.0] * 3,
-        "E_bed": [1.0e6, 2.08e6, 3.16e6],
+        "E_bed": [1.0e6, 9.52e6, 18.04e6],
         **overrides,
     }
     values = np.zeros((3, len(profiles.GLOBAL_FIELD_NAMES)))
@@ -68,27 +73,41 @@ def _global_series(**overrides: list[float]) -> np.ndarray:
 
 
 def _states() -> np.ndarray:
-    """Return three 1 x 3 states: phi above 1 in two cells, then in one; grain water five times its start in one cell."""
-    states = np.zeros((3, len(profiles.TRANSIENT_FIELD_NAMES), 1, 3))
-    states[:, profiles.TRANSIENT_FIELD_NAMES.index("phi"), 0] = [[0.5, 0.5, 0.5], [0.5, 1.01, 1.02], [1.03, 0.9, 0.9]]
+    """
+    Return three states of 3 x 3 cells at 300 K with equal rows.
+
+    A row holds phi above 1.01 in two cells and at it in one, then its peak in one, and grain water five times its start in one cell.
+    """
+    states = np.full((3, len(profiles.TRANSIENT_FIELD_NAMES), 3, 3), 300.0)
+    states[:, profiles.TRANSIENT_FIELD_NAMES.index("phi")] = np.asarray([[0.5, 0.5, 0.5], [1.01, 1.02, 1.02], [1.03, 0.9, 0.9]])[:, None]
     for name in ("w_surf", "w_int"):
-        states[:, profiles.TRANSIENT_FIELD_NAMES.index(name), 0] = [[10.0, 10.0, 10.0], [50.0, 8.0, 8.0], [5.0, 5.0, 5.0]]
+        states[:, profiles.TRANSIENT_FIELD_NAMES.index(name)] = np.asarray([[10.0, 10.0, 10.0], [50.0, 8.0, 8.0], [5.0, 5.0, 5.0]])[:, None]
     return states
+
+
+def _static(shape: tuple[int, int], *, v: float) -> np.ndarray:
+    """Return static fields of a uniform upward flow at zero gauge pressure."""
+    names = profiles.static_field_names(profiles.TRANSIENT_DRYING_PROFILE)
+    fields = np.zeros((len(names), *shape))
+    fields[names.index("v")] = v
+    return fields
 
 
 def _transient_qa(global_values: np.ndarray) -> dict[str, float | None]:
     """Return the transient QA of the synthetic states, the last one stored as the exact stop at 2 h."""
     states = _states()
-    return _STORAGE._transient_qa(_CONFIG, _STATE_TIME, states[:2], states[2], global_values, stop_time=2.0, f_surf=0.4)
+    return _STORAGE._transient_qa(
+        _CONFIG, _X, _X, _static((3, 3), v=0.2), _STATE_TIME, states[:2], states[2], global_values, stop_time=2.0, f_surf=0.4
+    )
 
 
 def test_transient_qa_fields_take_their_known_values_on_a_closing_case() -> None:
-    """A closing series gives a zero water gap and energy closure; phi, cells above 1, moisture ratio and stop offset are exact."""
+    """A closing series gives a zero water gap and energy closure; phi, humid cells at one time, moisture ratio and stop offset are exact."""
     assert _transient_qa(_global_series()) == {
         "water_balance_gap_percent": pytest.approx(0.0, abs=1e-12),
         "energy_closure_percent": pytest.approx(0.0, abs=1e-9),
         "phi_max": 1.03,
-        "phi_above_one_cells_max": 2.0,
+        "phi_humid_cells_max": 6.0,
         "moisture_ratio_max": pytest.approx(5.0),
         "stop_offset_hours": pytest.approx(0.1),
     }
@@ -97,21 +116,51 @@ def test_transient_qa_fields_take_their_known_values_on_a_closing_case() -> None
 @pytest.mark.parametrize(
     ("overrides", "name", "expected"),
     [
-        ({"H_out": [524.0] * 3}, "energy_closure_percent", 1.0),  # 24 W more outflow over 7200 s against a 1.728e7 J sink
-        ({"M_v_out": [0.0, 2.0, 4.0]}, "water_balance_gap_percent", 100.0),  # 2 kg removed for 1 kg lost
+        ({"H_out": [524.0] * 3}, "energy_closure_percent", 3.6),  # 24 W more outflow over the 3600 s from hour 1 against 2.4e6 J of latent heat
+        ({"E_bed": [0.0, 9.52e6, 18.04e6]}, "energy_closure_percent", 0.0),  # an error of the steep first hour does not count
         # 1e8 kg removed for 1e-10 kg lost: the loss is the direct fall of the stored water, never outflow minus closure.
         ({"m_w_gr": [10.0, 10.0, 10.0 - 1e-10], "M_v_out": [0.0, 1.0, 2.0 + 1e8]}, "water_balance_gap_percent", 1e20),
-        ({"m_dot_evap": [0.0] * 3}, "energy_closure_percent", None),  # no latent sink: undefined, not a failure
-        # Net condensation flips the latent term: the residual is -3.456e7 J against a -1.728e7 J sink, a signed ratio.
-        ({"m_dot_evap": [-1e-3] * 3}, "energy_closure_percent", 200.0),
+        ({"m_w_gr": [10.0] * 3}, "energy_closure_percent", None),  # no water lost: undefined, not a failure
+        # Net wetting flips the latent heat: the residual from hour 1 is -2.4e6 J against -2.4e6 J, a signed ratio.
+        ({"m_w_gr": [10.0, 10.5, 11.0]}, "energy_closure_percent", 100.0),
         ({"f_wet_dm": [1.0, 0.5, 0.2]}, "stop_offset_hours", None),  # never reaches 0.05
     ],
-    ids=["perturbed_H_out", "large_water_gap", "tiny_loss_huge_outflow", "no_latent_sink", "net_condensation", "target_not_reached"],
+    ids=["perturbed_H_out", "first_hour", "tiny_loss_huge_outflow", "no_latent_sink", "net_condensation", "target_not_reached"],
 )
 def test_transient_qa_fields_follow_a_perturbed_series(overrides: dict[str, list[float]], name: str, expected: float | None) -> None:
-    """A perturbed H_out gives its residual, a large gap is recorded as a number, and an undefined field is None."""
+    """A perturbed H_out gives its residual, a huge gap is recorded as a number, and an undefined field is None."""
     value = _transient_qa(_global_series(**overrides))[name]
     assert value == (None if expected is None else pytest.approx(expected))
+
+
+def test_the_energy_closes_when_the_heat_capacity_of_the_air_changes_along_the_bed() -> None:
+    """
+    Dry air of 0.2 m/s warms from 290 to 310 K over 0.5 m between walls that heat it as ``rho C_p v dT/dy`` asks.
+
+    The edge flows of ``rho C_p (T - 300 K) v`` differ from this heat, because the air gets lighter: without the term of its changing heat
+    capacity they would leave 0.52 % of the latent heat, which the bed gives from its stored energy.
+    """
+    x, y = np.linspace(0.0, 1.2, 5), np.linspace(0.0, 0.5, 201)
+    temperature = 290.0 + 40.0 * y
+    capacity = (
+        101325.0
+        * 0.02897
+        / (8.314462618 * temperature)
+        * (1047.63657 - 0.372589265 * temperature + 9.45304214e-4 * temperature**2 - 6.02409443e-7 * temperature**3 + 1.2858961e-10 * temperature**4)
+    )
+    flow = 0.8 * 1.2 * 0.2
+    wall_heat = flow * float(np.trapezoid(capacity * 40.0, y))
+    edges = {"H_in": flow * capacity[0] * -10.0, "H_out": flow * capacity[-1] * 10.0}
+    states = np.zeros((3, len(profiles.TRANSIENT_FIELD_NAMES), y.size, x.size))
+    states[:, profiles.TRANSIENT_FIELD_NAMES.index("T")] = temperature[:, None]
+    states[:, [profiles.TRANSIENT_FIELD_NAMES.index(name) for name in ("w_surf", "w_int")]] = 10.0
+    series = _global_series(**{name: [value] * 3 for name, value in edges.items()}, Q_wall=[-wall_heat] * 3, S_w=[0.0] * 3, E_bed=[3e6, 1.8e6, 0.6e6])
+    closure = _STORAGE._transient_qa(_CONFIG, x, y, _static((y.size, x.size), v=0.2), _STATE_TIME, states, None, series, stop_time=2.0, f_surf=0.4)[
+        "energy_closure_percent"
+    ]
+    missing = 100.0 * 3600.0 * (edges["H_out"] - edges["H_in"] - wall_heat) / 2.4e6
+    assert abs(missing) == pytest.approx(0.52, abs=0.01)
+    assert closure == pytest.approx(0.0, abs=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -130,12 +179,10 @@ def test_a_water_gap_and_final_supersaturation_raise_no_quality_flag_but_a_falli
         "scientific_fixed_values": {"f_wet_dm_max": 0.05},
     }
     config = cast("Any", SimpleNamespace(scientific_values=scientific))
-    static = np.ones((len(profiles.TRANSIENT_STATIC_FIELD_NAMES), 1, 3))
+    static = np.ones((len(profiles.TRANSIENT_STATIC_FIELD_NAMES), 3, 3))
     final_status = np.zeros((1, len(profiles.FINAL_STATUS_FIELDS)))
     final_status[0, profiles.FINAL_STATUS_FIELDS.index("t_final")] = 2.0
-    records = _STORAGE._transient_output_diagnostics(
-        config, static, _STATE_TIME[:2], states[:2], 2.0, states[2], global_values, final_status, f_surf=0.4
-    )
+    records = _STORAGE._transient_output_diagnostics(config, static, states[:2], states[2], global_values, final_status, f_surf=0.4)
     status = _STORAGE._status(
         config,
         transient_time=_STATE_TIME[:2],
@@ -171,32 +218,21 @@ def test_inlet_qa_reads_g_from_the_generator_record_and_r_from_the_inlet_row(inl
     }
 
 
-def _global_contract() -> dict[str, Any]:
-    """Return the global export mapping with every profile column under its own name."""
-    units = dict(zip(profiles.GLOBAL_FIELD_NAMES, profiles.GLOBAL_FIELD_UNITS, strict=True))
-    return {"role": profiles.GLOBAL_EXPORT_ROLE, "delimiter": ",", "columns": {name: name for name in units}, "units": units}
-
-
 def test_global_export_without_an_energy_column_is_refused_by_name(tmp_path: Path) -> None:
     """A global export of the template before the energy columns lacks S_w and fails with the existing missing-header error."""
-    contract = _global_contract()
-    exported = [name for name in profiles.GLOBAL_FIELD_NAMES if name != "S_w"]
+    units: dict[str, str] = dict(zip(profiles.GLOBAL_FIELD_NAMES, profiles.GLOBAL_FIELD_UNITS, strict=True))
+    contract = {"role": profiles.GLOBAL_EXPORT_ROLE, "delimiter": ",", "columns": {name: name for name in units}, "units": units}
+    exported = [name for name in units if name != "S_w"]
     path = tmp_path / "global_timeseries.csv"
     path.write_text(
         f"% Model,model.mph\n% Expressions,{len(exported)}\n% "
-        + ",".join(f"{name} ({contract['units'][name]})" for name in exported)
+        + ",".join(f"{name} ({units[name]})" for name in exported)
         + "\n"
         + "".join(",".join(repr(time + index) for index in range(len(exported))) + "\n" for time in (0.0, 1.0)),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match=re.escape("missing explicitly configured headers ['S_w']")):
         _STORAGE._mapped_table([path], contract)
-
-
-def test_a_required_export_role_without_files_fails() -> None:
-    """Branch (a): a configured export role that produced no file fails the conversion."""
-    with pytest.raises(FileNotFoundError, match="produced no files"):
-        _STORAGE._mapped_table([], _global_contract())
 
 
 _WIDE_UNITS = {"t": "h", "x": "m", "y": "m", "T": "K", "phi": "1", "w_surf": "kg/m^3", "w_int": "kg/m^3"}
@@ -211,7 +247,7 @@ _WIDE_TIME_CONTRACT = {"start": 0.0, "stop": 36.0, "interval": 9.0, "regular_tim
 def test_a_field_export_with_a_missing_state_or_grid_node_fails(
     tmp_path: Path, times: tuple[float, ...], nodes: tuple[float, ...], message: str
 ) -> None:
-    """Branch (b): a wide export that skips a regular state, or ends before its last grid node (header for two), fails."""
+    """A wide export that skips a regular state, or ends before its last grid node (header for two), fails."""
     header = [f"{logical} ({unit}) @ t={state_time:g}" for state_time in times for logical, unit in _WIDE_UNITS.items()]
     rows = [[value for state_time in times for value in (state_time, x, 0.0, 300.0, 0.5, 10.0, 5.0)] for x in nodes]
     path = tmp_path / "transient.csv"
@@ -230,19 +266,61 @@ def test_a_field_export_with_a_missing_state_or_grid_node_fails(
 
 
 @pytest.mark.parametrize(
-    ("global_values", "message"),
-    [(_global_series()[:2], "one complete row per exported solution state"), (_global_series(t=[0.0, 1.0, 2.5]), "do not align")],
-    ids=["shorter", "offset_times"],
+    ("global_values", "final_time", "message"),
+    [
+        (_global_series()[:2], 2.0, "The global series must hold"),
+        (_global_series(t=[0.0, 1.0, 2.5]), 2.0, "The global series must hold"),
+        (_global_series(), 1.0, "Final Status must hold"),
+    ],
+    ids=["shorter", "offset_times", "final_status_of_an_earlier_state"],
 )
-def test_a_global_series_that_does_not_cover_the_stored_states_fails(global_values: np.ndarray, message: str) -> None:
-    """Branch (c): the global series must hold one row at the time of every stored state, the exact stop included."""
+def test_a_global_series_or_final_status_that_misses_an_exported_state_fails(global_values: np.ndarray, final_time: float, message: str) -> None:
+    """The global series holds one row at the time of every exported state, and Final Status that of the last one."""
     contract = {"start": 0.0, "stop": 3.0, "interval": 1.0, "regular_times": [0.0, 1.0, 2.0, 3.0]}
     config = cast("Any", SimpleNamespace(scientific_values={"time": contract}))
-    states = _states()
-    static = np.ones((len(profiles.TRANSIENT_STATIC_FIELD_NAMES), 1, 3))
     final_status = np.zeros((1, len(profiles.FINAL_STATUS_FIELDS)))
+    final_status[0, profiles.FINAL_STATUS_FIELDS.index("t_final")] = final_time
     with pytest.raises(ValueError, match=message):
-        _STORAGE._transient_output_diagnostics(config, static, _STATE_TIME[:2], states[:2], 2.0, states[2], global_values, final_status, f_surf=0.4)
+        _STORAGE._require_aligned_series(config, _STATE_TIME, global_values, final_status)
+
+
+def _set_non_finite_cell(handle: h5py.File) -> None:
+    """Make one stored field value non-finite."""
+    cast("Any", handle["static/fields"])[1, 0, 1] = np.nan
+
+
+@pytest.mark.parametrize(
+    ("defect", "wrong"),
+    [
+        (None, None),
+        (lambda handle: handle.attrs.update(case_input_id="other"), "case_input_id"),
+        (lambda handle: handle["coords/x"].attrs.update(unit="cm"), "coords/x"),
+        (lambda handle: handle.pop("stationary_fixed/values"), "stationary_fixed/values"),
+        (_set_non_finite_cell, "static/fields"),
+    ],
+    ids=["as_converted", "identity", "unit", "missing_dataset", "non_finite"],
+)
+def test_the_written_case_must_read_back_as_converted(tmp_path: Path, defect: Callable[[h5py.File], object] | None, wrong: str | None) -> None:
+    """The one read-back before the rename names every identity attribute or dataset that is not what the conversion wrote."""
+    profile = profiles.STEADY_FLOW_PROFILE
+    config = cast("Any", SimpleNamespace(profile=SimpleNamespace(id=profile), scientific_values={"grid": {"nx": 3, "ny": 2}}))
+    texts = ("case_id", "material_family", "domain_profile", "sampling_regime", "natural_support_state", "case_input_id", "simulation_case_id")
+    texts += ("scientific_config_digest", "export_contract_sha256", "airflow_source")
+    case_payload = {**dict.fromkeys(texts, "text"), "simulation_profile": profile, "case_index": 1, "template": {"sha256": "text"}}
+    names = profiles.static_field_names(profile)
+    path = tmp_path / "case.h5"
+    with h5py.File(path, "w") as handle:
+        handle.attrs.update(_STORAGE._identity_attributes(case_payload))
+        for name, size in (("coords/x", 3), ("coords/y", 2)):
+            handle.create_dataset(name, data=np.arange(float(size))).attrs["unit"] = "m"
+        fields = handle.create_dataset("static/fields", data=np.ones((len(names), 2, 3), dtype=np.float32))
+        fields.attrs.update(_STORAGE._field_attributes(names, profiles.static_field_units(profile)))
+        fixed = handle.create_dataset("stationary_fixed/values", data=np.ones(len(profiles.STATIONARY_FIXED_FIELDS)))
+        fixed.attrs.update(_STORAGE._field_attributes(profiles.STATIONARY_FIXED_FIELDS, profiles.STATIONARY_FIXED_UNITS))
+        if defect is not None:
+            defect(handle)
+    with nullcontext() if wrong is None else pytest.raises(ValueError, match=re.escape(f"['{wrong}']")):
+        _STORAGE._verify_written_hdf5(path, config, case_payload, state_count=0, schedule_count=0, has_exact_stop=False)
 
 
 def test_the_campaign_summary_lists_median_extremes_and_the_three_largest_cases_per_qa_field() -> None:

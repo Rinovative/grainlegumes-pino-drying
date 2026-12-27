@@ -166,16 +166,11 @@ class GenerationInputSelectionState:
         *,
         initial_selection: GenerationInputSelection | None = None,
     ) -> None:
-        """Validate and retain one authoritative selection owner."""
-        if not isinstance(catalog, sources.GenerationInputDatasetCatalog):
-            message = "Generation-input state requires a GenerationInputDatasetCatalog."
-            raise TypeError(message)
+        """Start on ``initial_selection``, a resolved selection of ``catalog``, or on its default."""
         self._catalog = catalog
         self._observers: list[Callable[[GenerationInputSelection], None]] = []
         self._notifying = False
-        resolved = resolve_generation_input_selection(catalog).selection if initial_selection is None else initial_selection
-        self._validate(resolved)
-        self._selection = resolved
+        self._selection = resolve_generation_input_selection(catalog).selection if initial_selection is None else initial_selection
 
     @property
     def catalog(self) -> sources.GenerationInputDatasetCatalog:
@@ -195,28 +190,8 @@ class GenerationInputSelectionState:
         if callback not in self._observers:
             self._observers.append(callback)
 
-    def _validate(self, value: GenerationInputSelection) -> None:
-        """Require complete compatible dataset and case membership."""
-        if not isinstance(value, GenerationInputSelection):
-            message = "initial_selection must be a GenerationInputSelection."
-            raise TypeError(message)
-        dataset_a = self._catalog.dataset(value.dataset_a_key)
-        dataset_b = self._catalog.dataset(value.dataset_b_key)
-        if dataset_a.profile_id != dataset_b.profile_id:
-            message = "Generation-input A/B datasets must use one simulation profile."
-            raise ValueError(message)
-        for dataset_key, case_key, label in (
-            (value.dataset_a_key, value.case_a_key, "Case A"),
-            (value.dataset_b_key, value.case_b_key, "Case B"),
-        ):
-            reference = self._catalog.reference(case_key)
-            if case_key[:2] != dataset_key or reference.profile_id != dataset_key[0]:
-                message = f"{label} does not belong to its selected dataset."
-                raise ValueError(message)
-
     def _replace(self, value: GenerationInputSelection) -> None:
         """Install one changed selection and notify controls without recursion."""
-        self._validate(value)
         if value == self._selection:
             return
         self._selection = value

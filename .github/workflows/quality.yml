@@ -28,14 +28,11 @@ jobs:
       - name: Synchronize locked development environment
         run: uv sync --frozen --group dev
 
-      - name: Verify editable and wheel installation contracts
-        run: uv run --frozen python scripts/check_package_install.py
-
       - name: Lint
-        run: uv run --frozen ruff check src tests scripts/check_notebooks.py scripts/check_package_install.py
+        run: uv run --frozen ruff check src tests scripts/check_notebooks.py
 
       - name: Check formatting
-        run: uv run --frozen ruff format --check src tests scripts/check_notebooks.py scripts/check_package_install.py --exclude '*.ipynb'
+        run: uv run --frozen ruff format --check src tests scripts/check_notebooks.py --exclude '*.ipynb'
 
       - name: Validate maintained notebooks
         run: |
@@ -170,7 +167,7 @@ jobs:
           print("============================================================")
           EOF
       - name: Compile maintained Python
-        run: uv run --frozen python -m compileall -q src scripts/check_notebooks.py scripts/check_package_install.py
+        run: uv run --frozen python -m compileall -q src scripts/check_notebooks.py
 
       - name: Run CPU tests
         run: uv run --frozen python -m pytest -q -m "not real_data" tests

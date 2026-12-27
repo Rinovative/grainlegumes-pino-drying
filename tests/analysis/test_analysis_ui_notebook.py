@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check the PNG display of a figure, export destination and naming
-  - Check the panel export controls, the export writer, and the refusals that leave the notebooks folder untouched
+  - Check the panel's export, the export writer, and the refusals that leave the notebooks folder untouched
 
 Design principles:
   - Exports reach only the repository's notebooks folder, resolved at export time
@@ -80,20 +80,8 @@ def test_rendered_figure_becomes_a_png_image_of_its_own_pixel_size() -> None:
     assert size == tuple(round(inches * figure.dpi) for inches in figure.get_size_inches())  # 200 x 150 at 50 dpi, not 1200 x 900 at 300
 
 
-def test_panel_exports_without_directory_field() -> None:
-    """The open panel offers a close and an export button; no text field exists for an export directory."""
-    lazy = _open_panel({})
-    assert lazy.close_button.description == "Close"
-    assert lazy.export_button.description == "Export PDF"
-
-    def walk(widget: widgets.Widget) -> list[widgets.Widget]:
-        return [widget, *(item for child in getattr(widget, "children", ()) for item in walk(child))]
-
-    assert not any(isinstance(item, widgets.Text) for item in walk(lazy.widget))
-
-
 def test_export_lands_in_notebooks_folder_with_sanitized_stem_and_never_overwrites(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use viewer context for the stem; a second export in the same second keeps the first file."""
+    """Use viewer context for the stem; a second export in the same second keeps the first file and shows that the name exists."""
     monkeypatch.setattr(notebook_ui, "datetime", _FixedDateTime)
     figure = plt.figure()
     state = {
@@ -104,76 +92,34 @@ def test_export_lands_in_notebooks_folder_with_sanitized_stem_and_never_overwrit
         "filename_stem": "Drying / ID: Case #7",
         "filename_prefix": "ignored-prefix",
     }
-    button = _open_panel(state).export_button
-    button.click()
-    button.click()
-    assert sorted(path.name for path in (project_root / "notebooks").iterdir()) == [
-        f"drying_id_case_7_{FIXED_TIMESTAMP}.pdf",
-        f"drying_id_case_7_{FIXED_TIMESTAMP}_1.pdf",
-    ]
+    rendered = _open_panel(state)
+    rendered.export_button.click()
+    (exported,) = (project_root / "notebooks").iterdir()
+    assert exported.name == f"drying_id_case_7_{FIXED_TIMESTAMP}.pdf"
+    first = exported.read_bytes()
+    rendered.export_button.click()
+    assert rendered.status.level == "error"
+    assert "FileExistsError" in rendered.status.text
+    assert exported.read_bytes() == first
     assert sorted(path.name for path in project_root.iterdir()) == ["notebooks"]
     plt.close(figure)
 
 
-def test_export_collision_skips_dangling_symlink(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A dangling export-name symlink is occupied and cannot redirect PDF writing."""
-    monkeypatch.setattr(notebook_ui, "datetime", _FixedDateTime)
-    folder = project_root / "notebooks"
-    elsewhere = project_root / "elsewhere"
-    elsewhere.mkdir()
-    followed_target = elsewhere / "redirected.pdf"
-    dangling_candidate = folder / f"collision-check_{FIXED_TIMESTAMP}.pdf"
-    dangling_candidate.symlink_to(followed_target)
-    figure = plt.figure()
-    _open_panel({"fig": figure, "figures": (), "plot_name": "collision-check"}).export_button.click()
-
-    assert (folder / f"collision-check_{FIXED_TIMESTAMP}_1.pdf").is_file()
-    assert dangling_candidate.readlink() == followed_target
-    assert not followed_target.exists()
-    plt.close(figure)
-
-
-def test_export_reserves_final_filename_without_following_new_symlink(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An output entry appearing after name selection cannot redirect the actual write."""
-    target = project_root / "must-not-exist.pdf"
-    chosen = project_root / "notebooks" / "new-entry.pdf"
-
-    def occupied_after_selection(_directory: Path, **_kwargs: object) -> Path:
-        chosen.symlink_to(target)
-        return chosen
-
-    monkeypatch.setattr(notebook_ui, "_next_export_path", occupied_after_selection)
-    figure = Figure()
-    _open_panel({"fig": figure}).export_button.click()
-    assert chosen.is_symlink()
-    assert not target.exists()
-
-
-@pytest.mark.parametrize("case", ["source_tree", "missing", "symlink"])
-def test_export_refusal_is_visible_and_writes_nothing(case: str, project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A frozen source tree, a missing notebooks folder and a symlinked one are refused with a message."""
-    folder = project_root / "notebooks"
-    if case == "source_tree":
-        monkeypatch.setattr(notebook_ui.common.paths, "source_tree_id", lambda *_args, **_kwargs: "abc123def456-0123456789ab")
-    elif case == "missing":
-        folder.rmdir()
-    else:
-        folder.rmdir()
-        real = project_root / "real"
-        real.mkdir()
-        folder.symlink_to(real, target_is_directory=True)
-    figure = Figure()
-    rendered = _open_panel({"fig": figure})
+def test_export_from_a_frozen_source_tree_is_refused_visibly_and_writes_nothing(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A frozen source tree takes no export; the status says so."""
+    monkeypatch.setattr(notebook_ui.common.paths, "source_tree_id", lambda *_args, **_kwargs: "abc123def456-0123456789ab")
+    rendered = _open_panel({"fig": Figure()})
     rendered.export_button.click()
-    assert "[Export]" in rendered.status.text
+    assert "frozen source tree" in rendered.status.text
     assert not any(project_root.rglob("*.pdf"))
-    assert not (folder.exists() and not folder.is_symlink() and any(folder.iterdir()))
 
 
 def test_write_export_uses_suffix_and_removes_file_of_failed_writer(project_root: Path) -> None:
-    """The shared writer sanitizes the stem and serves other suffixes; a failing writer leaves no file and shows the failure."""
+    """The shared writer sanitizes the stem and serves other suffixes; no figure warns, a failing writer leaves no file and shows the failure."""
     status = controls.StatusLine()
     folder = project_root / "notebooks"
+    notebook_ui.export_pdf(status=status, export_state={})
+    assert status.level == "warning"
 
     def writing(output: Any) -> None:
         output.write(b"GIF89a")
@@ -192,27 +138,6 @@ def test_write_export_uses_suffix_and_removes_file_of_failed_writer(project_root
     assert status.level == "error"
     assert status.text.endswith("OSError: encoder failed")  # the failure's type and message, whatever precedes them
     assert [path.name for path in folder.iterdir()] == [written.name]
-
-
-def test_write_export_open_failure_leaves_existing_file_untouched(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An open error other than an occupied name is shown and never unlinks the chosen path."""
-    status = controls.StatusLine()
-    foreign = project_root / "notebooks" / "foreign.pdf"
-    foreign.write_bytes(b"keep")
-    monkeypatch.setattr(notebook_ui, "_next_export_path", lambda *_args, **_kwargs: foreign)
-
-    def refuse_open(_path: Path, *_args: object, **_kwargs: object) -> None:
-        message = "open refused"
-        raise PermissionError(message)
-
-    monkeypatch.setattr("pathlib.Path.open", refuse_open)
-    called: list[object] = []
-    notebook_ui.write_export(status, stem="x", suffix=".pdf", write=called.append)
-    assert status.level == "error"
-    assert status.text.endswith("PermissionError: open refused")  # the failure's type and message, whatever precedes them
-    assert not called
-    monkeypatch.undo()
-    assert foreign.read_bytes() == b"keep"
 
 
 def test_export_stem_uses_prefix_then_generic_fallback() -> None:

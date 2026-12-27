@@ -14,7 +14,7 @@ Design principles:
   - Every continuation is reconstructed from persisted service evidence
   - Finalization follows exact source validation gates
   - A source failure stops the driver only after it persisted through reconciliations for a settle window
-  - Node jobs that a blocked campaign drains get the same bound as those after completion; the campaign keeps its state
+  - The driver ends only after the node jobs of a complete or blocked campaign did, within one bound
   - Printing reads no extra evidence and never changes a decision, a call, or an exit status
 
 This module does NOT:
@@ -35,7 +35,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
 from src import common
-from src.generation.cases import generation_cases_config as config_service
 
 from . import generation_campaign_status as status_service
 from .runtime import generation_runtime_host as host_service
@@ -137,7 +136,7 @@ class GenerationCommandPort(Protocol):
         ...
 
 
-_SCHEDULED_OPERATIONS = frozenset({"prepare-campaign-inputs", "resume-campaign"})
+_SCHEDULED_OPERATIONS = frozenset({"prepare-campaign-inputs"})
 
 
 def _payload(output: str, operation: str) -> dict[str, Any]:
@@ -175,13 +174,11 @@ class RunPlan:
     config_path: str
     purpose: str
     profile: str
-    children: tuple[RunPlan, ...]
     payload: dict[str, Any]
 
     @classmethod
     def from_payload(cls, value: dict[str, Any]) -> RunPlan:
-        """Read identities and ordered child dependencies from a service plan."""
-        children = tuple(cls.from_payload(item) for item in value["children"])
+        """Read identities from a service plan."""
         units = value.get("units", [])
         metadata = units[0]["metadata"] if units else {}
         return cls(
@@ -190,7 +187,6 @@ class RunPlan:
             config_path=str(value["config_path"]),
             purpose=str(metadata.get("campaign_purpose", "-")),
             profile=str(metadata.get("simulation_profile", "-")),
-            children=children,
             payload=value,
         )
 
@@ -234,28 +230,19 @@ class ExecutionResources:
         )
 
 
-def plan_execution_values(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Return the validated execution values of every campaign in a run plan, parent first."""
-    values: list[Mapping[str, Any]] = [payload["execution_values"]] if payload.get("execution_values") else []
-    for child in payload.get("children", ()):
-        values.extend(plan_execution_values(child))
-    return values
-
-
 def scheduler_footprint(
-    execution_values: Sequence[Mapping[str, Any]],
+    execution_values: Mapping[str, Any] | None,
     *,
     driver_time: str,
     driver_partition: str = "standard",
 ) -> dict[str, Any] | None:
     """
-    Return the maximum Slurm footprint a run asks for: its node jobs and its driver job.
+    Return the Slurm footprint a run asks for: its node jobs and its driver job.
 
     Parameters
     ----------
-    execution_values : Sequence[Mapping[str, Any]]
-        Validated execution values of the campaigns the run executes; with several campaigns each
-        field takes the largest value, because the driver runs them one after another.
+    execution_values : Mapping[str, Any] | None
+        Validated execution values of the campaign the run executes.
     driver_time : str
         Time limit of the driver job as given to ``--driver-time``.
     driver_partition : str, optional
@@ -277,19 +264,11 @@ def scheduler_footprint(
     driver = host_service.LauncherJob("generation", "generation", driver_partition, driver_time)
     if not execution_values:
         return None
-    memory = max(
-        (value["cluster"]["node_job_memory"] for value in execution_values),
-        key=lambda text: config_service.parse_slurm_memory_mib(text, label="node_job_memory"),
-    )
-    wall_time = max(
-        (value["cluster"]["node_job_wall_time"] for value in execution_values),
-        key=lambda text: config_service.parse_wall_time_seconds(text, label="node_job_wall_time"),
-    )
     return {
-        "node_jobs": max(int(value["cluster"]["node_jobs"]) for value in execution_values),
-        "cores_per_node_job": max(int(value["site"]["cores_per_node"]) for value in execution_values),
-        "node_job_memory": memory,
-        "node_job_wall_time": wall_time,
+        "node_jobs": int(execution_values["cluster"]["node_jobs"]),
+        "cores_per_node_job": int(execution_values["site"]["cores_per_node"]),
+        "node_job_memory": execution_values["cluster"]["node_job_memory"],
+        "node_job_wall_time": execution_values["cluster"]["node_job_wall_time"],
         "driver_cpus": driver.cpus_per_task,
         "driver_time": driver.wall_time,
     }
@@ -299,7 +278,7 @@ def _require_continuable_state(run_id: str, state: object) -> None:
     """Stop with an actionable message for every campaign state the controller does not continue by itself."""
     if state == "license_wait_exhausted":
         _fail(f"Canonical campaign stopped: the licence wait budget of at least one case is exhausted; inspect status {run_id}")
-    if state in {"blocked", "submission_unknown", "cancel_requested", "force_cancel_requested"}:
+    if state in {"blocked", "cancel_requested", "force_cancel_requested"}:
         _fail(f"Canonical campaign requires explicit continuation from state {state!r}; inspect status {run_id}")
 
 
@@ -365,23 +344,6 @@ def _unsettled_failure(run_id: str, status: Mapping[str, Any]) -> str | None:
             f"{stop if isinstance(stop, str) else f'Inspect status {run_id}.'}"
         )
     return None
-
-
-def _blocked_drain_since(run_id: str, state: object, status: Mapping[str, Any], since: float | None) -> float | None:
-    """Return when the blocked drain that ``status`` shows began, ``None`` without one; stop it after _NODE_JOB_SETTLE_SECONDS.
-
-    A blocked campaign keeps its state until the scheduler shows its node jobs ended, so the wait gets the completion's
-    bound; the campaign keeps its state for a later run to settle once they have.
-    """
-    draining = status.get("blocked_drain_job_ids")
-    if not draining:
-        return None
-    if since is None:
-        return time.monotonic()
-    if time.monotonic() - since >= _NODE_JOB_SETTLE_SECONDS:
-        jobs = ", ".join(map(str, draining))
-        _fail(f"Campaign {run_id} is blocked, but node jobs {jobs} did not end within {_NODE_JOB_SETTLE_SECONDS} s; it keeps state {state!r}")
-    return since
 
 
 class GenerationController:
@@ -468,17 +430,15 @@ class GenerationController:
             self._record_failure(error, None if authored else shlex.join(["./scripts/generation", "run", config, *arguments, "--dry-run"]))
             raise
 
-    def plan(self, config: str, *, allow_incomplete: bool = False, scientific_arguments: tuple[str, ...] = ()) -> RunPlan:
+    def plan(self, config: str, *, scientific_arguments: tuple[str, ...] = ()) -> RunPlan:
         """Resolve a config for a run; a failure names plan resolution and the dry run that checks the config again."""
         with self._checked_before_run("plan resolution", config, scientific_arguments):
-            return self._resolved_plan(config, allow_incomplete=allow_incomplete, scientific_arguments=scientific_arguments)
+            return self._resolved_plan(config, scientific_arguments=scientific_arguments)
 
-    def _resolved_plan(self, config: str, *, allow_incomplete: bool, scientific_arguments: tuple[str, ...]) -> RunPlan:
+    def _resolved_plan(self, config: str, *, scientific_arguments: tuple[str, ...]) -> RunPlan:
         """Resolve a config through the existing immutable run-plan owner."""
         config_path, _ = self.port.config_file(config)
         arguments = [str(config_path), "--git-commit", self.port.commit, *scientific_arguments]
-        if allow_incomplete:
-            arguments.append("--allow-incomplete")
         return RunPlan.from_payload(self.json("resolve-generation-run", *arguments, scheduled=False))
 
     def authored_campaign_plan(
@@ -547,13 +507,10 @@ class GenerationController:
         )
         return self.run(plan, str(plan_path))
 
-    def campaign_resources(self, config: str, *, executable: bool = True, override_arguments: tuple[str, ...] = ()) -> ExecutionResources:
+    def campaign_resources(self, config: str, *, override_arguments: tuple[str, ...] = ()) -> ExecutionResources:
         """Read the configured campaign resource contract once in Python."""
         config_path, _ = self.port.config_file(config)
-        arguments = [str(config_path), *override_arguments]
-        if not executable:
-            arguments.append("--allow-incomplete")
-        inspection = self.json("validate-config", *arguments, scheduled=False)
+        inspection = self.json("validate-config", str(config_path), *override_arguments, scheduled=False)
         resources = ExecutionResources.campaign(inspection)
         self._validate_site(resources)
         self.resources = resources
@@ -639,9 +596,7 @@ class GenerationController:
                 self.port.commit,
                 *scientific_arguments,
                 *self._storage(),
-                "--metadata-only",
                 *arguments,
-                scheduled=False,
             )
         finally:
             # The logs follow the campaign as soon as it exists, also when its inputs or submission failed; never create it for them.
@@ -649,12 +604,7 @@ class GenerationController:
                 self.port.attach_logs(run_directory)
         if manifest.get("campaign_run_id") != run_id:
             _fail("Canonical campaign submission identity changed")
-        if manifest.get("continuation_requires_compute") is True:
-            manifest = self.json("resume-campaign", run_id, *self._storage())
-            if manifest.get("campaign_run_id") != run_id:
-                _fail("Canonical campaign continuation identity changed")
         unsettled_since: float | None = None
-        drain_since: float | None = None
         board = status_service.CampaignBoard(started=self.clock(), verify_seconds=_FAILURE_SETTLE_SECONDS)
         while manifest.get("state") != "complete":
             state = manifest.get("state")
@@ -662,31 +612,26 @@ class GenerationController:
                 time.sleep(resources.poll_seconds)
                 manifest = self._resume_campaign(run_id)
                 continue
-            self._require_continuable(run_id, state)
-            if state not in {
-                "ready",
-                "submitting",
-                "active",
-                "license_blocked",
-                "completed_with_failures",
-                "staged",
-                "scheduler_unknown",
-                "submission_failed",
-            }:
+            if state == "blocked":
+                settled = self._await_settled_node_jobs(run_id, resources, state)
+                self._show_board(board, settled)
+                stops = [stop for key in ("success_rate_stop", "admission_cap_stop", "point_list_stop") if isinstance(stop := settled.get(key), str)]
+                if stops:
+                    _fail(f"Canonical campaign is blocked. {' '.join(stops)}")
+            _require_continuable_state(run_id, state)
+            if state not in {"ready", "active", "completed_with_failures", "staged", "scheduler_unknown"}:
                 _fail(f"Unsupported canonical campaign state: {state!r}")
             status = self.json("campaign-status", run_id, *self._storage())
             if status.get("campaign_run_id") != run_id:
                 _fail("Canonical campaign status identity changed")
             self._show_board(board, status)
-            drain_since = _blocked_drain_since(run_id, state, status, drain_since)
             unsettled: str | None = None
             if (
                 status.get("campaign_state") in {"staged", "completed_with_failures"}
                 and status.get("pending_jobs") == 0
                 and status.get("running_jobs") == 0
                 and not status.get("open_node_jobs")
-                and not status.get("blocked_drain_job_ids")  # a live queue row can outlast the worker's exit receipt; only the drain bound stops it
-                and status.get("submission_unknown") is False
+                and status.get("node_job_intent") is None
             ):
                 unsettled = _unsettled_failure(run_id, status)
                 cases, counts = status["cases"], status["counts"]
@@ -709,33 +654,21 @@ class GenerationController:
                 _fail(unsettled)
             time.sleep(resources.poll_seconds)
             manifest = self._resume_campaign(run_id)
-        self._show_board(board, self._await_settled_node_jobs(run_id, resources))
+        self._show_board(board, self._await_settled_node_jobs(run_id, resources, "complete"))
         self._enter_stage("selected source publication")
         return result
 
-    def _require_continuable(self, run_id: str, state: object) -> None:
-        """Stop on every state the controller does not continue by itself; a blocked campaign names what holds it."""
-        if state == "blocked":
-            status = self.json("campaign-status", run_id, *self._storage())
-            stops = [stop for key in ("success_rate_stop", "admission_cap_stop", "point_list_stop") if isinstance(stop := status.get(key), str)]
-            if stops:
-                _fail(f"Canonical campaign is blocked. {' '.join(stops)}")
-        _require_continuable_state(run_id, state)
-
     def _cancellation_settling(self, run_id: str, state: object) -> bool:
-        """Return whether a persisted cancellation still has node jobs or submissions to end.
-
-        Every resume replays the cancellation, so the controller keeps polling until the last node job has ended.
-        """
+        """Return whether a persisted cancellation still has node jobs to end or a node-job submission to resolve."""
         if state not in {"cancel_requested", "force_cancel_requested"}:
             return False
         status = self.json("campaign-status", run_id, *self._storage())
-        return bool(status.get("open_node_jobs") or status.get("submission_unknown"))
+        return bool(status.get("open_node_jobs")) or status.get("node_job_intent") is not None
 
-    def _await_settled_node_jobs(self, run_id: str, resources: ExecutionResources) -> dict[str, Any]:
-        """After completion, poll until every node job has ended and no dispatch is unresolved, at most _NODE_JOB_SETTLE_SECONDS.
+    def _await_settled_node_jobs(self, run_id: str, resources: ExecutionResources, state: str) -> dict[str, Any]:
+        """Poll a campaign settled in ``state`` until every node job has ended and no dispatch is unresolved, at most _NODE_JOB_SETTLE_SECONDS.
 
-        The feeder sends stop tickets on completion; workers end within a poll, an orphan at its idle timeout.
+        The feeder sends stop tickets when it settles the campaign; workers end within a poll, an orphan at its idle timeout.
         Returns the status that showed the node jobs settled.
         """
         deadline = time.monotonic() + _NODE_JOB_SETTLE_SECONDS
@@ -746,15 +679,13 @@ class GenerationController:
             if not status.get("open_node_jobs") and status.get("pending_jobs") == 0 and status.get("running_jobs") == 0:
                 return status
             if time.monotonic() >= deadline:
-                _fail(f"Campaign {run_id} is complete but node jobs or dispatches did not settle within {_NODE_JOB_SETTLE_SECONDS} s")
+                _fail(f"Campaign {run_id} is {state} but node jobs or dispatches did not settle within {_NODE_JOB_SETTLE_SECONDS} s")
             time.sleep(resources.poll_seconds)
             self._resume_campaign(run_id)
 
     def _resume_campaign(self, run_id: str) -> dict[str, Any]:
-        """Reconcile one source campaign through the feeder, entering the compute path when the feeder asks for it."""
-        manifest = self.json("resume-campaign", run_id, *self._storage(), "--metadata-only", scheduled=False)
-        if manifest.get("continuation_requires_compute") is True:
-            manifest = self.json("resume-campaign", run_id, *self._storage())
+        """Run one feed of the source campaign in the driver's own job."""
+        manifest = self.json("resume-campaign", run_id, *self._storage())
         if manifest.get("campaign_run_id") != run_id:
             _fail("Canonical campaign continuation identity changed")
         return manifest
@@ -778,23 +709,15 @@ class GenerationController:
             identity = [f"campaign_run_id: {self.run_id}"] if self.run_id else []
             print("\n".join((f"FAILED: {self.stage}", *identity, f"Next: {continuation}")), file=sys.stderr)
 
-    def status(self, target: str) -> str:
-        """Compose read-only service status for a config or persisted run ID."""
+    def status(self, target: str, *, as_json: bool = False) -> str:
+        """Return the read-only status of a config's or a persisted run ID's campaign: the readable summary, or the complete JSON payload."""
         self.execute = False
         candidate = Path(target)
         if candidate.is_file() if candidate.is_absolute() else (self.port.repository / candidate).is_file():
             # Status only reads: a failure here suggests no dry run of a run.
-            plan = self._resolved_plan(target, allow_incomplete=True, scientific_arguments=())
-            _campaign_identifier(plan.identity)
-            return "\n".join(
-                (
-                    f"run_identity={plan.identity}",
-                    f"run_kind={plan.kind}",
-                    f"config={plan.config_path}",
-                    json.dumps(self.json("campaign-status", plan.identity, *self._storage()), sort_keys=True),
-                )
-            )
-        return json.dumps(self.json("campaign-status", _campaign_identifier(target), *self._storage()), sort_keys=True)
+            target = self._resolved_plan(target, scientific_arguments=()).identity
+        status = self.json("campaign-status", _campaign_identifier(target), *self._storage())
+        return json.dumps(status, sort_keys=True) if as_json else status_service.format_campaign_status_summary(status)
 
     def cancel(self, run_id: str, *, force: bool = False) -> str:
         """Delegate cancellation to the campaign state owner."""

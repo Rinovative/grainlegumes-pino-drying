@@ -5,11 +5,9 @@ Responsibilities:
   - Validate authoritative grid, time, adapter, storage, split, and runtime contracts
   - Derive deterministic scientific and exact case-input identities
   - Admit an authored point list (``campaign.sampling.kind: point_list``): its schema, canonical points over registry
-    nominals, its support batches and assignment, and every point's value-level checks, refusing by point index; refuse
-    a frozen point list whose authored list, support batches, seeds or assignments differ from that derivation
+    nominals, its support batches and assignment, and every point's value-level checks, refusing by point index
   - Refuse a configuration file that repeats a mapping key, also inside a merge source or as an equal spelling, which YAML
-    would otherwise collapse to its last value, and name that file as the owner to edit; the run configuration loader
-    parses with the same refusal
+    would otherwise collapse to its last value; the run configuration loader parses with the same refusal
   - Refuse a transient COMSOL template whose named expressions or Global Equations differ from the recorded formula table
 
 Design principles:
@@ -28,9 +26,8 @@ Notes:
       (site.cores_per_node // cores_per_case) and node_job_memory (<int>G, concurrent_cases_per_node
       * memory_per_case + node_memory_overhead), next to the copied cores_per_node and partition
     - A node job above node_memory_limit, or one whose node_job_wall_time does not exceed case_start_node_seconds
-      (timeout_seconds rounded up + 600 s publication margin + the node worker's 120 s step start wait, the remaining
+      (timeout_seconds plus an enabled licence wait, rounded up + 600 s publication margin + the node worker's 120 s step start wait, the remaining
       time its ticket requires), is rejected; the concurrency is never reduced silently
-    - The COMSOL batch licence arguments and the scheduler allocation options, the latter abbreviated or not, are pipeline-owned
     - A Dataset plan's campaign without an explicit max_admission_cases resolves submission.max_admission_cases to null
       (derived from its rates); a point-list campaign, which takes no minimum_success_rate, records its roster size
       without one and refuses one below that size; every other campaign keeps the validated positive integer
@@ -49,17 +46,14 @@ from typing import Any, Final
 
 import yaml
 
-from src import common
+from src import common, domain
 from src.generation.contracts import generation_contracts_campaign_identity as campaign_identity
 from src.generation.contracts import generation_contracts_materials as materials
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.contracts import generation_contracts_provenance as provenance_service
 from src.generation.contracts import generation_contracts_source as source_service
 from src.generation.contracts import generation_contracts_templates as templates
-from src.generation.contracts.generation_contracts_vocabulary import (
-    CAMPAIGN_PURPOSES,
-    DESIGN_KINDS,
-)
+from src.generation.contracts.generation_contracts_vocabulary import DESIGN_KINDS
 from src.generation.runtime import generation_runtime_node as node_service
 
 from . import generation_cases_sampling as sampling_service
@@ -83,15 +77,16 @@ MAXIMUM_NODE_JOBS: Final = 4
 # A case step's Slurm time limit adds this to its timeout for publication; case_start_node_seconds owns the node-time rule.
 CASE_PUBLICATION_MARGIN_SECONDS: Final = 600
 _MAXIMUM_NODE_JOB_WALL_SECONDS = 72 * 3_600
+# The formula table of every transient scientific record. The two laws the physics loss evaluates, ``r_surf`` and ``m_evap``, are read
+# from their one text, so the template check, the record and the Dataset admission of that loss cannot disagree.
 _FINAL_PHYSICAL_FORMULAS = {
     "w_surf_balance": "f_surf*d(w_surf)/dt = j_int - m_evap",
     "w_int_balance": "(1-f_surf)*d(w_int)/dt = -j_int",
     "w_gr": "f_surf*w_surf + (1-f_surf)*w_int",
     "w_gr_0": "rho_bu_dry*X_0_db_field; w_surf(0)=w_int(0)=w_gr_0",
-    "r_surf": "r_surf_0",
+    **domain.moisture.RECORDED_LAWS,
     "r_int": "r_int_surf*r_surf",
     "j_int": "(1-f_surf)*r_int*(w_int-w_surf)",
-    "m_evap": "f_surf*r_surf*(w_surf-w_eq)",
     "X_db": "w_gr/rho_bu_dry",
     "X_wb": "X_db/(1+X_db)",
     "X_wb_from_X_db": "X_db/(1+X_db)",
@@ -140,32 +135,29 @@ _TEMPLATE_CHECKED_FORMULAS: Final = frozenset(
 # The template-syntax form of the table's M_v_in and M_v_out entries (COMSOL's <name>t is the time derivative); a
 # transient template's Global Equations define each exactly once with zero initial value and zero initial rate.
 _TEMPLATE_GLOBAL_EQUATIONS: Final = {"M_v_in": "M_v_int-m_dot_v_in", "M_v_out": "M_v_outt-m_dot_v_out"}
-# Table entries the template does not define as named expressions; they describe the model and are never checked.
-_DESCRIPTIVE_FORMULAS: Final = frozenset(
-    {
-        "w_surf_balance",
-        "w_int_balance",
-        "w_gr_0",
-        "X_wb_from_X_db",
-        "X_db_from_X_wb",
-        "solid_phase_density",
-        "volumetric_heat_capacity",
-        "total_water_balance",
-    }
-)
 # Contract blocks the loader owns instead of mirroring them in YAML: they enter every scientific record from here, with this provenance.
 _CODE_CONTRACT_PROVENANCE: Final = {"evidence": "project_baseline", "source_refs": ["transient_comsol_model_report"]}
+_FIXED_GRID_FIELDS: Final = {"boundaries_included": True}
 _FIXED_TIME_FIELDS: Final = {"internal_steps": "adaptive", "irregular_stop_state": "diagnostic_only"}
 _FIXED_STORAGE_FIELDS: Final = {"compression": "gzip"}
+_SCHEDULE_INTERPOLATION: Final = "linear"
+_EXPORT_TEMPORAL_KINDS: Final = {
+    profiles.STEADY_FLOW_EXPORT_ROLE: "stationary",
+    profiles.TRANSIENT_RAW_EXPORT_ROLE: "regular_time_series",
+    profiles.GLOBAL_EXPORT_ROLE: "regular_time_series",
+    profiles.FINAL_STATUS_EXPORT_ROLE: "final_status",
+}
 _INPUT_FILENAMES: Final = {"spatial": "fields.csv", "scalar": "scalars.csv", "schedule": "schedule.csv"}
 _INPUT_DELIMITER: Final = ";"
 _OPERATION_ID: Final = "fixed_bed"
 _OPERATION_CONSTRAINTS: Final = {
-    "heater_only": True,
-    "humidity_ratio_conserved": "omega_source_air(t)=omega_in_bc(t)",
-    "source_relative_humidity": "RH(T_amb,omega_in_bc(t),p_ref)",
-    "inlet_relative_humidity": "RH(T_in_bc(t),omega_in_bc(t),p_ref)",
-    "infeasible_schedule_policy": "reject_complete_schedule_and_deterministically_resample",
+    "daily_mean": "T_day(t)=weather.T_mean+weather.day_to_day_std*z_w(t)",
+    "source_air_temperature": "T_src(t)=T_day(t)+weather.day_half_range*cos(2*pi*(t+weather.start_hour-15[h])/24[h])",
+    "source_air_humidity_ratio": "omega_src(t)=min(weather.rh_mean*omega_sat(T_day(t)),weather_saturation_limit*omega_sat(T_src(t)))",
+    "heater_rise": "rise(t)=max(0,heater.rise_mean+heater.rise_std*z_h(t))",
+    "inlet_temperature": "T_in_bc(t)=max(T_src(t),min(T_src(t)+rise(t),heater.inlet_cap))",
+    "inlet_humidity_ratio": "omega_in_bc(t)=omega_src(t)",
+    "processes": "z_w and z_h independent, Gaussian, unit variance, autocorrelation exp(-(lag/timescale)^2)",
     "porosity_natural_support_policy": "realized_mean_must_retain_natural_or_kappa_mean_ood_state",
 }
 # Registry coordinates fixed_bed.yaml owns; bed_fields.yaml owns every other operator-owned coordinate (bed, permeability, porosity,
@@ -185,15 +177,13 @@ _MATERIAL_OWNED_PARAMETERS: Final = frozenset(
         "r_surf_0",
         "r_int_surf",
         "f_surf",
+        "E_a",
     }
 )
 _GLOBAL_PARAMETERS: Final = frozenset({"eps_min_global", "eps_max_global"})
 # Closed list of the OOD tails that may set hard_boundary (exempt from the registry width rule): (coordinate, outer edge) ->
-# (fixed value, coordinate whose natural lower bound is subtracted from it or None); the edge must equal that hard limit.
-_HARD_OOD_LIMITS: Final[dict[tuple[str, str], tuple[str, str | None]]] = {
-    ("omega_in_base", "upper"): ("omega_max", None),
-    ("T_in_amp", "upper"): ("T_in_max", "T_in_base"),  # the largest amplitude T_in_max admits above the lowest natural base
-}
+# fixed value; the edge must equal that hard limit.
+_HARD_OOD_LIMITS: Final[dict[tuple[str, str], str]] = {("weather.rh_mean", "upper"): "weather_saturation_limit"}
 _HARD_LIMIT_RELATIVE_TOLERANCE: Final = 1e-12
 # The layered configuration files a campaign (and so a Dataset plan's generation block) references.
 _CAMPAIGN_REFERENCES: Final = (
@@ -205,69 +195,42 @@ _CAMPAIGN_REFERENCES: Final = (
     "profile_config",
     "execution_config",
 )
+# Evidence at any depth, and the evidence and bookkeeping fields of a resolved batch: the scientific identity is everything else, so a new
+# field binds by default. The adapter input identity also leaves out what no written input depends on.
+_PROVENANCE_KEYS: Final = frozenset({"provenance", "ood_provenance", "effective_parameter_provenance", "material_scope"})
+_BATCH_PROVENANCE_KEYS: Final = frozenset(
+    {
+        "campaign_id",
+        "campaign_purpose",
+        "natural_support_state",
+        "material_config_digest",
+        "registry_metadata",
+        "scientific_fixed_records",
+        "grid_provenance",
+        "physical_formulas_provenance",
+        "time_provenance",
+        "schedule_time_provenance",
+    }
+)
+_INPUT_INDEPENDENT_KEYS: Final = frozenset(
+    {
+        "schema_kind",
+        "simulation_profile",
+        "reference_template",
+        "domain_profile",
+        "case_index_start",
+        "output_contract",
+        "storage",
+        "available_learning_views",
+        "airflow_source",
+        "validation",
+        "steady_flow_conditioning",
+    }
+)
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_CAMPAIGN_PURPOSE: Final = "source_generation"
 # The one authored campaign.sampling.kind; without it the sampling is the Sobol shape (seed_base plus designs).
 _POINT_LIST_KIND: Final = "point_list"
-_COMSOL_OWNED_ARGUMENTS = (
-    "-autosave",
-    "-recoverydir",
-    "-tmpdir",
-    "-inputfile",
-    "-job",
-    "-outputfile",
-    "-nosave",
-    "-np",
-    "-nn",
-    "-nnhost",
-    "-mpihosts",
-    "-pname",
-    "-plist",
-    "-pindex",
-    "-paramfile",
-    "-batchlog",
-    "-batchlogout",
-    "-usebatchlic",
-    "-ckl",
-    "-keeplicenses",
-)
-_SCHEDULER_OWNED_OPTIONS = (
-    "--parsable",
-    "--nodes",
-    "--ntasks",
-    "--ntasks-per-node",
-    "--cpus-per-task",
-    "--array",
-    "--chdir",
-    "--job-name",
-    "--partition",
-    "--time",
-    # Slurm may start a job with only --time-min left, below the validated node_job_wall_time.
-    "--time-min",
-    "--output",
-    "--error",
-    "--exclusive",
-    "--export",
-    "--nodelist",
-    "--exclude",
-    "--reservation",
-    "--qos",
-    "--dependency",
-    "--comment",
-    "--signal",
-    "--wrap",
-)
-# Whole option families: memory (--mem, --mem-per-cpu, ...) is derived from the case steps, and a CPU-only pipeline takes no GPUs.
-_SCHEDULER_OWNED_OPTION_PREFIXES = ("--mem", "--gres", "--gpu")
-
-
-def is_owned_scheduler_option(name: str, owned_options: Iterable[str], owned_families: tuple[str, ...] = ()) -> bool:
-    """Return whether one long sbatch option name sets, or may be expanded to, a pipeline-owned option.
-
-    sbatch parses long options with ``getopt_long``, which accepts every unique abbreviation (``--time-m`` sets ``--time-min``). A name
-    is therefore owned when it equals an owned option, starts with an owned family prefix, or is a strict prefix of either; an
-    ambiguous abbreviation fails closed.
-    """
-    return name.startswith(owned_families) or any(owned.startswith(name) for owned in (*owned_options, *owned_families))
 
 
 def build_batch_name(
@@ -344,9 +307,18 @@ def resolve_batch_locators(
     return f"{batch_name}__replacement_{ordinal:04d}", f"{sampling_regime}_replacement_{ordinal:04d}"
 
 
+def _without_provenance(value: Any) -> Any:
+    """Return an isolated copy of one resolved record without the evidence that describes its values."""
+    if isinstance(value, Mapping):
+        return {key: _without_provenance(item) for key, item in value.items() if key not in _PROVENANCE_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_without_provenance(item) for item in value]
+    return value
+
+
 def scientific_config_identity_payload(scientific: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the current semantic configuration identity payload."""
-    return _scientific_identity_config(scientific)
+    """Return the semantic identity payload of one resolved batch: every field except the named evidence and bookkeeping."""
+    return _without_provenance({key: value for key, value in scientific.items() if key not in _BATCH_PROVENANCE_KEYS})
 
 
 def compute_scientific_config_digest(scientific: Mapping[str, Any]) -> str:
@@ -355,8 +327,9 @@ def compute_scientific_config_digest(scientific: Mapping[str, Any]) -> str:
 
 
 def compute_case_input_config_digest(scientific: Mapping[str, Any]) -> str:
-    """Compute the current adapter input identity."""
-    return common.serialization.canonical_json_sha256(_input_identity_config(scientific))
+    """Compute the current adapter input identity: the scientific one without the fields that no written input depends on."""
+    identity = scientific_config_identity_payload(scientific)
+    return common.serialization.canonical_json_sha256({key: value for key, value in identity.items() if key not in _INPUT_INDEPENDENT_KEYS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,8 +339,6 @@ class GenerationConfig:
     source_path: Path
     profile: profiles.SimulationProfile
     material_family: str
-    material_role: str
-    evaluation_regime: str
     sampling_regime: str
     batch_name: str
     scientific_values: dict[str, Any]
@@ -425,27 +396,21 @@ class CampaignConfig:
     source_path: Path
     campaign_name: str
     campaign_digest: str
-    package_request_digest: str
     campaign_id: str
     campaign_purpose: str
     domain_profile: str
-    evaluation_regimes: tuple[str, ...]
     profile: profiles.SimulationProfile
     template: templates.ResolvedTemplateIdentity
     material_inventory: tuple[str, ...]
-    material_memberships: dict[str, tuple[str, ...]]
-    membership: dict[str, Any]
     source_registry: dict[str, dict[str, Any]]
     source_files: tuple[Path, ...]
     total_case_count: int
     batches: tuple[GenerationConfig, ...]
-    dataset_packages: tuple[dict[str, Any], ...]
     duplicate_case_input_policy: str
     execution_values: dict[str, Any]
     root_seed: int
     designs: dict[str, dict[str, int]]
     selected_targets: dict[str, int]
-    composition_sources: tuple[dict[str, Any], ...] = ()
     scientific_overrides: Mapping[str, Any] | None = None
     producer_identity: Mapping[str, str] | None = None
     execution_overrides: Mapping[str, Any] | None = None
@@ -458,11 +423,6 @@ class CampaignConfig:
     def design_recipe(self) -> str:
         """Return the design recipe its batches record: scrambled Sobol, its former recipe for an earlier Source, or an authored point list."""
         return str(self.batches[0].scientific_values["sampling"]["recipe"])
-
-    @property
-    def execution_config_path(self) -> Path:
-        """Return the execution configuration file the campaign references (``source_files`` lists its own file first)."""
-        return self.source_files[1 + _CAMPAIGN_REFERENCES.index("execution_config")]
 
     @property
     def source_name(self) -> str:
@@ -493,54 +453,6 @@ class CampaignConfig:
         message = f"Batch {batch_name!r} is not declared by campaign {self.campaign_name!r}. Available: {available}."
         raise ValueError(message)
 
-    def find_batch(
-        self,
-        *,
-        material_family: str,
-        sampling_regime: str,
-        simulation_profile: str | None = None,
-    ) -> GenerationConfig | None:
-        """Return one structurally selected batch, or ``None`` when absent."""
-        profile_id = self.profile.id if simulation_profile is None else simulation_profile
-        matches = tuple(
-            batch
-            for batch in self.batches
-            if batch.profile.id == profile_id and batch.material_family == material_family and batch.sampling_regime == sampling_regime
-        )
-        matches = tuple(batch for batch in matches if not isinstance(batch.scientific_values.get("replacement_design"), dict))
-        if len(matches) > 1:
-            message = (
-                "Campaign batch identities are ambiguous for "
-                f"profile={profile_id!r}, material_family={material_family!r}, "
-                f"sampling_regime={sampling_regime!r}."
-            )
-            raise RuntimeError(message)
-        return None if not matches else matches[0]
-
-    def require_batch(
-        self,
-        *,
-        material_family: str,
-        sampling_regime: str,
-        simulation_profile: str | None = None,
-    ) -> GenerationConfig:
-        """Return one structurally selected batch and fail clearly when absent."""
-        batch = self.find_batch(
-            material_family=material_family,
-            sampling_regime=sampling_regime,
-            simulation_profile=simulation_profile,
-        )
-        if batch is not None:
-            return batch
-        profile_id = self.profile.id if simulation_profile is None else simulation_profile
-        available = ", ".join(f"({item.profile.id}, {item.material_family}, {item.sampling_regime})" for item in self.batches)
-        message = (
-            "No campaign batch is declared for "
-            f"profile={profile_id!r}, material_family={material_family!r}, "
-            f"sampling_regime={sampling_regime!r}. Available: {available}."
-        )
-        raise ValueError(message)
-
     def select_batches(self, batch_names: tuple[str, ...] | None) -> CampaignConfig:
         """Return an internally complete execution view over declared batches."""
         if batch_names is None:
@@ -549,40 +461,11 @@ class CampaignConfig:
             message = "Campaign batch selection must be non-empty and duplicate-free."
             raise ValueError(message)
         selected = tuple(self.batch(name) for name in batch_names)
-        available_sources = {(batch.material_family, batch.sampling_regime) for batch in selected}
-        packages = tuple(
-            copy.deepcopy(package)
-            for package in self.dataset_packages
-            if all(
-                (
-                    material_family,
-                    "parameter_ood" if package["evaluation_regime"] == "parameter_ood" else "natural",
-                )
-                in available_sources
-                for material_family in package["materials"]
-            )
-        )
-        return replace(
-            self,
-            total_case_count=sum(len(batch.case_indices) for batch in selected),
-            batches=selected,
-            evaluation_regimes=tuple(dict.fromkeys(str(package["evaluation_regime"]) for package in packages)),
-            dataset_packages=packages,
-            package_request_digest=common.serialization.canonical_json_sha256(list(packages)),
-        )
+        return replace(self, total_case_count=sum(len(batch.case_indices) for batch in selected), batches=selected)
 
 
 class GenerationConfigError(ValueError):
     """Report one invalid layered generation configuration."""
-
-
-class _RepeatedKeyError(GenerationConfigError):
-    """A configuration file that repeats a mapping key: ``path`` is that file and ``key`` the dotted first repeated key."""
-
-    def __init__(self, message: str, *, path: Path, key: str) -> None:
-        """Keep the file and the key that the validation diagnostic names as the owner to edit."""
-        super().__init__(message)
-        self.path, self.key = path, key
 
 
 def _refuse_repeated_keys(loader: yaml.SafeLoader, root: yaml.Node, *, path: Path) -> None:
@@ -591,23 +474,23 @@ def _refuse_repeated_keys(loader: yaml.SafeLoader, root: yaml.Node, *, path: Pat
     Every mapping of the composed document is checked once in its authored form, before merge keys expand anything, so
     a repeated key inside an inline merge source counts and a key that overrides a merged one does not.
     """
-    pending: list[tuple[yaml.Node, str]] = [(root, "")]
+    pending: list[yaml.Node] = [root]
     seen: set[yaml.Node] = set()
     while pending:
-        node, prefix = pending.pop()
+        node = pending.pop()
         if node in seen or not isinstance(node, yaml.CollectionNode):
             continue
         seen.add(node)
         if isinstance(node, yaml.SequenceNode):
-            pending.extend(reversed([(item, f"{prefix.removesuffix('.')}[{index}].") for index, item in enumerate(node.value)]))
+            pending.extend(reversed(node.value))
             continue
         keys = [key for key, _value in node.value if isinstance(key, yaml.ScalarNode)]
         identities = [loader.construct_object(key) if key.tag in loader.yaml_constructors else (key.tag, key.value) for key in keys]
         repeated = sorted({key.value for key, identity in zip(keys, identities, strict=True) if identities.count(identity) > 1})
         if repeated:
             message = f"{path} repeats the mapping keys {repeated} at line {node.start_mark.line + 1}; YAML keeps only the last."
-            raise _RepeatedKeyError(message, path=path, key=prefix + repeated[0])
-        pending.extend(reversed([(value, f"{prefix}{key.value}.") for key, value in node.value]))
+            raise GenerationConfigError(message)
+        pending.extend(reversed([value for _key, value in node.value]))
 
 
 def load_unique_key_yaml(data: str | bytes, *, path: Path) -> Any:
@@ -688,118 +571,6 @@ def _load_yaml(path: Path, *, label: str) -> dict[str, Any]:
     return _mapping(loaded, label=label)
 
 
-def _diagnostic_path(path: Path) -> str:
-    """Return a repository-relative owner path when possible."""
-    resolved = path.resolve()
-    try:
-        return resolved.relative_to(common.paths.get_project_root().resolve()).as_posix()
-    except ValueError:
-        return str(resolved)
-
-
-def _diagnostic_key(message: str) -> str:
-    """Extract the most specific authored key named by one validation error."""
-    candidates = re.findall(
-        r"(?:campaign|common|operations|profile|execution|registry|material(?:\[[a-z_]+\])?)"
-        r"(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[[0-9]+\])+",
-        message,
-    )
-    if candidates:
-        return max(candidates, key=len)
-    for key in (
-        "steady_flow_conditioning",
-        "simulation_profile",
-        "material_family",
-        "campaign_purpose",
-    ):
-        if key in message:
-            layer = "profile" if key in {"steady_flow_conditioning", "simulation_profile"} else "campaign"
-            return f"{layer}.{key}"
-    return "$"
-
-
-def _diagnostic_value(value: Any, key: str) -> Any:
-    """Look up one dotted/indexed diagnostic key without mutating authored data."""
-    if key == "$":
-        return value
-    current = value
-    for name, index in re.findall(r"([A-Za-z_][A-Za-z0-9_-]*)(?:\[([0-9]+)\])?", key):
-        if not isinstance(current, Mapping) or name not in current:
-            return "<missing>"
-        current = current[name]
-        if index:
-            if not isinstance(current, list) or int(index) >= len(current):
-                return "<missing>"
-            current = current[int(index)]
-    return current
-
-
-def validation_error_details(path: Path | str, error: Exception) -> dict[str, Any]:
-    """Return exact file, key, rule, value, and authored owner for a CLI error."""
-    campaign_path = Path(path).expanduser().resolve()
-    try:
-        campaign_raw = yaml.safe_load(campaign_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        campaign_raw = None
-    message = str(error)
-    key = _diagnostic_key(message)
-    layer = key.split(".", maxsplit=1)[0].split("[", maxsplit=1)[0]
-    owner_path = campaign_path
-    local_key = key
-    owner_raw = campaign_raw
-    references = {
-        "common": "common_config",
-        "sources": "sources_config",
-        "registry": "registry_config",
-        "operations": "operations_config",
-        "bed_fields": "bed_fields_config",
-        "profile": "profile_config",
-        "execution": "execution_config",
-    }
-    if isinstance(error, _RepeatedKeyError):
-        # The repeating file owns the fix, whichever layer it is; the actual value is the one YAML would keep.
-        owner_path, local_key = error.path, error.key
-        try:
-            owner_raw = yaml.safe_load(owner_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
-            owner_raw = None
-    elif layer == "campaign":
-        local_key = key.removeprefix("campaign.")
-    elif isinstance(campaign_raw, Mapping) and layer in references:
-        reference = campaign_raw.get(references[layer])
-        if isinstance(reference, str):
-            owner_path = _reference_path(
-                reference,
-                source_path=campaign_path,
-                label=f"campaign.{references[layer]}",
-            )
-            try:
-                owner_raw = yaml.safe_load(owner_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, yaml.YAMLError):
-                owner_raw = None
-            local_key = key.removeprefix(f"{layer}.")
-    elif layer == "material":
-        match = re.match(r"material\[([a-z_]+)\]", key)
-        if match is not None:
-            family = match.group(1)
-            owner_path = materials.material_config_directory() / f"{family}.yaml"
-            try:
-                owner_raw = yaml.safe_load(owner_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, yaml.YAMLError):
-                owner_raw = None
-            local_key = key.removeprefix(f"material[{family}].")
-    actual = _diagnostic_value(owner_raw, local_key)
-    file_name = _diagnostic_path(owner_path)
-    return {
-        "error": "generation_config_validation",
-        "file": file_name,
-        "key": local_key,
-        "expected_type_or_rule": message,
-        "actual_value": actual,
-        "owner_to_edit": file_name,
-    }
-
-
 def _reference_path(value: Any, *, source_path: Path, label: str) -> Path:
     """Resolve one explicit layered configuration reference."""
     if not isinstance(value, str) or not value:
@@ -815,23 +586,19 @@ def _reference_path(value: Any, *, source_path: Path, label: str) -> Path:
 
 
 def _validate_grid(value: Any) -> dict[str, Any]:
-    """Validate a boundary-inclusive Cartesian grid and derive its spacings."""
+    """Validate a Cartesian grid, add its fixed boundary-inclusive layout and derive its spacings."""
     grid = _mapping(value, label="common.grid")
-    authored = {"nx", "ny", "Lx", "Ly", "Lz", "boundaries_included"}
-    _exact_keys(grid, required=authored, optional=set(), label="common.grid")
+    _exact_keys(grid, required={"nx", "ny", "Lx", "Ly", "Lz"}, optional=set(), label="common.grid")
     normalized = {
         "nx": _integer(grid["nx"], label="common.grid.nx", minimum=2),
         "ny": _integer(grid["ny"], label="common.grid.ny", minimum=2),
         "Lx": _finite(grid["Lx"], label="common.grid.Lx"),
         "Ly": _finite(grid["Ly"], label="common.grid.Ly"),
         "Lz": _finite(grid["Lz"], label="common.grid.Lz"),
-        "boundaries_included": grid["boundaries_included"],
+        **_FIXED_GRID_FIELDS,
     }
     if any(normalized[name] <= 0.0 for name in ("Lx", "Ly", "Lz")):
         message = "common.grid lengths must be finite and strictly positive."
-        raise GenerationConfigError(message)
-    if normalized["boundaries_included"] is not True:
-        message = "common.grid.boundaries_included must be true for the maintained Cartesian adapter."
         raise GenerationConfigError(message)
     normalized["dx"] = normalized["Lx"] / (normalized["nx"] - 1)
     normalized["dy"] = normalized["Ly"] / (normalized["ny"] - 1)
@@ -884,16 +651,13 @@ def _validate_scientific_fixed(
         "T_flow_ref": "K",
         "p_ref": "Pa",
         "p_out": "Pa",
-        "T_in_min": "K",
-        "T_in_max": "K",
-        "omega_min": "kg/kg",
-        "omega_max": "kg/kg",
-        "phi_operational_min": "1",
-        "phi_operational_max": "1",
+        "weather_timescale": "h",
+        "weather_saturation_limit": "1",
         "phi_clip_min": "1",
         "phi_clip_max": "1",
         "cp_w": "J/(kg*K)",
         "h_fg": "J/kg",
+        "T_kin_ref": "K",
         "D_v_air": "m^2/s",
         "M_v": "kg/mol",
         "d_wall": "m",
@@ -902,7 +666,6 @@ def _validate_scientific_fixed(
         "U_wall": "W/(m^2*K)",
         "f_wet_dm_max": "1",
         "t_stop_grid": "h",
-        "schedule_interpolation": "method",
     }
     _exact_keys(fixed, required=set(units), optional=set(), label="common.scientific_fixed_values")
     records: dict[str, dict[str, Any]] = {}
@@ -923,27 +686,17 @@ def _validate_scientific_fixed(
         if record["unit"] != expected_unit:
             message = f"common.scientific_fixed_values.{name}.unit must be {expected_unit!r}."
             raise GenerationConfigError(message)
-        if name == "U_wall":
-            provenance = record["provenance"]
-            if provenance["evidence"] != "derived" or provenance.get("verification") != "mathematically_reproduced":
-                message = "common.scientific_fixed_values.U_wall must retain its mathematically reproduced derivation."
-                raise GenerationConfigError(message)
-        elif name == "schedule_interpolation":
-            if record["value"] != "linear":
-                message = "The maintained schedule adapter supports linear interpolation between regular nodes."
-                raise GenerationConfigError(message)
-            resolved_values[name] = "linear"
-        else:
+        if name != "U_wall":
             resolved_values[name] = _finite(record["value"], label=f"common.scientific_fixed_values.{name}.value")
         records[name] = record
 
     positive_names = (
         "T_flow_ref",
         "p_ref",
-        "T_in_min",
-        "T_in_max",
+        "weather_timescale",
         "cp_w",
         "h_fg",
+        "T_kin_ref",
         "D_v_air",
         "M_v",
         "d_wall",
@@ -954,24 +707,10 @@ def _validate_scientific_fixed(
     if any(resolved_values[name] <= 0.0 for name in positive_names):
         message = f"Scientific fixed values must be strictly positive for {list(positive_names)}."
         raise GenerationConfigError(message)
-    if resolved_values["T_in_min"] >= resolved_values["T_in_max"]:
-        message = "common.scientific_fixed_values must satisfy T_in_min < T_in_max."
-        raise GenerationConfigError(message)
     resolved_values["U_wall"] = 1.0 / (resolved_values["d_wall"] / resolved_values["k_wall"] + 1.0 / resolved_values["h_ext"])
     records["U_wall"]["value"] = resolved_values["U_wall"]
-    humidity = tuple(
-        resolved_values[name]
-        for name in (
-            "omega_min",
-            "omega_max",
-            "phi_operational_min",
-            "phi_operational_max",
-            "phi_clip_min",
-            "phi_clip_max",
-        )
-    )
-    if not (0.0 <= humidity[0] < humidity[1] and 0.0 < humidity[4] < humidity[2] < humidity[3] < humidity[5] < 1.0):
-        message = "Operational humidity bounds and numerical Oswin clipping limits are invalid or conflated."
+    if not 0.0 < resolved_values["phi_clip_min"] < resolved_values["weather_saturation_limit"] < resolved_values["phi_clip_max"] < 1.0:
+        message = "common.scientific_fixed_values must satisfy 0 < phi_clip_min < weather_saturation_limit < phi_clip_max < 1."
         raise GenerationConfigError(message)
     if not 0.0 < resolved_values["f_wet_dm_max"] < 1.0:
         message = "common.scientific_fixed_values.f_wet_dm_max must lie strictly inside (0, 1)."
@@ -1112,8 +851,6 @@ def _validate_common(
     if set(common_config["parameter_values"]) != {"eps_min_global", "eps_max_global"}:
         message = "common.parameter_values must own exactly the two global porosity guards."
         raise GenerationConfigError(message)
-    for name, record in common_config["parameter_values"].items():
-        materials.resolve_value_record(record, sources=sources, label=f"common.parameter_values.{name}")
 
     contract_provenance = provenance_service.resolve_provenance(_CODE_CONTRACT_PROVENANCE, sources=sources, label="code contract provenance")
     common_config["physical_formulas"] = copy.deepcopy(_FINAL_PHYSICAL_FORMULAS)
@@ -1125,15 +862,17 @@ def _validate_common(
         common_config["scientific_fixed_values"],
         sources=sources,
     )
+    fixed_values["schedule_interpolation"] = _SCHEDULE_INTERPOLATION
+    fixed_records["schedule_interpolation"] = {"value": _SCHEDULE_INTERPOLATION, "unit": "method", "provenance": contract_provenance}
     common_config["scientific_fixed_values"] = fixed_values
     common_config["_scientific_fixed_records"] = fixed_records
     common_config["grid"] = _validate_grid(common_config["grid"])
     common_config["grid_provenance"] = _validate_provenance_owners(
         common_config["grid_provenance"],
-        expected_names=set(common_config["grid"]),
+        expected_names=set(common_config["grid"]).difference(_FIXED_GRID_FIELDS),
         sources=sources,
         label="common.grid_provenance",
-    )
+    ) | {name: copy.deepcopy(contract_provenance) for name in _FIXED_GRID_FIELDS}
     common_config["validation"] = _validate_validation(common_config["validation"])
     common_config["storage"] = _validate_storage(common_config["storage"])
     if not transient:  # the loader and _build_batch read neither clock for a steady campaign
@@ -1200,18 +939,9 @@ def _validate_mapping_value(
     value: Any,
     *,
     label: str,
-    allow_missing: bool,
     source_pattern: bool,
-) -> str | None:
+) -> str:
     """Validate one explicit source filename or source-header declaration."""
-    if value is None:
-        if allow_missing:
-            return None
-        message = f"{label} is incomplete; an explicit executable mapping declaration is required."
-        raise GenerationConfigError(message)
-    if isinstance(value, Mapping) and "state" in value:
-        message = f"{label} uses obsolete persistent export-mapping verification state; the generation profile requires a scalar declaration."
-        raise GenerationConfigError(message)
     if not isinstance(value, str) or not value or value.strip() != value or any(character in value for character in ("\x00", "\n", "\r")):
         message = f"{label} must be safe non-empty text."
         raise GenerationConfigError(message)
@@ -1251,12 +981,8 @@ def _validate_profile_config(
     value: Any,
     *,
     profile: profiles.SimulationProfile,
-    require_executable: bool,
 ) -> tuple[dict[str, Any], templates.ResolvedTemplateIdentity]:
     """Validate configured template identity and explicit export mappings."""
-    if not isinstance(require_executable, bool):
-        message = "require_executable must be boolean."
-        raise TypeError(message)
     config = _mapping(value, label="generation profile configuration")
     expected = {"schema_kind", "simulation_profile", "template", "exports"}
     _exact_keys(
@@ -1280,95 +1006,36 @@ def _validate_profile_config(
     if tuple(raw.get("role") if isinstance(raw, Mapping) else None for raw in exports) != expected_roles:
         message = f"Profile {profile.id!r} must declare export roles exactly {list(expected_roles)} in order."
         raise GenerationConfigError(message)
-    temporal_kinds = {
-        profiles.STEADY_FLOW_EXPORT_ROLE: "stationary",
-        profiles.TRANSIENT_RAW_EXPORT_ROLE: "regular_time_series",
-        profiles.GLOBAL_EXPORT_ROLE: "regular_time_series",
-        profiles.FINAL_STATUS_EXPORT_ROLE: "final_status",
-    }
     validated: list[dict[str, Any]] = []
     for index, raw in enumerate(exports):
         label = f"generation profile exports[{index}]"
         export = _mapping(raw, label=label)
-        _exact_keys(
-            export,
-            required={
-                "role",
-                "temporal_kind",
-                "source",
-                "delimiter",
-                "columns",
-            },
-            optional=set(),
-            label=label,
-        )
+        _exact_keys(export, required={"role", "source", "delimiter", "columns"}, optional=set(), label=label)
         role = str(export["role"])
         role_spec = profile.export_role(role)
-        temporal_kind = export["temporal_kind"]
-        if temporal_kind != temporal_kinds[role]:
-            message = f"{label}.temporal_kind must be {temporal_kinds[role]!r}."
-            raise GenerationConfigError(message)
-        source_pattern = _validate_mapping_value(
-            export["source"],
-            label=f"{label}.source",
-            allow_missing=not require_executable,
-            source_pattern=True,
-        )
         columns = _mapping(export["columns"], label=f"{label}.columns")
         if tuple(columns) != role_spec.logical_fields:
             message = f"{label}.columns must map exact logical fields {list(role_spec.logical_fields)} in order."
             raise GenerationConfigError(message)
         column_mappings = {
-            logical: _validate_mapping_value(
-                mapping,
-                label=f"{label}.columns.{logical}",
-                allow_missing=not require_executable,
-                source_pattern=False,
-            )
+            logical: _validate_mapping_value(mapping, label=f"{label}.columns.{logical}", source_pattern=False)
             for logical, mapping in columns.items()
         }
-        configured_sources = [mapping for mapping in column_mappings.values() if mapping is not None]
-        if len(configured_sources) != len(set(configured_sources)):
+        if len(column_mappings) != len(set(column_mappings.values())):
             message = f"{label}.columns must map known fields to distinct source headers."
             raise GenerationConfigError(message)
-        normalized: dict[str, Any] = {
-            "role": role,
-            "temporal_kind": temporal_kind,
-            "delimiter": _delimiter(
-                export["delimiter"],
-                label=f"{label}.delimiter",
-            ),
-            "columns": {logical: mapping for logical, mapping in column_mappings.items() if mapping is not None},
-            "required": role_spec.required,
-            "allow_multiple": role_spec.allow_multiple,
-            "units": dict(
-                zip(
-                    role_spec.logical_fields,
-                    role_spec.units,
-                    strict=True,
-                )
-            ),
-        }
-        if source_pattern is not None:
-            normalized["pattern"] = source_pattern
-        validated.append(normalized)
-    if require_executable:
-        unresolved = []
-        for export in validated:
-            if not export["required"]:
-                continue
-            missing_columns = [logical for logical in profile.export_role(str(export["role"])).logical_fields if logical not in export["columns"]]
-            if "pattern" not in export or missing_columns:
-                unresolved.append(
-                    {
-                        "role": export["role"],
-                        "source_missing": "pattern" not in export,
-                        "missing_source_headers": missing_columns,
-                    }
-                )
-        if unresolved:
-            message = f"Executable generation profile has incomplete required export declarations: {unresolved}."
-            raise GenerationConfigError(message)
+        validated.append(
+            {
+                "role": role,
+                "temporal_kind": _EXPORT_TEMPORAL_KINDS[role],
+                "pattern": _validate_mapping_value(export["source"], label=f"{label}.source", source_pattern=True),
+                "delimiter": _delimiter(export["delimiter"], label=f"{label}.delimiter"),
+                "columns": column_mappings,
+                "required": role_spec.required,
+                "allow_multiple": role_spec.allow_multiple,
+                "units": dict(zip(role_spec.logical_fields, role_spec.units, strict=True)),
+            }
+        )
     config["exports"] = validated
     return config, template
 
@@ -1376,15 +1043,14 @@ def _validate_profile_config(
 def _validate_operations(
     value: Any,
     *,
-    sources: Mapping[str, Mapping[str, Any]],
     definitions: Mapping[str, Mapping[str, Any]],
     time_contract: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """
-    Validate the operating and inlet-schedule distributions and add the fixed operation identity and rules.
+    Validate the weather and heater distributions and add the fixed operation identity and rules.
 
-    ``time_contract`` is the knot clock of a transient campaign; a steady campaign passes ``None`` and skips the checks
-    of the ramp and the temporal supports against it.
+    ``time_contract`` is the knot clock of a transient campaign; a steady campaign passes ``None`` and skips the check
+    of the ramp against it.
     """
     operations = _mapping(value, label="generation operations configuration")
     _exact_keys(
@@ -1415,13 +1081,10 @@ def _validate_operations(
     )
     _exact_keys(
         startup_ramp,
-        required={"enabled", "duration_minutes"},
+        required={"duration_minutes"},
         optional=set(),
         label="operations.boundary_schedule.startup_ramp",
     )
-    if not isinstance(startup_ramp["enabled"], bool):
-        message = "operations.boundary_schedule.startup_ramp.enabled must be boolean."
-        raise GenerationConfigError(message)
     # Authored in exact minutes and converted once here; the resolved policy and every consumer use hours.
     duration_h = _finite(startup_ramp["duration_minutes"], label="operations.boundary_schedule.startup_ramp.duration_minutes") / 60.0
     if duration_h <= 0.0 or (time_contract is not None and not bool(schedule_service.is_later(time_contract["regular_times"][-1], duration_h))):
@@ -1430,19 +1093,11 @@ def _validate_operations(
             "knot (common.schedule_time, or common.time without it)."
         )
         raise GenerationConfigError(message)
-    boundary_schedule["startup_ramp"] = {"enabled": startup_ramp["enabled"], "duration_h": duration_h}
-    operations["boundary_schedule"] = boundary_schedule
+    operations["boundary_schedule"] = {"startup_ramp": {"duration_h": duration_h}}
 
-    parameter_values = _validate_parameter_owner(
-        operations["parameter_values"], definitions=definitions, operation_block=True, sources=sources, label="operations.parameter_values"
+    operations["parameter_values"] = _validate_parameter_owner(
+        operations["parameter_values"], definitions=definitions, operation_block=True, label="operations.parameter_values"
     )
-    try:
-        if time_contract is not None:
-            schedule_service.validate_temporal_support_resolution(parameter_values, time_contract)
-    except ValueError as error:
-        message = f"Temporal schedule support is incompatible with common.time: {error}"
-        raise GenerationConfigError(message) from error
-    operations["parameter_values"] = parameter_values
     return operations
 
 
@@ -1453,13 +1108,10 @@ def _validate_hard_ood_limits(registry: Mapping[str, Mapping[str, Any]], fixed_v
             if not tail["hard_boundary"]:
                 continue
             edge = "upper" if tail["lower"] > entry["upper"] else "lower"
-            fixed_name, natural_name = _HARD_OOD_LIMITS.get((name, edge), ("", None))
+            fixed_name = _HARD_OOD_LIMITS.get((name, edge), "")
             limit = float(fixed_values[fixed_name]) if fixed_name else math.nan
-            if natural_name is not None:
-                # A registry without the base coordinate has no limit for this edge, so the tail is refused below.
-                limit = limit - float(registry[natural_name]["lower"]) if natural_name in registry else math.nan
             if not math.isclose(float(tail[edge]), limit, rel_tol=_HARD_LIMIT_RELATIVE_TOLERANCE, abs_tol=0.0):
-                limit_text = f"{fixed_name}{f' - {natural_name}.lower' if natural_name else ''} = {limit!r}" if fixed_name else "none for this edge"
+                limit_text = f"{fixed_name} = {limit!r}" if fixed_name else "none for this edge"
                 label = f"parameter_registry.{name}.ood[{index}]"
                 message = f"{label}.hard_boundary requires the {edge} edge {tail[edge]!r} to equal its hard limit ({limit_text})."
                 raise GenerationConfigError(message)
@@ -1470,10 +1122,9 @@ def _validate_parameter_owner(
     *,
     definitions: Mapping[str, Mapping[str, Any]],
     operation_block: bool,
-    sources: Mapping[str, Mapping[str, Any]],
     label: str,
 ) -> dict[str, Any]:
-    """Validate the exact operator-owned registry coordinates inside or outside the operation block, with their provenance."""
+    """Require the exact operator-owned registry coordinates inside or outside the operation block; each material resolves their records."""
     parameter_values = _mapping(value, label=label)
     expected = {
         name
@@ -1487,15 +1138,12 @@ def _validate_parameter_owner(
         unknown = sorted(set(parameter_values).difference(expected))
         message = f"{label} ownership mismatch: missing={missing}, unknown={unknown}."
         raise GenerationConfigError(message)
-    for name, record in parameter_values.items():
-        materials.resolve_value_record(record, sources=sources, label=f"{label}.{name}")
     return parameter_values
 
 
 def _validate_bed_fields(
     value: Any,
     *,
-    sources: Mapping[str, Mapping[str, Any]],
     definitions: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Validate the bed, permeability, porosity, inlet-pressure and initial-moisture field statistics."""
@@ -1506,7 +1154,7 @@ def _validate_bed_fields(
         message = "Unsupported generation bed-field schema."
         raise GenerationConfigError(message)
     return _validate_parameter_owner(
-        bed_fields["parameter_values"], definitions=definitions, operation_block=False, sources=sources, label="bed_fields.parameter_values"
+        bed_fields["parameter_values"], definitions=definitions, operation_block=False, label="bed_fields.parameter_values"
     )
 
 
@@ -1611,14 +1259,13 @@ def _campaign_name(
     designs: Mapping[str, Mapping[str, int]],
     point_list: Mapping[str, Any] | None,
     *,
-    ood_units: Sequence[str],
     root_seed: int,
     horizon_hours: float | None,
 ) -> str:
-    """Return the canonical name of a Sobol design (with a short digest of its OOD units) or of an authored point list (with its digest)."""
+    """Return the canonical name of a Sobol design or of an authored point list (with its digest)."""
     try:
         if point_list is None:
-            return campaign_identity.canonical_campaign_name(designs, ood_units=ood_units, root_seed=root_seed, horizon_hours=horizon_hours)
+            return campaign_identity.canonical_campaign_name(designs, root_seed=root_seed, horizon_hours=horizon_hours)
         return campaign_identity.point_list_campaign_name(
             designs, root_seed=root_seed, point_list_sha256=str(point_list["sha256"]), horizon_hours=horizon_hours
         )
@@ -1632,29 +1279,21 @@ def _resolved_sampling(
     resolved_materials: Mapping[str, Mapping[str, Any]],
     sampling_block_contract: Mapping[str, tuple[str, ...]],
     profile_id: str,
-) -> tuple[int, dict[str, Any] | None, dict[str, dict[str, int]], tuple[str, ...] | None]:
-    """Return the campaign seed, the point list, the design sizes and the named OOD units of ``campaign.sampling``.
+) -> tuple[int, dict[str, Any] | None, dict[str, dict[str, int]]]:
+    """Return the campaign seed, the point list and the design sizes of ``campaign.sampling``.
 
-    Without ``kind`` the sampling is the Sobol shape (``seed_base`` plus ``designs``, and ``parameter_ood_units`` exactly
-    when a material has a ``parameter_ood`` design), and the point list is ``None``; ``kind: point_list`` takes
-    ``seed_base`` and a non-empty ordered ``points`` list, whose points name their units themselves, so the unit names are
-    ``None``; every other kind is refused.
+    Without ``kind`` the sampling is the Sobol shape (``seed_base`` plus ``designs``) and the point list is ``None``;
+    ``kind: point_list`` takes ``seed_base`` and a non-empty ordered ``points`` list; every other kind is refused.
     """
     sampling = _mapping(campaign["sampling"], label="campaign.sampling")
     if "kind" in sampling and sampling["kind"] != _POINT_LIST_KIND:
         message = f"campaign.sampling.kind must be absent (the Sobol shape) or {_POINT_LIST_KIND!r}, got {sampling['kind']!r}."
         raise GenerationConfigError(message)
     required = {"kind", "seed_base", "points"} if "kind" in sampling else {"seed_base", "designs"}
-    _exact_keys(sampling, required=required, optional=set() if "kind" in sampling else {"parameter_ood_units"}, label="campaign.sampling")
+    _exact_keys(sampling, required=required, optional=set(), label="campaign.sampling")
     campaign_seed = _uint32(sampling["seed_base"], label="campaign.sampling.seed_base")
     if "kind" not in sampling:
-        designs = _validate_designs(sampling["designs"], materials_in_order=campaign["materials"])
-        label = "campaign.sampling.parameter_ood_units"
-        named = "parameter_ood_units" in sampling
-        if any("parameter_ood" in kinds for kinds in designs.values()) != named:
-            message = f"{label} must name the OOD units exactly when a material has a parameter_ood design."
-            raise GenerationConfigError(message)
-        return campaign_seed, None, designs, _name_list(sampling["parameter_ood_units"], label=label) if named else ()
+        return campaign_seed, None, _validate_designs(sampling["designs"], materials_in_order=campaign["materials"])
     point_list, designs = _point_list_designs(
         sampling["points"],
         materials_in_order=campaign["materials"],
@@ -1662,7 +1301,7 @@ def _resolved_sampling(
         sampling_block_contract=sampling_block_contract,
         profile_id=profile_id,
     )
-    return campaign_seed, point_list, designs, None
+    return campaign_seed, point_list, designs
 
 
 def _point_list_designs(
@@ -1705,116 +1344,10 @@ def _support_batch_points(point_list: Mapping[str, Any] | None, material_family:
     return {"points": points, "point_list_sha256": point_list["sha256"]}
 
 
-def _point_list_support_batches(point_list: Mapping[str, Any], *, materials_in_order: Sequence[str], root_seed: int) -> list[dict[str, Any]]:
-    """Return the support batches of a canonical point list in the loader's batch order, as the frozen reader expects them.
-
-    Regimes follow ``DESIGN_KINDS`` and materials the campaign order, as ``load_campaign_config`` builds batches; each
-    batch holds its points (with list positions) in authored order, continues its material's one-based case indices and
-    takes the recipe-scoped seed of its material and regime.
-    """
-    batches: list[dict[str, Any]] = []
-    offsets = dict.fromkeys(materials_in_order, 0)
-    for regime in DESIGN_KINDS:
-        for material in materials_in_order:
-            points = _support_batch_points(point_list, material, regime)["points"]
-            if points:
-                batches.append(
-                    {
-                        "material_family": material,
-                        "sampling_regime": regime,
-                        "seed_base": seeding.design_seed(root_seed, material, regime, recipe=sampling_service.POINT_LIST_DESIGN_RECIPE),
-                        "case_indices": list(range(offsets[material] + 1, offsets[material] + 1 + len(points))),
-                        "points": points,
-                    }
-                )
-                offsets[material] += len(points)
-    return batches
-
-
-def require_frozen_point_list(
-    point_list: Mapping[str, Any],
-    batches: Sequence[Mapping[str, Any]],
-    *,
-    materials_in_order: Sequence[str],
-    designs: Mapping[str, Any],
-    root_seed: int,
-    profile_id: str,
-) -> None:
-    """
-    Refuse a frozen point list whose plan differs from what the loader derives from its canonical list in authored order.
-
-    Every authored point must resolve again, on the frozen contract of the batch that samples it, to its canonical point;
-    the design sizes, the support batches (order, points, one-based case indices and recipe-scoped seeds from the root
-    seed, material and regime), every case assignment and the point assignment must equal their derivation.
-
-    Parameters
-    ----------
-    point_list : Mapping[str, Any]
-        Frozen ``authored``, ``canonical``, ``sha256`` and ``assignment``; the caller has checked the digest.
-    batches : Sequence[Mapping[str, Any]]
-        Frozen plan batches in plan order.
-    materials_in_order, designs, root_seed, profile_id
-        Frozen campaign materials, design sizes, root seed and task.
-
-    Raises
-    ------
-    ValueError
-        Naming the part of the frozen plan that differs.
-
-    """
-    frozen = {(str(batch["material_family"]), str(batch["sampling_regime"])): batch["scientific_values"] for batch in batches}
-    resolved: list[dict[str, Any]] = []
-    try:
-        for position, point in enumerate(_authored_points(point_list["authored"], materials_in_order=tuple(materials_in_order))):
-            values = frozen.get((point["material"], "parameter_ood" if "ood" in point else "test"))
-            if values is None:
-                message = f"Frozen plan has no support batch for authored point {position}."
-                raise ValueError(message)
-            blocks = {block: tuple(plan["parameters"]) for block, plan in values["sampling"]["blocks"].items()}
-            resolved.append(_canonical_point(position, point, family_contract=values["material"], block_parameters=blocks, profile_id=profile_id))
-    except GenerationConfigError as error:
-        message = f"Frozen authored point list does not resolve: {error}"
-        raise ValueError(message) from error
-    canonical = point_list["canonical"]
-    if resolved != canonical or dict(designs) != _point_list_design_sizes(canonical, materials_in_order):
-        message = "Frozen authored point list does not resolve to its canonical list and design sizes."
-        raise ValueError(message)
-    expected = _point_list_support_batches(point_list, materials_in_order=materials_in_order, root_seed=root_seed)
-    frozen_order = [(batch["material_family"], batch["sampling_regime"]) for batch in batches]
-    if frozen_order != [(support["material_family"], support["sampling_regime"]) for support in expected]:
-        message = "Frozen batches disagree with the support batches of the point list."
-        raise ValueError(message)
-    for batch, support in zip(batches, expected, strict=True):
-        material, sampling = batch["scientific_values"]["material"], batch["scientific_values"]["sampling"]
-        groups = materials.active_ood_groups(material["parameter_registry"], profile_id)
-        eligible = sampling_service.eligible_ood_units(material, groups=groups) if support["sampling_regime"] == "parameter_ood" else ()
-        # Every batch of a Source campaign takes the material role ``source``, as the loader builds it.
-        assignments = _batch_assignments(
-            support["material_family"],
-            support["sampling_regime"],
-            material_role="source",
-            case_start=support["case_indices"][0],
-            case_count=len(support["points"]),
-            eligible_units=eligible,
-            points=support["points"],
-        )
-        if (
-            sampling["points"] != support["points"]
-            or sampling["point_list_sha256"] != point_list["sha256"]
-            or sampling["design_seed"] != support["seed_base"]
-            or batch["seed_base"] != support["seed_base"]
-            or list(batch["case_indices"]) != support["case_indices"]
-            or batch["assignments"] != {str(case): assignment for case, assignment in assignments.items()}
-        ):
-            message = f"Frozen batch {batch['batch_name']!r} disagrees with the support batch of the point list."
-            raise ValueError(message)
-    if point_list["assignment"] != point_list_assignment(batches):
-        message = "Frozen point assignment disagrees with its support batches."
-        raise ValueError(message)
-
-
 def _admit_point_list(batches: Iterable[GenerationConfig]) -> list[dict[str, Any]]:
-    """Sample every point once with its value-level checks, as an intervention is admitted, and return the list's assignment.
+    """Sample every point once with its value-level checks, as an intervention is admitted, and return the assignment in list order.
+
+    The i-th point of a support batch is its design index i and its i-th case.
 
     Raises
     ------
@@ -1822,42 +1355,23 @@ def _admit_point_list(batches: Iterable[GenerationConfig]) -> list[dict[str, Any
         If a point fails its support, named selection, conditional support or generator value-level checks.
 
     """
-    batches = tuple(batches)
+    rows: list[dict[str, Any]] = []
     for batch in batches:
-        for case_index, point in zip(batch.case_indices, batch.scientific_values["sampling"]["points"], strict=True):
+        for design_index, (case_index, point) in enumerate(zip(batch.case_indices, batch.scientific_values["sampling"]["points"], strict=True)):
             try:
                 sampling_service.sample_case(batch, case_index)
             except ValueError as error:
                 message = f"campaign.sampling.points[{point['list_position']}] ({batch.material_family}): {error}"
                 raise GenerationConfigError(message) from error
-    return point_list_assignment(
-        {
-            "material_family": batch.material_family,
-            "sampling_regime": batch.sampling_regime,
-            "case_indices": batch.case_indices,
-            "scientific_values": batch.scientific_values,
-        }
-        for batch in batches
-    )
-
-
-def point_list_assignment(batches: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Return the support-batch assignment of every authored point in list order, from each batch's frozen canonical points.
-
-    Each batch is a mapping with ``material_family``, ``sampling_regime``, ``case_indices`` and ``scientific_values``, as a
-    frozen plan records it; its i-th point is design index i and its i-th case.
-    """
-    rows = [
-        {
-            "list_position": int(point["list_position"]),
-            "material_family": str(batch["material_family"]),
-            "sampling_regime": str(batch["sampling_regime"]),
-            "design_index": design_index,
-            "case_index": int(case_index),
-        }
-        for batch in batches
-        for design_index, (case_index, point) in enumerate(zip(batch["case_indices"], batch["scientific_values"]["sampling"]["points"], strict=True))
-    ]
+            rows.append(
+                {
+                    "list_position": point["list_position"],
+                    "material_family": batch.material_family,
+                    "sampling_regime": batch.sampling_regime,
+                    "design_index": design_index,
+                    "case_index": case_index,
+                }
+            )
     return sorted(rows, key=lambda row: row["list_position"])
 
 
@@ -1867,64 +1381,36 @@ def _active_block_parameters(material: Mapping[str, Any], sampling_block_contrac
     return {block: tuple(name for name in sampling_block_contract[block] if name in registry) for block in material["active_sampling_blocks"]}
 
 
-def _validate_parameter_ood_policy(
-    value: Any,
-    *,
-    groups: tuple[str, ...],
-) -> dict[str, Any]:
-    """Validate generic eligible-unit allocation over profile-active OOD units."""
-    policy = _mapping(value, label="campaign.sampling.parameter_ood")
-    expected = {"groups", "units_per_case", "allocation_strategy", "eligibility_source"}
-    _exact_keys(policy, required=expected, optional=set(), label="campaign.sampling.parameter_ood")
-    if policy["groups"] != list(groups):
-        message = f"Parameter-OOD groups for this profile must be exactly {list(groups)}."
-        raise GenerationConfigError(message)
-    policy["units_per_case"] = _integer(
-        policy["units_per_case"],
-        label="campaign.sampling.parameter_ood.units_per_case",
-        minimum=1,
-    )
-    if policy["units_per_case"] != 1:
-        message = "Exactly one parameter-OOD scalar unit or complete atomic record must be active per case."
-        raise GenerationConfigError(message)
-    if policy["allocation_strategy"] != "named_unit_round_robin":
-        message = "Parameter OOD must deal its cases in turn over the named units."
-        raise GenerationConfigError(message)
-    if policy["eligibility_source"] != "resolved_profile_projected_registry":
-        message = "Parameter-OOD eligibility must come from the resolved profile-projected registry."
-        raise GenerationConfigError(message)
-    return policy
-
-
 def design_point_assignment(
     material_family: str,
     sampling_regime: str,
     *,
-    material_role: str,
     case_index: int,
-    design_index: int,
+    slot: int,
     eligible_units: tuple[Mapping[str, str], ...],
+    base_count: int | None,
     ood_unit: str | None = None,
 ) -> dict[str, Any]:
-    """Return the assignment of design point ``design_index`` executed as material-local case ``case_index``.
+    """Return the assignment of the ``slot``-th case of one batch, executed as material-local case ``case_index``.
 
-    A parameter-OOD point takes unit ``design_index mod n`` of the ``n`` named units and is case ``design_index // n`` of that
-    unit (``ood_unit_case_index``, which selects its tail or record), so it carries both in every plan with the same list; an
-    authored point takes the eligible unit ``ood_unit`` it names, and names its tail or record too.
+    A natural case and an authored point take design point ``slot``. A parameter-OOD case is the twin of point ``slot mod
+    base_count`` of its material's test design; it takes unit ``slot mod n`` of the ``n`` eligible units and is case ``slot //
+    n`` of that unit (``ood_unit_case_index``, which selects its tail or record). An authored point takes the eligible unit
+    ``ood_unit`` it names, and names its tail or record too.
     """
     allocated: Mapping[str, str] | None = None
     dealt: dict[str, int] = {}
     if sampling_regime == "parameter_ood" and ood_unit is None:
-        allocated = sampling_service.allocate_ood_units(eligible_units, case_count=1, first_point=design_index)[0]
-        dealt = {"ood_unit_case_index": design_index // len(eligible_units)}
+        allocated = sampling_service.allocate_ood_units(eligible_units, case_count=1, first_point=slot)[0]
+        dealt = {"ood_unit_case_index": slot // len(eligible_units)}
     elif sampling_regime == "parameter_ood":
         allocated = next(unit for unit in eligible_units if unit["unit_id"] == ood_unit)
     return {
         "case_index": case_index,
-        "design_index": design_index,
+        "design_index": slot if base_count is None else slot % base_count,
         "material_family": material_family,
         "sampling_regime": sampling_regime,
-        "assignment_role": material_role if allocated is None else str(allocated["unit_id"]),
+        "assignment_role": "source" if allocated is None else str(allocated["unit_id"]),
         "ood_group": None if allocated is None else allocated["ood_group"],
         "ood_unit_id": None if allocated is None else allocated["unit_id"],
         "ood_units_per_case": 0 if allocated is None else 1,
@@ -1936,21 +1422,21 @@ def _batch_assignments(
     material_family: str,
     sampling_regime: str,
     *,
-    material_role: str,
     case_start: int,
     case_count: int,
     eligible_units: tuple[Mapping[str, str], ...],
+    base_count: int | None,
     points: Sequence[Mapping[str, Any]] | None,
 ) -> dict[int, dict[str, Any]]:
-    """Return the assignment of every case of one batch: design point i runs as case ``case_start + i``, an authored point with its named unit."""
+    """Return the assignment of every case of one batch: slot i runs as case ``case_start + i``, an authored point with its named unit."""
     return {
         case_start + index: design_point_assignment(
             material_family,
             sampling_regime,
-            material_role=material_role,
             case_index=case_start + index,
-            design_index=index,
+            slot=index,
             eligible_units=eligible_units,
+            base_count=base_count,
             ood_unit=None if points is None else (points[index]["ood"] or {}).get("unit"),
         )
         for index in range(case_count)
@@ -1991,8 +1477,18 @@ def parse_wall_time_seconds(value: Any, *, label: str) -> int:
     return hours * 3_600 + minutes * 60 + seconds
 
 
+def license_wait_seconds(runtime: Mapping[str, Any]) -> float:
+    """Return how long one case may wait for a licence seat; 0 when the wait is off."""
+    wait = runtime["license_wait"]
+    return float(wait["maximum_wait_seconds"]) if wait["enabled"] else 0.0
+
+
 def case_start_node_seconds(timeout_seconds: float) -> int:
-    """Return the remaining node-job seconds the node worker needs to start one case step (ceil timeout + margin + start wait)."""
+    """
+    Return the remaining node-job seconds the node worker needs to start one case step (ceil timeout + margin + start wait).
+
+    ``timeout_seconds`` is the solver timeout plus the licence wait of the case.
+    """
     return math.ceil(timeout_seconds) + CASE_PUBLICATION_MARGIN_SECONDS + node_service.STEP_START_WAIT_SECONDS
 
 
@@ -2010,9 +1506,9 @@ def _validated_node_job_wall_time(value: Any, *, timeout_seconds: float) -> str:
     required_seconds = case_start_node_seconds(timeout_seconds)
     if wall_seconds <= required_seconds:
         message = (
-            f"{label} ({text}) must exceed execution.run.timeout_seconds rounded up plus the {CASE_PUBLICATION_MARGIN_SECONDS} s "
-            f"publication margin and the {node_service.STEP_START_WAIT_SECONDS} s step start wait ({required_seconds} s), "
-            "so that the node worker can start one case in a fresh node job."
+            f"{label} ({text}) must exceed execution.run.timeout_seconds with an enabled licence wait, rounded up, plus the "
+            f"{CASE_PUBLICATION_MARGIN_SECONDS} s publication margin and the {node_service.STEP_START_WAIT_SECONDS} s step start wait "
+            f"({required_seconds} s), so that the node worker can start one case in a fresh node job."
         )
         raise GenerationConfigError(message)
     return text
@@ -2062,11 +1558,8 @@ def _derive_node_job_resources(cluster: dict[str, Any], *, cores_per_node: int) 
 
 _EXECUTION_GROUPS: Final = {
     "run": ({"node_jobs", "cores_per_case", "timeout_seconds", "retention", "max_admission_cases"}, set()),
-    "rules": ({"license_wait", "extra_arguments"}, {"stall_stop"}),
-    "node_job": (
-        {"node_job_wall_time", "memory_per_case", "node_memory_overhead", "node_memory_limit", "scheduler_options"},
-        set(),
-    ),
+    "rules": ({"license_wait"}, {"stall_stop"}),
+    "node_job": ({"node_job_wall_time", "memory_per_case", "node_memory_overhead", "node_memory_limit"}, set()),
     "site": ({"partition", "cores_per_node", "comsol_module", "comsol_executable", "python_executable"}, set()),
     "internals": ({"poll_interval_seconds", "graceful_stop_reserve_seconds"}, set()),
 }
@@ -2119,13 +1612,8 @@ def _apply_execution_overrides(value: Any, requested: Mapping[str, Any] | None) 
     return execution
 
 
-def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
+def _validate_execution(authored: dict[str, Any]) -> dict[str, Any]:
     """Validate the authored execution groups and resolve them into the runtime, submission, cluster and site values consumers read."""
-    authored = _mapping(value, label="generation execution configuration")
-    _require_execution_schema(authored)
-    if campaign_purpose not in CAMPAIGN_PURPOSES:
-        message = f"execution retention has no supported campaign purpose {campaign_purpose!r}."
-        raise GenerationConfigError(message)
     run, rules, node_job = authored["run"], authored["rules"], authored["node_job"]
     site, internals = authored["site"], authored["internals"]
 
@@ -2142,7 +1630,6 @@ def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
             internals["graceful_stop_reserve_seconds"],
             label="execution.internals.graceful_stop_reserve_seconds",
         ),
-        "extra_arguments": rules["extra_arguments"],
         "license_wait": validated_license_wait(rules["license_wait"], label="execution.rules.license_wait"),
     }
     if not 0.0 < runtime["graceful_stop_reserve_seconds"] < runtime["timeout_seconds"]:
@@ -2150,16 +1637,6 @@ def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
         raise GenerationConfigError(message)
     if "stall_stop" in rules:
         runtime["stall_stop"] = _validated_stall_stop(rules["stall_stop"])
-
-    arguments = runtime["extra_arguments"]
-    if not isinstance(arguments, list) or not all(
-        isinstance(item, str) and item and not any(char in item for char in ("\x00", "\n", "\r")) for item in arguments
-    ):
-        msg = "execution.rules.extra_arguments must be an ordered list of safe arguments."
-        raise GenerationConfigError(msg)
-    if any(item.casefold() == owned or item.casefold().startswith(f"{owned}=") for item in arguments for owned in _COMSOL_OWNED_ARGUMENTS):
-        msg = "execution.rules.extra_arguments cannot override runtime-owned COMSOL arguments."
-        raise GenerationConfigError(msg)
     runtime["executable"] = site["comsol_executable"]
     runtime["module_initialization"] = [f"module load {site['comsol_module']}"]
 
@@ -2188,17 +1665,8 @@ def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
         parse_slurm_memory_mib(cluster[key], label=f"execution.node_job.{key}")
     cluster["node_job_wall_time"] = _validated_node_job_wall_time(
         node_job["node_job_wall_time"],
-        timeout_seconds=float(runtime["timeout_seconds"]),
+        timeout_seconds=float(runtime["timeout_seconds"]) + license_wait_seconds(runtime),
     )
-    options = node_job["scheduler_options"]
-    if not isinstance(options, list) or not all(isinstance(item, str) and item.startswith("--") for item in options):
-        msg = "execution.node_job.scheduler_options must be long scheduler arguments."
-        raise GenerationConfigError(msg)
-    option_names = [re.split(r"[=\s]", option, maxsplit=1)[0] for option in options]
-    if any(is_owned_scheduler_option(name, _SCHEDULER_OWNED_OPTIONS, _SCHEDULER_OWNED_OPTION_PREFIXES) for name in option_names):
-        msg = "execution.node_job.scheduler_options cannot override pipeline-owned allocation directives."
-        raise GenerationConfigError(msg)
-    cluster["scheduler_options"] = options
     cluster["cores_per_node"] = site["cores_per_node"]
     cluster["partition"] = site["partition"]
     _derive_node_job_resources(cluster, cores_per_node=site["cores_per_node"])
@@ -2216,7 +1684,6 @@ def _validate_execution(value: Any, *, campaign_purpose: str) -> dict[str, Any]:
 def resolve_execution_values(
     path: Path | str,
     *,
-    campaign_purpose: str = "source_generation",
     execution_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -2226,338 +1693,7 @@ def resolve_execution_values(
     previews of the scheduler footprint use it, so both see the same derived node-job values.
     """
     raw = _load_yaml(Path(path).expanduser().resolve(), label="generation execution configuration")
-    return _validate_execution(_apply_execution_overrides(raw, execution_overrides), campaign_purpose=campaign_purpose)
-
-
-_MATERIAL_PARAMETER_SEMANTIC_KEYS: Final = frozenset(
-    {
-        "alpha",
-        "atomic_record",
-        "block",
-        "choices",
-        "classification",
-        "components",
-        "derivation",
-        "distribution",
-        "factors",
-        "kind",
-        "lower",
-        "maximum_each",
-        "minimum_each",
-        "nominal",
-        "ood",
-        "ood_choices",
-        "ood_group",
-        "profile_applicability",
-        "selection",
-        "sets",
-        "sources",
-        "transform",
-        "unit",
-        "units",
-        "upper",
-        "value",
-    }
-)
-_MATERIAL_PARAMETER_PROVENANCE_KEYS: Final = frozenset({"provenance", "ood_provenance"})
-_OPERATION_PARAMETER_SEMANTIC_KEYS: Final = _MATERIAL_PARAMETER_SEMANTIC_KEYS | {"record_id"}
-_ATOMIC_RECORD_SEMANTIC_KEYS: Final = frozenset(
-    {
-        "components",
-        "equation",
-        "ood_records",
-        "record_id",
-        "reference",
-        "rho_bu_dry_ref_support",
-        "selection_rule",
-        "temperature_variable",
-        "units",
-    }
-)
-_COUPLED_RECORD_SEMANTIC_KEYS: Final = frozenset(
-    {
-        "block",
-        "components",
-        "natural_packing_support",
-        "ood_group",
-        "records",
-        "selection_rule",
-        "units",
-    }
-)
-_MATERIAL_PROVENANCE_KEYS: Final = frozenset({"effective_parameter_provenance", "material_scope"})
-_SCIENTIFIC_IDENTITY_KEYS: Final = (
-    "schema_kind",
-    "simulation_profile",
-    "reference_template",
-    "campaign_seed",
-    "domain_profile",
-    "material",
-    "operation_config_digest",
-    "sampling_regime",
-    "case_count",
-    "case_index_start",
-    "sampling",
-    "composition_sources",
-    "parameter_ood",
-    "assignments",
-    "scientific_fixed_values",
-    "stationary_fixed_ownership",
-    "grid",
-    "input_contract",
-    "output_contract",
-    "storage",
-    "available_learning_views",
-    "airflow_source",
-    "replacement_design",
-    "boundary_schedule",
-    "physical_formulas",
-    "validation",
-    "time",
-    "schedule_time",
-    "operation_constraints",
-    "steady_flow_conditioning",
-)
-_SCIENTIFIC_PROVENANCE_KEYS: Final = frozenset(
-    {
-        "campaign_id",
-        "campaign_purpose",
-        "natural_support_state",
-        "material_config_digest",
-        "registry_metadata",
-        "scientific_fixed_records",
-        "grid_provenance",
-        "physical_formulas_provenance",
-        "time_provenance",
-        "schedule_time_provenance",
-    }
-)
-_CASE_INPUT_IDENTITY_KEYS: Final = (
-    "campaign_seed",
-    "material",
-    "operation_config_digest",
-    "sampling_regime",
-    "case_count",
-    "sampling",
-    "composition_sources",
-    "parameter_ood",
-    "assignments",
-    "scientific_fixed_values",
-    "stationary_fixed_ownership",
-    "grid",
-    "input_contract",
-    "replacement_design",
-    "boundary_schedule",
-    "physical_formulas",
-    "time",
-    "schedule_time",
-    "operation_constraints",
-)
-
-
-def _selected_mapping(
-    value: Mapping[str, Any],
-    *,
-    allowed: frozenset[str],
-    ignored: frozenset[str],
-    label: str,
-) -> dict[str, Any]:
-    """Select declared semantic fields and reject unclassified dependencies."""
-    unknown = sorted(set(value).difference(allowed | ignored))
-    if unknown:
-        message = f"{label} contains unclassified identity fields: {unknown}."
-        raise GenerationConfigError(message)
-    return {key: copy.deepcopy(value[key]) for key in value if key in allowed}
-
-
-def _boundary_schedule_identity(value: Any) -> dict[str, Any]:
-    """Return the identity of one resolved boundary schedule: its validated current ramp policy, a disabled ramp as enabled alone."""
-    ramp: Any = _mapping(value, label="resolved boundary schedule identity").get("startup_ramp")
-    try:
-        enabled, _duration_h = schedule_service.validate_startup_ramp_policy(ramp)
-    except ValueError as error:
-        message = f"Resolved startup ramp is not the current policy; regenerate a batch resolved under an earlier startup contract: {error}"
-        raise GenerationConfigError(message) from error
-    return {"startup_ramp": copy.deepcopy(dict(ramp)) if enabled else {"enabled": False}}
-
-
-def _projected_boundary_schedule_identity(value: Any) -> dict[str, Any]:
-    """Re-project one boundary-schedule identity of an identity payload, which records a disabled ramp as enabled alone."""
-    return {"startup_ramp": {"enabled": False}} if value == {"startup_ramp": {"enabled": False}} else _boundary_schedule_identity(value)
-
-
-def _operation_identity_config(value: Any) -> dict[str, Any]:
-    """Return active operation values and rules without evidence provenance."""
-    operation = _mapping(value, label="resolved operation identity")
-    _exact_keys(
-        operation,
-        required={"operation_id", "parameter_values", "constraints"},
-        optional={"boundary_schedule"},
-        label="resolved operation identity",
-    )
-    parameter_values = _mapping(
-        operation["parameter_values"],
-        label="resolved operation parameter values",
-    )
-    result = {
-        "operation_id": copy.deepcopy(operation["operation_id"]),
-        "parameter_values": {
-            name: _selected_mapping(
-                _mapping(record, label=f"resolved operation parameter {name}"),
-                allowed=_OPERATION_PARAMETER_SEMANTIC_KEYS,
-                ignored=_MATERIAL_PARAMETER_PROVENANCE_KEYS,
-                label=f"resolved operation parameter {name}",
-            )
-            for name, record in parameter_values.items()
-        },
-        "constraints": copy.deepcopy(operation["constraints"]),
-    }
-    if "boundary_schedule" in operation:
-        result["boundary_schedule"] = _boundary_schedule_identity(operation["boundary_schedule"])
-    return result
-
-
-def _material_identity_config(value: Any) -> dict[str, Any]:
-    """Return exact material values and rules without source-description provenance."""
-    material = _mapping(value, label="resolved material identity")
-    required = frozenset(
-        {
-            "material_family",
-            "packing_porosity_mean_support",
-            "porosity_coupling",
-            "parameter_registry",
-            "active_sampling_blocks",
-            "active_coordinate_names",
-            "coupled_ood_records",
-            "atomic_records",
-        }
-    )
-    optional = frozenset({"initial_moisture_bounds", "initial_moisture_field_constraint"})
-    unknown = sorted(set(material).difference(required | optional | _MATERIAL_PROVENANCE_KEYS))
-    missing = sorted(required.difference(material))
-    if missing or unknown:
-        message = f"Resolved material identity fields are unclassified: missing={missing}, unknown={unknown}."
-        raise GenerationConfigError(message)
-    registry = _mapping(material["parameter_registry"], label="resolved material parameter registry")
-    material["parameter_registry"] = {
-        name: _selected_mapping(
-            _mapping(spec, label=f"resolved material parameter {name}"),
-            allowed=_MATERIAL_PARAMETER_SEMANTIC_KEYS,
-            ignored=_MATERIAL_PARAMETER_PROVENANCE_KEYS,
-            label=f"resolved material parameter {name}",
-        )
-        for name, spec in registry.items()
-    }
-    atomic = _mapping(material["atomic_records"], label="resolved material atomic records")
-    material["atomic_records"] = {
-        name: _selected_mapping(
-            _mapping(record, label=f"resolved atomic record {name}"),
-            allowed=_ATOMIC_RECORD_SEMANTIC_KEYS,
-            ignored=_MATERIAL_PARAMETER_PROVENANCE_KEYS,
-            label=f"resolved atomic record {name}",
-        )
-        for name, record in atomic.items()
-    }
-    coupled = _mapping(material["coupled_ood_records"], label="resolved material coupled OOD records")
-    material["coupled_ood_records"] = {
-        name: _selected_mapping(
-            _mapping(record, label=f"resolved coupled OOD record {name}"),
-            allowed=_COUPLED_RECORD_SEMANTIC_KEYS,
-            ignored=_MATERIAL_PARAMETER_PROVENANCE_KEYS,
-            label=f"resolved coupled OOD record {name}",
-        )
-        for name, record in coupled.items()
-    }
-    support = _mapping(
-        material["packing_porosity_mean_support"],
-        label="resolved packing porosity support",
-    )
-    material["packing_porosity_mean_support"] = _selected_mapping(
-        support,
-        allowed=frozenset({"lower", "upper", "unit"}),
-        ignored=frozenset({"provenance"}),
-        label="resolved packing porosity support",
-    )
-    return {key: copy.deepcopy(material[key]) for key in (*sorted(required), *sorted(optional)) if key in material}
-
-
-def _assignment_identity(value: Any, *, index: int) -> dict[str, Any]:
-    """Return one case assignment projected to seed and input semantics."""
-    assignment = _mapping(value, label=f"resolved assignment {index}")
-    semantic = frozenset(
-        {
-            "case_index",
-            "design_index",
-            "material_family",
-            "sampling_regime",
-            "assignment_role",
-            "ood_group",
-            "ood_unit_id",
-            "ood_units_per_case",
-            "ood_unit_case_index",
-        }
-    )
-    return _selected_mapping(
-        assignment,
-        allowed=semantic,
-        ignored=frozenset(),
-        label=f"resolved assignment {index}",
-    )
-
-
-def _scientific_identity_config(scientific: Mapping[str, Any]) -> dict[str, Any]:
-    """
-    Return the positive dependency payload for generated scientific content.
-
-    A resolved configuration always carries provenance records (``_SCIENTIFIC_PROVENANCE_KEYS``) that its identity payload
-    drops, so its startup ramp must be a complete resolved policy; a payload without them is an identity payload, such as a
-    case HDF5 persists, whose disabled ramp names only ``enabled`` and re-projects to itself.
-    """
-    value = _mapping(scientific, label="resolved scientific batch")
-    allowed = frozenset(_SCIENTIFIC_IDENTITY_KEYS)
-    unknown = sorted(set(value).difference(allowed | _SCIENTIFIC_PROVENANCE_KEYS))
-    if unknown:
-        message = f"Resolved scientific batch contains unclassified identity fields: {unknown}."
-        raise GenerationConfigError(message)
-    missing = sorted(
-        {
-            "schema_kind",
-            "simulation_profile",
-            "reference_template",
-            "campaign_seed",
-            "material",
-            "sampling_regime",
-            "case_count",
-            "sampling",
-            "assignments",
-            "scientific_fixed_values",
-            "grid",
-            "input_contract",
-            "output_contract",
-            "storage",
-            "operation_constraints",
-        }.difference(value)
-    )
-    if missing:
-        message = f"Resolved scientific batch identity is incomplete: {missing}."
-        raise GenerationConfigError(message)
-    result: dict[str, Any] = {key: copy.deepcopy(value[key]) for key in _SCIENTIFIC_IDENTITY_KEYS if key in value}
-    result["material"] = _material_identity_config(value["material"])
-    if "boundary_schedule" in result:
-        resolved = not _SCIENTIFIC_PROVENANCE_KEYS.isdisjoint(value)
-        result["boundary_schedule"] = (_boundary_schedule_identity if resolved else _projected_boundary_schedule_identity)(value["boundary_schedule"])
-    assignments = value["assignments"]
-    if not isinstance(assignments, list):
-        message = "Resolved scientific batch assignments must be a list."
-        raise TypeError(message)
-    result["assignments"] = [_assignment_identity(assignment, index=index) for index, assignment in enumerate(assignments)]
-    return result
-
-
-def _input_identity_config(scientific: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the positive dependency payload that determines adapter inputs."""
-    semantic = _scientific_identity_config(scientific)
-    return {key: copy.deepcopy(semantic[key]) for key in _CASE_INPUT_IDENTITY_KEYS if key in semantic}
+    return _validate_execution(_apply_execution_overrides(raw, execution_overrides))
 
 
 def _campaign_references(campaign: dict[str, Any], *, source_path: Path) -> None:
@@ -2580,10 +1716,19 @@ def _validate_campaign_header(
         raise GenerationConfigError(message)
     required = {"schema_kind", *_CAMPAIGN_REFERENCES, "materials", "sampling"}
     _exact_keys(campaign, required=required, optional={"revision", "minimum_success_rate"}, label="generation campaign configuration")
-    campaign["campaign_purpose"] = "source_generation"
     _campaign_references(campaign, source_path=source_path)
     campaign["materials"] = _name_list(campaign["materials"], label="campaign.materials", allow_empty=False)
     return campaign
+
+
+def _require_distinct_twins(material: Mapping[str, Any], assignments: Iterable[Mapping[str, Any]]) -> None:
+    """Refuse a parameter-OOD count at which the turns over the test points and over the units meet again, which would repeat a case."""
+    twins = [(item["design_index"], item["ood_unit_id"], sampling_service.ood_tail_index(material, item)) for item in assignments]
+    if len(set(twins)) != len(twins):
+        message = (
+            f"{len(twins)} parameter-OOD cases of {material['material_family']!r} repeat a base point, unit and tail; use fewer or more test points."
+        )
+        raise GenerationConfigError(message)
 
 
 def _build_batch(
@@ -2605,53 +1750,46 @@ def _build_batch(
     execution: Mapping[str, Any],
     campaign_id: str,
     campaign_name: str,
-    campaign_purpose: str,
-    material_role: str,
-    evaluation_regime: str,
-    ood_unit_names: tuple[str, ...] | None,
+    test_count: int | None,
     points: list[dict[str, Any]] | None = None,
     point_list_sha256: str | None = None,
 ) -> GenerationConfig:
     """Build one immutable profile-projected batch: the first ``case_count`` points of one fixed design (its ``sampling_regime`` kind).
 
-    A parameter-OOD design deals its points in turn over ``ood_unit_names``. With ``points`` (and no unit names) the batch
-    is one support batch of an authored point list: point i is its i-th canonical point, which names its own unit.
+    A parameter-OOD batch has no design of its own: its cases are twins of the ``test_count`` points of the material's test
+    design, so it takes that design and its seed. With ``points`` the batch is one support batch of an authored point list:
+    point i is its i-th canonical point, which names its own unit.
     """
     material_family = str(material["material_family"])
+    base_design: dict[str, Any] | None = None
+    if sampling_regime == "parameter_ood" and points is None and test_count is not None:
+        # The campaign name admits parameter OOD only beside a test design (DESIGN_SHAPES), whose cases directly precede it.
+        base_design = {"design_kind": "test", "case_count": test_count, "case_index_start": case_start - test_count}
     batch_name = build_batch_name(profile.id, material_family, sampling_regime)
     batch_seed = seeding.design_seed(
         campaign_seed,
         material_family,
-        sampling_regime,
+        sampling_regime if base_design is None else base_design["design_kind"],
         recipe=sampling_service.DESIGN_RECIPE if points is None else sampling_service.POINT_LIST_DESIGN_RECIPE,
-        ood_units=(ood_unit_names or ()) if sampling_regime == "parameter_ood" else (),
     )
     registry = material["parameter_registry"]
     groups = materials.active_ood_groups(registry, profile.id)
-    eligible_units: tuple[dict[str, str], ...] = ()
-    if sampling_regime == "parameter_ood" and ood_unit_names is None:
-        eligible_units = sampling_service.eligible_ood_units(material, groups=groups)
-    elif sampling_regime == "parameter_ood":
-        try:
-            eligible_units = sampling_service.named_ood_units(material, groups=groups, names=ood_unit_names or ())
-        except ValueError as error:
-            message = f"campaign.sampling.parameter_ood_units ({material_family}): {error}"
-            raise GenerationConfigError(message) from error
+    eligible_units = sampling_service.eligible_ood_units(material, groups=groups) if sampling_regime == "parameter_ood" else ()
     assignments = _batch_assignments(
         material_family,
         sampling_regime,
-        material_role=material_role,
         case_start=case_start,
         case_count=case_count,
         eligible_units=eligible_units,
+        base_count=None if base_design is None else base_design["case_count"],
         points=points,
     )
-    if sampling_regime == "parameter_ood" and points is not None:
-        by_unit = {unit["unit_id"]: unit for unit in eligible_units}
-        ood_allocation = tuple(copy.deepcopy(dict(by_unit[assignment["ood_unit_id"]])) for assignment in assignments.values())
-    else:
-        ood_allocation = sampling_service.allocate_ood_units(eligible_units, case_count=case_count) if sampling_regime == "parameter_ood" else ()
+    by_unit = {unit["unit_id"]: unit for unit in eligible_units}
+    ood_allocation = [dict(by_unit[assignment["ood_unit_id"]]) for assignment in assignments.values() if assignment["ood_unit_id"] is not None]
     resolved_parameter_ood = copy.deepcopy(dict(parameter_ood))
+    if base_design is not None:
+        resolved_parameter_ood["base_design"] = base_design
+        _require_distinct_twins(material, assignments.values())
     resolved_parameter_ood["eligible_units"] = [copy.deepcopy(dict(unit)) for unit in eligible_units]
     resolved_parameter_ood["case_allocation"] = [
         {"case_index": case_start + index, **copy.deepcopy(unit)} for index, unit in enumerate(ood_allocation)
@@ -2666,7 +1804,7 @@ def _build_batch(
     if points is None:
         sampling_plan = sampling_service.build_sampling_plan(
             registry=registry,
-            case_count=case_count,
+            case_count=case_count if base_design is None else base_design["case_count"],
             design_seed=batch_seed,
             blocks=active_blocks,
             block_parameters=active_block_parameters,
@@ -2704,9 +1842,9 @@ def _build_batch(
         "simulation_profile": profile.id,
         "reference_template": {"sha256": template.sha256},
         "campaign_id": campaign_id,
-        "campaign_purpose": campaign_purpose,
+        "campaign_purpose": _CAMPAIGN_PURPOSE,
         "campaign_seed": campaign_seed,
-        "domain_profile": evaluation_regime,
+        "domain_profile": "parameter_extension" if sampling_regime == "parameter_ood" else "reference_range",
         "natural_support_state": ("parameter_ood" if sampling_regime == "parameter_ood" else "natural"),
         "material": copy.deepcopy(dict(material)),
         "material_config_digest": material_digest,
@@ -2772,8 +1910,6 @@ def _build_batch(
         source_path=source_path,
         profile=profile,
         material_family=material_family,
-        material_role=material_role,
-        evaluation_regime=evaluation_regime,
         sampling_regime=sampling_regime,
         batch_name=batch_name,
         scientific_values=scientific,
@@ -2805,8 +1941,6 @@ def _apply_design_overrides(campaign: dict[str, Any], overrides: Mapping[str, An
         campaign["materials"] = tuple(material for material in campaign["materials"] if material in selected)
         designs = _mapping(campaign["sampling"].get("designs"), label="campaign.sampling.designs")
         campaign["sampling"]["designs"] = {material: kinds for material, kinds in designs.items() if material in selected}
-        if not any(isinstance(kinds, dict) and "parameter_ood" in kinds for kinds in campaign["sampling"]["designs"].values()):
-            campaign["sampling"].pop("parameter_ood_units", None)  # the subset has no parameter-OOD design left to deal
 
 
 def validate_minimum_success_rate(value: Any, *, label: str) -> float:
@@ -2894,7 +2028,6 @@ def require_point_list_admission(point_list: Mapping[str, Any] | None, *, plan_r
 def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
     path: Path | str,
     *,
-    require_executable: bool = True,
     authored_value: Mapping[str, Any] | None = None,
     scientific_overrides: Mapping[str, Any] | None = None,
     execution_overrides: Mapping[str, Any] | None = None,
@@ -2958,28 +2091,16 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
             campaign["operations_config"],
             label="generation operations configuration",
         ),
-        sources=sources,
         definitions=definitions,
         time_contract=common_config.get("schedule_time", common_config["time"]) if transient else None,
     )
     bed_fields = _validate_bed_fields(
         _load_yaml(campaign["bed_fields_config"], label="generation bed-field configuration"),
-        sources=sources,
         definitions=definitions,
     )
     operations["parameter_values"] = {**bed_fields, **operations["parameter_values"]}
-    profile_config, template = _validate_profile_config(
-        profile_raw,
-        profile=profile,
-        require_executable=require_executable,
-    )
-    campaign_purpose = str(campaign["campaign_purpose"])
-    execution = resolve_execution_values(
-        campaign["execution_config"],
-        campaign_purpose=campaign_purpose,
-        execution_overrides=execution_overrides,
-    )
-    campaign_name = ""
+    profile_config, template = _validate_profile_config(profile_raw, profile=profile)
+    execution = resolve_execution_values(campaign["execution_config"], execution_overrides=execution_overrides)
 
     resolved_materials: dict[str, dict[str, Any]] = {}
     material_digests: dict[str, str] = {}
@@ -3009,7 +2130,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         resolved_materials[material_family] = projected
         material_digests[material_family] = common.serialization.canonical_json_sha256(projected)
 
-    campaign_seed, point_list, designs, ood_unit_names = _resolved_sampling(
+    campaign_seed, point_list, designs = _resolved_sampling(
         campaign, resolved_materials=resolved_materials, sampling_block_contract=sampling_block_contract, profile_id=profile.id
     )
     explicit_cap = "max_admission_cases" in (execution_overrides or {})
@@ -3023,34 +2144,14 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
     domain_profile = campaign_identity.domain_profile(designs)
     sampling_regimes = tuple(kind for kind in DESIGN_KINDS if any(kind in kinds for kinds in designs.values()))
     selected_targets = {material: sum(kinds.values()) for material, kinds in designs.items()}
-    campaign_name = _campaign_name(designs, point_list, ood_units=ood_unit_names or (), root_seed=campaign_seed, horizon_hours=name_horizon)
-    composition_sources: tuple[dict[str, Any], ...] = ()
+    campaign_name = _campaign_name(designs, point_list, root_seed=campaign_seed, horizon_hours=name_horizon)
     campaign_id = campaign_name
-
-    membership: dict[str, Any] = {}
-    if campaign_purpose == "source_generation":
-        ood_groups = materials.active_ood_groups(definitions, profile.id)
-        parameter_ood = _validate_parameter_ood_policy(
-            {
-                "groups": list(ood_groups),
-                "units_per_case": 1,
-                "allocation_strategy": "named_unit_round_robin",
-                "eligibility_source": "resolved_profile_projected_registry",
-            },
-            groups=ood_groups,
-        )
-        if point_list is not None:
-            parameter_ood["allocation_strategy"] = "authored_named_unit"
-    else:
-        parameter_ood = {
-            "groups": [],
-            "units_per_case": 0,
-            "allocation_strategy": "not_applicable",
-            "eligibility_source": "not_applicable",
-        }
-    dataset_packages: tuple[dict[str, Any], ...] = ()
-    evaluation_regimes: tuple[str, ...] = ()
-    material_memberships: dict[str, tuple[str, ...]] = {}
+    parameter_ood = {
+        "groups": list(materials.active_ood_groups(definitions, profile.id)),
+        "units_per_case": 1,
+        "allocation_strategy": "registry_order_round_robin" if point_list is None else "authored_named_unit",
+        "eligibility_source": "resolved_profile_projected_registry",
+    }
 
     common_with_profile = copy.deepcopy(common_config)
     common_with_profile["_profile_exports"] = profile_config["exports"]
@@ -3070,7 +2171,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         "constraints": active_constraints,
         **({"boundary_schedule": operations["boundary_schedule"]} if profile.id == profiles.TRANSIENT_DRYING_PROFILE else {}),
     }
-    operations_digest = common.serialization.canonical_json_sha256(_operation_identity_config(operation_identity))
+    operations_digest = common.serialization.canonical_json_sha256(_without_provenance(operation_identity))
 
     batches: list[GenerationConfig] = []
     material_case_offsets: dict[str, int] = {}
@@ -3079,8 +2180,6 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
             if sampling_regime not in kinds:
                 continue
             count = kinds[sampling_regime]
-            material_role = "source"
-            evaluation_regime = "parameter_extension" if sampling_regime == "parameter_ood" else "reference_range"
             batches.append(
                 _build_batch(
                     source_path=source_path,
@@ -3100,10 +2199,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
                     execution=execution,
                     campaign_id=campaign_id,
                     campaign_name=campaign_name,
-                    campaign_purpose=campaign_purpose,
-                    material_role=material_role,
-                    evaluation_regime=evaluation_regime,
-                    ood_unit_names=ood_unit_names,
+                    test_count=kinds.get("test"),
                     **_support_batch_points(point_list, material_family, sampling_regime),
                 )
             )
@@ -3127,7 +2223,7 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         "producer_identity": producer_identity,
         "campaign_name": campaign_name,
         "campaign_id": campaign_id,
-        "campaign_purpose": campaign_purpose,
+        "campaign_purpose": _CAMPAIGN_PURPOSE,
         "simulation_profile": profile.id,
         "materials": list(campaign["materials"]),
         "domain_profile": domain_profile,
@@ -3157,21 +2253,16 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         replace(batch, batch_storage_name=f"source~{profile.id}~{source_directory}~{batch.material_family}~{batch.sampling_regime}")
         for batch in batches
     ]
-    package_request_digest = common.serialization.canonical_json_sha256(list(dataset_packages))
     return CampaignConfig(
         source_path=source_path,
         campaign_name=campaign_name,
         campaign_digest=campaign_digest,
-        package_request_digest=package_request_digest,
         campaign_id=campaign_id,
-        campaign_purpose=campaign_purpose,
+        campaign_purpose=_CAMPAIGN_PURPOSE,
         domain_profile=domain_profile,
-        evaluation_regimes=evaluation_regimes,
         profile=profile,
         template=template,
         material_inventory=campaign["materials"],
-        material_memberships=material_memberships,
-        membership=copy.deepcopy(membership),
         source_registry=copy.deepcopy(sources),
         source_files=(
             source_path,
@@ -3180,13 +2271,11 @@ def load_campaign_config(  # noqa: PLR0915 -- one centralized campaign resolver
         ),
         total_case_count=total_case_count,
         batches=tuple(batches),
-        dataset_packages=dataset_packages,
         duplicate_case_input_policy=duplicate_case_input_policy,
         execution_values=execution,
         root_seed=campaign_seed,
         designs=designs,
         selected_targets=selected_targets,
-        composition_sources=composition_sources,
         scientific_overrides=overrides,
         producer_identity=producer_identity,
         execution_overrides=copy.deepcopy(dict(execution_overrides or {})),
@@ -3253,11 +2342,10 @@ def discover_profile_template_identities(
 def load_generation_config(
     path: Path | str,
     *,
-    require_executable: bool = True,
     only_batch: str | None = None,
 ) -> GenerationConfig:
     """Resolve one predeclared batch from a campaign configuration."""
-    campaign = load_campaign_config(path, require_executable=require_executable)
+    campaign = load_campaign_config(path)
     if only_batch is not None:
         return campaign.batch(only_batch)
     if len(campaign.batches) != 1:

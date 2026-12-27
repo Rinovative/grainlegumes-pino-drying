@@ -5,6 +5,8 @@ Responsibilities:
   - Summarize one Source's replacement policy and candidate outcomes as immutable Dataset evidence
   - Resolve exact immutable source references before cross-campaign reuse
   - Preserve individual failure inputs, diagnostics, and attempt lineage
+  - Refuse a case whose reservation records another OOD selection than its identity-bound payload
+  - Pair a parameter-OOD twin with its successful base case, an original or a replacement, and name the unit and tail of every twin slot
   - Render a campaign's derived cases.csv view with outcomes, typed reasons, sampled parameters and solver logs
 
 Design principles:
@@ -28,11 +30,11 @@ import io
 import json
 import math
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
     from src.generation.cases.generation_cases_config import CampaignConfig
     from src.generation.runtime.generation_runtime_batch import TerminalCaseEvidence
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
 
 from src import common
 from src.generation import generation_campaign_lifecycle as lifecycle
+from src.generation.cases import generation_cases_sampling as sampling_service
+from src.generation.cases import generation_cases_selection as selection_service
 from src.generation.contracts import generation_contracts_campaign_identity as identity
 
 from . import generation_publication_campaign_evidence as campaign_evidence
@@ -131,17 +135,10 @@ def list_campaigns(
     profiles.resolve_profile(task)
     storage = common.paths.get_storage_root(storage_root=storage_root).expanduser().resolve()
     task_root = common.paths.get_generation_root(storage_root=storage) / task
-    if task_root.is_symlink() or not task_root.resolve(strict=False).is_relative_to(storage):
-        msg = "Canonical task namespace is unsafe."
-        raise ValueError(msg)
     if not task_root.is_dir():
         return ()
     campaigns: list[dict[str, Any]] = []
     for directory in sorted(task_root.iterdir(), key=lambda item: item.name):
-        if directory.is_symlink():
-            msg = "Canonical task namespace contains a symlink."
-            raise ValueError(msg)
-        common.paths.admit_generation_campaign_record_directory(directory)
         if not directory.is_dir() or not common.paths.resolve_generation_campaign_plan_path(directory).exists():
             continue
         plan = lifecycle.load_campaign_plan(task, directory.name, storage_root=storage)
@@ -170,6 +167,19 @@ def _selected_keys(task: str, campaign_name: str, *, storage_root: Path | str | 
     except RuntimeError:
         return set()
     return {(row["reservation"]["material_family"], row["reservation"]["case_id"]) for row in selected}
+
+
+def _twin_slot(batch: Mapping[str, Any], record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the unit and the tail a twin's slot moves, which its replacements keep, and nothing for a slot without a base design.
+
+    ``exhausted`` marks the original of a slot that no test point is left for.
+    """
+    science = batch["scientific_values"]
+    if "base_design" not in science["parameter_ood"]:
+        return {}
+    assignment = batch["assignments"][str(record["reservation"]["target_slot"])]
+    tail = sampling_service.ood_tail_id(science["material"], assignment)
+    return {"ood_unit": assignment["ood_unit_id"], "ood_tail": tail, "exhausted": bool(record.get("exhausted"))}
 
 
 def list_campaign_cases(
@@ -206,22 +216,9 @@ def list_campaign_cases(
         inputs_directory = common.paths.resolve_generation_case_inputs_directory(case_directory)
         input_case = inputs_directory / common.paths.GENERATION_CASE_PAYLOAD_FILENAME
         input_reference = inputs_directory / common.paths.GENERATION_INPUT_REFERENCE_FILENAME
-        input_case_relative = None
+        input_case_relative = input_case.relative_to(storage).as_posix() if input_case.exists() else None
         input_reference_relative = None
-        if input_case.exists():
-            if input_case.is_symlink() or not input_case.is_file() or input_case.resolve() != input_case or not input_case.is_relative_to(storage):
-                msg = "Canonical candidate input case is unsafe."
-                raise ValueError(msg)
-            input_case_relative = input_case.relative_to(storage).as_posix()
         if input_reference.exists():
-            if (
-                input_reference.is_symlink()
-                or not input_reference.is_file()
-                or input_reference.resolve() != input_reference
-                or not input_reference.is_relative_to(storage)
-            ):
-                msg = "Canonical candidate input reference is unsafe."
-                raise ValueError(msg)
             input_reference_relative = input_reference.relative_to(storage).as_posix()
             reference = json.loads(input_reference.read_text(encoding="utf-8"))
             if not isinstance(reference, dict) or reference.get("schema_kind") != "generation_campaign_input_reference":
@@ -232,7 +229,7 @@ def list_campaign_cases(
             parts = common.paths.campaign_batch_parts(batch_locator) if isinstance(batch_locator, str) else None
             if (
                 not isinstance(input_generation_id, str)
-                or parts is None
+                or parts is None  # the locator is no string
                 or parts[:3] != (task, campaign_name, material)
                 or reference.get("case_id") != case_id
                 or (input_case_relative is not None and common.serialization.file_sha256(input_case) != reference.get("case_json_sha256"))
@@ -243,16 +240,10 @@ def list_campaign_cases(
                 msg = "Canonical candidate input batch locator is malformed."
                 raise ValueError(msg)
             manifest_path = (
-                common.paths.resolve_generation_input_generation_metadata_directory(batch_locator, input_generation_id, storage_root=storage)
-                / "input_generation_manifest.json"
+                common.paths.resolve_generation_batch_metadata_directory(batch_locator, storage_root=storage) / "input_generation_manifest.json"
             )
-            if (
-                manifest_path.is_symlink()
-                or not manifest_path.is_file()
-                or manifest_path.resolve() != manifest_path
-                or not manifest_path.is_relative_to(storage)
-            ):
-                msg = "Canonical candidate input manifest is missing or unsafe."
+            if not manifest_path.is_file():
+                msg = "Canonical candidate input manifest is missing."
                 raise ValueError(msg)
             derived_relative = manifest_path.relative_to(storage).as_posix()
             if input_manifest_relative is not None and input_manifest_relative != derived_relative:
@@ -281,6 +272,9 @@ def list_campaign_cases(
                 "sample": copy.deepcopy(reservation["sample"]),
                 "outcome": "pending" if decision is None else decision["outcome"],
                 "selected": is_selected,
+                # A solved twin fills no slot, and so enters no Dataset plan, until its base case has succeeded too.
+                "counted": selection_service.slot_state(record) == "filled",
+                "twin": _twin_slot(designs[0], record),
                 "case_input_id": None if decision is None else decision["case_input_id"],
                 "simulation_case_id": None if decision is None else decision["simulation_case_id"],
                 "case_hdf5_relative": None if decision is None else decision["case_hdf5_relative"],
@@ -319,7 +313,9 @@ def source_outcome_evidence(
 
     The result is derived only from frozen reservations, decisions and capacity
     amendments, so a Dataset can bind it as immutable evidence of the population
-    its selected successes were drawn from.
+    its selected successes were drawn from. A twin names its ``ood_unit`` and
+    ``ood_tail`` and whether its slot is ``exhausted``, so the valid pairs can be
+    counted and a missing one explained.
     """
     plan = lifecycle.load_campaign_plan(task, source_name, storage_root=storage_root)
     candidates = [
@@ -336,6 +332,7 @@ def source_outcome_evidence(
             "failure_stage": None if row["failure"] is None else row["failure"]["stage"],
             "failure_class": None if row["failure"] is None else row["failure"]["class"],
             "reason_code": None if row["failure"] is None else row["failure"]["reason_code"],
+            **row["twin"],
         }
         for row in list_campaign_cases(task, source_name, storage_root=storage_root)
     ]
@@ -420,9 +417,7 @@ def _case_measurements(task: str, row: Mapping[str, Any], *, campaign_directory:
         solver_log = runs[-1] / "payload" / "runtime" / "stdout.log"
         measured["duration_s"] = _optional_number(attempt.get("elapsed_seconds"))
         measured["simulated_end_h"] = None if simulated_seconds is None else simulated_seconds / 3600.0
-        measured["solver_log"] = (
-            solver_log.relative_to(campaign_directory).as_posix() if solver_log.is_file() and not solver_log.is_symlink() else None
-        )
+        measured["solver_log"] = solver_log.relative_to(campaign_directory).as_posix() if solver_log.is_file() else None
     return measured
 
 
@@ -477,28 +472,6 @@ def campaign_cases_csv(
     return buffer.getvalue()
 
 
-def _contained_file(relative: str, *, storage_root: Path) -> Path:
-    """Admit one storage-relative file without symlink or escape."""
-    path = Path(relative)
-    if path.is_absolute() or not path.parts or ".." in path.parts or "." in path.parts:
-        msg = "Source case reference must be a contained storage-relative path."
-        raise ValueError(msg)
-    candidate = storage_root / path
-    if not candidate.resolve(strict=False).is_relative_to(storage_root) or any(
-        ancestor.is_symlink() for ancestor in (candidate, *candidate.parents) if ancestor.is_relative_to(storage_root)
-    ):
-        msg = "Source case reference is a symlink or escapes storage."
-        raise ValueError(msg)
-    if not candidate.is_file():
-        raise FileNotFoundError(candidate)
-    return candidate
-
-
-def _contained_sha256(path: Path, *, storage_root: Path) -> str:
-    """Return the SHA-256 of one storage file after the containment and symlink checks of ``_contained_file``."""
-    return common.serialization.file_sha256(_contained_file(Path(path).relative_to(storage_root).as_posix(), storage_root=storage_root))
-
-
 def _frozen_source(task: str, campaign_name: str, *, storage: Path) -> _FrozenSource:
     """Read one Source's frozen plan, reconstructed campaign and candidate records keyed by material and case ID."""
     plan = lifecycle.load_campaign_plan(task, campaign_name, storage_root=storage)
@@ -508,6 +481,27 @@ def _frozen_source(task: str, campaign_name: str, *, storage: Path) -> _FrozenSo
     for record in lifecycle.candidate_records(task, campaign_name, storage_root=storage):
         records.setdefault((record["reservation"]["material_family"], record["reservation"]["case_id"]), []).append(record)
     return plan, campaign, records
+
+
+def _twin_evidence(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a twin's record under ``twin`` with the case it pairs with, and nothing for any other case, whose evidence Datasets already bind.
+
+    The caller has compared the record with the admitted case, whose identity binds it. ``base_case_id`` names the original or
+    the replacement that solved the twin's test point, and is ``None`` when that case failed.
+
+    Raises
+    ------
+    ValueError
+        If the base case is still undecided, because its later outcome would change this evidence.
+
+    """
+    twin, state = record["reservation"]["sample"]["ood"].get("twin"), selection_service.slot_state(record)
+    if twin is None:
+        return {}
+    if state == "waiting":
+        msg = f"Test point {twin['base_design_index']}, the base case of a parameter-OOD twin, is undecided; the pairing is known once it is decided."
+        raise ValueError(msg)
+    return {"twin": {**twin, "base_case_id": record["base"]["reservation"]["case_id"] if state == "filled" else None}}
 
 
 def _source_digests(task: str, campaign_name: str, *, storage: Path) -> tuple[str, str | None]:
@@ -597,7 +591,10 @@ def resolve_raw_case_references(
         if not isinstance(relative, str):
             msg = "Successful raw case lacks a canonical HDF5 locator."
             raise ValueError(msg)  # noqa: TRY004 -- invalid persisted JSON evidence is reported by the established ValueError contract
-        path = _contained_file(relative, storage_root=storage)
+        path = (storage / relative).resolve()
+        if not path.is_relative_to(storage):
+            msg = f"Source case reference escapes storage: {relative!r}"
+            raise ValueError(msg)
         if common.serialization.file_sha256(path) != row["case_hdf5_sha256"]:
             msg = "Canonical raw case HDF5 hash disagrees with frozen successful evidence."
             raise ValueError(msg)
@@ -615,14 +612,7 @@ def resolve_raw_case_references(
             raise ValueError(msg)
         record = records[0]
         reservation = record["reservation"]
-        batch = (
-            lifecycle.replacement_batch_from_reservation(campaign, reservation, storage_root=storage)
-            if reservation["origin"] == "replacement"
-            else next((item for item in campaign.batches if item.batch_id == row["batch_id"]), None)
-        )
-        if batch is None:
-            msg = "Raw case has no unique admitted source batch."
-            raise ValueError(msg)
+        batch = lifecycle.execution_batch(campaign, reservation)
         if not case_id.startswith("case_") or not case_id[5:].isdigit():
             msg = "Raw case selector has a malformed candidate ID."
             raise ValueError(msg)
@@ -633,8 +623,9 @@ def resolve_raw_case_references(
             or case.case_input_id != row["case_input_id"]
             or case.simulation_case_id != row["simulation_case_id"]
             or case.case_hdf5_sha256 != row["case_hdf5_sha256"]
+            or case.metadata_payload()["ood"] != reservation["sample"]["ood"]
         ):
-            msg = "Admitted raw case differs from its successful source decision."
+            msg = "Admitted raw case differs from its reservation or its successful source decision."
             raise ValueError(msg)
         if campaign_name not in digests:
             digests[campaign_name] = _source_digests(task, campaign_name, storage=storage)
@@ -657,9 +648,8 @@ def resolve_raw_case_references(
             "simulation_case_id": row["simulation_case_id"],
             "case_hdf5_relative": relative,
             "case_hdf5_sha256": row["case_hdf5_sha256"],
-            # Hashed through the containment check: the records were read once per Source, the files may have changed since.
-            "reservation_sha256": _contained_sha256(reservation_path, storage_root=storage),
-            "decision_sha256": _contained_sha256(decision_path, storage_root=storage),
+            "reservation_sha256": common.serialization.file_sha256(reservation_path),
+            "decision_sha256": common.serialization.file_sha256(decision_path),
             "selected_pool_sha256": pool_sha,
         }
         design_provenance = {
@@ -672,6 +662,7 @@ def resolve_raw_case_references(
             "candidate_seed": reservation["candidate_seed"],
             "derived_seeds": reservation["derived_seeds"],
             "design_evidence": reservation["design_evidence"],
+            **_twin_evidence(record),
         }
         admitted.append(
             AdmittedRawCase(

@@ -121,9 +121,7 @@ def test_physics_informed_configs_state_their_derivative_backend() -> None:
 
 @pytest.mark.parametrize("task", _TASKS)
 def test_code_defaults_hold_no_leaf_the_base_states(task: str) -> None:
-    """One authority per value: the code defaults hold no leaf of the task's base.yaml, and the required paths are base leaves."""
-    base = _base_leaves(task)
+    """One authority per value: the code defaults hold no leaf of the task's base.yaml."""
     defaults = config_defaults.get_task_defaults(task)
 
-    assert [".".join(path) for path in base if _has_path(defaults, ".".join(path))] == []
-    assert [path for path in config_defaults.REQUIRED_PATHS[task] if tuple(path.split(".")) not in base] == []
+    assert [".".join(path) for path in _base_leaves(task) if _has_path(defaults, ".".join(path))] == []

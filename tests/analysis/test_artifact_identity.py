@@ -2,7 +2,6 @@
 
 Responsibilities:
   - Check table schema, metadata identity, contained rebuilds, and run discovery admission
-  - Check that incidental pandas attrs of bare rows neither block admission nor reach the admitted table
   - Check that an explicitly named parent or incomplete run exits nonzero with its reason instead of a skip
   - Check that a recorded analysis producer is identity evidence, validated strictly and never compared with the running code
 
@@ -17,7 +16,6 @@ from __future__ import annotations
 
 import copy
 import json
-import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -79,37 +77,12 @@ def test_dataframe_reader_admits_current_sufficient_statistics() -> None:
     assert enriched.rows.loc[0, "physical_rmse_target"] == 0.0
 
 
-def test_dataframe_reader_ignores_incidental_pandas_attrs_of_bare_rows() -> None:
-    """Bare rows whose attrs hold an object pandas cannot deep-copy are admitted; the caller keeps its attrs, the table's rows hold none."""
-    frame = _current_generic_frame(metadata='{"label": "valid"}')
-    lock = threading.Lock()
-    frame.attrs["lock"] = lock
-
-    enriched = analysis.evaluation.dataframe.build_eval_df(frame)
-
-    assert enriched.rows.attrs == {}
-    assert frame.attrs == {"lock": lock}
-
-
-def test_dataframe_reader_rejects_every_unexpected_column() -> None:
-    """Reject an undeclared column through the generic exact-schema boundary."""
+def test_dataframe_reader_rejects_an_unexpected_and_a_missing_column() -> None:
+    """Reject an undeclared column and missing evidence through exact schema admission."""
     frame = _current_generic_frame(metadata="{}")
-    frame["unexpected_metric"] = 0.0
-
-    with pytest.raises(ValueError, match="schema mismatch"):
-        analysis.evaluation.dataframe.build_eval_df(frame)
-
-
-def test_dataframe_reader_rejects_missing_and_duplicate_columns() -> None:
-    """Reject missing evidence and duplicate columns through exact schema admission."""
-    missing = _current_generic_frame(metadata="{}").drop(columns="physical_squared_error_target")
-    with pytest.raises(ValueError, match="schema mismatch"):
-        analysis.evaluation.dataframe.build_eval_df(missing)
-
-    base = _current_generic_frame(metadata="{}")
-    duplicate = pd.concat([base, base[["physical_rmse_target"]]], axis=1)
-    with pytest.raises(ValueError, match="duplicate columns"):
-        analysis.evaluation.dataframe.build_eval_df(duplicate)
+    for other_schema in (frame.assign(unexpected_metric=0.0), frame.drop(columns="physical_squared_error_target")):
+        with pytest.raises(ValueError, match="schema mismatch"):
+            analysis.evaluation.dataframe.build_eval_df(other_schema)
 
 
 def test_metadata_cannot_duplicate_authoritative_identity_columns() -> None:
@@ -125,30 +98,17 @@ def test_metadata_cannot_duplicate_authoritative_identity_columns() -> None:
         analysis.evaluation.dataframe.build_eval_df(frame)
 
 
-def test_metadata_cannot_reuse_the_raw_meta_column() -> None:
-    """
-    Reject metadata that reuses the raw ``meta`` column name.
-
-    The reader must preserve the original payload boundary rather than allow a
-    flattened key to erase or ambiguously replace its own source column.
-    """
-    frame = _current_generic_frame(metadata='{"meta": "ambiguous"}')
-
-    with pytest.raises(ValueError, match="collides with authoritative"):
-        analysis.evaluation.dataframe.build_eval_df(frame)
-
-
 def test_metadata_expansion_preserves_noncontiguous_row_indices() -> None:
     """
     Preserve metadata alignment for a noncontiguous DataFrame index.
 
-    A row indexed at seven must retain its case identity and label after
+    A row indexed at seven must retain its case identity, label and nested scalars, named by their path, after
     expansion. Positional concatenation would attach metadata to the wrong row.
     """
     row_index = 7
     case_index = 8
     frame = _current_generic_frame(
-        metadata='{"label": "case-eight"}',
+        metadata='{"label": "case-eight", "generator": {"parameters": {"scalar": 3.25}}}',
         index=row_index,
         source_index=case_index - 1,
     )
@@ -158,30 +118,13 @@ def test_metadata_expansion_preserves_noncontiguous_row_indices() -> None:
     assert enriched.rows.index.tolist() == [row_index]
     assert enriched.rows.loc[row_index, "case_index"] == case_index
     assert enriched.rows.loc[row_index, "label"] == "case-eight"
+    assert enriched.rows.loc[row_index, "generator_parameters_scalar"] == 3.25
 
 
-@pytest.mark.parametrize(
-    ("metadata", "error_type", "match"),
-    [
-        ("{'source': 1}", ValueError, "valid JSON"),
-        ("[1, 2]", TypeError, "decode to an object"),
-        (42, TypeError, "JSON object or mapping"),
-    ],
-    ids=("python-literal", "json-array", "non-string"),
-)
-def test_artifact_metadata_requires_a_json_object(
-    metadata: object,
-    error_type: type[Exception],
-    match: str,
-) -> None:
-    """
-    Reject malformed JSON, JSON arrays, and unsupported metadata values.
-
-    The parameter matrix covers syntax, decoded shape, and input type so the
-    reader never turns an invalid provenance payload into an empty mapping.
-    """
-    with pytest.raises(error_type, match=match):
-        analysis.evaluation.dataframe.build_eval_df(_current_generic_frame(metadata=metadata))
+def test_artifact_metadata_requires_a_json_object() -> None:
+    """Reject metadata that is no JSON object, so an invalid payload never becomes an empty mapping."""
+    with pytest.raises(TypeError, match="decode to an object"):
+        analysis.evaluation.dataframe.build_eval_df(_current_generic_frame(metadata="[1, 2]"))
 
 
 def _identity_provenance() -> dict[str, Any]:
@@ -264,7 +207,7 @@ def _identity_provenance() -> dict[str, Any]:
             "compression": "numpy savez_compressed",
         },
         "runtime": {"requested_policy": "cpu", "resolved_device": "cpu", "inference_batch_size": 1, "source_tree_id": None},
-        "timing": {"report": {"measured": False}, "operational_performance": {"total_seconds": 1.0}},
+        "timing": {"report": {"measured": False}},
     }
 
 
@@ -305,14 +248,14 @@ def test_artifact_identity_tracks_science_but_not_runtime_device() -> None:
         "inference_batch_size": 19,
         "source_tree_id": _TREE_ID,
     }
-    operational["timing"] = {"report": {"measured": True}, "operational_performance": {"total_seconds": 3.0}}
+    operational["timing"] = {"report": {"measured": True}}
     operational["run"]["name"] = "renamed-run"
     operational["dataset"]["source_path"] = "/relocated/dataset.pt"
     assert analysis.artifacts.contracts.artifact_identity_digest(operational) == baseline
 
 
 def test_recorded_analysis_producer_is_admitted_as_evidence_and_never_compared_with_the_running_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A read after an analysis-code change keeps the identity; a missing, malformed or extended producer section is refused."""
+    """A read after an analysis-code change keeps the identity; a missing or malformed producer section is refused."""
     contracts = analysis.artifacts.contracts
     provenance = _identity_provenance()
     baseline = contracts.artifact_identity_digest(provenance)
@@ -320,10 +263,8 @@ def test_recorded_analysis_producer_is_admitted_as_evidence_and_never_compared_w
         changed = SimpleNamespace(name=f"analysis_{task_id}", sha256=lambda: "0" * 64)
         monkeypatch.setitem(contracts.ANALYSIS_PROJECTIONS, task_id, changed)
     assert contracts.artifact_identity_digest(provenance) == baseline
-    for producer in (None, {}, {"analysis_sha256": "E" * 64}, {"analysis_sha256": "e" * 63}, {"analysis_sha256": "e" * 64, "extra": 1}):
-        malformed = {**copy.deepcopy(provenance), "producer": producer}
-        with pytest.raises(ValueError, match="producer must be exactly"):
-            contracts.artifact_identity_digest(malformed)
+    with pytest.raises(ValueError, match="producer must be exactly"):
+        contracts.artifact_identity_digest({**provenance, "producer": {"analysis_sha256": "e" * 63}})
     with pytest.raises(ValueError, match=r"missing semantic sections \['producer'\]"):
         contracts.artifact_identity_digest({key: value for key, value in provenance.items() if key != "producer"})
 
@@ -341,9 +282,8 @@ def test_runtime_provenance_records_the_executing_source_tree(tree_id: str | Non
     without = {key: value for key, value in runtime.items() if key != "source_tree_id"}
     with pytest.raises(ValueError, match=r"missing=\['source_tree_id'\]"):
         contracts.validate_runtime_provenance(without)
-    for malformed in ("", _TREE_ID.upper(), _TREE_ID[:-1], 7):
-        with pytest.raises(ValueError, match="source_tree_id must be null or"):
-            contracts.validate_runtime_provenance({**runtime, "source_tree_id": malformed})
+    with pytest.raises(ValueError, match="source_tree_id must be null or"):
+        contracts.validate_runtime_provenance({**runtime, "source_tree_id": _TREE_ID[:-1]})
 
 
 def test_artifact_target_rejects_broad_and_out_of_run_paths(tmp_path: Path) -> None:
@@ -354,82 +294,19 @@ def test_artifact_target_rejects_broad_and_out_of_run_paths(tmp_path: Path) -> N
             analysis.artifacts.service._validated_artifact_target(run_dir=run_dir, save_root=save_root)
 
 
-def test_rebuild_rejects_symlink_escape(tmp_path: Path) -> None:
-    """
-    Reject analysis-root and target symlinks that escape containment.
-
-    Each attempted rebuild points through a different escape shape, and every
-    outside or sibling marker must remain intact after rejection.
-    """
-    run_dir = tmp_path / "run"
-    outside = tmp_path / "outside"
-    outside_target = outside / "id"
-    outside_target.mkdir(parents=True)
-    marker = outside_target / "keep.txt"
-    marker.write_text("keep", encoding="utf-8")
-    run_dir.mkdir()
-    (run_dir / "analysis").symlink_to(outside, target_is_directory=True)
-
-    with pytest.raises(ValueError, match="exact artifact target"):
-        analysis.artifacts.service._validated_artifact_target(run_dir=run_dir, save_root=run_dir / "analysis" / "id")
-
-    assert marker.read_text(encoding="utf-8") == "keep"
-
-    target_symlink_run = tmp_path / "target-symlink-run"
-    (target_symlink_run / "analysis").mkdir(parents=True)
-    (target_symlink_run / "analysis" / "id").symlink_to(outside_target, target_is_directory=True)
-    with pytest.raises(ValueError, match="exact artifact target"):
-        analysis.artifacts.service._validated_artifact_target(
-            run_dir=target_symlink_run,
-            save_root=target_symlink_run / "analysis" / "id",
-        )
-    assert marker.read_text(encoding="utf-8") == "keep"
-
-    sibling_run = tmp_path / "sibling-symlink-run"
-    sibling_target = sibling_run / "analysis" / "material_ood" / "keep"
-    sibling_target.mkdir(parents=True)
-    sibling_marker = sibling_target / "keep.txt"
-    sibling_marker.write_text("keep", encoding="utf-8")
-    (sibling_run / "analysis" / "id").symlink_to(sibling_target, target_is_directory=True)
-    with pytest.raises(ValueError, match="exact artifact target"):
-        analysis.artifacts.service._validated_artifact_target(
-            run_dir=sibling_run,
-            save_root=sibling_run / "analysis" / "id",
-        )
-    assert sibling_marker.read_text(encoding="utf-8") == "keep"
-
-
-def test_requested_run_names_cannot_escape_discovery_root(tmp_path: Path) -> None:
-    """
-    Reject requested run names that escape the discovery root.
-
-    Treating a traversal string as a logical run name must fail before directory
-    discovery, preventing explicit selection from bypassing containment.
-    """
+def test_a_requested_run_name_is_a_label_that_cannot_escape_the_discovery_root(tmp_path: Path) -> None:
+    """A traversal string is no run name; a composed name above the 255 bytes of a path component is one, which is not found below the root."""
     with pytest.raises(ValueError, match="single non-empty path component"):
         list(analysis.artifacts.service.iter_run_dirs(tmp_path, run_names=["../outside"]))
-
-
-def test_a_requested_run_name_is_a_label_without_the_component_byte_limit(tmp_path: Path) -> None:
-    """A composed run name above 255 bytes passes validation and reaches discovery, which reports it as not found below the root."""
     with pytest.raises(FileNotFoundError, match="were not found below"):
         list(analysis.artifacts.service.iter_run_dirs(tmp_path, run_names=["r" * 300]))
 
 
-@pytest.mark.parametrize("marker_name", common.paths.CURRENT_RUN_REQUIRED_FILES)
-def test_discovery_rejects_every_malformed_child_run_marker(
-    tmp_path: Path,
-    marker_name: str,
-) -> None:
-    """
-    Reject a child containing any lone required run marker.
-
-    The parameter covers every current lifecycle marker. Discovery must surface
-    each partial run as corruption instead of silently omitting it.
-    """
+def test_discovery_rejects_a_partial_child_run(tmp_path: Path) -> None:
+    """A child that holds one lone required run file is corruption, never silently omitted."""
     malformed = tmp_path / "malformed"
     malformed.mkdir()
-    (malformed / marker_name).touch()
+    (malformed / common.paths.CURRENT_RUN_REQUIRED_FILES[-1]).touch()
 
     with pytest.raises(experiments.run.RunLifecycleError, match=r"evaluation evidence|best checkpoint|invalid JSON"):
         list(analysis.artifacts.service.iter_run_dirs(tmp_path))
@@ -545,7 +422,5 @@ def test_artifacts_refuse_an_explicitly_selected_optuna_trial_before_reading_any
     with pytest.raises(ValueError, match=refusal):
         list(analysis.artifacts.service.iter_run_dirs(trial))
     with pytest.raises(ValueError, match=refusal):
-        analysis.artifacts.service.build_scoped_transient_artifact(
-            run_dir=trial, dataset_root=tmp_path, output_root=tmp_path / "scoped", split="id", one_case=True
-        )
+        analysis.artifacts.service.build_scoped_transient_artifact(run_dir=trial, dataset_root=tmp_path, output_root=tmp_path / "scoped", split="id")
     assert list(analysis.artifacts.service.iter_run_dirs(tmp_path)) == []

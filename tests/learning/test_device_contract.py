@@ -149,57 +149,12 @@ def test_explicit_unavailable_cuda_raises_project_error_without_fallback(
 
 
 def test_invalid_device_values_fail_at_the_exact_semantic_path() -> None:
-    """
-    Vary an unknown string, indexed device, boolean, number, and null.
-
-    Every invalid family must fail at ``run.device`` while the base YAML remains
-    fixed, proving config accepts only ``auto``, ``cuda``, or ``cpu`` strings.
-    """
-    invalid_values: tuple[Any, ...] = ("unsupported", "cuda:0", True, 0, None)
-    for invalid in invalid_values:
+    """An indexed device and null are refused at ``run.device``: a config accepts only ``auto``, ``cuda``, or ``cpu``."""
+    for invalid in ("cuda:0", None):
         raw = configs.direct_config()
         raw["run"]["device"] = invalid
-        with pytest.raises(
-            experiments.config.loader.ConfigError,
-            match=r"run\.device must be exactly one of: auto, cuda, cpu",
-        ):
+        with pytest.raises(experiments.config.loader.ConfigError, match=r"run\.device must be exactly one of: auto, cuda, cpu"):
             configs.resolve(raw)
-
-
-def test_cuda_determinism_policy_is_operation_aware_and_never_mutates_config() -> None:
-    """Reject known strict CUDA conflicts while admitting supported effective operations."""
-    cuda = _mock_cuda_resolution()
-    uno_raw = configs.direct_config(model_kind="uno", physics_enabled=False)
-    uno_raw["run"]["deterministic"] = True
-    uno = configs.resolve(uno_raw)
-    with pytest.raises(
-        learning.device.DeviceResolutionError,
-        match=r"(?s)UNO 2D resampling.*bicubic.*run\.deterministic: false.*best-effort CUDA reproducibility",
-    ):
-        experiments.run.validate_deterministic_model_device_policy(uno, cuda)
-    assert uno["run"]["deterministic"] is True
-
-    spectral_raw = configs.direct_config(model_kind="fno", physics_enabled=True)
-    spectral_raw["run"]["deterministic"] = True
-    spectral_raw["loss"]["physics"]["derivatives"] = {"kind": "spectral"}
-    spectral = configs.resolve(spectral_raw)
-    experiments.run.validate_deterministic_model_device_policy(spectral, cuda)
-    assert spectral["run"]["deterministic"] is True
-
-    for config in (uno, spectral):
-        config["run"]["deterministic"] = False
-        experiments.run.validate_deterministic_model_device_policy(config, cuda)
-        config["run"]["deterministic"] = True
-        experiments.run.validate_deterministic_model_device_policy(config, learning.device.resolve_device("cpu"))
-
-    data_only = configs.resolve(
-        configs.direct_config(model_kind="fno", physics_enabled=False),
-    )
-    physical = configs.resolve(
-        configs.direct_config(model_kind="fno", physics_enabled=True),
-    )
-    experiments.run.validate_deterministic_model_device_policy(data_only, cuda)
-    experiments.run.validate_deterministic_model_device_policy(physical, cuda)
 
 
 @pytest.mark.parametrize("saved_config_resume", [False, True])

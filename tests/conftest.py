@@ -118,18 +118,8 @@ def training_dataset_payload_factory(
                 for sample_index, _sample_id in enumerate(sample_ids)
             ]
         )
-        identities = [{"case_id": sample_id, "token": tokens[index]} for index, sample_id in enumerate(sample_ids)]
-        metadata = [{"case_id": sample_id, "parameters": {"sample_index": index}} for index, sample_id in enumerate(sample_ids)]
-        fingerprints = [
-            datasets.contracts.identity.compute_case_fingerprint(
-                task=steady_task,
-                case_id=sample_id,
-                source_identity=identities[index],
-                source_metadata=metadata[index],
-                inputs=inputs[index],
-                outputs=outputs[index],
-            )
-            for index, sample_id in enumerate(sample_ids)
+        metadata = [
+            {"case_id": sample_id, "token": tokens[index], "parameters": {"sample_index": index}} for index, sample_id in enumerate(sample_ids)
         ]
         provenance = build_synthetic_selection_provenance(
             dataset_name=dataset_id,
@@ -145,10 +135,8 @@ def training_dataset_payload_factory(
                 "schema_kind": "dataset_source_selection",
                 "source_cases": provenance["source_case_identities"],
             },
-            source_identities=identities,
             source_metadata=metadata,
             source_provenance=source_provenance or provenance,
-            case_fingerprints=fingerprints,
             inputs=inputs,
             outputs=outputs,
         )

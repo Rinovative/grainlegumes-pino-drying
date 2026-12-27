@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from support.fake_git import FakeGit, install_failing_git, install_fake_git
+from support.fake_git import install_failing_git, install_fake_git
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -46,7 +46,6 @@ class FrozenProject:
     storage: Path
     runtime: Path
     binary: Path
-    fake_git: FakeGit
     receipts: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -141,8 +140,8 @@ def build_project(root: Path, *, files: Mapping[str, str] | None = None) -> Froz
     interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     interpreter.chmod(0o755)
     binary = root / "bin"
-    fake_git = install_fake_git(repository, binary)
-    return FrozenProject(root, repository, storage, runtime, binary, fake_git)
+    install_fake_git(repository, binary)
+    return FrozenProject(root, repository, storage, runtime, binary)
 
 
 @pytest.fixture
@@ -176,7 +175,8 @@ def frozen_baseline(
     shutil.copytree(template.root, root, symlinks=True)
     repository = root / "repo"
     # The fake Git binds its checkout by absolute path; the copy gets its own over the same bytes.
-    project = FrozenProject(root, repository, root / "storage", root / "runtime", root / "bin", install_fake_git(repository, root / "bin"))
+    install_fake_git(repository, root / "bin")
+    project = FrozenProject(root, repository, root / "storage", root / "runtime", root / "bin")
     request.addfinalizer(project.unfreeze)  # noqa: PT021 -- fixture setup has no yield so cleanup also runs after a failed test body
     tree_id = receipt["tree_id"]
     copied = {**receipt, "tree_path": str(project.trees / tree_id), "snapshot_path": str(project.snapshots / tree_id / "snapshot.json")}

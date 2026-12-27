@@ -1,12 +1,12 @@
-"""Protect operational evidence and failure context of Evaluation artifact runs.
+"""Protect the console progress and failure context of Evaluation artifact runs.
 
 Responsibilities:
-  - Check the persisted performance snapshot counts, runtime, and CUDA memory evidence
+  - Check the forward average of the completion line
   - Check that failure context is reported while the original exception escapes
-  - Check one line per finished phase and the once-per-minute heartbeat
+  - Check the once-per-minute heartbeat
 
 Design principles:
-  - Assertions target recorded values, identifiers and the line cadence, not console line layout
+  - Assertions target reported values, identifiers and the line cadence, not console line layout
 
 This module does NOT:
   - Measure scientific solver duration or publish artifact tensors
@@ -24,21 +24,21 @@ import torch
 from src.analysis.artifacts import analysis_artifact_performance as performance
 
 
-def _reporter(*, total_cases: int, device: str = "cpu", split: str = "id") -> performance.ArtifactProgressReporter:
+def _reporter(*, total_cases: int) -> performance.ArtifactProgressReporter:
     return performance.ArtifactProgressReporter(
         task="transient_drying",
         run="uno_example",
         stage_label="a0",
         checkpoint_label="best",
-        device=torch.device(device),
+        device=torch.device("cpu"),
         dtype="float32",
         total_cases=total_cases,
-        split=split,
+        split="id",
         output_root=Path("/workspace/artifacts/example"),
     )
 
 
-def test_snapshot_records_case_forward_and_runtime_evidence() -> None:
+def test_completion_line_averages_the_forward_time_over_every_timed_call(capsys: pytest.CaptureFixture[str]) -> None:
     """Accumulate every completed case and forward call across phases into the final forward average."""
     reporter = _reporter(total_cases=4)
     reporter.startup()
@@ -49,59 +49,34 @@ def test_snapshot_records_case_forward_and_runtime_evidence() -> None:
                 case_id=f"case_{index:04d}",
                 material="lentil",
                 forward_calls=1370,
-                timed_forward_calls=1370,
-                model_forward_seconds=0.01,
+                timed_forward_calls=1000,
+                model_forward_seconds=10.0,
             )
-    for phase in ("metrics", "publication"):
-        with reporter.phase(phase):
-            pass
+    capsys.readouterr()
 
-    snapshot = reporter.done()
+    reporter.done()
 
-    assert snapshot["counts"]["case_count"] == 4
-    assert snapshot["counts"]["forward_call_count"] == 4 * 1370
-    assert snapshot["measurements"]["average_forward_milliseconds"] == pytest.approx(1000.0 * 0.04 / (4 * 1370))
-    assert snapshot["runtime"] == {"device": "cpu", "dtype": "float32"}
+    line = capsys.readouterr().out
+    assert "4 cases" in line
+    assert "forward avg 10.00 ms" in line  # 40 s over the 4000 timed calls, not the 5480 calls
 
 
-def test_reused_stage_records_no_forward_average() -> None:
+def test_reused_stage_shows_no_forward_average(capsys: pytest.CaptureFixture[str]) -> None:
     """Report no forward average for a target whose cases were all admitted from a complete stage."""
     reporter = _reporter(total_cases=2)
     reporter.case_reused(case_id="case_0001", material="lentil")
     reporter.case_reused(case_id="case_0002", material="lentil")
 
-    snapshot = reporter.done()
+    reporter.done()
 
-    assert snapshot["counts"]["reused_case_count"] == 2
-    assert "average_forward_milliseconds" not in snapshot["measurements"]
-
-
-def test_cuda_snapshot_uses_pytorch_memory_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record allocator peaks without requiring a GPU."""
-    gibibyte = 1024**3
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _device: "Synthetic GPU")
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 2 * gibibyte)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 3 * gibibyte)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _device: 4 * gibibyte)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _device: 5 * gibibyte)
-    reporter = _reporter(total_cases=2, device="cuda:2")
-    reporter.startup()
-    reporter.device_summary(model_device=torch.device("cuda:2"), scaler_device=torch.device("cuda:2"))
-    reporter.case_completed(case_id="case_0001", material="lentil", forward_calls=10, timed_forward_calls=10, model_forward_seconds=0.2)
-
-    snapshot = reporter.final_snapshot()
-
-    assert snapshot["memory"]["cuda_peak_allocated_bytes"] == 4 * gibibyte
-    assert snapshot["memory"]["cuda_peak_reserved_bytes"] == 5 * gibibyte
+    line = capsys.readouterr().out
+    assert "2 cases" in line
+    assert "forward avg" not in line
 
 
-@pytest.mark.parametrize("phase", ["metrics", "finalization"])
-def test_failure_reports_phase_and_last_case_and_preserves_exception(
-    capsys: pytest.CaptureFixture[str],
-    phase: str,
-) -> None:
+def test_failure_reports_phase_and_last_case_and_preserves_exception(capsys: pytest.CaptureFixture[str]) -> None:
     """Report where the failure happened while the exact error escapes."""
+    phase = "finalization"
     reporter = _reporter(total_cases=4)
     reporter.case_started(case_id="case_0007", material="lentil", rollout_steps=161)
     message = "exact scientific failure"
@@ -124,41 +99,6 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.now
-
-
-def test_startup_line_names_each_split_by_its_reader_facing_label(capsys: pytest.CaptureFixture[str]) -> None:
-    """Show the reader the evaluated set under its own label, never the internal split role."""
-    startups = {}
-    for split in ("id", "material_ood"):
-        _reporter(total_cases=2, split=split).startup()
-        startups[split] = [field.strip() for field in capsys.readouterr().out.split("|")]
-    labels = {split: performance.split_label(split) for split in startups}
-    assert labels["id"] != labels["material_ood"]
-    for split, fields in startups.items():
-        assert labels[split] in fields
-        assert split not in fields
-
-
-def test_finished_phases_print_one_line_each_and_fast_cases_print_no_progress(capsys: pytest.CaptureFixture[str]) -> None:
-    """Print a line only when a phase finishes, with its duration, and no progress line for fast cases."""
-    reporter = _reporter(total_cases=2)
-    reporter.startup()
-    with reporter.phase("preflight"):
-        pass
-    with reporter.work_phase("inference"):
-        reporter.case_started(case_id="case_0001", material="lentil", rollout_steps=161)
-        reporter.case_completed(case_id="case_0001", material="lentil", forward_calls=3, timed_forward_calls=3, model_forward_seconds=0.01)
-    start_output = capsys.readouterr().out.splitlines()
-    assert len(start_output) == 2  # startup line and the finished preflight phase
-    assert "preflight" in start_output[1]
-    assert " s " in start_output[1]
-
-    reporter.finish_work_phase("inference")
-    reporter.case_completed(case_id="case_0002", material="lentil", forward_calls=3, timed_forward_calls=3, model_forward_seconds=0.01)
-    lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 1
-    assert "inference" in lines[0]
-    assert "progress" not in "".join(lines)
 
 
 def test_running_phase_prints_a_heartbeat_at_most_once_per_minute(

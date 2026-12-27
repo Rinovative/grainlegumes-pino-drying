@@ -1,15 +1,14 @@
 """Admit immutable canonical pre-execution input batches for inspection.
 
 Responsibilities:
-  - Validate input-generation manifests, case evidence, COMSOL input identities, and input-store integrity
-  - Revalidate each stored transient table and bind its startup to the stored inputs, per raw case and at full batch depth
+  - Validate the identity of input-generation manifests, their case evidence and the integrity of the input stores
   - Load spatial, scalar, and schedule inputs from the stored HDF5 container on the declared Cartesian grid
   - Expose immutable lazy discovery records to analysis consumers, each source with the design recipe its resolved
     configuration records (read from the existing evidence, so no input identity changes)
 
 Design principles:
   - Metadata is the sole discovery boundary; arbitrary raw directories are ignored
-  - Persisted identities, lifecycle state, and adapter contracts fail closed
+  - The recorded identities and hashes bind what the producer checked, so no reader checks the content again
   - Case directories without the input store are refused with a regeneration instruction
 
 This module does NOT:
@@ -22,37 +21,21 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Literal
 
 from src import common
 from src.generation.contracts import generation_contracts_profiles as profiles
-from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff
 from src.generation.contracts import generation_contracts_source as source_service
 
 from . import generation_cases_case as case_service
-from . import generation_cases_config as config_service
-from . import generation_cases_sampling as sampling_service
-from . import generation_cases_schedule as schedule_service
 
-_SHA256_LENGTH = 64
+if TYPE_CHECKING:
+    import numpy as np
+
 INPUT_BATCH_SCHEMA_KIND = "generation_input_batch"
-_INPUT_EXECUTION_ARTIFACT_NAMES = frozenset(
-    {
-        "_SUCCESS",
-        "case.h5",
-        "execution_provenance.json",
-        "model.mph",
-        "solved.mph",
-        "solver.log",
-        "status.json",
-        "timing.json",
-    }
-)
 INPUT_GENERATION_IDENTITY_FIELDS = (
     "schema_kind",
     "campaign_id",
@@ -209,7 +192,7 @@ class InputCaseReference:
 
 @dataclass(frozen=True, slots=True)
 class InputSource:
-    """Describe one bounded metadata-validated input source and its case references."""
+    """Describe one metadata-validated input source and its case references."""
 
     source_id: str
     source_kind: str
@@ -237,10 +220,6 @@ class InputSource:
     def design_recipe(self) -> str:
         """Return the design recipe its resolved configuration records: scrambled Sobol or an authored point list."""
         return str(self._resolved_config["sampling"]["recipe"])
-
-    def resolved_config_matches(self, value: Mapping[str, Any]) -> bool:
-        """Compare JSON semantics without materializing or reparsing evidence."""
-        return _json_evidence_matches(self._resolved_config, value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,17 +251,6 @@ class InputDiscoveryIssue:
     message: str
 
 
-def _json_evidence_matches(left: Any, right: Any) -> bool:
-    """Compare frozen and ordinary JSON containers without allocating copies."""
-    if isinstance(left, Mapping) and isinstance(right, Mapping):
-        return set(left) == set(right) and all(_json_evidence_matches(left[key], right[key]) for key in left)
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(
-            _json_evidence_matches(left_item, right_item) for left_item, right_item in zip(left, right, strict=True)
-        )
-    return left == right
-
-
 def _freeze_json_evidence(value: Any) -> Any:
     """Recursively freeze validated JSON evidence without changing scalar leaves."""
     if isinstance(value, Mapping):
@@ -311,57 +279,6 @@ def _admit_parameter_metadata(
             raise ValueError(message)
         result[name] = MappingProxyType({key: str(entry[key]) for key in ("description", "report_symbol")})
     return MappingProxyType(result)
-
-
-def _stationary_value(payload: Mapping[str, Any], name: str) -> float:
-    """Return one uniquely persisted finite stationary fixed value."""
-    matches = [entry for entry in payload["stationary_fixed_values"] if entry.get("name") == name]
-    if len(matches) != 1:
-        msg = f"Case payload must contain exactly one stationary fixed value {name!r}."
-        raise ValueError(msg)
-    value = matches[0].get("value")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
-        msg_0 = f"Stationary fixed value {name!r} must be finite numeric evidence."
-        raise ValueError(msg_0)
-    return float(value)
-
-
-def _validate_schedule(payload: Mapping[str, Any], stored: case_service.StoredCaseInputs) -> np.ndarray:
-    """Return the stored COMSOL table after revalidating it through the schedule owner and binding an enabled startup to the inputs."""
-    if tuple(payload["input_contract"]["schedule"]["columns"]) != profiles.SCHEDULE_FIELDS or stored.schedule is None:
-        msg = "Schedule adapter header is invalid."
-        raise ValueError(msg)
-    metadata = payload["schedule_diagnostics"]
-    handoff = metadata["boundary_handoff"]
-    grid = handoff["canonical_regular_grid"]
-    regular_times = float(grid["start_h"]) + float(grid["interval_h"]) * np.arange(int(grid["node_count"]), dtype=np.float64)
-    if regular_times[-1] != float(grid["stop_h"]):
-        msg = "Canonical regular-grid metadata is inconsistent."
-        raise ValueError(msg)
-    ramp = handoff["startup_ramp"]
-    sampled = payload["sampled_values"]
-    initial_temperature, source_air_temperature = float(sampled["T_init"]), float(sampled["T_amb"])
-    pressure = _stationary_value(payload, "p_ref")
-    schedule_service.validate_comsol_boundary_schedule(
-        stored.schedule,
-        regular_times=regular_times,
-        startup_ramp={"enabled": ramp["enabled"], "duration_h": ramp["duration_h"]},
-        initial_temperature=initial_temperature,
-        source_air_temperature=source_air_temperature,
-        pressure=pressure,
-        metadata=metadata,
-    )
-    if ramp["enabled"] is True:  # the builder's own float64 inputs: the stored moisture field and y, and the sampled sorption record
-        startup = schedule_service.derive_initial_equilibrium_startup(
-            stored.fields["X_0_db_field"],
-            stored.fields["y"],
-            initial_temperature=initial_temperature,
-            source_air_temperature=source_air_temperature,
-            oswin_parameters={name: sampled[name] for name in ("A_osw", "B_osw", "C_osw")},
-            pressure=pressure,
-        )
-        schedule_service.validate_startup_binding(ramp, startup)
-    return stored.schedule
 
 
 def admit_input_case(
@@ -405,8 +322,7 @@ def admit_input_case(
     Raises
     ------
     ValueError
-        If identity, hashes, schemas, field order, scalar handoff, or schedule
-        evidence violates the maintained production contract.
+        If the schema or the identity of ``case.json`` is invalid, or the stored inputs do not render its input files.
 
     """
     directory = Path(directory).expanduser().resolve()
@@ -422,8 +338,6 @@ def admit_input_case(
         )
     payload = json.loads((directory / "case.json").read_text(encoding="utf-8"))
     case_service.validate_case_payload_schema(payload)
-    profile_id = str(payload["simulation_profile"])
-    profiles.resolve_profile(profile_id)
     if (
         case_service.compute_case_input_id(payload) != payload["case_input_id"]
         or case_service.compute_simulation_case_id(payload) != payload["simulation_case_id"]
@@ -431,22 +345,10 @@ def admit_input_case(
         msg = "case.json input or simulation identity is invalid."
         raise ValueError(msg)
     stored = case_service.read_case_inputs(directory, payload, store_identity=store_identity)
-    if list(stored.fields) != list(profiles.spatial_input_fields(profile_id)):
-        msg = "Spatial adapter header does not match the Cartesian case input contract."
-        raise ValueError(msg)
-    scalars: Mapping[str, float] = MappingProxyType({})
-    schedule: np.ndarray | None = None
-    if profile_id == profiles.TRANSIENT_DRYING_PROFILE:
-        entries = scalar_handoff.build_transient_scalar_entries(dict(payload["sampled_values"]), dict(payload["sampled_units"]))
-        if stored.scalars != tuple((entry.name, entry.value, entry.unit) for entry in entries):
-            msg_1 = "Scalar adapter order, values, or units do not match canonical scalar handoff."
-            raise ValueError(msg_1)
-        scalars = MappingProxyType({entry.name: entry.value for entry in entries})
-        schedule = _validate_schedule(payload, stored)
     return AdmittedInputCase(
         source_id=source_id,
         source_kind=source_kind,
-        profile_id=profile_id,
+        profile_id=str(payload["simulation_profile"]),
         batch_storage_name=batch_storage_name,
         campaign_purpose=campaign_purpose,
         label=label,
@@ -456,41 +358,21 @@ def admit_input_case(
         payload=_freeze_json_evidence(payload),
         parameter_metadata=_admit_parameter_metadata(parameter_metadata),
         fields=MappingProxyType(dict(stored.fields)),
-        scalars=scalars,
-        schedule=schedule,
+        scalars=MappingProxyType({name: value for name, value, _unit in stored.scalars}),
+        schedule=stored.schedule,
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _InputBatchMetadata:
-    """Hold validated manifest-first input-batch metadata without adapter arrays."""
-
-    directory: Path
-    raw_directory: Path
-    manifest: Mapping[str, Any]
-    resolved_config: Mapping[str, Any]
-    records: tuple[Mapping[str, Any], ...]
-    case_payloads: tuple[Mapping[str, Any], ...]
-    parameter_metadata: Mapping[str, Any]
-
-
-def _validate_input_manifest_shape(
-    manifest: Mapping[str, Any],
-    *,
-    expected_input_generation_id: str | None,
-) -> None:
-    """Require the exact canonical input-manifest envelope and membership."""
-    records = manifest.get("cases")
-    indices = manifest.get("case_indices")
-    generation_id = manifest.get("input_generation_id")
+def _validate_input_manifest(manifest: Any, *, expected_input_generation_id: str | None) -> None:
+    """Require the exact canonical input-manifest envelope, membership and identity; a batch of refused twins alone holds no case."""
+    records = manifest.get("cases") if isinstance(manifest, dict) else None
+    indices = manifest.get("case_indices") if isinstance(manifest, dict) else None
     if (
-        set(manifest) != INPUT_MANIFEST_KEYS
-        or manifest.get("schema_kind") != INPUT_BATCH_SCHEMA_KIND
-        or manifest.get("status") != "ready"
-        or not isinstance(generation_id, str)
-        or (expected_input_generation_id is not None and generation_id != expected_input_generation_id)
+        not isinstance(manifest, dict)
+        or set(manifest) != INPUT_MANIFEST_KEYS
+        or manifest["schema_kind"] != INPUT_BATCH_SCHEMA_KIND
+        or manifest["status"] != "ready"
         or not isinstance(indices, list)
-        or not indices
         or any(isinstance(index, bool) or not isinstance(index, int) or index < 1 for index in indices)
         or indices != sorted(set(indices))
         or not isinstance(records, list)
@@ -498,62 +380,26 @@ def _validate_input_manifest_shape(
     ):
         message = "Input-generation manifest schema, lifecycle, or membership is invalid."
         raise ValueError(message)
+    generation_id = manifest["input_generation_id"]
+    if expected_input_generation_id is not None and generation_id != expected_input_generation_id:
+        message = (
+            f"Input-generation manifest belongs to {generation_id!r}, not to the requested {expected_input_generation_id!r}: "
+            "its configuration or its producing code differs."
+        )
+        raise ValueError(message)
+    if compute_input_generation_id(manifest) != generation_id:
+        message = "Input-generation manifest disagrees with its deterministic source identity."
+        raise ValueError(message)
     source_service.validate_git_commit(manifest["git_commit"])
 
 
-def _validated_batch_locators(
-    manifest: Mapping[str, Any],
-    directory: Path,
-) -> tuple[str, str, Path]:
-    """Validate immutable identity and its distinct semantic storage locator."""
-    batch_id = manifest.get("batch_id")
-    batch_storage_name = manifest.get("batch_storage_name")
-    if not isinstance(batch_id, str):
-        message = "Input-generation manifest batch_id must be text."
-        raise TypeError(message)
-    if not isinstance(batch_storage_name, str):
-        message = "Input-generation manifest batch_storage_name must be text."
-        raise TypeError(message)
-    common.paths.validate_logical_name(batch_id, label="batch_id")
-    common.paths.validate_logical_name(
-        batch_storage_name,
-        label="batch_storage_name",
-    )
-    generation_id = manifest.get("input_generation_id")
-    if not isinstance(generation_id, str):
-        message = "Input-generation manifest input_generation_id must be text."
-        raise TypeError(message)
-    common.paths.validate_logical_name(generation_id, label="input_generation_id")
-    storage_root = common.paths.resolve_generation_input_metadata_storage_root(directory, batch_storage_name, generation_id)
-    return batch_id, batch_storage_name, storage_root
-
-
-@dataclass(frozen=True, slots=True)
-class _InputBatchEnvelope:
-    """Hold validated batch identity before any per-case reconstruction."""
-
-    directory: Path
-    raw_directory: Path
-    manifest: Mapping[str, Any]
-    resolved_config: Mapping[str, Any]
-    parameter_metadata: Mapping[str, Any]
-
-
-def _load_input_batch_envelope(
-    directory: Path | str,
-    *,
-    raw_directory: Path | str | None,
-    expected_input_generation_id: str | None,
-) -> _InputBatchEnvelope:
-    """Validate immutable batch identity before bounded case reconstruction."""
+def _load_input_source(directory: Path | str, *, expected_input_generation_id: str | None) -> tuple[InputSource, Path]:
+    """Return one validated batch identity without its cases, and the material directory that holds them."""
     metadata_candidate = Path(directory).expanduser()
     if metadata_candidate.is_symlink():
         message = f"Input-generation metadata directory is an unsafe symbolic link: {metadata_candidate}"
         raise ValueError(message)
     directory = metadata_candidate.resolve()
-    if not directory.is_dir():
-        message = f"Input-generation metadata directory does not exist: {directory}"
-        raise ValueError(message)
     manifest_path = directory / "input_generation_manifest.json"
     resolved_path = directory / "resolved_generation_config.json"
     if not manifest_path.is_file() or manifest_path.is_symlink() or not resolved_path.is_file() or resolved_path.is_symlink():
@@ -561,115 +407,33 @@ def _load_input_batch_envelope(
         raise ValueError(message)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     resolved = json.loads(resolved_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, Mapping) or not isinstance(
-        resolved,
-        Mapping,
-    ):
-        message = "Input-generation manifest and resolved configuration must be JSON objects."
-        raise TypeError(message)
-    _validate_input_manifest_shape(
-        manifest,
-        expected_input_generation_id=expected_input_generation_id,
-    )
-    generation_id = manifest["input_generation_id"]
-    if compute_input_generation_id(manifest) != generation_id:
-        message = "Input-generation manifest disagrees with its deterministic source identity."
-        raise ValueError(message)
-    batch_id, batch_storage_name, storage_root = _validated_batch_locators(
-        manifest,
-        directory,
-    )
+    _validate_input_manifest(manifest, expected_input_generation_id=expected_input_generation_id)
     if common.serialization.canonical_json_sha256(resolved) != manifest["resolved_config_sha256"]:
         message = "Resolved generation configuration digest disagrees with the input manifest."
         raise ValueError(message)
-    profile_id = manifest.get("simulation_profile")
-    material = resolved.get("material")
-    if (
-        not isinstance(profile_id, str)
-        or resolved.get("simulation_profile") != profile_id
-        or resolved.get("campaign_id") != manifest["campaign_id"]
-        or resolved.get("campaign_purpose") != manifest["campaign_purpose"]
-        or resolved.get("sampling_regime") != manifest["sampling_regime"]
-        or not isinstance(resolved.get("sampling"), Mapping)
-        or resolved["sampling"].get("recipe") not in {*sampling_service.SOBOL_DESIGN_RECIPES, sampling_service.POINT_LIST_DESIGN_RECIPE}
-        or manifest.get("case_contract_digest") != case_service.CASE_CONTRACT_DIGEST
-        or not isinstance(resolved.get("reference_template"), Mapping)
-        or resolved["reference_template"].get("sha256") != manifest["template_sha256"]
-        or not isinstance(manifest.get("template_relative_path"), str)
-        or not isinstance(material, Mapping)
-        or material.get("material_family") != manifest["material_family"]
-        or not isinstance(resolved.get("registry_metadata"), Mapping)
-    ):
-        message = "Resolved generation configuration does not bind the input manifest."
+    batch_storage_name = common.paths.validate_logical_name(manifest["batch_storage_name"], label="batch_storage_name")
+    generation_id = str(manifest["input_generation_id"])
+    storage_root = common.paths.resolve_generation_input_metadata_storage_root(directory, batch_storage_name, generation_id)
+    raw_directory = common.paths.resolve_generation_cases_directory(batch_storage_name, storage_root=storage_root)
+    if raw_directory.is_symlink() or not raw_directory.is_dir():
+        message = f"Canonical input raw batch is missing or unsafe: {raw_directory}"
         raise ValueError(message)
-    profiles.resolve_profile(profile_id)
-    scientific_digest = config_service.compute_scientific_config_digest(resolved)
-    case_input_digest = config_service.compute_case_input_config_digest(resolved)
-    expected_batch_name, locator_regime = config_service.resolve_batch_locators(
-        profile_id,
-        str(manifest["material_family"]),
-        str(manifest["sampling_regime"]),
-        resolved,
-    )
-    replacement_design = resolved.get("replacement_design")
-    stored_locator_regime = replacement_design.get("batch_locator_regime") if isinstance(replacement_design, Mapping) else None
-    storage_parts = common.paths.campaign_batch_parts(batch_storage_name)
-    if storage_parts is None:
-        message = f"Input manifest batch locator is not a campaign locator: {batch_storage_name!r}."
-        raise ValueError(message)
-    if (
-        (locator_regime != manifest["sampling_regime"] and stored_locator_regime != locator_regime)
-        or scientific_digest != manifest["scientific_config_digest"]
-        or scientific_digest != manifest["batch_identity"]
-        or case_input_digest != manifest["case_input_config_digest"]
-        or expected_batch_name != manifest["batch_name"]
-        or config_service.build_batch_id(
-            expected_batch_name,
-            scientific_digest,
-        )
-        != batch_id
-        or f"source~{profile_id}~{storage_parts[1]}~{manifest['material_family']}~{locator_regime}" != batch_storage_name
-    ):
-        message = "Resolved generation identities do not bind the input manifest."
-        raise ValueError(message)
-    if raw_directory is None:
-        raw_directory = common.paths.resolve_generation_input_generation_cases_directory(
-            batch_storage_name,
-            str(generation_id),
-            storage_root=storage_root,
-        )
-    raw_candidate = Path(raw_directory).expanduser()
-    if raw_candidate.is_symlink():
-        message = f"Canonical input raw batch is an unsafe symbolic link: {raw_candidate}"
-        raise ValueError(message)
-    raw = raw_candidate.resolve()
-    if not raw.is_dir():
-        message = f"Canonical input raw batch is missing or unsafe: {raw}"
-        raise ValueError(message)
-    expected_raw = common.paths.resolve_generation_input_generation_cases_directory(
-        batch_storage_name,
-        str(generation_id),
-        storage_root=storage_root,
-    )
-    if raw != expected_raw:
-        message = "Input-generation raw directory must use its exact current generation identity."
-        raise ValueError(message)
-    return _InputBatchEnvelope(
+    source = InputSource(
+        source_id=generation_id,
+        source_kind="input_generated",
+        profile_id=str(manifest["simulation_profile"]),
+        batch_id=str(manifest["batch_id"]),
+        batch_storage_name=batch_storage_name,
+        batch_identity=str(manifest["batch_identity"]),
+        material_family=str(manifest["material_family"]),
+        sampling_regime=str(manifest["sampling_regime"]),
+        campaign_purpose=str(manifest["campaign_purpose"]),
         directory=directory,
-        raw_directory=raw,
-        manifest=manifest,
-        resolved_config=resolved,
-        parameter_metadata=resolved["registry_metadata"],
+        cases=(),
+        _manifest=_freeze_json_evidence(manifest),
+        _resolved_config=_freeze_json_evidence(resolved),
     )
-
-
-def _raise_for_execution_artifact(*roots: Path) -> None:
-    """Preserve exact artifact classification only after layout evidence conflicts."""
-    for root in roots:
-        for name in _INPUT_EXECUTION_ARTIFACT_NAMES:
-            if next(root.rglob(name), None) is not None:
-                message = f"Input-generated raw evidence contains an execution or success artifact under {root}: {name}."
-                raise ValueError(message)
+    return source, raw_directory.resolve()
 
 
 def _input_case_directory(raw_directory: Path, case_id: str) -> Path:
@@ -677,224 +441,85 @@ def _input_case_directory(raw_directory: Path, case_id: str) -> Path:
     return common.paths.resolve_generation_case_inputs_directory(raw_directory / case_id)
 
 
-def _validate_input_case_record(
-    envelope: _InputBatchEnvelope,
-    record: Any,
+def _case_reference(
+    source: InputSource,
+    raw_directory: Path,
+    record: Mapping[str, Any],
     index: int,
     *,
     validation_depth: Literal["evidence", "full"],
-) -> Mapping[str, Any]:
-    """Validate one manifest-selected case without rebuilding its batch."""
-    manifest = envelope.manifest
-    if isinstance(record, Mapping) and isinstance(record.get("case_id"), str):
-        # Refuse CSV-only cases from before the input store with the store's regeneration instruction, before any generic record check.
-        case_service.require_input_store(_input_case_directory(envelope.raw_directory, record["case_id"]))
-    if (
-        not isinstance(record, Mapping)
-        or set(record) != INPUT_CASE_RECORD_KEYS
-        or record.get("case_index") != index
-        or not isinstance(record.get("case_id"), str)
-        or not isinstance(record.get("case_input_id"), str)
-        or not isinstance(record.get("simulation_case_id"), str)
-        or not isinstance(record.get("case_json_sha256"), str)
-        or not isinstance(record.get("seed_evidence_sha256"), str)
-        or not isinstance(record.get("input_files"), Mapping)
-        or not isinstance(record.get("input_store"), Mapping)
-    ):
+) -> InputCaseReference:
+    """Bind one manifest-selected case to its files; ``full`` depth hashes them, ``evidence`` depth compares identities and sizes."""
+    if set(record) != INPUT_CASE_RECORD_KEYS or record["case_index"] != index:
         message = "Input-generation case identity or hash inventory is invalid."
         raise ValueError(message)
-    case_id = str(record["case_id"])
-    case_directory = _input_case_directory(envelope.raw_directory, case_id)
-    case_payload_path = case_directory / common.paths.GENERATION_CASE_PAYLOAD_FILENAME
+    case_directory = _input_case_directory(raw_directory, record["case_id"])
+    store_path = case_service.require_input_store(case_directory)
+    payload_path = case_directory / common.paths.GENERATION_CASE_PAYLOAD_FILENAME
     try:
-        case_payload_bytes = case_payload_path.read_bytes()
-        case_payload = json.loads(case_payload_bytes)
+        payload_bytes = payload_path.read_bytes()
+        payload = json.loads(payload_bytes)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        message = f"Canonical raw case payload is unreadable: {case_payload_path}"
+        message = f"Canonical raw case payload is unreadable: {payload_path}"
         raise ValueError(message) from error
-    if not isinstance(case_payload, dict):
-        message = f"Canonical raw case payload must be a JSON object: {case_payload_path}"
-        raise TypeError(message)
-    if validation_depth == "full" and hashlib.sha256(case_payload_bytes).hexdigest() != record["case_json_sha256"]:
-        message = f"Canonical raw case payload digest disagrees with its manifest: {case_payload_path}"
+    if validation_depth == "full" and hashlib.sha256(payload_bytes).hexdigest() != record["case_json_sha256"]:
+        message = f"Canonical raw case payload digest disagrees with its manifest: {payload_path}"
         raise ValueError(message)
-    case_service.validate_case_payload_schema(case_payload)
-    schedule_service.require_current_startup_record(case_payload)  # evidence depth never revalidates the schedule
-    case_bindings = {
-        "simulation_profile": manifest["simulation_profile"],
-        "batch_id": manifest["batch_id"],
-        "batch_identity": manifest["batch_identity"],
-        "scientific_config_digest": manifest["scientific_config_digest"],
-        "case_input_config_digest": manifest["case_input_config_digest"],
-        "material_family": manifest["material_family"],
-        "sampling_regime": manifest["sampling_regime"],
-    }
-    template = case_payload.get("template")
+    case_service.validate_case_payload_schema(payload)
+    manifest = source.manifest_payload()
+    batch_fields = (
+        "simulation_profile",
+        "batch_id",
+        "batch_identity",
+        "scientific_config_digest",
+        "case_input_config_digest",
+        "material_family",
+        "sampling_regime",
+    )
+    case_fields = ("case_index", "case_id", "case_input_id", "simulation_case_id", "input_files")
     if (
-        any(case_payload.get(key) != value for key, value in case_bindings.items())
-        or not isinstance(template, Mapping)
-        or template.get("relative_path") != manifest["template_relative_path"]
-        or template.get("sha256") != manifest["template_sha256"]
+        any(payload[key] != manifest[key] for key in batch_fields)
+        or any(payload[key] != record[key] for key in case_fields)
+        or payload["template"].get("relative_path") != manifest["template_relative_path"]
+        or payload["template"].get("sha256") != manifest["template_sha256"]
+        or common.serialization.canonical_json_sha256(payload["seed_evidence"]) != record["seed_evidence_sha256"]
     ):
-        message = f"Canonical raw case source identity disagrees with its manifest: {case_payload_path}"
+        message = f"Canonical raw case source identity disagrees with its manifest: {payload_path}"
         raise ValueError(message)
-    entries = tuple(case_directory.iterdir()) if case_directory.is_dir() and not case_directory.is_symlink() else ()
+    entries = tuple(case_directory.iterdir())
     if {entry.name for entry in entries} != {
         common.paths.GENERATION_CASE_PAYLOAD_FILENAME,
         common.paths.GENERATION_INPUT_REFERENCE_FILENAME,
         common.paths.GENERATION_INPUT_STORE_FILENAME,
     } or any(not entry.is_file() or entry.is_symlink() for entry in entries):
-        _raise_for_execution_artifact(case_directory)
-        message = f"Canonical raw case layout is invalid: {case_directory}"
+        message = f"Canonical raw case layout is invalid, it holds {sorted(entry.name for entry in entries)}: {case_directory}"
         raise ValueError(message)
-    return case_payload
-
-
-def _load_input_batch_metadata(
-    directory: Path | str,
-    *,
-    raw_directory: Path | str | None = None,
-    expected_input_generation_id: str | None = None,
-    validation_depth: Literal["evidence", "full"] = "full",
-) -> _InputBatchMetadata:
-    """Validate one input batch through identity and exact raw membership."""
-    envelope = _load_input_batch_envelope(
-        directory,
-        raw_directory=raw_directory,
-        expected_input_generation_id=expected_input_generation_id,
-    )
-    records = envelope.manifest["cases"]
-    indices = envelope.manifest["case_indices"]
-    normalized_records: list[Mapping[str, Any]] = []
-    case_payloads: list[Mapping[str, Any]] = []
-    expected_names: set[str] = set()
-    for record, index in zip(records, indices, strict=True):
-        case_payload = _validate_input_case_record(
-            envelope,
-            record,
-            index,
-            validation_depth=validation_depth,
-        )
-        expected_names.add(str(record["case_id"]))
-        normalized_records.append(record)
-        case_payloads.append(case_payload)
-    try:
-        # A campaign material holds its cases beside the reserved _record/ and nothing else.
-        observed_entries = common.paths.generation_material_case_directories(envelope.raw_directory)
-    except ValueError:
-        observed_entries = None
-    observed_names = set() if observed_entries is None else {entry.name for entry in observed_entries}
-    if (
-        observed_entries is None
-        or len(expected_names) != len(records)
-        or not expected_names.issubset(observed_names)
-        or any(not _input_case_directory(envelope.raw_directory, case_id).is_dir() for case_id in expected_names)
-    ):
-        message = "Input-generation raw case membership is not exact."
-        raise ValueError(message)
-    return _InputBatchMetadata(
-        directory=envelope.directory,
-        raw_directory=envelope.raw_directory,
-        manifest=envelope.manifest,
-        resolved_config=envelope.resolved_config,
-        records=tuple(normalized_records),
-        case_payloads=tuple(case_payloads),
-        parameter_metadata=envelope.parameter_metadata,
-    )
-
-
-def _is_hash_record(value: Any) -> bool:
-    """Return whether one value is an exact ``sha256``/``size_bytes`` identity record."""
-    if not isinstance(value, Mapping) or set(value) != {"sha256", "size_bytes"}:
-        return False
-    size_bytes, digest = value["size_bytes"], value["sha256"]
-    return (
-        not isinstance(size_bytes, bool)
-        and isinstance(size_bytes, int)
-        and size_bytes >= 0
-        and isinstance(digest, str)
-        and len(digest) == _SHA256_LENGTH
-        and all(character in "0123456789abcdef" for character in digest)
-    )
-
-
-def _bounded_case_records(
-    records: tuple[Mapping[str, Any], ...],
-    maximum: int | None,
-) -> tuple[Mapping[str, Any], ...]:
-    """Return the first deterministic bounded case records."""
-    if maximum is not None and (isinstance(maximum, bool) or not isinstance(maximum, int) or maximum < 1):
-        message = "max_cases_per_source must be a positive integer when supplied."
-        raise ValueError(message)
-    return records if maximum is None else records[:maximum]
-
-
-def _case_reference(
-    *,
-    source: InputSource,
-    record: Mapping[str, Any],
-    case_payload: Mapping[str, Any],
-    case_directory: Path,
-    parameter_metadata: Mapping[str, Any] | None,
-    validation_depth: Literal["evidence", "full"],
-) -> InputCaseReference:
-    """Bind one case from admitted metadata with optional byte validation."""
-    if validation_depth not in {"evidence", "full"}:
-        message = f"Unsupported input admission depth: {validation_depth!r}."
-        raise ValueError(message)
-    payload_path = case_directory / "case.json"
-    identity_fields = (
-        "case_index",
-        "case_id",
-        "case_input_id",
-        "simulation_case_id",
-    )
-    if any(case_payload.get(key) != record[key] for key in identity_fields):
-        message = "Input source case.json disagrees with metadata identity evidence."
-        raise ValueError(message)
-    input_files = record["input_files"]
-    if case_payload.get("input_files") != input_files or any(case_payload.get(key) != getattr(source, key) for key in ("batch_id", "batch_identity")):
-        message = "Input source case.json disagrees with source metadata evidence."
-        raise ValueError(message)
-    if common.serialization.canonical_json_sha256(case_payload.get("seed_evidence")) != record["seed_evidence_sha256"]:
-        message = "Input source case.json disagrees with metadata hash inventory."
-        raise ValueError(message)
-    if not all(_is_hash_record(identity) for identity in input_files.values()):
-        message = f"Input source COMSOL input identities are malformed: {case_directory}"
-        raise ValueError(message)
-    store = record["input_store"]
-    store_path = case_service.require_input_store(case_directory)
-    if (
-        not _is_hash_record(store)
-        or store_path.stat().st_size != store["size_bytes"]
-        or (validation_depth == "full" and common.serialization.file_sha256(store_path) != store["sha256"])
+    store_identity = case_service.InputStoreIdentity(sha256=record["input_store"]["sha256"], size_bytes=record["input_store"]["size_bytes"])
+    if store_path.stat().st_size != store_identity.size_bytes or (
+        validation_depth == "full" and common.serialization.file_sha256(store_path) != store_identity.sha256
     ):
         message = f"Input source store hash or size disagrees with metadata: {store_path}"
         raise ValueError(message)
-    store_identity = case_service.InputStoreIdentity(sha256=store["sha256"], size_bytes=store["size_bytes"])
-    if validation_depth == "full" and source.profile_id == profiles.TRANSIENT_DRYING_PROFILE:
-        # Bind like raw-case admission; the store hash recorded in the metadata already binds its content, so no CSV render.
-        _validate_schedule(case_payload, case_service.read_verified_store(case_directory, case_payload, store_identity=store_identity))
     return InputCaseReference(
-        source.source_id,
-        source.source_kind,
-        source.profile_id,
-        source.batch_id,
-        source.batch_storage_name,
-        source.batch_identity,
-        source.material_family,
-        source.sampling_regime,
-        source.campaign_purpose,
-        str(record["case_id"]),
-        int(record["case_index"]),
-        str(record["case_input_id"]),
-        str(record["simulation_case_id"]),
-        str(record["case_json_sha256"]),
-        payload_path.stat().st_size,
-        store_identity,
-        case_directory,
-        parameter_metadata,
-        json.dumps(case_payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
+        source_id=source.source_id,
+        source_kind=source.source_kind,
+        profile_id=source.profile_id,
+        batch_id=source.batch_id,
+        batch_storage_name=source.batch_storage_name,
+        batch_identity=source.batch_identity,
+        material_family=source.material_family,
+        sampling_regime=source.sampling_regime,
+        campaign_purpose=source.campaign_purpose,
+        case_id=str(record["case_id"]),
+        case_index=index,
+        case_input_id=str(record["case_input_id"]),
+        simulation_case_id=str(record["simulation_case_id"]),
+        case_json_sha256=str(record["case_json_sha256"]),
+        case_json_size_bytes=len(payload_bytes),
+        store_identity=store_identity,
+        case_directory=case_directory,
+        parameter_metadata=source.resolved_config_evidence()["registry_metadata"],
+        _case_payload_json=json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
     )
 
 
@@ -902,138 +527,41 @@ def admit_input_case_evidence(
     directory: Path | str,
     case_index: int,
     *,
-    raw_directory: Path | str | None = None,
     expected_input_generation_id: str | None = None,
     validation_depth: Literal["evidence", "full"] = "full",
 ) -> InputCaseReference:
-    """Admit one selected immutable case without reconstructing its batch."""
-    if isinstance(case_index, bool) or not isinstance(case_index, int) or case_index < 1:
-        message = "Input case index must be a positive integer."
+    """Admit one selected immutable case without reading the other cases of its batch."""
+    source, raw_directory = _load_input_source(directory, expected_input_generation_id=expected_input_generation_id)
+    manifest = source.manifest_payload()
+    if case_index not in manifest["case_indices"]:
+        message = f"Input manifest does not declare case index {case_index}."
         raise ValueError(message)
-    envelope = _load_input_batch_envelope(
-        directory,
-        raw_directory=raw_directory,
-        expected_input_generation_id=expected_input_generation_id,
-    )
-    matches = [
-        record
-        for record, index in zip(
-            envelope.manifest["cases"],
-            envelope.manifest["case_indices"],
-            strict=True,
-        )
-        if index == case_index
-    ]
-    if len(matches) != 1:
-        message = f"Input manifest does not declare exactly one case index {case_index}."
-        raise ValueError(message)
-    record = matches[0]
-    case_payload = _validate_input_case_record(
-        envelope,
-        record,
-        case_index,
-        validation_depth=validation_depth,
-    )
-    manifest = envelope.manifest
-    provisional = InputSource(
-        str(manifest["input_generation_id"]),
-        "input_generated",
-        str(manifest["simulation_profile"]),
-        str(manifest["batch_id"]),
-        str(manifest["batch_storage_name"]),
-        str(manifest["batch_identity"]),
-        str(manifest["material_family"]),
-        str(manifest["sampling_regime"]),
-        str(manifest["campaign_purpose"]),
-        envelope.directory,
-        (),
-        _freeze_json_evidence(manifest),
-        _freeze_json_evidence(envelope.resolved_config),
-    )
-    case_id = str(record["case_id"])
-    return _case_reference(
-        source=provisional,
-        record=record,
-        case_payload=case_payload,
-        case_directory=_input_case_directory(envelope.raw_directory, case_id),
-        parameter_metadata=envelope.parameter_metadata,
-        validation_depth=validation_depth,
-    )
+    record = manifest["cases"][manifest["case_indices"].index(case_index)]
+    return _case_reference(source, raw_directory, record, case_index, validation_depth=validation_depth)
 
 
 def admit_input_batch_source(
     directory: Path | str,
     *,
-    maximum_cases: int | None = None,
-    raw_directory: Path | str | None = None,
     expected_input_generation_id: str | None = None,
     validation_depth: Literal["evidence", "full"] = "full",
 ) -> InputSource:
     """Admit one canonical source with metadata-only or full byte checks."""
-    if validation_depth not in {"evidence", "full"}:
-        message = f"Unsupported input admission depth: {validation_depth!r}."
-        raise ValueError(message)
-    metadata = _load_input_batch_metadata(
-        directory,
-        raw_directory=raw_directory,
-        expected_input_generation_id=expected_input_generation_id,
-        validation_depth=validation_depth,
-    )
-    manifest = metadata.manifest
-    provisional = InputSource(
-        str(manifest["input_generation_id"]),
-        "input_generated",
-        str(manifest["simulation_profile"]),
-        str(manifest["batch_id"]),
-        str(manifest["batch_storage_name"]),
-        str(manifest["batch_identity"]),
-        str(manifest["material_family"]),
-        str(manifest["sampling_regime"]),
-        str(manifest["campaign_purpose"]),
-        metadata.directory,
-        (),
-        _freeze_json_evidence(manifest),
-        _freeze_json_evidence(metadata.resolved_config),
-    )
-    bounded_records = _bounded_case_records(metadata.records, maximum_cases)
+    source, raw_directory = _load_input_source(directory, expected_input_generation_id=expected_input_generation_id)
+    manifest = source.manifest_payload()
+    # A campaign material holds its cases beside the reserved _record/ and nothing else.
+    common.paths.generation_material_case_directories(raw_directory)
     references = tuple(
-        _case_reference(
-            source=provisional,
-            record=record,
-            case_payload=case_payload,
-            case_directory=_input_case_directory(metadata.raw_directory, str(record["case_id"])),
-            parameter_metadata=metadata.parameter_metadata,
-            validation_depth=validation_depth,
-        )
-        for record, case_payload in zip(
-            bounded_records,
-            metadata.case_payloads[: len(bounded_records)],
-            strict=True,
-        )
+        _case_reference(source, raw_directory, record, index, validation_depth=validation_depth)
+        for record, index in zip(manifest["cases"], manifest["case_indices"], strict=True)
     )
-    return InputSource(
-        provisional.source_id,
-        provisional.source_kind,
-        provisional.profile_id,
-        provisional.batch_id,
-        provisional.batch_storage_name,
-        provisional.batch_identity,
-        provisional.material_family,
-        provisional.sampling_regime,
-        provisional.campaign_purpose,
-        provisional.directory,
-        references,
-        provisional.manifest_payload(),
-        provisional.resolved_config_evidence(),
-    )
+    return replace(source, cases=references)
 
 
 def discover_input_batches(
     storage_root: Path | str | None = None,
     *,
     task: str | None = None,
-    max_sources: int | None = None,
-    max_cases_per_source: int | None = None,
     validation_depth: Literal["evidence", "full"] = "full",
 ) -> InputSourceDiscovery:
     """
@@ -1042,9 +570,6 @@ def discover_input_batches(
     Arbitrary raw directories are never discovery candidates. Adapter arrays
     remain unloaded until selection.
     """
-    if max_sources is not None and (isinstance(max_sources, bool) or not isinstance(max_sources, int) or max_sources < 1):
-        message = "max_sources must be a positive integer when supplied."
-        raise ValueError(message)
     tasks = profiles.available_profiles() if task is None else (profiles.resolve_profile(task).id,)
     storage = common.paths.get_storage_root(storage_root=storage_root).expanduser().resolve()
     canonical = (path for task_name in tasks for path in common.paths.generation_design_directories(task_name, storage_root=storage))
@@ -1061,14 +586,8 @@ def discover_input_batches(
     sources: list[InputSource] = []
     issues: list[InputDiscoveryIssue] = []
     for directory in candidates:
-        if max_sources is not None and len(sources) >= max_sources:
-            break
         try:
-            source = admit_input_batch_source(
-                directory,
-                maximum_cases=max_cases_per_source,
-                validation_depth=validation_depth,
-            )
+            source = admit_input_batch_source(directory, validation_depth=validation_depth)
         except (
             OSError,
             TypeError,
@@ -1093,9 +612,6 @@ def admit_input_case_reference(
     reference: InputCaseReference,
 ) -> AdmittedInputCase:
     """Load and hash-validate one explicitly selected input-generated case."""
-    if reference.source_kind != "input_generated":
-        message = "Generation-input case references must come from input-generated batches."
-        raise ValueError(message)
     label = f"{reference.profile_id.replace('_', ' ')} / {reference.case_id}"
     return admit_input_case(
         reference.case_directory,

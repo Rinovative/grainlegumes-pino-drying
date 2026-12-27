@@ -4,8 +4,7 @@ Responsibilities:
   - Bind Dataset A, Case A, Dataset B, and Case B selectors and navigators to the shared selection
   - Default both datasets together and select the first two unique cases
   - Restrict Dataset B to the simulation profile of Dataset A
-  - Provide a local optional A/B map-scale lock, a dataset-overview selector, atlas field checkboxes, campaign-outcome filters, and the
-    Campaign A/B choice of the paired template comparison
+  - Provide a local optional A/B map-scale lock, a dataset-overview selector, atlas field checkboxes and campaign-outcome filters
   - Open the dataset-overview selector on a given Dataset and the campaign filter on a given campaign, named by its task and
     listed even without candidates
 
@@ -32,11 +31,10 @@ from . import generation_input_labels as labels
 from . import generation_input_selection as shared_selection
 from . import generation_input_sources as sources
 from . import generation_input_table_schema as table_schema
-from . import generation_input_template_comparison as template
 from .plots import generation_input_plot_atlas as atlas_plots
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     import ipywidgets as widgets
 
@@ -370,7 +368,7 @@ class DatasetControls:
 class CampaignOutcomeControls:
     """Filter a single discovered campaign checkpoint without storage reads."""
 
-    def __init__(self, catalog: sources.CampaignOutcomeCatalog, *, preferred: template.Campaign | None = None) -> None:
+    def __init__(self, catalog: sources.CampaignOutcomeCatalog, *, preferred: tuple[str, str] | None = None) -> None:
         """Retain exact candidate selection independently of successful Dataset pools; open on ``preferred``, listed even without candidates."""
         self.catalog = catalog
         dropdown = ui.controls.dropdown
@@ -474,54 +472,6 @@ class CampaignOutcomeControls:
 
     def _value_changed(self, _change: dict[str, Any]) -> None:
         """Refresh a selected evidence record or optional parameter plot."""
-        if not self._updating and self._callback is not None:
-            self._callback()
-
-
-class TemplateComparisonControls:
-    """Choose Campaign A and a Campaign B of its task that shares designs with it."""
-
-    def __init__(self, catalog: sources.CampaignOutcomeCatalog, partners: Mapping[template.Campaign, tuple[template.Campaign, ...]]) -> None:
-        """Offer the campaigns of ``partners``, the result of ``comparable_campaigns``; Campaign B starts on the first partner of A."""
-        self.catalog = catalog
-        self._partners = partners
-        self.captions = labels.campaign_display_labels(catalog.rows, self._partners)  # the dropdowns' and the table titles' names
-        texts = list(self.captions.values())
-        self.campaign_a = ui.controls.dropdown([(label, campaign) for campaign, label in self.captions.items()], description="Campaign A")
-        self.campaign_b = ui.controls.dropdown(self._b_options(), description="Campaign B", width_texts=texts)
-        self.status = ui.controls.StatusLine()
-        self.rows = (ui.panel.row(self.campaign_a, self.campaign_b),)
-        self.popovers: tuple[ViewPopover, ...] = ()
-        self._callback: Callable[[], None] | None = None
-        self._updating = False
-        self.campaign_a.observe(self._a_changed, names="value")
-        self.campaign_b.observe(self._notify, names="value")
-
-    def set_callback(self, callback: Callable[[], None]) -> None:
-        """Bind one active-view update."""
-        self._callback = callback
-
-    def comparison(self) -> template.TemplateComparison:
-        """Pair the selected campaigns over their quantities."""
-        campaign_a, campaign_b = (cast("template.Campaign", widget.value) for widget in (self.campaign_a, self.campaign_b))
-        return template.compare_templates(self.catalog.rows, campaign_a, campaign_b, quantities=template.QUANTITIES)
-
-    def _b_options(self) -> list[tuple[str, template.Campaign]]:
-        """Return the partners of the selected Campaign A."""
-        return [(self.captions[campaign], campaign) for campaign in self._partners[cast("template.Campaign", self.campaign_a.value)]]
-
-    def _a_changed(self, _change: dict[str, Any]) -> None:
-        """Offer the partners of the new Campaign A, keep Campaign B when it is one of them, then update once."""
-        options = self._b_options()
-        self._updating = True
-        try:
-            _rebind(self.campaign_b, options)
-        finally:
-            self._updating = False
-        self._notify({})
-
-    def _notify(self, _change: dict[str, Any]) -> None:
-        """Update the active view after a selection."""
         if not self._updating and self._callback is not None:
             self._callback()
 

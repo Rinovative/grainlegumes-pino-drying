@@ -1,8 +1,9 @@
 """Interpret exact admitted Generation source cases as task-owned analysis views.
 
 Responsibilities:
-  - Preserve the established steady-flow tensor and fingerprint representation
+  - Preserve the established steady-flow tensor representation
   - Materialize canonical transient cases as stored cases with their evidence, without Dataset publication
+  - Carry a parameter-OOD twin's base case, unit, tail and drawn value beside its case parameters
   - Build each transient case's completion record with the shared builder on its stored axis: the time to target is the
     first crossing of its stored ``f_wet_dm`` series through ``f_wet_dm_max``, with the solver stop and the stop offset
     recorded beside it; a record the shared completion validator refuses, or whose reached state contradicts the
@@ -28,7 +29,6 @@ import numpy as np
 import torch
 
 from src import generation
-from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
 
 from . import dataset_packages_trajectory as trajectory
@@ -41,28 +41,14 @@ if TYPE_CHECKING:
     from src.generation.runtime.generation_runtime_batch import TerminalCaseEvidence
 
 
-def _hdf5_dataset(handle: h5py.File, name: str) -> h5py.Dataset:
-    """Return one required canonical HDF5 dataset."""
-    value = handle.get(name)
-    if not isinstance(value, h5py.Dataset):
-        msg = f"Canonical HDF5 member {name!r} must be a dataset."
-        raise TypeError(msg)
-    return value
-
-
-def _string_list_attribute(dataset: h5py.Dataset, name: str) -> list[str]:
-    """Decode one required JSON string-list dataset attribute."""
-    value = dataset.attrs.get(name)
-    if isinstance(value, bytes):
-        value = value.decode("utf-8")
-    if not isinstance(value, str):
-        msg = f"Canonical HDF5 attribute {name!r} must be text."
-        raise TypeError(msg)
-    decoded = json.loads(value)
-    if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
-        msg = f"Canonical HDF5 attribute {name!r} must contain a JSON string list."
-        raise TypeError(msg)
-    return decoded
+def _named_array(handle: h5py.File, name: str, expected_names: tuple[str, ...], dtype: type[np.floating[Any]]) -> np.ndarray:
+    """Read one canonical array whose stored channels are exactly the expected ones, in order."""
+    dataset = handle[name]
+    names = tuple(json.loads(str(dataset.attrs["field_names"])))
+    if names != expected_names:
+        msg = f"Canonical HDF5 member {name!r} has fields {names}, expected {expected_names}."
+        raise ValueError(msg)
+    return np.ascontiguousarray(np.asarray(dataset, dtype=dtype))
 
 
 def _steady_flow_fields(
@@ -115,30 +101,10 @@ def _steady_flow_fields(
     )
 
 
-def _required_named_array(
-    handle: h5py.File,
-    name: str,
-    *,
-    expected_names: tuple[str, ...],
-    expected_units: tuple[str, ...],
-    field_axis: int,
-    dtype: np.dtype[Any],
-) -> np.ndarray:
-    """Read one finite canonical named array with exact field and unit order."""
-    dataset = _hdf5_dataset(handle, name)
-    names = tuple(_string_list_attribute(dataset, "field_names"))
-    units = tuple(_string_list_attribute(dataset, "units"))
-    if names != expected_names or units != expected_units:
-        msg = f"Canonical HDF5 member {name!r} has fields {names} with units {units}, expected {expected_names} with {expected_units}."
-        raise ValueError(msg)
-    values = np.asarray(dataset, dtype=dtype)
-    if values.ndim == 0 or values.shape[field_axis] != len(expected_names):
-        msg = f"Canonical HDF5 shape is invalid for {name!r}: {values.shape}."
-        raise ValueError(msg)
-    if not np.isfinite(values).all():
-        msg = f"Canonical HDF5 values are non-finite for {name!r}."
-        raise ValueError(msg)
-    return np.ascontiguousarray(values)
+def _twin_metadata(admitted: Any) -> dict[str, Any]:
+    """Return the pairing record of a parameter-OOD twin as the case metadata ``twin``; a natural case has none."""
+    twin = admitted.design_provenance.get("twin")
+    return {} if twin is None else {"twin": twin}
 
 
 def interpret_admitted_transient_source_case(admitted: Any, *, task: TaskSpec) -> dict[str, Any]:
@@ -184,7 +150,6 @@ def interpret_admitted_transient_source_case(admitted: Any, *, task: TaskSpec) -
         raise ValueError(msg)
     seed_evidence = case_payload.get("seed_evidence")
     spatial = case_payload.get("spatial_diagnostics")
-    schedule = case_payload.get("schedule_diagnostics")
     metadata = {
         "case_id": case.case_id,
         "case_index": case.case_index,
@@ -201,7 +166,7 @@ def interpret_admitted_transient_source_case(admitted: Any, *, task: TaskSpec) -
         "parameters": case_payload.get("sampled_values"),
         "parameter_units": case_payload.get("sampled_units"),
         "geometry": spatial.get("geometry") if isinstance(spatial, dict) else None,
-        "schedule_class": schedule.get("schedule_class") if isinstance(schedule, dict) else None,
+        **_twin_metadata(admitted),
     }
     return _interpret_transient_case(
         case,
@@ -236,64 +201,24 @@ def _interpret_transient_case(
     state_units = tuple(field.unit for field in transient_contract.TRANSIENT_STEP_CONTRACT.dynamic_state)
     with h5py.File(hdf5_path, "r") as handle:
         layout = trajectory.resolve_transient_case_layout(handle, hdf5_path)
-        stored = trajectory.read_stored_transient_case(
-            handle,
-            hdf5_path,
-            {"package_case_id": case.case_id, **layout.case_evidence()},
-            expected_regular_horizon=layout.configured_horizon,
-        )
+        stored = trajectory.read_stored_transient_case(handle, hdf5_path, case.case_id)
         static_names = tuple(field.name for field in profile.static_fields)
         static_units = tuple(field.unit for field in profile.static_fields)
-        static_values = _required_named_array(
-            handle,
-            "static/fields",
-            expected_names=static_names,
-            expected_units=static_units,
-            field_axis=0,
-            dtype=np.dtype(np.float32),
-        )
+        static_values = _named_array(handle, "static/fields", static_names, np.float32)
         schedule_names = tuple(field.name for field in profile.schedule_fields)
         schedule_units = tuple(field.unit for field in profile.schedule_fields)
-        schedule_values = _required_named_array(
-            handle,
-            "schedule/values",
-            expected_names=schedule_names,
-            expected_units=schedule_units,
-            field_axis=1,
-            dtype=np.dtype(np.float64),
-        )
+        schedule_values = _named_array(handle, "schedule/values", schedule_names, np.float64)
         scalar_names = tuple(field.name for field in profile.scalar_inputs)
         scalar_units = tuple(field.unit for field in profile.scalar_inputs)
-        scalar_values = _required_named_array(
-            handle,
-            "scalar/values",
-            expected_names=scalar_names,
-            expected_units=scalar_units,
-            field_axis=0,
-            dtype=np.dtype(np.float64),
-        )
+        scalar_values = _named_array(handle, "scalar/values", scalar_names, np.float64)
         global_names = generation.contracts.profiles.GLOBAL_FIELD_NAMES
         global_units = generation.contracts.profiles.GLOBAL_FIELD_UNITS
-        global_values = _required_named_array(
-            handle,
-            "global/values",
-            expected_names=global_names,
-            expected_units=global_units,
-            field_axis=1,
-            dtype=np.dtype(np.float64),
-        )
+        global_values = _named_array(handle, "global/values", global_names, np.float64)
         final_names = generation.contracts.profiles.FINAL_STATUS_FIELDS
         final_units = generation.contracts.profiles.FINAL_STATUS_UNITS
-        final_values = _required_named_array(
-            handle,
-            "final_status/values",
-            expected_names=final_names,
-            expected_units=final_units,
-            field_axis=0,
-            dtype=np.dtype(np.float64),
-        )
-        x_axis = np.asarray(_hdf5_dataset(handle, "coords/x"), dtype=np.float32)
-        y_axis = np.asarray(_hdf5_dataset(handle, "coords/y"), dtype=np.float32)
+        final_values = _named_array(handle, "final_status/values", final_names, np.float64)
+        x_axis = np.asarray(handle["coords/x"], dtype=np.float32)
+        y_axis = np.asarray(handle["coords/y"], dtype=np.float32)
     x_grid, y_grid = np.meshgrid(x_axis, y_axis)
     static_fields = {
         "x": np.ascontiguousarray(x_grid),
@@ -312,33 +237,12 @@ def _interpret_transient_case(
             "state": {name: np.ascontiguousarray(stored.exact_stop_state[index]) for index, name in enumerate(state_names)},
             "usage": transient_contract.TRANSIENT_STEP_CONTRACT.temporal.exact_stop_usage,
         }
-    expected_duration = float(stored.state_time[-1]) if stored.exact_stop_time is None else stored.exact_stop_time
-    if not np.isclose(
-        timing["physical_duration_hours"],
-        expected_duration,
-        rtol=0.0,
-        atol=layout.tolerance,
-    ):
-        msg = "Transient status duration disagrees with canonical HDF5 time evidence."
-        raise ValueError(msg)
-    if not np.isclose(
-        timing["final_wet_fraction"],
-        final_status["f_wet_dm_final"],
-        rtol=0.0,
-        atol=1.0e-12,
-    ):
-        msg = "Transient status final wet fraction disagrees with canonical HDF5 evidence."
-        raise ValueError(msg)
-    limit = timing["target_wet_fraction_limit"]
-    if limit is None:
-        msg = f"Transient case {case.case_id!r} lacks the admitted f_wet_dm_max its time to target needs."
-        raise ValueError(msg)
     try:
         completion = transient_contract.build_completion_record(
             stored.state_time,
             stored.exact_stop_time,
             global_series["f_wet_dm"],
-            limit=limit,
+            limit=timing["target_wet_fraction_limit"],
             physical_duration_hours=timing["physical_duration_hours"],
             final_wet_fraction=timing["final_wet_fraction"],
         )
@@ -398,7 +302,7 @@ def interpret_admitted_source_case(
     *,
     package_case_id: str,
     task: TaskSpec,
-) -> tuple[tuple[int, int], torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any], str]:
+) -> tuple[tuple[int, int], torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
     """Convert one exact admitted source case without fabricating a Generation batch."""
     case = admitted.case
     source = admitted.source_identity
@@ -409,16 +313,11 @@ def interpret_admitted_source_case(
     if "steady_flow" not in case_payload["available_learning_views"]:
         msg = "Source case does not expose the steady-flow learning view."
         raise ValueError(msg)
+    names = tuple(field.name for field in generation.contracts.get_profile_contract(case_payload["simulation_profile"]).static_fields)
     with h5py.File(admitted.hdf5_path, "r") as handle:
-        x_axis = np.asarray(_hdf5_dataset(handle, "coords/x"), dtype=np.float64)
-        y_axis = np.asarray(_hdf5_dataset(handle, "coords/y"), dtype=np.float64)
-        static_dataset = _hdf5_dataset(handle, "static/fields")
-        static_values = np.asarray(static_dataset, dtype=np.float32)
-        names = _string_list_attribute(static_dataset, "field_names")
-    profile = generation.contracts.get_profile_contract(case_payload["simulation_profile"])
-    if names != [field.name for field in profile.static_fields]:
-        msg = "Canonical steady-flow static HDF5 fields have invalid order."
-        raise ValueError(msg)
+        x_axis = np.asarray(handle["coords/x"], dtype=np.float64)
+        y_axis = np.asarray(handle["coords/y"], dtype=np.float64)
+        static_values = _named_array(handle, "static/fields", names, np.float32)
     static = {name: static_values[index] for index, name in enumerate(names)}
     case_inputs, case_outputs = _steady_flow_fields(static, x_axis=x_axis, y_axis=y_axis, task=task)
     inputs = torch.stack([torch.from_numpy(case_inputs[name]) for name in task.input_names])
@@ -439,15 +338,6 @@ def interpret_admitted_source_case(
         "parameters": case_payload["sampled_values"],
         "parameter_units": case_payload["sampled_units"],
         "geometry": case_payload["spatial_diagnostics"]["geometry"],
-        "schedule_class": case_payload.get("schedule_diagnostics", {}).get("schedule_class"),
+        **_twin_metadata(admitted),
     }
-    physical_source = {"package_case_id": package_case_id, **source}
-    fingerprint = identity.compute_case_fingerprint(
-        task=task,
-        case_id=package_case_id,
-        source_identity=physical_source,
-        source_metadata=metadata,
-        inputs=inputs,
-        outputs=outputs,
-    )
-    return (y_axis.size, x_axis.size), inputs, outputs, metadata, physical_source, fingerprint
+    return (y_axis.size, x_axis.size), inputs, outputs, metadata, {"package_case_id": package_case_id, **source}

@@ -5,7 +5,8 @@ Responsibilities:
   - Persist opaque fresh identities and exact-resume identities locally first
   - Publish bounded semantic config, training-event history over the committed supervised transitions, and terminal values
   - Mirror authoritative validation and physics event values without recomputation
-  - Fail closed on requested online or offline observer failures
+  - Refuse to start training when the requested online or offline session cannot be initialized
+  - Warn once on any later observer failure, mark the tracking failed and let the run go on without it
   - Keep the SDK console silent and the online SDK directory node-local, preserved in the run folder after an observer failure
   - Keep built-in system telemetry secondary to scientific metrics, and bound to the job's allocated GPUs
 
@@ -83,26 +84,14 @@ def automatic_history_metric_definitions(
     )
 
 
-class TrackingError(RuntimeError):
+class TrackingInitializationError(Exception):
     """
-    Base class for failures owned by the optional tracking boundary.
-
-    These errors describe observer initialization or local offline persistence
-    failure. They never represent local scientific-run validity.
-    """
-
-
-class TrackingInitializationError(TrackingError):
-    """
-    Represent failure to initialize an explicitly enabled session before epoch one.
+    Represent failure to initialize an explicitly enabled session before epoch one, the one tracking failure that ends a run.
 
     Raised after sanitized failure facts are persisted locally. No training
-    telemetry has been accepted by the observer at this boundary.
+    telemetry has been accepted by the observer at this boundary. It is no ``RuntimeError``, so
+    a study never reads its quoted SDK message as the allocator's out-of-memory text of a trial.
     """
-
-
-class TrackingIOError(TrackingError):
-    """Represent loss of records in an explicitly requested tracking mode."""
 
 
 class _WandbConfig(Protocol):
@@ -360,7 +349,7 @@ def build_semantic_config(
         raise TypeError(msg)
     dataset_payload, split_payload = _split_semantics(split_indices, split_indices_sha256=split_indices_sha256)
     data_config = cast("Mapping[str, Any]", config["data"])
-    loader_keys = ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "mirror")
+    loader_keys = ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "flow_reference", "inlet_pressure", "mirror")
     preprocessing = task_contract.get("preprocessing")
     physics_contract = task_contract.get("physics")
     if not isinstance(preprocessing, Mapping) or not isinstance(physics_contract, Mapping):
@@ -481,17 +470,11 @@ def build_monitor_membership(
     if settings["mode"] == "disabled" or not bool(monitor["enabled"]):
         return None
     evidence = datasets.preprocessing.splits.admit_split(split_indices).validation
-    selected = list(evidence.index_values[: int(monitor["max_cases"])])
-    digest = datasets.contracts.identity.membership_digest(
-        role="wandb_physics_monitor",
-        dataset_fingerprint=evidence.dataset["dataset_digest"],
-        sample_ids=evidence.dataset["case_ids"],
-        indices=selected,
-    )
+    sample_ids = list(evidence.case_ids[: int(monitor["max_cases"])])
     return {
-        "source_indices": selected,
-        "sample_ids": list(evidence.case_ids[: int(monitor["max_cases"])]),
-        "membership_digest": digest,
+        "source_indices": list(evidence.index_values[: len(sample_ids)]),
+        "sample_ids": sample_ids,
+        "membership_digest": datasets.preprocessing.splits.membership_digest("wandb_physics_monitor", evidence.dataset, sample_ids),
         "saved_eval_membership_digest": evidence.membership_digest,
         "max_cases": int(monitor["max_cases"]),
     }
@@ -569,12 +552,11 @@ def persisted_wandb_identity(summary: Mapping[str, Any]) -> tuple[str, int | Non
 
 @dataclass(slots=True)
 class WandbSession:
-    """Own one optional, fail-closed W&B mirror of authoritative local state."""
+    """Own one optional W&B mirror of authoritative local state; its failure is one warning, never the run's."""
 
     _run: _WandbRun | None
     objective_id: str
     objective_direction: str
-    evaluation_metric_ids: frozenset[str]
     mode: str
     run_id: str | None
     run_dir: Path
@@ -616,28 +598,34 @@ class WandbSession:
         if self.state_updater is not None:
             self.state_updater(copy.deepcopy(dict(updates)))
 
-    def _operation_failure(self, error: BaseException, *, operation: str) -> TrackingIOError:
-        """Persist sanitized context and return one fail-closed tracking error."""
-        context = _safe_error(error)
+    def _observer_failure(self, error: Exception, *, operation: str) -> None:
+        """Mark the tracking failed and warn once; the observer never ends or changes the run."""
+        if self._observer_failed:
+            return
         self._observer_failed = True
         self._failed_operation = operation
-        self._persist({"status": "failed", "failed_operation": operation, **context})
-        msg = f"Requested {self.mode} W&B {operation} failed: {context['error_class']}: {context['error_message']}"
-        return TrackingIOError(msg)
-
-    def _run_operation(self, operation: str, action: Callable[[], None]) -> bool:
-        """Apply one SDK mutation or fail the explicitly requested observer."""
-        if self._run is None or self._finished:
-            return False
-        try:
-            action()
-        except Exception as error:
-            raise self._operation_failure(error, operation=operation) from error
-        return True
+        context = _safe_error(error)
+        print(
+            f"WARNING W&B {operation} failed: {context['error_class']}: {context['error_message']}. "
+            "The run goes on without tracking; its local files stay complete.",
+            file=sys.stderr,
+            flush=True,
+        )
+        with suppress(Exception):
+            self._persist({"status": "failed", "failed_operation": operation, **context})
 
     def log_event(self, step: int, metrics: Mapping[str, float]) -> None:
+        """Mirror one training event (:meth:`_send_event`); a failed observer sends no further event and never raises."""
+        if self._run is None or self._finished or self._observer_failed:
+            return
+        try:
+            self._send_event(self._run, step, metrics)
+        except Exception as error:  # noqa: BLE001 -- W&B observes, so no failure of it may end the training
+            self._observer_failure(error, operation="history")
+
+    def _send_event(self, run: _WandbRun, step: int, metrics: Mapping[str, float]) -> None:
         """
-        Log one training event at its strictly increasing global step with only approved keys.
+        Send one training event at its strictly increasing global step with only approved keys.
 
         A resume trains the groups after its restored ``last_checkpoint.pt`` again;
         the training series of a step an earlier session already logged keep
@@ -650,18 +638,9 @@ class WandbSession:
         own step, which only counts calls; ``supervised_transitions`` (the stage's committed supervised transitions,
         a steady run's seen cases) in the payload is the x-axis, so curves of different GPUs and memory batches align.
         """
-        # Checked before the disabled return, so runs without W&B also hold the producer to the axis contract.
-        if "budget/supervised_transitions" not in metrics:
-            msg = "W&B training-event history requires budget/supervised_transitions, the x-axis."
-            raise TrackingError(msg)
-        if self._run is None or self._finished:
-            return
-        if isinstance(step, bool) or not isinstance(step, int) or step < 1:
-            msg = "W&B training-event history requires an integer global step >= 1."
-            raise TrackingError(msg)
         if self._last_logged_step is not None and step <= self._last_logged_step:
             msg = f"W&B training-event history cannot rewrite step {step}. The last successful step is {self._last_logged_step}."
-            raise TrackingError(msg)
+            raise RuntimeError(msg)
         raw_point = metrics.get("validation/point")
         point = None if raw_point is None else int(raw_point)
         send_training = self._resumed_through_step is None or step > self._resumed_through_step
@@ -678,7 +657,8 @@ class WandbSession:
 
         if send_validation:
             self._persist({"last_logged_point": point})
-        if self._run_operation("history", lambda: cast("_WandbRun", self._run).log(payload)) and send_training:
+        run.log(payload)
+        if send_training:
             self._persist({"last_logged_step": step})
 
     def _terminal_summary(  # noqa: C901, PLR0912
@@ -730,7 +710,6 @@ class WandbSession:
         if isinstance(tuning, Mapping):
             for source, target in (
                 ("study_name", "tuning/study_name"),
-                ("study_role", "tuning/study_role"),
                 ("trial_number", "tuning/trial_number"),
                 ("training_seed", "tuning/training_seed"),
                 ("sampler_seed", "tuning/sampler_seed"),
@@ -811,9 +790,10 @@ class WandbSession:
         local_summary: Mapping[str, Any] | None = None,
         error: BaseException | str | None = None,
     ) -> None:
-        """Publish terminal facts and finish exactly once, failing closed."""
+        """Publish terminal facts and finish exactly once; the ended run keeps its state whatever W&B does."""
         if self._run is None or self._finished:
             return
+        self._finished = True
         exit_code = 0 if status == "completed" else 1
         try:
             try:
@@ -828,16 +808,11 @@ class WandbSession:
             finally:
                 # The SDK hands a run left open to the next init of the process, here the next Optuna trial.
                 self._run.finish(exit_code=exit_code)
-        except Exception as failure:
-            self._finished = True
-            tracking_error = self._operation_failure(failure, operation="finish")
-            self._preserve_local_state()
-            raise tracking_error from failure
-        self._finished = True
+            self._persist({"status": "failed" if self._observer_failed else "finished", "finished_at": _utc_now()})
+        except Exception as failure:  # noqa: BLE001 -- the local run has ended; its published state stands
+            self._observer_failure(failure, operation="finish")
         if self._observer_failed:
             self._preserve_local_state()
-        terminal_tracking_status = "failed" if self._observer_failed else "finished"
-        self._persist({"status": terminal_tracking_status, "finished_at": _utc_now()})
 
 
 def initialize_wandb(
@@ -856,11 +831,6 @@ def initialize_wandb(
     objective_mapping = cast("Mapping[str, Any]", objective)
     objective_id = str(objective_mapping["id"])
     objective_direction = str(objective_mapping["direction"])
-    evaluation_metrics = cast(
-        "Sequence[Mapping[str, Any]]",
-        cast("Mapping[str, Any]", config["evaluation"])["metrics"],
-    )
-    metric_ids = frozenset(str(metric["id"]) for metric in evaluation_metrics)
     settings = cast(
         "Mapping[str, Any]",
         cast("Mapping[str, Any]", config["tracking"])["wandb"],
@@ -877,7 +847,6 @@ def initialize_wandb(
             None,
             objective_id,
             objective_direction,
-            metric_ids,
             mode,
             None,
             path,
@@ -943,7 +912,7 @@ def initialize_wandb(
         resolved_device is None and isinstance(requested_device, str) and requested_device.startswith("cuda")
     )
     history_definitions = automatic_history_metric_definitions(
-        evaluation_metrics,
+        cast("Sequence[Mapping[str, Any]]", cast("Mapping[str, Any]", config["evaluation"])["metrics"]),
         objective_id=objective_id,
         physics_training_enabled=bool(physics_config["enabled"]),
         physics_monitor_enabled=bool(monitor_settings["enabled"]),
@@ -1023,7 +992,6 @@ def initialize_wandb(
         sdk_run,
         objective_id,
         objective_direction,
-        metric_ids,
         mode,
         run_id,
         path,

@@ -10,7 +10,7 @@ Provides:
 - sampling: case-level parameter sampling and OOD allocation
 - schedule: deterministic transient boundary schedules
 - selection: deterministic selected-success and replacement-deficit accounting
-- seeding: stable seed derivation
+- seeding: stable seed derivation and the error of an infeasible draw
 """
 
 from __future__ import annotations

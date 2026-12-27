@@ -1,10 +1,11 @@
-"""Define immutable transient model-input contracts.
+"""Define immutable transient model-input and output-form contracts.
 
 Responsibilities:
   - Bind tensorization to the registered transient task and Dataset contract
   - Declare exact model channel ordering: selected input fields, the step channel, optional current time
   - Derive the equilibrium-water inputs of a state, which stand where the Dataset stores the Oswin coefficients, and
     the material inputs of a case, with the kinetics as drawn or as the rates of the equations
+  - Name the two forms of the raw model output
   - Serialize the model-facing contract for scaling and checkpoint identity
   - Compare float times and steps in hours: values cast from one stored or configured value within the time
     tolerance, the float end ``t_n + dt`` of a step within the tolerance plus the rounding of its own operands
@@ -36,6 +37,8 @@ from src.learning.learning_temporal import TemporalConditioningSpec
 
 # The model step in hours, unscaled: one hour is its fixed physical scale.
 STEP_CHANNEL: Final = "dt"
+# Each ``model.output``: the network predicts the scaled increment or the next state in the Train state scaling.
+OUTPUT_FORMS: Final = ("increment", "state")
 # The stored isotherm coefficients and the equilibrium-water inputs that take their three places in the input order.
 _OSWIN_COEFFICIENTS: Final[tuple[str, ...]] = ("A_osw", "B_osw", "C_osw")
 _EQUILIBRIUM_WATER: Final[tuple[str, ...]] = ("w_eq", "dw_eq_dT", "dw_eq_dphi")
@@ -144,10 +147,10 @@ class TransientTensorizerSpec:
 
 def material_inputs(scalars: torch.Tensor, names: tuple[str, ...]) -> torch.Tensor:
     """
-    Return the named physical material inputs ``[..., len(names)]`` of stored scalars ``[..., 8]`` in contract order.
+    Return the named physical material inputs ``[..., len(names)]`` of stored scalars ``[..., 9]`` in contract order.
 
-    The two rates are the coefficients of ``evaporation_rate`` and ``internal_transfer`` in the drying equations:
-    ``f_surf r_surf_0`` and ``(1 - f_surf) r_int_surf r_surf_0``, both in 1/s.
+    The two rates are the coefficients of ``evaporation_rate`` and ``internal_transfer`` in the drying equations at
+    ``T_kin_ref``: ``f_surf r_surf_0`` and ``(1 - f_surf) r_int_surf r_surf_0``, both in 1/s.
     """
     contract = datasets.contracts.transient.TRANSIENT_STEP_CONTRACT
     material = dict(zip((field.name for field in contract.scalar_conditioning), scalars.unbind(-1), strict=True))
@@ -167,7 +170,7 @@ def equilibrium_inputs(states: torch.Tensor, static: torch.Tensor, scalars: torc
     static : torch.Tensor
         Static conditioning ``[N, 7, Y, X]``, or ``[7, Y, X]`` of the one case all states belong to.
     scalars : torch.Tensor
-        Stored scalar conditioning ``[N, 8]``, or ``[8]`` of that one case.
+        Stored scalar conditioning ``[N, 9]``, or ``[9]`` of that one case.
     names : tuple[str, ...]
         Requested ones of ``w_eq``, ``dw_eq_dT``, ``dw_eq_dphi`` and ``equilibrium_distance`` (``w_surf - w_eq``).
 

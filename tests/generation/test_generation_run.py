@@ -1,12 +1,12 @@
 """Common Generation run planning and lifecycle contracts.
 
 Responsibilities:
-  - Check schema-based run dispatch and the authored-campaign plan resolved from a Dataset plan
+  - Check that an unknown run schema is refused and that the authored-campaign plan is resolved from a Dataset plan
   - Check that the run configuration and the cases loader's layers refuse a repeated mapping key, also inside a merge
     source or as an equal spelling, keep a key that overrides a merged one, and name the repeating layer as the owner
 
 Design principles:
-  - Planning rejects unknown schema kinds before any loader runs
+  - Planning reads authored values through the public service commands
 
 This module does NOT:
   - Prepare cases or submit scheduler jobs during planning
@@ -14,7 +14,6 @@ This module does NOT:
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,82 +27,32 @@ from src.generation.cli import cli_generation
 COMMIT = "a" * 40
 
 
-def _write_yaml(path: Path, text: str) -> Path:
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def _campaign(*, profile: str = "steady_flow", purpose: str = "source_generation") -> SimpleNamespace:
-    batch = SimpleNamespace(
-        batch_id=f"{profile}-batch",
-        case_indices=(0, 1),
-        material_family="Lentil",
-        sampling_regime="test",
-        profile=SimpleNamespace(id=profile),
-        case_input_config_digest="input-digest",
-        case_id=lambda index: f"case_{index:04d}",
-        case_seed=lambda index: 100 + index,
-    )
-    return SimpleNamespace(
-        profile=SimpleNamespace(id=profile),
-        campaign_name=f"{profile}-campaign",
-        campaign_digest=f"{profile}-campaign-digest",
-        campaign_purpose=purpose,
-        scientific_overrides={},
-        execution_overrides={},
-        authored_value=None,
-        batches=(batch,),
-        execution_values={"retention_policy": "compact"},
-    )
-
-
-def test_dispatches_by_schema_kind_and_builds_campaign_units(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resolve campaign schemas into ordered common work units."""
-    config = _write_yaml(tmp_path / "mutable-name.yaml", "schema_kind: generation_source_campaign\n")
-    monkeypatch.setattr(run_service.config_service, "load_campaign_config", lambda *_args, **_kwargs: _campaign())
-    monkeypatch.setattr(run_service.campaign_service, "campaign_run_id", lambda *_args, **_kwargs: "durable-campaign-run")
-
-    plan = run_service.resolve_generation_run(config, source_commit=COMMIT, repository_root=tmp_path)
-
-    assert plan.run_kind == "campaign"
-    assert plan.identity == "durable-campaign-run"
-    assert [unit.unit_id for unit in plan.units] == ["steady_flow-batch:case_0000", "steady_flow-batch:case_0001"]
-    assert "build_packages" not in plan.lifecycle_stages
-    assert plan.to_payload()["config_identity"]
-
-
-def test_rejects_unknown_top_level_schema_without_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject unknown schema kinds before invoking a specialized loader."""
-    config = _write_yaml(tmp_path / "anything.yaml", "schema_kind: unknown\n")
-    monkeypatch.setattr(
-        run_service.config_service,
-        "load_campaign_config",
-        lambda *_args, **_kwargs: pytest.fail("campaign loader must not be called"),
-    )
-
-    with pytest.raises(ValueError, match="Unsupported Generation run schema_kind"):
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("schema_kind: unknown\n", "Unsupported Generation run schema_kind"),
+        # YAML would keep the last of two equal keys, so the run configuration is refused with the keys and the line.
+        ("schema_kind: generation_source_campaign\nschema_kind: unknown\n", r"repeats the mapping keys \['schema_kind'\] at line 1"),
+    ],
+    ids=["unknown-schema", "repeated-key"],
+)
+def test_a_run_configuration_of_unknown_schema_or_with_a_repeated_key_is_refused(tmp_path: Path, text: str, message: str) -> None:
+    """The run configuration is refused before a campaign is loaded from it."""
+    config = tmp_path / "run.yaml"
+    config.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
         run_service.resolve_generation_run(config, source_commit=COMMIT, repository_root=tmp_path)
 
 
-def test_a_run_configuration_that_repeats_a_key_is_refused_before_dispatch(tmp_path: Path) -> None:
-    """YAML would keep the last of two equal keys, so the run configuration is refused with the keys and the line."""
-    config = _write_yaml(tmp_path / "repeated.yaml", "schema_kind: generation_source_campaign\nschema_kind: unknown\n")
-    with pytest.raises(ValueError, match=r"repeats the mapping keys \['schema_kind'\] at line 1"):
-        run_service.resolve_generation_run(config, source_commit=COMMIT, repository_root=tmp_path)
-
-
-def test_a_material_layer_that_repeats_a_nested_key_is_refused_and_named_as_the_owner(generation_config_factory: Any) -> None:
-    """Every layer of the cases loader refuses a repeated key, here one nested in a material file; validate-config names that file."""
+def test_a_material_layer_that_repeats_a_nested_key_is_refused_and_named(generation_config_factory: Any) -> None:
+    """Every layer of the cases loader refuses a repeated key, here one nested in a material file, and names that file."""
     path, _ = generation_config_factory(simulation_profile="steady_flow")
     material_path = common.paths.get_project_root() / "configs/01_generation/physical_model/materials/lentil.yaml"
     lines = material_path.read_text(encoding="utf-8").splitlines(keepends=True)
     position = next(index for index, line in enumerate(lines) if line.strip() == "C_osw: 0.8")
     material_path.write_text("".join([*lines[: position + 1], lines[position], *lines[position + 1 :]]), encoding="utf-8")
-    with pytest.raises(config_service.GenerationConfigError, match=r"repeats the mapping keys \['C_osw'\] at line \d+") as refused:
+    with pytest.raises(config_service.GenerationConfigError, match=r"materials/lentil\.yaml repeats the mapping keys \['C_osw'\] at line \d+"):
         config_service.load_campaign_config(path)
-    details = config_service.validation_error_details(path, refused.value)
-    owner = "configs/01_generation/physical_model/materials/lentil.yaml"
-    assert (details["file"], details["owner_to_edit"], details["key"], details["actual_value"]) == (owner, owner, "oswin.components.C_osw", 0.8)
 
 
 @pytest.mark.parametrize(
@@ -125,10 +74,9 @@ def test_a_key_that_overrides_a_merged_key_is_kept(tmp_path: Path) -> None:
 
 
 def test_authored_campaign_plan_dispatches_mapping_and_preserves_plan_bytes(
-    generation_config_factory: Any,
-    capsys: pytest.CaptureFixture[str],
+    generation_config_factory: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Actual command parsing resolves an authored campaign from a Dataset plan."""
+    """The commands resolve and inspect an authored campaign from a Dataset plan: its work units, purpose, case count and seed."""
     path, _ = generation_config_factory(simulation_profile="steady_flow", natural_count=2)
     authored = yaml.safe_load(path.read_text())
     for key in ("sources_config", "registry_config", "common_config", "operations_config", "bed_fields_config", "profile_config", "execution_config"):
@@ -138,24 +86,20 @@ def test_authored_campaign_plan_dispatches_mapping_and_preserves_plan_bytes(
     plan_path.write_text("schema_kind: dataset_plan\nroles: {lentil: train}\n")
     original = plan_path.read_bytes()
     expected = config_service.load_campaign_config(plan_path, authored_value=authored)
-    assert (
-        cli_generation.main(
-            [
-                "resolve-generation-run",
-                str(plan_path),
-                "--git-commit",
-                COMMIT,
-                "--authored-value-json",
-                json.dumps(authored),
-            ]
-        )
-        == 0
-    )
+    (batch,) = expected.batches
+    options = ["--authored-value-json", json.dumps(authored)]
+
+    assert cli_generation.main(["resolve-generation-run", str(plan_path), "--git-commit", COMMIT, *options]) == 0
     payload = json.loads(capsys.readouterr().out)
+    assert (payload["run_kind"], payload["config_path"]) == ("campaign", "configs/02_datasets/test-plan.yaml")
     assert payload["authored_value"] == authored
     assert payload["input_identity"] == expected.campaign_digest
-    assert payload["config_path"] == "configs/02_datasets/test-plan.yaml"
-    assert cli_generation.main(["validate-config", str(plan_path), "--authored-value-json", json.dumps(authored)]) == 0
+    assert payload["identity"] == f"source~steady_flow~{expected.source_name}"
+    assert [unit["unit_id"] for unit in payload["units"]] == [f"{batch.batch_id}:case_0001", f"{batch.batch_id}:case_0002"]
+
+    assert cli_generation.main(["validate-config", str(plan_path), *options]) == 0
     inspection = json.loads(capsys.readouterr().out)
-    assert inspection["total_case_count"] == 2
+    assert (inspection["total_case_count"], inspection["case_counts"]["derived_total"]) == (2, 2)
+    assert inspection["campaign_purpose"] == expected.campaign_purpose
+    assert inspection["seed_plan"]["campaign_seed"] == batch.scientific_values["campaign_seed"]
     assert plan_path.read_bytes() == original

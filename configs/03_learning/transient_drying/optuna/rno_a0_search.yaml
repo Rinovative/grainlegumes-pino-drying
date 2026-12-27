@@ -1,21 +1,11 @@
 # Role: transient_drying RNO A0 study (stage_a_only); its experiment section states only what differs from base.yaml and the RNO defaults. Edit: freely.
-# Tunes the teacher-forced A0 of the matched plan alone, without B's budget; copy the selected values into the matched experiment config under experiments/architecture_comparison/.
+# Tunes the teacher-forced A0 of the matched plan alone, without B's budget; best_config.yaml is the whole matched plan with the best trial's values. docs/05_training.md (Study rules) says how the best trials get their longer runs; the winner replaces the RNO in experiments/architecture_comparison/.
 
 study:
-  n_trials: 24  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
-  mode: stage_a_only  # Transient protocol searched by this study: the plan's A0 alone.
-  role: production  # Study role used by the experiment workflow.
+  n_trials: 21  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
   seed: 9  # Seed controlling Optuna sampling/pruning randomness.
-  budget_fraction: 0.5  # Trial budget as a fraction of the A0 budget K (training.a0.budget_epochs): 50 of 100 passes, each trial with its own cosine.
-  sampler:
-    kind: tpe  # Optuna sampler family used to propose trial values.
-    multivariate: true  # Allow the TPE sampler to model parameter interactions.
-  pruner:
-    kind: median  # Optuna pruning rule for stopping unpromising trials.
-    n_startup_trials: 5  # Completed trials before pruning decisions begin.
-    n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
-    n_warmup_steps: 4  # Start point: the first of the 20 validation points at which a trial can be pruned.
-    interval_steps: 1  # Validation-point interval between pruning checks.
+  budget_fraction: 0.25  # Trial budget as a fraction of the A0 budget K (training.a0.budget_epochs): 25 of 100 passes, each trial with its own cosine.
+  n_warmup_steps: 4  # Start point of the median pruner: the first of the 20 validation points at which a trial can be pruned.
 
 # One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
 # Admission rule (decided 13.11., before the HPO): every corner of this space must train within 2x the cost per supervised transition
@@ -24,13 +14,16 @@ study:
 # Only transient drying has an RNO study. Cut by the GPU probes (169 D3; jobs 882530 on the A6000 and 882591): 32 channels and
 # 4 layers exceed 85 % in B or run out of memory, alone or together with any other axis; 24 channels with 3 layers is the widest
 # admitted corner.
+# The ranges are the experiment plan's; configs/README.md lists the differences. The probes above did not measure more than 32 modes or the inner width 1: probe the corners on the production Dataset before the study runs.
 search_space:
-  model.params.n_modes.0: {name: modes_y, kind: categorical, values: [16, 24, 32]}
-  model.params.n_modes.1: {name: modes_x, kind: categorical, values: [16, 24, 32]}
+  model.params.n_modes.0: {name: modes_y, kind: categorical, values: [20, 24, 40, 60]}  # 24 is the configured experiment's.
+  model.params.n_modes.1: {name: modes_x, kind: categorical, values: [24, 32, 64, 96]}  # 24 is the configured experiment's.
   model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 24]}
   model.params.n_layers: {name: n_layers, kind: categorical, values: [2, 3]}
+  model.params.channel_mlp_expansion: {name: channel_mlp, kind: categorical, values: [0.5, 1.0]}  # Inner width of every Fourier block, relative to hidden_channels.
   optimizer.lr: {name: lr, kind: float, low: 1.0e-4, high: 1.0e-2, log: true}
   training.units_per_update: {name: k, kind: categorical, values: [1, 2, 4, 8, 16]}  # Whole trajectories per update.
+  temporal.sampling.rollout_length_h: {name: window_h, kind: categorical, values: [4, 8, 16, 32]}  # Hours trained with one gradient. The experiment plan's 64 h stay out by the 85 % rule: 32 h take 20 to 21 GiB per trajectory on a 48 GB card, so 64 h should need more than the 40 GiB the rule leaves; extrapolated, not measured.
 
 experiment:
   model:
@@ -49,6 +42,12 @@ experiment:
       sampling:
         mode: trajectory  # RNO trains on whole trajectories cut into consecutive windows in temporal order, the last a shorter rest window.
         rollout_length_h: 32  # Window length in hours; the hidden state carries across windows of one chain while gradients stop at each boundary.
+    b:  # The matched experiment's B and A1. No trial trains them; best_config.yaml carries them, so that it is the whole matched plan.
+      memory_batch: 1  # Whole trajectories computed at once.
+      sampling:
+        mode: trajectory  # Whole trajectories cut into end-aligned windows of the base rollout_length_h.
+    a1:
+      memory_batch: 1  # Whole trajectories computed at once, as in A0.
   run:
     device: auto  # Requested compute device; auto selects an available supported device.
   tracking:

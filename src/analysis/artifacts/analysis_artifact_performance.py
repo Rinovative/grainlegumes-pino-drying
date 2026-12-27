@@ -1,12 +1,11 @@
-"""Record bounded operational timing for Evaluation artifact workflows.
+"""Report the operational progress of Evaluation artifact workflows on the console.
 
 Responsibilities:
-  - Accumulate non-overlapping stage durations, counters and runtime measurements
+  - Accumulate non-overlapping stage durations, completed cases and forward timing
   - Report one line per finished phase, a heartbeat at most once per minute, device and process-memory evidence
-  - Validate operational performance snapshots through one closed schema
 
 Design principles:
-  - Operational telemetry remains separate from scientific artifact identity
+  - Operational telemetry is printed only and never enters an artifact
   - Missing memory observations remain unavailable rather than fabricated
   - A phase prints when it finishes, never when it starts
 
@@ -17,22 +16,22 @@ This module does NOT:
 
 from __future__ import annotations
 
-import math
 import os
 import sys
-from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Final
+from typing import TYPE_CHECKING, Final
 
 import torch
 
 from src import common
 from src.experiments import experiments_console as console
 
-_SCHEMA_KIND: Final = "evaluation_artifact_operational_performance"
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
 _KIBIBYTE: Final = 1024
 _GIBIBYTE: Final = 1024**3
 _MINIMUM_ETA_CASES: Final = 2
@@ -60,49 +59,19 @@ _PHASES: Final = frozenset(
 
 @dataclass(slots=True)
 class ArtifactPerformanceRecorder:
-    """Accumulate non-overlapping wall-clock stages and bounded runtime facts."""
+    """Accumulate non-overlapping wall-clock stages."""
 
-    device: str
-    dtype: str
     _started: float = field(default_factory=perf_counter, init=False, repr=False)
     _stage_seconds: dict[str, float] = field(default_factory=dict, init=False, repr=False)
-    _counts: dict[str, int] = field(default_factory=dict, init=False, repr=False)
-    _measurements: dict[str, float] = field(default_factory=dict, init=False, repr=False)
-    _cuda_peak_allocated_bytes: int | None = field(default=None, init=False, repr=False)
-    _cuda_peak_reserved_bytes: int | None = field(default=None, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        """Validate the runtime identity retained by operational evidence."""
-        if not isinstance(self.device, str) or not self.device:
-            message = "Artifact performance device must be non-empty text."
-            raise TypeError(message)
-        if not isinstance(self.dtype, str) or not self.dtype:
-            message = "Artifact performance dtype must be non-empty text."
-            raise TypeError(message)
 
     @contextmanager
-    def stage(self, name: str, *, announce: bool = False) -> Iterator[None]:
-        """Measure one stage and optionally emit bounded progress lines."""
-        if not isinstance(name, str) or not name or any(character.isspace() for character in name):
-            message = "Artifact performance stage names must be non-empty tokens."
-            raise ValueError(message)
-        if announce:
-            print(f"Artifact stage started: {name}", flush=True)
+    def stage(self, name: str) -> Iterator[None]:
+        """Add the duration of one block to its stage."""
         started = perf_counter()
         try:
             yield
         finally:
-            elapsed = perf_counter() - started
-            self._stage_seconds[name] = self._stage_seconds.get(name, 0.0) + elapsed
-            if announce:
-                print(f"Artifact stage completed: {name} ({elapsed:.3f} s)", flush=True)
-
-    def increment(self, name: str, value: int = 1) -> None:
-        """Add one non-negative operational count."""
-        if not isinstance(name, str) or not name or isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            message = "Artifact performance counts require a name and non-negative integer."
-            raise TypeError(message)
-        self._counts[name] = self._counts.get(name, 0) + value
+            self._stage_seconds[name] = self._stage_seconds.get(name, 0.0) + perf_counter() - started
 
     @property
     def elapsed_seconds(self) -> float:
@@ -113,65 +82,6 @@ class ArtifactPerformanceRecorder:
     def stage_seconds(self) -> Mapping[str, float]:
         """Return a read-only copy of accumulated major-phase durations."""
         return dict(self._stage_seconds)
-
-    @property
-    def counts(self) -> Mapping[str, int]:
-        """Return a read-only copy of operational counts."""
-        return dict(self._counts)
-
-    def set_measurement(self, name: str, value: float) -> None:
-        """Store one finite non-negative operational measurement."""
-        if (
-            not isinstance(name, str)
-            or not name
-            or isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-            or value < 0.0
-        ):
-            message = "Artifact performance measurements require finite non-negative values."
-            raise TypeError(message)
-        self._measurements[name] = float(value)
-
-    def set_cuda_peaks(self, *, allocated_bytes: int, reserved_bytes: int) -> None:
-        """Store process-local CUDA allocator peaks sampled by the runtime owner."""
-        if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in (allocated_bytes, reserved_bytes)):
-            message = "CUDA peak memory values must be non-negative integers."
-            raise TypeError(message)
-        self._cuda_peak_allocated_bytes = allocated_bytes
-        self._cuda_peak_reserved_bytes = reserved_bytes
-
-    def snapshot(self) -> dict[str, Any]:
-        """Return a JSON-safe operational snapshot with stage fractions."""
-        total = perf_counter() - self._started
-        stages = [
-            {
-                "name": name,
-                "seconds": seconds,
-                "total_fraction": seconds / total if total > 0.0 else 0.0,
-            }
-            for name, seconds in self._stage_seconds.items()
-        ]
-        return {
-            "schema_kind": _SCHEMA_KIND,
-            "total_seconds": total,
-            "stages": stages,
-            "counts": dict(sorted(self._counts.items())),
-            "measurements": dict(sorted(self._measurements.items())),
-            "runtime": {
-                "device": self.device,
-                "dtype": self.dtype,
-            },
-            "memory": {
-                "process_peak_rss_bytes": _peak_process_rss_bytes(),
-                "cuda_peak_allocated_bytes": self._cuda_peak_allocated_bytes,
-                "cuda_peak_reserved_bytes": self._cuda_peak_reserved_bytes,
-            },
-            "clocks": {
-                "stage_wall_clock": "time.perf_counter",
-                "cuda_inference_clock": ("torch.cuda.Event" if self.device.startswith("cuda") else "time.perf_counter"),
-            },
-        }
 
 
 def _peak_process_rss_bytes() -> int | None:
@@ -213,8 +123,9 @@ class ArtifactProgressReporter:
     total_cases: int
     split: str
     output_root: Path
-    recorder: ArtifactPerformanceRecorder = field(init=False)
+    recorder: ArtifactPerformanceRecorder = field(default_factory=ArtifactPerformanceRecorder, init=False)
     _completed_cases: int = field(default=0, init=False, repr=False)
+    _forward_calls: int = field(default=0, init=False, repr=False)
     _last_case: str | None = field(default=None, init=False, repr=False)
     _current_phase: str | None = field(default=None, init=False, repr=False)
     _failed_reported: bool = field(default=False, init=False, repr=False)
@@ -224,17 +135,6 @@ class ArtifactProgressReporter:
     _completed_work_phases: set[str] = field(default_factory=set, init=False, repr=False)
     _last_output: float = field(default_factory=perf_counter, init=False, repr=False)
     _device_label: str = field(default="", init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        """Validate bounded startup metadata and create its telemetry recorder."""
-        if not isinstance(self.total_cases, int) or isinstance(self.total_cases, bool) or self.total_cases < 1:
-            message = "Artifact progress requires a positive case count."
-            raise TypeError(message)
-        self.output_root = Path(self.output_root)
-        self.recorder = ArtifactPerformanceRecorder(
-            device=str(self.device),
-            dtype=self.dtype,
-        )
 
     def _print(self, text: str, *, to_stderr: bool = False) -> None:
         """Print and flush one line, restarting the heartbeat interval."""
@@ -295,7 +195,7 @@ class ArtifactProgressReporter:
             message = f"Artifact phase {name!r} was not started or was already completed."
             raise RuntimeError(message)
         elapsed = float(self.recorder.stage_seconds.get(name, 0.0))
-        detail = f"  {self._completed_cases} cases, {self.recorder.counts.get('forward_call_count', 0)} forwards" if name == "inference" else ""
+        detail = f"  {self._completed_cases} cases, {self._forward_calls} forwards" if name == "inference" else ""
         self._phase_done(name, elapsed, detail)
         self._completed_work_phases.add(name)
 
@@ -332,18 +232,13 @@ class ArtifactProgressReporter:
         """Record one case and print a heartbeat only when the last line is older than a minute."""
         self._completed_cases += 1
         self._last_case = case_id
-        self.recorder.increment("case_count")
-        self.recorder.increment("forward_call_count", forward_calls)
-        self.recorder.increment(
-            "timed_forward_call_count",
-            timed_forward_calls,
-        )
+        self._forward_calls += forward_calls
         self._timed_forward_calls += timed_forward_calls
         self._model_forward_seconds += model_forward_seconds
         if self._completed_cases == self.total_cases or perf_counter() - self._last_output < _HEARTBEAT_SECONDS:
             return
         elapsed = self.recorder.elapsed_seconds
-        rate = self._completed_cases / (elapsed / 60.0) if elapsed > 0.0 else 0.0
+        rate = self._cases_per_minute(elapsed)
         percent = round(100.0 * self._completed_cases / self.total_cases)
         parts = [
             f"  progress {self._completed_cases}/{self.total_cases} cases ({percent}%)",
@@ -364,7 +259,6 @@ class ArtifactProgressReporter:
         material: str,
     ) -> None:
         """Count one strictly admitted staged case without model operations."""
-        self.recorder.increment("reused_case_count")
         self.case_completed(
             case_id=case_id,
             material=material,
@@ -373,46 +267,25 @@ class ArtifactProgressReporter:
             model_forward_seconds=0.0,
         )
 
-    def update_cuda_peaks(self) -> None:
-        """Sample allocator peaks once without resetting them."""
-        if self.device.type != "cuda" or not torch.cuda.is_available():
-            return
-        self.recorder.set_cuda_peaks(
-            allocated_bytes=int(torch.cuda.max_memory_allocated(self.device)),
-            reserved_bytes=int(torch.cuda.max_memory_reserved(self.device)),
-        )
+    def _cases_per_minute(self, elapsed: float) -> float:
+        """Return the completed cases per minute of ``elapsed`` seconds."""
+        return self._completed_cases / (elapsed / 60.0) if elapsed > 0.0 else 0.0
 
-    def final_snapshot(self) -> dict[str, Any]:
-        """Finalize throughput, forward timing and memory evidence without printing."""
-        self.update_cuda_peaks()
-        total = self.recorder.elapsed_seconds
-        rate = self._completed_cases / (total / 60.0) if total > 0.0 else 0.0
-        self.recorder.set_measurement("cases_per_minute", rate)
-        # A target admitted from a complete stage timed no forward call, so it records no forward average at all.
-        if self._timed_forward_calls > 0:
-            self.recorder.set_measurement("model_forward_seconds", self._model_forward_seconds)
-            self.recorder.set_measurement("average_forward_milliseconds", 1000.0 * self._model_forward_seconds / self._timed_forward_calls)
-        return self.recorder.snapshot()
-
-    def done(self, snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Print the one-line success summary and return final telemetry."""
-        admitted = self.final_snapshot() if snapshot is None else dict(snapshot)
-        validated = validate_operational_performance(admitted)
-        memory = validated["memory"]
-        measurements = validated["measurements"]
-        gpu_peak = memory["cuda_peak_allocated_bytes"]
-        rss_peak = memory["process_peak_rss_bytes"]
+    def done(self) -> None:
+        """Print the one-line success summary."""
+        rss_peak = _peak_process_rss_bytes()
         peaks = [f"RSS peak {'unavailable' if rss_peak is None else f'{rss_peak / _GIBIBYTE:.2f} GiB'}"]
-        if gpu_peak is not None:
-            peaks.insert(0, f"GPU peak {gpu_peak / _GIBIBYTE:.2f} GiB")
-        forward = measurements.get("average_forward_milliseconds")
-        forward_text = "" if forward is None else f" | forward avg {float(forward):.2f} ms"
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            peaks.insert(0, f"GPU peak {torch.cuda.max_memory_allocated(self.device) / _GIBIBYTE:.2f} GiB")
+        # A target admitted from a complete stage timed no forward call, so it shows no forward average.
+        timed = self._timed_forward_calls
+        forward_text = f" | forward avg {1000.0 * self._model_forward_seconds / timed:.2f} ms" if timed else ""
+        total = self.recorder.elapsed_seconds
         self._print(
-            f"artifacts done | {self._completed_cases} cases | total {common.console.format_duration(float(validated['total_seconds']))}"
-            f" | {float(measurements.get('cases_per_minute', 0.0)):.2f} cases/min{forward_text} | {' | '.join(peaks)}"
+            f"artifacts done | {self._completed_cases} cases | total {common.console.format_duration(total)}"
+            f" | {self._cases_per_minute(total):.2f} cases/min{forward_text} | {' | '.join(peaks)}"
             f" | out {console.display_path(self.output_root)}"
         )
-        return validated
 
     def failure(self, *, phase: str | None = None) -> None:
         """Print one phase-aware failure line to stderr without swallowing the exception."""
@@ -436,105 +309,3 @@ class ArtifactProgressReporter:
         reserved = torch.cuda.memory_reserved(self.device) / _GIBIBYTE
         peak = torch.cuda.max_memory_allocated(self.device) / _GIBIBYTE
         return f"GPU {allocated:.2f}/{reserved:.2f} GiB | peak {peak:.2f} GiB | RSS {rss_text}"
-
-
-def validate_operational_performance(value: object) -> dict[str, Any]:
-    """Validate one bounded operational snapshot without treating it as identity."""
-    if not isinstance(value, Mapping) or set(value) != {
-        "schema_kind",
-        "total_seconds",
-        "stages",
-        "counts",
-        "measurements",
-        "runtime",
-        "memory",
-        "clocks",
-    }:
-        message = "Artifact operational performance fields do not match the schema."
-        raise ValueError(message)
-    if value["schema_kind"] != _SCHEMA_KIND:
-        message = "Artifact operational performance schema is unsupported."
-        raise ValueError(message)
-    total = value["total_seconds"]
-    if isinstance(total, bool) or not isinstance(total, (int, float)) or not math.isfinite(float(total)) or total < 0.0:
-        message = "Artifact operational total_seconds must be finite and non-negative."
-        raise ValueError(message)
-    stages = value["stages"]
-    if not isinstance(stages, list) or len(stages) != len({item.get("name") for item in stages if isinstance(item, Mapping)}):
-        message = "Artifact operational stages must be a unique ordered list."
-        raise ValueError(message)
-    for item in stages:
-        if not isinstance(item, Mapping) or set(item) != {"name", "seconds", "total_fraction"}:
-            message = "Artifact operational stage fields are invalid."
-            raise ValueError(message)
-        name = item["name"]
-        seconds = item["seconds"]
-        fraction = item["total_fraction"]
-        if (
-            not isinstance(name, str)
-            or not name
-            or isinstance(seconds, bool)
-            or not isinstance(seconds, (int, float))
-            or not math.isfinite(float(seconds))
-            or seconds < 0.0
-            or isinstance(fraction, bool)
-            or not isinstance(fraction, (int, float))
-            or not math.isfinite(float(fraction))
-            or not 0.0 <= fraction <= 1.0
-        ):
-            message = "Artifact operational stage values are invalid."
-            raise ValueError(message)
-    counts = value["counts"]
-    if not isinstance(counts, Mapping) or any(
-        not isinstance(name, str) or not name or isinstance(count, bool) or not isinstance(count, int) or count < 0 for name, count in counts.items()
-    ):
-        message = "Artifact operational counts are invalid."
-        raise ValueError(message)
-    measurements = value["measurements"]
-    if not isinstance(measurements, Mapping) or any(
-        not isinstance(name, str)
-        or not name
-        or isinstance(measurement, bool)
-        or not isinstance(measurement, (int, float))
-        or not math.isfinite(float(measurement))
-        or measurement < 0.0
-        for name, measurement in measurements.items()
-    ):
-        message = "Artifact operational measurements are invalid."
-        raise ValueError(message)
-    runtime = value["runtime"]
-    if (
-        not isinstance(runtime, Mapping)
-        or set(runtime) != {"device", "dtype"}
-        or any(not isinstance(item, str) or not item for item in runtime.values())
-    ):
-        message = "Artifact operational runtime identity is invalid."
-        raise ValueError(message)
-    memory = value["memory"]
-    if not isinstance(memory, Mapping) or set(memory) != {
-        "process_peak_rss_bytes",
-        "cuda_peak_allocated_bytes",
-        "cuda_peak_reserved_bytes",
-    }:
-        message = "Artifact operational memory fields are invalid."
-        raise ValueError(message)
-    if any(item is not None and (isinstance(item, bool) or not isinstance(item, int) or item < 0) for item in memory.values()):
-        message = "Artifact operational memory values are invalid."
-        raise ValueError(message)
-    clocks = value["clocks"]
-    if not isinstance(clocks, Mapping) or set(clocks) != {
-        "stage_wall_clock",
-        "cuda_inference_clock",
-    }:
-        message = "Artifact operational clock fields are invalid."
-        raise ValueError(message)
-    return {
-        "schema_kind": value["schema_kind"],
-        "total_seconds": float(total),
-        "stages": [dict(item) for item in stages],
-        "counts": dict(counts),
-        "measurements": dict(measurements),
-        "runtime": dict(runtime),
-        "memory": dict(memory),
-        "clocks": dict(clocks),
-    }

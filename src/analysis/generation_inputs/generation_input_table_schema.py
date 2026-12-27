@@ -3,7 +3,6 @@
 Responsibilities:
   - Group persisted parameters into airflow and drying presentation families
   - Shorten repeated parameter, field-summary, and boundary labels
-  - Expand schedule component weights into independently comparable rows
   - Preserve deterministic category and row ordering across table views
   - Group sampled campaign parameters by those sections for the parameter choice and plots
   - Head the columns of the campaign candidate, rate and failure-reason tables with display names
@@ -44,8 +43,6 @@ class TableRowSpec:
 AIRFLOW_SECTION: Final = "Airflow"
 DRYING_SECTION: Final = "Drying"
 UNCATEGORIZED_SECTION: Final = "Other"
-COMPONENT_WEIGHTS: Final = "schedule.component_weights"  # the persisted mapping; its rows and columns are COMPONENT_WEIGHTS.<name>
-COMPONENT_WEIGHT_NAMES: Final = ("smooth", "event", "trend")
 # Display headers of the campaign candidate, rate and failure-reason tables; sampled parameters keep their exact names.
 CANDIDATE_COLUMN_LABELS: Final = MappingProxyType(
     {
@@ -137,15 +134,9 @@ _PARAMETER_ROWS: Final = (
         "Inlet pressure shape",
         (
             ("pressure_bc.steepness", "Steepness"),
-            ("pressure_bc.cos_share", "Cosine share"),
-            ("pressure_bc.cos_half_waves", "Cosine half waves"),
-            ("pressure_bc.feature_count", "Feature count"),
-            ("pressure_bc.feature_sigma", "Feature width"),
-            ("pressure_bc.feature_offset", "Feature offset"),
-            ("pressure_bc.feature_bump", "Bumps"),
+            ("pressure_bc.form", "Shape form"),
+            ("pressure_bc.correlation_length", "Correlation length"),
             ("pressure_bc.linear_amp", "Linear tilt"),
-            ("pressure_bc.plateau_width", "Plateau width"),
-            ("pressure_bc.plateau_flank_max", "Plateau flank cap"),
         ),
     ),
     *_rows(
@@ -166,8 +157,12 @@ _PARAMETER_ROWS: Final = (
         DRYING_SECTION,
         "Initial state / sorption",
         (
+            ("dT_init", "Initial temperature above ambient"),
             ("T_init", "Initial temperature"),
             ("X_target_wb", "Target moisture, wet basis"),
+            ("isotherm_factor", "Isotherm factor"),
+            ("A_osw_ref", "Reference Oswin A"),
+            ("B_osw_ref", "Reference Oswin B"),
             ("A_osw", "Oswin A"),
             ("B_osw", "Oswin B"),
             ("C_osw", "Oswin C"),
@@ -183,26 +178,22 @@ _PARAMETER_ROWS: Final = (
             ("r_surf_0", "Base surface rate"),
             ("r_int_surf", "Internal/surface ratio"),
             ("f_surf", "Surface fraction"),
-            ("r_surf", "Surface rate"),
-            ("r_int", "Internal rate"),
+            ("E_a", "Activation energy"),
         ),
     ),
     *_rows(
         DRYING_SECTION,
-        "Inlet schedule",
+        "Weather and heater",
         (
-            ("T_in_base", "Temperature baseline"),
-            ("T_in_amp", "Temperature amplitude"),
-            ("omega_in_base", "Humidity-ratio baseline"),
-            ("omega_in_amp", "Humidity-ratio amplitude"),
-            ("schedule.corr", "Temperature/humidity corr."),
-            ("schedule.timescale_rel", "Smooth timescale"),
-            ("schedule.component_weights.smooth", "Smooth component weight"),
-            ("schedule.component_weights.event", "Event component weight"),
-            ("schedule.component_weights.trend", "Trend component weight"),
-            ("schedule.event_count", "Event count"),
-            ("schedule.event_duration_rel", "Event duration"),
-            ("schedule.event_width_rel", "Event width"),
+            ("weather.T_mean", "Mean ambient temperature"),
+            ("weather.rh_mean", "Ambient relative humidity"),
+            ("weather.day_half_range", "Half range of the day"),
+            ("weather.day_to_day_std", "Day-to-day std."),
+            ("weather.start_hour", "Start hour"),
+            ("heater.rise_mean", "Mean heater rise"),
+            ("heater.rise_std", "Std. of the heater rise"),
+            ("heater.timescale", "Heater timescale"),
+            ("heater.inlet_cap", "Highest heated inlet temperature"),
             ("T_amb", "Ambient temperature"),
         ),
     ),
@@ -258,7 +249,6 @@ _FIELD_ROWS: Final = (
     ),
 )
 _FIELD_SPECS: Final = MappingProxyType(dict(_FIELD_ROWS))
-FIELD_SUMMARY_ORDER: Final = tuple(name for name, _spec in _FIELD_ROWS)
 
 _BOUNDARY_ROWS: Final = (
     *_rows(

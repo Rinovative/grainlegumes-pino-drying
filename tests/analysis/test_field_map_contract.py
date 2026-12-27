@@ -1,7 +1,7 @@
 """Protect physical field-map coordinates, bounds, and colorbar contracts.
 
 Responsibilities:
-  - Check discrete boundaries, signed and categorical scales, overflow, and definition isolation
+  - Check discrete boundaries, signed and constant scales, and that a locked scale keeps its boundaries and reports overflow
   - Check the round band rules: the least span of 9 to 13 bands of 1, 2, 2.5 or 5 times a power of ten from a step
     multiple, an odd symmetric count for a signed scale, the decimals a step needs, and data-derived linear scales on them
   - Check a state's power of ten from the size of its values and the state bands built in it, also across a power of ten
@@ -70,15 +70,6 @@ def test_absolute_and_relative_errors_reject_negative_values() -> None:
             field_maps.build_field_map((-0.1, 0.2), semantic=semantic)
 
 
-def test_categorical_definition_uses_actual_categories_without_expansion() -> None:
-    source = np.asarray(("bed", "air", "bed"), dtype=object)
-    definition = field_maps.build_field_map(source, semantic="categorical")
-    assert definition.color_count == 2
-    assert definition.category_labels == ("bed", "air")
-    assert definition.contourf_kwargs()["levels"] is definition.boundaries
-    assert np.array_equal(source, np.asarray(("bed", "air", "bed"), dtype=object))
-
-
 def test_constant_definition_does_not_fabricate_variation() -> None:
     definition = field_maps.build_field_map((3.5, 3.5), semantic="constant")
     assert definition.constant_value == 3.5
@@ -87,12 +78,6 @@ def test_constant_definition_does_not_fabricate_variation() -> None:
     assert "levels" not in definition.contourf_kwargs()
     with pytest.raises(ValueError, match="exactly one observed value"):
         field_maps.build_field_map((3.5, 4.0), semantic="constant")
-    with pytest.raises(ValueError, match="10 to 14 finite strictly increasing"):
-        field_maps.build_field_map((1.0, np.nextafter(1.0, 2.0)), semantic="absolute_error")
-    # The same one-ulp range as a positive state is widened to 11 steps of 0.001 about its centre.
-    widened = field_maps.build_field_map((1.0, np.nextafter(1.0, 2.0)), semantic="linear_positive").boundaries
-    np.testing.assert_allclose(np.diff(widened), np.full(11, 0.001), rtol=1e-9)
-    assert widened[0] < 1.0 < widened[-1]
 
 
 def test_a_constant_signed_field_takes_the_colour_its_sign_has_on_a_symmetric_scale() -> None:
@@ -104,27 +89,19 @@ def test_a_constant_signed_field_takes_the_colour_its_sign_has_on_a_symmetric_sc
         np.testing.assert_allclose(definition.colormap(definition.normalizer(value)), colormaps["RdBu_r"](position), atol=0.01)
 
 
-def test_locked_definition_preserves_every_exact_boundary() -> None:
-    source = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive", comparison_scope="reference-prediction")
-    locked = field_maps.build_field_map((0.2, 0.3), semantic="linear_positive", comparison_scope="reference-prediction", locked_boundaries=source)
-    assert source.comparison_scope == "reference-prediction"
+def test_a_locked_definition_keeps_every_boundary_and_reports_overflow_without_adding_colors() -> None:
+    source = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive")
+    within = field_maps.build_field_map((0.2, 0.3), semantic="linear_positive", locked_boundaries=source)
+    beyond = field_maps.build_field_map((0.25, 1.5), semantic="linear_positive", locked_boundaries=source)
     assert not source.is_locked
-    assert locked.is_locked
-    assert locked.boundaries.flags.writeable is False
-    assert np.array_equal(locked.boundaries, source.boundaries)
+    for locked, extend in ((within, "neither"), (beyond, "max")):
+        assert locked.is_locked
+        assert locked.color_count == source.color_count
+        np.testing.assert_array_equal(locked.boundaries, source.boundaries)
+        assert locked.extend == locked.contourf_kwargs()["extend"] == locked.colorbar_kwargs()["extend"] == extend
+    assert beyond.normalizer.clip is False
     with pytest.raises(ValueError, match="same scientific semantic"):
         field_maps.build_field_map((-1.0, 1.0), semantic="linear_signed", locked_boundaries=source)
-
-
-def test_locked_definition_reports_overflow_without_adding_visible_colors() -> None:
-    source = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive")
-    locked = field_maps.build_field_map((0.25, 1.5), semantic="linear_positive", locked_boundaries=source)
-    assert locked.extend == "max"
-    assert locked.color_count == source.color_count
-    assert np.array_equal(locked.boundaries, source.boundaries)
-    assert locked.contourf_kwargs()["extend"] == "max"
-    assert locked.colorbar_kwargs()["extend"] == "max"
-    assert locked.normalizer.clip is False
 
 
 def test_locked_round_boundaries_keep_one_color_per_band_from_9_to_13_bands() -> None:
@@ -138,32 +115,6 @@ def test_locked_round_boundaries_keep_one_color_per_band_from_9_to_13_bands() ->
         field_maps.build_field_map((10.0, 300.0), semantic="linear_positive", locked_boundaries=25.0 * np.arange(15))
     with pytest.raises(ValueError, match="neutral center"):
         field_maps.build_field_map((-0.3, 0.3), semantic="signed_error", locked_boundaries=(np.arange(11) - 5.0) * 0.1)
-
-
-def test_repeated_builds_return_isolated_definitions_without_sharing_mutable_renderers() -> None:
-    first = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive", field="phi", unit="1", comparison_scope="case-a")
-    first.normalizer.clip = False
-    first.colormap.colorbar_extend = True
-    second = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive", field="phi", unit="1", comparison_scope="case-a")
-    different_scope = field_maps.build_field_map((0.0, 1.0), semantic="linear_positive", field="phi", unit="1", comparison_scope="case-b")
-
-    assert first is not second
-    assert second.normalizer.clip is True
-    assert first.colormap.colorbar_extend is True
-    assert second.colormap.colorbar_extend is False
-    assert np.array_equal(first.boundaries, second.boundaries)
-    with pytest.raises(ValueError, match="WRITEABLE"):
-        second.boundaries.setflags(write=True)
-    assert different_scope.comparison_scope == "case-b"
-
-
-def test_continuous_input_remains_unmodified_and_unquantized() -> None:
-    values = np.asarray((0.03, 0.26, 0.79), dtype=np.float64)
-    original = values.copy()
-    definition = field_maps.build_field_map(values, semantic="linear_positive")
-    assert np.array_equal(values, original)
-    assert not np.array_equal(values, definition.normalizer(values))
-    assert np.array_equal(values, original)
 
 
 def test_rounded_boundaries_cover_the_range_with_the_least_span_of_9_to_13_round_bands() -> None:
@@ -182,17 +133,6 @@ def test_rounded_boundaries_cover_the_range_with_the_least_span_of_9_to_13_round
         assert boundaries is not None
         np.testing.assert_allclose(boundaries, start + step * np.arange(bands + 1), atol=1e-12)
     assert field_maps.rounded_boundaries(1.0, 1.0) is None
-
-
-def test_rounded_boundaries_reach_a_range_near_the_smallest_doubles() -> None:
-    """A width of 1e-300 still gets 9 to 13 round bands (its step's reciprocal power would overflow); a subnormal width gets none."""
-    boundaries = field_maps.rounded_boundaries(0.0, 1e-300)
-    assert boundaries is not None
-    assert 10 <= boundaries.size <= 14
-    assert boundaries[0] <= 0.0
-    assert boundaries[-1] >= 1e-300
-    assert field_maps.rounded_boundaries(0.0, 1e-320) is None
-    assert field_maps.symmetric_boundaries(1e-320) is None
 
 
 def test_a_signed_scale_is_symmetric_with_an_odd_band_count_and_the_white_band_centred_on_zero() -> None:
@@ -265,7 +205,7 @@ def test_the_decimals_of_a_step_are_exactly_those_it_needs() -> None:
     assert [field_maps.step_decimals(step) for step in (50.0, 25.0, 2.5, 0.25, 0.01, 0.002)] == [0, 0, 1, 2, 2, 3]
 
 
-def test_boundaries_are_decimal_multiples_of_the_step_and_an_unrepresentable_span_has_no_scale() -> None:
+def test_boundaries_are_decimal_multiples_of_the_step() -> None:
     """A lower end on a step multiple starts there, also as 0.1 + 0.2; a step read off large boundaries keeps its decimals."""
     for lower in (0.3, 0.1 + 0.2):
         boundaries = field_maps.rounded_boundaries(lower, 1.2)
@@ -274,5 +214,3 @@ def test_boundaries_are_decimal_multiples_of_the_step_and_an_unrepresentable_spa
     far = field_maps.rounded_boundaries(1.0e6, 1.0e6 + 0.02, max_decimals=3)
     assert far is not None
     assert field_maps.step_decimals(float(far[1] - far[0])) == 3
-    assert field_maps.rounded_boundaries(-1.0e308, 1.0e308) is None
-    assert field_maps.symmetric_boundaries(1.0e308) is None

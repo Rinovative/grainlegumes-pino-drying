@@ -15,7 +15,6 @@ This module does NOT:
 from __future__ import annotations
 
 from src.analysis.catalog.analysis_catalog_transient import (
-    ANALYSIS_SHA256,
     GRID_SHAPE,
     production_frame,
     scaling_state,
@@ -24,4 +23,4 @@ from src.analysis.catalog.analysis_catalog_transient import (
     static_conditioning,
 )
 
-__all__ = ["ANALYSIS_SHA256", "GRID_SHAPE", "production_frame", "scaling_state", "sequence_frame", "sequence_record", "static_conditioning"]
+__all__ = ["GRID_SHAPE", "production_frame", "scaling_state", "sequence_frame", "sequence_record", "static_conditioning"]

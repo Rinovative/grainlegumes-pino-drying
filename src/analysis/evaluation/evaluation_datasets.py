@@ -17,8 +17,7 @@ Design principles:
   - A cut takes its record from the session's one cut derivation (``cut_metadata``): the run-level fields of its source, the source
     provenance as ``source_artifact_provenance``, and the membership, materials, aggregate and prediction validity of its own rows,
     so cuts holding the same cases are comparable and cuts of different materials are separate datasets
-  - A cut drawn with the session that binds its source is bound once in that session, so redraws reuse its caches; a cut drawn
-    without one stays unbound and binds only beside its source
+  - The session that binds a source builds each of its cuts once, so redraws reuse its caches
 
 This module does NOT:
   - Load artifacts, admit runs, or decide which role the workflow refuses
@@ -34,10 +33,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-import numpy as np
-
 from src.analysis.artifacts import contracts
-from src.analysis.presentation import analysis_presentation_tables as tables
 from src.analysis.presentation import dataset_selection, display_labels
 
 from . import evaluation_session
@@ -143,11 +139,9 @@ def _cut(frame: SteadyTable, keep: Sequence[bool], *, session: EvaluationSession
     """
     Return the kept rows paired with the record of a cut, whose objective is recomputed on them.
 
-    With the session that binds ``frame``, the cut is bound once in that session, so every redraw returns the same table and hits its caches.
+    The session that binds ``frame`` builds each cut once, so every redraw returns the same table and hits its caches.
     """
-    rows = frame.rows[np.asarray(keep, dtype=bool)].copy()
-    cut = tables.AnalysisTable(rows=rows, metadata=evaluation_session.cut_metadata(frame, rows))
-    return cut if session is None else session.bind_cut(frame, cut)
+    return evaluation_session.cut_table(frame, keep) if session is None else session.cut(frame, keep)
 
 
 class DisplayFrames(Mapping[str, "SteadyTable"]):

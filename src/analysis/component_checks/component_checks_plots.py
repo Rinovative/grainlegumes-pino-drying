@@ -5,9 +5,12 @@ Responsibilities:
   - Plot residual maps with the shared field-map scale contract
   - Plot derivative-backend differences and perturbation sensitivity ratios
   - Plot Fourier-mode truncation curves against the maintained mode counts
+  - Plot the measured moisture profile of a rapeseed column against its solutions
   - Plot transient balance closures, field-versus-COMSOL differences, and sorption residuals
+  - Shorten the package case IDs of finished tables and figures
 
 Design principles:
+  - Every table keys a case by its full package ID; the short label is written for display only
   - Figures consume component-check tables and never recompute physics
   - Categorical colours follow one fixed colour-blind-checked order, never a cycle
   - Logarithmic magnitude axes; one quantity per axis
@@ -33,7 +36,7 @@ from src.analysis.ui import analysis_ui_plot_layout as map_layout
 from . import component_checks_steady as steady
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     import pandas as pd
     from matplotlib.artist import Artist
@@ -59,6 +62,21 @@ _PANEL_ROW_IN: Final = (3.4, 3.0)  # cell of a row of four or five panels
 # Okabe-Ito hues in an order whose adjacent pairs pass the colour-vision-deficiency check.
 SERIES_COLORS: Final = ("#0072B2", "#D55E00", "#009E73", "#E69F00", "#CC79A7", "#56B4E9")
 MAP_BOUNDARIES: Final = tuple(float(value) for value in np.geomspace(1e-5, 1.0, 12))
+
+
+def case_labels(case_ids: Iterable[str]) -> dict[str, str]:
+    """Return the short ``material/case`` label of every package case ID, with its digest where cases of several campaigns share it."""
+    ids = tuple(dict.fromkeys(case_ids))
+    short = ["/".join(case_id.split("__")[:2]) for case_id in ids]
+    return dict(zip(ids, presentation.display_labels.unique_display_labels(short, [(case_id,) for case_id in ids]), strict=True))
+
+
+def with_case_labels(table: pd.DataFrame) -> pd.DataFrame:
+    """Return a table for display with the :func:`case_labels` of the IDs in its column, index or column level ``case``."""
+    if "case" in table.columns:
+        return table.assign(case=table["case"].map(case_labels(table["case"])))
+    labels = case_labels(value for axis in table.axes if "case" in axis.names for value in axis.get_level_values("case"))
+    return table.rename(index=labels, columns=labels)
 
 
 def series_color(position: int) -> str:
@@ -407,7 +425,7 @@ def plot_mode_curves(errors: pd.DataFrame, settings: pd.DataFrame, *, title: str
         figure_layout.set_log_scale(axis, "y")
         axis.set_xlabel(f"Number of modes along {name} (other axis complete)")
         axis.grid(visible=True, which="major", color="0.9")
-    figure_layout.label_rows_once(axes, "Relative L2 error / field std (worst case)")
+    figure_layout.label_rows_once(axes, "RMS error / field RMS (worst case)")
     field_names = [presentation.field_labels.field_label(str(field), mathtext=True) for field in fields]
     padding_names = [f"Padding {padding:g}" for padding in paddings]
     keys = [(Line2D([], [], color=series_color(position), marker="o", markersize=3), name) for position, name in enumerate(field_names)]
@@ -416,6 +434,37 @@ def plot_mode_curves(errors: pd.DataFrame, settings: pd.DataFrame, *, title: str
     handles = [handle for handle, _name in keys]
     _legend(figure, axes, extra=keys, groups={"Field": handles[: len(field_names)], "Domain padding": handles[len(field_names) :]})
     figure_layout.set_figure_title(figure, axes, title)
+    return figure
+
+
+def plot_measured_column(profiles: pd.DataFrame, measured: Sequence[tuple[float, float]]) -> Figure:
+    """
+    Plot measured moisture points against the nominal solution and the range of all solutions.
+
+    Parameters
+    ----------
+    profiles : pandas.DataFrame
+        First table of :func:`component_checks_solvers.measured_column`.
+    measured : Sequence[tuple[float, float]]
+        Depth in cm and moisture in % dry basis of every point.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        Moisture over the distance from the air inlet.
+
+    """
+    figure, axes = figure_layout.panel_figure(1, 1, panel_in=_SINGLE_PANEL_IN)
+    axis, color = axes[0, 0], series_color(0)
+    low, high, (depth, moisture) = profiles.min(axis=1), profiles.max(axis=1), zip(*measured, strict=True)
+    axis.fill_between(profiles.index, low, high, color=color, alpha=0.15, linewidth=0, label="Ends of the rate and bulk density supports")
+    axis.plot(profiles.index, profiles["nominal"], color=color, linewidth=2.0, label="Classical solver, nominal record")
+    axis.plot(depth, moisture, "o", color=series_color(1), markersize=6, label="Measured (Sharma and Muir 1974)")
+    axis.set_xlabel("Distance from the air inlet [cm]")
+    axis.set_ylabel("Grain moisture [% db]")
+    figure_layout.set_panel_title(axis, "Rapeseed column after 75 h of ventilation")
+    axis.grid(visible=True, which="major", color="0.9")
+    _legend(figure, axes)
     return figure
 
 

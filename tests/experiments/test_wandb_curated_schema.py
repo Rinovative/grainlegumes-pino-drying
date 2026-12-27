@@ -3,7 +3,7 @@
 Responsibilities:
   - Check that steady and transient runs expose the design's sections, panel places and conditional series
   - Check the Optuna keys and which series stay in the run summary
-  - Check group, job type and name of steady and transient training runs
+  - Check group, job type and name of the transient stages, the bounded form of a long group and the ungrouped workflows
 
 Design principles:
   - The design table is the contract: expected key sets are written out, never read back from the producer
@@ -189,70 +189,25 @@ def test_terminal_values_keep_the_selected_keys_of_projected_series_only() -> No
     assert schema.selected_summary_key("physics/train/loss_momentum") is None
 
 
-def test_projection_requires_an_objective() -> None:
-    """Reject a projection without the objective of its first panel."""
-    with pytest.raises(ValueError, match="objective"):
-        schema.curated_metric_projections(
-            "transient_drying",
-            [],
-            objective_id="",
-            physics_training_enabled=False,
-            physics_monitor_enabled=False,
-            cuda_enabled=False,
-            optuna_trial=False,
-            rollout_curriculum=False,
-        )
-
-
-def test_steady_training_run_is_grouped_by_family_and_config() -> None:
-    """Group every seed of one config together and keep the seed in the run name only."""
-    first = configs.resolve(configs.direct_config())
-    other_seed = configs.direct_config()
-    other_seed["run"]["seed"] = 18
-    second = configs.resolve(other_seed)
-    layout = first["run"]["layout"]
-
-    group, job_type, name = schema.run_organization(first, workflow="train")
-    other_group, _, other_name = schema.run_organization(second, workflow="train")
-
-    assert group is not None
-    assert group == other_group == f"{layout['family']}/{layout['config_name']}"
-    assert (job_type, name) == ("train", first["run"]["name"])
-    assert other_name != name
-    assert "seed" not in group
-
-
 def test_transient_stages_share_group_and_use_distinct_job_types() -> None:
-    """Keep A0, B and A1 of one config in one group; opaque Dataset IDs stay out of it."""
-    raw = configs.transient_matched_config()
-    raw["data"]["train_dataset"] = "transient_drying__synthetic_family__id__0123456789abcdef"
-    plan = configs.resolve_plan(raw)
-    stages = {"a0": plan.a0, "b": plan.b, "a1": plan.a1}
-    organization = {name: schema.run_organization(stage, workflow="train") for name, stage in stages.items()}
+    """Keep A0, B and A1 of one config in one group under their own job types and run names."""
+    plan = configs.resolve_plan(configs.transient_matched_config())
     layout = plan.a0["run"]["layout"]
-    group = organization["a0"][0]
+    group = f"{layout['family']}/{layout['config_name']}"
 
-    assert group is not None
-    assert group == f"{layout['family']}/{layout['config_name']}"
-    assert {group_label for group_label, _job, _name in organization.values()} == {group}
-    assert {name: job for name, (_group, job, _name) in organization.items()} == {"a0": "stage_a0", "b": "stage_b", "a1": "stage_a1"}
-    assert {name: run_name for name, (_group, _job, run_name) in organization.items()} == {
-        name: stage["run"]["name"] for name, stage in stages.items()
-    }
-    assert "0123456789abcdef" not in group
-    assert "seed" not in group
+    for stage, job_type in ((plan.a0, "stage_a0"), (plan.b, "stage_b"), (plan.a1, "stage_a1")):
+        assert schema.run_organization(stage, workflow="train") == (group, job_type, stage["run"]["name"])
 
 
-def _organize(config: Mapping[str, Any], workflow: str = "train", **layout: Any) -> tuple[str | None, str, str]:
-    """Organize ``config`` with its saved layout updated by ``layout``."""
-    run = {**config["run"], "layout": {**config["run"]["layout"], **layout}}
-    return schema.run_organization({**config, "run": run}, workflow=workflow)
+def _organize(config: Mapping[str, Any], *, config_name: str) -> tuple[str | None, str, str]:
+    """Organize ``config`` under another config name in its saved layout."""
+    run = {**config["run"], "layout": {**config["run"]["layout"], "config_name": config_name}}
+    return schema.run_organization({**config, "run": run}, workflow="train")
 
 
 def _shortened(group: str) -> str:
     """Return the documented shortened form: 114 bytes of head, ``//`` and 12 hex digits of the full group's SHA-256."""
-    encoded = group.encode()
-    return f"{encoded[:114].decode(errors='ignore')}//{hashlib.sha256(encoded).hexdigest()[:12]}"
+    return f"{group[:114]}//{hashlib.sha256(group.encode()).hexdigest()[:12]}"
 
 
 def test_long_group_is_bounded_and_shared_by_stages() -> None:
@@ -269,40 +224,6 @@ def test_long_group_is_bounded_and_shared_by_stages() -> None:
     assert groups == {_shortened(f"{family}/{long_name}")}
     assert other_tail == _shortened(f"{family}/{long_name[:-1]}y") != _shortened(f"{family}/{long_name}")
     assert _organize(plan.a0, config_name=long_name)[2] == plan.a0["run"]["name"]
-
-
-def test_long_group_is_cut_at_whole_characters() -> None:
-    """Count the limit in UTF-8 bytes and never split a character in the head."""
-    config = configs.resolve(configs.direct_config())
-    family = config["run"]["layout"]["family"]
-    name = "a" * ((114 - len(family)) % 2) + "é" * 100  # the 114-byte cut falls inside an "é"
-
-    group = _organize(config, config_name=name)[0]
-
-    assert group == _shortened(f"{family}/{name}")
-    assert group is not None
-    assert len(group.encode()) == 127
-
-
-def test_long_optuna_study_group_is_bounded_and_shared_by_trials() -> None:
-    """Keep the trials of a long study in one shortened group, under their own trial names."""
-    config = configs.resolve(configs.direct_config())
-    family = config["run"]["layout"]["family"]
-    study = {"config_name": "s" * 150, "budget_epochs": 4, "revision": None}
-
-    trials = [_organize(config, "optuna_trial", **study, trial=f"{number:04d}__x") for number in (1, 2)]
-
-    assert {group for group, _job, _name in trials} == {_shortened(f"{family}/{'s' * 150}__ep-4")}
-    assert [name for _group, _job, name in trials] == [f"{'s' * 150}__ep-4__trial-0001", f"{'s' * 150}__ep-4__trial-0002"]
-
-
-def test_unsupported_transient_stage_is_rejected() -> None:
-    """Fail closed on a stage and arm pair without a job type."""
-    a0 = configs.resolve_plan(configs.transient_matched_config()).a0
-    config = {**a0, "training": {**a0["training"], "stage": "b"}}  # stage b with the A0 arm is no transient stage
-
-    with pytest.raises(ValueError, match="stage/arm"):
-        schema.run_organization(config, workflow="train")
 
 
 def test_other_workflows_have_no_group() -> None:

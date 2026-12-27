@@ -1,14 +1,13 @@
 """Compose the compact input-generated EDA panel.
 
 Responsibilities:
-  - Bind the four-section registry to A/B comparison and dataset views, and the paired template comparison when two campaigns share a design,
-    opened on the campaigns of Dataset A's task when that task has a pair
+  - Bind the four-section registry to A/B comparison and dataset views
   - Place each view's local Dataset A/Case A and Dataset B/Case B controls in its panel rows
   - Open the dataset overviews on the panel's Dataset A and the campaign outcomes on the campaign its batch locator names,
     which says when it has no candidates; a local choice stays
   - Show campaign candidates, their rates per material, role and origin, and failure reasons in display names and headers,
     the rates and reasons in their campaign's material order under every filter, sampled parameters headed by their table
-    row labels (the schedule component weights one column each), and pass the atlas the Dataset its case belongs to
+    row labels, and pass the atlas the Dataset its case belongs to
   - Write the case context's input directories from the storage root the catalog was discovered from
   - Preserve automatic first rendering, lazy tabs, and current-figure PDF export
   - Keep transient capability filtering and notebook output ownership explicit: a transient Dataset or campaign offers the
@@ -43,7 +42,6 @@ from src.analysis.generation_inputs import generation_input_presentation as pres
 from src.analysis.generation_inputs import generation_input_selection as selection_service
 from src.analysis.generation_inputs import generation_input_sources as source_service
 from src.analysis.generation_inputs import generation_input_table_schema as table_schema
-from src.analysis.generation_inputs import generation_input_template_comparison as template_service
 from src.analysis.generation_inputs import plots
 from src.analysis.presentation import analysis_display_grid as display_grid
 from src.analysis.presentation import analysis_display_labels as display_labels
@@ -206,7 +204,7 @@ def _view_factories(
         """Explain steady inputs in the plot's place: the catalog offers the view when any Dataset or campaign is transient, not per selection."""
 
         def guarded(selection: controls.SelectedComparison) -> Any:
-            # Datasets A and B always share one simulation profile (generation_input_selection.py:244), so both are steady here.
+            # Datasets A and B always share one simulation profile (``GenerationInputSelectionState``), so both are steady here.
             if diagnostics.is_transient(selection.case_a) and diagnostics.is_transient(selection.case_b):
                 return render(selection)
             if profiles.TRANSIENT_DRYING_PROFILE in catalog.profiles:
@@ -215,7 +213,7 @@ def _view_factories(
 
         return guarded
 
-    factories: dict[str, Callable[..., Any]] = {
+    return {
         "campaign_outcomes": _outcome_factory(
             catalog.outcomes, preferred=lambda: source_service.dataset_campaign(catalog.dataset(selection_state.selection.dataset_a_key))
         ),
@@ -232,31 +230,6 @@ def _view_factories(
         "dataset_cases_parameters": _dataset_factory(catalog, selection_state, plots.overview.dataset_cases_parameters),
         "dataset_field_summaries": _dataset_factory(catalog, selection_state, plots.overview.dataset_field_summaries),
     }
-    partners = template_service.comparable_campaigns(catalog.outcomes.rows)
-    if partners:
-        factories["template_comparison"] = _template_factory(catalog.outcomes, partners, selection_state)
-    return factories
-
-
-def _template_factory(
-    catalog: source_service.CampaignOutcomeCatalog,
-    partners: Mapping[template_service.Campaign, tuple[template_service.Campaign, ...]],
-    selection_state: selection_service.GenerationInputSelectionState,
-) -> Callable[..., Any]:
-    """
-    Bind one cached paired template comparison of the campaigns in ``partners``.
-
-    Campaign A starts on a campaign of the task (simulation profile) of the common Dataset A when that task has partners,
-    so the view opens on the campaigns of the panel's own task; otherwise on the first campaign with a partner.
-    """
-
-    def build() -> tuple[_LocalControls, Callable[[], Any]]:
-        task = selection_state.selection.dataset_a_key[0]
-        own_task_first = dict(sorted(partners.items(), key=lambda item: item[0][0] != task))  # a stable sort keeps the order within each group
-        local = controls.TemplateComparisonControls(catalog, own_task_first)
-        return local, lambda: plots.template.template_comparison(local.comparison(), local.captions)
-
-    return _factory(build)
 
 
 def _atlas_factory(
@@ -315,7 +288,7 @@ def build_generation_input_eda_panel(
     titles: list[str] = []
     # A transient campaign offers the transient-only views before it has an admitted Dataset; they then say why none can be selected.
     tasks = {*datasets.profiles, *(str(row["task"]) for row in datasets.outcomes.rows)}
-    sections_for_view = presentation.sections_for_profiles(tasks, template_comparison="template_comparison" in factories)
+    sections_for_view = presentation.sections_for_profiles(tasks)
     for _section, section_label, numbered_views in shared_presentation.numbered_registry(sections_for_view):
         entries = []
         for view, view_label in numbered_views:
@@ -372,17 +345,11 @@ def _display_candidates(table: pd.DataFrame, *, parameter_units: Mapping[str, st
 
     Failure stages, classes and reasons read as display text here, cases and designs as words, flags as yes or no, a missing value as a
     dash, a sampled parameter in its ``parameter_units`` display unit (an absolute temperature in °C) with that unit in its header (a
-    rate or failure-reason table has none), and a rate or share column in three decimals throughout, the schedule component weights as
-    one column each; the evidence details of a candidate keep the exact codes and parameter names.
+    rate or failure-reason table has none), and a rate or share column in three decimals throughout; the
+    evidence details of a candidate keep the exact codes and parameter names.
     """
     shown = table.copy()
     units: dict[str, str] = dict(parameter_units or {})
-    if (root := table_schema.COMPONENT_WEIGHTS) in shown:  # one column per component, as the Dataset tables list them, not one mapping per cell
-        position = list(shown.columns).index(root)
-        weights = [None if _is_missing(cell) else diagnostics.component_weights(cell) for cell in shown.pop(root)]
-        for offset, component in enumerate(table_schema.COMPONENT_WEIGHT_NAMES):
-            shown.insert(position + offset, f"{root}.{component}", [None if mapping is None else mapping[component] for mapping in weights])
-            units[f"{root}.{component}"] = units.get(root, "")
     for name, unit in units.items():
         if name in shown:
             shown[name] = [diagnostics.display_value(name, value, unit) if _is_number(value) else value for value in shown[name]]
@@ -411,7 +378,7 @@ def _display_candidates(table: pd.DataFrame, *, parameter_units: Mapping[str, st
 def _outcome_factory(
     catalog: source_service.CampaignOutcomeCatalog,
     *,
-    preferred: Callable[[], template_service.Campaign] | None = None,
+    preferred: Callable[[], tuple[str, str]] | None = None,
 ) -> Callable[..., Any]:
     """Bind one cached candidate outcome table, evidence record, and optional plot, opened on the ``preferred`` campaign if one is given."""
 

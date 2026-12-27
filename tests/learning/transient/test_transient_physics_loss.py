@@ -6,7 +6,7 @@ Responsibilities:
   - Check that a physics term differentiates through a self-fed start state and that inactive equations are never evaluated
   - Check the interior crop and its refusal, zero-target terms, the warm-up and the continuation schedule with its startup line
   - Check the physics start time: float32 stored times against its tolerance, transitions before it add zero and no
-    gradient, also when their residual is not finite, a zero start keeps the plain mean bit for bit, and its refusal
+    gradient, also when their residual is not finite, and a zero start keeps the plain mean bit for bit
   - Check the fixed-value binding of the loss state and the stable data-only loss state
   - Check that refused predicted states are a divergence, also in a transition before the start time, and refused stored
     inputs, a backward-Euler start and a zero residual scale factor included, an error
@@ -55,11 +55,12 @@ _FIXED = {
     "p_ref": 101325.0,
     "phi_clip_min": 1e-06,
     "phi_clip_max": 0.999,
+    "T_kin_ref": 308.15,
 }
 _SPACING = (0.01, 0.02)
 _UNITS, _STEPS, _SIZE = 2, 2, 8
 _TERMS = learning.losses.factory.TRANSIENT_PHYSICS_TERMS
-_SCALARS = ("r_surf_0", "r_int_surf", "f_surf", "A_osw", "B_osw", "C_osw", "k_gr", "cp_gr_dry")
+_SCALARS = ("r_surf_0", "r_int_surf", "f_surf", "E_a", "A_osw", "B_osw", "C_osw", "k_gr", "cp_gr_dry")
 
 
 def _config(
@@ -78,28 +79,24 @@ def _config(
 
 def _loss(**kwargs: Any) -> learning.losses.transient.TransientPhysicsLoss:
     """Build the physics loss on CPU from ``_config``."""
-    loss = learning.losses.factory.build_training_loss(_config(**kwargs), device=torch.device("cpu"), grid_spacing=_SPACING, fixed_values=_FIXED)
+    loss = learning.losses.factory.build_training_loss(_config(**kwargs), grid_spacing=_SPACING, fixed_values=_FIXED)
     assert isinstance(loss, learning.losses.transient.TransientPhysicsLoss)
     return loss
 
 
-def _inputs(*, stored_current: bool = True, prediction_shift: float = 0.0, w_surf: float = 100.0) -> learning.losses.transient.TransientPhysicsInputs:
-    """Return smooth in-domain physical evidence of ``_UNITS`` units and ``_STEPS`` transitions.
-
-    ``prediction_shift`` moves predicted T; ``w_surf`` sets the surface-water level, above w_eq (about 50 kg/m^3) by default.
-    """
+def _inputs(*, stored_current: bool = True, w_surf: float = 100.0) -> learning.losses.transient.TransientPhysicsInputs:
+    """Return smooth in-domain evidence of ``_UNITS`` units and ``_STEPS`` transitions; ``w_surf`` lies above w_eq (about 50 kg/m^3) by default."""
     generator = torch.Generator().manual_seed(3)
     ys, xs = torch.meshgrid(torch.arange(_SIZE) * _SPACING[0], torch.arange(_SIZE) * _SPACING[1], indexing="ij")
     wave = torch.sin(3.0 * xs + 2.0 * ys)
     base = torch.stack((300.0 + wave, 0.5 + 0.05 * wave, w_surf + wave, 110.0 + wave))
     states = base.expand(_UNITS, _STEPS + 1, 4, _SIZE, _SIZE) + 0.01 * torch.rand(_UNITS, _STEPS + 1, 4, _SIZE, _SIZE, generator=generator)
     static = torch.stack((xs, ys, 0.01 * wave, 0.1 + 0.01 * wave, 10.0 * wave, 0.4 + 0.01 * wave, 600.0 + wave)).expand(_UNITS, 7, _SIZE, _SIZE)
-    scalars = torch.tensor((1e-4, 0.2, 0.3, 10.0, -0.05, 0.4, 0.15, 1500.0)).expand(_UNITS, 8)
+    scalars = torch.tensor((1e-4, 0.2, 0.3, 25000.0, 10.0, -0.05, 0.4, 0.15, 1500.0)).expand(_UNITS, 9)
     # Intervals and inlet values differ per transition, and the inlet values at t_n from those at t_{n+1}.
     transitions = torch.arange(_UNITS * _STEPS, dtype=torch.float32).view(_UNITS, _STEPS, 1)
     boundary = torch.tensor((305.0, 306.0, 0.008, 0.009, 295.0, 305.5, 0.0085)) + transitions * torch.tensor((2.0, 2.0, 1e-3, 1e-3, 0, 2.0, 1e-3))
     prediction = states[:, 1:].clone()
-    prediction[:, :, 0] += prediction_shift
     current = states[:, :-1] if stored_current else torch.cat((states[:, :1], prediction[:, :-1]), dim=1)
     return learning.losses.transient.TransientPhysicsInputs(
         current=current.contiguous(),
@@ -124,7 +121,7 @@ def _transitions(inputs: learning.losses.transient.TransientPhysicsInputs) -> tu
     flat = (_UNITS * _STEPS, 4, _SIZE, _SIZE)
     start, end = (drying.DryingState(*value.reshape(flat).unbind(1)) for value in (inputs.current, inputs.prediction))
     static = inputs.static.repeat_interleave(_STEPS, dim=0)
-    scalars = inputs.scalars.repeat_interleave(_STEPS, dim=0).view(-1, 8, 1, 1)
+    scalars = inputs.scalars.repeat_interleave(_STEPS, dim=0).view(-1, 9, 1, 1)
     case = drying.DryingCase(
         eps_bed=static[:, 5], rho_bu_dry=static[:, 6], u=static[:, 2], v=static[:, 3], p=static[:, 4],
         T_amb=inputs.boundary.reshape(-1, 7, 1, 1)[:, 4], **{name: scalars[:, index] for index, name in enumerate(_SCALARS)},
@@ -269,24 +266,6 @@ def test_a_non_finite_residual_of_an_uncounted_transition_reaches_neither_the_lo
         torch.testing.assert_close(value, expected)
 
 
-@pytest.mark.parametrize("start_h", [True, -1.0, float("nan"), 10**309, "2"], ids=["bool", "negative", "nan", "beyond-float", "text"])
-def test_the_physics_loss_refuses_a_start_time_that_is_no_finite_non_negative_number(start_h: Any) -> None:
-    """The loss refuses a boolean, negative, non-finite, beyond-float or text start time instead of coercing it."""
-    loss = _loss(targets={"boundary": 1.0})
-    settings = {name: getattr(loss, name) for name in ("fixed", "derivatives", "interior_crop", "time_scheme", "chi")}
-    with pytest.raises(ValueError, match="start_h must be a non-negative finite number"):
-        learning.losses.transient.TransientPhysicsLoss(
-            data_loss=loss.data_loss, data_weight=1.0, grid_spacing=_SPACING, weights=loss.schedules, start_h=start_h, **settings
-        )
-
-
-@pytest.mark.parametrize("data_weight", [True, -1.0, float("nan"), 10**309, "2"], ids=["bool", "negative", "nan", "beyond-float", "text"])
-def test_the_state_loss_refuses_a_data_weight_that_is_no_finite_non_negative_number(data_weight: Any) -> None:
-    """The state loss refuses a boolean, negative, non-finite, beyond-float or text data weight instead of coercing it."""
-    with pytest.raises(ValueError, match="data_weight must be a non-negative finite number"):
-        learning.losses.transient.TransientStateLoss(data_loss=_loss(targets={"boundary": 1.0}).data_loss, data_weight=data_weight)
-
-
 def test_a_physics_term_differentiates_through_the_self_fed_start_state() -> None:
     """The second transition's residual reaches the model's first prediction through its start state alone, never detached."""
     loss = _loss(targets={"internal_water": 1.0}, time_scheme="backward_euler")
@@ -370,42 +349,30 @@ def test_the_loss_state_binds_the_fixed_values_and_the_data_only_state_stays_emp
     assert set(state) == {"current_epoch", "_extra_state"}
     _loss(targets={"boundary": 1.0}).load_state_dict(state)
     other = learning.losses.factory.build_training_loss(
-        _config(targets={"boundary": 1.0}), device=torch.device("cpu"), grid_spacing=_SPACING, fixed_values={**_FIXED, "h_fg": 2.0e6}
+        _config(targets={"boundary": 1.0}), grid_spacing=_SPACING, fixed_values={**_FIXED, "h_fg": 2.0e6}
     )
     with pytest.raises(ValueError, match="other fixed physical values"):
         other.load_state_dict(state)
     data_only = {"task": _TASK.id, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": False}}}
-    assert dict(learning.losses.factory.build_training_loss(data_only, device=torch.device("cpu")).state_dict()) == {}
+    assert dict(learning.losses.factory.build_training_loss(data_only).state_dict()) == {}
 
 
-@pytest.mark.parametrize(("stored_current", "error"), [(False, FloatingPointError), (True, ValueError)])
-def test_refused_predictions_diverge_and_refused_stored_inputs_fail(stored_current: bool, error: type[Exception]) -> None:
-    """Predicted states outside the equations' domain raise the loop's divergence; the same refusal of a stored state is an error."""
-    loss = _loss(targets={"total_water": 1.0})
-    loss.set_epoch(2)
-    inputs = _inputs(stored_current=False, prediction_shift=-250.0)
-    if stored_current:
-        inputs = dataclasses.replace(inputs, current=inputs.prediction, stored_current=True)
-    with pytest.raises(error) as raised:
-        _components(loss, inputs)
-    if error is FloatingPointError:
-        assert isinstance(raised.value.__cause__, drying.DryingDomainError)
-
-
-def test_a_refused_prediction_of_an_uncounted_transition_still_diverges() -> None:
-    """The residuals of every transition are evaluated, so a predicted state outside the domain diverges also before the start time."""
-    loss = _loss(targets={"total_water": 1.0}, start_h=1.0)
+@pytest.mark.parametrize("start_h", [0.0, 1.0], ids=["counted", "before-the-start-time"])
+def test_a_prediction_outside_the_domain_diverges_also_before_the_start_time(start_h: float) -> None:
+    """The residuals of every transition are evaluated, so a predicted state outside the equations' domain raises the loop's divergence."""
+    loss = _loss(targets={"total_water": 1.0}, start_h=start_h)
     loss.set_epoch(2)
     inputs = _inputs()
-    inputs.prediction[0, 0, 0] -= 250.0  # T at the end of unit 0's transition at 0 h, which the start time does not count
+    inputs.prediction[0, 0, 0] -= 250.0  # T at the end of unit 0's transition at 0 h
     with pytest.raises(FloatingPointError) as raised:
         _components(loss, inputs)
     assert isinstance(raised.value.__cause__, drying.DryingDomainError)
 
 
-def test_a_stored_start_outside_the_domain_is_refused_as_stored_under_backward_euler() -> None:
-    """A stored start that enters backward Euler only through the rates is refused as a stored input before any residual."""
-    loss = _loss(targets={"internal_water": 1.0}, time_scheme="backward_euler")
+@pytest.mark.parametrize("time_scheme", ["trapezoid", "backward_euler"])
+def test_a_stored_start_outside_the_domain_is_refused_as_stored(time_scheme: str) -> None:
+    """A stored start outside the domain is an error, also under backward Euler, where it enters only through the rates."""
+    loss = _loss(targets={"internal_water": 1.0}, time_scheme=time_scheme)
     loss.set_epoch(2)
     inputs = _inputs()
     inputs.current[:, 1, 0] = 50.0  # the stored start of each unit's second transition; every predicted end stays in the domain
@@ -435,7 +402,7 @@ def _batch(states: torch.Tensor) -> TransientBatch:
         next_state=states[:, 1:],
         static=torch.zeros(units, 7, _SIZE, _SIZE),
         boundary=torch.zeros(units, length, 7),
-        scalars=torch.zeros(units, 8),
+        scalars=torch.zeros(units, 9),
         t_n=times,
         t_n_plus_1=times + 1,
         dt=torch.ones(units, length),

@@ -1,8 +1,10 @@
-"""Define canonical granular-phase moisture and equilibrium-sorption conversions.
+"""Define canonical granular-phase moisture and equilibrium-sorption conversions and the surface rate of the grain water.
 
 Responsibilities:
-  - Convert dry-basis and wet-basis moisture without duplicating formulas
+  - Convert dry-basis to wet-basis moisture without duplicating formulas
   - Evaluate and invert the maintained modified-Oswin equilibrium relation
+  - Evaluate the surface rate of the grain water at a temperature and own the molar gas constant it needs
+  - Name the two-way sorption law and the surface-rate law a Source must record for the drying equations to apply
   - Derive the equilibrium water and its temperature and humidity derivatives at one state for the network inputs
   - Derive local moisture from dry-solid and water mass densities
   - Derive bulk wet-basis moisture from integrated dry and water mass
@@ -10,7 +12,8 @@ Responsibilities:
 Design principles:
   - Moisture basis is explicit in every public name
   - Forward and inverse sorption use one exact temperature convention
-  - One array-agnostic isotherm expression serves NumPy and torch callers; the checked entry points validate around it
+  - One array-agnostic isotherm expression and one rate expression serve NumPy and torch callers; the checked entry
+    points validate around the isotherm
   - Invalid mass and moisture domains fail before division
   - Bulk moisture is mass weighted, never an unqualified spatial mean
 
@@ -29,12 +32,30 @@ Notes:
 
 from __future__ import annotations
 
+import math
+from types import MappingProxyType
 from typing import Any, Final
 
 import numpy as np
 
 # The relative-humidity clip of the isotherm in the maintained template, ``phi_clip_min`` and ``phi_clip_max`` of common.yaml.
 PHI_CLIP_BOUNDS: Final = (1.0e-6, 0.999)
+# CODATA 2018 molar gas constant in J/(mol K), as COMSOL's R_const.
+MOLAR_GAS_CONSTANT: Final = 8.314462618
+# The signed two-way sorption of the drying equations and ``surface_rate``, exactly as a Source records them in ``physical_formulas``.
+# Generation records and checks its template against this text, and the physics loss refuses a Source with another one.
+RECORDED_LAWS: Final = MappingProxyType({"m_evap": "f_surf*r_surf*(w_surf-w_eq)", "r_surf": "r_surf_0*exp(-E_a/R_const*(1/T-1/T_kin_ref))"})
+
+
+def surface_rate(temperature: Any, r_surf_0: Any, e_a: Any, t_kin_ref: float) -> Any:
+    """
+    Return ``r_surf = r_surf_0 exp(-E_a/R (1/T - 1/T_kin_ref))`` in 1/s for NumPy arrays or torch tensors, unchecked.
+
+    The one rate expression of the grain water: the physics loss and the component checks evaluate it at the local
+    temperature in kelvin. It is ``r_surf_0`` itself at ``T_kin_ref`` and for ``E_a = 0``.
+    """
+    # The power of e, unlike np.exp or torch.exp, takes both array types and stays differentiable.
+    return r_surf_0 * math.e ** (-e_a / MOLAR_GAS_CONSTANT * (1.0 / temperature - 1.0 / t_kin_ref))
 
 
 def dry_basis_to_wet_basis(X_db: Any) -> np.ndarray:
@@ -44,15 +65,6 @@ def dry_basis_to_wet_basis(X_db: Any) -> np.ndarray:
         message = "X_db must contain finite non-negative values."
         raise ValueError(message)
     return dry_basis / (1.0 + dry_basis)
-
-
-def wet_basis_to_dry_basis(X_wb: Any) -> np.ndarray:
-    """Convert wet-basis moisture ``X_wb`` to dry-basis moisture ``X_db``."""
-    wet_basis = np.asarray(X_wb)
-    if not np.isfinite(wet_basis).all() or np.any((wet_basis < 0) | (wet_basis >= 1)):
-        message = "X_wb must contain finite values in [0, 1)."
-        raise ValueError(message)
-    return wet_basis / (1.0 - wet_basis)
 
 
 def modified_oswin(temperature_factor: Any, effective_humidity: Any, c_osw: Any) -> Any:

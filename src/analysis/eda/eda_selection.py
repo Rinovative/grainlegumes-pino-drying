@@ -20,7 +20,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -84,17 +83,11 @@ class GeneratedOutputEDAView:
         loader: Callable[[], tables.EDATable],
     ) -> None:
         """Retain lightweight identity, profile metadata, and one table loader."""
-        if not isinstance(label, str) or not label.strip():
-            message = "Generated-output view labels must be non-empty text."
-            raise ValueError(message)
-        if case_limit is not None and (isinstance(case_limit, bool) or not isinstance(case_limit, int) or case_limit <= 0):
-            message = "Generated-output view case_limit must be positive or None."
-            raise ValueError(message)
         selected = batch.cases if case_limit is None else batch.cases[:case_limit]
         if not selected:
             message = f"Generated-output view {batch.batch_id!r} requires an admitted case."
             raise ValueError(message)
-        self._label = label.strip()
+        self._label = label
         self._batch = batch
         self._cases = tuple(selected)
         self._loader = loader
@@ -360,9 +353,6 @@ class GeneratedOutputEDACatalog:
     ) -> None:
         """Validate globally unique batch keys and concise labels without loading frames."""
         resolved = tuple(views)
-        if not isinstance(source_catalog, sources.GeneratedOutputEDACatalog | sources.PublishedDatasetEDACatalog):
-            message = "Generated-output catalog requires its source admission catalog."
-            raise TypeError(message)
         keys = tuple(view.key for view in resolved)
         if len(keys) != len(set(keys)):
             message = "Generated-output catalog view keys must be globally unique."
@@ -453,9 +443,6 @@ class GeneratedOutputSelectionState:
 
     def __init__(self, catalog: GeneratedOutputEDACatalog) -> None:
         """Resolve the all-dataset default without materializing scientific payloads."""
-        if not isinstance(catalog, GeneratedOutputEDACatalog):
-            message = "Generated-output selection requires its view catalog."
-            raise TypeError(message)
         if not catalog.views:
             message = "Generated-output selection requires at least one view."
             raise ValueError(message)
@@ -483,75 +470,37 @@ class GeneratedOutputSelectionState:
         """Return the one current global selection."""
         return self._selection
 
-    @staticmethod
-    def _preference_key(capability: str) -> str:
-        """Validate one explicit in-memory view-capability preference key."""
-        if not isinstance(capability, str):
-            message = "EDA preference capability keys must be text."
-            raise TypeError(message)
-        key = capability.strip()
-        if not key:
-            message = "EDA preference capability keys must be non-empty."
-            raise ValueError(message)
-        return key
-
     def channel_selection(self, capability: str) -> tuple[str, ...] | None:
         """Return the retained ordered channel selection for one capability."""
-        return self._channel_preferences.get(self._preference_key(capability))
+        return self._channel_preferences.get(capability)
 
     def select_channels(self, capability: str, channels: Iterable[str]) -> None:
-        """Retain one unique ordered channel selection without altering identity."""
-        key = self._preference_key(capability)
-        resolved = tuple(channels)
-        if len(resolved) != len(set(resolved)) or any(not isinstance(channel, str) or not channel for channel in resolved):
-            message = "EDA channel preferences require unique non-empty names."
-            raise ValueError(message)
-        self._channel_preferences[key] = resolved
+        """Retain one ordered channel selection without altering identity."""
+        self._channel_preferences[capability] = tuple(channels)
 
     def scope_selection(self, capability: str, *, default: str) -> str:
         """Return one retained aggregate/single scope."""
-        key = self._preference_key(capability)
-        if default not in {"aggregate", "single"}:
-            message = "EDA scope defaults must be 'aggregate' or 'single'."
-            raise ValueError(message)
-        return self._scope_preferences.get(key, default)
+        return self._scope_preferences.get(capability, default)
 
     def select_scope(self, capability: str, scope: str) -> None:
         """Retain one aggregate/single scope for compatible views."""
-        key = self._preference_key(capability)
-        if scope not in {"aggregate", "single"}:
-            message = "EDA scope preferences must be 'aggregate' or 'single'."
-            raise ValueError(message)
-        self._scope_preferences[key] = scope
+        self._scope_preferences[capability] = scope
 
     def physical_time_selection(self, capability: str) -> float | None:
         """Return one retained exact physical time for a view capability."""
-        return self._physical_time_preferences.get(self._preference_key(capability))
+        return self._physical_time_preferences.get(capability)
 
     def select_physical_time(self, capability: str, physical_time: float) -> None:
-        """Retain one finite selected physical time in canonical hours."""
-        key = self._preference_key(capability)
-        value = float(physical_time)
-        if not math.isfinite(value):
-            message = "EDA physical-time preferences must be finite."
-            raise ValueError(message)
-        self._physical_time_preferences[key] = value
+        """Retain one selected physical time in canonical hours."""
+        self._physical_time_preferences[capability] = physical_time
 
-    def scale_selection(self, capability: str, *, default: str = "shared") -> str:
+    def scale_selection(self, capability: str, *, default: str) -> str:
         """Return one retained shared/individual color-scale mode."""
-        key = self._preference_key(capability)
-        if default not in {"shared", "individual"}:
-            message = "EDA scale defaults must be 'shared' or 'individual'."
-            raise ValueError(message)
-        return self._scale_preferences.get(key, default)
+        return self._scale_preferences.get(capability, default)
 
     def select_scale(self, capability: str, scale: str) -> None:
         """Retain one shared/individual color-scale mode."""
-        key = self._preference_key(capability)
-        if scale not in {"shared", "individual"}:
-            message = "EDA scale preferences must be 'shared' or 'individual'."
-            raise ValueError(message)
-        self._scale_preferences[key] = scale
+        self._scale_preferences[capability] = scale
 
     def shared_case_numbers(
         self,
@@ -620,9 +569,6 @@ class GeneratedOutputSelectionState:
         required_capabilities: Iterable[GeneratedOutputCapability] = (),
     ) -> None:
         """Select one case shared by the compatible selected-dataset subset."""
-        if isinstance(case_number, bool) or not isinstance(case_number, int):
-            message = "Generated-output case numbers must be integers."
-            raise TypeError(message)
         shared = self.shared_case_numbers(required_capabilities=required_capabilities)
         if case_number not in shared:
             message = f"Case {case_number} is unavailable for the compatible selected datasets."

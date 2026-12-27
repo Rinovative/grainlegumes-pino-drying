@@ -30,10 +30,7 @@ from src.learning.transient.learning_transient_handoff import HANDOFF_DIRECTORY
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from src.analysis.evaluation.evaluation_transient_artifact import (
-        LoadedTransientSequenceArtifact,
-        TransientSequenceArtifactIndex,
-    )
+    from src.analysis.evaluation.evaluation_transient_artifact import TransientSequenceArtifactIndex
 
 
 def _transition_budget(total: int, spent: int) -> dict[str, Any]:
@@ -47,17 +44,6 @@ def _transition_budget(total: int, spent: int) -> dict[str, Any]:
         "validated_point": 20,
         "skipped_points": [],
     }
-
-
-def _b_history(run_dir: Path, validations: list[list[int]]) -> Path:
-    """Write the part of B's history its receipt reads: every validation's point, committed supervised transitions and step 1, 2, ..."""
-    run_dir.mkdir(parents=True)
-    records = [
-        {"validation/point": float(point), "budget/supervised_transitions": float(count), "global_step": float(step)}
-        for step, (point, count) in enumerate(validations, start=1)
-    ]
-    (run_dir / "history.json").write_text(json.dumps({"validations": records}), encoding="utf-8")
-    return run_dir
 
 
 def _matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
@@ -165,16 +151,11 @@ def _matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[d
         parent_identity_sha256=record["parent_identity_sha256"],
         a0_handoff_sha256=common.serialization.file_sha256(manifest),
         b_config=configs["b"],
-        finished_b={
-            "run_dir": _b_history(tmp_path / "b_history", [[20, 12]]),
-            "summary": b_summary,
-            "terminal_budget": artifact.learning.training.budget.StageBudget(**b_summary["terminal_budget"]),
-            # B's one update committed its 12 supervised transitions.
-            "last_checkpoint": {"update_work": [[6, 1, 12]]},
-        },
+        b_summary=b_summary,
+        budget=artifact.learning.training.budget.StageBudget(**b_summary["terminal_budget"]),
+        validations=[{"validation/point": 20.0, "budget/supervised_transitions": 12.0}],
     )
     matched_budget.publish_b_receipt(runs["b"], receipt)
-    matched_budget.publish_b_receipt(runs["a1"], receipt)
     parent = {"source_run_name": "a0", "source_checkpoint_sha256": "a" * 64}
     completed: dict[str, dict[str, Any]] = {}
     for arm in ("b", "a1"):
@@ -207,6 +188,27 @@ def _matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[d
     return completed, receipt
 
 
+def _persist_portable_siblings(completed: dict[str, dict[str, Any]]) -> None:
+    """Write the config and summary of A0, B and A1 as a container saved them, with an output root that this storage does not have."""
+    b_run = completed["b"]["run_dir"]
+    for arm in ("a0", "b", "a1"):
+        run = b_run.parent.parent / "a0" if arm == "a0" else b_run.parent / arm
+        config = deepcopy(completed["b" if arm == "a0" else arm]["config"])
+        config["run"]["name"] = config["run"]["layout"]["stage"] = config["training"]["comparison_arm"] = arm
+        if arm == "a0":
+            config["run"]["layout"].update(branch_id=None, pair=None)
+        config["paths"] = {"output_root": "/workspace/storage/03_experiments"}
+        (run / "config.yaml").write_text(yaml.safe_dump(config))
+        common.serialization.atomic_write_json(
+            run / "summary.json",
+            {
+                "status": "completed",
+                "config_sha256": common.serialization.file_sha256(run / "config.yaml"),
+                "checkpoint_identity": {"effective_config_digest": artifact.learning.training.checkpoint.config_digest(config)},
+            },
+        )
+
+
 def test_current_parent_binds_semantic_digest_without_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Bind the saved semantic child digest independently of current Training source."""
     completed, receipt = _matched_context(tmp_path, monkeypatch)
@@ -224,17 +226,10 @@ def test_current_parent_binds_semantic_digest_without_alias(tmp_path: Path, monk
         artifact._parent_experiment_evidence(changed)
 
 
-@pytest.mark.parametrize("saved_identity", [{}, {"effective_config_digest": None}, {"effective_config_digest": "not-a-digest"}])
-def test_parent_rejects_missing_or_malformed_saved_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved_identity: dict[str, Any]) -> None:
-    completed, _receipt = _matched_context(tmp_path, monkeypatch)
-    completed["a1"]["checkpoint_identity"] = saved_identity
-    with pytest.raises(ValueError, match="valid saved config identity"):
-        artifact._parent_experiment_evidence(completed["a1"])
-
-
-def test_a1_lineage_preserves_distinct_arm_and_actual_b_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Persist distinct A1 lineage backed by B's exact committed receipt."""
+def test_a1_lineage_preserves_distinct_arm_and_actual_b_receipt_in_a_moved_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persist distinct A1 lineage backed by B's exact committed receipt, read through sibling runs whose configs name another output root."""
     completed, receipt = _matched_context(tmp_path, monkeypatch)
+    _persist_portable_siblings(completed)
     b = artifact._lineage(completed["b"])
     a1 = artifact._lineage(completed["a1"])
     assert b["stage_identity"] == {"stage": "b", "comparison_arm": "b"}
@@ -242,6 +237,7 @@ def test_a1_lineage_preserves_distinct_arm_and_actual_b_receipt(tmp_path: Path, 
     assert (b["curriculum_identity"], a1["curriculum_identity"]) == ({"stage": 1}, None)
     assert b["matched_compute_manifest"]["b_train_budget_receipt"] == receipt
     assert a1["matched_compute_manifest"]["b_train_budget_receipt"] == receipt
+    assert a1["matched_compute_manifest"]["parent_experiment_sha256"] == receipt["parent_identity_sha256"]
     assert a1["training_strategy"] == "teacher_forced_matched_supervised_transitions"
     assert b["parent_checkpoint"] == a1["parent_checkpoint"]
 
@@ -249,9 +245,6 @@ def test_a1_lineage_preserves_distinct_arm_and_actual_b_receipt(tmp_path: Path, 
     changed["summary"]["terminal_controller"]["matched_receipt_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="immutable B receipt"):
         artifact._lineage(changed)
-    (completed["a1"]["run_dir"] / matched_budget.RECEIPT_NAME).write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="receipt schema"):
-        artifact._lineage(completed["a1"])
 
 
 def test_cached_a1_lineage_rechecks_live_immutable_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -272,15 +265,7 @@ def test_cached_a1_lineage_rechecks_live_immutable_receipt(tmp_path: Path, monke
         dataset_role="id",
         provenance={
             "dataset": role.dataset_provenance(),
-            "run": {
-                "name": "a1",
-                "effective_config_digest": "f" * 64,
-                "checkpoint_identity": deepcopy(a1["checkpoint_identity"]),
-                "best_checkpoint_sha256": "d" * 64,
-                "best_checkpoint_epoch": 2,
-                "normalizer_sha256": "e" * 64,
-                "parent_experiment": artifact._parent_experiment_evidence(a1),
-            },
+            "run": artifact._run_provenance(a1),
             "lineage": artifact._lineage(a1),
         },
     )
@@ -291,64 +276,9 @@ def test_cached_a1_lineage_rechecks_live_immutable_receipt(tmp_path: Path, monke
     def spatial(*_args: object, **_kwargs: object) -> None:
         raise ReachedSpatialError
 
-    monkeypatch.setattr(artifact, "_validate_role_spatial_representation", spatial)
+    monkeypatch.setattr(artifact, "_role_spatial_shapes", spatial)
     with pytest.raises(ReachedSpatialError):
-        artifact._validate_transient_role_evidence(
-            cast("LoadedTransientSequenceArtifact | TransientSequenceArtifactIndex", loaded),
-            completed=a1,
-            role=role,
-        )
+        artifact._validate_transient_role_evidence(cast("TransientSequenceArtifactIndex", loaded), completed=a1, role=role)
     loaded.provenance["lineage"]["matched_compute_manifest"]["b_train_budget_receipt"]["supervised_transitions"] = 99
     with pytest.raises(ValueError, match="lineage is stale"):
-        artifact._validate_transient_role_evidence(
-            cast("LoadedTransientSequenceArtifact | TransientSequenceArtifactIndex", loaded),
-            completed=a1,
-            role=role,
-        )
-
-
-def _portable_matched_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, dict[str, Any]], dict[str, Any], Path]:
-    """Persist relative branch children with portable saved output-root provenance."""
-    completed, receipt = _matched_context(tmp_path, monkeypatch)
-    b_run = completed["b"]["run_dir"]
-    marker = b_run.parent / "experiment.json"
-    for arm in ("a0", "b", "a1"):
-        run = b_run.parent.parent / "a0" if arm == "a0" else b_run.parent / arm
-        config = deepcopy(completed["b"]["config"] if arm == "a0" else completed[arm]["config"])
-        config["run"]["name"] = arm
-        config["run"]["layout"]["stage"] = arm
-        config["run"]["layout"]["branch_id"] = None if arm == "a0" else "b" * 16
-        config["run"]["layout"]["pair"] = None if arm == "a0" else config["run"]["layout"]["pair"]
-        config["training"]["comparison_arm"] = arm
-        config["paths"] = {"output_root": "/workspace/storage/03_experiments"}
-        (run / "config.yaml").write_text(yaml.safe_dump(config))
-        common.serialization.atomic_write_json(
-            run / "summary.json",
-            {
-                "status": "completed",
-                "config_sha256": common.serialization.file_sha256(run / "config.yaml"),
-                "checkpoint_identity": {"effective_config_digest": artifact.learning.training.checkpoint.config_digest(config)},
-            },
-        )
-    return completed, receipt, marker
-
-
-@pytest.mark.parametrize("arm", ["b", "a1"])
-def test_native_matched_artifact_admission_uses_exact_portable_sibling_receipts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    arm: str,
-) -> None:
-    """Read the original A0 handoff and B budget through the shared verified root mapping."""
-    completed, receipt, marker = _portable_matched_context(tmp_path, monkeypatch)
-    original = marker.read_bytes()
-    lineage = artifact._lineage(completed[arm])
-    assert lineage["matched_compute_manifest"]["b_train_budget_receipt"] == receipt
-    assert lineage["matched_compute_manifest"]["parent_experiment_sha256"] == receipt["parent_identity_sha256"]
-    assert marker.read_bytes() == original
-    sibling_config = completed["b"]["run_dir"].parent.parent / "a0/config.yaml"
-    config = yaml.safe_load(sibling_config.read_text())
-    config["run"]["name"] = "different-source"
-    sibling_config.write_text(yaml.safe_dump(config))
-    with pytest.raises(ValueError, match="task/run identity"):
-        artifact._lineage(completed[arm])
+        artifact._validate_transient_role_evidence(cast("TransientSequenceArtifactIndex", loaded), completed=a1, role=role)

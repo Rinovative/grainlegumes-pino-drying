@@ -187,12 +187,6 @@ class StageBudget:
         """Return whether a validation point was reached after the last validation."""
         return self.reached_point > self.validated_point
 
-    @property
-    def validated_points(self) -> tuple[int, ...]:
-        """Return the points validated so far: every point up to ``validated_point`` that no group skipped."""
-        skipped = set(self.skipped_points)
-        return tuple(point for point in range(1, self.validated_point + 1) if point not in skipped)
-
     def record_group(self, *, units: int, supervised_transitions: int, train_seconds: float) -> None:
         """Commit one completed optimizer group's units, supervised transitions and optimisation seconds."""
         if self.complete:

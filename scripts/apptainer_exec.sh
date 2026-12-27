@@ -107,50 +107,19 @@ fi
 TEMP_DIRECTORY="$(mktemp -d "${SCRATCH_PARENT}/vp2-apptainer.${SLURM_JOB_ID:-local}.XXXXXXXX")"
 
 # A container cannot hard-link across the separate storage and runtime binds (EXDEV), so the host links the Slurm logs after the run:
-# JOB_LOG_FILES (host paths, one per line; empty files are skipped) go into logs/ of every folder the job recorded in JOB_LOG_OWNERS_FILE. This runs in the
-# EXIT trap, so it never changes the exit status or aborts the cleanup: errexit is off, every problem is one warning, nothing exits.
-link_job_logs() (
-  set +e
-  local record="${TEMP_DIRECTORY}/job-log-owners" storage line owner log target identity error
-  local -a logs=()
-  [[ -n "${JOB_LOG_FILES:-}" && -f "${record}" ]] || return 0
-  storage="$(realpath -e -- "${STORAGE_ROOT}")" || return 0
-  # The files to link are decided once, before any owner: a warning appended to the .err during the loop cannot change the set.
-  while IFS= read -r log; do
-    [[ -f "${log}" && ! -L "${log}" && -s "${log}" ]] && logs+=("${log}")
-  done <<<"${JOB_LOG_FILES}"
-  (( ${#logs[@]} > 0 )) || return 0
-  while IFS= read -r line; do
-    # The container records resolved paths, so an owner must be its own canonical path: `..` or a symbolic link cannot lead out.
-    owner="${storage}/${line#/workspace/storage/}"
-    if [[ "${line}" != /workspace/storage/?* || "$(realpath -e -- "${owner}" 2>/dev/null)" != "${owner}" || ! -d "${owner}" || -L "${owner}/logs" ]]; then
-      printf 'Warning: job log owner is not a directory below storage reached without .. or symbolic links (logs/ included): %s\n' "${line}" >&2
-      continue
-    fi
-    if ! error="$(mkdir -p -- "${owner}/logs" 2>&1)"; then
-      printf 'Warning: could not create %s/logs: %s\n' "${owner}" "${error}" >&2
-      continue
-    fi
-    for log in "${logs[@]}"; do
-      target="${owner}/logs/${log##*/}"
-      if [[ -e "${target}" || -L "${target}" ]]; then
-        [[ "${target}" -ef "${log}" ]] || printf 'Warning: %s is a different file; %s was not linked.\n' "${target}" "${log}" >&2
-        continue
-      fi
-      if ! identity="$(stat -c '%d:%i' -- "${log}" 2>&1)"; then
-        printf 'Warning: could not read the identity of %s; it was not linked: %s\n' "${log}" "${identity}" >&2
-        continue
-      fi
-      if ! error="$(ln -- "${log}" "${target}" 2>&1)"; then
-        printf 'Warning: could not link %s: %s\n' "${log}" "${error}" >&2
-      elif [[ "$(stat -c '%d:%i' -- "${target}")" != "${identity}" ]]; then
-        rm -f -- "${target}"
-        printf 'Warning: %s changed while it was linked; the link was removed.\n' "${log}" >&2
-      fi
-    done
+# JOB_LOG_FILES (host paths, one per line; empty files are skipped) go into logs/ of every folder the job recorded in JOB_LOG_OWNERS_FILE.
+# A link that cannot be made is one warning.
+link_job_logs() {
+  local record="${TEMP_DIRECTORY}/job-log-owners" owner log target error
+  [[ -n "${JOB_LOG_FILES:-}" && -f "${record}" ]] || return
+  while IFS= read -r owner; do
+    while IFS= read -r log; do
+      target="${STORAGE_ROOT}/${owner#/workspace/storage/}/logs/${log##*/}"
+      [[ -s "${log}" && ! "${target}" -ef "${log}" ]] || continue
+      error="$({ mkdir -p -- "${target%/*}" && ln -- "${log}" "${target}"; } 2>&1)" || printf 'Warning: could not link %s: %s\n' "${log}" "${error}" >&2
+    done <<<"${JOB_LOG_FILES}"
   done < <(sort -u -- "${record}")
-  return 0
-)
+}
 # The EXIT trap keeps the container's exit status: errexit is off inside it, a further TERM or INT cannot cut it short, and
 # it ends with that status explicitly, even when a warning cannot be written.
 finish_job() {

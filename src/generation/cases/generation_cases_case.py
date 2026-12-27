@@ -2,6 +2,8 @@
 
 Responsibilities:
   - Resolve one typed sample into spatial, scalar, and schedule inputs stored atomically in one HDF5 input container
+  - Generate a parameter-OOD twin on the support attempt its base case accepts, and name a twin whose draw is
+    infeasible there with one typed refusal; any other error stops the preparation
   - Read the stored container through one fail-closed reader: inventory, dtype, shape, finite values, and coordinate order
   - Render the canonical COMSOL CSV bytes and derive exact adapter-input and profile-bound simulation identities from them
   - Materialize identity-verified CSVs into a COMSOL work directory and measure the container's storage integrity
@@ -42,7 +44,6 @@ import numpy as np
 
 from src import common
 from src.generation.contracts import generation_contracts_materials as materials
-from src.generation.contracts import generation_contracts_paths as path_contract
 from src.generation.contracts import generation_contracts_porosity as porosity_contract
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.contracts import generation_contracts_scalar_handoff as scalar_handoff_contract
@@ -57,7 +58,7 @@ from . import generation_cases_seeding as seeding
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-CASE_SCHEMA_KIND = "generation_source_case"
+CASE_SCHEMA_KIND = "generation_source_case_v2"
 INPUT_STORE_FORMAT_VERSION: Final = 1
 _FORMAT_ATTRIBUTE: Final = "format_version"
 _COLUMNS_ATTRIBUTE: Final = "columns"
@@ -124,15 +125,15 @@ def validate_case_payload_schema(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict):
         msg = "case.json payload must be a mapping."
         raise TypeError(msg)
+    if payload.get("schema_kind") != CASE_SCHEMA_KIND:
+        msg = f"case.json schema kind {payload.get('schema_kind')!r} is not {CASE_SCHEMA_KIND!r}; regenerate the case."
+        raise ValueError(msg)
     missing, unknown = (
         sorted(_CASE_PAYLOAD_REQUIRED_KEYS.difference(payload)),
         sorted(set(payload).difference(_CASE_PAYLOAD_REQUIRED_KEYS | _CASE_PAYLOAD_OPTIONAL_KEYS)),
     )
     if missing or unknown:
         msg = f"case.json schema is invalid: missing={missing}, unknown={unknown}."
-        raise ValueError(msg)
-    if payload["schema_kind"] != CASE_SCHEMA_KIND:
-        msg = "case.json schema kind is invalid."
         raise ValueError(msg)
     profile = payload["simulation_profile"]
     profiles.resolve_profile(profile)
@@ -185,20 +186,27 @@ def compute_simulation_case_id(payload: dict[str, Any]) -> str:
     return common.serialization.canonical_json_sha256(identity_payload)
 
 
+def payload_scalar_entries(payload: Mapping[str, Any]) -> tuple[scalar_handoff_contract.ScalarHandoffEntry, ...]:
+    """Return the scalar handoff of one case from its sampled values, empty for a steady case."""
+    if payload["simulation_profile"] != profiles.TRANSIENT_DRYING_PROFILE:
+        return ()
+    return scalar_handoff_contract.build_transient_scalar_entries(payload["sampled_values"], payload["sampled_units"])
+
+
 @dataclass(frozen=True, slots=True)
 class CaseBundle:
-    """One generated case input bundle and its two canonical identities.
-
-    ``scalar_handoff`` binds the transient scalar CSV that COMSOL reads; its source path is the case-local
-    filename for a stored bundle and the rendered file for a prepared work directory.
-    """
+    """One generated case input bundle and its two canonical identities."""
 
     directory: Path
     case_id: str
     case_input_id: str
     simulation_case_id: str
     case_payload: dict[str, Any]
-    scalar_handoff: scalar_handoff_contract.ScalarHandoffAdmission | None
+
+    @property
+    def scalar_entries(self) -> tuple[scalar_handoff_contract.ScalarHandoffEntry, ...]:
+        """Return the scalars a transient case hands to COMSOL; a steady case has none."""
+        return payload_scalar_entries(self.case_payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +228,10 @@ class StoredCaseInputs:
     fields: Mapping[str, np.ndarray]
     scalars: tuple[tuple[str, float, str], ...]
     schedule: np.ndarray | None
+
+
+class TwinInputsRefusedError(ValueError):
+    """A parameter-OOD twin has no feasible inputs on the seed plan of its base case: a deterministic scientific refusal, never retried."""
 
 
 def _require(condition: bool, message: str) -> None:
@@ -461,7 +473,7 @@ def _write_case_inputs(
     scalars: Sequence[tuple[str, float, str]],
     schedule: np.ndarray | None,
 ) -> dict[str, dict[str, Any]]:
-    """Atomically store one case's inputs and return the ``input_files`` identities rendered from the file read back."""
+    """Atomically store one case's inputs and return the ``input_files`` identities they render."""
     columns = list(input_contract["spatial"]["columns"])
     missing = [name for name in columns if name not in fields]
     _require(not missing, f"Spatial adapter requests unknown generated fields: {missing}.")
@@ -475,7 +487,7 @@ def _write_case_inputs(
         directory / common.paths.GENERATION_INPUT_STORE_FILENAME,
         lambda path: _write_container(path, content, input_contract),
     )
-    return _input_file_identities(render_input_files(_load_inputs(directory, input_contract, None), input_contract))
+    return _input_file_identities(render_input_files(content, input_contract))
 
 
 def read_case_inputs(directory: Path, case_payload: Mapping[str, Any], *, store_identity: InputStoreIdentity | None = None) -> StoredCaseInputs:
@@ -509,11 +521,6 @@ def read_case_inputs(directory: Path, case_payload: Mapping[str, Any], *, store_
     return content
 
 
-def read_verified_store(directory: Path, case_payload: Mapping[str, Any], *, store_identity: InputStoreIdentity) -> StoredCaseInputs:
-    """Read one case's stored inputs against their recorded storage integrity, without rendering the COMSOL CSVs."""
-    return _load_inputs(directory, case_payload["input_contract"], store_identity)
-
-
 def materialize_case_inputs(
     source_directory: Path,
     work_directory: Path,
@@ -544,38 +551,22 @@ def materialize_case_inputs(
     ------
     ValueError
         If the container or its rendered identities disagree with the recorded evidence.
-    RuntimeError
-        If a written file does not hold its canonical identity bytes.
 
     """
     contract = case_payload["input_contract"]
     rendered = render_input_files(_load_inputs(source_directory, contract, store_identity), contract)
     _require_rendered_identities(rendered, case_payload, location=source_directory)
-    paths = []
-    for filename, data in rendered.items():
-        path = common.serialization.atomic_write_bytes(work_directory / filename, data)
-        identity = case_payload["input_files"][filename]
-        if path.stat().st_size != identity["size_bytes"] or common.serialization.file_sha256(path) != identity["sha256"]:
-            message = f"Rendered COMSOL input disagrees with its case identity: {path}"
-            raise RuntimeError(message)
-        paths.append(path)
-    return tuple(paths)
+    return tuple(common.serialization.atomic_write_bytes(work_directory / filename, data) for filename, data in rendered.items())
 
 
-def _require_empty_destination(
-    destination: Path,
-    *,
-    allow_workspace_marker: bool,
-) -> None:
-    """Create one new bundle destination or require only its ownership marker."""
+def _require_empty_destination(destination: Path) -> None:
+    """Create one new bundle destination or require an existing one to be empty."""
     if destination.exists() and not destination.is_dir():
         msg = f"Case bundle destination is not a directory: {destination}"
         raise FileExistsError(msg)
     destination.mkdir(parents=True, exist_ok=True)
-    allowed = {path_contract.CASE_WORKSPACE_MARKER} if allow_workspace_marker else set()
-    actual = {entry.name for entry in destination.iterdir()}
-    if actual != allowed:
-        msg = f"Case bundle destination must contain exactly {sorted(allowed)} before generation: {destination}"
+    if any(destination.iterdir()):
+        msg = f"Case bundle destination must be empty before generation: {destination}"
         raise FileExistsError(msg)
 
 
@@ -585,15 +576,9 @@ def case_subseeds(
 ) -> dict[str, int]:
     """Return profile substreams, with recorded case seed domains."""
     case_seed = config.case_seed(case_index)
-    labels = ["bed", "packing_scatter"]
+    labels = ["bed", "packing_scatter", "inlet"]
     if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-        labels.extend(
-            (
-                "initial_moisture",
-                "schedule_shared",
-                "schedule_independent",
-            )
-        )
+        labels.extend(("initial_moisture", *schedule_service.SCHEDULE_STREAMS))
     return {
         label: seeding.derive_seed(
             case_seed,
@@ -604,24 +589,89 @@ def case_subseeds(
     }
 
 
+def _realize_inputs(
+    config: config_contract.GenerationConfig,
+    values: Mapping[str, Any],
+    subseeds: Mapping[str, int],
+    *,
+    active_ood_unit: str | None,
+    support_attempt: int | None = None,
+) -> tuple[fields_service.SpatialFields, schedule_service.ComsolBoundarySchedule | None]:
+    """Return the spatial fields and the COMSOL schedule of a transient case.
+
+    ``support_attempt`` names the spatial attempt of a twin's base case; the twin is generated on it alone, so every one of its
+    random streams is that of its base case. The weather and the heater take their streams whatever the spatial attempt.
+    """
+    science, material = config.scientific_values, config.scientific_values["material"]
+    transient = config.profile.id == profiles.TRANSIENT_DRYING_PROFILE
+    fields = fields_service.generate_spatial_fields(
+        config.profile.id,
+        science["grid"],
+        values,
+        seeds={name: seed for name, seed in subseeds.items() if name not in schedule_service.SCHEDULE_STREAMS},
+        family_bounds=materials.initial_moisture_generation_bounds(material, values, active_ood_unit=active_ood_unit) if transient else None,
+        porosity_coupling=material["porosity_coupling"],
+        active_ood_unit=active_ood_unit,
+        accepted_attempt=support_attempt,
+    )
+    if not transient:
+        return fields, None
+    # The knots follow common.schedule_time when it is authored and the output clock otherwise; the output clock reaches
+    # the handoff only when it is a separate grid.
+    fixed, output_clock = science["scientific_fixed_values"], science["time"]
+    schedule = schedule_service.generate_schedule(
+        values,
+        science.get("schedule_time", output_clock),
+        fixed,
+        seeds={name: subseeds[name] for name in schedule_service.SCHEDULE_STREAMS},
+    )
+    boundary_schedule = schedule_service.build_comsol_boundary_schedule(
+        schedule,
+        science["boundary_schedule"]["startup_ramp"],
+        initial_temperature=float(values["T_init"]),
+        initial_dry_basis_moisture=fields.columns["X_0_db_field"],
+        bed_y_coordinates=fields.columns["y"],
+        oswin_parameters={name: values[name] for name in ("A_osw", "B_osw", "C_osw")},
+        pressure=float(fixed["p_ref"]),
+        output_time_contract=output_clock if "schedule_time" in science else None,
+    )
+    return fields, boundary_schedule
+
+
 def generate_case_input_bundle(
     config: config_contract.GenerationConfig,
     case_index: int,
     destination: Path | str,
     *,
     intervention: Mapping[str, Any] | None = None,
-    _allow_workspace_marker: bool = False,
 ) -> CaseBundle:
-    """Generate one deterministic profile-specific scientific input bundle, optionally with one declared sampling intervention."""
+    """
+    Generate one deterministic profile-specific scientific input bundle, optionally with one declared sampling intervention.
+
+    Raises
+    ------
+    TwinInputsRefusedError
+        If the draw of a parameter-OOD twin, or of its base case, is infeasible; every other error of its inputs propagates.
+
+    """
     case_id = config.case_id(case_index)
     case_seed = config.case_seed(case_index)
     assignment = config.case_assignment(case_index)
     bundle_dir = Path(destination).expanduser().resolve()
-    _require_empty_destination(
-        bundle_dir,
-        allow_workspace_marker=_allow_workspace_marker,
-    )
-    sample = sampling_service.sample_case(config, case_index, intervention=intervention)
+    _require_empty_destination(bundle_dir)
+    subseeds = case_subseeds(config, case_index)
+    try:
+        sample = sampling_service.sample_case(config, case_index, intervention=intervention)
+        active_unit, base = sample.ood_provenance["active_unit_id"], sample.base_values
+        attempt: int | None = None
+        if base is not None:
+            base_fields, _schedule = _realize_inputs(config, base, subseeds, active_ood_unit=None)
+            attempt = int(base_fields.metadata["complete_case_support_retry"]["acceptance_attempt"])
+        fields, boundary_schedule = _realize_inputs(config, sample.values, subseeds, active_ood_unit=active_unit, support_attempt=attempt)
+    except seeding.InfeasibleDrawError as error:
+        if "base_design" not in config.scientific_values["parameter_ood"]:
+            raise
+        raise TwinInputsRefusedError(str(error)) from error
     values = dict(sample.values)
     units = dict(sample.units)
     fixed = config.scientific_values["scientific_fixed_values"]
@@ -648,80 +698,9 @@ def generate_case_input_bundle(
                 "runtime_source": "canonical_template",
             }
         )
-    subseeds = case_subseeds(config, case_index)
-
-    schedule: schedule_service.Schedule | None = None
-    # Both clocks are resolved before sampling: the knots follow common.schedule_time when it is authored and the
-    # output clock otherwise; the output clock reaches the handoff only when it is a separate grid.
-    knot_clock: Mapping[str, Any] | None = None
-    output_time_contract: Mapping[str, Any] | None = None
-    if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-        knot_clock = config.scientific_values.get("schedule_time", config.scientific_values["time"])
-        output_time_contract = config.scientific_values["time"] if "schedule_time" in config.scientific_values else None
-    if knot_clock is not None:
-        schedule = schedule_service.generate_schedule(
-            values,
-            knot_clock,
-            fixed,
-            seeds={name: subseeds[name] for name in ("schedule_shared", "schedule_independent")},
-        )
-
-    family_contract = config.scientific_values["material"]
-    spatial_seed_names: tuple[str, ...] = ("bed", "packing_scatter")
-    if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-        spatial_seed_names = (*spatial_seed_names, "initial_moisture")
-    initial_moisture_bounds = None
-    if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-        initial_moisture_bounds = materials.initial_moisture_generation_bounds(
-            family_contract,
-            values,
-            active_ood_unit=sample.ood_provenance["active_unit_id"],
-        )
-    fields = fields_service.generate_spatial_fields(
-        config.profile.id,
-        config.scientific_values["grid"],
-        values,
-        seeds={name: subseeds[name] for name in spatial_seed_names},
-        family_bounds=initial_moisture_bounds,
-        porosity_coupling=family_contract["porosity_coupling"],
-        active_ood_unit=sample.ood_provenance["active_unit_id"],
-    )
-    complete_case_retry = fields.metadata["complete_case_support_retry"]
-    support_attempt = int(complete_case_retry["acceptance_attempt"])
-    if knot_clock is not None and support_attempt > 1:
-        schedule_seed_names = ("schedule_shared", "schedule_independent")
-        schedule = schedule_service.generate_schedule(
-            values,
-            knot_clock,
-            fixed,
-            seeds={
-                name: seeding.derive_seed(
-                    subseeds[name],
-                    "complete_case_support_retry",
-                    str(support_attempt),
-                    name,
-                )
-                for name in schedule_seed_names
-            },
-        )
-    boundary_schedule: schedule_service.ComsolBoundarySchedule | None = None
-    if schedule is not None:
-        boundary_schedule = schedule_service.build_comsol_boundary_schedule(
-            schedule,
-            config.scientific_values["boundary_schedule"]["startup_ramp"],
-            initial_temperature=float(values["T_init"]),
-            source_air_temperature=float(values["T_amb"]),
-            initial_dry_basis_moisture=fields.columns["X_0_db_field"],
-            bed_y_coordinates=fields.columns["y"],
-            oswin_parameters={name: values[name] for name in ("A_osw", "B_osw", "C_osw")},
-            pressure=float(fixed["p_ref"]),
-            output_time_contract=output_time_contract,
-        )
 
     input_contract = config.scientific_values["input_contract"]
-    scalar_entries: tuple[scalar_handoff_contract.ScalarHandoffEntry, ...] | None = None
-    if config.profile.id == profiles.TRANSIENT_DRYING_PROFILE:
-        scalar_entries = scalar_handoff_contract.build_transient_scalar_entries(values, units)
+    scalar_entries = scalar_handoff_contract.build_transient_scalar_entries(values, units) if boundary_schedule is not None else ()
     if boundary_schedule is not None and tuple(input_contract["schedule"]["columns"]) != profiles.SCHEDULE_FIELDS:
         msg = "Generated schedule does not satisfy the configured adapter field contract."
         raise ValueError(msg)
@@ -729,7 +708,7 @@ def generate_case_input_bundle(
         bundle_dir,
         input_contract,
         fields=fields.columns,
-        scalars=[(entry.name, entry.value, entry.unit) for entry in scalar_entries or ()],
+        scalars=[(entry.name, entry.value, entry.unit) for entry in scalar_entries],
         schedule=None if boundary_schedule is None else boundary_schedule.values,
     )
     export_contract_sha256 = common.serialization.canonical_json_sha256(config.scientific_values["output_contract"])
@@ -786,26 +765,16 @@ def generate_case_input_bundle(
         "export_contract_sha256": export_contract_sha256,
         "input_files": input_files,
     }
-    scalar_admission: scalar_handoff_contract.ScalarHandoffAdmission | None = None
-    if scalar_entries is not None:
-        scalar_filename = input_contract["scalar"]["filename"]
+    if boundary_schedule is not None:
         scalar_entries_payload = [entry.as_dict() for entry in scalar_entries]
         case_payload["scalar_handoff"] = {
             "mechanism": "case_local_long_form_csv",
-            "filename": scalar_filename,
+            "filename": input_contract["scalar"]["filename"],
             "fresh_per_case": True,
             "runtime_validation": "required",
             "entries": scalar_entries_payload,
         }
         case_payload["scalars"] = scalar_entries_payload
-        scalar_admission = scalar_handoff_contract.admit_transient_scalar_handoff(
-            scalar_entries,
-            source_path=Path(scalar_filename),
-            source_filename=scalar_filename,
-            sha256=input_files[scalar_filename]["sha256"],
-            size_bytes=input_files[scalar_filename]["size_bytes"],
-        )
-    if boundary_schedule is not None:
         case_payload["schedule_diagnostics"] = boundary_schedule.metadata
     case_payload["case_input_id"] = compute_case_input_id(case_payload)
     case_payload["simulation_case_id"] = compute_simulation_case_id(case_payload)
@@ -817,5 +786,4 @@ def generate_case_input_bundle(
         case_input_id=case_payload["case_input_id"],
         simulation_case_id=case_payload["simulation_case_id"],
         case_payload=case_payload,
-        scalar_handoff=scalar_admission,
     )

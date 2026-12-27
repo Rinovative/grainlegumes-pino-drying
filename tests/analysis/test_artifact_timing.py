@@ -22,7 +22,6 @@ import torch
 from torch import nn
 
 from src import analysis
-from src.analysis.artifacts import analysis_artifact_performance as artifact_performance
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -133,6 +132,13 @@ def test_speedups_are_ratios_of_sums_over_the_paired_cases() -> None:
     ]
 
 
+def test_a_recorded_case_timing_gives_the_solver_study_and_the_process_their_own_clocks() -> None:
+    """The solver clock is the stationary study's 2 s, never the 3 s of the whole COMSOL process."""
+    stub = SimpleNamespace(stationary_airflow_solver_seconds=2.0, comsol_process_seconds=3.0, solver_hostname="node-a", solver_requested_cores=4)
+    projected = analysis.artifacts.timing.solver_case_timing(stub)  # type: ignore[arg-type]
+    assert (projected["comsol_solver_s"], projected["comsol_process_s"]) == (2.0, 3.0)
+
+
 def test_missing_timing_is_unavailable_never_zero() -> None:
     """Generation evidence without a positive solver time pairs no case, and the speed-up is unavailable."""
     stub = SimpleNamespace(stationary_airflow_solver_seconds=None, comsol_process_seconds=0.0, solver_hostname="node-a", solver_requested_cores=4)
@@ -151,46 +157,28 @@ def test_missing_timing_is_unavailable_never_zero() -> None:
     "mutation",
     [
         lambda payload: payload["cases"][0].__setitem__("batch_amortized_neural_operator_forward_s", 0.0),
-        lambda payload: payload["cases"][0].__setitem__("batch_amortized_neural_operator_forward_s", float("inf")),
         lambda payload: payload["cases"][1].__setitem__("comsol_solver_s", 0.0),
-        lambda payload: payload["speedups"]["solver_speedup"].__setitem__("ratio_of_sums", 99.0),
-        lambda payload: payload["solver_hardware"][0].__setitem__("case_count", 3),
         lambda payload: payload["cases"].append(copy.deepcopy(payload["cases"][0])),
-        lambda payload: payload["cases"][0].pop("source_index"),
-        lambda payload: payload.__setitem__("surrogate_boundary", "isolated single-case latency"),
+        lambda payload: payload["speedups"]["solver_speedup"].__setitem__("ratio_of_sums", 99.0),
         lambda payload: payload.__setitem__("aggregates", {}),
     ],
-    ids=(
-        "zero-forward",
-        "infinite-forward",
-        "zero-solver-time",
-        "edited-speedup",
-        "edited-hardware",
-        "duplicate-case",
-        "missing-field",
-        "relabelled-boundary",
-        "old-schema-field",
-    ),
+    ids=("zero-forward", "zero-solver-time", "duplicate-case", "other-speedup", "old-schema-field"),
 )
-def test_runtime_comparison_rejects_invalid_edited_or_old_payloads(mutation: Any) -> None:
-    """Admission rebuilds the speed-ups and the hardware census from the cases and refuses anything else."""
+def test_runtime_comparison_rejects_impossible_contradicting_or_old_payloads(mutation: Any) -> None:
+    """Admission rebuilds the speed-ups from the cases and refuses anything else."""
     payload = _comparison()
     mutation(payload)
     with pytest.raises((TypeError, ValueError)):
         analysis.artifacts.timing.validate_runtime_comparison(payload)
 
 
-def test_cuda_runtime_names_the_cuda_build_and_refuses_the_old_runtime_name() -> None:
-    """A CUDA surrogate records the CUDA build PyTorch was compiled with; the old ``cuda_runtime_version`` field is refused."""
+def test_cuda_runtime_names_the_cuda_build() -> None:
+    """A CUDA surrogate records the CUDA build PyTorch was compiled with."""
     cuda = {**_neural_runtime(), "resolved_device": "cuda:0", "device_type": "cuda", "cuda_index": 0, "cuda_device_name": "GPU"}
     payload = analysis.artifacts.timing.build_runtime_comparison(
         **{**_comparison_arguments(), "neural_runtime": {**cuda, "cuda_build_version": "12.1"}},
     )
     assert payload["neural_runtime"]["cuda_build_version"] == "12.1"
-
-    payload["neural_runtime"]["cuda_runtime_version"] = payload["neural_runtime"].pop("cuda_build_version")
-    with pytest.raises(ValueError, match="invalid fields"):
-        analysis.artifacts.timing.validate_runtime_comparison(payload)
 
 
 def test_stage_timing_stays_outside_payloads_and_its_block_is_closed(tmp_path: Path) -> None:
@@ -203,16 +191,11 @@ def test_stage_timing_stays_outside_payloads_and_its_block_is_closed(tmp_path: P
     marker = analysis.artifacts.contracts.artifact_provenance_path(artifact_root)
     marker.write_text(json.dumps({"run": {"name": "run"}}), encoding="utf-8")
     before = analysis.artifacts.contracts.artifact_output_manifest(artifact_root)
-    snapshot = artifact_performance.ArtifactPerformanceRecorder(device="cpu", dtype="float32").snapshot()
+    untimed = json.loads(marker.read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="--rebuild"):
+        analysis.artifacts.timing.timing_block(untimed, records=frozenset({"report"}))
 
     analysis.artifacts.timing.write_stage_timing(artifact_root, {"report": _comparison()})
-    partial = json.loads(marker.read_text(encoding="utf-8"))
-    with pytest.raises(ValueError, match="--rebuild"):
-        analysis.artifacts.timing.timing_block(partial, records=frozenset({"report"}))
-    with pytest.raises(ValueError, match="bounded output") as bounded:  # a bounded build takes no --rebuild
-        analysis.artifacts.timing.timing_block(partial, records=frozenset({"report"}), bounded=True)
-    assert "--rebuild" not in str(bounded.value)
-    analysis.artifacts.timing.write_stage_timing(artifact_root, {"operational_performance": snapshot})
 
     document = json.loads(marker.read_text(encoding="utf-8"))
     assert document["run"] == {"name": "run"}

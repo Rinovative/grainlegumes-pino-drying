@@ -40,12 +40,27 @@ _STATIC_FIELDS = tuple(field.name for field in transient_contract.TRANSIENT_STEP
 _MINIMUM_STATE_ARRAY_RANK = 2
 _MINIMUM_STABILITY_ARRAY_RANK = 3
 _SPATIAL_RANK = 2
-NORMALIZED_AIRFLOW_GROUP_MACRO_RMSE = "normalized_airflow_group_macro_rmse"
 NORMALIZED_DRYING_GROUP_MACRO_RMSE = "normalized_drying_group_macro_rmse"
 TEMPERATURE_PLAUSIBILITY_RANGE_K: Final = (0.0, 2_000.0)
 BULK_MOISTURE_CELL_WEIGHTING: Final = "canonical_trapezoidal_boundary_weights_over_the_full_grid"
 BULK_MOISTURE_INVALID_POLICY: Final = "signed_water_sum_with_negative_states_counted"
 STABILITY_GROWTH_FACTOR: Final = 2.0
+_MOISTURE_SUMS: Final = (  # the persisted grain-water and bulk-moisture sums and counts, each an accumulator attribute with a leading underscore
+    "w_gr_squared_sum",
+    "w_gr_absolute_sum",
+    "w_gr_count",
+    "bulk_dry_squared_sum",
+    "bulk_dry_absolute_sum",
+    "bulk_wet_squared_sum",
+    "bulk_wet_absolute_sum",
+    "predicted_bulk_dry_sum",
+    "reference_bulk_dry_sum",
+    "predicted_bulk_wet_sum",
+    "reference_bulk_wet_sum",
+    "bulk_moisture_valid_count",
+    "bulk_moisture_unavailable_count",
+    "bulk_moisture_negative_water_count",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +120,7 @@ class TargetCensoringDiagnostics:
     predicted_right_censored_count: int
     reference_right_censored_count: int
     agreement_count: int
+    predicted_nonfinite_count: int  # predictions without target evidence, as they turned non-finite before reaching the target
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,20 +377,7 @@ class TransientMetricAccumulator:
         return {
             "scope": self._scope,
             "field_statistics": self._field_sums.tolist(),
-            "w_gr_squared_sum": self._w_gr_squared_sum,
-            "w_gr_absolute_sum": self._w_gr_absolute_sum,
-            "w_gr_count": self._w_gr_count,
-            "bulk_dry_squared_sum": self._bulk_dry_squared_sum,
-            "bulk_dry_absolute_sum": self._bulk_dry_absolute_sum,
-            "bulk_wet_squared_sum": self._bulk_wet_squared_sum,
-            "bulk_wet_absolute_sum": self._bulk_wet_absolute_sum,
-            "predicted_bulk_dry_sum": self._predicted_bulk_dry_sum,
-            "reference_bulk_dry_sum": self._reference_bulk_dry_sum,
-            "predicted_bulk_wet_sum": self._predicted_bulk_wet_sum,
-            "reference_bulk_wet_sum": self._reference_bulk_wet_sum,
-            "bulk_moisture_valid_count": self._bulk_moisture_valid_count,
-            "bulk_moisture_unavailable_count": self._bulk_moisture_unavailable_count,
-            "bulk_moisture_negative_water_count": self._bulk_moisture_negative_water_count,
+            **{name: getattr(self, f"_{name}") for name in _MOISTURE_SUMS},
         }
 
     @classmethod
@@ -382,76 +385,15 @@ class TransientMetricAccumulator:
         cls,
         value: Mapping[str, object],
     ) -> TransientMetricAccumulator:
-        """Recreate one accumulator from validated persisted sufficient statistics."""
-        scalar_names = (
-            "w_gr_squared_sum",
-            "w_gr_absolute_sum",
-            "bulk_dry_squared_sum",
-            "bulk_dry_absolute_sum",
-            "bulk_wet_squared_sum",
-            "bulk_wet_absolute_sum",
-            "predicted_bulk_dry_sum",
-            "reference_bulk_dry_sum",
-            "predicted_bulk_wet_sum",
-            "reference_bulk_wet_sum",
-        )
-        count_names = (
-            "w_gr_count",
-            "bulk_moisture_valid_count",
-            "bulk_moisture_unavailable_count",
-            "bulk_moisture_negative_water_count",
-        )
-        expected = {"scope", "field_statistics", *scalar_names, *count_names}
-        if set(value) != expected:
+        """Recreate one accumulator from persisted sufficient statistics of exactly the written fields and field-sum shape."""
+        result = cls(scope=str(value.get("scope")))
+        sums = np.asarray(value.get("field_statistics"), dtype=np.float64)
+        if set(value) != {"scope", "field_statistics", *_MOISTURE_SUMS} or sums.shape != result._field_sums.shape:
             msg = "Transient metric statistic fields do not match the persisted schema."
             raise ValueError(msg)
-        scope = value["scope"]
-        if scope not in {"endpoint", "cumulative"}:
-            msg = "Transient metric statistics scope is invalid."
-            raise ValueError(msg)
-        result = cls(scope=str(scope))
-        try:
-            # CaseStatistics admits the sums: finite, non-negative, a positive count for every field.
-            sums = np.asarray(value["field_statistics"], dtype=np.float64)
-            result._field_sums = learning.metrics.metrics.CaseStatistics("persisted", "persisted", _STATE_FIELDS, sums).sums.copy()
-        except (TypeError, ValueError) as error:
-            msg = "Transient metric statistics field_statistics is invalid."
-            raise ValueError(msg) from error
-        scalar_values: dict[str, float] = {}
-        for name in scalar_names:
-            raw_scalar = value[name]
-            # A bulk moisture is negative where its water sum is; the reference of C against B is a prediction too.
-            signed = name.startswith(("predicted_bulk", "reference_bulk"))
-            if (
-                isinstance(raw_scalar, bool)
-                or not isinstance(raw_scalar, Real)
-                or not np.isfinite(float(raw_scalar))
-                or (float(raw_scalar) < 0.0 and not signed)
-            ):
-                msg = f"Transient metric statistics {name} is invalid."
-                raise ValueError(msg)
-            scalar_values[name] = float(raw_scalar)
-        count_values: dict[str, int] = {}
-        for name in count_names:
-            raw_count = value[name]
-            if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0 or (name == "w_gr_count" and raw_count == 0):
-                msg = f"Transient metric statistics {name} is invalid."
-                raise ValueError(msg)
-            count_values[name] = raw_count
-        result._w_gr_squared_sum = scalar_values["w_gr_squared_sum"]
-        result._w_gr_absolute_sum = scalar_values["w_gr_absolute_sum"]
-        result._bulk_dry_squared_sum = scalar_values["bulk_dry_squared_sum"]
-        result._bulk_dry_absolute_sum = scalar_values["bulk_dry_absolute_sum"]
-        result._bulk_wet_squared_sum = scalar_values["bulk_wet_squared_sum"]
-        result._bulk_wet_absolute_sum = scalar_values["bulk_wet_absolute_sum"]
-        result._predicted_bulk_dry_sum = scalar_values["predicted_bulk_dry_sum"]
-        result._reference_bulk_dry_sum = scalar_values["reference_bulk_dry_sum"]
-        result._predicted_bulk_wet_sum = scalar_values["predicted_bulk_wet_sum"]
-        result._reference_bulk_wet_sum = scalar_values["reference_bulk_wet_sum"]
-        result._w_gr_count = count_values["w_gr_count"]
-        result._bulk_moisture_valid_count = count_values["bulk_moisture_valid_count"]
-        result._bulk_moisture_unavailable_count = count_values["bulk_moisture_unavailable_count"]
-        result._bulk_moisture_negative_water_count = count_values["bulk_moisture_negative_water_count"]
+        result._field_sums = sums
+        for name in _MOISTURE_SUMS:
+            setattr(result, f"_{name}", value[name])
         result._batch_index = 1
         return result
 
@@ -461,37 +403,12 @@ class TransientMetricAccumulator:
         states: Sequence[Mapping[str, object]],
     ) -> TransientMetricAccumulator:
         """Merge same-scope persisted sufficient statistics without RMSE averaging."""
-        if not states:
-            msg = "Transient metric statistics require at least one state."
-            raise ValueError(msg)
         accumulators = [cls.from_state_dict(state) for state in states]
-        scope = str(states[0]["scope"])
-        if any(state["scope"] != scope for state in states):
-            msg = "Transient metric statistic scopes disagree."
-            raise ValueError(msg)
+        (scope,) = {str(state["scope"]) for state in states}  # refuses mixed scopes
         result = cls(scope=scope)
         result._field_sums = np.sum([np.asarray(state["field_statistics"], dtype=np.float64) for state in states], axis=0)
-        for name in (
-            "_w_gr_squared_sum",
-            "_w_gr_absolute_sum",
-            "_w_gr_count",
-            "_bulk_dry_squared_sum",
-            "_bulk_dry_absolute_sum",
-            "_bulk_wet_squared_sum",
-            "_bulk_wet_absolute_sum",
-            "_predicted_bulk_dry_sum",
-            "_reference_bulk_dry_sum",
-            "_predicted_bulk_wet_sum",
-            "_reference_bulk_wet_sum",
-            "_bulk_moisture_valid_count",
-            "_bulk_moisture_unavailable_count",
-            "_bulk_moisture_negative_water_count",
-        ):
-            setattr(
-                result,
-                name,
-                sum(getattr(item, name) for item in accumulators),
-            )
+        for name in _MOISTURE_SUMS:
+            setattr(result, f"_{name}", sum(getattr(item, f"_{name}") for item in accumulators))
         result._batch_index = len(accumulators)
         return result
 
@@ -592,7 +509,11 @@ def derive_target_censoring_diagnostics(
     predicted_reached: np.ndarray,
     reference_reached: np.ndarray,
 ) -> TargetCensoringDiagnostics:
-    """Derive target/censoring agreement counts from aligned boolean availability."""
+    """
+    Count reached and censored cases of each side from aligned boolean attainment, ``None`` where a side has no evidence.
+
+    Each side counts its own evidence, whatever the other shows; only availability and agreement need both.
+    """
     predicted = np.asarray(predicted_reached)
     reference = np.asarray(reference_reached)
     if predicted.shape != reference.shape or predicted.ndim != 1:
@@ -602,16 +523,16 @@ def derive_target_censoring_diagnostics(
     if any(value is not None and not isinstance(value, (bool, np.bool_)) for value in predicted.tolist() + reference.tolist()):
         msg = "Target arrays may contain only booleans or None."
         raise TypeError(msg)
-    paired_prediction = predicted[available].astype(bool)
-    paired_reference = reference[available].astype(bool)
+    own_prediction, own_reference = (values[values != None].astype(bool) for values in (predicted, reference))  # noqa: E711
     return TargetCensoringDiagnostics(
         total_count=int(predicted.size),
         available_count=int(available.sum()),
-        predicted_reached_count=int(paired_prediction.sum()),
-        reference_reached_count=int(paired_reference.sum()),
-        predicted_right_censored_count=int((~paired_prediction).sum()),
-        reference_right_censored_count=int((~paired_reference).sum()),
-        agreement_count=int((paired_prediction == paired_reference).sum()),
+        predicted_reached_count=int(own_prediction.sum()),
+        reference_reached_count=int(own_reference.sum()),
+        predicted_right_censored_count=int((~own_prediction).sum()),
+        reference_right_censored_count=int((~own_reference).sum()),
+        agreement_count=int((predicted[available] == reference[available]).sum()),
+        predicted_nonfinite_count=int(predicted.size - own_prediction.size),
     )
 
 

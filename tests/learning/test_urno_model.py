@@ -4,7 +4,7 @@ Responsibilities:
   - Check which layers are recurrent, the parameter count and the state shapes for both admitted depths
   - Check that the forward pass around the memory is neuraloperator's own U-NO pass
   - Check step-wise carry, reset, truncation and boundedness of the hidden states through the production step
-  - Check that schedules without a bottleneck, skips the decoder cannot run, foreign parameters, missing hidden states or
+  - Check that schedules without a bottleneck, foreign parameters, missing hidden states or
     ones of another shape and the steady task are refused
 
 Design principles:
@@ -155,11 +155,9 @@ def test_the_hidden_state_interface_refuses_what_it_cannot_represent() -> None:
         ({"uno_scalings": [[1, 1]] * 5}, "schedule that coarsens"),
         ({"uno_scalings": [[1, 1], [0.5, 0.5], [2, 2], [1, 1], [1, 1]]}, "schedule that coarsens"),
         ({"n_layers": 6}, "exactly 5 or 7 layers"),
-        ({"channel_mlp_skip": "identity"}, "channel_mlp_skip must be one of"),
-        ({"channel_mlp_skip": "soft-gating"}, "channel_mlp_skip must be one of"),
         ({"candidate_activation": "tanh"}, "unknown key"),
     ],
-    ids=["never-coarsens", "only-passes-the-coarsest-grid", "depth", "identity-skip", "soft-gating-skip", "foreign-parameter"],
+    ids=["never-coarsens", "only-passes-the-coarsest-grid", "depth", "foreign-parameter"],
 )
 def test_invalid_schedules_and_parameters_are_refused(overrides: dict[str, Any], message: str) -> None:
     """The recurrent layers follow from the schedule alone, so a schedule without a bottleneck names no U-RNO."""

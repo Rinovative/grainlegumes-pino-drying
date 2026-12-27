@@ -42,12 +42,6 @@ def test_one_run_takes_the_single_material_else_the_pooled_role_colour() -> None
     assert styles["all"] == visual_semantics.series_style(role="parameter_ood", pooled=True)
 
 
-def test_a_bare_string_of_materials_is_refused_and_a_list_becomes_a_tuple() -> None:
-    with pytest.raises(TypeError, match="not the string"):
-        series.SeriesEntity("x", "fno", False, "id", "lentil", "a")
-    assert series.SeriesEntity("x", "fno", False, "id", ["lentil"], "a").materials == ("lentil",)
-
-
 def test_several_runs_take_the_architecture_hue_and_runs_of_one_architecture_one_shade_each_by_sorted_run_key() -> None:
     entities = [_entity("C", run="c"), _entity("B", family="uno", physics=True, run="b"), _entity("A", run="a")]
     styles = series.resolve_styles(entities)
@@ -58,12 +52,12 @@ def test_several_runs_take_the_architecture_hue_and_runs_of_one_architecture_one
     assert styles["A"].color == series.resolve_styles(sorted(entities, key=lambda entity: entity.label))["A"].color  # not the order given
 
 
-@pytest.mark.parametrize("kind", sorted(model_factory.TRANSIENT_MODEL_KINDS))
-def test_every_transient_network_and_its_physics_informed_twin_take_their_own_architecture_colour(kind: str) -> None:
-    styles = series.resolve_styles([_entity("plain", family=kind, run="a"), _entity("twin", family=kind, physics=True, run="b")])
+def test_every_transient_network_and_its_physics_informed_twin_take_their_own_architecture_colour() -> None:
+    for kind in sorted(model_factory.TRANSIENT_MODEL_KINDS):
+        styles = series.resolve_styles([_entity("plain", family=kind, run="a"), _entity("twin", family=kind, physics=True, run="b")])
 
-    assert styles["plain"].color == visual_semantics.architecture_color(kind)
-    assert styles["twin"].color == visual_semantics.architecture_color(f"pi-{kind}")
+        assert styles["plain"].color == visual_semantics.architecture_color(kind)
+        assert styles["twin"].color == visual_semantics.architecture_color(f"pi-{kind}")
 
 
 def test_a_run_keeps_its_colour_across_materials_and_its_materials_differ_by_marker() -> None:

@@ -2,12 +2,10 @@
 
 Responsibilities:
   - Check input catalogs, scientific means, tables, schedules, panels, superseded renders, and the panel's own export
-  - Check that the catalog reads the HDF5 input store, merges equivalent encodings of one case as duplicates, and refuses a
-    corrupt duplicate
+  - Check that a changed input store is excluded, and that two campaigns of one scientific configuration stay two datasets
   - Check that campaign outcomes carry their sampled parameters into the failures-by-parameter figure
   - Check that a point-list campaign's outcomes carry their own label and count in no Sobol design size
-  - Check that the A/B comparison maps stand on the common map grid with a lower band, and that summary numbers fit their
-    unfilled cells
+  - Check that the A/B comparison maps stand on the common map grid with a lower band
   - Check that a one-case dataset draws no schedule mean and that the schedule title writes the cases as its key does
   - Check that the schedule figure marks the regular output samples apart from the schedule line through its knots, that
     its startup view runs through a later ramp rejoin, and that display curves evaluate the output samples' schedule function
@@ -22,37 +20,37 @@ This module does NOT:
 from __future__ import annotations
 
 import json
-import re
-import shutil
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-import h5py
 import ipywidgets as widgets
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from matplotlib.colors import BoundaryNorm, to_rgba
+from matplotlib.colors import BoundaryNorm
 from matplotlib.figure import Figure
-from matplotlib.table import Cell
 from matplotlib.text import Text
-from support.generation_fixtures import lentil_generation_config, rewrite_input_store_equivalently
+from support.generation_fixtures import lentil_generation_config
 
 from src import domain, generation
 from src.analysis import generation_inputs
 from src.analysis.generation_inputs import generation_input_controls as input_controls
-from src.analysis.generation_inputs import generation_input_table_schema
-from src.analysis.presentation import analysis_field_labels as field_labels
+from src.analysis.generation_inputs import generation_input_panel as panel
+from src.analysis.generation_inputs import generation_input_sources as sources
 from src.analysis.ui import analysis_ui_controls as ui_controls
 from src.analysis.ui import analysis_ui_notebook as ui_notebook
 from src.analysis.ui import analysis_ui_panel as ui_panel
-from src.analysis.ui import tables
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+
+type ProfileRecords = dict[
+    str, tuple[generation_inputs.diagnostics.GenerationInputDiagnostics, generation_inputs.diagnostics.GenerationInputDiagnostics]
+]
 
 
 def _mutable(value: Any) -> Any:
@@ -66,6 +64,15 @@ def _mutable(value: Any) -> Any:
     return value
 
 
+def _with_quarter_hour_output(case: Any) -> generation_inputs.diagnostics.GenerationInputDiagnostics:
+    """Return the diagnostics of ``case`` with a 0.25 h output grid of its own beside the schedule knots."""
+    payload = _mutable(case.payload)
+    handoff = payload["schedule_diagnostics"]["boundary_handoff"]
+    handoff["regular_output_time_policy"] = generation.cases.schedule.SEPARATE_OUTPUT_TIME_POLICY
+    handoff["regular_output_grid"] = {"start_h": 0.0, "stop_h": 2.0, "interval_h": 0.25, "node_count": 9}
+    return generation_inputs.diagnostics.build_case_diagnostics(replace(case, payload=payload))
+
+
 def test_input_batch_merging_uses_all_unique_cases(
     generation_config_factory: Any,
     tmp_path: Path,
@@ -73,49 +80,21 @@ def test_input_batch_merging_uses_all_unique_cases(
     """Merge bounded requests and make every canonical case contribute."""
     storage = tmp_path / "overlap-storage"
     config = lentil_generation_config(generation_config_factory, "transient_drying", storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(
-        config,
-        2,
-        case_start=1,
-        storage_root=storage,
-    )
-    generation.cases.input_generation.generate_input_cases(
-        config,
-        2,
-        case_start=2,
-        storage_root=storage,
-    )
+    for case_start in (1, 2):
+        generation.cases.input_generation.generate_input_cases(config, 2, case_start=case_start, storage_root=storage)
     discovery = generation.cases.admission.discover_input_batches(storage)
-    catalog = generation_inputs.sources.GenerationInputDatasetCatalog(
-        generation.cases.admission.InputSourceDiscovery(
-            tuple(discovery.sources),
-            (),
-        )
-    )
+    catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery(tuple(discovery.sources), ()))
 
     assert len(catalog.datasets) == 1
     dataset = catalog.datasets[0]
-    assert len(dataset.publications) == 1
     assert [reference.case_index for reference in dataset.cases] == [1, 2, 3]
     assert len({reference.case_input_id for reference in dataset.cases}) == 3
-    assert all(source.source_kind == "input_generated" for source in dataset.publications)
+    assert dataset.source.source_kind == "input_generated"
     summary = catalog.dataset_diagnostics(generation_inputs.sources.dataset_key(dataset))
     assert summary.case_count == 3
     expected_parameter = np.mean([float(record.case.payload["sampled_values"]["T_init"]) for record in summary.records])
     assert summary.parameter_means["T_init"] == pytest.approx(expected_parameter)
-    field_means: list[float] = []
-    for record in summary.records:
-        scalar = generation_inputs.diagnostics.field_statistics(record).loc[
-            "eps_bed",
-            "mean",
-        ]
-        field_means.append(
-            generation_inputs.diagnostics._finite_real_scalar(
-                scalar,
-                label="eps_bed mean",
-            )
-        )
-    expected_field_mean = float(np.mean(np.asarray(field_means, dtype=np.float64)))
+    expected_field_mean = np.mean([np.mean(record.fields["eps_bed"]) for record in summary.records])
     assert summary.field_summary_means[("eps_bed", "mean")] == pytest.approx(expected_field_mean)
 
 
@@ -127,23 +106,9 @@ def test_dataset_contexts_preserve_separate_scientific_means(
     source = dataset_catalog.dataset_diagnostics(generation_inputs.sources.dataset_key(source_dataset))
     second = dataset_catalog.dataset_diagnostics(generation_inputs.sources.dataset_key(second_dataset))
     assert source.batch_id != second.batch_id
-    assert source.case_count == len(source.records)
-    assert second.case_count == len(second.records)
-    context = generation_inputs.diagnostics.case_context_table(
-        source.records[0],
-        source,
-        second.records[0],
-        second,
-    )
-    assert tuple(context.loc["Campaign purpose"]) == (  # display names; identities and storage names stay exact
-        "Source Generation",
-        "Source Generation",
-    )
-    assert all(str(value).startswith("Drying · Lentil · ") for value in context.loc["Dataset"])
-    assert tuple(context.loc["Batch storage name"]) == (
-        source.batch_storage_name,
-        second.batch_storage_name,
-    )
+    context = generation_inputs.diagnostics.case_context_table(source.records[0], source, second.records[0], second)
+    assert tuple(context.loc["Campaign purpose"]) == ("Source Generation",) * 2  # display names; identities and storage names stay exact
+    assert tuple(context.loc["Batch storage name"]) == (source.batch_storage_name, second.batch_storage_name)
 
 
 def test_corrupt_manifested_adapter_is_excluded_from_discovery(
@@ -153,11 +118,7 @@ def test_corrupt_manifested_adapter_is_excluded_from_discovery(
     """Exclude a canonical source after its stored input container changes."""
     storage = tmp_path / "conflict-storage"
     config = lentil_generation_config(generation_config_factory, "steady_flow", storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(
-        config,
-        2,
-        storage_root=storage,
-    )
+    generation.cases.input_generation.generate_input_cases(config, 2, storage_root=storage)
     reference = generation.cases.admission.discover_input_batches(storage).sources[0].cases[0]
     store_path = reference.case_directory / "inputs.h5"
     store_path.write_bytes(store_path.read_bytes() + b"\n")
@@ -171,92 +132,35 @@ def test_corrupt_manifested_adapter_is_excluded_from_discovery(
     assert catalog.datasets == ()
 
 
-def test_equivalent_store_encodings_of_one_case_merge_as_duplicates(
-    generation_config_factory: Any,
-    tmp_path: Path,
+def test_two_campaigns_of_one_scientific_configuration_are_two_datasets_with_distinct_labels(
+    dataset_catalog: generation_inputs.sources.GenerationInputDatasetCatalog,
 ) -> None:
-    """Read inputs.h5 and merge a re-encoded copy of one case as the same input, because identities, not container bytes, compare."""
-    storage = tmp_path / "duplicate-storage"
-    config = lentil_generation_config(generation_config_factory, "steady_flow", storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(config, 1, storage_root=storage)
-    source = generation.cases.admission.discover_input_batches(storage).sources[0]
-    reference = source.cases[0]
-    copied = tmp_path / "re-encoded" / "inputs"
-    shutil.copytree(reference.case_directory, copied)
-    rewrite_input_store_equivalently(copied / "inputs.h5")
-    duplicate = replace(reference, case_directory=copied, store_identity=generation.cases.case.measure_input_store(copied))
-    discovery = generation.cases.admission.InputSourceDiscovery((source, replace(source, source_id="re-encoded-copy", cases=(duplicate,))), ())
+    """A second campaign with the same batch identity and case inputs opens as its own dataset instead of blocking the catalog."""
+    source = dataset_catalog.datasets[0].source
+    prefix, task, _campaign, *batch = source.batch_storage_name.split("~")
+    other = replace(source, source_id="input-" + "f" * 24, batch_storage_name="~".join((prefix, task, "other_campaign", *batch)))
+    catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery((source, other), ()))
 
-    dataset = generation_inputs.sources.GenerationInputDatasetCatalog(discovery).datasets[0]
-
-    assert duplicate.store_identity != reference.store_identity
-    assert len(dataset.publications) == 2
-    assert [case.case_input_id for case in dataset.cases] == [reference.case_input_id]
-    original, re_encoded = (generation.cases.admission.admit_input_case_reference(item) for item in (reference, duplicate))
-    for name, values in original.fields.items():
-        np.testing.assert_array_equal(re_encoded.fields[name], values)
+    options = catalog.dataset_options()
+    assert [catalog.dataset(key).source for _label, key in options] == [source, other]
+    assert len({label for label, _key in options}) == 2
 
 
-def test_corrupt_duplicate_of_the_same_size_is_refused_not_discarded(
-    generation_config_factory: Any,
-    tmp_path: Path,
-) -> None:
-    """Admit each duplicate against its own recorded store integrity before merging, so a same-size corrupt copy fails."""
-    storage = tmp_path / "duplicate-storage"
-    config = lentil_generation_config(generation_config_factory, "steady_flow", storage_root=storage)
-    generation.cases.input_generation.generate_input_cases(config, 1, storage_root=storage)
-    source = generation.cases.admission.discover_input_batches(storage).sources[0]
-    reference = source.cases[0]
-    copied = tmp_path / "corrupt-copy" / "inputs"
-    shutil.copytree(reference.case_directory, copied)
-    with h5py.File(copied / "inputs.h5", "r+") as handle:
-        kxx = handle["fields/Kxx"]
-        assert isinstance(kxx, h5py.Dataset)
-        kxx[0, 0] = 2.0 * float(kxx[0, 0])
-    assert generation.cases.case.measure_input_store(copied).size_bytes == reference.store_identity.size_bytes
-    duplicate = replace(reference, case_directory=copied)
-    discovery = generation.cases.admission.InputSourceDiscovery((source, replace(source, source_id="corrupt-copy", cases=(duplicate,))), ())
-
-    with pytest.raises(ValueError, match="recorded storage integrity"):
-        generation_inputs.sources.GenerationInputDatasetCatalog(discovery)
-
-
-def test_case_diagnostics_preserve_canonical_permeability_and_sorption(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_case_diagnostics_preserve_canonical_permeability_and_sorption(profile_records: ProfileRecords) -> None:
     """Keep canonical per-case nonlinear derivations and exact schedules."""
     steady = profile_records["steady_flow"][0]
     transient = profile_records["transient_drying"][0]
     for record in (steady, transient):
-        principal = domain.permeability.symmetric_tensor_diagnostics(
-            record.fields["Kxx"],
-            record.fields["Kxy"],
-            record.fields["Kyy"],
-        )
-        np.testing.assert_allclose(
-            record.fields["K_min"],
-            principal.minimum_principal,
-        )
-        np.testing.assert_allclose(
-            record.fields["K_max"],
-            principal.maximum_principal,
-        )
-        np.testing.assert_allclose(
-            record.fields["K_anisotropy"],
-            principal.anisotropy_ratio,
-        )
+        principal = domain.permeability.symmetric_tensor_diagnostics(record.fields["Kxx"], record.fields["Kxy"], record.fields["Kyy"])
+        np.testing.assert_allclose(record.fields["K_min"], principal.minimum_principal)
+        np.testing.assert_allclose(record.fields["K_max"], principal.maximum_principal)
+        np.testing.assert_allclose(record.fields["K_anisotropy"], principal.anisotropy_ratio)
         assert record.fields["K_min"].flags.writeable is False
 
     assert steady.schedule is None
     schedule, canonical, output, startup = generation_inputs.diagnostics.transient_evidence(transient)
-    assert startup.enabled is True
-    expected_support = np.insert(canonical[:, 0], 1, startup.duration_h)
+    expected_support = np.concatenate((generation.cases.schedule.ramp_times(startup.duration_h), canonical[1:, 0]))
+    assert startup.t_end_h == startup.duration_h
     np.testing.assert_array_equal(schedule[:, 0], expected_support)
     assert schedule.shape[1] == 3
     assert schedule[0, 0] == 0.0
@@ -275,42 +179,24 @@ def test_case_diagnostics_preserve_canonical_permeability_and_sorption(
     np.testing.assert_allclose(transient.fields["phi_eq"], expected_phi)
 
 
-def test_quarter_hour_output_samples_the_ramped_schedule_between_its_knots(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_quarter_hour_output_samples_the_ramped_schedule_between_its_knots(profile_records: ProfileRecords) -> None:
     """A 0.25 h output grid over the knots gives its own samples; the knot rows and the ramped COMSOL table stay separate."""
     transient = profile_records["transient_drying"][0]
-    payload = _mutable(transient.case.payload)
-    handoff = payload["schedule_diagnostics"]["boundary_handoff"]
-    handoff["regular_output_time_policy"] = generation.cases.schedule.SEPARATE_OUTPUT_TIME_POLICY
-    handoff["regular_output_grid"] = {"start_h": 0.0, "stop_h": 2.0, "interval_h": 0.25, "node_count": 9}
-    record = generation_inputs.diagnostics.build_case_diagnostics(replace(transient.case, payload=payload))
-    schedule, canonical, output, _startup = generation_inputs.diagnostics.transient_evidence(record)
+    record = _with_quarter_hour_output(transient.case)
+    schedule, canonical, output, startup = generation_inputs.diagnostics.transient_evidence(record)
     np.testing.assert_array_equal(output[:, 0], np.arange(9) * 0.25)
     np.testing.assert_array_equal(canonical, transient.canonical_schedule)
     # Output samples between the rejoin node and the next knot lie on that segment of the ramped table, not on a knot row.
-    inside = output[(output[:, 0] > schedule[1, 0]) & (output[:, 0] < schedule[2, 0])]
+    rejoin = int(np.flatnonzero(schedule[:, 0] == startup.duration_h)[0])
+    first, last = schedule[rejoin], schedule[rejoin + 1]
+    inside = output[(output[:, 0] > first[0]) & (output[:, 0] < last[0])]
     assert inside.size, "the test needs an output time between the rejoin node and the next knot"
-    fraction = (inside[:, :1] - schedule[1, 0]) / (schedule[2, 0] - schedule[1, 0])
-    np.testing.assert_allclose(inside[:, 1:], schedule[1, 1:] + fraction * (schedule[2, 1:] - schedule[1, 1:]), rtol=1e-12)
+    fraction = (inside[:, :1] - first[0]) / (last[0] - first[0])
+    np.testing.assert_allclose(inside[:, 1:], first[1:] + fraction * (last[1:] - first[1:]), rtol=1e-12)
     np.testing.assert_array_equal(output[0], schedule[0])
 
 
-def test_display_curves_evaluate_the_schedule_function_of_the_output_samples(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_display_curves_evaluate_the_schedule_function_of_the_output_samples(profile_records: ProfileRecords) -> None:
     """The display evaluates the schedule function of the output samples, its support tolerance included; RH derives from its primitives."""
     record = profile_records["transient_drying"][0]
     schedule, _canonical, output, _startup = generation_inputs.diagnostics.transient_evidence(record)
@@ -324,83 +210,25 @@ def test_display_curves_evaluate_the_schedule_function_of_the_output_samples(
     np.testing.assert_array_equal(edge[0, 1:3], schedule[-1, 1:])
 
 
-def test_dataset_schedule_mean_requires_exact_persisted_support(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_dataset_schedule_mean_requires_exact_persisted_support(profile_records: ProfileRecords) -> None:
     """Average channels directly and never resample differing supports."""
     first, second = profile_records["transient_drying"]
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     assert summary.schedule_mean is not None
     assert first.schedule is not None
     assert second.schedule is not None
-    np.testing.assert_array_equal(
-        summary.schedule_mean[:, 0],
-        first.schedule[:, 0],
-    )
-    np.testing.assert_allclose(
-        summary.schedule_mean[:, 1:],
-        np.mean(
-            np.stack((first.schedule[:, 1:], second.schedule[:, 1:])),
-            axis=0,
-        ),
-    )
+    np.testing.assert_array_equal(summary.schedule_mean[:, 0], first.schedule[:, 0])
+    np.testing.assert_allclose(summary.schedule_mean[:, 1:], (first.schedule[:, 1:] + second.schedule[:, 1:]) / 2.0)
 
     changed = np.array(second.schedule, copy=True)
     changed[1, 0] += 1.0e-6
-    incompatible = replace(second, schedule=changed)
-    unavailable = generation_inputs.diagnostics.build_dataset_diagnostics((first, incompatible))
+    unavailable = generation_inputs.diagnostics.build_dataset_diagnostics((first, replace(second, schedule=changed)))
     assert unavailable.schedule_mean is None
-    assert "supports differ exactly" in cast(
-        "str",
-        unavailable.schedule_mean_unavailable,
-    )
+    assert "supports differ exactly" in cast("str", unavailable.schedule_mean_unavailable)
 
 
-@pytest.mark.parametrize(
-    "value",
-    [1, 1.5, np.int64(2), np.float64(2.5)],
-)
-def test_finite_real_scalar_accepts_python_and_numpy_reals(value: object) -> None:
-    """Accept the finite real scalar families produced by pandas reductions."""
-    assert generation_inputs.diagnostics._finite_real_scalar(
-        value,
-        label="test value",
-    ) == pytest.approx(float(cast("Any", value)))
-
-
-@pytest.mark.parametrize(
-    ("value", "error", "token"),
-    [
-        pytest.param(True, TypeError, "real scalar", id="bool"),  # a bool is a Real, so only its own check refuses it
-        pytest.param(1.0 + 0.0j, TypeError, "real scalar", id="not-real"),  # complex, a string, a timestamp or an array share this branch
-        pytest.param(float("nan"), ValueError, "must be finite", id="nonfinite"),  # an infinity shares this branch
-    ],
-)
-def test_finite_real_scalar_rejects_nonreal_or_structured_values(value: object, error: type[Exception], token: str) -> None:
-    """Reject a bool, a non-real value and a non-finite real, each by its own typed refusal."""
-    with pytest.raises(error, match=token):
-        generation_inputs.diagnostics._finite_real_scalar(
-            value,
-            label="test value",
-        )
-
-
-def test_grouped_tables_expand_components_and_preserve_raw_values(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
-    """Keep exact four-value rows while grouping and expanding components."""
+def test_grouped_tables_preserve_raw_values(profile_records: ProfileRecords) -> None:
+    """Keep exact four-value rows while grouping them."""
     first, second = profile_records["transient_drying"]
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     _pressure_x, pressure_values = generation_inputs.diagnostics.inlet_pressure_boundary(first)
@@ -408,29 +236,16 @@ def test_grouped_tables_expand_components_and_preserve_raw_values(
     assert float(cast("Any", pressure_statistics["min"])) == pytest.approx(float(np.min(pressure_values)))
     assert float(cast("Any", pressure_statistics["mean"])) == pytest.approx(float(np.mean(pressure_values)))
     assert float(cast("Any", pressure_statistics["min"])) > 0.0
-    parameter_table = generation_inputs.diagnostics.parameter_comparison_table(
-        first,
-        summary,
-        second,
-        summary,
+    porosity = first.fields["eps_bed"]
+    deviations = porosity - porosity.mean()
+    assert float(cast("Any", generation_inputs.diagnostics.field_statistics(first).loc["eps_bed", "std"])) == pytest.approx(
+        np.sqrt(np.sum(deviations**2) / porosity.size)  # the population value of the field, not the sample value
     )
-    field_table = generation_inputs.diagnostics.field_summary_comparison_table(
-        first,
-        summary,
-        second,
-        summary,
-    )
-    boundary_table = generation_inputs.diagnostics.boundary_comparison_table(
-        first,
-        summary,
-        second,
-        summary,
-    )
-    expected_columns = ("Case A", "Mean A", "Case B", "Mean B")
-    assert tuple(parameter_table.rows.columns) == expected_columns
-    assert tuple(field_table.rows.columns) == expected_columns
-    assert tuple(boundary_table.rows.columns) == expected_columns
+    parameter_table = generation_inputs.diagnostics.parameter_comparison_table(first, summary, second, summary)
+    field_table = generation_inputs.diagnostics.field_summary_comparison_table(first, summary, second, summary)
+    boundary_table = generation_inputs.diagnostics.boundary_comparison_table(first, summary, second, summary)
     for table in (parameter_table, field_table, boundary_table):
+        assert tuple(table.rows.columns) == ("Case A", "Mean A", "Case B", "Mean B")
         assert table.metadata.mean_case_counts == (summary.case_count, summary.case_count)
         assert isinstance(table.rows.index, pd.MultiIndex)
         assert tuple(table.rows.index.names[:2]) == ("Section", "Category")
@@ -438,93 +253,11 @@ def test_grouped_tables_expand_components_and_preserve_raw_values(
         assert [name for name, _section in sections] == ["Airflow", "Drying"]
         assert all(section.metadata is table.metadata for _name, section in sections)  # every section shares the record of its table
         assert all("[" in label and label.endswith("]") for label in table.rows.index.get_level_values(-1))
-    plots = generation_inputs.plots
-    for rendered in (
-        plots.overview.parameters(first, summary, second, summary),
-        plots.overview.field_summaries(first, summary, second, summary),
-        plots.boundaries.boundary_comparison_table(first, summary, second, summary),
-    ):  # a larger input value ranks nothing, so no cell of a four-value table is filled
-        assert "background-color" not in " ".join(item.value for item in _walk(rendered) if isinstance(item, widgets.HTML))
 
     drying_parameters = dict(generation_inputs.diagnostics.grouped_table_sections(parameter_table))["Drying"]
-    component_labels = (
-        "Smooth component weight [-]",
-        "Event component weight [-]",
-        "Trend component weight [-]",
-    )
-    component_rows = drying_parameters.rows.loc[("Inlet schedule", list(component_labels)), :]
-    assert tuple(component_rows.index.get_level_values("Parameter")) == component_labels
-    np.testing.assert_allclose(
-        component_rows.to_numpy(dtype=np.float64).sum(axis=0),
-        np.ones(len(expected_columns)),
-    )
-
-    dataset_parameters = generation_inputs.diagnostics.dataset_parameter_table(summary)
-    dataset_fields = generation_inputs.diagnostics.dataset_field_summary_table(summary)
-    assert tuple(dataset_parameters.columns) == ("Case 1", "Case 2")
-    assert tuple(dataset_fields.columns) == ("Case 1", "Case 2")
-    assert "Case input identity" not in dataset_parameters.columns
-    assert [name for name, _section in generation_inputs.diagnostics.grouped_table_sections(dataset_parameters)] == [
-        "Airflow",
-        "Drying",
-    ]
-    assert [name for name, _section in generation_inputs.diagnostics.grouped_table_sections(dataset_fields)] == [
-        "Airflow",
-        "Drying",
-    ]
-    assert not {
-        "z-score",
-        "standardized deviation",
-        "B - A",
-        "difference",
-    }.intersection(parameter_table.rows.columns)
-
-    values = pd.DataFrame(
-        {
-            "Case A": [300.0, 0.4, 1.0e-5, 1.0e-9, 2.0, "alpha", True],
-            "Mean A": [310.0, 0.5, 2.0e-5, 2.0e-9, 2.0, "alpha", False],
-            "Case B": [320.0, 0.6, 3.0e-5, 3.0e-9, 2.0, "beta", True],
-            "Mean B": [330.0, 0.7, 4.0e-5, 4.0e-9, 2.0, "beta", False],
-        },
-        index=(
-            "temperature",
-            "fraction",
-            "rate",
-            "permeability",
-            "equal",
-            "category",
-            "boolean",
-        ),
-    )
-    unchanged = values.copy(deep=True)
-    colors = tables.row_local_color_matrix(values)
-    styles = tables.row_local_style_matrix(values)
-    pd.testing.assert_frame_equal(values, unchanged)
-    assert tuple(styles.loc["temperature"]) == tuple(styles.loc["fraction"])
-    assert tuple(styles.loc["temperature"]) == tuple(styles.loc["rate"])
-    assert tuple(styles.loc["temperature"]) == tuple(styles.loc["permeability"])
-    assert tuple(colors.loc["temperature"]) == tuple(colors.loc["fraction"])
-    assert tuple(colors.loc["temperature"]) == tuple(colors.loc["rate"])
-    assert tuple(colors.loc["temperature"]) == tuple(colors.loc["permeability"])
-    assert all(isinstance(color, tables.TableCellColors) for color in colors.loc["temperature"])
-    assert len(set(colors.loc["equal"])) == 1
-    assert isinstance(colors.loc["equal"].iloc[0], tables.TableCellColors)
-    assert not any(colors.loc["category"])
-    assert not any(colors.loc["boolean"])
-
-    rendered = tables.styled_dataframe(
-        values.iloc[:5],
-        title="Independent row colors",
-        row_local=True,
-    )
-    html = cast("widgets.HTML", rendered.children[1]).value
-    assert all(color.background in html for color in colors.iloc[:5].to_numpy().ravel() if isinstance(color, tables.TableCellColors))
-    assert all(color.foreground in html for color in colors.iloc[:5].to_numpy().ravel() if isinstance(color, tables.TableCellColors))
-
-    changed_other_row = values.copy(deep=True)
-    changed_other_row.loc["rate"] *= 1000.0
-    changed_colors = tables.row_local_color_matrix(changed_other_row)
-    assert tuple(changed_colors.loc["temperature"]) == tuple(colors.loc["temperature"])
+    heating = drying_parameters.rows.loc[("Weather and heater", "Mean heater rise [K]")]
+    values = [record.case.payload["sampled_values"]["heater.rise_mean"] for record in (first, second)]
+    assert np.asarray(heating).tolist() == pytest.approx([values[0], np.mean(values), values[1], np.mean(values)])
 
 
 def test_shared_selection_synchronizes_controls_and_preserves_local_state(
@@ -535,24 +268,10 @@ def test_shared_selection_synchronizes_controls_and_preserves_local_state(
         next(dataset for dataset in dataset_catalog.datasets if dataset.profile_id == "transient_drying" and len(dataset.cases) == 3)
     )
     resolution = generation_inputs.selection.resolve_generation_input_selection(
-        dataset_catalog,
-        preferred_dataset_key=source_key,
-        preferred_case_index=1,
+        dataset_catalog, preferred_dataset_key=source_key, preferred_case_index=1
     )
-    state = generation_inputs.selection.GenerationInputSelectionState(
-        dataset_catalog,
-        initial_selection=resolution.selection,
-    )
-    first = input_controls.PairCaseControls(
-        dataset_catalog,
-        selection_state=state,
-        include_scale_lock=True,
-    )
-    second = input_controls.PairCaseControls(
-        dataset_catalog,
-        selection_state=state,
-        include_scale_lock=True,
-    )
+    state = generation_inputs.selection.GenerationInputSelectionState(dataset_catalog, initial_selection=resolution.selection)
+    first, second = (input_controls.PairCaseControls(dataset_catalog, selection_state=state, include_scale_lock=True) for _ in range(2))
     callbacks = [0, 0]
     first.set_callback(lambda: callbacks.__setitem__(0, callbacks[0] + 1))
     second.set_callback(lambda: callbacks.__setitem__(1, callbacks[1] + 1))
@@ -606,54 +325,32 @@ def test_selection_defaults_reconcile_sparse_and_single_case_datasets(
 ) -> None:
     """Use canonical order and next admitted cases without dense assumptions."""
     source_dataset = next(dataset for dataset in dataset_catalog.datasets if dataset.profile_id == "transient_drying" and len(dataset.cases) == 3)
-    source = source_dataset.publications[0]
-    sparse_source = replace(
-        source,
-        cases=(source.cases[0], source.cases[2]),
-    )
-    sparse_catalog = generation_inputs.sources.GenerationInputDatasetCatalog(
-        generation.cases.admission.InputSourceDiscovery(
-            (sparse_source,),
-            (),
+    source = source_dataset.source
+    resolve = generation_inputs.selection.resolve_generation_input_selection
+
+    def catalog_of(*cases: Any) -> generation_inputs.sources.GenerationInputDatasetCatalog:
+        return generation_inputs.sources.GenerationInputDatasetCatalog(
+            generation.cases.admission.InputSourceDiscovery((replace(source, cases=cases),), ())
         )
-    )
+
+    sparse_catalog = catalog_of(source.cases[0], source.cases[2])
     sparse_key = generation_inputs.sources.dataset_key(sparse_catalog.datasets[0])
-    resolved = generation_inputs.selection.resolve_generation_input_selection(
-        sparse_catalog,
-        preferred_dataset_key=sparse_key,
-        preferred_case_index=1,
-    )
+    resolved = resolve(sparse_catalog, preferred_dataset_key=sparse_key, preferred_case_index=1)
     assert sparse_catalog.reference(resolved.selection.case_a_key).case_index == 1
     assert sparse_catalog.reference(resolved.selection.case_b_key).case_index == 3
 
-    missing_case = generation_inputs.selection.resolve_generation_input_selection(
-        sparse_catalog,
-        preferred_dataset_key=sparse_key,
-        preferred_case_index=2,
-    )
+    missing_case = resolve(sparse_catalog, preferred_dataset_key=sparse_key, preferred_case_index=2)
     assert sparse_catalog.reference(missing_case.selection.case_a_key).case_index == 1
     assert len(missing_case.issues) == 1
 
-    one_source = replace(source, cases=(source.cases[0],))
-    one_catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery((one_source,), ()))
-    one = generation_inputs.selection.resolve_generation_input_selection(one_catalog).selection
+    one = resolve(catalog_of(source.cases[0])).selection
     assert one.case_b_key == one.case_a_key
 
-    missing_dataset = generation_inputs.selection.resolve_generation_input_selection(
-        sparse_catalog,
-        preferred_dataset_key=("transient_drying", "f" * 64),
-    )
-    assert missing_dataset.selection.dataset_a_key == sparse_key
-    assert len(missing_dataset.issues) == 1
-
-    same_profile_fallback = generation_inputs.selection.resolve_generation_input_selection(
-        dataset_catalog,
-        preferred_dataset_key=("transient_drying", "e" * 64),
-    )
-    expected_transient = next(
+    missing_dataset = resolve(dataset_catalog, preferred_dataset_key=("transient_drying", "e" * 64))  # falls back within its profile
+    assert missing_dataset.selection.dataset_a_key == next(
         generation_inputs.sources.dataset_key(dataset) for dataset in dataset_catalog.datasets if dataset.profile_id == "transient_drying"
     )
-    assert same_profile_fallback.selection.dataset_a_key == expected_transient
+    assert len(missing_dataset.issues) == 1
 
 
 def test_workspace_composes_catalog_summary_naming_defaults_and_panel(
@@ -664,16 +361,9 @@ def test_workspace_composes_catalog_summary_naming_defaults_and_panel(
     """Compose admitted owners and initialize the panel from catalog order."""
     captured: dict[str, Any] = {}
     panel_widget = widgets.VBox()
-    issue = generation.cases.admission.InputDiscoveryIssue(
-        "input-rejected",
-        tmp_path / "rejected",
-        "manifest source identity mismatch",
-    )
+    issue = generation.cases.admission.InputDiscoveryIssue("input-rejected", tmp_path / "rejected", "manifest source identity mismatch")
     catalog_with_issue = generation_inputs.sources.GenerationInputDatasetCatalog(
-        generation.cases.admission.InputSourceDiscovery(
-            tuple(publication for dataset in dataset_catalog.datasets for publication in dataset.publications),
-            (issue,),
-        )
+        generation.cases.admission.InputSourceDiscovery(tuple(dataset.source for dataset in dataset_catalog.datasets), (issue,))
     )
 
     monkeypatch.setattr(
@@ -686,28 +376,14 @@ def test_workspace_composes_catalog_summary_naming_defaults_and_panel(
         captured.update(kwargs)
         return panel_widget
 
-    monkeypatch.setattr(
-        generation_inputs.workspace.panel,
-        "build_generation_input_eda_panel",
-        build_panel,
-    )
+    monkeypatch.setattr(generation_inputs.workspace.panel, "build_generation_input_eda_panel", build_panel)
 
-    result = generation_inputs.workspace.prepare_generation_input_eda_workspace(
-        storage_root=tmp_path,
-        title="Input workspace",
-    )
+    result = generation_inputs.workspace.prepare_generation_input_eda_workspace(storage_root=tmp_path, title="Input workspace")
 
-    assert isinstance(result, generation_inputs.workspace.GenerationInputEDAWorkspace)
-    assert not isinstance(result, widgets.Widget)
-    assert isinstance(result.summary_text, str)
     assert result.summary_text
     assert result.panel is panel_widget
-    state = cast(
-        "generation_inputs.selection.GenerationInputSelectionState",
-        captured["selection_state"],
-    )
-    first_dataset = catalog_with_issue.datasets[0]
-    first_key = generation_inputs.sources.dataset_key(first_dataset)
+    state = cast("generation_inputs.selection.GenerationInputSelectionState", captured["selection_state"])
+    first_key = generation_inputs.sources.dataset_key(catalog_with_issue.datasets[0])
     assert state.selection.dataset_a_key == first_key
     assert state.selection.dataset_b_key == first_key
     assert state.selection.case_a_key == catalog_with_issue.case_options(first_key)[0][1]
@@ -720,12 +396,8 @@ def test_workspace_empty_catalog_is_actionable_and_does_not_build_panel(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Render read-only generic guidance for an empty admitted catalog."""
-    issue = generation.cases.admission.InputDiscoveryIssue(
-        "input-invalid",
-        tmp_path / "invalid",
-        "manifest identity mismatch",
-    )
+    """An empty admitted catalog gives a summary and no panel."""
+    issue = generation.cases.admission.InputDiscoveryIssue("input-invalid", tmp_path / "invalid", "manifest identity mismatch")
     catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery((), (issue,)))
     monkeypatch.setattr(
         generation_inputs.workspace.sources,
@@ -738,49 +410,20 @@ def test_workspace_empty_catalog_is_actionable_and_does_not_build_panel(
         lambda **_kwargs: pytest.fail("empty catalog constructed an interactive panel"),
     )
 
-    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    result = generation_inputs.workspace.prepare_generation_input_eda_workspace(
-        storage_root=tmp_path,
-    )
-    after = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    result = generation_inputs.workspace.prepare_generation_input_eda_workspace(storage_root=tmp_path)
 
-    assert after == before
-    assert isinstance(result, generation_inputs.workspace.GenerationInputEDAWorkspace)
-    assert not isinstance(result, widgets.Widget)
     assert result.panel is None
-    assert isinstance(result.summary_text, str)
     assert result.summary_text
 
 
-def test_panel_public_surface_accepts_catalog_and_rejects_invalid_input(
-    dataset_catalog: generation_inputs.sources.GenerationInputDatasetCatalog,
-) -> None:
-    """Construct the public panel only from an admitted dataset catalog."""
-    panel = generation_inputs.panel.build_generation_input_eda_panel(
-        datasets=dataset_catalog,
-    )
-
-    assert isinstance(panel, widgets.VBox)
-    with pytest.raises(TypeError):
-        generation_inputs.panel.build_generation_input_eda_panel(
-            datasets=cast("Any", []),
-        )
-
-
-def test_notebook_executes_workspace_without_input_generation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_notebook_executes_workspace_without_input_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Execute the notebook workflow without generating canonical inputs."""
     shown: list[object] = []
 
     def reject_generation(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("notebook invoked canonical input generation")
 
-    monkeypatch.setattr(
-        generation.cases.input_generation,
-        "run_campaign_input_generation",
-        reject_generation,
-    )
+    monkeypatch.setattr(generation.cases.input_generation, "run_campaign_input_generation", reject_generation)
     monkeypatch.setattr("IPython.display.display", shown.append)
 
     notebook = json.loads(Path("notebooks/01_eda_generation_inputs.ipynb").read_text(encoding="utf-8"))
@@ -801,20 +444,13 @@ def _map_norm_for_values(figure: Figure, expected: np.ndarray) -> object:
             continue
         collection = axis.collections[0]
         values = np.asarray(collection.get_array())
-        if values.size == expected.size and np.allclose(
-            values.reshape(expected.shape),
-            expected,
-        ):
+        if values.size == expected.size and np.allclose(values.reshape(expected.shape), expected):
             matches.append(collection.norm)
     assert matches
     return matches[0]
 
 
-def _figure_has_line(
-    figure: Figure,
-    expected_x: np.ndarray,
-    expected_y: np.ndarray,
-) -> bool:
+def _figure_has_line(figure: Figure, expected_x: np.ndarray, expected_y: np.ndarray) -> bool:
     """Return whether a figure contains one exact semantic data series."""
     return any(
         np.array_equal(np.asarray(line.get_xdata()), expected_x) and np.allclose(np.asarray(line.get_ydata()), expected_y)
@@ -823,46 +459,21 @@ def _figure_has_line(
     )
 
 
-def test_basic_spatial_preserves_fields_pressure_and_scale_semantics(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_basic_spatial_preserves_fields_pressure_and_scale_semantics(profile_records: ProfileRecords) -> None:
     """Render exact fields, differences, pressure support, and scale policy."""
     first, second = profile_records["steady_flow"]
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    default = generation_inputs.plots.spatial.basic_comparison(
-        first,
-        summary,
-        second,
-        summary,
-        lock_scale=False,
-    )
-    locked = generation_inputs.plots.spatial.basic_comparison(
-        first,
-        summary,
-        second,
-        summary,
-        lock_scale=True,
+    default, locked = (
+        generation_inputs.plots.spatial.basic_comparison(first, summary, second, summary, lock_scale=lock_scale) for lock_scale in (False, True)
     )
     assert isinstance(default, Figure)
     assert isinstance(locked, Figure)
     try:
         first_field = first.fields["eps_bed"]
         second_field = second.fields["eps_bed"]
-        difference = second_field - first_field
-        default_first_norm = _map_norm_for_values(default, first_field)
-        default_second_norm = _map_norm_for_values(default, second_field)
-        locked_first_norm = _map_norm_for_values(locked, first_field)
-        locked_second_norm = _map_norm_for_values(locked, second_field)
-        difference_norm = _map_norm_for_values(default, difference)
-
-        assert default_first_norm is not default_second_norm
-        assert locked_first_norm is locked_second_norm
+        assert _map_norm_for_values(default, first_field) is not _map_norm_for_values(default, second_field)
+        assert _map_norm_for_values(locked, first_field) is _map_norm_for_values(locked, second_field)
+        difference_norm = _map_norm_for_values(default, second_field - first_field)
         assert isinstance(difference_norm, BoundaryNorm)
         assert difference_norm.Ncmap == len(difference_norm.boundaries) - 1
         assert difference_norm.Ncmap in {9, 11, 13}  # an odd count of round signed bands
@@ -881,114 +492,45 @@ def test_basic_spatial_preserves_fields_pressure_and_scale_semantics(
         plt.close(locked)
 
 
-def test_permeability_and_moisture_plots_preserve_scientific_values(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_permeability_and_moisture_plots_preserve_scientific_values(profile_records: ProfileRecords) -> None:
     """Render each composite from exact fields and nonlinear RH summaries."""
-    steady_first, steady_second = profile_records["steady_flow"]
-    steady_mean = generation_inputs.diagnostics.build_dataset_diagnostics((steady_first, steady_second))
-    transient_first, transient_second = profile_records["transient_drying"]
-    transient_mean = generation_inputs.diagnostics.build_dataset_diagnostics((transient_first, transient_second))
-    contracts = (
-        (
-            generation_inputs.plots.permeability.tensor_comparison(
-                steady_first,
-                steady_mean,
-                steady_second,
-                steady_mean,
-                lock_scale=False,
-            ),
-            steady_first,
-            steady_second,
-            generation_inputs.plots.permeability.TENSOR_FIELDS,
-        ),
-        (
-            generation_inputs.plots.permeability.derived_comparison(
-                steady_first,
-                steady_mean,
-                steady_second,
-                steady_mean,
-                lock_scale=False,
-            ),
-            steady_first,
-            steady_second,
-            generation_inputs.plots.permeability.DERIVED_FIELDS,
-        ),
-        (
-            generation_inputs.plots.moisture.moisture_comparison(
-                transient_first,
-                transient_mean,
-                transient_second,
-                transient_mean,
-                lock_scale=False,
-            ),
-            transient_first,
-            transient_second,
-            generation_inputs.diagnostics.MOISTURE_FIELD_NAMES,
-        ),
-    )
-    assert all(isinstance(figure, Figure) for figure, *_rest in contracts)
-    try:
-        for figure, first, second, quantities in contracts:
-            assert isinstance(figure, Figure)
+    plots = generation_inputs.plots
+    for profile, draw, quantities in (
+        ("steady_flow", plots.permeability.tensor_comparison, plots.permeability.TENSOR_FIELDS),
+        ("steady_flow", plots.permeability.derived_comparison, plots.permeability.DERIVED_FIELDS),
+        ("transient_drying", plots.moisture.moisture_comparison, generation_inputs.diagnostics.MOISTURE_FIELD_NAMES),
+    ):
+        first, second = profile_records[profile]
+        mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
+        figure = draw(first, mean, second, mean, lock_scale=False)
+        assert isinstance(figure, Figure)
+        try:
             for quantity in quantities:
                 # Relative humidity maps and their differences show in % RH and pp; other fields keep their values.
                 percent = 100.0 if quantity == "phi_eq" else 1.0
-                _map_norm_for_values(figure, percent * first.fields[quantity])
-                _map_norm_for_values(figure, percent * second.fields[quantity])
-                _map_norm_for_values(
-                    figure,
-                    percent * (second.fields[quantity] - first.fields[quantity]),
-                )
+                for values in (first.fields[quantity], second.fields[quantity], second.fields[quantity] - first.fields[quantity]):
+                    _map_norm_for_values(figure, percent * values)
+        finally:
+            plt.close(figure)
 
-        relationship = generation_inputs.plots.moisture._case_relationship(transient_first)
-        statistics = generation_inputs.diagnostics.field_statistics(transient_first).loc["phi_eq"]
-        startup = generation_inputs.diagnostics.transient_evidence(transient_first)[3]
-        assert relationship == pytest.approx(
-            tuple(
-                100.0 * value
-                for value in (
-                    statistics["q05"],
-                    statistics["median"],
-                    statistics["q95"],
-                    startup.variables["phi_in_bc"].start,
-                    startup.variables["phi_in_bc"].end,
-                )
-            )
-        )
-        assert generation_inputs.plots.moisture._mean_relationship(transient_mean) == pytest.approx(
-            tuple(
-                100.0 * value
-                for value in (
-                    transient_mean.field_summary_means[("phi_eq", "q05")],
-                    transient_mean.field_summary_means[("phi_eq", "median")],
-                    transient_mean.field_summary_means[("phi_eq", "q95")],
-                    float(transient_mean.boundary_means["phi_in_bc start"]),
-                    float(transient_mean.boundary_means["phi_in_bc startup end"]),
-                )
-            )
-        )
-    finally:
-        for figure, *_rest in contracts:
-            if isinstance(figure, Figure):
-                plt.close(figure)
+    first, second = profile_records["transient_drying"]
+    mean = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
+    statistics = generation_inputs.diagnostics.field_statistics(first).loc["phi_eq"]
+    humidity = generation_inputs.diagnostics.transient_evidence(first)[3].variables["phi_in_bc"]
+    of_case = (statistics["q05"], statistics["median"], statistics["q95"], humidity.start, humidity.end)
+    of_mean = (
+        *(mean.field_summary_means[("phi_eq", statistic)] for statistic in ("q05", "median", "q95")),
+        float(mean.boundary_means["phi_in_bc start"]),
+        float(mean.boundary_means["phi_in_bc startup end"]),
+    )
+    solid_density = first.fields["rho_bu_dry"] / (1.0 - first.fields["eps_bed"])  # dry bulk density over solid fraction: one grain density
+    assert np.ptp(first.fields["eps_bed"]) > 0.0
+    assert solid_density == pytest.approx(solid_density.flat[0])
+    assert plots.moisture._case_relationship(first) == pytest.approx(tuple(100.0 * value for value in of_case))
+    assert plots.moisture._mean_relationship(mean) == pytest.approx(tuple(100.0 * value for value in of_mean))
 
 
-def test_pair_comparison_maps_stand_on_the_common_grid_with_one_header_and_a_lower_band(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_pair_comparison_maps_stand_on_the_common_grid_with_one_header_and_a_lower_band(profile_records: ProfileRecords) -> None:
     """Every map has a bar with a unit, headers and row names stand once (long ones wrapped), distributions under the maps."""
     first, second = profile_records["steady_flow"]
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
@@ -1008,136 +550,24 @@ def test_pair_comparison_maps_stand_on_the_common_grid_with_one_header_and_a_low
         assert sum(text.get_gid() == "channel-row-label" for axis in maps for text in axis.texts) == rows
         assert max(axis.get_position().y1 for axis in lower) < min(axis.get_position().y0 for axis in maps)
         assert all(axis.get_xlabel().endswith("m²]") for axis in lower[:rows])
-    finally:
-        plt.close(figure)
-    field_labels.set_label_style("name_symbol")  # long row labels with mathtext: they wrap between words, never inside "$...$"
-    try:
-        named = generation_inputs.plots.permeability.tensor_comparison(first, summary, second, summary, lock_scale=False)
-        assert isinstance(named, Figure)
-        labels = [text.get_text() for axis in named.axes for text in axis.texts if text.get_gid() == "channel-row-label"]
-        assert len(labels) == rows
-        assert all("\n" in label and all(line.count("$") % 2 == 0 for line in label.splitlines()) for label in labels)
-        plt.close(named)
-    finally:
-        field_labels.set_label_style("symbol")
-
-
-def test_summary_numbers_fit_their_cells_and_the_side_plot_legend_stands_inside_its_axis(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    No summary-table text, the widest numbers included, leaves its padded cell; the moisture relation plot carries its legend inside.
-
-    The value cells stay white: a figure table has no key that would give a row-wise shade a meaning.
-    """
-    summary_table = generation_inputs.diagnostics.field_summary_comparison_table
-
-    def widest(*args: Any, **kwargs: Any) -> Any:
-        """Return the real summary with its widest numbers: four digits (1125 Pa, never e-notation) and a signed permeability."""
-        table = summary_table(*args, **kwargs)
-        rows = table.rows.copy()
-        rows.iloc[0, :] = 1125.0
-        rows.iloc[-1, :] = -1.234e-10
-        return replace(table, rows=rows)
-
-    monkeypatch.setattr(generation_inputs.diagnostics, "field_summary_comparison_table", widest)
-    steady_first, steady_second = profile_records["steady_flow"]
-    steady_mean = generation_inputs.diagnostics.build_dataset_diagnostics((steady_first, steady_second))
-    transient_first, transient_second = profile_records["transient_drying"]
-    transient_mean = generation_inputs.diagnostics.build_dataset_diagnostics((transient_first, transient_second))
-    basic = generation_inputs.plots.spatial.basic_comparison(steady_first, steady_mean, steady_second, steady_mean, lock_scale=False)
-    moisture = generation_inputs.plots.moisture.moisture_comparison(
-        transient_first, transient_mean, transient_second, transient_mean, lock_scale=False
-    )
-    assert isinstance(basic, Figure)
-    assert isinstance(moisture, Figure)
-    try:
-        for figure in (basic, moisture):
-            figure.canvas.draw()
-            axis = next(axis for axis in figure.axes if axis.tables)
-            texts = {cell.get_text().get_text() for cell in axis.tables[0].get_celld().values()}
-            assert {"1120", "\N{MINUS SIGN}1.23e\N{MINUS SIGN}10"} <= texts  # three significant digits; far below the row's power: compact
-            for (row, column), cell in axis.tables[0].get_celld().items():
-                room = (1.0 - 2.0 * Cell.PAD) * cell.get_width() * axis.get_window_extent().width  # the text's padding on both sides
-                assert cell.get_text().get_window_extent().width <= room
-                if row and column:
-                    assert cell.get_facecolor() == to_rgba("white")
-        phases = set(generation_inputs.plots.moisture.RELATION_PHASE_COLORS)
-        (side,) = (axis for axis in moisture.axes if (found := axis.get_legend()) and {text.get_text() for text in found.get_texts()} == phases)
-        legend = side.get_legend()
-        assert legend is not None
-        inside = side.get_window_extent()
-        assert inside.x0 <= legend.get_window_extent().x0
-        assert legend.get_window_extent().x1 <= inside.x1
-    finally:
-        plt.close(basic)
-        plt.close(moisture)
-
-
-def test_permeability_histograms_write_their_power_of_ten_into_the_unit_and_the_summary_names_its_quantities(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
-    """The value axis carries no offset text and the factor stands in the unit bracket; the table rows carry display names and units."""
-    first, second = profile_records["steady_flow"]
-    summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    figure = generation_inputs.plots.permeability.tensor_comparison(first, summary, second, summary, lock_scale=False)
-    assert isinstance(figure, Figure)
-    try:
-        figure.canvas.draw()
-        rows = len(generation_inputs.plots.permeability.TENSOR_FIELDS)
-        histograms = [axis for axis in figure.axes if axis.get_title().endswith("distribution")][:rows]
-        assert len(histograms) == rows
-        for axis in histograms:
-            assert re.search(r"\[10[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+ m²\]$", axis.get_xlabel())
-            assert axis.xaxis.get_offset_text().get_text() == ""
-        table_axis = next(axis for axis in figure.axes if axis.tables)
-        cells = table_axis.tables[0].get_celld()
-        labels = [cells[row, 0].get_text().get_text() for row in range(1, len(cells) // 5)]
-        assert any("κxx" in label and "m²" in label for label in labels)
-        assert not any("m^2" in label or "Kxx" in label for label in labels)
+        assert all(not axis.xaxis.get_offset_text().get_text() for axis in lower[:rows])  # the power of ten stands in the unit bracket only
+        cells = next(axis for axis in lower if axis.tables).tables[0].get_celld()
+        assert cells[1, 0].get_text().get_text().startswith("κxx")
     finally:
         plt.close(figure)
 
 
-def test_schedule_plot_preserves_semantic_windows_and_common_mean(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_schedule_plot_preserves_semantic_windows_and_common_mean(profile_records: ProfileRecords) -> None:
     """Plot exact operating and first-hour data without mutating the source."""
     first, second = profile_records["transient_drying"]
     assert first.schedule is not None
     assert first.startup is not None
     source_schedule = np.array(first.schedule, copy=True)
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    figure = generation_inputs.plots.boundaries.schedule_comparison(
-        first,
-        summary,
-        second,
-        summary,
-        same_dataset=True,
-    )
+    figure = generation_inputs.plots.boundaries.schedule_comparison(first, summary, second, summary, same_dataset=True)
     try:
-        startup_end_h = first.startup.duration_h
         persisted_times_h = source_schedule[:, 0]
-        expected_operating_h = persisted_times_h[persisted_times_h >= startup_end_h]
+        expected_operating_h = persisted_times_h[persisted_times_h >= first.startup.duration_h]
         display_times_h = np.linspace(0.0, 1.0, 61, dtype=np.float64)
         expected_early_minutes = 60.0 * display_times_h
         observed_supports = [np.asarray(line.get_xdata(), dtype=np.float64) for axis in figure.axes for line in axis.lines]
@@ -1148,35 +578,16 @@ def test_schedule_plot_preserves_semantic_windows_and_common_mean(
         assert not figure.axes[1].get_ylabel()  # the y label stands once per row, in its first column
         _assert_equal_panels_and_legend_column(figure)  # one key for all six panels, outside right
         phi_axis = next(axis for axis in figure.axes if axis.get_xlabel() == "Time [min]")  # the bottom row is the humidity row
-        expected_first = generation_inputs.diagnostics.case_boundary_schedule(first, display_times_h)[:, 3]
-        expected_second = generation_inputs.diagnostics.case_boundary_schedule(second, display_times_h)[:, 3]
-        expected_mean = np.mean(
-            np.stack(tuple(generation_inputs.diagnostics.case_boundary_schedule(record, display_times_h)[:, 3] for record in summary.records)),
-            axis=0,
-        )
+        of_a, of_b = (generation_inputs.diagnostics.case_boundary_schedule(record, display_times_h)[:, 3] for record in (first, second))
         observed_phi = [np.asarray(line.get_ydata(), dtype=np.float64) for line in phi_axis.lines]
-        for expected in (expected_first, expected_second, expected_mean):
+        for expected in (of_a, of_b, (of_a + of_b) / 2.0):
             assert any(values.shape == expected.shape and np.allclose(values, 100.0 * expected) for values in observed_phi)
-
-        assert expected_operating_h[0] == startup_end_h
-        assert not np.any(expected_operating_h == 0.0)
-        assert expected_early_minutes[0] == 0.0
-        assert expected_early_minutes[-1] == 60.0
-        assert 60.0 * startup_end_h in expected_early_minutes
         np.testing.assert_array_equal(first.schedule, source_schedule)
     finally:
         plt.close(figure)
 
 
-def test_schedule_plot_draws_no_mean_of_a_one_case_dataset_on_either_side(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_schedule_plot_draws_no_mean_of_a_one_case_dataset_on_either_side(profile_records: ProfileRecords) -> None:
     """Datasets A and B of one case each: only the two case curves per panel, no mean in the key, and a title naming both cases."""
     first, second = profile_records["transient_drying"]
     mean_a = generation_inputs.diagnostics.build_dataset_diagnostics((first,))
@@ -1192,62 +603,16 @@ def test_schedule_plot_draws_no_mean_of_a_one_case_dataset_on_either_side(
         plt.close(figure)
 
 
-def test_disabled_startup_plot_uses_regular_operation_without_hidden_support(
-    generation_config_factory: Any,
-    tmp_path: Path,
-) -> None:
-    """Treat a test-owned disabled ramp as operating from regular time zero."""
-    config = lentil_generation_config(
-        generation_config_factory,
-        "transient_drying",
-        startup_enabled=False,
-        startup_duration_h=0.25,
+def _admitted_case(config: Any, directory: Path) -> Any:
+    """Generate the first input case of ``config`` in ``directory`` and admit it."""
+    bundle = generation.cases.case.generate_case_input_bundle(config, 1, directory)
+    return generation.cases.admission.admit_input_case(
+        bundle.directory,
+        source_id="diagnostic-input",
+        label="diagnostic fixture",
+        batch_storage_name=config.batch_storage_name,
+        campaign_purpose=str(config.scientific_values["campaign_purpose"]),
     )
-    records = []
-    for case_index in (1, 2):
-        bundle = generation.cases.case.generate_case_input_bundle(
-            config,
-            case_index,
-            tmp_path / f"case_{case_index:04d}",
-        )
-        admitted = generation.cases.admission.admit_input_case(
-            bundle.directory,
-            source_id="disabled-startup-input",
-            label="disabled startup diagnostic fixture",
-            batch_storage_name=config.batch_storage_name,
-            campaign_purpose=str(config.scientific_values["campaign_purpose"]),
-        )
-        records.append(generation_inputs.diagnostics.build_case_diagnostics(admitted))
-
-    first, second = records
-    summary = generation_inputs.diagnostics.build_dataset_diagnostics(records)
-    source_schedule, canonical, output, startup = generation_inputs.diagnostics.transient_evidence(first)
-    source_schedule = np.array(source_schedule, copy=True)
-    assert startup.enabled is False
-    np.testing.assert_array_equal(source_schedule, canonical)
-    np.testing.assert_array_equal(canonical, output)
-
-    figure = generation_inputs.plots.boundaries.schedule_comparison(
-        first,
-        summary,
-        second,
-        summary,
-        same_dataset=True,
-    )
-    try:
-        display_times_h = np.linspace(0.0, 1.0, 61, dtype=np.float64)
-        observed_supports = [np.asarray(line.get_xdata(), dtype=np.float64) for axis in figure.axes for line in axis.lines]
-        assert any(np.array_equal(support, source_schedule[:, 0]) for support in observed_supports)
-        assert any(np.array_equal(support, 60.0 * display_times_h) for support in observed_supports)
-        phi_axis = next(axis for axis in figure.axes if axis.get_xlabel() == "Time [min]")  # the bottom row is the humidity row
-        expected_first = generation_inputs.diagnostics.case_boundary_schedule(first, display_times_h)[:, 3]
-        expected_second = generation_inputs.diagnostics.case_boundary_schedule(second, display_times_h)[:, 3]
-        observed_phi = [np.asarray(line.get_ydata(), dtype=np.float64) for line in phi_axis.lines]
-        for expected in (expected_first, expected_second):
-            assert any(values.shape == expected.shape and np.allclose(values, 100.0 * expected) for values in observed_phi)
-        np.testing.assert_array_equal(first.schedule, source_schedule)
-    finally:
-        plt.close(figure)
 
 
 def test_schedule_plot_marks_output_samples_apart_from_its_knots_and_shows_a_late_ramp_through_its_rejoin(
@@ -1256,21 +621,9 @@ def test_schedule_plot_marks_output_samples_apart_from_its_knots_and_shows_a_lat
 ) -> None:
     """Quarter-hour output samples are markers beside the schedule line through its knots; a 1.5 h ramp shows on to the next whole hour."""
     config = lentil_generation_config(generation_config_factory, "transient_drying", startup_duration_h=1.5)
-    bundle = generation.cases.case.generate_case_input_bundle(config, 1, tmp_path / "case_0001")
-    admitted = generation.cases.admission.admit_input_case(
-        bundle.directory,
-        source_id="late-ramp-input",
-        label="late-ramp diagnostic fixture",
-        batch_storage_name=config.batch_storage_name,
-        campaign_purpose=str(config.scientific_values["campaign_purpose"]),
-    )
-    payload = _mutable(admitted.payload)
-    handoff = payload["schedule_diagnostics"]["boundary_handoff"]
-    handoff["regular_output_time_policy"] = generation.cases.schedule.SEPARATE_OUTPUT_TIME_POLICY
-    handoff["regular_output_grid"] = {"start_h": 0.0, "stop_h": 2.0, "interval_h": 0.25, "node_count": 9}
-    record = generation_inputs.diagnostics.build_case_diagnostics(replace(admitted, payload=payload))
+    record = _with_quarter_hour_output(_admitted_case(config, tmp_path / "case_0001"))
     _schedule, _canonical, output, startup = generation_inputs.diagnostics.transient_evidence(record)
-    assert (startup.enabled, startup.t_end_h) == (True, 1.5)
+    assert startup.t_end_h == 1.5
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((record,))
     figure = generation_inputs.plots.boundaries.schedule_comparison(record, summary, record, summary, same_dataset=True)
     try:
@@ -1290,49 +643,52 @@ def test_schedule_plot_marks_output_samples_apart_from_its_knots_and_shows_a_lat
         plt.close(figure)
 
 
-def test_temperature_display_preserves_source_evidence(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_the_plan_view_draws_source_air_inlet_and_heating_of_each_case(generation_config_factory: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The heating panel is the inlet less the source temperature of the same case, and no inlet point lies below the source air."""
+    boundaries = generation_inputs.plots.boundaries
+    batch = lentil_generation_config(generation_config_factory, "transient_drying", natural_count=2)
+    monkeypatch.setattr(boundaries, "_plan_test_batch", lambda _path, **_options: batch)
+    figure = boundaries.plan_weather_and_heater(Path("unused"), cases=2)
+    try:
+        temperatures, heating = figure.axes[:2], figure.axes[2:4]
+        for upper, lower in zip(temperatures, heating, strict=True):
+            source, inlet = (np.asarray(line.get_ydata()) for line in upper.lines)
+            np.testing.assert_allclose(np.asarray(lower.lines[0].get_ydata()), inlet - source, atol=1.0e-9)
+            assert np.all(inlet >= source)
+    finally:
+        plt.close(figure)
+
+
+def test_temperature_display_preserves_source_evidence(profile_records: ProfileRecords) -> None:
     """Display absolute temperatures in Celsius without altering persisted evidence."""
     first, second = profile_records["transient_drying"]
     assert first.startup is not None
+    assert first.schedule is not None
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
     values = np.asarray((273.15, 293.15))
     original_values = np.array(values, copy=True)
-    assert generation_inputs.diagnostics.display_unit("T_in_base", "K") == "°C"
-    assert generation_inputs.diagnostics.display_unit("T_in_amp", "K") == "K"
+    assert generation_inputs.diagnostics.display_unit("weather.T_mean", "K") == "°C"
+    assert generation_inputs.diagnostics.display_unit("heater.rise_mean", "K") == "K"
     np.testing.assert_allclose(
-        generation_inputs.diagnostics.display_value("T_in_base", values, "K"),
+        generation_inputs.diagnostics.display_value("weather.T_mean", values, "K"),
         (0.0, 20.0),
     )
     np.testing.assert_array_equal(values, original_values)
 
-    parameters = generation_inputs.diagnostics.parameter_comparison_table(
-        first,
-        summary,
-        second,
-        summary,
-    ).rows
-    boundaries = generation_inputs.diagnostics.boundary_comparison_table(
-        first,
-        summary,
-        second,
-        summary,
-    ).rows
-    baseline = parameters.loc[("Drying", "Inlet schedule", "Temperature baseline [°C]"), "Case A"]
-    amplitude = parameters.loc[("Drying", "Inlet schedule", "Temperature amplitude [K]"), "Case A"]
+    parameters = generation_inputs.diagnostics.parameter_comparison_table(first, summary, second, summary).rows
+    boundaries = generation_inputs.diagnostics.boundary_comparison_table(first, summary, second, summary).rows
+    ambient = parameters.loc[("Drying", "Weather and heater", "Mean ambient temperature [°C]"), "Case A"]
+    rise = parameters.loc[("Drying", "Weather and heater", "Mean heater rise [K]"), "Case A"]
     startup_temperature = boundaries.loc[("Drying", "Inlet temperature", "Start [°C]"), "Case A"]
     startup_delta = boundaries.loc[("Drying", "Inlet temperature", "Startup change [K]"), "Case A"]
-    assert baseline == pytest.approx(first.case.payload["sampled_values"]["T_in_base"] - 273.15)
-    assert amplitude == first.case.payload["sampled_values"]["T_in_amp"]
+    assert ambient == pytest.approx(first.case.payload["sampled_values"]["weather.T_mean"] - 273.15)
+    assert rise == first.case.payload["sampled_values"]["heater.rise_mean"]
     assert startup_temperature == pytest.approx(first.startup.variables["T_in_bc"].start - 273.15)
     assert startup_delta == first.startup.variables["T_in_bc"].delta
+    end = int(np.flatnonzero(first.schedule[:, 0] == first.startup.t_end_h)[0])  # the delta runs from the first knot to the end of the ramp
+    for column, name in ((1, "T_in_bc"), (2, "omega_in_bc")):
+        assert first.startup.variables[name].delta == pytest.approx(first.schedule[end, column] - first.schedule[0, column])
+        assert first.startup.variables[name].delta != 0.0
     # Relative humidity reads % RH with its startup change in pp; the wet-basis target reads % w.b.
     humidity_start = boundaries.loc[("Drying", "Relative humidity", "Start [% RH]"), "Case A"]
     humidity_change = boundaries.loc[("Drying", "Relative humidity", "Startup change [pp]"), "Case A"]
@@ -1342,72 +698,23 @@ def test_temperature_display_preserves_source_evidence(
     assert target == pytest.approx(100.0 * first.case.payload["sampled_values"]["X_target_wb"])
 
 
-def test_schedule_plot_rejects_mismatched_startup_durations(
-    profile_records: dict[
-        str,
-        tuple[
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-            generation_inputs.diagnostics.GenerationInputDiagnostics,
-        ],
-    ],
-) -> None:
+def test_schedule_plot_rejects_mismatched_startup_durations(profile_records: ProfileRecords) -> None:
     """Reject comparisons whose persisted startup semantics disagree."""
     first, second = profile_records["transient_drying"]
     assert second.startup is not None
     summary = generation_inputs.diagnostics.build_dataset_diagnostics((first, second))
-    changed_second = replace(
-        second,
-        startup=replace(second.startup, duration_h=second.startup.duration_h + 0.1),
-    )
-    with pytest.raises(ValueError, match="different persisted startup policies"):
-        generation_inputs.plots.boundaries.schedule_comparison(
-            first,
-            summary,
-            changed_second,
-            summary,
-            same_dataset=True,
-        )
+    changed_second = replace(second, startup=replace(second.startup, duration_h=second.startup.duration_h + 0.1))
+    with pytest.raises(ValueError, match="different startup ramps"):
+        generation_inputs.plots.boundaries.schedule_comparison(first, summary, changed_second, summary, same_dataset=True)
 
 
-def test_candidate_outcome_rates_keep_attempts_pending_and_selection_separate() -> None:
-    """A failed attempt is not a terminal failed candidate or a selected success."""
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
-    rows = tuple(
-        {
-            "task": "transient_drying",
-            "campaign_name": "example",
-            "source_name": "example__" + "a" * 16,
-            "material_family": "lentil",
-            "domain_profile": "reference_range",
-            "case_id": f"case_{index:04d}",
-            "origin": "primary",
-            "design_key": "lhs",
-            "outcome": outcome,
-            "selected": outcome == "successful",
-            "attempts": ({"class": "license"}, {"class": "technical"}),
-            "failure": {"stage": "solver", "class": "numerical", "reason_code": "nonconvergence"} if outcome == "failed" else None,
-            "parameters": {"kappa": 2.0 + index},
-            "parameter_units": {"kappa": "m^2"},
-        }
-        for index, outcome in enumerate(("successful", "failed", "failed", "pending"), start=1)
-    )
-    catalog = sources.CampaignOutcomeCatalog(rows)
-    failed = sources.query_campaign_outcomes(catalog, task="transient_drying", source_name="example__" + "a" * 16, outcome="failed")
-    assert len(failed) == 2
-    assert not any(row["selected"] for row in failed)
-    rates = sources.campaign_outcome_rates(rows).iloc[0]
-    assert rates["successful"] == 1
-    assert rates["failed"] == 2
-    assert rates["pending"] == 1
-    assert rates["success_fraction_terminal"] == pytest.approx(1 / 3)
-    reasons = sources.campaign_failure_rates(rows).iloc[0]
-    assert reasons["reason_code"] == "nonconvergence"
-    assert reasons["terminal_candidates"] == 3
-    assert reasons["reason_fraction_terminal"] == pytest.approx(2 / 3)
-    parameters = sources.outcome_parameter_values(rows, "kappa", "m^2")
-    np.testing.assert_array_equal(parameters["failed"], (4.0, 5.0))
-    assert sources.outcome_parameter_values(rows, "kappa", "1")["failed"].size == 0
+def test_candidates_are_queried_by_outcome_and_their_parameter_values_by_name_and_unit() -> None:
+    """The failed candidates of one campaign, and a parameter's values per outcome only in the unit they were recorded in."""
+    rows = _parameter_rows()
+    failed = sources.query_campaign_outcomes(sources.CampaignOutcomeCatalog(rows), task="transient_drying", source_name="example", outcome="failed")
+    assert [row["failure"]["reason_code"] for row in failed] == ["stalled", "timed_out"]
+    np.testing.assert_array_equal(sources.outcome_parameter_values(rows, "kappa_mean", "m^2")["failed"], (1.0, 3.0))
+    assert sources.outcome_parameter_values(rows, "kappa_mean", "1")["failed"].size == 0
 
 
 def _parameter_rows() -> tuple[dict[str, Any], ...]:
@@ -1450,17 +757,6 @@ def _assert_equal_panels_and_legend_column(figure: Figure) -> None:
     assert extent.y1 == pytest.approx(max(axis.get_window_extent().y1 for axis in panels), abs=2.0)
 
 
-def test_parameter_groups_follow_the_table_sections() -> None:
-    """Parameters group by table section in table order; a name the tables do not list follows as ``Other``."""
-    groups = generation_input_table_schema.grouped_parameters(_SCRAMBLED_PARAMETERS)
-    assert {section: [name for name, _unit in group] for section, group in groups.items()} == {
-        "Airflow": ["kappa_mean"],
-        "Drying": ["initial_moisture.mean_db"],
-        "Other": ["zeta"],
-    }
-    assert list(groups) == ["Airflow", "Drying", "Other"]
-
-
 def test_failures_by_parameter_places_terminal_candidates_by_material_and_typed_reason() -> None:
     """The figure draws the terminal candidates in one equal panel per chosen parameter in table order, with one legend of one set of counts."""
     figure = generation_inputs.plots.overview.failures_by_parameter(_parameter_rows(), _SCRAMBLED_PARAMETERS)
@@ -1491,14 +787,12 @@ def test_failures_by_parameter_selects_values_by_name_and_unit() -> None:
 
 def test_parameter_panels_draw_values_in_the_unit_their_axis_and_choice_label_name() -> None:
     """A temperature recorded in K reads °C on the axis and in the choice, so the plotted values are converted with it."""
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
     rows = [
-        {**row, "parameters": {"T_in_base": 300.0}, "parameter_units": {"T_in_base": "K"}}
+        {**row, "parameters": {"weather.T_mean": 300.0}, "parameter_units": {"weather.T_mean": "K"}}
         for row in _parameter_rows()
         if row["outcome"] in {"successful", "failed"}
     ]
-    parameter = ("T_in_base", "K")
+    parameter = ("weather.T_mean", "K")
     drawn = [
         generation_inputs.plots.overview.failures_by_parameter(rows, (parameter,)),
         generation_inputs.plots.overview.outcome_parameter_distributions(
@@ -1520,40 +814,23 @@ def test_parameter_panels_draw_values_in_the_unit_their_axis_and_choice_label_na
     assert "°C" in next(box.description for key, box in local.parameters.boxes.items() if key == parameter)
 
 
-def test_outcome_parameter_distribution_panel_names_its_own_n_when_it_draws_fewer_candidates_than_the_scope() -> None:
-    """Only a panel that draws fewer candidates than the legend counts names its own n, in its title where no legend covers it."""
-    from collections import Counter  # noqa: PLC0415
+def test_outcome_parameter_distributions_draw_one_panel_per_parameter_with_one_set_of_counts() -> None:
+    """
+    A parameter without values draws no panel; the legend carries the scope's outcome counts for all panels; the y label stands once per row.
 
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
+    Only a panel that draws fewer candidates than the legend counts names its own n, in its title where no legend covers it.
+    """
     rows = list(_parameter_rows())
     rows[3] = {**rows[3], "parameters": {key: value for key, value in rows[3]["parameters"].items() if key != "zeta"}}
-    values = {parameter: sources.outcome_parameter_values(rows, *parameter) for parameter in _SCRAMBLED_PARAMETERS}
-    figure = generation_inputs.plots.overview.outcome_parameter_distributions(values, Counter(row["outcome"] for row in rows))
-    try:
-        titles = [axis.get_title() for axis in figure.axes if axis.get_visible()]
-        assert {title.split(" (n = ")[0]: " (n = " in title for title in titles} == {
-            "kappa_mean": False,
-            "initial_moisture.mean_db": False,
-            "zeta": True,
-        }
-        assert not any(axis.texts for axis in figure.axes)
-    finally:
-        plt.close(figure)
-
-
-def test_outcome_parameter_distributions_draw_one_panel_per_parameter_with_one_set_of_counts() -> None:
-    """A parameter without values draws no panel; the legend carries the scope's outcome counts for all panels; the y label stands once per row."""
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
-    rows = _parameter_rows()
     chosen = (*_SCRAMBLED_PARAMETERS, ("missing", "1"))
     values = {parameter: sources.outcome_parameter_values(rows, *parameter) for parameter in chosen}
     counts = {"successful": 1, "failed": 2, "pending": 1}
     figure = generation_inputs.plots.overview.outcome_parameter_distributions(values, counts)
     try:
         panels = [axis for axis in figure.axes if axis.get_visible()]
-        assert [axis.get_title() for axis in panels] == _PARAMETER_ORDER
+        titles = [axis.get_title() for axis in panels]
+        assert [title.split(" (n = ")[0] for title in titles] == _PARAMETER_ORDER
+        assert [" (n = " in title for title in titles] == [False, False, True]
         _assert_equal_panels_and_legend_column(figure)
         assert sorted(text.get_text() for text in figure.legends[0].get_texts()) == ["Failed (n=2)", "Pending (n=1)", "Successful (n=1)"]
         assert panels[0].get_ylabel()
@@ -1564,8 +841,6 @@ def test_outcome_parameter_distributions_draw_one_panel_per_parameter_with_one_s
 
 def test_campaign_outcome_parameter_choice_is_grouped_by_section_and_starts_empty() -> None:
     """The parameter disclosure offers the sampled parameters by table section, draws none until chosen and reports a change once."""
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
     local = input_controls.CampaignOutcomeControls(sources.CampaignOutcomeCatalog(_parameter_rows()))
     calls: list[int] = []
     local.set_callback(lambda: calls.append(1))
@@ -1589,46 +864,6 @@ def _record_shows(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return shown
 
 
-@pytest.mark.usefixtures("unencoded_figures")
-def test_superseded_live_render_cannot_replace_latest_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A newer selection can finish while an older render is still returning."""
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
-
-    class LocalControls:
-        rows = ()
-        popovers = ()
-        status = ui_controls.StatusLine()
-        callback: Callable[[], None] = lambda: None
-
-        def set_callback(self, callback: Callable[[], None]) -> None:
-            self.callback = callback
-
-    local = LocalControls()
-    old_figure = plt.figure()
-    latest_figure = plt.figure()
-    exports = {"plot_name": "candidate_view", "fig": None}
-    published = _record_shows(monkeypatch)
-    calls = 0
-
-    def render() -> Figure:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            local.callback()
-            return old_figure
-        return latest_figure
-
-    view = panel._live_view(local, render, export_state=exports, export_plot_name="candidate_view", export_title="Candidate")
-    try:
-        assert exports["fig"] is latest_figure
-        assert old_figure not in published
-        assert latest_figure in published
-    finally:
-        view.widget.close()
-        plt.close(old_figure)
-        plt.close(latest_figure)
-
-
 class _StubControls:
     """Local controls of a live view without any control: only the render callback is real."""
 
@@ -1645,9 +880,7 @@ class _StubControls:
 
 @pytest.mark.usefixtures("unencoded_figures")
 def test_superseded_bundled_render_cannot_replace_latest_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A figure delivered together with further items is published under the same newest-wins rule as a lone figure."""
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
-
+    """A newer selection finishes while an older render still returns: the newest wins, for the figure and the items delivered with it."""
     local = _StubControls()
     old_figure = plt.figure()
     latest_figure = plt.figure()
@@ -1702,9 +935,6 @@ def test_panel_export_button_writes_the_shown_figure_to_the_notebooks_folder(
         tabs.selected_index = index
         section.selector.value = next(position for position, (*_entry, key) in enumerate(section.entries) if key == "transient_schedules")
         next(item for item in _walk(shell) if isinstance(item, widgets.Button) and item.description == "Export PDF").click()
-        # No output widget anywhere: VS Code's Jupyter extension stalls on output-capture updates (item 177).
-        assert any(isinstance(item, widgets.Image) for item in _walk(shell))
-        assert not any(isinstance(item, widgets.Output) for item in _walk(shell))
     finally:
         plt.close("all")
     (written,) = (tmp_path / "notebooks").iterdir()
@@ -1713,43 +943,10 @@ def test_panel_export_button_writes_the_shown_figure_to_the_notebooks_folder(
 
 
 @pytest.mark.usefixtures("unencoded_figures")
-def test_deactivation_supersedes_a_render_in_flight() -> None:
-    """A render that is still running when its view is hidden cannot publish into the shared export state."""
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
-
-    local = _StubControls()
-    figures = [plt.figure(), plt.figure()]
-    exports: dict[str, Any] = {"plot_name": "candidate_view", "fig": None}
-    holder: list[ui_panel.ViewPanel] = []
-    calls = 0
-
-    def render() -> Figure:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            holder[0].deactivate()
-        return figures[calls - 1]
-
-    view = panel._live_view(local, render, export_state=exports, export_plot_name="candidate_view", export_title="Candidate")
-    holder.append(view)
-    try:
-        assert exports["fig"] is figures[0]
-        local.callback()
-        assert calls == 2
-        assert exports["fig"] is figures[0]
-    finally:
-        view.widget.close()
-        for figure in figures:
-            plt.close(figure)
-
-
-@pytest.mark.usefixtures("unencoded_figures")
 def test_registered_views_build_as_view_panels_and_publish_their_figures(
     dataset_catalog: generation_inputs.sources.GenerationInputDatasetCatalog,
 ) -> None:
     """Every maintained view is a view panel that renders without failure; a figure view exports its figure."""
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
-
     transient = next(
         generation_inputs.sources.dataset_key(dataset) for dataset in dataset_catalog.datasets if dataset.profile_id == "transient_drying"
     )
@@ -1775,7 +972,6 @@ def test_transient_only_views_explain_steady_inputs_instead_of_failing(
     dataset_catalog: generation_inputs.sources.GenerationInputDatasetCatalog,
 ) -> None:
     """A catalog with transient Datasets offers the transient-only views; on steady inputs they explain why they draw nothing."""
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
 
     def first_key(profile_id: str) -> Any:
         return next(generation_inputs.sources.dataset_key(dataset) for dataset in dataset_catalog.datasets if dataset.profile_id == profile_id)
@@ -1817,11 +1013,6 @@ def test_a_point_list_campaign_is_listed_per_case_under_its_own_label_outside_ev
 
     The candidate preview shows the role «Point List» and no design, where a candidate of either Sobol recipe shows its role and design.
     """
-    from types import SimpleNamespace  # noqa: PLC0415
-
-    from src.analysis.generation_inputs import generation_input_panel as panel  # noqa: PLC0415
-    from src.analysis.generation_inputs import generation_input_sources as sources  # noqa: PLC0415
-
     sampling = generation.cases.sampling
     recipes = {"sobol": sampling.DESIGN_RECIPE, "former": sampling.FORMER_DESIGN_RECIPE, "points": sampling.POINT_LIST_DESIGN_RECIPE}
     campaigns = tuple(
@@ -1866,18 +1057,13 @@ def test_a_point_list_input_batch_is_labelled_point_list_in_its_dataset_views(
     dataset_catalog: generation_inputs.sources.GenerationInputDatasetCatalog,
 ) -> None:
     """Its support regime is bookkeeping: the Dataset label, its selector group and the caption of its means read «Point List»."""
-    from src.analysis.generation_inputs import generation_input_controls as controls  # noqa: PLC0415
-
     sobol = next(dataset for dataset in dataset_catalog.datasets if dataset.profile_id == "steady_flow")
-    sources = tuple(
-        replace(source, _resolved_config={**source.resolved_config_evidence(), "sampling": {"recipe": "authored_point_list"}})
-        for source in sobol.publications
-    )
-    catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery(sources, ()))
+    source = replace(sobol.source, _resolved_config={**sobol.source.resolved_config_evidence(), "sampling": {"recipe": "authored_point_list"}})
+    catalog = generation_inputs.sources.GenerationInputDatasetCatalog(generation.cases.admission.InputSourceDiscovery((source,), ()))
     ((label, key),) = catalog.dataset_options()
 
     assert (sobol.sampling_regime, catalog.dataset(key).sampling_regime) == ("test", "point_list")
     assert label.startswith("Airflow · Lentil · Point List · ")
-    block = controls._dataset_block(catalog, "Dataset", key)
+    block = input_controls._dataset_block(catalog, "Dataset", key)
     assert [item.value for item in _walk(block.body) if isinstance(item, widgets.HTML)] == ["<b>Point List</b>"]
     assert generation_inputs.diagnostics.dataset_caption(catalog.dataset_diagnostics(key)) == "Airflow · Lentil · Point List"

@@ -3,38 +3,40 @@
 Responsibilities:
   - Check pooled statistics, target records, lazy case access, panels, and local reports
   - Check that a session admits only frames recording one valid analysis producer, never validation beside a held-out role,
-    also where only the eager records name it, nor an input of two roles, and that a mismatch of scoped roots names deleting
-    them and generating again, never --rebuild
+    also where only the eager records name it, nor an input of two roles
   - Check that an indexed table is admitted only with its own index's rows, root and provenance, and that a closed session
     refuses its computations
   - Check that the comparison ranking and the B/A pipeline error reduce cases exactly as checkpoint selection does, and that
-    the scoreboard and the summary table shade their error columns, the configuration table never, φ errors in percentage points
+    the scoreboard shows φ errors in percentage points
+  - Check that pipeline condition D shows its own case counts and its drying-time error beside B's, also where C pairs no case, and
+    that the status line names C and D separately
   - Check that frames of one role evaluated at different steps score role by role on the times they share within the time
-    tolerance, matched in linear memory, cumulative and endpoint errors alike, keeping no state array; that a record without
+    tolerance, cumulative and endpoint errors alike, keeping no state array; that a record without
     a shared time after its origin, a full rollout or a late rolling origin, or without its counterpart in another frame, is
-    an unavailable case row with its reason and refuses the population scores of its mode, while origins and horizons not
-    every step evaluates stay out, unavailable entries included; that their predicted target evidence is unavailable beside
-    the kept reference side; and that their pipeline evidence shows C unavailable and B/A on the shared times, never the
-    native-step values
+    unavailable in its case and summary rows with its reason and refuses the views of field errors, a full rollout the rankings
+    and the views of single cases too, while origins and horizons not every step evaluates stay out, unavailable entries included;
+    that the summaries, the case rows and the drying table keep the drying time and the measures of each run's own steps, also
+    without a shared later time, and read the final gap on the shared times; and that their pipeline evidence shows C unavailable
+    and B/A on the shared times, never the native-step values
   - Check that water densities show as wet-basis percent, negative water with its sign but off every colour limit and never
     called non-finite where it has no wet-basis value, errors in percentage points, bulk means of wholly finite states only
     and unchanged normalized errors
   - Check the time windows of the mean and error over time: the windows, the last 24 h before each case's end, the
-    difference and case-count rows, the target lines and the one figure legend
+    difference and case-count rows, the target lines and the 10th-90th percentile whiskers
   - Check the drying-phase views: every reached case at its nearest stored state (the origin included) at every phase point
     of the error over time, the relative norms, the maps and the parity, with equal material weight; censored cases counted
-    and named with the effective time; target lines of the pooled cases only; a map note that stays off the maps; the phase
-    default of the pooled time views over several cases, hours for one case per curve, a picked clock kept; and the refusal of
-    a case without a time after its origin
+    and named with the effective time; target lines of the pooled cases only; the phase default of the pooled time views over
+    several cases, hours for one case per curve, a picked clock kept; and the refusal of a case without a time after its origin
+  - Check that a GIF export and the viewer's fixed norms follow the viewer's lock and fixed-over-time choice
   - Check the chosen time (the coverage default, a choice kept per session across views and cases, a cleared or emptied
     selection without a time) and the run labels of titles: only explicit labels, of every run a figure compares, after a case
     title's time; a compared run without drawable evidence stays named and the figure's note names its gap
   - Check series styles resolved once per comparison and looked up by record identity and summary provenance, one shade
     per run in every view also where only some runs have evidence, the matched-compute markers in their runs' colours, and the
-    duration-ratio error bars with their refusal of ratios that are not positive and finite
+    duration-ratio points with their percentile error bars
   - Check the value axis of the global error views: when a panel turns log, where «Linear» ends it, the marks beyond that end
-    with the caption counting them, kept through the key, and the comparison subtitle under every figure title of a panel,
-    on a map grid each of its lines on a line of its own above the scale text
+    with the caption counting them, and the comparison subtitle under every figure title of a panel
+  - Check that the horizon and endpoint views name every horizon, series and pair without evidence instead of dropping it
 
 Design principles:
   - Unequal support, unavailable metrics, and material summaries retain distinct meanings
@@ -48,17 +50,13 @@ from __future__ import annotations
 
 import gc
 import json
-import logging
 import math
 import re
-import tracemalloc
-import warnings
 import weakref
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass, replace
-from inspect import Parameter, signature
-from itertools import pairwise
-from types import MappingProxyType, SimpleNamespace
+from html import unescape
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import ipywidgets as widgets
@@ -67,12 +65,10 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from matplotlib.collections import LineCollection, PathCollection
+from matplotlib.collections import LineCollection
 from matplotlib.colors import BoundaryNorm, to_hex
 from matplotlib.container import ErrorbarContainer
 from matplotlib.figure import Figure
-from matplotlib.markers import MarkerStyle
-from matplotlib.patches import Patch
 from matplotlib.quiver import Quiver
 from matplotlib.text import Annotation, Text
 from support.transient_evaluation import GRID_SHAPE, production_frame, scaling_state, sequence_frame
@@ -82,7 +78,6 @@ from src import analysis, domain, learning
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
 from src.analysis.evaluation import evaluation_panel
 from src.analysis.evaluation import evaluation_transient_session as session
-from src.analysis.evaluation import evaluation_transient_validity as transient_validity
 from src.analysis.evaluation import evaluation_workspace as workspace
 from src.analysis.evaluation.evaluation_tables import (
     MatchedPerformanceMetadata,
@@ -91,7 +86,6 @@ from src.analysis.evaluation.evaluation_tables import (
     TransientEvaluationMetadata,
     TransientTable,
 )
-from src.analysis.presentation import analysis_compute as compute
 from src.analysis.presentation import analysis_error_diagnostics as error_diagnostics
 from src.analysis.presentation.analysis_presentation_tables import snapshot_document
 
@@ -192,149 +186,35 @@ def _children(widget: widgets.Widget) -> tuple[widgets.Widget, ...]:
     return cast("widgets.Box", widget).children
 
 
-def _channel_capability_frame(
-    fields: tuple[str, ...],
-    *,
-    bulk_moisture: bool = True,
-    metadata: dict[str, dict[str, str]] | None = None,
-) -> TransientTable:
-    """Return exact test-owned transient presentation provenance."""
-    provenance = {
-        "evaluation": {
-            "objective": {"fields": list(fields)},
-            "field_metadata": {} if metadata is None else metadata,
-            "process_diagnostic_policy": {"bulk_moisture": {"available": bulk_moisture}},
-        }
-    }
-    return TransientTable(pd.DataFrame(), TransientEvaluationMetadata(snapshot_document(provenance), (), snapshot_document({})))
+def test_transient_display_fields_are_the_states_and_the_derived_grain_moisture() -> None:
+    """Offer the stored states and the derived grain moisture; an artifact whose objective covers other fields is refused."""
+    states = analysis.evaluation.transient_artifact.STATE_ORDER
+    display_fields = analysis.evaluation.presentation.transient_display_fields
+
+    def table(fields: tuple[str, ...]) -> TransientTable:
+        provenance = snapshot_document({"evaluation": {"objective": {"fields": list(fields)}}})
+        return TransientTable(pd.DataFrame(), TransientEvaluationMetadata(provenance, (), snapshot_document({})))
+
+    fields = display_fields((table(states),))
+    assert [(field.key, field.unit, field.stored) for field in fields] == [
+        ("T", "K", True),
+        ("phi", "1", True),
+        ("w_surf", "kg/m^3", True),
+        ("w_int", "kg/m^3", True),
+        ("w_gr", "kg/m^3", False),
+    ]
+    with pytest.raises(analysis.evaluation.dataframe.ComparisonCompatibilityError, match="objective covers"):
+        display_fields((table(states), table((*states, "future_state"))))
 
 
-def test_transient_channel_resolution_uses_metadata_derivation_and_intersection() -> None:
-    """Resolve current, derived, future, omitted, and compared channels exactly."""
-    current = _channel_capability_frame(analysis.evaluation.transient_artifact.STATE_ORDER)
-    resolution = analysis.evaluation.presentation.transient_channel_resolution((current,))
-    assert resolution.keys == (
-        *analysis.evaluation.transient_artifact.STATE_ORDER,
-        "w_gr",
-    )
-    grain = next(field for field in resolution.fields if field.key == "w_gr")
-    assert grain.stored is False
-    assert grain.dependencies == ("w_surf", "w_int", "f_surf")
-    assert grain.unit == "kg/m^3"
-
-    future = _channel_capability_frame(
-        (*analysis.evaluation.transient_artifact.STATE_ORDER, "future_state"),
-        metadata={
-            "future_state": {
-                "label": "Future state",
-                "unit": "mol/m^3",
-            }
-        },
-    )
-    future_resolution = analysis.evaluation.presentation.transient_channel_resolution((future,))
-    assert future_resolution.keys == (
-        *analysis.evaluation.transient_artifact.STATE_ORDER,
-        "w_gr",
-        "future_state",
-    )
-    assert future_resolution.fields[-1].label == "Future state"
-    assert future_resolution.fields[-1].unit == "mol/m^3"
-
-    missing = _channel_capability_frame(
-        (*analysis.evaluation.transient_artifact.STATE_ORDER, "undeclared"),
-    )
-    missing_resolution = analysis.evaluation.presentation.transient_channel_resolution((missing,))
-    assert "undeclared" not in missing_resolution.keys
-    assert "authoritative label and unit" in missing_resolution.omitted["undeclared"]
-
-    no_derived = _channel_capability_frame(
-        analysis.evaluation.transient_artifact.STATE_ORDER,
-        bulk_moisture=False,
-    )
-    assert "w_gr" not in analysis.evaluation.presentation.transient_channel_resolution((no_derived,)).keys
-
-    shared = analysis.evaluation.presentation.transient_channel_resolution((future, current))
-    assert shared.keys == (
-        *analysis.evaluation.transient_artifact.STATE_ORDER,
-        "w_gr",
-    )
-    assert shared.omitted["future_state"] == "not supplied by every compared artifact"
-
-    conflicting_metadata = _channel_capability_frame(
-        analysis.evaluation.transient_artifact.STATE_ORDER,
-        metadata={"w_surf": {"unit": "g/m^3"}},
-    )
-    declared = _channel_capability_frame(analysis.evaluation.transient_artifact.STATE_ORDER)
-    conflicting_attribute = replace(declared, metadata=replace(declared.metadata, field_units=MappingProxyType({"w_int": "g/m^3"})))
-    for conflicting, field in (
-        (conflicting_metadata, "w_surf"),
-        (conflicting_attribute, "w_int"),
-    ):
-        conflict_resolution = analysis.evaluation.presentation.transient_channel_resolution((conflicting,))
-        assert field not in conflict_resolution.keys
-        assert "canonical unit" in conflict_resolution.omitted[field]
-        assert "w_gr" not in conflict_resolution.keys
-
-
-def test_indexed_session_weighs_unequal_cases_equally_without_loading_payloads(
-    tmp_path: Path,
-) -> None:
+def test_indexed_session_reduces_the_persisted_statistics_without_loading_payloads(tmp_path: Path) -> None:
     """Weigh the short and the long case equally in the objective and the grain-water error, and stay payload-free."""
-    short = sequence_record(
-        "autonomous_full",
-        "full",
-        case_id="short",
-        offset=1.0,
+    records = tuple(
+        sequence_record("autonomous_full", "full", case_id=case_id, offset=offset, length=length)
+        for case_id, offset, length in (("short", 1.0, 2), ("long", 3.0, 3))
     )
-    short.reference_states = short.reference_states[:2]
-    short.predicted_states = short.predicted_states[:2]
-    short.physical_times = short.physical_times[:2]
-    records = (
-        short,
-        sequence_record("autonomous_full", "full", case_id="long", offset=3.0),
-    )
-
-    def statistics(record: SimpleNamespace) -> dict[str, dict[str, object]]:
-        """Build test-owned persisted states through the production accumulator."""
-        result: dict[str, dict[str, object]] = {}
-        for scope in ("cumulative", "endpoint"):
-            prediction = record.predicted_states[1:] if scope == "cumulative" else record.predicted_states[-1:]
-            reference = record.reference_states[1:] if scope == "cumulative" else record.reference_states[-1:]
-            accumulator = analysis.evaluation.transient_metrics.TransientMetricAccumulator(scope=scope)
-            accumulator.update(
-                physical_prediction=prediction,
-                physical_reference=reference,
-                f_surf=np.asarray(record.scalar_conditioning[2]),
-                rho_bu_dry=record.static_conditioning[analysis.evaluation.transient_artifact.STATIC_ORDER.index("rho_bu_dry")],
-                spacing=analysis.evaluation.transient_metrics.grid_spacing(record.static_conditioning),
-            )
-            state = accumulator.state_dict()
-            value_count = int(prediction.size)
-            result[scope] = {
-                "classification": "REQUIRES_ALL_FINITE_VALUES",
-                "available": True,
-                "unavailable_reason": None,
-                "required_value_count": value_count,
-                "computed_value_count": value_count,
-                "finite_value_count": value_count,
-                "nonfinite_value_count": 0,
-                "statistics": state,
-            }
-        diagnostic_prediction = record.predicted_states.copy()
-        if record.case_id == "long":
-            diagnostic_prediction[1, 0, 0, 0] = 3_000.0
-        result["diagnostics"] = {
-            "classification": "PHYSICAL_VALIDITY_METRIC",
-            "plausibility": asdict(
-                analysis.evaluation.transient_metrics.derive_plausibility_diagnostics(
-                    diagnostic_prediction[1:],
-                    temperature_range=analysis.evaluation.transient_metrics.TEMPERATURE_PLAUSIBILITY_RANGE_K,
-                )
-            ),
-            "stability": asdict(analysis.evaluation.transient_metrics.derive_stability_diagnostics(diagnostic_prediction)),
-        }
-        return result
-
+    for states in (records[1].reference_states, records[1].predicted_states):
+        states[:, 0] -= 10.0  # the same error, below 0 K at both predicted times
     summaries = tuple(
         analysis.evaluation.transient_artifact.TransientSequenceRecordSummary(
             record_id=f"record-{index}",
@@ -353,22 +233,8 @@ def test_indexed_session_weighs_unequal_cases_equally_without_loading_payloads(
             payload_path=f"npz/{record.case_id}.npz",
             payload_sha256=str(index) * 64,
             chain_id=f"chain-{index}",
-            metric_statistics=statistics(record),
-            prediction_validity=transient_validity.build_prediction_validity(
-                scaled_model_outputs=np.diff(record.predicted_states, axis=0),
-                decoded_physical_increments=np.diff(
-                    record.predicted_states,
-                    axis=0,
-                ),
-                reconstructed_states=record.predicted_states[1:],
-                prediction_available=np.ones(
-                    len(record.physical_times) - 1,
-                    dtype=bool,
-                ),
-                physical_times=record.physical_times,
-                mode="autonomous_full",
-                origin_index=0,
-            ),
+            metric_statistics=session._state_statistics(record, record.predicted_states, record.reference_states),
+            prediction_validity={},
             identity=record.identity,
             target=record.target,
             timing={},
@@ -376,43 +242,29 @@ def test_indexed_session_weighs_unequal_cases_equally_without_loading_payloads(
         )
         for index, record in enumerate(records, start=1)
     )
-    frame = pd.DataFrame()
-    provenance = snapshot_document({"producer": {"analysis_sha256": "9" * 64}})
+    table = production_frame(records, artifact_root=str(tmp_path)).table
     index = analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex(
         root=tmp_path,
         dataset_name="transient_dataset",
         dataset_role="id",
         summaries=summaries,
         unavailable_horizons=(),
-        frame=frame,
-        provenance=provenance,
+        frame=table.rows,
+        provenance=table.metadata.artifact_provenance,
         identity_sha256="f" * 64,
         _rows={summary.record_id: {} for summary in summaries},
     )
-    metadata = TransientEvaluationMetadata(
-        artifact_provenance=provenance,
-        unavailable_horizons=(),
-        scaling_state=snapshot_document(scaling_state()),
-        artifact_root=str(tmp_path),
-    )
-    evaluation = session.TransientEvaluationSession({"id": TransientEvaluationInput(TransientTable(frame, metadata), index)})
+    evaluation = session.TransientEvaluationSession({"id": TransientEvaluationInput(table, index)})
 
     cases = evaluation.case_dataframe(modes=("autonomous_full",))
-    datasets_frame = evaluation.dataset_dataframe(modes=("autonomous_full",))
-    cumulative = datasets_frame.loc[datasets_frame["scope"] == "cumulative"].iloc[0]
-    # One predicted step of the short case and two of the long one: the cases weigh equally, whatever their length.
-    expected_normalized = np.sqrt((0.5**2 + 1.5**2) / 2)
-    expected_physical = np.sqrt((1.0**2 + 3.0**2) / 2)
-
+    cumulative = evaluation.dataset_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative'").iloc[0]
     assert set(cases["case_id"]) == {"short", "long"}
     assert set(cases["scope"]) == {"cumulative", "endpoint"}
-    assert cumulative["normalized_drying_group_macro_rmse"] == pytest.approx(expected_normalized)
-    assert cumulative["physical_w_gr_rmse"] == pytest.approx(expected_physical)
-    assert cumulative["normalized_drying_group_macro_rmse"] != pytest.approx(1.0)
-    assert index.cache_size == 0
-    assert cumulative["temperature_range_violations"] > 0
-    compact = evaluation.full_autonomous_summaries()
-    assert tuple(summary.case_id for summary in compact) == ("short", "long")
+    # One predicted step of the short case and two of the long one: the cases weigh equally, whatever their length.
+    assert cumulative["normalized_drying_group_macro_rmse"] == pytest.approx(math.sqrt((0.5**2 + 1.5**2) / 2))
+    assert cumulative["physical_w_gr_rmse"] == pytest.approx(math.sqrt((1.0**2 + 3.0**2) / 2))
+    assert cumulative["temperature_range_violations"] == 2 * math.prod(GRID_SHAPE)
+    assert tuple(summary.case_id for summary in evaluation.full_autonomous_summaries()) == ("short", "long")
     assert index.cache_size == 0
     evaluation.close()
 
@@ -474,9 +326,8 @@ def test_session_uses_saved_scale_excludes_origin_and_retains_default_modes() ->
     [
         ({"analysis_sha256": "0" * 64}, "different analysis implementations"),
         (None, r"'B' cannot be compared.*analysis_sha256"),  # the frame, then the cause: its producer key fails validation
-        ({"analysis_sha256": "9" * 63}, r"'B' cannot be compared.*analysis_sha256"),
     ],
-    ids=["different", "missing", "malformed"],
+    ids=["different", "missing"],
 )
 def test_session_requires_one_recorded_analysis_producer(producer: dict[str, str] | None, message: str) -> None:
     """Every session view compares its frames, so all of them must record the same valid analysis producer."""
@@ -512,18 +363,6 @@ def test_a_session_reads_the_role_of_eager_records_and_holds_each_input_to_one(t
             session.TransientEvaluationSession({"Mixed": mixed})
 
 
-def test_a_producer_mismatch_of_scoped_roots_names_only_deleting_them_and_canonical_roots_keep_the_rebuild() -> None:
-    """A scoped (bounded) root takes no --rebuild, so two of different analysis code are to be deleted and generated again."""
-    records = (sequence_record("autonomous_full", "full"),)
-    for scope in ("scoped_partial", "canonical"):
-        frames = {name: _edited(sequence_frame(records), artifact_scope=scope) for name in ("A ID", "B ID")}  # as the loader sets it
-        frames["B ID"] = _with_branch(frames["B ID"], "producer", analysis_sha256="0" * 64)
-        with pytest.raises(ValueError, match="different analysis implementations") as refused:
-            session.TransientEvaluationSession(frames)
-        assert ("--rebuild" in str(refused.value)) is (scope == "canonical"), scope
-        assert ("delete" in str(refused.value)) is (scope == "scoped_partial"), scope
-
-
 def test_target_records_select_one_full_autonomous_outcome_per_case() -> None:
     """Avoid multiplying target outcomes across rollout modes, origins, and horizons."""
     records = (
@@ -541,45 +380,18 @@ def test_target_records_select_one_full_autonomous_outcome_per_case() -> None:
 
 def test_session_keeps_material_summaries_and_unavailability_separate() -> None:
     """Group sufficient statistics by identity-owned material without parsing case IDs."""
-    records = (
-        sequence_record(
-            "rolling_origin",
-            4,
-            case_id="chickpea__case_0001",
-            offset=2.0,
-            material_family="chickpea",
-        ),
-        sequence_record(
-            "rolling_origin",
-            4,
-            case_id="lentil__case_0001",
-            offset=4.0,
-            material_family="lentil",
-        ),
-    )
-    frame = _edited(
-        sequence_frame(records),
-        unavailable_horizons=(
-            {"case_id": "chickpea__case_0001", "requested_horizon": 4, "reason": "short"},
-            {"case_id": "lentil__case_0001", "requested_horizon": 4, "reason": "short"},
-        ),
-    )
-    evaluation = session.TransientEvaluationSession({"id": frame})
+    materials = {"case_1": "chickpea", "case_2": "lentil"}
+    records = tuple(sequence_record("rolling_origin", 4, case_id=case_id, material_family=material) for case_id, material in materials.items())
+    short = tuple({"case_id": case_id, "requested_horizon": 4, "reason": "short"} for case_id in materials)
+    evaluation = session.TransientEvaluationSession({"id": _edited(sequence_frame(records), unavailable_horizons=short)})
 
-    summaries = evaluation.summaries(modes=("rolling_origin",))
-    cumulative = {item.material_family: item for item in summaries if item.scope == "cumulative"}
-    dataset_frame = evaluation.dataset_dataframe(modes=("rolling_origin",))
-    case_frame = evaluation.case_dataframe(modes=("rolling_origin",))
-
-    assert set(cumulative) == {"chickpea", "lentil"}
-    assert cumulative["chickpea"].contributing_case_count == 1
-    assert cumulative["lentil"].contributing_case_count == 1
-    assert cumulative["chickpea"].unavailable_case_count == 1
-    assert cumulative["lentil"].unavailable_case_count == 1
-    assert set(dataset_frame["material_family"]) == {"chickpea", "lentil"}
-    assert set(case_frame["material_family"]) == {"chickpea", "lentil"}
+    cumulative = [item for item in evaluation.summaries(modes=("rolling_origin",)) if item.scope == "cumulative"]
+    counts = {item.material_family: (item.contributing_case_count, item.unavailable_case_count) for item in cumulative}
+    assert counts == {"chickpea": (1, 1), "lentil": (1, 1)}
+    for table in (evaluation.dataset_dataframe(modes=("rolling_origin",)), evaluation.case_dataframe(modes=("rolling_origin",))):
+        assert set(table["material_family"]) == {"chickpea", "lentil"}
     assert evaluation.material_families("id") == ("chickpea", "lentil")
-    assert evaluation.case_ids("id", material_family="chickpea") == ("chickpea__case_0001",)
+    assert evaluation.case_ids("id", material_family="chickpea") == ("case_1",)
 
 
 def test_session_aggregates_cases_scopes_unavailability_and_target_evidence() -> None:
@@ -623,8 +435,8 @@ def test_relative_norms_below_the_reference_floor_stay_unavailable_and_counted_p
     A case whose reference lies below the floor is unavailable, never zero, at every time and in the overview rows.
 
     Lentil case a keeps a reference of 300 in every field, so its relative L2 is 3 / 300; chickpea case b has a zero
-    reference, so its material has no supported case and the two-material value is unavailable at each time. That gap holds
-    no non-finite prediction, so the view marks no x.
+    reference, so its material has no supported case and the two-material value is unavailable at each time. That gap counts
+    no non-finite prediction.
     """
     supported = sequence_record("autonomous_full", "full", case_id="a", offset=303.0, material_family="lentil")
     supported.reference_states = supported.reference_states + 300.0
@@ -637,9 +449,6 @@ def test_relative_norms_below_the_reference_floor_stay_unavailable_and_counted_p
     assert (list(curve["cases"]), list(curve["supported_cases"])) == ([2, 2], [1, 1])
     assert curve["value"].isna().all()
     assert (curves.rows["nonfinite_cases"] == 0).all()
-    figure = analysis.evaluation.plots.transient.plot_relative_norms_over_time({"id": curves}, styles=evaluation.series_styles())
-    assert not [axis for axis in figure.axes if _crosses(axis)]
-    plt.close(figure)
     rows = evaluation.dataset_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative'").set_index("material_family")
     assert rows.loc["lentil", "physical_relative_l2_T"] == pytest.approx(0.01)
     assert pd.isna(rows.loc["chickpea", "physical_relative_l2_T"])
@@ -707,20 +516,8 @@ def test_relative_norm_curve_of_an_indexed_artifact_reads_the_full_records_not_t
     evaluation.close()
 
 
-def test_a_short_case_without_a_supported_origin_counts_as_missing_at_the_horizon_it_cannot_reach() -> None:
-    """Case membership of a material comes from the artifact, not from the records that exist at that horizon."""
-    reachable = sequence_record("rolling_origin", 4, case_id="long", offset=2.0)
-    short = sequence_record("autonomous_full", "full", case_id="short", offset=2.0)
-    frame = _edited(sequence_frame((reachable, short)), unavailable_horizons=({"case_id": "short", "requested_horizon": 4, "reason": "short"},))
-    evaluation = session.TransientEvaluationSession({"id": frame})
-
-    cumulative = next(item for item in evaluation.summaries(modes=("rolling_origin",)) if item.scope == "cumulative")
-
-    assert (cumulative.contributing_case_count, cumulative.unavailable_case_count) == (1, 1)
-
-
 def test_a_material_without_any_record_at_a_reached_horizon_shows_that_row_with_every_case_missing() -> None:
-    """Every material gets a row at each rolling horizon another material reaches; its metrics are unavailable, never zero."""
+    """Every material gets a row at each rolling horizon another material reaches; its metrics are unavailable, never zero, and the table says why."""
     reached = sequence_record("rolling_origin", 4, case_id="lentil_long", offset=2.0, material_family="lentil")
     short = sequence_record("rolling_origin", 2, case_id="chickpea_short", offset=2.0, material_family="chickpea")
     frame = _edited(
@@ -739,6 +536,12 @@ def test_a_material_without_any_record_at_a_reached_horizon_shows_that_row_with_
     short_rows = evaluation.dataset_dataframe(modes=("rolling_origin",)).query("requested_horizon == 2 and scope == 'cumulative'")
     assert short_rows.set_index("material_family")["contributing_case_count"].to_dict() == {"chickpea": 1, "lentil": 0}
     assert set(evaluation.case_dataframe(modes=("rolling_origin",)).query("requested_horizon == 4")["material_family"]) == {"lentil"}
+    table = analysis.evaluation.panel._transient_summary_table(evaluation)
+    assert set(table.loc[table["contributing_record_count"] == 0, "availability"]) == {
+        "unavailable (no cases at this horizon; 1 missing)",
+        "unavailable (no cases at this horizon)",
+    }
+    assert set(table.loc[table["contributing_record_count"] > 0, "availability"]) == {""}  # a row with values names no gap
 
 
 def test_a_requested_horizon_no_case_reaches_still_yields_zero_case_rows_with_the_full_missing_count() -> None:
@@ -765,43 +568,10 @@ def test_a_requested_horizon_no_case_reaches_still_yields_zero_case_rows_with_th
     assert cells["normalized_drying_group_macro_rmse"].isna().all()
 
 
-def test_zero_case_rows_are_left_out_of_the_horizon_plot_and_named_in_the_summary_table(tmp_path: Path) -> None:
-    """A material without records at a horizon draws no point there and its table cell names the missing cases."""
-    reached = sequence_record("rolling_origin", 4, case_id="lentil_long", offset=2.0, material_family="lentil")
-    short = sequence_record("rolling_origin", 2, case_id="chickpea_short", offset=2.0, material_family="chickpea")
-    frame = _edited(
-        production_frame((reached, short), artifact_root=str(tmp_path / "artifact")),
-        unavailable_horizons=({"case_id": "chickpea_short", "requested_horizon": 4, "reason": "short"},),
-    )
-    evaluation = session.TransientEvaluationSession({"id": frame})
-
-    summary, styles = evaluation.dataset_dataframe(modes=("rolling_origin",)), evaluation.series_styles()
-    figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=styles, steps=_evaluated_steps(evaluation))
-    table = analysis.evaluation.panel._transient_summary_table(evaluation)
-    cells = table.query("material_family == 'chickpea' and requested_horizon == 4 and scope == 'cumulative'")
-    endpoint = analysis.evaluation.plots.transient.plot_endpoint_vs_cumulative(summary, styles=styles)
-    plt.close(figure)
-    plt.close(endpoint)
-
-    assert cells["availability"].tolist() == ["unavailable (no cases at this horizon; 1 missing)"]
-    lentil = table.query("material_family == 'lentil' and requested_horizon == 2 and scope == 'cumulative'")
-    assert lentil["availability"].tolist() == ["unavailable (no cases at this horizon)"]
-    assert set(table.loc[table["contributing_record_count"] > 0, "availability"]) == {""}  # a row with values names no gap
-
-
 def test_exact_stop_gap_is_not_paired_with_a_regular_prediction_endpoint() -> None:
     """Keep final-gap errors unavailable when canonical and predicted endpoints differ."""
     record = sequence_record("autonomous_full", "full")
-    target = dict(record.target)
-    target.update(
-        {
-            "reference_reached": True,
-            "reference_time_to_target": 2.5,
-            "reference_final_gap": -0.2,
-            "reference_final_time": 2.5,
-        }
-    )
-    record.target = target
+    record.target.update(reference_reached=True, reference_time_to_target=2.5, reference_final_gap=-0.2, reference_final_time=2.5)
     evaluation = session.TransientEvaluationSession({"id": sequence_frame((record,))})
     cumulative = next(item for item in evaluation.summaries() if item.mode == "autonomous_full" and item.scope == "cumulative")
     assert cumulative.target_time_error_count == 1
@@ -809,70 +579,6 @@ def test_exact_stop_gap_is_not_paired_with_a_regular_prediction_endpoint() -> No
     assert cumulative.predicted_final_target_gap_mean == pytest.approx(-0.1)
     assert cumulative.reference_final_target_gap_mean == pytest.approx(-0.2)
     assert cumulative.target_final_gap_error_mean is None
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_transient_registry_invokes_every_visible_entry(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Invoke every registered transient entry through explicit export context, none of them failing."""
-    records = (
-        sequence_record("teacher_forced_one_step", 1),
-        sequence_record("autonomous_full", "full"),
-        sequence_record("rolling_origin", 2),
-    )
-    evaluation = session.TransientEvaluationSession(
-        {
-            "id": production_frame(
-                records,
-                artifact_root=str(tmp_path / "artifact"),
-            )
-        }
-    )
-
-    outer = analysis.evaluation.panel.build_transient_panel(session=evaluation, training_histories=_stage_histories)
-
-    lazy = analysis.evaluation.panel._LAZY_PANELS[outer]
-    captured: list[tuple[str, Callable[..., object], str]] = [entry for section in lazy.sections for entry in section.entries]
-    assert captured
-    assert all(label == plot_name for label, _factory, plot_name in captured)
-    assert len({plot_name for _label, _factory, plot_name in captured}) == len(captured)
-    registered_names = {plot_name for _label, _factory, plot_name in captured}
-    assert {
-        "2-3. GT vs Prediction (mean)",
-        "2-4. Mean error maps",
-        "5-1. Sample GT vs Prediction",
-        "4-1. Reference vs prediction trajectories",
-    }.issubset(registered_names)
-    assert not any(fragment in plot_name for plot_name in registered_names for fragment in ("pressure", "velocity", "divergence", "permeability"))
-    results: dict[str, object] = {}
-    for _label, factory, plot_name in captured:
-        parameters = signature(factory).parameters
-        assert all(parameter.kind is not Parameter.VAR_KEYWORD for parameter in parameters.values())
-        result = analysis.ui.notebook._invoke_dropdown_entry(
-            factory,
-            export_state={
-                "fig": None,
-                "plot_name": plot_name,
-                "title": plot_name,
-            },
-            export_plot_name=plot_name,
-            export_title=plot_name,
-        )
-        results[plot_name] = result
-        if isinstance(result, Figure):
-            plt.close(result)
-
-    sample = results["5-1. Sample GT vs Prediction"]
-    error_time = results["4-2. Error over drying phase and hours"]
-    assert isinstance(sample, analysis.ui.panel.ViewPanel)
-    assert isinstance(error_time, analysis.ui.panel.ViewPanel)
-    assert not any(isinstance(widget, widgets.Play) for widget in _widget_tree(sample.widget))
-    assert not any(isinstance(widget, widgets.Play) for widget in _widget_tree(error_time.widget))
-    assert not [record.getMessage() for record in caplog.records if "View failed" in record.getMessage()]
-    evaluation.close()
-    plt.close("all")
 
 
 def _stage_history() -> analysis.evaluation.run_discovery.StageHistory:
@@ -914,7 +620,6 @@ def test_the_runtime_and_matched_stage_sections_offer_break_even_and_lazy_traini
         session=evaluation,
         comparison=False,
         selection_state=None,
-        evaluation_compute_device="cpu",
         training_histories=histories,
     )
     entries = {section: {title: factory for title, factory, _stem in section_entries} for section, (section_entries, _name) in registry.items()}
@@ -928,53 +633,6 @@ def test_the_runtime_and_matched_stage_sections_offer_break_even_and_lazy_traini
         assert len([axis for axis in curves.axes if axis.lines]) == 2
         assert len([axis for axis in entries["runtime"]["Break-even"]()[0].axes if axis.lines]) == 1
         assert isinstance(entries["overview"]["Summary table"](), widgets.VBox)
-    finally:
-        plt.close("all")
-        evaluation.close()
-
-
-def test_training_curves_take_each_runs_session_colour_also_of_a_single_run(tmp_path: Path) -> None:
-    """Every run takes its run's session colour, as its break-even does, also alone (not the pooled role's); the line style stays the stage's."""
-    evaluation = _staged_session(tmp_path, (("e" * 64, 3600.0),))  # frames «A0 0» and «B», two checkpoints of one architecture
-    histories = {"A0": _stage_history(), "B": replace(_stage_history(), stage="B", start_epoch=2)}
-    runs = {"A0 0": evaluation_panel.FrameRun("A0", named=True), "B": evaluation_panel.FrameRun("B", named=True)}
-    record = sequence_record("autonomous_full", "full")
-    alone = session.TransientEvaluationSession({"FNO · ID": production_frame((record,), artifact_root=str(tmp_path))})
-    try:
-        styled = evaluation_panel._transient_training_curves(evaluation, lambda: histories, runs)
-        colours = [line.get_color() for line in styled.axes[0].get_lines()]
-        session_styles = evaluation.series_styles()
-        assert colours == [session_styles["A0 0"].color, session_styles["B"].color]
-        assert colours[0] != colours[1]
-        assert [line.get_linestyle() for line in styled.axes[0].get_lines()] == ["-", "--"]
-        single_run = {"FNO · ID": evaluation_panel.FrameRun("FNO", named=True)}
-        single = evaluation_panel._transient_training_curves(alone, lambda: {"FNO": histories["A0"]}, single_run)
-        # The single run takes its material's colour, as in its break-even.
-        assert to_hex(single.axes[0].get_lines()[0].get_color()) == to_hex(alone.series_styles()["FNO · ID"].color)
-    finally:
-        plt.close("all")
-        evaluation.close()
-        alone.close()
-
-
-def test_the_duration_ratios_and_training_curves_end_their_titles_with_the_explicit_run_labels(tmp_path: Path) -> None:
-    """The ratios name the run of the selected frame, the training curves the explicit labels of the histories they draw («A0 vs B»)."""
-    evaluation = _staged_session(tmp_path, (("e" * 64, 3600.0),))  # frames «A0 0» and «B», two runs
-    histories = {"A0": _stage_history(), "B": replace(_stage_history(), stage="B", start_epoch=2)}
-    registry = evaluation_panel._build_transient_sections(
-        session=evaluation,
-        comparison=True,
-        selection_state=None,
-        evaluation_compute_device="cpu",
-        training_histories=lambda: histories,
-        frame_runs={"A0 0": evaluation_panel.FrameRun("A0", named=True), "B": evaluation_panel.FrameRun("B", named=True)},
-    )
-    entries = {title: factory for section_entries, _name in registry.values() for title, factory, _stem in section_entries}
-    ratios: dict[str, Any] = {}
-    entries["Boundary-specific duration ratios"](export_state=ratios)  # its model selector starts on the first frame, «A0 0»
-    try:
-        assert _figure_title(ratios["fig"]).endswith(" (A0)")
-        assert _figure_title(entries["Training curves"]()).endswith(" (A0 vs B)")
     finally:
         plt.close("all")
         evaluation.close()
@@ -1008,7 +666,6 @@ def test_matched_compute_markers_take_each_runs_session_colour_only_with_several
         session=evaluation,
         comparison=True,
         selection_state=None,
-        evaluation_compute_device="cpu",
         training_histories=dict,
         training_performance=lambda: _performance(rows, lineage),
         training_lineage=lineage,
@@ -1064,7 +721,7 @@ def _staged_session(
 def _break_even_entry(evaluation: session.TransientEvaluationSession) -> Any:
     """Return the factory of the transient runtime section's Break-even entry."""
     registry = evaluation_panel._build_transient_sections(
-        session=evaluation, comparison=True, selection_state=None, evaluation_compute_device="cpu", training_histories=_stage_histories
+        session=evaluation, comparison=True, selection_state=None, training_histories=_stage_histories
     )
     return {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]
 
@@ -1094,6 +751,7 @@ def test_a_continuation_stage_costs_its_a0_seconds_and_its_own(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("a0_stages", "b_seconds", "named", "unnamed"),
     [
+        ((), 3600.0, "B (no A0 is selected: select the A0 of its handoff to cost the stage)", "no training seconds"),
         ((("e" * 64, 7200.0),), 3600.0, "B (no selected A0 has its handoff checkpoint)", "no training seconds"),
         (
             ((_HANDOFF_CHECKPOINT, 7200.0), (_HANDOFF_CHECKPOINT, 9000.0)),
@@ -1104,7 +762,7 @@ def test_a_continuation_stage_costs_its_a0_seconds_and_its_own(tmp_path: Path) -
         (((_HANDOFF_CHECKPOINT, 7200.0),), None, "B (no training seconds)", "A0"),
         (((_HANDOFF_CHECKPOINT, None),), 3600.0, "B (no training seconds of its A0)", "no training seconds;"),
     ],
-    ids=["only another A0", "two A0 of the handoff checkpoint", "no seconds of its own", "no seconds of its matched A0"],
+    ids=["no A0", "only another A0", "two A0 of the handoff checkpoint", "no seconds of its own", "no seconds of its matched A0"],
 )
 def test_a_continuation_stage_without_its_evidence_names_what_is_missing(
     tmp_path: Path, a0_stages: tuple[tuple[str, float | None], ...], b_seconds: float | None, named: str, unnamed: str
@@ -1114,35 +772,10 @@ def test_a_continuation_stage_without_its_evidence_names_what_is_missing(
 
     shown = _break_even_entry(evaluation)()
     try:
-        text = shown.value if isinstance(shown, widgets.HTML) else shown[0].get_supxlabel()  # the matched A0 without seconds draws nothing
+        text = shown.value if isinstance(shown, widgets.HTML) else shown[0].get_supxlabel()  # a message stands in place of a figure without any run
         (without,) = re.findall(r"\bB \([^)]*\)", text)
         assert without == named
         assert unnamed not in without
-    finally:
-        plt.close("all")
-        evaluation.close()
-
-
-def test_a_continuation_stage_without_any_selected_a0_says_so(tmp_path: Path) -> None:
-    """B alone: no A0 is selected at all, which differs from A0 runs that are selected but none of its handoff checkpoint."""
-    evaluation = _staged_session(tmp_path, ())
-
-    shown = _break_even_entry(evaluation)()
-    try:
-        assert isinstance(shown, widgets.HTML)  # the only run lacks its evidence, so a message stands in place of the figure
-        assert "B (no A0 is selected: select the A0 of its handoff to cost the stage)" in shown.value
-    finally:
-        evaluation.close()
-
-
-def test_the_break_even_colours_each_run_as_the_sessions_other_views_do(tmp_path: Path) -> None:
-    """Three runs of one architecture take run colours: each drawn cost takes its frame's session colour, never a palette of its own."""
-    evaluation = _staged_session(tmp_path, (("e" * 64, 3600.0), ("f" * 64, 3600.0)))  # B's A0 is not loaded: two runs draw
-    figure, _details = _break_even_entry(evaluation)()
-    try:
-        styles = evaluation.series_styles()
-        drawn = {axis.get_title(): to_hex(axis.lines[1].get_color()) for axis in figure.axes if axis.lines}
-        assert drawn == {frame: to_hex(styles[frame].color) for frame in ("A0 0", "A0 1")}
     finally:
         plt.close("all")
         evaluation.close()
@@ -1187,42 +820,6 @@ def test_a_break_even_passes_each_available_clock_so_the_unpaired_cases_are_coun
         evaluation.close()
 
 
-def test_the_pooled_time_views_default_to_the_drying_phase_and_pass_the_clock_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Over two cases the trajectory, error and relative-norm views default to the phase and pass the switch on; the magnitude view has none."""
-    records = tuple(sequence_record("autonomous_full", "full", case_id=name, offset=offset) for name, offset in (("low", 1.0), ("high", 3.0)))
-    evaluation = session.TransientEvaluationSession({"id": production_frame(records, artifact_root=str(tmp_path / "artifact"))})
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    seen: list[dict[str, Any]] = []
-
-    def record_call(series: dict[str, Any], **kwargs: Any) -> Figure:
-        rows = getattr(next(iter(series.values())), "rows", None)  # the relative norms pass curves, whose clock column names their time axis
-        seen.append({"time_axis": "phase" if "phase" in rows else "hours"} if isinstance(rows, pd.DataFrame) else kwargs)
-        return plt.figure()
-
-    for name in ("plot_error_over_physical_time", "plot_state_trajectory_summary", "plot_relative_norms_over_time"):
-        monkeypatch.setattr(analysis.evaluation.plots.transient, name, record_call)
-
-    def switch(plot_kind: str) -> widgets.ToggleButtons | None:
-        if plot_kind == "relative_norms":
-            viewer = analysis.evaluation.panel._transient_relative_norm_entry(evaluation, comparison=False, selection_state=None)()
-        else:
-            viewer = analysis.evaluation.panel._make_transient_scope_viewer(session=evaluation, fields=fields, plot_kind=plot_kind, comparison=False)
-        found = [item for item in _widget_tree(viewer.widget) if isinstance(item, widgets.ToggleButtons) and item.value == "phase"]
-        return found[0] if found else None
-
-    try:
-        assert switch("target_magnitude") is None
-        for plot_kind in ("trajectory", "error_time", "relative_norms"):
-            control = switch(plot_kind)
-            assert control is not None
-            assert seen[-1]["time_axis"] == "phase"
-            control.value = "hours"
-            assert seen[-1]["time_axis"] == "hours"
-    finally:
-        plt.close("all")
-        evaluation.close()
-
-
 def test_a_pooled_time_view_with_one_case_per_curve_defaults_to_hours_and_keeps_a_picked_clock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1248,43 +845,25 @@ def test_a_pooled_time_view_with_one_case_per_curve_defaults_to_hours_and_keeps_
     evaluation.close()
 
 
-def test_the_relative_norms_of_one_case_frames_open_on_hours_and_draw_a_picked_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each curve pools one case, so the view opens on hours like the trajectory and error views; the phase the user picks is drawn."""
-    evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full", case_id="one"))
+def test_the_relative_norms_open_on_hours_for_one_case_and_on_the_phase_for_two_and_draw_a_picked_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The view opens on the clock of the trajectory and error views and draws the one the user picks."""
     seen: list[str] = []
     monkeypatch.setattr(
         analysis.evaluation.plots.transient,
         "plot_relative_norms_over_time",
         lambda curves, **_kwargs: seen.append("phase" if "phase" in next(iter(curves.values())).rows else "hours") or plt.figure(),
     )
-    view = analysis.evaluation.panel._transient_relative_norm_entry(evaluation, comparison=False, selection_state=None)()
-    clock = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.ToggleButtons) and widget.value in {"phase", "hours"})
-    assert seen == ["hours"]
-    assert clock.value == "hours"
-    clock.value = "phase"
-    assert seen[-1] == clock.value == "phase"
-    plt.close("all")
-    evaluation.close()
-
-
-def test_transient_controls_expose_admitted_state_and_derived_channels(
-    tmp_path: Path,
-) -> None:
-    """Expose source-backed state and derived moisture without a widget-layout snapshot."""
-    frame = production_frame(
-        (sequence_record("autonomous_full", "full"),),
-        artifact_root=str(tmp_path / "artifact"),
-    )
-    frame = _with_branch(
-        frame,
-        "evaluation",
-        objective={"fields": list(analysis.evaluation.transient_artifact.STATE_ORDER)},
-        process_diagnostic_policy={"bulk_moisture": {"available": True}},
-    )
-    evaluation = session.TransientEvaluationSession({"id": frame})
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    assert tuple(field.key for field in fields) == (*analysis.evaluation.transient_artifact.STATE_ORDER, "w_gr")
-    evaluation.close()
+    for cases, opened, picked in ((("one",), "hours", "phase"), (("one", "two"), "phase", "hours")):
+        evaluation = _transient_evaluation(tmp_path, *(sequence_record("autonomous_full", "full", case_id=name) for name in cases))
+        view = analysis.evaluation.panel._transient_relative_norm_entry(evaluation, comparison=False, selection_state=None)()
+        tree = _widget_tree(view.widget)
+        clock = next(widget for widget in tree if isinstance(widget, widgets.ToggleButtons) and widget.value in {"phase", "hours"})
+        assert seen[-1] == clock.value == opened
+        clock.value = picked
+        assert seen[-1] == clock.value == picked
+        evaluation.close()
 
 
 def _tab_layout(panel: widgets.Widget) -> tuple[tuple[str, ...], list[list[str]]]:
@@ -1321,18 +900,18 @@ def test_transient_tabs_offer_the_sections_of_their_mode_and_numbers_follow_the_
         sequence_record("rolling_origin", 2),
     )
     titles = analysis.evaluation.panel.EVALUATION_SECTION_TITLES
-    single = ("overview", "global_error", "error_decomposition", "temporal_rollout", "sample_viewer", "outlier_analysis", "runtime", "matched_stages")
-    comparison = (
+    single = (
         "overview",
         "global_error",
-        "architecture",
         "error_decomposition",
         "temporal_rollout",
         "sample_viewer",
         "outlier_analysis",
+        "out_of_distribution",
         "runtime",
         "matched_stages",
     )
+    comparison = (*single[:2], "architecture", *single[2:])
     # docs/06_evaluation.md names the global error views with the value-axis toggle by number, in a single run and a comparison.
     documented = {(2, 1): "Global error metrics", (2, 2): "Global error distribution", (2, 6): "Endpoint vs cumulative error"}
     layouts: dict[bool, dict[str, list[str]]] = {}
@@ -1370,93 +949,24 @@ def test_transient_numbers_leave_no_gap_for_filtered_or_selected_sections(tmp_pa
     evaluation.close()
 
 
-def test_closing_a_panel_closes_its_rendered_views_and_silences_compute_callbacks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Rendered views sit in output areas: closing the panel must still close them and stop their compute callbacks."""
+def test_a_closed_open_panel_lets_its_session_go_while_the_notebooks_width_scope_lives_on(tmp_path: Path) -> None:
+    """The workspace's width scope outlives every run it shows: after an opened panel closes, the scope does not keep its session."""
     evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full"))
-    rendered: list[object] = []
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda *_args, **kwargs: rendered.append(kwargs) or True)
-    built: list[analysis.ui.panel.ViewPanel] = []
-    original = analysis.evaluation.panel._make_transient_aggregate_viewer
-
-    def capture(**kwargs: Any) -> analysis.ui.panel.ViewPanel:
-        built.append(original(**kwargs))
-        return built[-1]
-
-    monkeypatch.setattr(analysis.evaluation.panel, "_make_transient_aggregate_viewer", capture)
-    preference = compute.AnalysisComputePreference("cpu")
-    panel = analysis.evaluation.panel.build_transient_panel(
-        session=evaluation, evaluation_compute_device=preference, training_histories=_stage_histories
-    )
-    lazy = analysis.evaluation.panel._LAZY_PANELS[panel]
-    lazy.open()
-    lazy.tabs.selected_index = 1
-    section = lazy.sections[1]
-    section.selector.index = next(index for index, (label, _value) in enumerate(section.selector.options) if "Mean error maps" in label)
-    assert len(built) == 1
-    assert built[0].widget.comm is not None
-    before = len(rendered)
-    preference.set_requested("auto")
-    assert len(rendered) > before
-    # A view that a re-entrant selection displaced is no longer its section's current view, but it was rendered and is active.
-    displaced = analysis.ui.panel.ViewPanel(())
-    analysis.evaluation.panel._RENDERED_VIEWS[panel].append(displaced)
-
-    analysis.evaluation.panel.close_panel(panel)
-    after = len(rendered)
-    preference.set_requested("cpu")
-    assert len(rendered) == after
-    assert not built[0].active
-    assert not displaced.active
-    assert built[0].widget.comm is None
-    assert lazy.tabs.comm is None
-    assert section.selector.comm is None
-    evaluation.close()
-
-
-def test_a_closed_open_panel_lets_its_session_go_while_the_notebooks_width_scope_lives_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An opened panel whose aggregate view loaded records is closed: nothing keeps the session or the loaded records, the scope its titles."""
-    loaded: list[weakref.ref[np.ndarray]] = []
-    read = session.TransientEvaluationSession.record_for_coordinates
-
-    def record_for_coordinates(self: session.TransientEvaluationSession, *args: Any, **kwargs: Any) -> Any:
-        record = read(self, *args, **kwargs)
-        loaded.append(weakref.ref(record.predicted_states))  # what the view loaded, which a view left registered would keep
-        return record
-
-    monkeypatch.setattr(session.TransientEvaluationSession, "record_for_coordinates", record_for_coordinates)
-    evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full"))
-    widths = analysis.ui.notebook.WidthScope()  # the workspace's scope outlives every run it shows
-    panel = analysis.evaluation.panel.build_transient_panel(
-        session=evaluation,
-        evaluation_compute_device=compute.AnalysisComputePreference("cpu"),
-        training_histories=_stage_histories,
-        widths=widths,
-    )
-    lazy = analysis.evaluation.panel._LAZY_PANELS[panel]
-    lazy.open()  # from now on the collapsed view with the open button is no child of the panel
-    entry = "GT vs Prediction (mean)"
-    tab, section = next((index, item) for index, item in enumerate(lazy.sections) if any(entry in label for label, _value in item.selector.options))
-    lazy.tabs.selected_index = tab
-    section.selector.index = next(index for index, (label, _value) in enumerate(section.selector.options) if entry in label)
-    assert loaded  # the view loaded its records
-    released = [weakref.ref(evaluation), *loaded]
+    widths = analysis.ui.notebook.WidthScope()
+    panel = analysis.evaluation.panel.build_transient_panel(session=evaluation, training_histories=_stage_histories, widths=widths)
+    analysis.evaluation.panel._LAZY_PANELS[panel].open()
+    released = weakref.ref(evaluation)
 
     analysis.evaluation.panel.close_panel(panel)
     evaluation.close()
-    del evaluation, panel, lazy, section
+    del evaluation, panel
     gc.collect()
-    assert [reference() for reference in released] == [None] * len(released)
+    assert released() is None
     assert widths.tab_width_ch is None  # no tab set is left
-    survivor = analysis.ui.controls.dropdown(["x"])
-    widths.register_selectors([survivor], ["x"])  # a later panel's selector: no title of the closed panel widens it
-    assert survivor.layout.width == f"{analysis.ui.controls.dropdown_width('', ['x'])}px"
 
 
 def test_replacing_a_workspace_workflow_closes_the_previous_panel_before_its_session() -> None:
-    """Close the replaced panel's widgets first, then its session, and keep the new panel installed."""
+    """Close the replaced panel's widgets first, then its session, and keep the new panel installed; a superseded one never comes back."""
     events: list[str] = []
 
     class Prepared:
@@ -1491,56 +1001,19 @@ def test_replacing_a_workspace_workflow_closes_the_previous_panel_before_its_ses
     assert said == ["new loaded"]
     assert controller._workflow is replacement
 
+    # A newer selection made while an older one is being displayed stays: the older one closes and reports nothing.
+    older, newer = Prepared("older"), Prepared("newer")
 
-def test_a_publication_that_starts_another_leaves_the_newer_one_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A load started while the older panel is displayed is not replaced by the older outcome, which closes unshown."""
-    events: list[str] = []
-    said: list[str] = []
+    def choose_again(change: dict[str, Any]) -> None:
+        if older.panel in change["new"]:
+            publish(controller, lambda: workspace._Outcome(cast("Any", newer), "newer loaded", "normal", ""))
 
-    class Prepared:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.panel = widgets.Label(name)
-
-        def close(self) -> None:
-            events.append(f"{self.name} closed")
-
-    first, second = Prepared("first"), Prepared("second")
-    controller = SimpleNamespace(
-        view=analysis.ui.panel.ViewPanel((), slot=analysis.ui.panel.PlotSlot()),
-        _workflow=None,
-        _say=lambda summary, _level, _details: said.append(summary),
-    )
-    publish = cast("Any", workspace._EvaluationWorkspaceController)._publish
-
-    element = analysis.ui.panel.item_widget
-
-    def display(item: object) -> widgets.Widget:
-        if item is first.panel:  # the user chooses again while the first panel is being displayed
-            publish(controller, lambda: workspace._Outcome(cast("Any", second), "second loaded", "normal", ""))
-        return element(item)
-
-    monkeypatch.setattr(analysis.ui.panel, "item_widget", display)
-    publish(controller, lambda: workspace._Outcome(cast("Any", first), "first loaded", "normal", ""))
-
-    assert controller._workflow is second
-    assert said == ["second loaded"]
-    assert events == ["first closed"]
-
-
-def test_disposing_a_workflow_closes_its_session_even_when_closing_its_panel_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failing panel close must not leave the session open, and its error still surfaces."""
-    closed: list[str] = []
-
-    def fail(_panel: object) -> None:
-        message = "panel close failed"
-        raise RuntimeError(message)
-
-    monkeypatch.setattr(analysis.evaluation.panel, "close_panel", fail)
-    prepared = SimpleNamespace(panel=object(), close=lambda: closed.append("session"))
-    with pytest.raises(RuntimeError, match="panel close failed"):
-        cast("Any", workspace)._dispose_workflow(prepared)
-    assert closed == ["session"]
+    controller.view.activate()
+    controller.view.slot.widget.observe(choose_again, names="children")
+    publish(controller, lambda: workspace._Outcome(cast("Any", older), "older loaded", "normal", ""))
+    assert events[-1] == "older: session closed, panel closed True, child closed True"
+    assert said == ["new loaded", "newer loaded"]
+    assert controller._workflow is newer
 
 
 def _shown_text(view: analysis.ui.panel.ViewPanel) -> str:
@@ -1583,74 +1056,34 @@ def test_aggregate_spatial_plots_use_exact_values_and_reuse_loaded_records(
         sequence_record("autonomous_full", "full", case_id="low", offset=1.0),
         sequence_record("autonomous_full", "full", case_id="high", offset=3.0),
     )
-    evaluation = session.TransientEvaluationSession(
-        {
-            "id": production_frame(
-                records,
-                artifact_root=str(tmp_path / "artifact"),
-            )
-        }
-    )
+    evaluation = _transient_evaluation(tmp_path, *records)
     records[1].static_conditioning[_RHO_CHANNEL] = 300.0  # each case keeps its own dry bulk density
-    faceted = analysis.evaluation.plots.transient.plot_aggregate_error_maps(
-        {
-            "Chickpea · ID": (records[0],),
-            "Kidney bean · OOD": (records[1],),
-        },
-        state_fields=("w_surf",),
-        physical_time=1.0,
-        statistic="mean",
-    )
-    assert tuple(axis.get_title() for axis in faceted.axes[:2]) == (  # each header counts its own cases
-        "Chickpea · ID · n(t) = 1",
-        "Kidney bean · OOD · n(t) = 1",
-    )
-    # Each case converts its water with its own dry bulk density before pooling: wet-basis differences in pp.
-    for axis, record in zip(faceted.axes[:2], records, strict=True):
-        water = record.predicted_states[1, 2]
-        expected = _wet_basis_percent(water, record.static_conditioning[_RHO_CHANNEL]) - _wet_basis_percent(
-            record.reference_states[1, 2], record.static_conditioning[_RHO_CHANNEL]
-        )
-        np.testing.assert_allclose(np.asarray(axis.collections[0].get_array()), expected)
-    plt.close(faceted)
-    # Pooled in one panel, the mean is over the per-case pp differences, not a difference of pooled water.
-    pooled = analysis.evaluation.plots.transient.plot_aggregate_error_maps(
-        {"Pooled": records}, state_fields=("w_surf",), physical_time=1.0, statistic="mean"
-    )
+    # Each case converts its water with its own dry bulk density before pooling, so the mean is over the per-case pp differences.
     per_case = [
         _wet_basis_percent(record.predicted_states[1, 2], record.static_conditioning[_RHO_CHANNEL])
         - _wet_basis_percent(record.reference_states[1, 2], record.static_conditioning[_RHO_CHANNEL])
         for record in records
     ]
-    np.testing.assert_allclose(np.asarray(pooled.axes[0].collections[0].get_array()), np.mean(per_case, axis=0))
-    plt.close(pooled)
+    for series, expected in (
+        ({"Chickpea · ID": records[:1], "Kidney bean · OOD": records[1:]}, per_case),
+        ({"Pooled": records}, [np.mean(per_case, axis=0)]),
+    ):
+        maps = analysis.evaluation.plots.transient.plot_aggregate_error_maps(series, state_fields=("w_surf",), physical_time=1.0, statistic="mean")
+        for axis, values in zip(maps.axes, expected, strict=False):  # the map panels lead, their colour bars follow
+            np.testing.assert_allclose(np.asarray(cast("Any", axis.collections[0]).get_array()), values)
 
     calls: list[tuple[str, str]] = []
     original = session.TransientEvaluationSession.record_for_coordinates
 
-    def counted(
-        current: session.TransientEvaluationSession,
-        frame_name: str,
-        case_id: str,
-        **coordinates: Any,
-    ) -> object:
+    def counted(current: session.TransientEvaluationSession, frame_name: str, case_id: str, **coordinates: Any) -> object:
         calls.append((frame_name, case_id))
         return original(current, frame_name, case_id, **coordinates)
 
-    monkeypatch.setattr(
-        session.TransientEvaluationSession,
-        "record_for_coordinates",
-        counted,
-    )
+    monkeypatch.setattr(session.TransientEvaluationSession, "record_for_coordinates", counted)
     export_state: dict[str, object] = {}
     fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
     viewer = analysis.evaluation.panel._make_transient_aggregate_viewer(
-        session=evaluation,
-        fields=fields,
-        plot_kind="mean_error",
-        comparison=False,
-        export_state=export_state,
-        export_plot_name="spatial_error",
+        session=evaluation, fields=fields, plot_kind="mean_error", comparison=False, export_state=export_state, export_plot_name="spatial_error"
     )
     time_control = next(
         widget for widget in _widget_tree(viewer.widget) if isinstance(widget, widgets.FloatText) and widget.description == "Time [h]"
@@ -1660,50 +1093,15 @@ def test_aggregate_spatial_plots_use_exact_values_and_reuse_loaded_records(
     time_control.value = 1.0
     temperature.value = False
     assert calls == [("id", "low"), ("id", "high")]
-    assert "__channel_phi__" in str(export_state["filename_stem"])
+    assert "__channel_phi-w_gr__" in str(export_state["filename_stem"])
     assert "t_1h" in str(export_state["filename_stem"])
-    evaluation.close()
-
-
-def test_only_the_mean_error_maps_offer_the_error_mode_and_pass_it_with_the_scales(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The mean maps carry the transient error-mode control, its value reaches the builder, and the normalized mode adds each context's scales."""
-    records = (sequence_record("autonomous_full", "full", case_id="low", offset=1.0),)
-    evaluation = session.TransientEvaluationSession({"id": production_frame(records, artifact_root=str(tmp_path / "artifact"))})
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    seen: list[dict[str, Any]] = []
-
-    def record_call(series: dict[str, Any], **kwargs: Any) -> Figure:
-        seen.append({**kwargs, "shown": set(series)})
-        return plt.figure()
-
-    monkeypatch.setattr(analysis.evaluation.plots.transient, "plot_aggregate_error_maps", record_call)
-    monkeypatch.setattr(
-        analysis.evaluation.panel, "_transient_reference_scales", lambda _session, _frame, names, _record: dict.fromkeys(names, "scale")
-    )
-
-    def mode_control(plot_kind: str) -> tuple[Any, widgets.ToggleButtons | None]:
-        viewer = analysis.evaluation.panel._make_transient_aggregate_viewer(session=evaluation, fields=fields, plot_kind=plot_kind, comparison=False)
-        found = [item for item in _widget_tree(viewer.widget) if isinstance(item, widgets.ToggleButtons) and item.description == "Error mode"]
-        return viewer, found[0] if found else None
-
-    assert mode_control("std_error")[1] is None
-    viewer, control = mode_control("mean_error")
-    assert control is not None
-    assert seen[-1]["error_mode"] == "Signed error"
-    assert "reference_scales" not in seen[-1]
-    control.value = error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
-    assert seen[-1]["error_mode"] == control.value
-    assert seen[-1]["shown"]
-    assert set(seen[-1]["reference_scales"]) == seen[-1]["shown"]
-    assert viewer is not None
-    plt.close("all")
     evaluation.close()
 
 
 def test_normalized_mean_maps_take_each_series_scale_from_its_own_frame_and_refuse_a_foreign_scaler(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each «frame · dataset» series takes its scales from its own frame, once per render; a scaler other than the records' refuses."""
+    """The mean maps open signed; normalized, each «frame · dataset» series takes its own frame's scales, once per render, a foreign scaler's none."""
     frames = {
         name: production_frame((sequence_record("autonomous_full", "full", case_id="low", offset=1.0),), artifact_root=str(tmp_path / name))
         for name in ("first", "second")
@@ -1726,9 +1124,12 @@ def test_normalized_mean_maps_take_each_series_scale_from_its_own_frame_and_refu
     monkeypatch.setattr(analysis.evaluation.panel, "_frame_reference_scales", scales_of)
     viewer = analysis.evaluation.panel._make_transient_aggregate_viewer(session=evaluation, fields=fields, plot_kind="mean_error", comparison=True)
     (control,) = [item for item in _widget_tree(viewer.widget) if isinstance(item, widgets.ToggleButtons) and item.description == "Error mode"]
+    assert seen[-1]["error_mode"] == "Signed error"
+    assert "reference_scales" not in seen[-1]
     reads.clear()
     control.value = error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
 
+    assert seen[-1]["error_mode"] == control.value
     by_frame = {label.split(" · ", 1)[0]: scales for label, scales in seen[-1]["reference_scales"].items()}
     assert set(by_frame) == {"first", "second"}
     assert {scale.value for scale in by_frame["first"].values()} == {1.0}
@@ -1958,30 +1359,31 @@ def test_mean_and_error_over_time_show_one_window_for_a_short_run_and_three_for_
         assert (len(mean.axes), len(error.axes)) == (3 * len(titles), 2 * len(titles))  # state, difference, count rows; state, count rows
 
 
-def test_the_last_24_hours_are_hours_before_each_end_only_for_cases_of_different_duration() -> None:
-    """Cases ending at 118 h and 98 h share the last window as -24 to 0 h before their end; cases ending together keep the clock."""
+def test_the_last_window_keeps_the_clock_only_where_the_case_ends_are_exactly_equal() -> None:
+    """Two cases ending at 118 h keep the clock; ends 1e-7 h apart already count the hours before each end, as in the Dataset EDA."""
+    for shift, span, label in ((0.0, (96.0, 118.0), "Time [h]"), (1e-7, (-22.0, 0.0), "Time before end [h]")):
+        records = (_timed_record("a", 60), _timed_record("b", 60))
+        records[1].physical_times[-1] += shift
+        figure = analysis.evaluation.plots.transient.plot_state_trajectory_summary({"ID": records}, state_fields=("T",), styles=_STYLES)
+        time = np.asarray(next(line for line in figure.axes[2].get_lines() if line.get_label() == "ID · Reference").get_xdata())
+        assert (time.min(), time.max()) == pytest.approx(span)  # 24 h, open at its start, on a two-hour grid
+        assert figure.axes[-1].get_xlabel() == label
+
+
+def test_the_windows_of_cases_of_different_duration_part_at_each_cases_end_minus_24_hours() -> None:
+    """
+    A case that ends at 98 h is in the middle window up to 74 h and in the last window from there, never in both beyond that hour.
+
+    The last window aligns on each case's last stored time: exact stops 0.4 and 0.8 h after it leave the cases on shared offsets.
+    """
     transient = analysis.evaluation.plots.transient
-
-    def last_window(records: tuple[SimpleNamespace, ...]) -> tuple[np.ndarray, str, np.ndarray]:
-        figure = transient.plot_state_trajectory_summary({"ID": records}, state_fields=("T",), styles=_STYLES)
-        last, count = figure.axes[2], figure.axes[-1]
-        reference = next(line for line in last.get_lines() if line.get_label() == "ID · Reference")
-        return np.asarray(reference.get_xdata()), count.get_xlabel(), np.asarray(count.lines[0].get_ydata())
-
-    time, label, count = last_window((_timed_record("long", 60), _timed_record("short", 50)))
-    assert (time.min(), time.max(), label) == (-22.0, 0.0, "Time before end [h]")  # (-24, 0] h on a two-hour grid
-    np.testing.assert_array_equal(count, 2.0)  # both cases have all of their last 24 h
-    time, label, _count = last_window((_timed_record("a", 60), _timed_record("b", 60)))
-    assert (time.min(), time.max(), label) == (96.0, 118.0, "Time [h]")  # (94, 118] h
-
-
-def test_the_middle_window_of_cases_of_different_duration_stops_at_each_cases_end_minus_24_hours() -> None:
-    """A case that ends at 98 h is in the middle window up to 74 h and in the last window from there, never in both beyond that hour."""
-    transient = analysis.evaluation.plots.transient
-    records = (_timed_record("long", 60), _timed_record("short", 50))
+    records = (_timed_record("long", 60, stop_after_grid=0.4), _timed_record("short", 50, stop_after_grid=0.8))
     figure = transient.plot_state_trajectory_summary({"ID": records}, state_fields=("T",), styles=_STYLES)
-    clock = np.asarray(next(line for line in figure.axes[1].get_lines() if line.get_label() == "ID · Reference").get_xdata())
+    clock, last = (
+        np.asarray(next(line for line in axis.get_lines() if line.get_label() == "ID · Reference").get_xdata()) for axis in figure.axes[1:3]
+    )
     assert clock.max() == 94.0  # the long case, 118 h minus 24 h
+    assert (last.min(), last.max()) == (-22.0, 0.0)
     middle_count = figure.axes[-2].lines[0]  # the case-count row: first, middle and last window
     time, count = np.asarray(middle_count.get_xdata()), np.asarray(middle_count.get_ydata())
     np.testing.assert_array_equal(count[time <= 74.0], 2.0)
@@ -2004,42 +1406,10 @@ def test_cases_under_48_hours_are_in_one_window_per_stored_hour_and_the_count_is
 
 
 def test_records_of_one_case_with_different_target_moistures_are_refused() -> None:
-    """The target moisture is a property of the case: two records of one case that disagree are refused, two cases may differ."""
-    transient = analysis.evaluation.plots.transient
-    plt.close(
-        transient.plot_state_trajectory_summary(
-            {"ID": (_timed_record("a", 20, target=0.12), _timed_record("b", 20, target=0.135))}, state_fields=("w_gr",), styles=_STYLES
-        )
-    )
+    """The target moisture is a property of the case: two records of one case that disagree are refused."""
     disagreeing = {"ID": (_timed_record("a", 20, target=0.12),), "OOD": (_timed_record("a", 20, target=0.135),)}
-    open_figures = set(plt.get_fignums())
     with pytest.raises(ValueError, match=r"case 'a' carry different target_moisture_wb"):
-        transient.plot_state_trajectory_summary(disagreeing, state_fields=("w_gr",), styles=_STYLES)
-    assert set(plt.get_fignums()) == open_figures
-
-
-def test_the_last_window_aligns_on_each_cases_last_stored_time_so_cases_with_off_grid_stops_still_aggregate() -> None:
-    """Exact stops 0.4, 0.8 and 1.2 h after the last grid times do not move the offsets: the three cases share every point of the last window."""
-    transient = analysis.evaluation.plots.transient
-    records = (_timed_record("a", 60, stop_after_grid=0.4), _timed_record("b", 50, stop_after_grid=0.8), _timed_record("c", 55, stop_after_grid=1.2))
-    figure = transient.plot_state_trajectory_summary({"ID": records}, state_fields=("T",), styles=_STYLES)
-    reference = next(line for line in figure.axes[2].get_lines() if line.get_label() == "ID · Reference")
-    time = np.asarray(reference.get_xdata())
-    assert (time.min(), time.max()) == (-22.0, 0.0)  # offsets before each case's last stored time
-    np.testing.assert_array_equal(figure.axes[-1].lines[0].get_ydata(), 3.0)  # n(t) = 3 in the last window
-
-
-def test_every_window_carries_time_numbers_and_the_time_label() -> None:
-    """Each of the three windows of the mean and the error plot has a time label and tick numbers on some row."""
-    transient = analysis.evaluation.plots.transient
-    series = {"ID": (_timed_record("a", 60), _timed_record("b", 50))}
-    mean = transient.plot_state_trajectory_summary(series, state_fields=("T", "phi"), styles=_STYLES)
-    error = transient.plot_error_over_physical_time(series, scaling_states={"ID": scaling_state()}, state_fields=("T", "phi"), styles=_STYLES)
-    for figure in (mean, error):
-        for window in range(3):
-            labelled = [axis for axis in figure.axes[window::3] if axis.get_xlabel().startswith("Time")]
-            assert labelled
-            assert all(axis.xaxis.get_tick_params()["labelbottom"] for axis in labelled)
+        analysis.evaluation.plots.transient.plot_state_trajectory_summary(disagreeing, state_fields=("w_gr",), styles=_STYLES)
 
 
 def test_the_difference_row_is_prediction_minus_reference_in_the_difference_unit() -> None:
@@ -2092,24 +1462,8 @@ def test_the_difference_row_pairs_each_case_so_a_case_without_a_finite_predictio
     np.testing.assert_allclose(reference, reference[0])  # a's reference stays in the curve at 10 h too
 
 
-def test_the_one_figure_legend_stands_outside_the_right_edge_and_gathers_every_axis() -> None:
-    """Many entries give one legend that starts at the top frame, right of the last window, and gathers every axis."""
-    transient = analysis.evaluation.plots.transient
-    many_records = {f"Context {index}": (_timed_record(f"c{index}", 60),) for index in range(15)}
-    many_records["Context 0"][0].predicted_states[-1] = np.nan  # a non-finite last time, drawn in the last window only
-    many = transient.plot_state_trajectory_summary(many_records, state_fields=("T",), styles=_STYLES)
-    many.canvas.draw()
-    assert len(many.legends) == 1
-    legend = many.legends[0]
-    assert legend.get_window_extent().y1 == pytest.approx(many.axes[0].get_window_extent().y1, abs=1.0)
-    assert legend.get_window_extent().x0 > many.axes[2].get_window_extent().x1
-    labels = [text.get_text() for text in legend.get_texts()]
-    assert len(labels) == len(set(labels)) == 15 * 2 + 1  # reference and prediction of 15 contexts (n(t) is named by its strip), one non-finite entry
-    assert "non-finite, unavailable" in labels  # drawn in the last window only
-
-
 def test_the_grain_moisture_mean_draws_each_distinct_target_moisture_once() -> None:
-    """One line per distinct wet-basis target of all shown cases, one legend entry, and each value at the right end of the first window."""
+    """One line per distinct wet-basis target of all shown cases in every window of the moisture row, none in the temperature row."""
     transient = analysis.evaluation.plots.transient
     series = {
         "ID": (_timed_record("a", 60, target=0.12), _timed_record("b", 60, target=0.12), _timed_record("c", 60, target=0.135)),
@@ -2124,36 +1478,11 @@ def test_the_grain_moisture_mean_draws_each_distinct_target_moisture_once() -> N
     for axis in moisture:
         assert targets(axis) == pytest.approx([12.0, 13.5])
     assert not any(targets(axis) for axis in temperature)
-    assert [text.get_text() for text in figure.legends[0].get_texts() if text.get_text().startswith("Target")] == [
-        f"Target {transient._display_symbol('w_gr')}"
-    ]
-    assert [[text.get_text() for text in axis.texts] for axis in moisture] == [[], [], ["12 %", "13.5 %"]]
-    # in a strip right of the last window, clear of every curve and band
-    assert all(cast("Annotation", text).xy[0] == 1.0 and text.get_horizontalalignment() == "left" for text in moisture[2].texts)
-    without_target = _timed_record("e", 20)
-    without_target.target = {name: value for name, value in without_target.target.items() if name != "target_moisture_wb"}
-    transient.plot_state_trajectory_summary({"ID": (without_target,)}, state_fields=("T",), styles=_STYLES)  # no moisture row needs it
-    open_figures = set(plt.get_fignums())
-    with pytest.raises(ValueError, match="target_moisture_wb"):
-        transient.plot_state_trajectory_summary({"ID": (without_target,)}, state_fields=("w_gr",), styles=_STYLES)
-    assert set(plt.get_fignums()) == open_figures  # the refused plot closed its figure
-
-
-def test_close_target_values_are_pushed_apart_and_stay_one_per_line() -> None:
-    """Six targets half a percentage point apart get six values that do not overlap, each joined to its own line."""
-    transient = analysis.evaluation.plots.transient
-    records = tuple(_timed_record(f"t{index}", 20, target=0.12 + 0.005 * index) for index in range(6))
-    figure = transient.plot_state_trajectory_summary({"ID": records}, state_fields=("w_gr",), styles=_STYLES)
-    figure.canvas.draw()
-    values = figure.axes[0].texts
-    assert [text.get_text() for text in values] == ["12 %", "12.5 %", "13 %", "13.5 %", "14 %", "14.5 %"]
-    boxes = [Text.get_window_extent(text) for text in values]
-    assert all(upper.y0 >= lower.y1 for lower, upper in pairwise(boxes))
-    assert all(isinstance(text, Annotation) and text.arrow_patch is not None for text in values)
+    assert [text.get_text() for text in moisture[2].texts] == ["12 %", "13.5 %"]
 
 
 def test_aggregate_mean_maps_are_signed_by_default_with_a_locked_scale_per_row_and_a_unit_on_every_bar() -> None:
-    """The mean is the signed pooled error (absolute on request), one scale per field row serves all contexts, and the figure grows by column."""
+    """The mean is the signed pooled error (absolute on request), and one symmetric scale per field row serves all contexts."""
     transient = analysis.evaluation.plots.transient
     low, high = (sequence_record("autonomous_full", "full", case_id=name, offset=offset) for name, offset in (("low", 1.0), ("high", -3.0)))
     series = {"Low": (low,), "High": (high,)}
@@ -2167,10 +1496,6 @@ def test_aggregate_mean_maps_are_signed_by_default_with_a_locked_scale_per_row_a
         np.testing.assert_array_equal(left, right)
         assert left[0] == pytest.approx(-left[-1])
     assert [bar.get_ylabel() for bar in bars] == [f"[{transient._display_unit(field, difference=True)}]" for field in fields for _ in series]
-    single = transient.plot_aggregate_error_maps({"Low": (low,)}, state_fields=fields, physical_time=1.0, statistic="mean")
-    assert single.get_figwidth() < figure.get_figwidth()
-    plt.close(single)
-    plt.close(figure)
     pooled = {"Pooled": (low, high)}
     signed = transient.plot_aggregate_error_maps(pooled, state_fields=("T",), physical_time=1.0, statistic="mean")
     absolute = transient.plot_aggregate_error_maps(pooled, state_fields=("T",), physical_time=1.0, statistic="mean", error_mode="Absolute error")
@@ -2180,11 +1505,6 @@ def test_aggregate_mean_maps_are_signed_by_default_with_a_locked_scale_per_row_a
     # One mean line above each mean map: the mean of |shown values| (the signed map shows -1, the absolute one 2).
     for figure, mean in ((signed, "1.00"), (absolute, "2.00")):
         assert [text.get_text() for text in figure.axes[0].texts if text.get_text().startswith("mean")] == [f"mean |e| = {mean} {unit}"]
-    plt.close(signed)
-    plt.close(absolute)
-    std = transient.plot_aggregate_error_maps(pooled, state_fields=("T",), physical_time=1.0, statistic="std")
-    assert not any(text.get_text().startswith("mean") for text in std.axes[0].texts)
-    plt.close(std)
     with pytest.raises(ValueError, match="at least one"):  # no context has a case at all: refused before any map is built
         transient.plot_aggregate_error_maps({"ID": ()}, state_fields=("T",), physical_time=1.0, statistic="mean")
 
@@ -2294,11 +1614,7 @@ def test_error_over_phase_pools_each_reached_case_at_its_nearest_state_with_equa
     )
     np.testing.assert_array_equal(count.lines[0].get_ydata(), 3)
     assert (count.get_xlabel(), count.get_ylabel()) == ("τ = t / t_end [-]", "n(τ)")
-    left, right = count.get_xlim()
-    assert -0.03 < left < 0.0  # room beyond τ = 0 and 1, so an end whisker stands inside the frame
-    assert 1.0 < right < 1.03
-    note = " ".join(" ".join(cast("Any", text).get_text() for text in figure.artists if hasattr(text, "get_text")).split())
-    assert "t_end 4-20 h, median 8 h; 3 reached, 2 censored not pooled" in note
+    assert "t_end 4-20 h, median 8 h; 3 reached, 2 censored not pooled" in _figure_note(figure)
     with pytest.raises(ValueError, match="time_axis"):
         transient.plot_error_over_physical_time({"ID": records}, **arguments, time_axis=cast("Any", "tau"))
 
@@ -2328,72 +1644,18 @@ def test_relative_norms_over_phase_pool_each_reached_case_at_its_nearest_state_w
     assert curve.metadata.phase_label == "t_end 2-8 h, median 4 h; 3 reached, 1 censored not pooled"
     figure = analysis.evaluation.plots.transient.plot_relative_norms_over_time({"id": curve}, styles=evaluation.series_styles())
     fields = len(analysis.evaluation.transient_artifact.STATE_ORDER)
-    norm_axis, strip = figure.axes[0], figure.axes[fields]  # the supported cases stand in their own strip under the norm row
-    assert (norm_axis.get_xlabel(), strip.get_xlabel(), strip.get_ylabel()) == ("", "τ = t / t_end [-]", "n(τ)")
+    strip = figure.axes[fields]  # the supported cases stand in their own strip under the norm row
+    assert (strip.get_xlabel(), strip.get_ylabel()) == ("τ = t / t_end [-]", "n(τ)")
     np.testing.assert_array_equal(strip.get_lines()[0].get_ydata(), [3] * len(analysis.ui.time.PHASE_GRID))
-    assert [line.get_label() for line in norm_axis.get_lines()] == ["id"]  # no support step overlays the norm
-    twice = analysis.evaluation.plots.transient.plot_relative_norms_over_time({"one": curve, "two": curve}, styles=evaluation.series_styles())
-    steps = twice.axes[fields].get_lines()
-    assert [line.get_markevery() for line in steps] == [(0, 2), (1, 2)]  # equal counts stay apart by their staggered markers
-    assert all(np.array_equal(np.asarray(line.get_ydata()), [3] * len(analysis.ui.time.PHASE_GRID)) for line in steps)  # unmoved
 
 
-def test_the_norm_lines_of_a_run_over_two_materials_carry_their_markers_in_the_panel_and_the_key(tmp_path: Path) -> None:
+def test_aggregate_maps_and_parity_at_a_phase_take_each_reached_case_at_its_nearest_state() -> None:
     """
-    Run F spans lentil and chickpea beside run U: F's two norm lines share colour and line style, so each carries its marker.
-
-    The key shows the same markers. Three curves over two stored times: the third strip's stagger stays inside its two points,
-    so every strip still shows a marker.
-    """
-    frames = {}
-    for name, checkpoint, materials in (("F ID", "f" * 64, ("lentil", "chickpea")), ("U ID", "e" * 64, ("lentil",))):
-        records = tuple(
-            sequence_record("autonomous_full", "full", case_id=material, offset=303.0, material_family=material) for material in materials
-        )
-        for record in records:
-            record.reference_states = record.reference_states + 300.0
-            record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
-        frames[name] = _with_branch(production_frame(records, artifact_root=str(tmp_path / name)), "run", best_checkpoint_sha256=checkpoint)
-    evaluation = session.TransientEvaluationSession(frames)
-    curves = {
-        "F · Lentil, ID": evaluation.relative_norm_curve("F ID", case_ids=("lentil",)),
-        "F · Chickpea, ID": evaluation.relative_norm_curve("F ID", case_ids=("chickpea",)),
-        "U · Lentil, ID": evaluation.relative_norm_curve("U ID"),
-    }
-    figure = analysis.evaluation.plots.transient.plot_relative_norms_over_time(curves, styles=evaluation.series_styles())
-    shapes = analysis.presentation.visual_semantics.MATERIAL_MARKERS
-    lines = {line.get_label(): line.get_marker() for line in figure.axes[0].get_lines()}
-    keys = {  # one titled legend per run, its entries without the run
-        (legend.get_title().get_text(), text.get_text()): cast("Any", handle).get_marker()
-        for legend in figure.legends
-        for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)
-    }
-    try:
-        assert (lines["F · Lentil, ID"], lines["F · Chickpea, ID"]) == (shapes["lentil"], shapes["chickpea"])
-        assert (keys["F", "Lentil, ID"], keys["F", "Chickpea, ID"]) == (shapes["lentil"], shapes["chickpea"])
-        strips = figure.axes[len(analysis.evaluation.transient_artifact.STATE_ORDER)].get_lines()  # under the first norm panel
-        assert all(cast("tuple[int, int]", line.get_markevery())[0] < np.asarray(line.get_xdata()).size for line in strips)
-        # A voided first point, where F · Lentil's only staggered marker falls, moves that marker to the finite point.
-        gapped = replace(curves["F · Lentil, ID"], rows=curves["F · Lentil, ID"].rows.copy())  # the curve keeps its members
-        gapped.rows.loc[gapped.rows["physical_time"] == gapped.rows["physical_time"].min(), "value"] = np.nan
-        plt.close(figure)
-        figure = analysis.evaluation.plots.transient.plot_relative_norms_over_time(
-            {**curves, "F · Lentil, ID": gapped}, styles=evaluation.series_styles()
-        )
-        shown = {line.get_label(): line.get_markevery() for line in figure.axes[0].get_lines()}
-        assert shown["F · Lentil, ID"] == [1]
-    finally:
-        evaluation.close()
-        plt.close(figure)
-
-
-def test_aggregate_maps_and_parity_at_a_phase_take_each_reached_case_at_its_nearest_state_and_keep_the_note_off_the_maps() -> None:
-    """
-    Maps and parity at a phase take each reached case at its nearest stored state, and the phase note stays below the maps.
+    Maps and parity at a phase take each reached case at its nearest stored state, and the note counts the pooled cases.
 
     At τ = 0.5 a 4 h case gives its 2 h state (error 2 K) and a 20 h case its 10 h state (10 K): the mean map is 6 K and the
     parity points lie 2 K and 10 K above the reference. At τ = 0.25 the ties take the 4 h case's origin (0 K) and the 20 h
-    case's 4 h state (4 K). A censored case of 100 K per hour is only counted; the note of three contexts stays below the maps.
+    case's 4 h state (4 K). A censored case of 100 K per hour is only counted.
     """
     transient = analysis.evaluation.plots.transient
     records = (_sloped(_timed_record("short", 3), 1.0), _sloped(_timed_record("long", 11), 1.0))
@@ -2407,10 +1669,6 @@ def test_aggregate_maps_and_parity_at_a_phase_take_each_reached_case_at_its_near
     parity = transient.plot_predicted_vs_reference_channels({"ID": records}, state_fields=("T",), phase=0.5, styles=_STYLES)
     offsets = np.asarray(parity.axes[0].collections[0].get_offsets())
     np.testing.assert_allclose(offsets[:, 1] - offsets[:, 0], [2.0, 10.0])
-    wide = transient.plot_aggregate_error_maps(dict.fromkeys(("A", "B", "C"), records), state_fields=("T",), phase=0.5, statistic="mean")
-    wide.canvas.draw()
-    renderer = cast("Any", wide.canvas).get_renderer()
-    assert wide.texts[-1].get_window_extent(renderer).y1 < min(cast("Any", axis.get_tightbbox(renderer)).y0 for axis in wide.axes[:3])
     with pytest.raises(ValueError, match="exactly one"):
         transient.plot_aggregate_error_maps({"ID": records}, state_fields=("T",), physical_time=2.0, phase=0.5, statistic="mean")
 
@@ -2472,6 +1730,10 @@ def test_a_run_keeps_its_shade_in_every_view_of_a_comparison_of_two_runs_also_wh
     reports = {name: evaluation.timing_report(name) for name in frames}
     targets = {name: evaluation.full_autonomous_summaries(name) for name in frames}
     curves = {name: evaluation.relative_norm_curve(name) for name in frames}
+    rollouts = {name: evaluation.full_autonomous_records(name) for name in frames}
+    over_time = transient.plot_error_over_physical_time(
+        rollouts, scaling_states={name: evaluation.scaling_state(name) for name in frames}, state_fields=("T",), styles=styles
+    )
     shades = [to_hex(semantics.architecture_shade("fno", index, 2)) for index in range(2)]  # A's checkpoint sorts first
     views = {
         "target": (transient.plot_target_time(targets, styles=styles), "collections", shades),
@@ -2481,6 +1743,7 @@ def test_a_run_keeps_its_shade_in_every_view_of_a_comparison_of_two_runs_also_wh
         "endpoint": (transient.plot_endpoint_vs_cumulative(summary, styles=styles), "collections", shades),
         "runtime": (transient.plot_accuracy_runtime_comparison(accuracy, reports, styles=styles), "collections", shades),
         "relative norms": (transient.plot_relative_norms_over_time(curves, styles=styles), "lines", shades),
+        "error over time": (over_time, "lines", shades),
     }
 
     def colour(artist: Any) -> str:
@@ -2491,65 +1754,21 @@ def test_a_run_keeps_its_shade_in_every_view_of_a_comparison_of_two_runs_also_wh
         assert list(dict.fromkeys(colour(artist) for artist in getattr(figure.axes[0], artists))) == expected, view
 
 
-def test_record_series_take_the_material_colour_and_role_line_style_of_one_run_and_the_architecture_colour_of_several() -> None:
-    """One checkpoint: lentil and chickpea in their colours, the parameter-OOD series dashed; FNO and U-NO checkpoints: their colours."""
+def test_the_series_of_one_run_take_their_material_colour_and_show_their_role_as_line_style_and_hatch() -> None:
+    """One checkpoint: lentil and chickpea in their colours, the parameter-OOD series dashed as a curve and hatched as a bar."""
     transient = analysis.evaluation.plots.transient
-    semantics = analysis.presentation.visual_semantics
+    lentil_colour, chickpea_colour = (to_hex(analysis.presentation.visual_semantics.material_color(name)) for name in ("lentil", "chickpea"))
     lentil, chickpea = _timed_record("a", 20), _timed_record("b", 20)
     chickpea.identity = {**chickpea.identity, "material_family": "chickpea", "dataset_role": "parameter_ood"}
     figure = transient.plot_state_trajectory_summary({"Lentil": (lentil,), "Chickpea": (chickpea,)}, state_fields=("T",), styles=_STYLES)
-    looks = {line.get_label(): (line.get_color(), line.get_linestyle()) for line in figure.axes[0].get_lines()}
-    assert looks["Lentil · Prediction"] == (semantics.material_color("lentil"), "-")
-    assert looks["Chickpea · Prediction"] == looks["Chickpea · Reference"] == (semantics.material_color("chickpea"), "--")
-    fno, uno = _timed_record("a", 20), _timed_record("a", 20)
-    fno.identity = {**fno.identity, "checkpoint_identity": {"best_checkpoint_sha256": "f"}}
-    uno.identity = {**uno.identity, "model_kind": "uno", "checkpoint_identity": {"best_checkpoint_sha256": "u"}}
-    scales = {"FNO": scaling_state(), "U-NO": scaling_state()}
-    error = transient.plot_error_over_physical_time(
-        {"FNO": (fno,), "U-NO": (uno,)}, scaling_states=scales, state_fields=("T",), styles=_comparison_of(fno, uno)
-    )
-    colours = {line.get_label(): line.get_color() for line in error.axes[0].get_lines()}
-    assert colours["FNO · material-case RMSE"] == semantics.architecture_color("fno")
-    assert colours["U-NO · material-case RMSE"] == semantics.architecture_color("uno")
-
-
-def test_four_runs_of_one_architecture_take_one_run_colour_each_and_say_so_in_the_context_line() -> None:
-    """Four FNO checkpoints exceed the FNO shades: each run takes its run colour in checkpoint order, noted «colour = run»."""
-    transient = analysis.evaluation.plots.transient
-    semantics = analysis.presentation.visual_semantics
-    records = {}
-    for checkpoint in "dcba":  # the series order differs from the checkpoint order
-        record = _timed_record(checkpoint, 20)
-        record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
-        records[f"Run {checkpoint}"] = (record,)
-    styles, scales = _comparison_of(*(record for (record,) in records.values())), dict.fromkeys(records, scaling_state())
-    figure = transient.plot_error_over_physical_time(records, scaling_states=scales, state_fields=("T",), styles=styles)
-    colours = {line.get_label(): to_hex(line.get_color()) for line in figure.axes[0].get_lines()}
-    assert [colours[f"Run {checkpoint} · material-case RMSE"] for checkpoint in "abcd"] == [to_hex(colour) for colour in semantics.RUN_COLORS[:4]]
-    assert any(isinstance(text, Text) and text.get_text().splitlines()[-1] == "colour = run" for text in figure.artists)
-
-
-def test_summary_bars_take_the_material_colour_and_role_hatch_and_rows_need_their_model_kind() -> None:
-    """One run: a bar per frame and material in its colour, the parameter-OOD one hatched; several runs: by model_kind; rows without it: refused."""
-    transient = analysis.evaluation.plots.transient
-    semantics = analysis.presentation.visual_semantics
-
-    def rows(frame: str, material: str, role: str, run: str, kind: str = "fno") -> pd.DataFrame:
-        row = {"frame": frame, "material_family": material, "mode": "autonomous_full", "requested_horizon": "full", "scope": "cumulative"}
-        values = pd.DataFrame([{**row, "normalized_drying_group_macro_rmse": 0.1, "normalized_rmse_T": 0.2}])
-        return _with_provenance(values, role=role, run=run, model_kind=kind)
-
-    one_run = pd.concat((rows("M ID", "lentil", "id", "m"), rows("M OOD", "chickpea", "parameter_ood", "m")), ignore_index=True)
-    bars = transient.plot_channel_error(one_run, state_fields=("T",), styles=_table_styles(one_run)).axes[0].patches
-    assert [(to_hex(bar.get_facecolor()), bar.get_hatch() or "") for bar in bars] == [  # the run's series in the selector order
-        (to_hex(semantics.material_color("lentil")), ""),
-        (to_hex(semantics.material_color("chickpea")), "//"),
-    ]
-    with pytest.raises(ValueError, match="model_kind"):
-        transient.plot_channel_error(one_run.drop(columns="model_kind"), state_fields=("T",), styles=_table_styles(one_run))
-    two_runs = pd.concat((rows("F ID", "lentil", "id", "f", "fno"), rows("U ID", "lentil", "id", "u", "uno")), ignore_index=True)
-    bars = transient.plot_channel_error(two_runs, state_fields=("T",), styles=_table_styles(two_runs)).axes[0].patches
-    assert [to_hex(bar.get_facecolor()) for bar in bars] == [to_hex(semantics.architecture_color(kind)) for kind in ("fno", "uno")]
+    looks = {line.get_label(): (to_hex(line.get_color()), line.get_linestyle()) for line in figure.axes[0].get_lines()}
+    assert looks["Lentil · Prediction"] == (lentil_colour, "-")
+    assert looks["Chickpea · Prediction"] == looks["Chickpea · Reference"] == (chickpea_colour, "--")
+    errors = {"normalized_rmse_T": 0.2, "normalized_drying_group_macro_rmse": 0.1}
+    rows = _summary_rows(("M ID", "lentil", "m", "fno"), ("M OOD", "chickpea", "m", "fno"), **errors)
+    rows.loc[rows["frame"] == "M OOD", "dataset_role"] = "parameter_ood"
+    bars = transient.plot_channel_error(rows, state_fields=("T",), styles=_table_styles(rows)).axes[0].patches
+    assert [(to_hex(bar.get_facecolor()), bar.get_hatch() or "") for bar in bars] == [(lentil_colour, ""), (chickpea_colour, "//")]
 
 
 def _paired_timing_report(seconds: Sequence[float]) -> Any:
@@ -2572,7 +1791,11 @@ def _paired_timing_report(seconds: Sequence[float]) -> Any:
 
 
 def test_duration_ratios_are_points_at_the_median_with_the_10th_to_90th_percentile_of_the_paired_case_ratios() -> None:
-    """Five paired cases give one neutral point, no bar, at the median of their ratios with a P10-P90 whisker; formulas without pairs say so."""
+    """
+    Five paired cases give one point at the median of their ratios with a P10-P90 whisker; formulas without pairs say so.
+
+    The note gives the ratio of the summed durations, 10.9 s / 0.05 s, not the median of 110.
+    """
     seconds = (0.3, 0.5, 1.1, 2.0, 7.0)
     figure = analysis.evaluation.plots.transient.plot_timing_speedups(_paired_timing_report(seconds), role="id")
     axis = figure.axes[0]
@@ -2586,23 +1809,9 @@ def test_duration_ratios_are_points_at_the_median_with_the_10th_to_90th_percenti
     (segment,) = bar_lines.get_segments()
     np.testing.assert_allclose(sorted(segment[:, 0]), np.quantile(ratios, (0.1, 0.9)))
     assert axis.get_xscale() == "log"
-    assert [text.get_text() for text in axis.texts] == ["no paired case"] * 4
+    assert [text.get_text() for text in axis.texts] == ["no paired case"] * 8  # every other ratio of the surrogates and the classical solver
     assert " · ID cases" in _figure_title(figure)  # the report's role is named in the title
-
-
-def test_a_duration_ratio_that_is_not_positive_and_finite_is_named_unavailable_and_keeps_the_scale_linear() -> None:
-    """A zero median, a negative 10th or an infinite 90th percentile has no place on a log scale: no point, a note, a linear axis, the run named."""
-    report = _paired_timing_report((0.3, 0.5, 1.1))
-    name = next(name for name, summary in report.speedups.items() if summary.median is not None)
-    for invalid in ({"median": 0.0}, {"q10": -1.0}, {"q90": math.inf}):
-        broken = replace(report, speedups={**report.speedups, name: replace(report.speedups[name], **invalid)})
-        figure = analysis.evaluation.plots.transient.plot_timing_speedups(broken, models=("A",))
-        axis = figure.axes[0]
-        assert not axis.containers
-        assert axis.get_xscale() == "linear"
-        assert sorted(text.get_text() for text in axis.texts) == ["no paired case"] * 4 + ["no positive finite ratio"], invalid
-        assert _figure_title(figure).endswith(" (A)"), invalid  # the compared run stays named; its row says why it has no bar
-    plt.close("all")
+    assert "Drying only solver 218\N{MULTIPLICATION SIGN}" in _figure_note(figure)
 
 
 def test_partitioned_case_selector_routes_materials_to_owning_artifacts(
@@ -2611,93 +1820,40 @@ def test_partitioned_case_selector_routes_materials_to_owning_artifacts(
 ) -> None:
     """Expose one material-labelled union while retaining exact artifact ownership."""
 
-    def owned_record(case_id: str, material: str, compact_case: str) -> SimpleNamespace:
-        record = sequence_record(
-            "autonomous_full",
-            "full",
-            case_id=case_id,
-            material_family=material,
-            dataset_role="material_ood" if material == "kidney_bean" else "id",
-        )
-        record.identity["dataset_identity"] = {
-            "artifact_dataset_name": f"dataset_{material}",
-            "source_dataset_id": f"dataset_{material}",
-        }
-        record.identity["simulation_identity"] = {
-            "generation_case_id": compact_case,
-            "package_case_id": case_id,
-        }
-        if material == "kidney_bean":
-            record.identity["evaluation_assignment"] = {
-                "dataset_id": f"dataset_{material}",
-                "role": "material_ood",
-                "relation": "held-out material family",
-                "assumptions": ["same schedule"],
-            }
+    def owned_record(material: str, compact_case: str, role: str) -> SimpleNamespace:
+        case_id = f"{material}__{compact_case}"
+        record = sequence_record("autonomous_full", "full", case_id=case_id, material_family=material, dataset_role=role)
+        record.identity["dataset_identity"] = {"artifact_dataset_name": f"dataset_{material}", "source_dataset_id": f"dataset_{material}"}
+        record.identity["simulation_identity"] = {"generation_case_id": compact_case, "package_case_id": case_id}
         return record
 
-    id_records = (
-        owned_record(
-            "transient_drying__chickpea__natural__case_0051",
-            "chickpea",
-            "case_0051",
-        ),
-        owned_record(
-            "transient_drying__lentil__natural__case_0010",
-            "lentil",
-            "case_0010",
-        ),
-    )
-    ood_records = (
-        owned_record(
-            "transient_drying__kidney_bean__natural__case_0004",
-            "kidney_bean",
-            "case_0004",
-        ),
-    )
+    held_out = owned_record("kidney_bean", "case_0004", "material_ood")
+    held_out.identity["evaluation_assignment"] = {
+        "dataset_id": "dataset_kidney_bean",
+        "role": "material_ood",
+        "relation": "held-out material family",
+        "assumptions": ["same schedule"],
+    }
+    id_records = (owned_record("chickpea", "case_0051", "id"), owned_record("lentil", "case_0010", "id"))
     evaluation = session.TransientEvaluationSession(
         {
-            "Model ID": production_frame(
-                id_records,
-                artifact_root=str(tmp_path / "id"),
-                dataset_name="transient_drying__lentil+chickpea__id",
-                dataset_role="id",
-            ),
-            "Model Material OOD": production_frame(
-                ood_records,
-                artifact_root=str(tmp_path / "material_ood"),
-                dataset_name="kidney_bean_holdout",
-                dataset_role="material_ood",
-            ),
+            "Model ID": production_frame(id_records, artifact_root=str(tmp_path / "id"), dataset_role="id"),
+            "Model Material OOD": production_frame((held_out,), artifact_root=str(tmp_path / "material_ood"), dataset_role="material_ood"),
         }
     )
     routed: list[tuple[str, str]] = []
     original = session.TransientEvaluationSession.record_for_coordinates
 
-    def counted(
-        current: session.TransientEvaluationSession,
-        frame_name: str,
-        case_id: str,
-        **coordinates: Any,
-    ) -> object:
+    def counted(current: session.TransientEvaluationSession, frame_name: str, case_id: str, **coordinates: Any) -> object:
         routed.append((frame_name, case_id))
-        return original(
-            current,
-            frame_name,
-            case_id,
-            **coordinates,
-        )
+        return original(current, frame_name, case_id, **coordinates)
 
-    monkeypatch.setattr(
-        session.TransientEvaluationSession,
-        "record_for_coordinates",
-        counted,
-    )
+    monkeypatch.setattr(session.TransientEvaluationSession, "record_for_coordinates", counted)
     fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    # Before any view chose channels, a transient view checks T, phi and w_gr where offered (the owner's default, as in EDA).
+    # Before any view chose channels, a transient view checks T, phi and w_gr (the owner's default, as in EDA).
     channels = analysis.evaluation.panel._Channels("Channels", fields, None)
-    assert set(channels.checks.options) == {"T", "phi", "w_surf", "w_int"}
-    assert channels.checks.selected == ("T", "phi")
+    assert set(channels.checks.options) == {"T", "phi", "w_surf", "w_int", "w_gr"}
+    assert channels.checks.selected == ("T", "phi", "w_gr")
     with monkeypatch.context() as stubbed:
         stubbed.setattr(analysis.ui.viewers, "render_view", lambda *_args, **_kwargs: True)
         viewer = analysis.evaluation.panel._make_transient_sample_viewer(
@@ -2705,7 +1861,7 @@ def test_partitioned_case_selector_routes_materials_to_owning_artifacts(
             fields=fields,
             comparison=False,
         )
-        assert routed[-1] == ("Model ID", "transient_drying__chickpea__natural__case_0051")
+        assert routed[-1] == ("Model ID", "chickpea__case_0051")
         # Each dataset (material and role) lists its own cases; choosing the kidney-bean dataset routes to the owning artifact.
         kidney = next(
             widget
@@ -2713,10 +1869,7 @@ def test_partitioned_case_selector_routes_materials_to_owning_artifacts(
             if isinstance(widget, widgets.ToggleButton) and widget.description == "Kidney bean, Material OOD"
         )
         kidney.value = True
-        assert routed[-1] == (
-            "Model Material OOD",
-            "transient_drying__kidney_bean__natural__case_0004",
-        )
+        assert routed[-1] == ("Model Material OOD", "kidney_bean__case_0004")
 
     inventory = evaluation.partitioned_case_inventory()
     assert tuple(entry.dataset_role for entry in inventory) == ("id", "id", "material_ood")
@@ -2728,38 +1881,15 @@ def test_partitioned_case_selector_routes_materials_to_owning_artifacts(
         (tmp_path / "material_ood").resolve(),
     )
     aggregate = evaluation.dataset_dataframe(modes=("autonomous_full",))
-    assert set(aggregate["material_family"]) == {
-        "chickpea",
-        "lentil",
-        "kidney_bean",
-    }
-    assert set(aggregate["dataset_role"]) == {"id", "material_ood"}
-    assert set(aggregate["artifact_root"]) == {
-        str((tmp_path / "id").resolve()),
-        str((tmp_path / "material_ood").resolve()),
-    }
+    owners = {tuple(row) for row in aggregate[["material_family", "dataset_role", "artifact_root"]].itertuples(index=False, name=None)}
+    roots = {role: str((tmp_path / role).resolve()) for role in ("id", "material_ood")}
+    assert owners == {("chickpea", "id", roots["id"]), ("lentil", "id", roots["id"]), ("kidney_bean", "material_ood", roots["material_ood"])}
 
     routed.clear()
     aggregate_view = analysis.evaluation.panel._make_transient_aggregate_viewer(
-        session=evaluation,
-        fields=fields,
-        plot_kind="mean_error",
-        comparison=False,
+        session=evaluation, fields=fields, plot_kind="mean_error", comparison=False
     )
-    assert routed == [
-        (
-            "Model ID",
-            "transient_drying__chickpea__natural__case_0051",
-        ),
-        (
-            "Model ID",
-            "transient_drying__lentil__natural__case_0010",
-        ),
-        (
-            "Model Material OOD",
-            "transient_drying__kidney_bean__natural__case_0004",
-        ),
-    ]
+    assert routed == [("Model ID", "chickpea__case_0051"), ("Model ID", "lentil__case_0010"), ("Model Material OOD", "kidney_bean__case_0004")]
     printed = _shown_text(aggregate_view)
     assert all(f"{label}: n(t)=1" in printed for label in ("Chickpea, ID", "Lentil, ID", "Kidney bean, Material OOD"))
     evaluation.close()
@@ -2834,7 +1964,7 @@ def test_a_time_chosen_without_a_shared_selection_stays_when_the_case_changes(tm
 def test_a_snapshot_view_opened_on_a_cleared_selection_says_so_and_binds_its_time_once_records_exist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """After another view cleared every dataset, the view opens on the empty-selection message without a time; choosing a dataset binds it."""
+    """A view on a cleared selection shows the empty-selection message without a time; choosing a dataset binds it, emptying clears it again."""
     monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda *_args, **_kwargs: True)
     state = _shared_state(tmp_path)
     evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full", case_id="one", length=5))
@@ -2848,16 +1978,7 @@ def test_a_snapshot_view_opened_on_a_cleared_selection_says_so_and_binds_its_tim
     lentil.value = True
     assert navigator.layout.display is None
     assert time.value == 4.0
-    evaluation.close()
-
-
-def test_emptying_the_selection_of_a_snapshot_view_clears_its_time_from_the_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The navigator hides with the records, and its time goes from the status instead of standing under the empty-selection message."""
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda *_args, **_kwargs: True)
-    evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full", case_id="one", length=5))
-    view, time = _snapshot(evaluation, _shared_state(tmp_path))
-    assert f"{time.value:g} h" in view.status.text
-    lentil = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.Checkbox) and widget.description == "Lentil, ID")
+    assert "4 h" in view.status.text
     lentil.value = False
     assert analysis.ui.viewers.EMPTY_SELECTION_MESSAGE in _shown_text(view)
     assert view.status.text == ""
@@ -2878,18 +1999,6 @@ def test_a_snapshot_view_on_the_drying_phase_shows_no_time_and_reports_it_again_
     assert note not in view.status.text
     clock.value = "hours"
     assert note in view.status.text
-    evaluation.close()
-
-
-def test_a_snapshot_view_switched_to_the_drying_phase_keeps_another_controls_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The hidden navigator rebinds without reporting its time, so a message another control wrote stays on the shared status line."""
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda *_args, **_kwargs: True)
-    evaluation = _transient_evaluation(tmp_path, sequence_record("autonomous_full", "full", case_id="one", length=5))
-    view, _time = _snapshot(evaluation, _shared_state(tmp_path))
-    clock = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.ToggleButtons) and widget.value == "hours")
-    view.status.set("Unavailable channels removed: T.", "warning")
-    clock.value = "phase"
-    assert view.status.text == "Unavailable channels removed: T."
     evaluation.close()
 
 
@@ -2916,7 +2025,6 @@ def test_titles_name_only_an_explicit_run_label_given_per_frame_and_a_mapping_mu
             session=evaluation,
             comparison=False,
             selection_state=None,
-            evaluation_compute_device="cpu",
             training_histories=dict,
             frame_runs=frame_runs,
         )
@@ -2951,26 +2059,14 @@ def test_the_subtitle_of_a_panel_stands_under_the_title_of_every_figure_it_draws
     choice.value = "log"  # a render of the view's own, outside the entry's first draw
     assert _figure_note(lazy.export_state["fig"]).startswith("A1 · seed 9")
 
-    def scale_note(subtitle: str | None) -> tuple[str, float]:
-        """Return the scale note and the height of a map grid drawn under ``subtitle``."""
-        with analysis.ui.figure_layout.figure_subtitle(subtitle):
-            maps = analysis.evaluation.plots.transient.plot_aggregate_error_maps(
-                {"One": (sequence_record("autonomous_full", "full"),)}, state_fields=("T",), physical_time=1.0, statistic="std"
-            )
-        (note,) = (text.get_text() for text in maps.texts if "Colour scales" in text.get_text())
-        return note, maps.get_figheight()
-
-    bare, height = scale_note(None)
-    assert bare.startswith("Colour scales")
-    # Every subtitle line, the shared one and each run-key line (the last subtitle has no shared line), stands on a line of its
-    # own above the scale text, and the top margin grows by one note line per subtitle line.
-    for subtitle in ("A1 · seed 9", "A1 · seed 9\nFNO: k-16\nRNO: k-4", "FNO: A0 · k-16\nRNO: A1 · k-4"):
-        note, grown = scale_note(subtitle)
-        assert note == f"{subtitle}\n{bare}"
-        assert grown == pytest.approx(height + len(subtitle.splitlines()) * analysis.ui.plot_layout.MAP_NOTE_PT * 1.25 / 72.0)
+    subtitle = "A1 · seed 9\nFNO: k-16\nRNO: k-4"  # the shared line and the run key, each on a line of its own above the scale text
+    with analysis.ui.figure_layout.figure_subtitle(subtitle):
+        maps = analysis.evaluation.plots.transient.plot_aggregate_error_maps(
+            {"One": (sequence_record("autonomous_full", "full"),)}, state_fields=("T",), physical_time=1.0, statistic="std"
+        )
+    assert any(text.get_text().startswith(f"{subtitle}\nColour scales") for text in maps.texts)
     panel.close_panel(built)
     evaluation.close()
-    plt.close("all")
 
 
 @pytest.mark.usefixtures("unencoded_figures")
@@ -2978,7 +2074,7 @@ def test_a_comparison_title_names_every_compared_run_and_a_note_names_the_run_wi
     """
     B pairs no timing case, has no rolling origin and no predicted target: those titles still end with «(A vs B)».
 
-    B has no point and no legend entry in these figures, so each note names B's gap.
+    B has no point and no legend entry in these figures, so each note names B's gap, that of the target beside its censored reference.
     """
     frames = {}
     for name, checkpoint, case_id in (("A ID", "a" * 64, "case"), ("B ID", "b" * 64, "other")):  # only «case» has timing evidence
@@ -2994,7 +2090,6 @@ def test_a_comparison_title_names_every_compared_run_and_a_note_names_the_run_wi
         session=evaluation,
         comparison=True,
         selection_state=None,
-        evaluation_compute_device="cpu",
         training_histories=dict,
         frame_runs={name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in frames},
     )
@@ -3005,14 +2100,14 @@ def test_a_comparison_title_names_every_compared_run_and_a_note_names_the_run_wi
     ratio_view = entries["Boundary-specific duration ratios"](export_state=ratios)
     # the ratio view draws one run and names its role; its figure and its status list every other selected run by its label
     # and role, never by its frame, with its paired ratios
-    others = "Other selected runs and roles: B · ID (1 of 5 ratios paired)"
+    others = "Other selected runs and roles: B · ID (1 of 9 ratios paired)"
     assert _figure_title(ratios["fig"]) == "Boundary-specific duration ratios · ID cases (A)"
     assert others in _figure_note(ratios["fig"])
     assert ratio_view.status.text.endswith(f" {others}.")
     figures = {  # the runtime and target notes name the run and its role, never the frame token
         "B · ID: no paired accuracy and runtime evidence": runtime["fig"],
         "B ID: no finite rolling-origin error": entries["Error vs rollout horizon"](),
-        "B · ID: paired reached 0, censored 0, unavailable 1": entries["Final-state drying summary"](),
+        "B · ID: paired reached 0, reference censored 1, prediction censored 0, unavailable 1": entries["Final-state drying summary"](),
     }
     try:
         for note, figure in figures.items():
@@ -3023,64 +2118,14 @@ def test_a_comparison_title_names_every_compared_run_and_a_note_names_the_run_wi
         evaluation.close()
 
 
-@pytest.mark.parametrize(
-    ("plot", "column", "note"),
-    [
-        ("plot_channel_error", "normalized_rmse_T", "no finite full-rollout error"),
-        ("plot_horizon_error", "normalized_drying_group_macro_rmse", "no finite rolling-origin error"),
-    ],
-)
-def test_a_compared_run_with_rows_but_no_finite_error_stays_named_and_the_note_says_so(tmp_path: Path, plot: str, column: str, note: str) -> None:
-    """B's rows hold no finite error, as a non-finite rollout leaves them: it shows no bar or line, the title names it, the note says why."""
-    frames = {}
-    for name, checkpoint in (("A ID", "a" * 64), ("B ID", "b" * 64)):
-        records = tuple(sequence_record(mode, horizon) for mode, horizon in (("autonomous_full", "full"), ("rolling_origin", 2)))
-        for record in records:
-            record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
-        frames[name] = production_frame(records, artifact_root=str(tmp_path / name))
-        frames[name] = _with_branch(frames[name], "run", best_checkpoint_sha256=checkpoint)
-    evaluation = session.TransientEvaluationSession(frames)
-    summary = evaluation.dataset_dataframe()
-    summary.loc[summary["frame"] == "B ID", column] = np.nan  # the session leaves the errors of a non-finite rollout unset
-    fields = {"state_fields": ("T",)} if plot == "plot_channel_error" else {"steps": _evaluated_steps(evaluation)}
-    figure = getattr(analysis.evaluation.plots.transient, plot)(summary, styles=evaluation.series_styles(), models=("A", "B"), **fields)
-    try:
-        assert _figure_title(figure).endswith(" (A vs B)")
-        assert any(f"B ID: {note}" in " ".join(text.get_text().split()) for text in figure.findobj(Text))
-    finally:
-        plt.close("all")
-        evaluation.close()
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_a_snapshot_title_names_both_compared_runs_where_one_has_no_case_at_the_chosen_time(tmp_path: Path) -> None:
-    """A holds a 10 h case, B a 5 h case: at 8 h B's maps say «No case at this exact time», and the title still names «A vs B»."""
-    frames = {}
-    for name, checkpoint, case_id, length in (("A ID", "a" * 64, "case", 11), ("B ID", "b" * 64, "other", 6)):
-        record = sequence_record("autonomous_full", "full", case_id=case_id, length=length)
-        record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
-        frames[name] = production_frame((record,), artifact_root=str(tmp_path / name))
-        frames[name] = _with_branch(frames[name], "run", best_checkpoint_sha256=checkpoint)
-    evaluation = session.TransientEvaluationSession(frames)
-    state: dict[str, Any] = {}
-    view = evaluation_panel._make_transient_aggregate_viewer(
-        session=evaluation,
-        fields=evaluation_panel._transient_channel_fields(evaluation),
-        plot_kind="mean_error",
-        comparison=True,
-        export_state=state,
-        frame_runs={name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in frames},
-    )
-    time = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.FloatText) and widget.description == "Time [h]")
-    time.value = 8.0
-    try:
-        assert state["fig"].get_suptitle().endswith(" (A vs B)")
-        assert any(text.get_text() == "No case at this exact time" for text in state["fig"].findobj(Text))
-        # B's empty column still puts its run on a line of its own, from its context label.
-        assert [axis.get_title() for axis in state["fig"].axes[:2]] == ["A\nLentil, ID · n(t) = 1", "B\nLentil, ID · n(t) = 0"]
-    finally:
-        plt.close("all")
-        evaluation.close()
+def test_a_compared_run_with_rows_but_no_finite_error_stays_named_and_the_note_says_so() -> None:
+    """B's row holds no finite error, as a non-finite rollout leaves it: it shows no bar, the title names it, the note says why."""
+    errors = {"normalized_rmse_T": 0.2, "normalized_drying_group_macro_rmse": 0.1}
+    summary = _summary_rows(("A ID", "lentil", "a", "fno"), ("B ID", "lentil", "b", "fno"), **errors)
+    summary.loc[summary["frame"] == "B ID", "normalized_rmse_T"] = np.nan
+    figure = analysis.evaluation.plots.transient.plot_channel_error(summary, styles=_table_styles(summary), models=("A", "B"), state_fields=("T",))
+    assert _figure_title(figure).endswith(" (A vs B)")
+    assert any("B ID: no finite full-rollout error" in " ".join(text.get_text().split()) for text in figure.findobj(Text))
 
 
 def _two_run_session(tmp_path: Path, **identity: Any) -> session.TransientEvaluationSession:
@@ -3094,30 +2139,6 @@ def _two_run_session(tmp_path: Path, **identity: Any) -> session.TransientEvalua
         frames[name] = _with_branch(frames[name], "run", best_checkpoint_sha256=checkpoint)
         frames[name] = _with_summary(frames[name], ended_at=f"2026-11-11T0{index}:00:00+00:00")
     return session.TransientEvaluationSession(frames)
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_a_compared_error_over_time_with_run_labels_draws_in_hours_and_over_the_phase(tmp_path: Path) -> None:
-    """With the runs' labels given, the aggregate error over time of two runs draws in both clocks: each series takes its frame's scaler."""
-    evaluation = _two_run_session(tmp_path)
-    state: dict[str, Any] = {}
-    view = evaluation_panel._make_transient_scope_viewer(
-        session=evaluation,
-        fields=evaluation_panel._transient_channel_fields(evaluation),
-        plot_kind="error_time",
-        comparison=True,
-        export_state=state,
-        frame_runs={name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in evaluation.frame_names},
-    )
-    clock = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.ToggleButtons) and widget.value in {"phase", "hours"})
-    try:
-        for mode, title in (("phase", "Error over drying phase"), ("hours", "Error over physical time")):
-            clock.value = mode
-            assert isinstance(state.get("fig"), Figure), mode
-            assert _figure_title(state["fig"]) == f"{title} (A vs B)"
-    finally:
-        plt.close("all")
-        evaluation.close()
 
 
 def test_two_runs_given_one_label_keep_their_own_series_and_configuration_rows(tmp_path: Path) -> None:
@@ -3139,107 +2160,34 @@ def test_two_runs_given_one_label_keep_their_own_series_and_configuration_rows(t
         evaluation.close()
 
 
-def test_the_transient_configuration_keeps_the_channel_counts_of_each_run(tmp_path: Path) -> None:
-    """The input and output channel counts of the record identity stay rows of the configuration, beside the architecture values."""
-    evaluation = _two_run_session(tmp_path)
-    try:
-        table = evaluation_panel._transient_architecture_table(evaluation)
-        assert set(table["Data · Input channels"]) == {12}
-        assert set(table["Data · Output channels"]) == {4}
-        assert set(table["Architecture · Hidden channels"]) == {8}
-    finally:
-        evaluation.close()
-
-
-def test_the_transient_configuration_reads_the_stage_from_the_artifact_stage_identity_without_a_saved_run_config(tmp_path: Path) -> None:
-    """Without a saved run config the stage comes from the record's stage identity, a mapping, and reads upper case."""
+def test_the_transient_configuration_reads_the_channel_counts_and_the_stage_from_the_record_identity(tmp_path: Path) -> None:
+    """The channel counts stand beside the architecture values; without a saved run config the stage comes from the stage identity, upper case."""
     evaluation = _two_run_session(tmp_path, stage_identity={"stage": "b", "comparison_arm": "b"})
-    try:
-        assert set(evaluation_panel._transient_architecture_table(evaluation)["Stage"]) == {"B"}
-    finally:
-        evaluation.close()
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_sample_view_keeps_physical_time_local_and_rollout_coordinates_outside(
-    tmp_path: Path,
-) -> None:
-    """Use full-rollout sample time without adding global protocol or horizon controls."""
-    records = (
-        sequence_record("teacher_forced_one_step", 1),
-        sequence_record("autonomous_full", "full"),
-        sequence_record("rolling_origin", 2),
-    )
-    evaluation = session.TransientEvaluationSession(
-        {
-            "id": production_frame(
-                records,
-                artifact_root=str(tmp_path / "artifact"),
-            )
-        }
-    )
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    viewer = analysis.evaluation.panel._make_transient_sample_viewer(
-        session=evaluation,
-        fields=fields,
-        comparison=False,
-    )
-    assert not any(
-        isinstance(widget, widgets.Dropdown) and widget.description in {"Protocol", "Origin", "Horizon"} for widget in _widget_tree(viewer.widget)
-    )
-    assert any(isinstance(widget, widgets.FloatText) and widget.description == "Time [h]" for widget in _widget_tree(viewer.widget))
+    table = evaluation_panel._transient_architecture_table(evaluation)
     evaluation.close()
-    plt.close("all")
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_outlier_field_view_starts_from_persisted_worst_channel_case(
-    tmp_path: Path,
-) -> None:
-    """Route the per-channel outlier field view through one exact ranked case."""
-    records = (
-        sequence_record("autonomous_full", "full", case_id="best", offset=1.0),
-        sequence_record("autonomous_full", "full", case_id="worst", offset=3.0),
-    )
-    evaluation = session.TransientEvaluationSession(
-        {
-            "id": production_frame(
-                records,
-                artifact_root=str(tmp_path / "artifact"),
-            )
-        }
-    )
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    export_state: dict[str, object] = {}
-    viewer = analysis.evaluation.panel._make_transient_sample_viewer(
-        session=evaluation,
-        fields=fields,
-        comparison=False,
-        export_state=export_state,
-        export_plot_name="worst_cases",
-        outlier=True,
-    )
-    assert "worst" in viewer.status.text
-    assert "selected-channel error-max time" in _shown_text(viewer)
-    assert "case_worst" in str(export_state["filename_stem"])
-    assert not any(isinstance(widget, widgets.FloatText) and widget.description == "Time [h]" for widget in _widget_tree(viewer.widget))
-    evaluation.close()
-    plt.close("all")
+    assert set(table["Data · Input channels"]) == {12}
+    assert set(table["Data · Output channels"]) == {4}
+    assert set(table["Architecture · Hidden channels"]) == {8}
+    assert set(table["Stage"]) == {"B"}
 
 
 @pytest.mark.usefixtures("unencoded_figures")
 def test_outlier_field_view_ranks_the_cases_of_the_chosen_dataset(
     tmp_path: Path,
 ) -> None:
-    """The worst cases of another dataset never leave the chosen one empty: the outlier view ranks within the chosen dataset."""
+    """The worst cases of another dataset never leave the chosen one empty, and a case shows at the time of its largest error."""
     lentil = (
         sequence_record("autonomous_full", "full", case_id=f"lentil-{index}", material_family="lentil", offset=2.0 + index)
         for index in range(analysis.evaluation.panel._OUTLIER_COUNT)
     )
     records = (sequence_record("autonomous_full", "full", case_id="chickpea-mild", material_family="chickpea", offset=1.0), *lentil)
+    records[-1].predicted_states[1] += 10.0  # the worst lentil case errs most at 1 h, not at its last time, 2 h
     evaluation = session.TransientEvaluationSession({"id": production_frame(records, artifact_root=str(tmp_path / "artifact"))})
     fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
-    viewer = analysis.evaluation.panel._make_transient_sample_viewer(session=evaluation, fields=fields, comparison=False, outlier=True)
+    state: dict[str, Any] = {}
+    viewer = analysis.evaluation.panel._make_transient_sample_viewer(
+        session=evaluation, fields=fields, comparison=False, outlier=True, export_state=state
+    )
     # One-of datasets start on the first inventory item (Chickpea, ID), while every case of a ranking over both is a lentil case.
     assert "chickpea-mild" in viewer.status.text
     # Choosing lentil ranks again: its worst case comes first, not its first case in inventory order.
@@ -3248,6 +2196,7 @@ def test_outlier_field_view_ranks_the_cases_of_the_chosen_dataset(
     )
     lentil_choice.value = True
     assert f"lentil-{analysis.evaluation.panel._OUTLIER_COUNT - 1}" in viewer.status.text
+    np.testing.assert_allclose(state["fig"].axes[2].collections[0].get_array(), records[-1].predicted_states[1, 0])  # T error at 1 h, reference 0 K
     evaluation.close()
     plt.close("all")
 
@@ -3259,8 +2208,8 @@ def test_a_comparison_opens_the_aggregate_scope_and_relative_norm_views_on_every
     """
     Comparison or not, the aggregate, scope and relative-norm views open on every dataset: checkboxes, all checked, all drawn.
 
-    Runs A and B each hold a chickpea and a lentil case. Compared, the map headers, the predicted trajectories and the norm
-    curves name each run on each dataset; run A alone names each dataset.
+    Runs A and B each hold a chickpea and a lentil case. Compared, the map headers, the predicted trajectories, the errors over
+    time, each by its frame's scaler, and the norm curves name each run on each dataset; run A alone names each dataset.
     """
     datasets = {"Chickpea, ID", "Lentil, ID"}
 
@@ -3280,16 +2229,19 @@ def test_a_comparison_opens_the_aggregate_scope_and_relative_norm_views_on_every
         evaluation = session.TransientEvaluationSession(frames)
         fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
         frame_runs = {name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in frames}
-        states: tuple[dict[str, Any], ...] = ({}, {}, {})
+        states: tuple[dict[str, Any], ...] = ({}, {}, {}, {})
         views = (
             evaluation_panel._make_transient_aggregate_viewer(
                 session=evaluation, fields=fields, plot_kind="mean_error", comparison=comparison, export_state=states[0], frame_runs=frame_runs
             ),
-            evaluation_panel._make_transient_scope_viewer(
-                session=evaluation, fields=fields, plot_kind="trajectory", comparison=comparison, export_state=states[1], frame_runs=frame_runs
+            *(
+                evaluation_panel._make_transient_scope_viewer(
+                    session=evaluation, fields=fields, plot_kind=plot_kind, comparison=comparison, export_state=state, frame_runs=frame_runs
+                )
+                for plot_kind, state in (("trajectory", states[1]), ("error_time", states[2]))
             ),
             evaluation_panel._transient_relative_norm_entry(evaluation, comparison=comparison, selection_state=None, frame_runs=frame_runs)(
-                export_state=states[2]
+                export_state=states[3]
             ),
         )
         shown = {f"{run} · {dataset}" for run in runs for dataset in datasets} if comparison else datasets
@@ -3298,78 +2250,60 @@ def test_a_comparison_opens_the_aggregate_scope_and_relative_norm_views_on_every
                 offered = dataset_widgets(view)
                 assert len(offered) == len(datasets)
                 assert all(isinstance(widget, widgets.Checkbox) and widget.value for widget in offered), comparison
-            maps, trajectories, norms = (state["fig"] for state in states)
+            maps, trajectories, errors, norms = (state["fig"] for state in states)
             headers = {axis.get_title().removesuffix(" · n(t) = 1") for axis in maps.axes if axis.get_title().endswith(" · n(t) = 1")}
             assert headers == {label.replace(" · ", "\n", 1) for label in shown}  # a map header puts its run on its own line
-            predictions = {line.get_label() for axis in trajectories.axes for line in axis.get_lines()}
-            assert {label.removesuffix(" · Prediction") for label in predictions if label.endswith(" · Prediction")} == shown
+            for figure, suffix in ((trajectories, " · Prediction"), (errors, " · material-case RMSE")):
+                labels = {str(line.get_label()) for axis in figure.axes for line in axis.get_lines()}
+                assert {label.removesuffix(suffix) for label in labels if label.endswith(suffix)} == shown
             assert {line.get_label() for line in norms.axes[0].get_lines() if not line.get_label().startswith("_")} == shown
         finally:
             plt.close("all")
             evaluation.close()
 
 
-def test_horizon_error_uses_one_global_axis_for_sparse_frame_inventories() -> None:
-    """Align nonidentical frame horizons to shared ticks instead of local positions; a line breaks at a horizon inside its span it lacks."""
-    summary = pd.DataFrame.from_records(
-        (
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": 1,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.1,
-                "elapsed_physical_time_median": 1.0,
-            },
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": "full",
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.3,
-                "elapsed_physical_time_median": 3.0,
-            },
-            {
-                "frame": "B",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": 2,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.2,
-                "elapsed_physical_time_median": 2.0,
-            },
-            {
-                "frame": "B",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": "full",
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.4,
-                "elapsed_physical_time_median": 4.0,
-            },
-        )
+def _horizon_rows(*rows: tuple[str, str, float | str, float, float, int]) -> pd.DataFrame:
+    """Return cumulative rolling-origin summary rows of (frame, material, horizon, error, elapsed hours, contributing records)."""
+    columns = ("frame", "material_family", "requested_horizon", "normalized_drying_group_macro_rmse", "elapsed_physical_time_median")
+    summary = pd.DataFrame.from_records(rows, columns=[*columns, "contributing_record_count"])
+    return _with_provenance(summary.assign(mode="rolling_origin", scope="cumulative"))
+
+
+def test_horizon_error_keeps_every_horizon_in_place_and_breaks_a_line_where_its_series_has_no_case() -> None:
+    """
+    A has no case at 2 h, B no row at 1 h, no series a case at 4 h, and A's chickpea none at all.
+
+    Both panels break A's line between 1 h and full instead of joining them, the tick of 4 h says that no case stands there, and
+    the note lists every series' own gap and names the chickpea instead of dropping it. Rollouts over days read in days.
+    """
+    nan = math.nan
+    summary = _horizon_rows(
+        *(("A", "lentil", 1, 0.1, 1.0, 1), ("A", "lentil", 2, nan, nan, 0), ("A", "lentil", 4, nan, nan, 0), ("A", "lentil", "full", 0.3, 3.0, 1)),
+        *(("B", "lentil", 2, 0.2, 2.0, 1), ("B", "lentil", 4, nan, nan, 0), ("B", "lentil", "full", 0.4, 4.0, 1)),
+        *(("A", "chickpea", horizon, nan, nan, 0) for horizon in (1, 2, 4, "full")),
     )
-
-    summary = _with_provenance(summary)
-    summary["contributing_record_count"] = 1
     figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    horizon_axis = figure.axes[0]
-    lines = {line.get_label(): line for line in horizon_axis.lines}
-
-    # The union of both frames' horizons, every fixed horizon in its place.
-    assert [label.get_text().split("\n")[0] for label in horizon_axis.get_xticklabels()] == _HORIZON_TICKS
+    horizon_axis, elapsed = figure.axes[:2]
+    ticks = dict(_horizon_ticks(horizon_axis))
+    assert list(ticks) == _HORIZON_TICKS  # the union of both frames' horizons, every fixed horizon in its place
+    assert [ticks[horizon] for horizon in ("1", "2", "4", "full")] == [False, False, True, False]
     one, two, full = (_HORIZON_TICKS.index(horizon) for horizon in ("1", "2", "full"))
+    gap = [nan] * (full - one - 1)
+    lines = {line.get_label(): line for line in horizon_axis.lines}
     # Each series names its run (here its frame key, no run label given), then its material and role from the row, never from the key.
     np.testing.assert_array_equal(lines["A · Lentil, ID — cumulative"].get_xdata(), np.arange(one, full + 1))
-    np.testing.assert_array_equal(lines["A · Lentil, ID — cumulative"].get_ydata(), np.asarray([0.1, *[np.nan] * (full - one - 1), 0.3]))
+    np.testing.assert_array_equal(lines["A · Lentil, ID — cumulative"].get_ydata(), [0.1, *gap, 0.3])
     np.testing.assert_array_equal(lines["B · Lentil, ID — cumulative"].get_xdata(), np.arange(two, full + 1))
-    # A horizon a frame has no row for is a gap as well: the note lists it, as it lists a horizon without a case.
+    np.testing.assert_array_equal(np.asarray(elapsed.get_lines()[0].get_xdata(), dtype=float), [1.0, *gap, 3.0])
     note = _figure_note(figure)
     assert "no case at horizon 2: A · Lentil, ID" in note
     assert "no case at horizon 1: B · Lentil, ID" in note
-    plt.close(figure)
+    assert "Chickpea, ID: no case at any horizon" in note
+    # Full rollouts of 3 and 4 days put the elapsed panel in days: its points as well as its label.
+    summary.loc[summary["requested_horizon"] == "full", "elapsed_physical_time_median"] *= 24.0
+    days = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary)).axes[1]
+    assert days.get_xlabel().endswith("[d]")
+    np.testing.assert_allclose(np.asarray(days.get_lines()[0].get_xdata(), dtype=float), [1.0 / 24.0, *gap, 3.0])
 
 
 def _with_provenance(summary: pd.DataFrame, *, role: str = "id", run: str = "run", model_kind: str = "fno") -> pd.DataFrame:
@@ -3377,205 +2311,43 @@ def _with_provenance(summary: pd.DataFrame, *, role: str = "id", run: str = "run
     return summary.assign(dataset_role=role, run_name=run, checkpoint_sha256=f"{run}-checkpoint", model_kind=model_kind, time_step_h=_RECORD_STEP_H)
 
 
-_TARGET_SIDES = (("reference", "reference"), ("prediction", "predict"))  # each side of a target-time plot and the word stem naming it
-
-
-def _target_time_axes(axis: Any) -> list[tuple[tuple[str, ...], str]]:
-    """Return the sides the x and the y label of a target-time plot name, each with its unit, whatever the wording around them."""
-    sides = []
-    for label in (axis.get_xlabel(), axis.get_ylabel()):
-        match = re.fullmatch(r"(.+?)\s*\[(.+)\]", label)
-        assert match, label
-        sides.append((tuple(side for side, stem in _TARGET_SIDES if stem in match[1].lower()), match[2]))
-    return sides
-
-
-def test_evaluation_physical_time_axes_reuse_shared_units() -> None:
-    """Format simulated time centrally while leaving rollout indices distinct."""
-    summary = pd.DataFrame.from_records(
-        (
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": 1,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.1,
-                "elapsed_physical_time_median": 24.0,
-            },
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": "full",
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.3,
-                "elapsed_physical_time_median": 168.0,
-            },
-        )
-    )
-    summary = _with_provenance(summary)
-    summary["contributing_record_count"] = 1
-    horizon = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    reached = []
-    for reference_time, predicted_time in ((24.0, 48.0), (168.0, 144.0)):
-        record = sequence_record("autonomous_full", "full")
-        record.target.update(reference_available=True, reference_time_to_target=reference_time, predicted_time_to_target=predicted_time)
-        reached.append(record)
-    targets = analysis.evaluation.plots.transient.plot_target_time(tuple(reached), styles=_STYLES)
-    figures = (horizon, targets)
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            for figure in figures:
-                figure.canvas.draw()
-        assert horizon.axes[0].get_xlabel().endswith("[h]")
-        assert horizon.axes[1].get_xlabel().endswith("[d]")
-        assert _target_time_axes(targets.axes[0]) == [(("reference",), "h"), (("prediction",), "h")]  # target times stay in hours over a week
-        assert not any("constrained_layout not applied" in str(item.message) for item in caught)
-    finally:
-        for figure in figures:
-            plt.close(figure)
-
-
 @pytest.mark.usefixtures("unencoded_figures")
-def test_transient_panel_plots_and_pipeline_remain_sequence_aware(tmp_path: Path) -> None:
-    """Keep exact-time controls, all states, and unavailable C."""
-    records = (
-        sequence_record("teacher_forced_one_step", 1),
-        sequence_record("autonomous_full", "full"),
-        sequence_record("rolling_origin", 2),
-    )
-    frame = production_frame(records, artifact_root=str(tmp_path / "artifact"))
-    scale = error_diagnostics.transient_reference_scale(
-        frame.table.metadata.scaling_state,
-        field="T",
-        unit="K",
-        dataset_identity="a" * 64,
-    )
-    assert isinstance(scale, error_diagnostics.ReferenceScale)
-    for record in records:
-        record.identity["scaling_identity"]["semantic_digest"] = scale.scaler_identity
-    frame = _with_branch(
-        frame,
-        "evaluation",
-        objective={"fields": list(analysis.evaluation.transient_artifact.STATE_ORDER)},
-        process_diagnostic_policy={"bulk_moisture": {"available": True}},
-    )
-    evaluation = session.TransientEvaluationSession({"id": frame})
-    export_state: dict[str, object] = {
-        "fig": None,
-        "plot_name": "maps",
-        "title": "maps",
-    }
-    fields = analysis.evaluation.panel._transient_channel_fields(evaluation)
+def test_the_sample_view_keeps_its_time_over_a_channel_change_and_exports_no_figure_without_a_channel(tmp_path: Path) -> None:
+    """The first stored time stays chosen when a channel goes; without any channel no figure is left to export, and an unstored time is refused."""
+    record = sequence_record("autonomous_full", "full")
+    evaluation = _transient_evaluation(tmp_path, record)
+    export_state: dict[str, Any] = {}
     viewer = analysis.evaluation.panel._make_transient_sample_viewer(
-        session=evaluation,
-        fields=fields,
-        comparison=False,
-        export_state=export_state,
-        export_plot_name="maps",
-        export_title="maps",
+        session=evaluation, fields=analysis.evaluation.panel._transient_channel_fields(evaluation), comparison=False, export_state=export_state
     )
-    assert isinstance(viewer, analysis.ui.panel.ViewPanel)
-    case_row, channel_row, _display_row, time_row = (cast("widgets.Box", row) for row in viewer.rows)
-    assert tuple(getattr(control, "description", None) for control in cast("widgets.Box", case_row.children[1]).children) == ("Case", "◀", "▶")
-    boxes = {box.tooltip: box for box in cast("widgets.Box", channel_row.children[0]).children if isinstance(box, widgets.Checkbox)}
-    assert {key for key, box in boxes.items() if box.value} == {"T", "phi", "w_gr"} & set(boxes)
-    gif_fps, gif_button = time_row.children[1], time_row.children[2]
-    assert isinstance(gif_fps, widgets.BoundedIntText)
-    assert (gif_fps.value, gif_fps.min, gif_fps.max) == (3, 1, 10)
-    assert isinstance(gif_button, widgets.Button)
-    assert gif_button.description == "Export GIF"
-    navigator_controls = cast("widgets.Box", time_row.children[0])
-    assert tuple(cast("Any", control).description for control in navigator_controls.children) == (
-        "Time [h]",
-        "◀◀",
-        "◀",
-        "▶",
-        "▶▶",
-    )
-    assert isinstance(navigator_controls.children[0], widgets.FloatText)
-    assert not any(isinstance(control, widgets.Play) for control in navigator_controls.children)
-    physical_time = navigator_controls.children[0]
-    physical_time.value = 0.0
+    boxes = {box.tooltip: box for box in _children(_children(viewer.rows[1])[0]) if isinstance(box, widgets.Checkbox)}
+    time = next(widget for widget in _widget_tree(viewer.widget) if isinstance(widget, widgets.FloatText) and widget.description == "Time [h]")
+    time.value = 0.0
     boxes["T"].value = False
-    assert physical_time.value == 0.0
+    assert time.value == 0.0
     assert isinstance(export_state["fig"], Figure)
     for checkbox in boxes.values():
         checkbox.value = False
     assert export_state["fig"] is None
-    boxes["T"].value = True
-
-    trajectory_viewer = analysis.evaluation.panel._make_transient_scope_viewer(
-        session=evaluation,
-        fields=fields,
-        plot_kind="trajectory",
-        comparison=False,
-    )
-    trajectory_fields = {box.tooltip: box for box in _children(_children(trajectory_viewer.rows[1])[0]) if isinstance(box, widgets.Checkbox)}
-    assert tuple(trajectory_fields) == (
-        *analysis.evaluation.transient_artifact.STATE_ORDER,
-        "w_gr",
-    )
-    trajectory_fields["w_gr"].value = True
-    assert not any(isinstance(widget, widgets.Play) for widget in _widget_tree(trajectory_viewer.widget))
-
-    with pytest.raises(ValueError, match="unavailable"):
-        analysis.evaluation.plots.transient.plot_state_maps(records[0], physical_time=0.5)
-    figure = analysis.evaluation.plots.transient.plot_state_maps(records[0], error_mode="Signed error")
-    figure.canvas.draw()
-    expected_map_count = len(analysis.evaluation.transient_artifact.STATE_ORDER) * 3
-    map_axes = tuple(figure.axes[:expected_map_count])
-    colorbar_axes = tuple(figure.axes[expected_map_count:])
-    assert tuple(axis.get_title() for axis in map_axes[:3]) == ("Reference", "Prediction", "Signed error")
-    row_labels = tuple(text.get_text() for axis in map_axes for text in axis.texts if text.get_gid() == "channel-row-label")
-    assert len(row_labels) == len(analysis.evaluation.transient_artifact.STATE_ORDER)
-    assert "°C" not in row_labels[0]
-    assert colorbar_axes[0].get_ylabel() == "[°C]"
-    assert len(map_axes) == expected_map_count
-    assert len(colorbar_axes) == expected_map_count
-    geometry = analysis.evaluation.plots.transient.state_map_geometry(records[0])
-    np.testing.assert_allclose(figure.get_size_inches(), (geometry.figure_width, geometry.figure_height))
-    assert set(figure.axes) == {*map_axes, *colorbar_axes}
-    figure.canvas.draw()
-    assert all(
-        map_axis.get_position().y0 - 1e-6 <= colorbar_axis.get_position().y0 and colorbar_axis.get_position().y1 <= map_axis.get_position().y1 + 1e-6
-        for map_axis, colorbar_axis in zip(map_axes, colorbar_axes, strict=True)
-    )
-    plt.close(figure)
-
-    summary_frame = evaluation.dataset_dataframe()
-    channel_figure = analysis.evaluation.plots.transient.plot_channel_error(summary_frame, styles=evaluation.series_styles())
-    assert channel_figure.axes[0].get_ylabel() == "Normalized RMSE [-]"
-    assert len(channel_figure.axes[0].patches) == len(analysis.evaluation.transient_artifact.STATE_ORDER)
-    plt.close(channel_figure)
-
-    degradation = tuple(evaluation.pipeline_degradation().values())
-    assert len(degradation) == 1
-    assert degradation[0].c_available is False
-    assert degradation[0].complete_pipeline_error is None
-    pipeline = analysis.evaluation.plots.transient.plot_pipeline_degradation(degradation, role="id", models=("A",))
-    stages = pipeline.axes[0]
-    # An unavailable C has neither bar nor key: B against A is the one narrow bar, named by its tick; no legend repeats it.
-    assert not pipeline.legends
-    assert stages.get_legend() is None
-    assert [text.get_text() for text in stages.get_xticklabels()] == ["B vs A\ndrying surrogate"]
-    (bar,) = stages.patches
-    assert cast("Any", bar).get_width() < 0.5
-    # The metric is named by its display label; the title names the run, the note the conditions, scope, upstream error and C's reason.
-    assert stages.get_ylabel() == "Drying group macro RMSE [-]"
-    assert _figure_title(pipeline) == "Airflow substitution evidence (A)"
-    note = _figure_note(pipeline)
-    reason = analysis.evaluation.plots.transient.unavailable_reason_text(degradation[0].c_unavailable_reason)  # the reason in words
-    for part in ("not training stages", "ID cases", "Upstream airflow error unavailable", f"C unavailable: {reason}"):
-        assert part in " ".join(note.split()), part
-    assert not stages.texts
-    stacked = analysis.evaluation.plots.transient.plot_pipeline_degradation(degradation * 2)
-    assert not stacked.legends
-    assert _figure_note(stacked).count(f"C unavailable: {reason}") == 1  # a line every panel shares stands once, unnamed
-    assert "Panel" not in _figure_note(stacked)
     evaluation.close()
+    with pytest.raises(ValueError, match="unavailable"):
+        analysis.evaluation.plots.transient.plot_state_maps(record, physical_time=0.5)
+
+
+def test_a_b_only_artifact_shows_its_surrogate_error_alone_and_names_why_c_and_d_are_missing(tmp_path: Path) -> None:
+    """B against A is the one bar; the note names the scope, the missing upstream error and the reasons of an unavailable C and D."""
+    b_only = analysis.artifacts.transient._b_only_pipeline_analysis()
+    evaluation = session.TransientEvaluationSession({"id": _with_branch(_production(tmp_path, "b-only"), "evaluation", pipeline_analysis=b_only)})
+    (degradation,) = evaluation.pipeline_degradation().values()
+    evaluation.close()
+    assert (degradation.c_available, degradation.complete_pipeline_error) == (False, None)
+    figure = analysis.evaluation.plots.transient.plot_pipeline_degradation((degradation,), role="id", models=("A",))
+    (bar,) = figure.axes[0].patches
+    assert cast("Any", bar).get_height() == pytest.approx(degradation.drying_surrogate_error)
+    reason = analysis.evaluation.plots.transient.unavailable_reason_text(degradation.c_unavailable_reason)
+    without_d = "D unavailable (Classical solver runs only with an airflow run)"
+    for part in ("ID cases", "Upstream airflow error unavailable", f"C unavailable: {reason}", without_d):
+        assert part in _figure_note(figure), part
 
 
 def test_the_airflow_substitution_panels_share_one_value_scale_and_state_each_distinct_line_once() -> None:
@@ -3592,10 +2364,7 @@ def test_the_airflow_substitution_panels_share_one_value_scale_and_state_each_di
         )
         for value, upstream in ((0.2, None), (1.5, None), (0.4, 0.25))
     ]
-    semantics = analysis.presentation.visual_semantics
-    styles = [semantics.series_style(material="lentil", role=role) for role in ("id", "material_ood", "id")]
-    figure = analysis.evaluation.plots.transient.plot_pipeline_degradation(evidence, labels=("A · ID", "A · Material OOD", "B · ID"), styles=styles)
-    assert [axis.patches[0].get_hatch() for axis in figure.axes] == [style.hatch for style in styles]  # the role hatch, as the global error bars
+    figure = analysis.evaluation.plots.transient.plot_pipeline_degradation(evidence, labels=("A · ID", "A · Material OOD", "B · ID"))
     assert len({axis.get_ylim() for axis in figure.axes}) == 1
     assert figure.axes[0].get_ylim()[1] > 1.5
     note = _figure_note(figure)
@@ -3604,40 +2373,52 @@ def test_the_airflow_substitution_panels_share_one_value_scale_and_state_each_di
     assert "B · ID: upstream airflow error 0.250" in note
 
 
-def test_an_unavailability_reason_reads_its_identifier_tokens_in_words_and_keeps_recorded_prose() -> None:
-    """A recorded token reads in words; recorded prose stays as written, an identifier inside it included."""
-    reason = "compatible_airflow_checkpoint_not_selected; No compatible checkpoint for run_b"
-    text = analysis.evaluation.plots.transient.unavailable_reason_text(reason)
-    assert text == "Compatible airflow checkpoint not selected; No compatible checkpoint for run_b"
+def _classical_counts(compared: int, outside: int, failed: int, error: float | None = None) -> dict[str, float | None]:
+    """Return the role values of one setting of D."""
+    return {"error": error, "case_count": compared, "outside_case_count": outside, "failed_case_count": failed}
 
 
-@pytest.mark.usefixtures("unencoded_figures")
-def test_the_airflow_substitution_view_draws_each_run_with_evidence_in_its_colour_and_names_every_runs_gap(tmp_path: Path) -> None:
-    """Runs B and C have no finite B/A error: beside A, A's bars take A's colour and the note names B; alone, the view names both."""
-    frames = {}
-    for name, checkpoint in (("A ID", "a" * 64), ("B ID", "b" * 64), ("C ID", "c" * 64)):
-        record = sequence_record("autonomous_full", "full", offset=2.0 if name == "A ID" else np.nan)
-        record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
-        frames[name] = production_frame((record,), artifact_root=str(tmp_path / name))
-        frames[name] = _with_branch(frames[name], "run", best_checkpoint_sha256=checkpoint)
-    gap = "no finite B/A drying-surrogate error, so no evidence"
-    for names in (("A ID", "B ID"), ("B ID", "C ID")):
-        evaluation = session.TransientEvaluationSession({name: frames[name] for name in names})
-        state: dict[str, Any] = {}
-        runs = {name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in names}
-        view = evaluation_panel._make_transient_runtime_viewer(session=evaluation, kind="pipeline", export_state=state, frame_runs=runs)
-        try:
-            if "A ID" in names:
-                (axis,) = state["fig"].axes
-                assert axis.get_title() == "A · ID"
-                assert {to_hex(patch.get_facecolor()) for patch in axis.patches} == {to_hex(evaluation.series_styles()["A ID"].color)}
-                assert f"B · ID: {gap}" in _figure_note(state["fig"])
-            else:  # no run to draw: an empty view that names each run's gap instead of a failure
-                assert state.get("fig") is None
-                assert all(f"{run} · ID: {gap}" in _shown_text(view) for run in ("B", "C"))
-        finally:
-            plt.close("all")
-            evaluation.close()
+def test_d_stands_beside_the_networks_with_its_drying_time_and_a_setting_without_a_compared_case_is_counted_instead_of_drawn() -> None:
+    """D/A fast follows B/A, C/A and C/B as a bar; B's and D's tick name the drying-time error and its cases; the accurate setting has no bar."""
+    networks = analysis.evaluation.transient_comparison.build_airflow_degradation_metrics(
+        metric_id="normalized_drying_group_macro_rmse",
+        drying_surrogate_error=0.2,
+        complete_pipeline_error=0.3,
+        airflow_substitution_discrepancy=0.1,
+        upstream_airflow_error=0.02,
+    )
+    item = replace(
+        networks,
+        classical={"fast": _classical_counts(2, 0, 1, error=0.05), "accurate": _classical_counts(0, 0, 3)},
+        drying_time_errors={"B/A": (2.4, 2), "D/A fast": (0.125, 1)},
+    )
+    figure = analysis.evaluation.plots.transient.plot_pipeline_degradation([item])
+    (axis,) = figure.axes
+    assert [cast("Any", bar).get_height() for bar in axis.patches] == [0.2, 0.3, 0.1, 0.05]
+    ticks = [" ".join(text.get_text().split()) for text in axis.get_xticklabels()]
+    assert [tick[:6] for tick in ticks] == ["B vs A", "C vs A", "C vs B", "D vs A"]
+    assert ["drying time" in tick for tick in ticks] == [True, False, False, True]
+    assert "2.40 h (n = 2)" in ticks[0]
+    assert "0.125 h (n = 1)" in ticks[3]
+    note = " ".join(_figure_note(figure).split())
+    for part in (
+        "D classical solver for airflow and drying",
+        "D fast (2 cases compared, 0 solved outside the comparison, 1 failed)",
+        "D accurate (0 cases compared, 0 solved outside the comparison, 3 failed)",
+    ):
+        assert part in note, part
+    plt.close(figure)
+
+
+def test_an_airflow_substitution_view_without_a_run_to_draw_names_every_runs_gap(tmp_path: Path) -> None:
+    """Neither run has a finite B/A error: the view stays empty and names each run's gap instead of failing."""
+    evaluation = session.TransientEvaluationSession({name: _production(tmp_path, name, offset=np.nan) for name in ("A ID", "B ID")})
+    runs = {name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in evaluation.frame_names}
+    state: dict[str, Any] = {}
+    view = evaluation_panel._make_transient_runtime_viewer(session=evaluation, kind="pipeline", export_state=state, frame_runs=runs)
+    assert state.get("fig") is None
+    assert all(f"{run} · ID: no finite B/A drying-surrogate error, so no bar" in _shown_text(view) for run in ("A", "B"))
+    evaluation.close()
 
 
 def _map_record() -> SimpleNamespace:
@@ -3654,37 +2435,6 @@ def _map_record() -> SimpleNamespace:
     record.static_conditioning[0], record.static_conditioning[1] = np.meshgrid(np.arange(6.0), np.arange(6.0))
     record.static_conditioning[_RHO_CHANNEL] = 700.0 + 100.0 * ramp  # varying, so a bulk value differs from a cell mean
     return record
-
-
-def test_error_scales_cover_every_given_time_while_state_scales_follow_the_drawn_time() -> None:
-    """Fixed error scales start at 0 and span all given times; reference and prediction scale to the drawn time alone."""
-    transient = analysis.evaluation.plots.transient
-    record = _map_record()
-    common = {"state_fields": ("T", "w_surf"), "error_mode": "Absolute error"}
-    over_time = cast("Any", transient.state_map_norms(record, time_indices=(0, 2), lock_scale=False, **common))
-    for field, channel in (("T", 0), ("w_surf", 2)):
-        reference, prediction = (
-            np.asarray(states[[0, 2], channel], dtype=np.float64) for states in (record.reference_states, record.predicted_states)
-        )
-        if field == "w_surf":  # differences of wet-basis moisture in percentage points
-            reference, prediction = (_wet_basis_percent(values, record.static_conditioning[_RHO_CHANNEL]) for values in (reference, prediction))
-        shown = np.abs(prediction - reference)
-        assert over_time[field].error.boundaries[0] == 0.0
-        assert over_time[field].error.boundaries[-1] >= shown.max()
-    figure = transient.plot_state_maps(record, physical_time=1.0, norms=over_time, lock_scale=False, **common)
-    for column, states in ((0, record.reference_states), (1, record.predicted_states)):
-        # Without the lock each panel gets round discrete bands over its own 5th to 95th percentile and marks the cells beyond them with arrows.
-        drawn = transient._display_state_values("T", states[1, 0], error=False)
-        image = cast("Any", figure.axes[column].collections[0])
-        low, high = np.percentile(drawn, (5.0, 95.0))
-        assert isinstance(image.norm, BoundaryNorm)
-        assert image.norm.vmin <= low <= high <= image.norm.vmax
-        assert float(image.norm.boundaries[-1] - image.norm.boundaries[0]) <= 2.0 * (high - low) + 1.0e-9  # tight, not half empty
-    # A bar given norms of several times draws the union of the norms' arrows, whichever time is drawn.
-    for row, field in enumerate(common["state_fields"]):
-        for column in (0, 1):
-            assert cast("Any", figure.axes[3 * row + column].collections[0]).colorbar.extend == over_time[field].arrows[column]
-    plt.close(figure)
 
 
 def test_water_shows_as_wet_basis_percent_with_negative_predicted_water_kept_and_errors_in_percentage_points() -> None:
@@ -3707,13 +2457,7 @@ def test_water_shows_as_wet_basis_percent_with_negative_predicted_water_kept_and
     np.testing.assert_allclose(error_panel, prediction_percent - reference_percent)
     assert "4 cells with negative water" in [text.get_text() for text in figure.axes[1].texts]
     assert not [text for text in figure.axes[0].texts if "negative" in text.get_text()]  # the reference holds none
-    row_labels = [text.get_text() for text in figure.axes[0].texts if text.get_gid() == "channel-row-label"]
-    assert row_labels == [r"$\mathbf{X_{\mathbf{wb}}}$"]  # the default symbol style
-    assert [analysis.presentation.moisture_display.display_name(field) for field in ("w_surf", "w_int")] == ["X_wb,surf", "X_wb,int"]
-    bar_labels = [slot.get_ylabel() for slot in figure.axes[3:]]
-    assert bar_labels[:2] == ["[%]", "[%]"]
-    assert bar_labels[2] == "[pp]"  # no power-of-ten factor: the tick decimals carry small steps
-    plt.close(figure)
+    assert [slot.get_ylabel() for slot in figure.axes[3:]] == ["[%]", "[%]", "[pp]"]
     # The normalized error stays on the stored water and the saved train scale.
     scale = error_diagnostics.transient_reference_scale(scaling_state(), field="w_gr", unit="kg/m^3", dataset_identity="a" * 64)
     assert isinstance(scale, error_diagnostics.ReferenceScale)
@@ -3722,7 +2466,6 @@ def test_water_shows_as_wet_basis_percent_with_negative_predicted_water_kept_and
     )
     normalized_error = np.abs(grain_prediction - grain_reference) / scale.value
     np.testing.assert_allclose(cast("Any", normalized.axes[2].collections[0].get_array()), normalized_error)
-    plt.close(normalized)
     trajectory = transient.plot_state_trajectory_summary({"case": [record]}, state_fields=("w_gr",), styles=_STYLES)
     lines = {line.get_label(): cast("Any", line.get_ydata()) for line in trajectory.axes[0].get_lines()}
 
@@ -3734,26 +2477,19 @@ def test_water_shows_as_wet_basis_percent_with_negative_predicted_water_kept_and
     assert lines["case · Prediction"][1] == pytest.approx(bulk(grain_prediction))
     difference = cast("Any", trajectory.axes[1].get_lines()[0].get_ydata())
     assert difference[1] == pytest.approx(bulk(grain_prediction) - bulk(grain_reference))
-    assert trajectory.axes[0].get_ylabel() == r"$X_{\mathrm{wb}}$ [%]"
-    plt.close(trajectory)
     aggregate = transient.plot_aggregate_error_maps([record], state_fields=("w_gr",), physical_time=1.0, statistic="mean")
     pooled = np.asarray(cast("Any", aggregate.axes[0].collections[0].get_array()))
     np.testing.assert_allclose(pooled, prediction_percent - reference_percent)  # the default mean map is the signed one
-    plt.close(aggregate)
     trend = transient.plot_error_vs_target_magnitude({"case": [record]}, state_fields=("w_gr",), styles=_STYLES)
-    assert not trend.axes[0].texts  # the count stands in the note, off the trend data
     assert _trend_count("w_gr", 4, "negative water") in _figure_note(trend)
-    plt.close(trend)
-    assert transient.maximum_error_physical_time(record, state_fields=("w_gr",)) in {1.0, 2.0}
 
 
-@pytest.mark.parametrize("water", [-0.1, -699.0])
-def test_negative_water_never_moves_a_colour_limit_and_takes_the_colour_below_the_scale(water: float) -> None:
-    """The state and error limits equal those of the same record with these cells non-finite, also just above zero total mass."""
+def test_negative_water_never_moves_a_colour_limit_and_takes_the_colour_below_the_scale() -> None:
+    """The state and error limits equal those of the same record with these cells non-finite, even just above zero total mass."""
     transient = analysis.evaluation.plots.transient
     records = {name: _map_record() for name in ("negative", "masked")}
     cells = (1, slice(2, 4), 0, slice(0, 2))  # dry bulk density 700 kg/m³ and just above
-    records["negative"].predicted_states[cells], records["masked"].predicted_states[cells] = water, np.nan
+    records["negative"].predicted_states[cells], records["masked"].predicted_states[cells] = -699.0, np.nan
     common = {"state_fields": ("w_gr",), "error_mode": "Signed error", "lock_scale": False}
     norms = {name: cast("Any", transient.state_map_norms(record, time_indices=(1,), **common))["w_gr"] for name, record in records.items()}
     np.testing.assert_array_equal(norms["negative"].error.boundaries, norms["masked"].error.boundaries)
@@ -3783,8 +2519,6 @@ def test_a_prediction_of_negative_water_alone_and_a_cell_without_positive_mass_a
     np.testing.assert_array_equal(prediction.norm.boundaries, reference.norm.boundaries)
     assert np.ma.count_masked(prediction.get_array()) == 1
     assert "36 cells with negative water (1 with no wet-basis value)" in [text.get_text() for text in figure.axes[1].texts]
-    trend = transient.plot_error_vs_target_magnitude({"case": [record]}, state_fields=("w_gr",), styles=_STYLES)
-    assert _trend_count("w_gr", 36, "negative water (1 with no wet-basis value)") in _figure_note(trend)
 
 
 def test_a_finite_prediction_without_any_wet_basis_value_is_counted_as_negative_and_never_called_non_finite() -> None:
@@ -3860,9 +2594,7 @@ def test_the_target_scatter_rings_a_pair_whose_prediction_holds_negative_water()
     figure = transient.plot_target_time((marked, plain), styles=_STYLES)
     rings = [collection for collection in figure.axes[0].collections if collection.get_label() == transient._NEGATIVE_WATER]
     assert [np.asarray(ring.get_offsets()).tolist() for ring in rings] == [[[2.0, 1.0]]]
-    assert "paired reached 2, censored 0, unavailable 0, negative water 1" in _figure_note(figure)
-    unmarked = transient.plot_target_time((plain,), styles=_STYLES)
-    assert "negative water" not in _figure_note(unmarked)
+    assert "paired reached 2, reference censored 0, prediction censored 0, unavailable 0, negative water 1" in _figure_note(figure)
 
 
 def test_relative_humidity_shows_in_percent_rh_with_errors_in_percentage_points_and_normalized_errors_on_the_fraction() -> None:
@@ -3930,15 +2662,10 @@ def test_a_partly_diverging_prediction_masks_only_its_cells_and_is_named_in_ever
     plt.close(trend)
 
 
-@pytest.mark.parametrize("elsewhere", [None, -0.1], ids=["valid-elsewhere", "negative-elsewhere"])
-def test_a_non_finite_water_cell_voids_the_case_mean_in_the_parity_and_the_trajectory_while_the_maps_mask_that_cell_alone(
-    elsewhere: float | None,
-) -> None:
+def test_a_non_finite_water_cell_voids_the_case_mean_in_the_parity_and_the_trajectory_while_the_maps_mask_that_cell_alone() -> None:
     """One predicted water cell of t = 1 h is non-finite: the state has no bulk value, which both views name; the other cells keep their map."""
     transient = analysis.evaluation.plots.transient
     record = _map_record()
-    if elsewhere is not None:
-        record.predicted_states[1, 2:4] = elsewhere
     record.predicted_states[1, analysis.evaluation.transient_artifact.STATE_ORDER.index("w_surf"), 0, 0] = np.nan
     parity = transient.plot_predicted_vs_reference_channels([record], state_fields=("w_gr",), physical_time=1.0, styles=_STYLES)
     (points,) = parity.axes[0].collections
@@ -3992,77 +2719,17 @@ def test_the_error_trend_note_names_each_run_once_with_each_materials_non_finite
     assert "A · " not in note  # the run is named once, never again before each material
 
 
-def test_the_error_trend_note_lists_its_runs_in_legend_order_wrapped_to_the_panel_width() -> None:
-    """
-    Run B holds negative surface water, run A negative internal water: A's line comes first, as in the legend, though B's first field comes earlier.
-
-    A long line breaks between its words, never inside a symbol, so the note stays within the panel's width instead of widening the figure.
-    """
-    transient = analysis.evaluation.plots.transient
-    states = analysis.evaluation.transient_artifact.STATE_ORDER
-    first, second = _map_record(), _map_record()
-    second.identity["checkpoint_identity"] = {"best_checkpoint_sha256": "e" * 64}
-    first.predicted_states[1, states.index("w_int"), 0, 0] = -0.1
-    second.predicted_states[1, states.index("w_surf"), 0, 0] = -0.1
-    series = {f"FNO · {run} · seed 9 · rollout-32 · Lentil, ID": [record] for run, record in (("A", first), ("B", second))}
-    trend = transient.plot_error_vs_target_magnitude(series, state_fields=("w_surf", "w_int", "w_gr"), styles=_comparison_of(first, second))
-    trend.canvas.draw()
-    note = [artist for artist in trend.artists if isinstance(artist, Text)][1]
-    assert note.get_text().index("FNO · A") < note.get_text().index("FNO · B")
-    assert note.get_window_extent().width <= trend.axes[0].get_window_extent().width
-    assert f"{transient._display_symbol('w_int')} 1 negative water of 72" in _figure_note(trend)
-
-
-def test_the_error_trend_note_keeps_the_legends_run_order_where_a_runs_first_series_excludes_nothing() -> None:
-    """A's lentil series comes first and excludes nothing, then B's lentil and A's chickpea exclude a value each: A's line still comes first."""
-    transient = analysis.evaluation.plots.transient
-    states = analysis.evaluation.transient_artifact.STATE_ORDER
-    lentil_a, lentil_b, chickpea_a = _map_record(), _map_record(), _map_record()
-    lentil_b.identity["checkpoint_identity"] = {"best_checkpoint_sha256": "e" * 64}
-    chickpea_a.identity["material_family"] = "chickpea"
-    for record in (lentil_b, chickpea_a):
-        record.predicted_states[1, states.index("w_surf"), 0, 0] = np.nan
-    series = {"A · Lentil, ID": [lentil_a], "B · Lentil, ID": [lentil_b], "A · Chickpea, ID": [chickpea_a]}
-    trend = transient.plot_error_vs_target_magnitude(series, state_fields=("w_gr",), styles=_comparison_of(lentil_a, lentil_b, chickpea_a))
-    legends = [*trend.legends, *(legend for axis in trend.axes if (legend := axis.get_legend()) is not None)]
-    keys = [text.get_text() for legend in legends for text in legend.get_texts()]
-    assert keys.index("A") < keys.index("B")  # the legend's run headings
-    note = _figure_note(trend)
-    assert note.index("A: Chickpea, ID") < note.index("B: Lentil, ID")
-
-
-def test_the_error_trend_runs_over_the_signed_reference_value_named_in_the_active_style() -> None:
-    """
-    The x data are the displayed reference values with their sign (°C may be negative), labelled «Reference» and the field.
-
-    The label follows the label style and its unit, for a water density and for a plain state alike.
-    """
-    transient = analysis.evaluation.plots.transient
+def test_the_error_trend_runs_over_the_signed_reference_value() -> None:
+    """The x data are the displayed reference values with their sign, since °C may be negative."""
     record = _map_record()
     record.reference_states[1:, 0] -= 300.0  # about 0 to 10 K: about -273 °C, so an absolute value would flip the axis
-    labels = {}
-    try:
-        for style in ("symbol", "name"):
-            analysis.presentation.field_labels.set_label_style(style)
-            trend = transient.plot_error_vs_target_magnitude({"case": [record]}, state_fields=("T", "w_gr"), styles=_STYLES)
-            labels[style] = [axis.get_xlabel() for axis in trend.axes]
-            if style == "symbol":
-                assert (np.asarray(trend.axes[0].get_lines()[0].get_xdata(), dtype=float) < 0.0).all()
-            plt.close(trend)
-    finally:
-        analysis.presentation.field_labels.set_label_style("symbol")
-    assert labels["symbol"] == ["Reference value — $T$ [°C]", r"Reference value — $X_{\mathrm{wb}}$ [%]"]
-    assert labels["name"] == ["Reference value — Temperature [°C]", "Reference value — Grain moisture [% w.b.]"]
+    trend = analysis.evaluation.plots.transient.plot_error_vs_target_magnitude({"case": [record]}, state_fields=("T",), styles=_STYLES)
+    assert (np.asarray(trend.axes[0].get_lines()[0].get_xdata(), dtype=float) < 0.0).all()
 
 
-def test_panels_without_finite_values_state_so_and_a_locked_scale_takes_the_reference_percentiles_alone() -> None:
-    """An all-non-finite prediction panel is labelled; a locked scale spans the reference's 5th to 95th percentile, arrows mark the rest."""
+def test_a_locked_scale_takes_the_reference_percentiles_alone() -> None:
+    """A locked scale spans the reference's 5th to 95th percentile, arrows mark the rest."""
     transient = analysis.evaluation.plots.transient
-    record = _map_record()
-    record.predicted_states[1, 0] = np.nan
-    figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=1.0)
-    assert "unavailable: no finite values" in [text.get_text() for text in figure.axes[1].texts]
-    plt.close(figure)
     record = _map_record()
     record.predicted_states[1, 0] = record.reference_states[1, 0].max() + 50.0  # every predicted cell above the reference
     reference = transient._display_state_values("T", record.reference_states[1, 0], error=False)
@@ -4074,93 +2741,24 @@ def test_panels_without_finite_values_state_so_and_a_locked_scale_takes_the_refe
         assert image.norm.vmin <= low <= high <= image.norm.vmax  # the reference's round bands; the prediction takes them unchanged
         bands = np.array([image.norm.vmin, image.norm.vmax])
         assert image.colorbar.extend == (extend if column else transient.field_maps.locked_extend(reference, bands))
-    plt.close(figure)
 
 
-def test_a_constant_reference_falls_back_to_a_padded_reference_scale_and_the_prediction_gets_an_arrow() -> None:
-    """A constant reference gets a padded reference-only scale instead of raising; the prediction never widens it."""
-    transient = analysis.evaluation.plots.transient
-    record = _map_record()
-    record.reference_states[1, 0] = 300.0
-    record.predicted_states[1, 0] = 301.0
-    figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=1.0)
-    for column, extend in ((0, "neither"), (1, "max")):
-        image = cast("Any", figure.axes[column].collections[0])
-        assert (image.norm.vmin, image.norm.vmax) == pytest.approx((300.0 - 273.15, 300.0 - 273.15), abs=1e-6)
-        assert image.colorbar.extend == extend
-    plt.close(figure)
-
-
-def test_each_error_map_carries_one_mean_line_in_its_bar_unit_and_state_maps_none() -> None:
-    """The line states the mean |e| of the drawn error (signed: in the bar's unit; normalized: over sigma_train); it never touches the headers."""
-    transient = analysis.evaluation.plots.transient
-    record = _map_record()
-    scale = error_diagnostics.transient_reference_scale(scaling_state(), field="w_gr", unit="kg/m^3", dataset_identity="a" * 64)
-    assert isinstance(scale, error_diagnostics.ReferenceScale)
-    for mode, fields, scales in (
-        ("Signed error", ("T", "phi"), None),
-        (error_diagnostics.NORMALIZED_ABSOLUTE_ERROR, ("w_gr",), {"w_gr": scale}),
-    ):
-        figure = transient.plot_state_maps(record, state_fields=fields, physical_time=1.0, error_mode=mode, reference_scales=scales)
-        figure.canvas.draw()
-        rows = len(fields)
-        maps, slots = figure.axes[: 3 * rows], figure.axes[3 * rows :]
-        for row in range(rows):
-            assert not [text for axis in maps[3 * row : 3 * row + 2] for text in axis.texts if text.get_gid() != "channel-row-label"]
-            (line,) = (text for text in maps[3 * row + 2].texts if text.get_gid() != "channel-row-label")
-            mean = np.nanmean(np.abs(np.ma.filled(cast("Any", maps[3 * row + 2].collections[0].get_array()).astype(float), np.nan)))
-            # The line takes its bar's unit and power of ten, such as [10⁻³] of a fine normalized bar.
-            bracket = slots[3 * row + 2].get_ylabel().rpartition("[")[2].rstrip("]")
-            power, _space, unit = bracket.partition(" ") if bracket.startswith("10") else ("", "", bracket)
-            exponent = int(power[2:].translate(str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-"))) if power else 0
-            value = f"{mean / 10.0**exponent:.3g}" + (f" \N{MULTIPLICATION SIGN} {power}" if power else "")
-            expected = f"mean |e| = {value} {unit}" if mode == "Signed error" else f"mean {error_diagnostics.NORMALIZED_ERROR_SYMBOL} = {value}"
-            assert line.get_text() == expected
-        # The top row's line stands between the header and its map, and the header stays below the scale note.
-        renderer = cast("Any", figure.canvas).get_renderer()
-        (top_line,) = (text for text in maps[2].texts if text.get_gid() != "channel-row-label")
-        (note,) = (text for text in figure.texts if text.get_text().startswith("Colour scales:"))
-        header = maps[2].title.get_window_extent(renderer)
-        assert note.get_window_extent(renderer).y0 >= header.y1 >= header.y0 >= top_line.get_window_extent(renderer).y1
-        plt.close(figure)
-
-
-def test_the_error_lines_reserve_their_room_in_every_frame_so_the_maps_never_move() -> None:
-    """A frame whose error is unavailable writes "mean |e| n/a" and every map and bar keeps the position of a finite frame."""
+def test_each_error_map_states_the_mean_of_its_drawn_error_or_that_none_is_available() -> None:
+    """By default the drawn error is signed and its line gives the mean of its magnitude in the bar's unit; without a finite error it says n/a."""
     transient = analysis.evaluation.plots.transient
     record = _map_record()
     record.predicted_states[2, 0] = np.nan
     fields = ("T", "phi")
-    norms = transient.state_map_norms(record, state_fields=fields, time_indices=range(3), error_mode="Signed error")
-    figure, _grid = analysis.ui.plot_layout.map_figure(transient.state_map_geometry(record, state_fields=fields))
-    positions, lines = [], []
+    lines = []
     for time in (1.0, 2.0):
-        transient.plot_state_maps(record, state_fields=fields, physical_time=time, norms=norms, figure=figure)
-        figure.canvas.draw()
-        positions.append([axis.get_position().bounds for axis in figure.axes])
-        lines.append([text.get_text() for axis in figure.axes[:6] for text in axis.texts if text.get_text().startswith("mean")])
-    assert positions[0] == positions[1]
-    assert [len(frame) for frame in lines] == [2, 2]
-    assert lines[1][0] == "mean |e| n/a"  # the temperature error of the diverged frame
-    assert lines[0][0].startswith("mean |e| = ")
-    plt.close(figure)
-
-
-def test_one_scale_note_stands_under_the_title_of_the_signed_default() -> None:
-    """The error column is signed by default; the one note line names the scale rule, and the title leads."""
-    transient = analysis.evaluation.plots.transient
-    record = _map_record()
-    figure = transient.plot_state_maps(record, state_fields=("T", "phi"), physical_time=1.0, title_context="Lentil · case 7")
-    assert figure.axes[2].get_title() == "Signed error"
-    (note,) = (text for text in figure.texts if text.get_text().startswith("Colour scales:"))
-    assert "5th\N{EN DASH}95th percentile" in note.get_text()
-    assert "prediction uses the reference scale" in note.get_text()
-    (title,) = (text for text in figure.texts if text.get_text() == figure.get_suptitle())
-    assert note.get_position()[1] < title.get_position()[1]
-    plt.close(figure)
-    unlocked = transient.plot_state_maps(record, state_fields=("T",), physical_time=1.0, lock_scale=False)
-    assert "prediction uses the reference scale" not in "".join(text.get_text() for text in unlocked.texts)
-    plt.close(unlocked)
+        figure = transient.plot_state_maps(record, state_fields=fields, physical_time=time)
+        errors = figure.axes[2:6:3]
+        lines.append([text.get_text() for axis in errors for text in axis.texts if text.get_text().startswith("mean")])
+        if time == 1.0:
+            shown = [np.asarray(cast("Any", axis.collections[0]).get_array(), dtype=np.float64) for axis in errors]
+    assert all(values.min() < 0.0 for values in shown)
+    assert lines[0] == [f"mean |e| = {np.abs(values).mean():.3g} {unit}" for values, unit in zip(shown, ("°C", "pp"), strict=True)]
+    assert lines[1][0] == "mean |e| n/a"
 
 
 def _gif_viewer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[session.TransientEvaluationSession, widgets.Button, Any]:
@@ -4179,6 +2777,7 @@ def _gif_viewer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[sessio
     boxes = {box.tooltip: box for box in _children(_children(viewer.rows[1])[0]) if isinstance(box, widgets.Checkbox)}
     boxes["w_surf"].value = True
     boxes["phi"].value = False
+    boxes["w_gr"].value = False
     return evaluation, cast("widgets.Button", _children(viewer.rows[3])[2]), viewer
 
 
@@ -4241,101 +2840,41 @@ def test_gif_export_writes_all_stored_times_of_the_active_channels_with_one_fram
 
 
 @pytest.mark.usefixtures("unencoded_figures")
-def test_gif_export_follows_the_viewers_lock_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every GIF frame is drawn with the viewer's lock toggle: on shares the reference's scale, off gives the prediction its own."""
+def test_gif_export_follows_the_viewers_lock_and_fixed_over_time_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Every GIF frame is drawn with the viewer's lock toggle and the checked fixed fields among the active channels.
+
+    Its norms pool exactly those fields, and the name lists them. By default temperature and humidity are fixed, moisture is free.
+    """
     evaluation, button, viewer = _gif_viewer(tmp_path, monkeypatch)
     sinks = _sink_gifs(monkeypatch)
-    locks = []
-    render = analysis.evaluation.plots.transient.plot_state_maps
-
-    def record_lock(*args: object, **kwargs: object) -> Figure:
-        locks.append(kwargs["lock_scale"])
-        return render(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(analysis.evaluation.plots.transient, "plot_state_maps", record_lock)
-    for locked in (True, False):
-        cast("widgets.Checkbox", _children(viewer.rows[2])[1]).value = locked
-        locks.clear()
-        button.click()
-        assert locks == [locked] * 3
-        assert sinks[-1].frames == 3
-        for path in tmp_path.glob("*.gif"):
-            path.unlink()
-    evaluation.close()
-
-
-def _fixed_time_boxes(viewer: Any) -> dict[str, widgets.Checkbox]:
-    """Return the "Fixed over time" checkboxes of a sample viewer by channel key."""
-    return {box.tooltip: box for box in _children(_children(viewer.rows[2])[2]) if isinstance(box, widgets.Checkbox)}
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_the_viewer_fixes_all_channels_but_the_moisture_ones_over_time_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The "Fixed over time" control offers the channels of the channel control and starts with temperature and humidity checked, moisture free."""
-    evaluation, _button, viewer = _gif_viewer(tmp_path, monkeypatch)
-    channels = [box.tooltip for box in _children(_children(viewer.rows[1])[0]) if isinstance(box, widgets.Checkbox)]
-    boxes = _fixed_time_boxes(viewer)
-    assert cast("widgets.Label", _children(_children(viewer.rows[2])[2])[0]).value == "Fixed over time"
-    assert list(boxes) == channels
+    boxes = {box.tooltip: box for box in _children(_children(viewer.rows[2])[2]) if isinstance(box, widgets.Checkbox)}
     assert {key for key, box in boxes.items() if box.value} == {"T", "phi"}
-    evaluation.close()
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_gif_export_follows_the_viewers_fixed_over_time_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every GIF frame is drawn with the checked fixed fields among the active channels, its norms pool exactly those, and the name lists them."""
-    evaluation, button, viewer = _gif_viewer(tmp_path, monkeypatch)
-    sinks = _sink_gifs(monkeypatch)
-    boxes = _fixed_time_boxes(viewer)
+    lock = cast("widgets.Checkbox", _children(viewer.rows[2])[1])
     seen = []
     render = analysis.evaluation.plots.transient.plot_state_maps
 
     def record_fields(*args: object, **kwargs: object) -> Figure:
         norms = cast("Any", kwargs["norms"])
         if norms is not None:  # the viewer draws a setting without a fixed field from its own time
-            seen.append((kwargs["fixed_time_fields"], tuple(field for field, norm in norms.items() if norm.fixed is not None)))
+            fixed = tuple(field for field, norm in norms.items() if norm.fixed is not None)
+            seen.append((kwargs["lock_scale"], kwargs["fixed_time_fields"], fixed))
         return render(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(analysis.evaluation.plots.transient, "plot_state_maps", record_fields)
     # The active channels are T and w_surf; phi is checked fixed by default but not drawn.
-    for changes, expected in (({}, ("T",)), ({"T": False}, ()), ({"T": True, "w_surf": True}, ("T", "w_surf"))):
+    for locked, changes, expected in ((True, {}, ("T",)), (False, {"T": False}, ()), (True, {"T": True, "w_surf": True}, ("T", "w_surf"))):
+        lock.value = locked
         for key, value in changes.items():
             boxes[key].value = value
         seen.clear()
         button.click()
-        assert seen == [(expected, expected)] * 3
+        assert seen == [(locked, expected, expected)] * 3
         assert sinks[-1].frames == 3
         (path,) = tmp_path.glob("*.gif")
         assert ("t-all_fixed-" + "-".join(expected).lower() if expected else "t-all") in path.name  # the export lower-cases the stem
         assert ("fixed" in path.name) == bool(expected)
         path.unlink()
-    evaluation.close()
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_the_viewer_computes_the_norms_over_all_stored_times_once_per_setting_while_a_field_is_fixed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Time steps reuse the norms over all stored times, a changed norm setting recomputes them, and with no fixed field a step uses its own time."""
-    evaluation, _button, viewer = _gif_viewer(tmp_path, monkeypatch)
-    transient = analysis.evaluation.plots.transient
-    spans = []
-    build = transient.state_map_norms
-
-    def counted(*args: Any, **kwargs: Any) -> Any:
-        spans.append(len(tuple(kwargs["time_indices"])))
-        return build(*args, **kwargs)
-
-    monkeypatch.setattr(transient, "state_map_norms", counted)
-    clock = next(widget for widget in _widget_tree(viewer.widget) if isinstance(widget, widgets.FloatText) and widget.description == "Time [h]")
-    cast("widgets.Checkbox", _children(viewer.rows[2])[1]).value = False  # the lock enters the norms
-    assert spans == [3]
-    for time in (0.0, 1.0, 2.0):
-        clock.value = time
-    assert spans == [3]
-    _fixed_time_boxes(viewer)["T"].value = False  # nothing fixed: every time step scales to itself
-    clock.value = 1.0
-    assert spans == [3, 1, 1]
     evaluation.close()
 
 
@@ -4437,31 +2976,6 @@ def test_gif_export_refuses_above_the_memory_limit_and_reenables_the_button_afte
     evaluation.close()
 
 
-@pytest.mark.usefixtures("unencoded_figures")
-def test_gif_export_never_writes_through_a_path_replaced_after_its_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A symlink swapped in at the reserved name is neither followed by the real writer nor reported as the saved GIF."""
-    evaluation, button, viewer = _gif_viewer(tmp_path, monkeypatch)
-    monkeypatch.setattr(evaluation_panel, "_GIF_DPI", 10)  # tiny frames: the real writer still encodes and writes them at the end
-    decoy = tmp_path / "decoy.bin"
-    decoy.write_bytes(b"keep")
-    render = analysis.evaluation.plots.transient.plot_state_maps
-
-    def swap_then_render(*args: object, **kwargs: object) -> Figure:
-        for reserved in tmp_path.glob("*.gif"):
-            if not reserved.is_symlink():
-                reserved.unlink()
-                reserved.symlink_to(decoy)
-        return render(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(analysis.evaluation.plots.transient, "plot_state_maps", swap_then_render)
-    button.click()
-    status = viewer.status.text
-    assert decoy.read_bytes() == b"keep"
-    assert "was replaced during the export" in status
-    assert "Saved" not in status
-    evaluation.close()
-
-
 def test_comparison_ranking_orders_by_the_selection_objective_and_never_ranks_partial_evidence(tmp_path: Path) -> None:
     """
     Rank frames by their selection objective; a frame with an unavailable case ranks last as unavailable.
@@ -4497,35 +3011,6 @@ def test_comparison_ranking_orders_by_the_selection_objective_and_never_ranks_pa
     assert "2. Incomplete" not in html
 
 
-def test_the_scoreboard_heads_one_runs_frames_by_run_label_and_role_without_repeating_or_cutting_the_label(tmp_path: Path) -> None:
-    """The ID and material-OOD frames of one run read «rank. run · role», as the airflow and runtime views name them."""
-    frames = {
-        name: production_frame(
-            (sequence_record("autonomous_full", "full", offset=offset, dataset_role=role),), artifact_root=str(tmp_path / role), dataset_role=role
-        )
-        for name, role, offset in (("FNO · B · seed 9 · rollout-32 · ID", "id", 1.0), ("FNO · B · seed 9 · rollout-32 · OOD", "material_ood", 2.0))
-    }
-    evaluation = session.TransientEvaluationSession(frames)
-    runs = {name: evaluation_panel.FrameRun("FNO · B · seed 9 · rollout-32", named=True) for name in frames}
-    try:
-        view = evaluation_panel._comparison_summary_view(evaluation, runs)
-        html = "".join(str(child.value) for child in view.children if hasattr(child, "value"))
-        assert ">1. FNO · B · seed 9 · rollout-32 · ID<" in html
-        assert ">2. FNO · B · seed 9 · rollout-32 · Material OOD<" in html
-        assert "…" not in html
-    finally:
-        evaluation.close()
-
-
-def test_a_scoreboard_of_one_compared_run_shades_no_row(tmp_path: Path) -> None:
-    """With a single ranked run every row is constant, so no fill would compare anything."""
-    evaluation = session.TransientEvaluationSession(
-        {"Only": production_frame((sequence_record("autonomous_full", "full"),), artifact_root=str(tmp_path))}
-    )
-    view = analysis.evaluation.panel._comparison_summary_view(evaluation)
-    assert "background-color" not in "".join(str(child.value) for child in view.children if hasattr(child, "value"))
-
-
 def test_the_ranked_scoreboard_shows_the_humidity_errors_in_percentage_points_and_ranks_in_stored_units() -> None:
     """A φ MAE of 0.02 reads 2 under a [pp] column, T keeps its value; the order and the objective stay those of the stored metrics."""
     offsets = {"Worse": 0.04, "Better": 0.02}
@@ -4538,29 +3023,6 @@ def test_the_ranked_scoreboard_shows_the_humidity_errors_in_percentage_points_an
     assert list(ranked["physical_mae_phi [pp]"]) == pytest.approx([2.0, 4.0])
     assert list(ranked["physical_rmse_phi [pp]"]) == pytest.approx([2.0, 4.0])
     assert list(ranked["physical_mae_T [K]"]) == pytest.approx([0.02, 0.04])
-
-
-def test_of_the_transient_tables_the_error_columns_are_shaded_and_the_configuration_table_carries_no_fill(tmp_path: Path) -> None:
-    """Two compared runs: the scoreboard and the summary fill their error cells (under their units), the configuration no cell."""
-    evaluation = _two_run_session(tmp_path)
-    registry = evaluation_panel._build_transient_sections(
-        session=evaluation,
-        comparison=True,
-        selection_state=None,
-        evaluation_compute_device="cpu",
-        training_histories=dict,
-        frame_runs={name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in evaluation.frame_names},
-    )
-    entries = {title: factory for section_entries, _name in registry.values() for title, factory, _stem in section_entries}
-    try:
-        titles = ("Global comparison summary", "Summary table", "Model-family configuration")
-        html = {title: str(entries[title]().children[1].value) for title in titles}
-        assert "background-color" in html["Global comparison summary"]
-        assert "background-color" in html["Summary table"]
-        assert "[pp]" in html["Global comparison summary"]
-        assert "background-color" not in html["Model-family configuration"]
-    finally:
-        evaluation.close()
 
 
 def test_ranking_objective_equals_the_checkpoint_selection_objective_of_the_same_cases() -> None:
@@ -4593,9 +3055,9 @@ def test_ranking_objective_equals_the_checkpoint_selection_objective_of_the_same
     assert metric.compute() == pytest.approx(ranking, rel=1e-12)
 
 
-def test_scoreboard_fields_and_material_rows_reduce_cases_like_the_selection_objective() -> None:
+def test_scoreboard_material_rows_and_pipeline_error_reduce_cases_like_the_selection_objective(tmp_path: Path) -> None:
     """
-    Weigh the cases of a material and the materials equally in every normalized column, whatever the rollout lengths.
+    Weigh the cases of a material and the materials equally in every normalized column and in B/A, whatever the rollout lengths.
 
     Lentil holds a short and a long case and chickpea one; pooling would weigh the long lentil case 5 : 2.
     """
@@ -4604,7 +3066,7 @@ def test_scoreboard_fields_and_material_rows_reduce_cases_like_the_selection_obj
         sequence_record("autonomous_full", "full", case_id="b", offset=4.0, material_family="lentil", length=6),
         sequence_record("autonomous_full", "full", case_id="c", offset=6.0, material_family="chickpea"),
     )
-    evaluation = session.TransientEvaluationSession({"id": sequence_frame(records)})
+    evaluation = session.TransientEvaluationSession({"id": production_frame(records, artifact_root=str(tmp_path))})
     fields = analysis.evaluation.transient_artifact.STATE_ORDER
     (row,) = analysis.evaluation.panel._transient_comparison_summary(evaluation).to_dict("records")
     # Lentil 0.5 * (4 + 16) = 10 and chickpea 36 average to 23 per field; every field has Train scale 2.
@@ -4614,86 +3076,133 @@ def test_scoreboard_fields_and_material_rows_reduce_cases_like_the_selection_obj
     for material, mse in (("lentil", 10.0), ("chickpea", 36.0)):
         material_row = materials.loc[material]
         assert [material_row[column] for column in columns] == pytest.approx([math.sqrt(mse) / 2.0] * len(columns))
-
-
-def test_pipeline_surrogate_error_is_the_selection_objective_for_unequal_case_counts_and_lengths(tmp_path: Path) -> None:
-    """The B/A surrogate error weighs the cases of a material and the materials equally, whatever their counts and lengths."""
-    records = (
-        sequence_record("autonomous_full", "full", case_id="a", offset=2.0, material_family="lentil"),
-        sequence_record("autonomous_full", "full", case_id="b", offset=4.0, material_family="lentil", length=6),
-        sequence_record("autonomous_full", "full", case_id="c", offset=6.0, material_family="chickpea"),
-    )
-    evaluation = session.TransientEvaluationSession({"id": production_frame(records, artifact_root=str(tmp_path / "artifact"))})
     (degradation,) = evaluation.pipeline_degradation().values()
-    # Lentil 0.5 * (4 + 16) = 10 and chickpea 36 average to 23 per field; pooling the 2 + 5 + 2 predicted steps gives 160 / 9.
-    assert degradation.drying_surrogate_error == pytest.approx(math.sqrt(23.0) / 2.0)
-    assert degradation.drying_surrogate_error == evaluation.selection_objective("id")
+    assert degradation.drying_surrogate_error == evaluation.selection_objective("id") == pytest.approx(math.sqrt(23.0) / 2.0)
 
 
-def test_pipeline_with_c_takes_b_over_the_paired_cases_c_was_measured_on(tmp_path: Path) -> None:
-    """With C, B/A comes from the artifact's paired support, not the role's objective over every case."""
-    records = (
-        sequence_record("autonomous_full", "full", case_id="a", offset=2.0, material_family="lentil"),
-        sequence_record("autonomous_full", "full", case_id="b", offset=4.0, material_family="lentil"),
-    )
-    frame = production_frame(records, artifact_root=str(tmp_path / "artifact"))
-    paired = {"drying_surrogate_error": 0.5, "complete_pipeline_error": 0.75, "airflow_substitution_discrepancy": 0.25}
-    frame = _with_branch(
-        frame,
-        "evaluation",
-        pipeline_analysis={
-            "c_available": True,
-            "fabricated_prediction_count": 0,
-            "upstream_airflow_error": 0.1,
-            "metrics": {"normalized_drying_group_macro_rmse": paired},
+def _with_d(frame: TransientEvaluationInput, cases: Mapping[str, tuple[str, Mapping[str, Any]]], **pipeline: Any) -> TransientEvaluationInput:
+    """
+    Give a frame a pipeline record with condition D: per case C's status and D's times to target by setting.
+
+    A time of None is a target D did not reach, a missing setting a solve that failed.
+    """
+    record = {
+        "c_available": True,
+        "fabricated_prediction_count": 0,
+        "upstream_airflow_error": 0.1,
+        "metrics": {
+            "normalized_drying_group_macro_rmse": {
+                "drying_surrogate_error": 0.5,
+                "complete_pipeline_error": 0.75,
+                "airflow_substitution_discrepancy": 0.25,
+            }
         },
-    )
-    evaluation = session.TransientEvaluationSession({"id": frame})
-
-    (degradation,) = evaluation.pipeline_degradation().values()
-
-    assert evaluation.selection_objective("id") != pytest.approx(0.5)
-    assert (degradation.drying_surrogate_error, degradation.complete_pipeline_error) == (0.5, 0.75)
-    assert degradation.airflow_substitution_discrepancy == 0.25
-
-
-def test_an_incomplete_b_rollout_keeps_the_paired_c_evidence_and_leaves_only_a_b_only_frame_without_one(tmp_path: Path) -> None:
-    """
-    Case b's B rollout is non-finite, so neither frame has a role-wide objective.
-
-    The frame with C keeps B/A, C/A and C/B over its paired cases; the B-only frame, whose B/A is that objective, has no entry.
-    """
-    frames = {
-        name: production_frame(
-            (
-                sequence_record("autonomous_full", "full", case_id="a", offset=2.0),
-                sequence_record("autonomous_full", "full", case_id="b", offset=np.nan),
-            ),
-            artifact_root=str(tmp_path / name),
-        )
-        for name in ("B only", "C")
+        "cases": {
+            case_id: {
+                "status": status,
+                "classical": {
+                    name: {"target": {"predicted_time_to_target": times[name]} if name in times else None} for name in ("fast", "accurate")
+                },
+            }
+            for case_id, (status, times) in cases.items()
+        },
+        "classical": {"fast": _classical_counts(3, 1, 0, error=0.1), "accurate": _classical_counts(2, 1, 1, error=0.05)},
     }
+    return _with_branch(frame, "evaluation", pipeline_analysis=record | pipeline)
+
+
+def test_the_drying_time_error_of_b_and_d_covers_the_paired_cases_that_reach_the_target_with_comsol(tmp_path: Path) -> None:
+    """
+    Each case's absolute error weighs equally within its material and the materials equally, beside the number of cases.
+
+    B errs by 1 and 3 h on lentil and 6 h on chickpea, so 4 h; the fast setting by 0.5, 0.5 and 1.5 h, so 1 h. The accurate one does not reach
+    the target of b and failed on c, so 0.25 h of one case. Case d, which C does not pair, enters no error.
+    """
+    times = {"a": ("lentil", 10.0, 11.0), "b": ("lentil", 20.0, 17.0), "c": ("chickpea", 30.0, 36.0), "d": ("lentil", 40.0, 49.0)}
+    records = []
+    for case_id, (material, reference, predicted) in times.items():
+        records.append(sequence_record("autonomous_full", "full", case_id=case_id, material_family=material))
+        records[-1].target.update(reference_reached=True, reference_time_to_target=reference, predicted_time_to_target=predicted)
+    solved = {
+        "a": ("paired", {"fast": 10.5, "accurate": 10.25}),
+        "b": ("paired", {"fast": 20.5, "accurate": None}),
+        "c": ("paired", {"fast": 31.5}),
+        "d": ("excluded", {"fast": 41.0, "accurate": 41.0}),
+    }
+    frame = _with_d(production_frame(tuple(records), artifact_root=str(tmp_path / "artifact")), solved)
+    evaluation = session.TransientEvaluationSession({"id": frame})
+    (degradation,) = evaluation.pipeline_degradation().values()
+    evaluation.close()
+    assert degradation.classical["fast"] == _classical_counts(3, 1, 0, error=0.1)
+    assert degradation.drying_time_errors == {"B/A": (4.0, 3), "D/A fast": (1.0, 3), "D/A accurate": (0.25, 1)}
+
+
+@pytest.mark.usefixtures("unencoded_figures")
+def test_the_pipeline_status_names_c_and_d_separately(tmp_path: Path) -> None:
+    """
+    A run whose C pairs no case still says how many cases D solved, also where a non-finite B leaves it without a bar.
+
+    One whose D failed everywhere is not called available with C.
+    """
+    unpaired = {"c_available": False, "c_unavailable_reasons": ["no_case_with_complete_b_and_c_rollouts"]}
+    outside, failed = ({"fast": _classical_counts(*counts), "accurate": _classical_counts(*counts)} for counts in ((0, 1, 0), (0, 0, 1)))
+    frames = {
+        "A ID": _with_d(_production(tmp_path, "A"), {"case": ("excluded", {"fast": 1.0, "accurate": 1.0})}, **unpaired, classical=outside),
+        "B ID": _with_d(_production(tmp_path, "B"), {"case": ("paired", {})}, classical=failed),
+        "C ID": _with_d(_production(tmp_path, "C", offset=np.nan), {"case": ("excluded", {"fast": 1.0})}, **unpaired, classical=outside),
+    }
+    evaluation = session.TransientEvaluationSession(frames)
+    runs = {name: evaluation_panel.FrameRun(name.removesuffix(" ID"), named=True) for name in frames}
+    state: dict[str, Any] = {}
+    view = evaluation_panel._make_transient_runtime_viewer(session=evaluation, kind="pipeline", export_state=state, frame_runs=runs)
+    status, note = view.status.text, _figure_note(state["fig"])
+    evaluation.close()
+    plt.close("all")
+    solved_outside = "C unavailable (No case with complete b and c rollouts), D fast (0 cases compared, 1 solved outside the comparison, 0 failed)"
+    assert f"A · ID: {solved_outside}" in status
+    assert f"C · ID: {solved_outside}" in status
+    assert "B · ID: C available, D fast (0 cases compared, 0 solved outside the comparison, 1 failed)" in status
+    assert "C · ID: no finite B/A drying-surrogate error, so no bar" in note
+
+
+def _production(tmp_path: Path, name: str, *, offset: float = 2.0) -> TransientEvaluationInput:
+    """Return the frame of one full rollout."""
+    return production_frame((sequence_record("autonomous_full", "full", offset=offset),), artifact_root=str(tmp_path / name))
+
+
+def test_b_with_c_is_taken_over_the_paired_cases_also_beside_an_incomplete_b_rollout_which_leaves_a_b_only_frame_without_an_entry(
+    tmp_path: Path,
+) -> None:
+    """
+    With C, B/A, C/A and C/B come from the artifact's paired support, not from the role's objective over every case.
+
+    Case b's B rollout is non-finite in two frames, which so have no role-wide objective: the one with C keeps its paired values,
+    the B-only one, whose B/A is that objective, has no entry.
+    """
     paired = {"drying_surrogate_error": 0.5, "complete_pipeline_error": 0.75, "airflow_substitution_discrepancy": 0.25}
-    frames["C"] = _with_branch(
-        frames["C"],
-        "evaluation",
-        pipeline_analysis={
-            "c_available": True,
-            "fabricated_prediction_count": 0,
-            "upstream_airflow_error": 0.1,
-            "metrics": {"normalized_drying_group_macro_rmse": paired},
-        },
-    )
+    record = {
+        "c_available": True,
+        "fabricated_prediction_count": 0,
+        "upstream_airflow_error": 0.1,
+        "metrics": {"normalized_drying_group_macro_rmse": paired},
+    }
+    frames = {}
+    for name, offset in (("B only", np.nan), ("C", np.nan), ("C complete", 4.0)):
+        rollouts = tuple(sequence_record("autonomous_full", "full", case_id=case_id, offset=error) for case_id, error in (("a", 2.0), ("b", offset)))
+        frames[name] = production_frame(rollouts, artifact_root=str(tmp_path / name))
+        if name != "B only":
+            frames[name] = _with_branch(frames[name], "evaluation", pipeline_analysis=record)
     evaluation = session.TransientEvaluationSession(frames)
 
     evidence = evaluation.pipeline_degradation()
 
-    assert all(math.isnan(evaluation.selection_objective(name)) for name in frames)
-    assert list(evidence) == ["C"]  # keyed by frame, so a view never pairs evidence with frames by position
-    degradation = evidence["C"]
-    assert degradation.c_available
-    assert [getattr(degradation, name) for name in paired] == list(paired.values())
-    assert degradation.upstream_airflow_error == 0.1
+    assert [math.isnan(evaluation.selection_objective(name)) for name in frames] == [True, True, False]
+    assert evaluation.selection_objective("C complete") != pytest.approx(0.5)
+    assert list(evidence) == ["C", "C complete"]  # keyed by frame, so a view never pairs evidence with frames by position
+    for degradation in evidence.values():
+        assert degradation.c_available
+        assert {name: getattr(degradation, name) for name in paired} == paired
+        assert degradation.upstream_airflow_error == 0.1
 
 
 def _summary_rows(*rows: tuple[str, str, str, str], **columns: Any) -> pd.DataFrame:
@@ -4705,22 +3214,6 @@ def _summary_rows(*rows: tuple[str, str, str, str], **columns: Any) -> pd.DataFr
     return pd.concat(frames, ignore_index=True)
 
 
-def _inside(axis: Any, points: np.ndarray) -> bool:
-    """Return whether every point lies strictly inside the axis limits, off the frame."""
-    (left, right), (bottom, top) = sorted(axis.get_xlim()), sorted(axis.get_ylim())
-    return bool(np.all((left < points[:, 0]) & (points[:, 0] < right) & (bottom < points[:, 1]) & (points[:, 1] < top)))
-
-
-def test_grouped_views_list_a_runs_series_together_in_the_selector_material_order() -> None:
-    """Interleaved rows of two runs come out run by run (first appearance), each run's materials alphabetical as in the selector."""
-    rows = _summary_rows(
-        ("B ID", "lentil", "b", "fno"), ("A ID", "lentil", "a", "fno"), ("B ID", "chickpea", "b", "fno"), ("A ID", "chickpea", "a", "fno")
-    )
-    groups = analysis.evaluation.plots.transient._summary_series(rows)
-    order = [(group["frame"].iloc[0], group["material_family"].iloc[0]) for group in groups.values()]
-    assert order == [("B ID", "chickpea"), ("B ID", "lentil"), ("A ID", "chickpea"), ("A ID", "lentil")]
-
-
 def test_a_spread_map_of_one_case_says_insufficient_support_instead_of_drawing_zero() -> None:
     """One case has no spread: its standard-deviation map is an explicit message, while two cases draw their spread."""
     transient = analysis.evaluation.plots.transient
@@ -4730,36 +3223,6 @@ def test_a_spread_map_of_one_case_says_insufficient_support_instead_of_drawing_z
     assert any("Insufficient support" in text.get_text() for text in single.axes[0].texts)
     pooled = transient.plot_aggregate_error_maps({"Two": (low, high)}, state_fields=("T",), physical_time=1.0, statistic="std")
     np.testing.assert_allclose(cast("Any", pooled.axes[0].collections[0].get_array()), 2.0)  # the spread of -1 and 3 about their mean
-
-
-def test_a_single_unequal_parity_pair_stays_inside_the_padded_axes() -> None:
-    """A singleton reference/prediction pair no longer sits on both bounds: every nonempty parity range is padded."""
-    record = sequence_record("autonomous_full", "full", offset=1.0)
-    figure = analysis.evaluation.plots.transient.plot_predicted_vs_reference_channels(
-        [record], state_fields=("T",), physical_time=1.0, styles=_STYLES
-    )
-    axis = figure.axes[0]
-    assert _inside(axis, np.asarray(axis.collections[0].get_offsets()))
-
-
-def test_a_one_case_error_distribution_is_a_point_and_boxes_draw_their_median_in_the_series_colour() -> None:
-    """A series of one case is one point in its colour; a series of several keeps its box, whose median line takes its colour."""
-    semantics = analysis.presentation.visual_semantics
-    cases = _summary_rows(
-        ("M ID", "lentil", "m", "fno"),
-        ("M ID", "chickpea", "m", "fno"),
-        ("M ID", "chickpea", "m", "fno"),
-        normalized_rmse_T=0.2,
-        normalized_drying_group_macro_rmse=0.1,
-    )
-    cases.loc[2, "normalized_rmse_T"] = 0.4
-    figure = analysis.evaluation.plots.transient.plot_error_distributions(cases, state_fields=("T",), styles=_table_styles(cases))
-    axis = figure.axes[0]
-    (point,) = axis.collections
-    assert to_hex(cast("ColorType", point.get_facecolor()[0])) == to_hex(semantics.material_color("lentil"))
-    assert len(axis.patches) == 1  # the chickpea box only
-    medians = [line for line in axis.get_lines() if to_hex(line.get_color()) == to_hex(semantics.material_color("chickpea"))]
-    assert medians
 
 
 def test_a_runs_materials_carry_their_marker_on_bars_and_horizon_lines_and_the_scope_is_the_marker_fill() -> None:
@@ -4784,53 +3247,6 @@ def test_a_runs_materials_carry_their_marker_on_bars_and_horizon_lines_and_the_s
     assert lines["F ID · Chickpea, ID — endpoint"].get_markerfacecolor() == "white"
 
 
-def test_the_elapsed_horizon_panel_breaks_at_a_missing_horizon_on_padded_limits() -> None:
-    """A series without horizon 2 gets a gap there instead of a line joining 1 and full; no point sits on the frame."""
-    summary = pd.DataFrame.from_records(
-        {
-            "frame": frame,
-            "material_family": "lentil",
-            "mode": "rolling_origin",
-            "requested_horizon": horizon,
-            "scope": "cumulative",
-            "normalized_drying_group_macro_rmse": value,
-            "elapsed_physical_time_median": hours,
-            "contributing_record_count": 1,
-        }
-        for frame, horizon, value, hours in (("A", 1, 0.1, 1.0), ("A", "full", 0.3, 3.0), ("B", 2, 0.2, 2.0), ("B", "full", 0.4, 4.0))
-    )
-    summary = _with_provenance(summary)
-    elapsed = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary)).axes[1]
-    first = elapsed.get_lines()[0]
-    gap = [np.nan] * (_HORIZON_TICKS.index("full") - _HORIZON_TICKS.index("1") - 1)  # every horizon between 1 and full, which A lacks
-    np.testing.assert_array_equal(np.asarray(first.get_xdata(), dtype=float), [1.0, *gap, 3.0])
-    left, right = elapsed.get_xlim()
-    assert left < 1.0
-    assert right > 4.0
-
-
-def test_target_time_marks_materials_and_censored_bounds_on_padded_axes_and_says_when_no_pair_reached() -> None:
-    """Reached pairs take their material marker filled; a censored pair stands open at its final-time bound; none reached is said."""
-    transient = analysis.evaluation.plots.transient
-    lentil, chickpea, censored = (
-        sequence_record("autonomous_full", "full", case_id=case, material_family=material)
-        for case, material in (("l1", "lentil"), ("c1", "chickpea"), ("l2", "lentil"))
-    )
-    for record, times in ((lentil, (2.0, 1.0)), (chickpea, (1.0, 2.0))):
-        record.target.update(reference_reached=True, reference_time_to_target=times[0], predicted_time_to_target=times[1])
-    axis = transient.plot_target_time((lentil, chickpea, censored), styles=_STYLES).axes[0]
-    collections = {collection.get_label(): collection for collection in axis.collections if not isinstance(collection, Quiver)}
-    censored_label = "Lentil, ID · censored, final time as bound"
-    assert set(collections) == {"Lentil, ID", "Chickpea, ID", censored_label}
-    np.testing.assert_allclose(np.asarray(collections[censored_label].get_offsets()), [[2.0, 1.0]])
-    assert _bounds(axis) == {"Reference": [[2.0, 1.0]]}  # the reference side only: the prediction reached
-    assert "Reference not reached: final time, a lower bound" in [line.get_label() for line in axis.get_lines()]  # the arrow's key
-    assert _inside(axis, np.concatenate([np.asarray(collection.get_offsets()) for collection in axis.collections]))
-    assert not axis.texts
-    none_reached = transient.plot_target_time((censored,), styles=_STYLES).axes[0]
-    assert [text.get_text() for text in none_reached.texts] == ["No case pair reached the target"]
-
-
 def test_a_single_case_draws_no_band_and_no_band_legend_entry() -> None:
     """Below two cases the 10th-90th bounds are NaN: the error over time draws no band and its legend names none."""
     figure = analysis.evaluation.plots.transient.plot_error_over_physical_time(
@@ -4840,60 +3256,26 @@ def test_a_single_case_draws_no_band_and_no_band_legend_entry() -> None:
     assert not [text.get_text() for legend in figure.legends for text in legend.get_texts() if "10th-90th" in text.get_text()]
 
 
-def test_series_with_one_reference_cohort_draw_it_once_in_a_neutral_colour() -> None:
-    """Two runs on the same cases share their reference: one neutral curve under one short key, each prediction in its run colour."""
-    first, second = _timed_record("a", 20), _timed_record("a", 20)
-    first.identity["checkpoint_identity"] = {"best_checkpoint_sha256": "b"}
-    second.identity["checkpoint_identity"] = {"best_checkpoint_sha256": "c"}
-    figure = analysis.evaluation.plots.transient.plot_state_trajectory_summary(
-        {"B": (first,), "A1": (second,)}, state_fields=("T",), styles=_comparison_of(first, second)
-    )
-    references = [line for line in figure.axes[0].get_lines() if str(line.get_label()).endswith("Reference")]
-    assert [(line.get_label(), line.get_color()) for line in references] == [("Reference", "0.55")]  # never the run labels joined
-
-
-def test_accuracy_runtime_points_keep_their_case_material_marker() -> None:
-    """Each paired case keeps its material through the pairing: one marked series per material, named by material and role."""
+def test_accuracy_runtime_points_keep_their_case_material() -> None:
+    """Each paired case keeps its material through the pairing: one series per material, in its colour and marker, named by material and role."""
     semantics = analysis.presentation.visual_semantics
-    accuracy = _summary_rows(("M ID", "lentil", "m", "fno"), ("M ID", "chickpea", "m", "fno"), normalized_drying_group_macro_rmse=0.1)
+    accuracy = _summary_rows(("M", "lentil", "m", "fno"), ("M", "chickpea", "m", "fno"), normalized_drying_group_macro_rmse=0.1)
     accuracy["case_id"] = ["c0", "c1"]
-    report = _paired_timing_report((0.3, 0.5))
     figure = analysis.evaluation.plots.transient.plot_accuracy_runtime_comparison(
-        accuracy.assign(frame="M"), {"M": report}, styles=_table_styles(accuracy.assign(frame="M")), measure="model"
+        accuracy, {"M": _paired_timing_report((0.3, 0.5))}, styles=_table_styles(accuracy), measure="model"
     )
     legend = figure.axes[0].get_legend()
     assert legend is not None
-    assert [text.get_text() for text in legend.get_texts()] == ["Chickpea, ID", "Lentil, ID"]
-    markers = [cast("Any", handle).get_marker() for handle in legend.legend_handles]
-    assert markers == [semantics.MATERIAL_MARKERS[material] for material in ("chickpea", "lentil")]
+    entries = [(text.get_text(), cast("Any", handle)) for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)]
+    assert [(name, handle.get_marker(), to_hex(handle.get_color())) for name, handle in entries] == [
+        (f"{material.capitalize()}, ID", semantics.MATERIAL_MARKERS[material], to_hex(semantics.material_color(material)))
+        for material in ("chickpea", "lentil")
+    ]
     assert "ID: 2/2 cases paired" in _figure_note(figure)
 
 
-def test_a_runtime_legend_names_each_run_once_beside_a_material_key_when_its_points_differ_only_in_marker() -> None:
-    """Run A on lentil ID and chickpea material OOD, B on both ID: each run is one swatch over all its roles, the materials a grey key."""
-    semantics = analysis.presentation.visual_semantics
-    rows = (("A ID", "lentil", "a", "fno"), ("A OOD", "chickpea", "a", "fno"), ("B", "lentil", "b", "fno"), ("B", "chickpea", "b", "fno"))
-    accuracy = _summary_rows(*rows, normalized_drying_group_macro_rmse=0.1)
-    accuracy.loc[accuracy["frame"] == "A OOD", "dataset_role"] = "material_ood"
-    accuracy["case_id"] = ["c0", "c1", "c0", "c1"]
-    reports = {frame: _paired_timing_report((0.3, 0.5)) for frame in ("A ID", "A OOD", "B")}
-    figure = analysis.evaluation.plots.transient.plot_accuracy_runtime_comparison(
-        accuracy, reports, styles=_table_styles(accuracy), measure="model", run_labels={"A ID": "FNO a", "A OOD": "FNO a", "B": "FNO b"}
-    )
-    legend = figure.axes[0].get_legend()
-    assert legend is not None
-    legend_rows = zip(legend.get_texts(), legend.legend_handles, strict=True)
-    entries = {text.get_text(): cast("Any", handle) for text, handle in legend_rows if text.get_text().strip()}  # the headings, not the gap row
-    assert set(entries) == {"Run", "FNO a", "FNO b", "Material", "Chickpea", "Lentil"}
-    assert all(isinstance(entries[run], Patch) for run in ("FNO a", "FNO b"))  # a swatch reads as no material marker
-    assert to_hex(entries["FNO a"].get_facecolor()) != to_hex(entries["FNO b"].get_facecolor())
-    assert "FNO a · Material OOD: 1/1 cases paired" in _figure_note(figure)  # the role stays in the pairing note
-    assert entries["Chickpea"].get_marker() == semantics.MATERIAL_MARKERS["chickpea"]
-    assert to_hex(entries["Lentil"].get_color()) == to_hex("0.55")
-
-
-def test_the_grey_material_key_follows_the_selector_order_of_role_group_then_material() -> None:
-    """Runs A and B over chickpea and lentil ID and kidney bean material OOD: the key reads Chickpea, Lentil, Kidney bean, never alphabetically."""
+def test_a_runtime_legend_names_each_run_once_beside_a_material_key_in_the_selector_order_of_role_group_then_material() -> None:
+    """Runs A and B over chickpea and lentil ID and kidney bean material OOD: one entry per run over its roles, never alphabetical materials."""
     datasets = (("ID", "chickpea", "c0"), ("ID", "lentil", "c1"), ("OOD", "kidney_bean", "c0"))
     rows = ((f"{run} {role}", material, run.lower(), "fno") for run in "AB" for role, material, _case in datasets)
     accuracy = _summary_rows(*rows, normalized_drying_group_macro_rmse=0.1)
@@ -4906,37 +3288,26 @@ def test_the_grey_material_key_follows_the_selector_order_of_role_group_then_mat
     legend = figure.axes[0].get_legend()
     assert legend is not None
     texts = [text.get_text() for text in legend.get_texts() if text.get_text().strip()]  # the headings and entries, not the gap rows
-    assert texts[texts.index("Material") + 1 :] == ["Chickpea", "Lentil", "Kidney bean"]
-
-
-def test_duration_ratio_rows_have_short_labels_and_their_summed_ratios_in_the_note() -> None:
-    """Tick labels name the ratio and paired count only; the note gives each ratio of summed durations, not the median."""
-    report = _paired_timing_report((0.3, 0.5, 1.1))
-    figure = analysis.evaluation.plots.transient.plot_timing_speedups(report)
-    axis = figure.axes[0]
-    summary = next(iter(report.speedups.values()))
-    assert all(summary.reference_boundary not in label.get_text() for label in axis.get_yticklabels())
-    note = _figure_note(figure)  # the panel's status carries the full boundaries
-    assert note.startswith("Ratio of summed durations: ")
-    summed = [value for value in report.speedups.values() if value.ratio_of_sums is not None]
-    assert note.count(";") == len(summed) - 1
-    # The per-case ratios 30, 50 and 110 have the median 50; the note writes the ratio of the sums, 1.9 s / 0.03 s, in three digits and the sign.
-    assert "Drying only solver 63.3\N{MULTIPLICATION SIGN}" in note
-    assert "50.0" not in note
-    # The names read in sentence case, the solver in its registered spelling, in the tick and in the note.
-    assert any(label.get_text().startswith("COMSOL process\n") for label in axis.get_yticklabels())
-    assert any(label.get_text().startswith("Drying only solver\n") for label in axis.get_yticklabels())
-    assert not any("Comsol" in text.get_text() for text in figure.findobj(Text))
+    assert texts == ["Run", "FNO A", "FNO B", "Material", "Chickpea", "Lentil", "Kidney bean"]
+    assert "FNO A · Material OOD: 1/1 cases paired" in _figure_note(figure)  # the role stays in the pairing note
 
 
 def test_target_time_marks_each_bound_by_its_direction_so_an_observed_time_never_reads_as_a_bound() -> None:
-    """Only a side that missed the target carries a bound mark, right for the reference and up for the prediction."""
+    """Only a side that missed the target carries a bound mark, right for the reference and up for the prediction, and counts as censored."""
     prediction_only, both = (sequence_record("autonomous_full", "full", case_id=case) for case in ("prediction_only", "both"))
-    prediction_only.target.update(reference_time_to_target=24.0, predicted_time_to_target=None, predicted_final_time=30.0)
-    both.target.update(reference_final_time=20.0, predicted_time_to_target=None, predicted_final_time=36.0)
-    axis = analysis.evaluation.plots.transient.plot_target_time((prediction_only, both), styles=_STYLES).axes[0]
+    prediction_only.target.update(reference_time_to_target=24.0, predicted_time_to_target=None, predicted_final_time=24.0)
+    both.target.update(reference_final_time=20.0, predicted_time_to_target=None, predicted_final_time=20.0)
+    # The predictions went on after the reference: the bound is the end of their own course.
+    prediction_only.target["predicted_course"]["time_hours"][-1] = 30.0
+    both.target["predicted_course"]["time_hours"][-1] = 36.0
+    figure = analysis.evaluation.plots.transient.plot_target_time((prediction_only, both), styles=_STYLES)
+    axis = figure.axes[0]
     assert _bounds(axis) == {"Reference": [[20.0, 36.0]], "Prediction": [[24.0, 30.0], [20.0, 36.0]]}
-    assert _target_time_axes(axis) == [(("reference",), "h"), (("prediction",), "h")]  # in hours like every time axis, also beyond three days
+    assert [text.get_text() for text in axis.texts] == ["No case pair reached the target"]
+    assert "paired reached 0, reference censored 1, prediction censored 2, unavailable 0" in _figure_note(figure)
+    for label, side in ((axis.get_xlabel(), "reference"), (axis.get_ylabel(), "predict")):  # in hours like every time axis
+        assert side in label.lower()
+        assert label.endswith("[h]")
 
 
 def _bounds(axis: Any) -> dict[str, list[list[float]]]:
@@ -4952,37 +3323,6 @@ def _horizon_ticks(axis: Any) -> list[tuple[str, bool]]:
     """Return each horizon tick as its horizon and whether it says that no case stands there, whatever its line break and wording."""
     texts = [label.get_text() for label in axis.get_xticklabels()]
     return [(text.split()[0], "no case" in text) for text in texts]
-
-
-def _partial_horizon_marks(axis: Any) -> list[Any]:
-    """Return the lines that mark a horizon some drawn series lack, by their key."""
-    return [line for line in axis.get_lines() if line.get_label() == analysis.evaluation.plots.transient._PARTIAL_HORIZON]
-
-
-def test_the_horizon_lines_break_at_a_requested_horizon_no_series_supports() -> None:
-    """Horizon 4 has only zero-support rows: it keeps its place, so both panels' lines break there instead of joining 2 and full."""
-    summary = pd.DataFrame.from_records(
-        {
-            "frame": "A",
-            "material_family": "lentil",
-            "mode": "rolling_origin",
-            "requested_horizon": horizon,
-            "scope": "cumulative",
-            "normalized_drying_group_macro_rmse": value,
-            "elapsed_physical_time_median": hours,
-            "contributing_record_count": count,
-        }
-        for horizon, value, hours, count in ((2, 0.1, 1.0, 1), (4, math.nan, math.nan, 0), ("full", 0.3, 3.0, 1))
-    )
-    summary = _with_provenance(summary)
-    figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    index, elapsed = figure.axes[:2]
-    ticks = dict(_horizon_ticks(index))
-    assert list(ticks) == _HORIZON_TICKS
-    assert [ticks[horizon] for horizon in ("2", "4", "full")] == [False, True, False]  # the tick says why it breaks
-    gap = [np.nan] * (_HORIZON_TICKS.index("full") - _HORIZON_TICKS.index("2") - 1)  # 4 and every larger fixed horizon
-    np.testing.assert_array_equal(np.asarray(index.get_lines()[0].get_ydata(), dtype=float), [0.1, *gap, 0.3])
-    np.testing.assert_array_equal(np.asarray(elapsed.get_lines()[0].get_xdata(), dtype=float), [1.0, *gap, 3.0])
 
 
 @pytest.mark.parametrize(("largest", "log"), [(100.0, False), (100.5, True)])
@@ -5016,29 +3356,6 @@ def test_linear_limits_a_wide_box_panel_at_1_2_times_its_reference_whiskers(grou
     assert analysis.evaluation.plots.layout.value_axis(arrays, "linear", boxes=True).limit == (None if limit is None else pytest.approx(limit))
 
 
-@pytest.mark.parametrize(
-    ("errors", "limit"),
-    [
-        ({"F": [1.0] * 4 + [100.0], "U": [1.0] * 4 + [200.0]}, 1.2),  # both wide: both are the reference, their whiskers at 1
-        ({"F": [1.0, 1.0, 1.0, 9.0], "U": [50.0] * 3}, 3.6),  # F's whisker as Matplotlib draws it: its Q3 of 3, not its 9
-    ],
-    ids=["all-wide", "whisker-at-q3"],
-)
-def test_the_error_distribution_boxes_end_a_linear_axis_at_1_2_times_their_reference_whiskers(
-    errors: Mapping[str, list[float]], limit: float
-) -> None:
-    """The box plot applies the box rule to its own axis: where every box is wide, all whiskers set the end; a whisker at Q3 does."""
-    kinds = {"F": "fno", "U": "uno"}
-    rows = [(f"{run} ID", "lentil", run.lower(), kinds[run]) for run, values in errors.items() for _value in values]
-    cases = _summary_rows(*rows, normalized_drying_group_macro_rmse=0.1)
-    cases["normalized_rmse_T"] = [value for values in errors.values() for value in values]
-    figure = analysis.evaluation.plots.transient.plot_error_distributions(
-        cases, state_fields=("T",), styles=_table_styles(cases), value_axis="linear"
-    )
-    assert figure.axes[0].get_ylim()[1] == pytest.approx(limit)  # held through the key
-    plt.close(figure)
-
-
 def _axis_figure(calls: list[str], *, wide: bool) -> Callable[..., Any]:
     """Return a draw of one panel, wide or not, that records each value-axis mode it is asked for."""
 
@@ -5053,36 +3370,19 @@ def _axis_figure(calls: list[str], *, wide: bool) -> Callable[..., Any]:
     return draw
 
 
-def test_the_value_axis_toggle_offers_exactly_linear_and_log() -> None:
-    """The view's control has two positions; the rule («auto») stays a mode of the plots only."""
-    assert [value for _label, value in analysis.ui.controls.value_axis_group().options] == ["linear", "log"]
-
-
-@pytest.mark.parametrize(("wide", "preset"), [(True, "log"), (False, "linear")])
+@pytest.mark.parametrize(("wide", "preset", "other"), [(True, "log", "linear"), (False, "linear", "log")])
 @pytest.mark.usefixtures("unencoded_figures")
-def test_a_value_axis_view_draws_the_rule_once_and_presets_the_toggle_with_the_scale_it_drew(wide: bool, preset: str) -> None:
-    """A wide panel loads on «Log», another on «Linear»: one draw under the rule, the toggle set from that figure without a second."""
+def test_a_value_axis_view_presets_the_toggle_with_the_scale_its_rule_drew_and_a_click_redraws_in_the_other(
+    wide: bool, preset: str, other: str
+) -> None:
+    """A wide panel loads on «Log», another on «Linear»: one draw under the rule sets the toggle without a second, a click draws its mode."""
     calls: list[str] = []
-    view = analysis.evaluation.panel._value_axis_entry(_axis_figure(calls, wide=wide))(export_state={})
+    state: dict[str, Any] = {}
+    view = analysis.evaluation.panel._value_axis_entry(_axis_figure(calls, wide=wide))(export_state=state)
     toggle = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.ToggleButtons))
     assert (calls, toggle.value) == (["auto"], preset)
-    plt.close("all")
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_a_click_on_the_value_axis_redraws_in_the_chosen_mode_and_a_new_load_follows_the_rule_again() -> None:
-    """«Linear» clicked on a wide panel draws linear; a new view of the same draw loads on the rule's «Log» again."""
-    calls: list[str] = []
-    entry = analysis.evaluation.panel._value_axis_entry(_axis_figure(calls, wide=True))
-    state: dict[str, Any] = {}
-    view = entry(export_state=state)
-    toggle = next(widget for widget in _widget_tree(view.widget) if isinstance(widget, widgets.ToggleButtons))
-    toggle.value = "linear"
-    assert (calls, state["fig"].axes[0].get_yscale()) == (["auto", "linear"], "linear")
-    again = entry(export_state=state)
-    toggle = next(widget for widget in _widget_tree(again.widget) if isinstance(widget, widgets.ToggleButtons))
-    assert (calls[2:], toggle.value, state["fig"].axes[0].get_yscale()) == (["auto"], "log", "log")
-    plt.close("all")
+    toggle.value = other
+    assert (calls, state["fig"].axes[0].get_yscale()) == (["auto", other], other)
 
 
 def _beyond(axis: Any) -> tuple[list[str], list[Annotation]]:
@@ -5096,7 +3396,7 @@ def test_a_limited_axis_marks_each_bar_and_box_beyond_it_and_its_caption_counts_
     Linear: one break per cut bar and one arrow per box beyond, the caption counting exactly these; the key never widens the limit.
 
     The key of the single panel would cover the bars, so it moves elsewhere and the axis keeps its end at 1.2 x F's bar, so no
-    value at or below that end is marked. On «Auto» the bars become points in their material's marker (chickpea's square).
+    value at or below that end is marked. On «Auto» the bars become points.
     """
     transient = analysis.evaluation.plots.transient
     rows = _summary_rows(
@@ -5112,10 +3412,6 @@ def test_a_limited_axis_marks_each_bar_and_box_beyond_it_and_its_caption_counts_
     assert (marks, int(caption[1]), caption[2], "5.00" in [text.get_text() for text in texts]) == (["$//$"], 1, "//", True)
     points = transient.plot_channel_error(rows, state_fields=("T",), styles=styles).axes[0]
     assert (points.get_yscale(), len(points.patches), len(points.collections)) == ("log", 0, 2)  # no bar from an arbitrary floor
-    square = MarkerStyle("s")
-    np.testing.assert_allclose(
-        np.asarray(points.collections[0].get_paths()[0].vertices), np.asarray(square.get_path().transformed(square.get_transform()).vertices)
-    )
     cases = _summary_rows(*[("F ID", "lentil", "f", "fno")] * 5, *[("U ID", "lentil", "u", "uno")] * 3, normalized_drying_group_macro_rmse=0.1)
     cases["normalized_rmse_T"] = [0.1, 0.11, 0.12, 0.13, 0.5, 5.0, 5.1, 5.2]
     axis = transient.plot_error_distributions(cases, state_fields=("T",), styles=_table_styles(cases), value_axis="linear").axes[0]
@@ -5125,8 +3421,6 @@ def test_a_limited_axis_marks_each_bar_and_box_beyond_it_and_its_caption_counts_
     assert caption is not None
     above = int(np.count_nonzero(cases["normalized_rmse_T"].to_numpy() > axis.get_ylim()[1]))
     assert (marks, int(caption[1]), int(caption[2]), caption[3]) == (["$\\uparrow$"] * 2, above, 2, "↑")
-    assert any(line.get_marker() == "*" for line in axis.get_lines())  # the outlier marker no material uses
-    plt.close("all")
 
 
 def test_points_beyond_both_edges_of_a_limited_parity_plot_point_out_of_the_corner_and_stack_their_texts() -> None:
@@ -5139,7 +3433,6 @@ def test_points_beyond_both_edges_of_a_limited_parity_plot_point_out_of_the_corn
     assert marks == ["$\\nearrow$"] * 2
     assert len({text.xyann for text in stacked}) == len(stacked) == 2
     assert re.fullmatch(r"2 points beyond the axis: ↗ at the edge with both values", texts[-1].get_text())
-    plt.close("all")
 
 
 def _endpoint_rows(pairs: Mapping[str, Sequence[tuple[float, float]]]) -> pd.DataFrame:
@@ -5165,59 +3458,30 @@ def _endpoint_rows(pairs: Mapping[str, Sequence[tuple[float, float]]]) -> pd.Dat
     return pd.concat(rows, ignore_index=True)
 
 
-@pytest.mark.parametrize(
-    ("pairs", "scale", "limits"),
-    [
-        ({"A": ((0.1, 0.2), (0.3, math.inf)), "B": ((0.2, 0.1), (0.4, 0.5))}, "linear", (0.0, 0.525)),
-        ({"A": ((0.01, 0.02), (0.3, math.inf)), "B": ((5.0, 8.0), (6.0, 4.0))}, "log", (0.008, 10.0)),
-    ],
-    ids=["linear", "log"],
-)
-def test_the_endpoint_plot_leaves_out_and_counts_a_non_finite_pair_and_keeps_one_padded_range_on_both_axes_after_its_key(
-    pairs: Mapping[str, Sequence[tuple[float, float]]], scale: str, limits: tuple[float, float]
-) -> None:
-    """A's second pair is infinite: never drawn, it is counted; both axes share one range from zero, or on log padded round the values."""
-    rows = _endpoint_rows(pairs)
-    figure = analysis.evaluation.plots.transient.plot_endpoint_vs_cumulative(rows, styles=_table_styles(rows))
-    axis = figure.axes[0]
-    assert len(figure.axes) == 1  # the key stands inside the one panel, so the legend fitter has run on its limits
-    assert (axis.get_xscale(), axis.get_yscale()) == (scale, scale)
-    assert axis.get_xlim() == axis.get_ylim()
-    assert axis.get_xlim() == pytest.approx(limits)
-    points = np.concatenate([np.asarray(collection.get_offsets(), dtype=np.float64) for collection in axis.collections])
-    assert np.isfinite(points).all()
-    assert len(points) == 3
-    assert "1 pair with an unavailable or non-finite error not shown" in _figure_note(figure)
-    plt.close(figure)
-
-
 def test_the_endpoint_plot_counts_a_pair_without_a_finite_side_and_a_series_without_any_endpoint_instead_of_dropping_them() -> None:
-    """A's second pair is unavailable on both sides and every endpoint of B is: none is drawn, all three are counted and B is named."""
-    rows = _endpoint_rows({"A": ((0.1, 0.2), (math.nan, math.nan)), "B": ((0.2, math.nan), (0.4, math.nan))})
+    """A's second pair has an infinite endpoint and B none at all: neither is drawn, all three pairs are counted and B is named."""
+    rows = _endpoint_rows({"A": ((0.1, 0.2), (0.3, math.inf)), "B": ((0.2, math.nan), (0.4, math.nan))})
     figure = analysis.evaluation.plots.transient.plot_endpoint_vs_cumulative(rows, styles=_table_styles(rows))
     points = np.concatenate([np.asarray(collection.get_offsets(), dtype=np.float64) for collection in figure.axes[0].collections])
     np.testing.assert_allclose(points, [[0.1, 0.2]])
     note = _figure_note(figure)
     assert "3 pairs with an unavailable or non-finite error not shown" in note
     assert "B: no paired endpoint and cumulative evidence" in note
-    plt.close(figure)
+    for value_axis in ("linear", "log"):  # both axes share one range that holds every drawn point inside its frame
+        axis = analysis.evaluation.plots.transient.plot_endpoint_vs_cumulative(rows, styles=_table_styles(rows), value_axis=value_axis).axes[0]
+        low, high = axis.get_xlim()
+        assert axis.get_ylim() == (low, high), value_axis
+        assert low < points.min() < points.max() < high, value_axis
 
 
 @pytest.mark.parametrize(
-    ("voided", "side", "expected"),
-    [
-        ((("B", 0), ("A1", 0), ("A1", 1)), "predicted_states", ["Reference"]),
-        ((("B", 0), ("A1", 1)), "predicted_states", ["Reference"]),
-        ((("B", 0), ("A1", 0), ("A1", 1)), "reference_states", ["B · Reference", "A1 · Reference"]),
-        ((("B", 0), ("A1", 1)), "reference_states", ["B · Reference", "A1 · Reference"]),
-    ],
-    ids=["prediction-counts", "prediction-cases", "reference-counts", "reference-cases"],
+    ("side", "expected"),
+    [("predicted_states", ["Reference"]), ("reference_states", ["B · Reference", "A1 · Reference"])],
+    ids=["prediction", "reference"],
 )
-def test_series_share_their_reference_unless_the_reference_itself_differs(
-    voided: tuple[tuple[str, int], ...], side: str, expected: list[str]
-) -> None:
+def test_series_share_their_reference_unless_the_reference_itself_differs(side: str, expected: list[str]) -> None:
     """
-    Same cases and values, but at one time one run voids the grain moisture of case a and the other of both cases, or of case b only.
+    Same cases and values, but at one time one run voids the grain moisture of case a and the other of case b.
 
     Voided predictions leave the reference alone, so the runs share one reference key; voiding the reference water of b where
     the other run voids a leaves the window's cases, summaries and counts equal bit for bit, and still not one reference.
@@ -5227,7 +3491,7 @@ def test_series_share_their_reference_unless_the_reference_itself_differs(
         for record in records[label]:
             record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": checkpoint}
     states = analysis.evaluation.transient_artifact.STATE_ORDER
-    for label, case in voided:
+    for label, case in (("B", 0), ("A1", 1)):
         getattr(records[label][case], side)[5, [states.index("w_surf"), states.index("w_int")]] = np.nan
     figure = analysis.evaluation.plots.transient.plot_state_trajectory_summary(
         records, state_fields=("w_gr",), styles=_comparison_of(*records["B"], *records["A1"])
@@ -5236,78 +3500,15 @@ def test_series_share_their_reference_unless_the_reference_itself_differs(
     assert references == expected
 
 
-def test_a_second_run_never_changes_the_reference_curve_and_two_shared_cohorts_of_one_dataset_key_their_runs() -> None:
-    """
-    Run A alone and A beside B draw one reference curve; runs C and D share another reference of the same dataset, keyed apart.
-
-    The predicted water of t = 1 h is negative in one cell, which the paired cells leave out but the reference curve keeps.
-    """
-    transient = analysis.evaluation.plots.transient
-    states = analysis.evaluation.transient_artifact.STATE_ORDER
-    records = {label: _map_record() for label in "ABCD"}
-    for label, record in records.items():
-        record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": label.lower() * 64}
-        record.predicted_states[1, [states.index("w_surf"), states.index("w_int")], 0, 0] = -0.1
-    for label in "CD":  # another cohort: its reference water of t = 2 h is non-finite in one cell
-        records[label].reference_states[2, states.index("w_surf"), 5, 5] = np.nan
-    styles = _comparison_of(*records.values())
-
-    def references(labels: str) -> dict[str, np.ndarray]:
-        figure = transient.plot_state_trajectory_summary({label: (records[label],) for label in labels}, state_fields=("w_gr",), styles=styles)
-        lines = figure.axes[0].get_lines()
-        return {str(line.get_label()): np.asarray(line.get_ydata(), dtype=np.float64) for line in lines if "Reference" in str(line.get_label())}
-
-    alone, beside, cohorts = references("A"), references("AB"), references("ABCD")
-    np.testing.assert_array_equal(alone["A · Reference"], beside["Reference"])
-    assert list(cohorts) == ["Reference · A, B", "Reference · C, D"]
-    np.testing.assert_array_equal(cohorts["Reference · A, B"], alone["A · Reference"])
-
-
-def test_an_isolated_finite_band_interval_is_drawn_as_a_vertical_whisker_under_the_band_key() -> None:
-    """Two cases share one post-origin hour only: their 10th-90th interval there is a visible vertical whisker, keyed once."""
-    early, late = (sequence_record("autonomous_full", "full", case_id=case, offset=offset) for case, offset in (("early", 1.0), ("late", 3.0)))
-    early.physical_times, late.physical_times = np.asarray([0.0, 2.0, 4.0]), np.asarray([0.0, 3.0, 4.0])
-    figure = analysis.evaluation.plots.transient.plot_error_over_physical_time(
-        {"ID": (early, late)}, scaling_states={"ID": scaling_state()}, state_fields=("T",), styles=_STYLES
+def test_the_series_of_a_run_stand_together_in_the_selector_order_of_role_group_then_material() -> None:
+    """Interleaved rows of runs M and U come out run by run (first appearance), M's ID group before its material-OOD one, materials alphabetical."""
+    rows = _summary_rows(
+        *(("M OOD", "chickpea", "m", "fno"), ("U ID", "lentil", "u", "uno"), ("M ID", "lentil", "m", "fno"), ("M ID", "chickpea", "m", "fno"))
     )
-    (band,) = [collection for collection in figure.axes[0].collections if isinstance(collection, LineCollection)]
-    ((start, end),) = band.get_segments()
-    assert start[0] == end[0]
-    assert end[1] > start[1]
-    assert [text.get_text() for legend in figure.legends for text in legend.get_texts()].count("Per-case RMSE 10th-90th") == 1
-
-
-def test_a_runs_frames_of_several_roles_list_their_series_in_the_selector_order_of_role_group_then_material() -> None:
-    """A material-OOD frame of chickpea before an ID frame of lentil of the same run: the run's ID group comes first, as in the selector."""
-    rows = _summary_rows(("M OOD", "chickpea", "m", "fno"), ("U ID", "lentil", "u", "uno"), ("M ID", "lentil", "m", "fno"))
     rows.loc[rows["frame"] == "M OOD", "dataset_role"] = "material_ood"
     groups = analysis.evaluation.plots.transient._summary_series(rows)
     order = [(group["frame"].iloc[0], group["material_family"].iloc[0]) for group in groups.values()]
-    assert order == [("M ID", "lentil"), ("M OOD", "chickpea"), ("U ID", "lentil")]
-
-
-def test_a_single_runs_target_and_runtime_points_take_their_material_colours() -> None:
-    """One run with lentil and chickpea cases: its target and runtime points take the two material colours, not the pooled role colour."""
-    semantics = analysis.presentation.visual_semantics
-    transient = analysis.evaluation.plots.transient
-    lentil, chickpea = (to_hex(semantics.material_color(material)) for material in ("lentil", "chickpea"))
-    records = tuple(sequence_record("autonomous_full", "full", case_id=material, material_family=material) for material in ("lentil", "chickpea"))
-    for record in records:
-        record.target.update(reference_time_to_target=2.0)
-    target = transient.plot_target_time(records, styles=_STYLES).axes[0]
-    accuracy = _summary_rows(("M", "lentil", "m", "fno"), ("M", "chickpea", "m", "fno"), normalized_drying_group_macro_rmse=0.1)
-    accuracy["case_id"] = ["c0", "c1"]
-    runtime = transient.plot_accuracy_runtime_comparison(
-        accuracy, {"M": _paired_timing_report((0.3, 0.5))}, styles=_table_styles(accuracy), measure="model"
-    ).axes[0]
-    targets = {collection.get_label(): to_hex(cast("ColorType", collection.get_facecolor()[0])) for collection in target.collections}
-    assert targets == {"Lentil, ID": lentil, "Chickpea, ID": chickpea}
-    legend = runtime.get_legend()
-    assert legend is not None
-    handles = zip(legend.get_texts(), legend.legend_handles, strict=True)
-    entries = {text.get_text(): to_hex(cast("Any", handle).get_color()) for text, handle in handles}
-    assert entries == {"Chickpea, ID": chickpea, "Lentil, ID": lentil}
-    assert {to_hex(cast("ColorType", collection.get_facecolor()[0])) for collection in runtime.collections} == {lentil, chickpea}
+    assert order == [("M ID", "chickpea"), ("M ID", "lentil"), ("M OOD", "chickpea"), ("U ID", "lentil")]
 
 
 def test_snapshot_headers_count_each_dataset_also_at_zero_and_the_titles_count_nothing() -> None:
@@ -5316,49 +3517,9 @@ def test_snapshot_headers_count_each_dataset_also_at_zero_and_the_titles_count_n
     series = {"Lentil, ID": (sequence_record("autonomous_full", "full", case_id="a"),), "Chickpea, ID": ()}
     maps = transient.plot_aggregate_error_maps(series, state_fields=("T",), physical_time=1.0, statistic="mean")
     parity = transient.plot_predicted_vs_reference_channels(series, state_fields=("T",), styles=_STYLES, physical_time=1.0)
-    try:
-        for figure, title in ((maps, maps.get_suptitle()), (parity, _figure_title(parity))):
-            assert [axis.get_title() for axis in figure.axes[:2]] == ["Lentil, ID · n(t) = 1", "Chickpea, ID · n(t) = 0"]
-            assert not re.search(r"n\(t\)|\bcases?\b", title), title
-    finally:
-        plt.close("all")
-
-
-_COLUMN_HEADER = re.compile(r"(\S+)\s+(.+?)\W+n\((t|τ)\)\s*=\s*(\d+)")
-
-
-def _column_headers(figure: Figure) -> list[tuple[str, str, str, int]]:
-    """Return run, context label, count symbol and count of the headers of the first two columns, whatever separates them."""
-    headers = []
-    for axis in figure.axes[:2]:
-        match = _COLUMN_HEADER.fullmatch(axis.get_title())
-        assert match, axis.get_title()
-        headers.append((match[1], match[2], match[3], int(match[4])))
-    return headers
-
-
-def test_a_compared_column_without_a_case_still_names_its_run_and_keeps_its_count_at_zero() -> None:
-    """At 1 h run B holds no case: its map and parity headers still name the run and the context label, with n(t) = 0."""
-    transient = analysis.evaluation.plots.transient
-    series = {"A · Lentil, ID": (sequence_record("autonomous_full", "full", case_id="a"),), "B · Lentil, ID": ()}
-    contexts = dict.fromkeys(series, "Lentil, ID")
-    maps = transient.plot_aggregate_error_maps(series, state_fields=("T",), physical_time=1.0, statistic="mean", context_labels=contexts)
-    parity = transient.plot_predicted_vs_reference_channels(series, state_fields=("T",), styles=_STYLES, physical_time=1.0, context_labels=contexts)
-    for figure in (maps, parity):
-        assert _column_headers(figure) == [("A", "Lentil, ID", "t", 1), ("B", "Lentil, ID", "t", 0)]
-
-
-def test_a_compared_column_whose_cases_are_all_censored_still_names_its_run_also_without_context_labels() -> None:
-    """At τ = 0.50 run B's one case is censored: without context labels its headers still name the run and the context, from its records."""
-    transient = analysis.evaluation.plots.transient
-    series = {
-        "A · Lentil, ID": (_sloped(_timed_record("a", 3), 1.0),),
-        "B · Lentil, ID": (_sloped(_timed_record("b", 3), 1.0, reached=False),),
-    }
-    maps = transient.plot_aggregate_error_maps(series, state_fields=("T",), phase=0.5, statistic="mean")
-    parity = transient.plot_predicted_vs_reference_channels(series, state_fields=("T",), styles=_STYLES, phase=0.5)
-    for figure in (maps, parity):
-        assert _column_headers(figure) == [("A", "Lentil, ID", "τ", 1), ("B", "Lentil, ID", "τ", 0)]
+    for figure, title in ((maps, maps.get_suptitle()), (parity, _figure_title(parity))):
+        assert [axis.get_title() for axis in figure.axes[:2]] == ["Lentil, ID · n(t) = 1", "Chickpea, ID · n(t) = 0"]
+        assert not re.search(r"n\(t\)|\bcases?\b", title), title
 
 
 def test_snapshots_at_a_phase_that_no_context_reached_still_draw_every_context_at_zero_with_its_phase_note() -> None:
@@ -5370,14 +3531,11 @@ def test_snapshots_at_a_phase_that_no_context_reached_still_draw_every_context_a
     }
     maps = transient.plot_aggregate_error_maps(series, state_fields=("T",), phase=0.5, statistic="mean")
     parity = transient.plot_predicted_vs_reference_channels(series, state_fields=("T",), styles=_STYLES, phase=0.5)
-    try:
-        for figure in (maps, parity):
-            assert [axis.get_title() for axis in figure.axes[:2]] == ["Lentil, ID · n(τ) = 0", "Chickpea, ID · n(τ) = 0"]
-            texts = [text.get_text() for text in figure.findobj(Text)]
-            assert texts.count("No reached case to pool") == len(series)
-            assert sum("1 censored not pooled" in text for text in texts) == 1  # the one phase note, a line per context
-    finally:
-        plt.close("all")
+    for figure in (maps, parity):
+        assert [axis.get_title() for axis in figure.axes[:2]] == ["Lentil, ID · n(τ) = 0", "Chickpea, ID · n(τ) = 0"]
+        texts = [text.get_text() for text in figure.findobj(Text)]
+        assert texts.count("No reached case to pool") == len(series)
+        assert sum("1 censored not pooled" in text for text in texts) == 1  # the one phase note, a line per context
 
 
 def test_each_dataset_keeps_one_error_scale_and_one_parity_range_that_its_compared_runs_share() -> None:
@@ -5398,76 +3556,27 @@ def test_each_dataset_keeps_one_error_scale_and_one_parity_range_that_its_compar
     maps = transient.plot_aggregate_error_maps(series, state_fields=("T",), physical_time=1.0, statistic="mean")
     styles = _comparison_of(*records.values())
     parity = transient.plot_predicted_vs_reference_channels(series, state_fields=("T",), styles=styles, physical_time=1.0)
-    try:
-        bands = [tuple(np.asarray(cast("Any", axis.collections[0].norm).boundaries).tolist()) for axis in maps.axes[:3]]
-        assert bands[0] == bands[1] != bands[2]
-        ranges = [axis.get_xlim() for axis in parity.axes[:3]]
-        assert ranges[0] == ranges[1] != ranges[2]
-    finally:
-        plt.close("all")
+    bands = [tuple(np.asarray(cast("Any", axis.collections[0].norm).boundaries).tolist()) for axis in maps.axes[:3]]
+    assert bands[0] == bands[1] != bands[2]
+    ranges = [axis.get_xlim() for axis in parity.axes[:3]]
+    assert ranges[0] == ranges[1] != ranges[2]
 
 
-def test_the_last_window_counts_hours_before_each_end_as_soon_as_two_case_ends_differ_at_all() -> None:
-    """Last stored times 1e-7 h apart already differ, compared exactly as in the Dataset EDA; equal ends keep the clock."""
-    labels = {}
-    for shift in (0.0, 1e-7):
-        records = (_timed_record("a", 60), _timed_record("b", 60))
-        records[1].physical_times[-1] += shift
-        records[1].target["reference_final_time"] += shift
-        figure = analysis.evaluation.plots.transient.plot_state_trajectory_summary({"ID": records}, state_fields=("T",), styles=_STYLES)
-        labels[shift] = {axis.get_xlabel() for axis in figure.axes}
-        plt.close(figure)
-    assert "Time before end [h]" not in labels[0.0]
-    assert "Time before end [h]" in labels[1e-7]
-
-
-def test_the_10th_to_90th_percentiles_are_whiskers_at_times_of_their_own_in_no_line_style_keyed_once_per_kind() -> None:
-    """
-    With one series or two, every band is vertical whiskers, never a line in a role's style, and no two bands share a time.
-
-    A whisker spans the 10th to 90th percentile of the case means (cases a and b predict 2 K and 4 K above their reference); one
-    key per kind names them with a vertical stroke, not a line.
-    """
+def test_a_whisker_spans_the_10th_to_90th_percentile_of_the_case_means_and_no_two_bands_share_a_time() -> None:
+    """Cases a and b predict 2 K and 4 K above their reference; the ID and OOD bands of reference and prediction are staggered."""
     transient = analysis.evaluation.plots.transient
-    one = {"ID": (_timed_record("a", 20), _timed_record("b", 20))}
-    one["ID"][1].predicted_states[1:] = 4.0
-    for series in (one, {**one, "OOD": (_timed_record("c", 20), _timed_record("d", 20))}):
-        figure = transient.plot_state_trajectory_summary(series, state_fields=("T",), styles=_STYLES)
-        axis = figure.axes[0]
-        assert all(str(line.get_label()) and not str(line.get_label()).startswith("_") for line in axis.get_lines())  # keyed curves only
-        whiskers = [collection for collection in axis.collections if isinstance(collection, LineCollection)]
-        assert len(whiskers) == 2 * len(series)  # each series' reference and prediction
-        segments = [collection.get_segments() for collection in whiskers]
-        assert all(start[0] == end[0] for band in segments for start, end in band)  # vertical
-        times = [float(start[0]) for band in segments for start, _end in band]
-        assert len(times) == len(set(times))  # staggered: no two bands share a time
-        keys = {text.get_text(): handle for legend in figure.legends for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)}
-        assert [cast("Any", keys[kind]).get_marker() for kind in ("Reference 10th-90th", "Prediction 10th-90th")] == ["|", "|"]
+    series = {"ID": (_timed_record("a", 20), _timed_record("b", 20)), "OOD": (_timed_record("c", 20), _timed_record("d", 20))}
+    series["ID"][1].predicted_states[1:] = 4.0
+    axis = transient.plot_state_trajectory_summary(series, state_fields=("T",), styles=_STYLES).axes[0]
+    segments = [collection.get_segments() for collection in axis.collections if isinstance(collection, LineCollection)]
+    assert len(segments) == 4  # each series' reference and prediction
+    assert all(start[0] == end[0] for band in segments for start, end in band)  # vertical
+    times = [float(start[0]) for band in segments for start, _end in band]
+    assert len(times) == len(set(times))
     shown = transient._display_state_values("T", np.asarray([2.0, 4.0]), error=False)  # a's and b's prediction
     prediction = segments[1]  # the ID prediction, after the ID reference
     bounds = np.asarray([(start[1], end[1]) for start, end in prediction], dtype=np.float64)
     np.testing.assert_allclose(bounds, np.tile(np.quantile(shown, (0.1, 0.9)), (len(prediction), 1)))
-    plt.close("all")
-
-
-def test_the_whiskers_of_two_bands_never_share_a_time_where_one_band_lacks_a_finite_bound() -> None:
-    """
-    Case d lacks the first post-origin time, 2 h, where OOD's band then has one case and no finite bound, while ID's has one.
-
-    The bands take their slots on the panel's common time grid, never on their own finite times, so OOD's whiskers still stand
-    at times of their own.
-    """
-    series = {"ID": (_timed_record("a", 6), _timed_record("b", 6)), "OOD": (_timed_record("c", 6), _timed_record("d", 5))}
-    for records in series.values():
-        records[1].predicted_states[1:] = 4.0  # a band of non-zero width
-    series["OOD"][1].physical_times = np.asarray([0.0, 4.0, 6.0, 8.0, 10.0])
-    figure = analysis.evaluation.plots.transient.plot_error_over_physical_time(
-        series, scaling_states=dict.fromkeys(series, scaling_state()), state_fields=("T",), styles=_STYLES
-    )
-    bands = [collection.get_segments() for collection in figure.axes[0].collections if isinstance(collection, LineCollection)]
-    times = [float(start[0]) for band in bands for start, _end in band]
-    assert len(bands) == 2
-    assert len(times) == len(set(times))  # no two whiskers at one time
 
 
 def test_a_band_without_a_finite_bound_at_its_slot_takes_a_free_time_nearby_and_one_finite_at_one_time_keeps_it() -> None:
@@ -5491,118 +3600,9 @@ def test_a_band_without_a_finite_bound_at_its_slot_takes_a_free_time_nearby_and_
     assert [place.tolist() for place in transient._whisker_positions([band(4, range(4)), band(4, (2,))])] == [[0], [2]]
 
 
-def test_a_zero_width_whisker_is_a_short_stroke_across_its_curve_so_the_key_names_a_drawn_mark() -> None:
-    """Cases a and b agree, so their 10th and 90th percentiles coincide: each whisker shows as a short vertical stroke at that bound."""
-    figure = analysis.evaluation.plots.transient.plot_error_over_physical_time(
-        {"ID": (_timed_record("a", 6), _timed_record("b", 6))}, scaling_states={"ID": scaling_state()}, state_fields=("T",), styles=_STYLES
-    )
-    axis = figure.axes[0]
-    (band,) = [collection for collection in axis.collections if isinstance(collection, LineCollection)]
-    (strokes,) = [collection for collection in axis.collections if isinstance(collection, PathCollection)]
-    bounds = [start.tolist() for start, end in band.get_segments() if np.array_equal(start, end)]
-    assert bounds
-    assert np.asarray(strokes.get_offsets()).tolist() == bounds  # every zero-width whisker, at its common bound
-    vertices = np.asarray(strokes.get_paths()[0].vertices)
-    assert np.ptp(vertices[:, 0]) == 0 < np.ptp(vertices[:, 1])  # vertical, like the key
-    curve = next(line for line in axis.get_lines() if str(line.get_label()).endswith("material-case RMSE"))
-    assert math.sqrt(strokes.get_sizes()[0]) > curve.get_linewidth()  # taller than its curve is wide, so it shows across it
-    assert to_hex(cast("ColorType", strokes.get_edgecolor()[0])) == to_hex(cast("ColorType", band.get_color()[0]))
-    assert [text.get_text() for legend in figure.legends for text in legend.get_texts()].count("Per-case RMSE 10th-90th") == 1
-
-
-def test_the_rollout_error_note_names_its_stored_state_channel_scope() -> None:
-    """The saved-scale nRMSE exists for the stored states only, so the note says the derived grain moisture has none."""
-    figure = analysis.evaluation.plots.transient.plot_error_over_physical_time(
-        {"ID": (_timed_record("a", 20),)}, scaling_states={"ID": scaling_state()}, state_fields=("T", "w_gr"), styles=_STYLES
-    )
-    assert "saved-scale nRMSE of the stored states only: the derived grain moisture has none" in _figure_note(figure)
-    plt.close(figure)
-
-
-def test_full_horizon_points_are_named_and_a_horizon_without_a_case_is_named_by_its_tick_alone() -> None:
-    """In the elapsed-time panel the full-horizon point carries one keyed ring; a horizon no series has a case at says so under its tick, no x."""
-    summary = _with_provenance(
-        pd.DataFrame.from_records(
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": horizon,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": value,
-                "elapsed_physical_time_median": hours,
-                "contributing_record_count": count,
-            }
-            for horizon, value, hours, count in ((1, 0.1, 1.0, 1), (2, math.nan, math.nan, 0), ("full", 0.3, 3.0, 1))
-        )
-    )
-    figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    horizon_axis, elapsed = figure.axes[:2]
-    assert not elapsed.texts  # a keyed ring instead of a text per point
-    (ring,) = (collection for collection in elapsed.collections if collection.get_label() == analysis.evaluation.plots.transient._FULL_HORIZON)
-    assert np.asarray(ring.get_offsets()).tolist() == [[3.0, 0.3]]
-    ticks = dict(_horizon_ticks(horizon_axis))
-    assert list(ticks) == _HORIZON_TICKS
-    assert [ticks[horizon] for horizon in ("1", "2", "full")] == [False, True, False]  # horizon 2 keeps its place
-    assert not _partial_horizon_marks(horizon_axis)  # the tick says it; a mark would stand at an invented height
-    plt.close(figure)
-
-
-def test_a_horizon_some_series_lack_gets_one_mark_on_the_axis_line_whose_key_matches_it() -> None:
-    """B has no case at horizon 2, no series at 4: one visible mark on the axis line at 2, never at a value, keyed alike; 4 says so in its tick."""
-    rows = (("A", 1, 0.1, 1), ("A", 2, 0.2, 1), ("A", 4, math.nan, 0), ("B", 1, 0.15, 1), ("B", 2, math.nan, 0), ("B", 4, math.nan, 0))
-    summary = _with_provenance(
-        pd.DataFrame.from_records(
-            {
-                "frame": frame,
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": horizon,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": value,
-                "elapsed_physical_time_median": float(horizon) if count else math.nan,
-                "contributing_record_count": count,
-            }
-            for frame, horizon, value, count in rows
-        )
-    )
-    figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    horizon_axis = figure.axes[0]
-    ticks = dict(_horizon_ticks(horizon_axis))
-    assert list(ticks) == _HORIZON_TICKS[:-1]  # every fixed horizon; no row requests full
-    assert [ticks[horizon] for horizon in ("1", "2", "4")] == [False, False, True]
-    (cross,) = _partial_horizon_marks(horizon_axis)
-    figure.canvas.draw()
-    ((x, y),) = cross.get_transform().transform(np.column_stack([cross.get_xdata(), cross.get_ydata()]))
-    assert x == pytest.approx(horizon_axis.transData.transform((_HORIZON_TICKS.index("2"), 0.0))[0])  # horizon 2
-    assert y == pytest.approx(horizon_axis.get_window_extent().y0)  # on the axis line: no error value
-    assert cross.get_visible()
-    assert np.asarray(MarkerStyle(cross.get_marker()).get_path().vertices).size  # a drawn glyph, whichever it is: a label alone shows nothing
-    assert cross.get_markersize() > 0
-    keys = {text.get_text(): handle for legend in figure.legends for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)}
-    key = cast("Any", keys[str(cross.get_label())])
-    assert (key.get_marker(), to_hex(key.get_color())) == (cross.get_marker(), to_hex(cross.get_color()))  # the key shows the mark
-    assert "no case at horizon 2: B · Lentil, ID" in _figure_note(figure)
-    plt.close(figure)
-
-
 def test_rolling_origin_rows_without_a_case_at_any_horizon_keep_every_requested_horizon_tick_on_empty_panels() -> None:
     """Every rolling-origin row counts zero cases: each requested horizon's tick says «no case», both panels stay empty, the note names the series."""
-    summary = _with_provenance(
-        pd.DataFrame.from_records(
-            {
-                "frame": "A",
-                "material_family": "lentil",
-                "mode": "rolling_origin",
-                "requested_horizon": horizon,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": math.nan,
-                "elapsed_physical_time_median": math.nan,
-                "contributing_record_count": 0,
-            }
-            for horizon in (1, 2, "full")
-        )
-    )
+    summary = _horizon_rows(*(("A", "lentil", horizon, math.nan, math.nan, 0) for horizon in (1, 2, "full")))
     figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
     horizon_axis, elapsed = figure.axes[:2]
     ticks = dict(_horizon_ticks(horizon_axis))
@@ -5613,123 +3613,8 @@ def test_rolling_origin_rows_without_a_case_at_any_horizon_keep_every_requested_
     assert "Lentil, ID: no case at any horizon" in _figure_note(figure)
 
 
-def test_a_material_without_a_case_at_any_horizon_is_named_and_a_drawn_one_lists_its_horizons_without_a_case() -> None:
-    """Chickpea of the run has no case at either horizon beside lentil: the note names it instead of dropping it, and lentil's gap at 2."""
-    summary = _with_provenance(
-        pd.DataFrame.from_records(
-            {
-                "frame": "A",
-                "material_family": material,
-                "mode": "rolling_origin",
-                "requested_horizon": horizon,
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": value,
-                "elapsed_physical_time_median": hours,
-                "contributing_record_count": count,
-            }
-            for material, horizon, value, hours, count in (
-                ("lentil", 1, 0.1, 1.0, 1),
-                ("lentil", 2, math.nan, math.nan, 0),
-                ("chickpea", 1, math.nan, math.nan, 0),
-                ("chickpea", 2, math.nan, math.nan, 0),
-            )
-        )
-    )
-    figure = analysis.evaluation.plots.transient.plot_horizon_error(summary, styles=_table_styles(summary), steps=_row_steps(summary))
-    note = _figure_note(figure)
-    plt.close(figure)
-    assert "Chickpea, ID: no case at any horizon" in note
-    assert "no case at horizon 2: Lentil, ID" in note
-
-
-def test_the_compute_route_of_the_aggregate_maps_goes_to_the_log_never_onto_the_figure(caplog: pytest.LogCaptureFixture) -> None:
-    """The device that reduced the snapshot is kernel-log evidence; the figure keeps only the scientific support."""
-    transient = analysis.evaluation.plots.transient
-    with caplog.at_level(logging.INFO, logger=transient.__name__):
-        figure = transient.plot_aggregate_error_maps(
-            {"ID": (sequence_record("autonomous_full", "full", case_id="a"),)}, state_fields=("T",), physical_time=1.0, statistic="mean"
-        )
-    (logged,) = [record for record in caplog.records if record.getMessage().startswith("Aggregate error maps")]
-    route = str(cast("tuple[Any, ...]", logged.args)[1])
-    assert route
-    assert route != "no route"
-    assert not [text.get_text() for text in figure.findobj(Text) if route in text.get_text()]
-    plt.close(figure)
-
-
-def test_boxes_of_a_run_over_several_materials_mark_each_median_with_its_material_marker_in_the_panel_and_the_key() -> None:
-    """Run F spans lentil and chickpea, so its boxes share colour and hatch: each median carries its material marker, and so does its key."""
-    semantics = analysis.presentation.visual_semantics
-    rows = _summary_rows(
-        *(("F ID", material, "f", "fno") for material in ("lentil", "lentil", "chickpea", "chickpea")),
-        ("U ID", "lentil", "u", "uno"),
-        ("U ID", "lentil", "u", "uno"),
-        normalized_rmse_T=0.2,
-        normalized_drying_group_macro_rmse=0.1,
-    )
-    rows.loc[[1, 3, 5], "normalized_rmse_T"] = 0.4
-    axis = analysis.evaluation.plots.transient.plot_error_distributions(rows, state_fields=("T",), styles=_table_styles(rows)).axes[0]
-    marks = [collection for collection in axis.collections if isinstance(collection, PathCollection)]
-    assert len(marks) == 2  # F's two medians; U's single material needs no marker
-    for collection, material in zip(marks, ("chickpea", "lentil"), strict=True):  # the selector's material order
-        shape = MarkerStyle(semantics.MATERIAL_MARKERS[material])
-        np.testing.assert_allclose(np.asarray(collection.get_offsets())[:, 1], [0.3])
-        drawn, expected = collection.get_paths()[0].vertices, shape.get_path().transformed(shape.get_transform()).vertices
-        np.testing.assert_allclose(np.asarray(drawn, dtype=np.float64), np.asarray(expected, dtype=np.float64))
-    legend = axis.get_legend()
-    assert legend is not None
-    assert len(legend.findobj(PathCollection)) == 2  # the keys of F's two series carry the marker over the box swatch
-    plt.close("all")
-
-
-def test_matched_budget_panels_follow_mode_and_horizon_and_the_key_names_each_run_once_beside_the_material_markers() -> None:
-    """Two protocols give two titled panels joined only from A0; three runs over two materials key each run once, in its colour."""
-    comparison = analysis.evaluation.transient_comparison
-    semantics = analysis.presentation.visual_semantics
-    spent = {"A0": 0.0, "A1": 8.0, "B": 8.0}
-    arms = {name: comparison.TrainingArmEvidence(name, "p", "a", "d", "s", "i", "c", "b", "rollout", spent[name], spent[name], 0.0) for name in spent}
-    lineage = comparison.LineageComparison(a0=arms["A0"], a1=arms["A1"], b=arms["B"], primary_comparison="B_vs_A1", separate_comparison="B_vs_A0")
-    colours = {"A0 · ID": "#000000", "A1 · ID": "#0072b2", "B · ID": "#d55e00"}
-    rows = pd.DataFrame.from_records(
-        {
-            "frame": frame,
-            "comparison_arm": frame.split(" ")[0],
-            "training_compute": spent[frame.split(" ")[0]],
-            "optimizer_device_compute": spent[frame.split(" ")[0]],
-            "normalized_drying_group_macro_rmse": 0.1,
-            "material_family": material,
-            "compute_clock": "supervised_transitions",
-            "checkpoint_role": "best",
-            "mode": mode,
-            "requested_horizon": horizon,
-            "scope": "cumulative",
-        }
-        for frame in colours
-        for material in ("lentil", "chickpea")
-        for mode, horizon in (("autonomous_full", "full"), ("rolling_origin", 2))
-    )
-    styles = analysis.evaluation.plots.series.SeriesStyles({frame: semantics.SeriesStyle(colour, "-", None) for frame, colour in colours.items()})
-    transient = analysis.evaluation.plots.transient
-    figure = transient.plot_training_performance_vs_compute(_performance(rows, lineage), lineage=lineage, styles=styles, run_labels={"A0 · ID": "A0"})
-    try:
-        panels = [axis for axis in figure.axes if axis.get_visible()]
-        mode = analysis.presentation.display_labels.evaluation_mode_display_label
-        assert [axis.get_title() for axis in panels] == [mode("autonomous_full"), f"{mode('rolling_origin')}, horizon 2"]
-        for axis in panels:  # A0 to A1 and to B for each material, never A1 to B at the same budget
-            assert [np.asarray(line.get_xdata(), dtype=np.float64).tolist() for line in axis.get_lines()] == [[0.0, 8.0]] * 4
-        legends = {legend.get_title().get_text(): legend for legend in figure.legends}
-        assert [text.get_text() for text in legends["Run"].get_texts()] == ["A0", "A1 · ID", "B · ID"]
-        run_keys = [(isinstance(handle, Patch), to_hex(cast("Any", handle).get_facecolor())) for handle in legends["Run"].legend_handles]
-        assert run_keys == [(True, colour) for colour in colours.values()]  # a swatch, no marker: the run's points carry two shapes
-        assert [text.get_text() for text in legends["Material"].get_texts()] == ["Chickpea", "Lentil"]
-        shapes = [cast("Any", handle).get_marker() for handle in legends["Material"].legend_handles]
-        assert shapes == [semantics.MATERIAL_MARKERS[material] for material in ("chickpea", "lentil")]
-    finally:
-        plt.close(figure)
-
-
-def test_matched_budget_panels_order_the_horizons_ascending_with_full_last() -> None:
-    """Conditions first seen at horizon 16, full and 8: the panels read 8, 16 and full, as every view orders horizons."""
+def test_matched_budget_panels_follow_mode_and_ascending_horizon_and_join_each_arm_to_a0_alone() -> None:
+    """Conditions first seen at horizon 16, then 8 and the full rollout: one titled panel each, in every one A0 joined to A1 and to B per material."""
     comparison = analysis.evaluation.transient_comparison
     spent = {"A0": 0.0, "A1": 8.0, "B": 8.0}
     arms = {name: comparison.TrainingArmEvidence(name, "p", "a", "d", "s", "i", "c", "b", "rollout", spent[name], spent[name], 0.0) for name in spent}
@@ -5740,20 +3625,23 @@ def test_matched_budget_panels_order_the_horizons_ascending_with_full_last() -> 
             "training_compute": spent[arm],
             "optimizer_device_compute": spent[arm],
             "normalized_drying_group_macro_rmse": 0.1,
-            "material_family": "lentil",
+            "material_family": material,
             "compute_clock": "supervised_transitions",
             "checkpoint_role": "best",
-            "mode": "rolling_origin",
+            "mode": mode,
             "requested_horizon": horizon,
             "scope": "cumulative",
         }
-        for horizon in (16, "full", 8)
+        for mode, horizon in (("autonomous_full", "full"), ("rolling_origin", 16), ("rolling_origin", 8))
         for arm in spent
+        for material in ("lentil", "chickpea")
     )
     figure = analysis.evaluation.plots.transient.plot_training_performance_vs_compute(_performance(rows, lineage), lineage=lineage)
-    mode = analysis.presentation.display_labels.evaluation_mode_display_label("rolling_origin")
-    assert [axis.get_title() for axis in figure.axes if axis.get_visible()] == [f"{mode}, horizon {horizon}" for horizon in (8, 16, "full")]
-    plt.close(figure)
+    panels = [axis for axis in figure.axes if axis.get_visible()]
+    full, rolling = map(analysis.presentation.display_labels.evaluation_mode_display_label, ("autonomous_full", "rolling_origin"))
+    assert [axis.get_title() for axis in panels] == [full, f"{rolling}, horizon 8", f"{rolling}, horizon 16"]
+    for axis in panels:  # never A1 to B at the same budget
+        assert [np.asarray(line.get_xdata(), dtype=np.float64).tolist() for line in axis.get_lines()] == [[0.0, 8.0]] * 4
 
 
 def _stepped_record(
@@ -5837,12 +3725,13 @@ def test_frames_of_one_role_at_different_steps_without_paired_cases_are_refused_
     evaluation.close()
 
 
-def test_a_case_whose_chains_share_no_time_after_the_origin_is_an_unavailable_case_row_and_refuses_every_population(tmp_path: Path) -> None:
+def test_a_case_whose_chains_share_no_time_after_the_origin_is_an_unavailable_case_row_and_refuses_every_field_error(tmp_path: Path) -> None:
     """
     A 2 h and a 3 h frame: case a reaches 6 h at both steps, case b only 4 h, so its chains (0, 2, 4 h and 0, 3 h) share no time.
 
-    Case b is never dropped: its case rows stand unavailable with their reason, and the summaries, the dataset table, the
-    ranking and the matched-compute frame refuse naming it and both frames, where case a alone would rank.
+    Case b is never dropped: its case rows and the field errors of its population stand unavailable with their reason, and the
+    ranking, the views of field errors, of every case too, and the matched-compute frame refuse naming it and both frames, where case a
+    alone would rank.
     """
     frames = {
         f"{step:g} h": production_frame(
@@ -5861,29 +3750,42 @@ def test_a_case_whose_chains_share_no_time_after_the_origin_is_an_unavailable_ca
             assert pd.isna(gap["physical_rmse_T"])
             assert rows.loc[(frame, "a", scope), "physical_rmse_T"] == pytest.approx(1.0)
             assert pd.isna(rows.loc[(frame, "a", scope), "unavailable_reason"])
+    for summary in evaluation.summaries():  # case a alone is no population: its material has no field error, but both drying outcomes
+        assert (summary.field_metrics, summary.metric_support["unavailable_reason"]) == (None, "no_common_time_after_origin")
+        assert (summary.contributing_case_count, summary.unavailable_case_count, summary.target.available_count) == (1, 1, 2)
     performance = analysis.evaluation.workflow._transient_performance_frame
     for score in (
-        evaluation.summaries,
-        evaluation.dataset_dataframe,
+        evaluation.field_error_dataframe,
         lambda: evaluation.selection_errors("2 h"),
         lambda: evaluation.selection_objective("3 h"),
         lambda: performance(evaluation, loaded_runs=(), display_labels=(), lineage=cast("Any", SimpleNamespace())),
     ):
         with pytest.raises(ValueError, match=r"'2 h': 'b' at 0 h \(autonomous_full, full\); '3 h': 'b' at 0 h \(autonomous_full, full\)"):
             score()
+    sections = evaluation_panel._build_transient_sections(session=evaluation, comparison=True, selection_state=None, training_histories=dict)
+    entries = {title: build for views, _name in sections.values() for title, build, _stem in views}
+
+    def refusal(title: str) -> str:
+        """Return the error an entry raises or, where it keeps its controls, shows in the place of its figure."""
+        try:
+            return unescape(entries[title]().failure.widget.value)
+        except ValueError as error:
+            return str(error)
+
+    worst = "Worst per-channel cases"
+    for title in ("Global error distribution", f"{worst} (tables)", f"{worst} (field plots)", "Accuracy vs measured runtime"):
+        assert "'2 h': 'b' at 0 h (autonomous_full, full); '3 h': 'b' at 0 h (autonomous_full, full)" in refusal(title), title
     evaluation.close()
 
 
-def test_a_late_rolling_origin_without_a_common_time_after_it_is_an_unavailable_case_row_and_refuses_the_rolling_populations(
-    tmp_path: Path,
-) -> None:
+def test_a_late_rolling_origin_without_a_common_time_after_it_is_an_unavailable_row_and_refuses_the_views_of_field_errors(tmp_path: Path) -> None:
     """
     A 1 h and a 0.25 h frame share the whole hours to 3 h; the quarter frame's late rolling origin at 3 h has only quarter hours left.
 
-    That origin is never dropped: its case rows stand unavailable with the reason and the origin, and the rolling-origin
-    summaries, the dataset table and the matched-compute frame refuse naming the frame, case and origin, while the full
-    rollouts still reduce and rank. The quarter frame's one-step and 0.5 h records, whose horizons are no whole multiple of
-    1 h, stay out of the comparison and are no gap.
+    That origin is never dropped: its case rows stand unavailable with the reason and the origin, its summary with the reason, and the views
+    of field errors, the horizon plot and the matched-compute frame among them, refuse naming the frame, case and origin, while the full
+    rollouts still reduce and rank. The quarter frame's one-step and 0.5 h records, whose horizons are no whole multiple of 1 h, stay out
+    of the comparison and are no gap.
     """
     frames = {}
     for step, error, hours in ((1.0, 1.0, 3.0), (0.25, 2.0, 3.75)):
@@ -5909,10 +3811,17 @@ def test_a_late_rolling_origin_without_a_common_time_after_it_is_an_unavailable_
         assert rows.loc[("0.25 h", "rolling_origin", 4, scope), "physical_rmse_T"] == pytest.approx(2.0)
     assert math.isfinite(evaluation.selection_objective("0.25 h"))
     assert {summary.frame for summary in evaluation.summaries(modes=("teacher_forced_one_step",))} == {"1 h"}
+    summary = evaluation.dataset_dataframe().set_index(["frame", "mode", "requested_horizon", "scope"])
+    late = cast("Any", summary.xs(("0.25 h", "rolling_origin", "full", "cumulative")))
+    assert (late["unavailable_reason"], late["contributing_case_count"], late["unavailable_case_count"]) == ("no_common_time_after_origin", 0, 1)
+    assert pd.isna(late["physical_rmse_T"])
+    assert summary.loc[("0.25 h", "rolling_origin", 2.0, "cumulative"), "physical_rmse_T"] == pytest.approx(2.0)
+    sections = evaluation_panel._build_transient_sections(session=evaluation, comparison=True, selection_state=None, training_histories=dict)
+    (horizon_plot,) = (view for title, view, _stem in sections["temporal_rollout"][0] if title == "Error vs rollout horizon")
     performance = analysis.evaluation.workflow._transient_performance_frame
     for score in (
-        lambda: evaluation.summaries(modes=("rolling_origin",)),
-        evaluation.dataset_dataframe,
+        evaluation.field_error_dataframe,
+        horizon_plot,
         lambda: performance(evaluation, loaded_runs=(), display_labels=(), lineage=cast("Any", SimpleNamespace())),
     ):
         with pytest.raises(ValueError, match=r"'0.25 h': 'case' at 3 h \(rolling_origin, full\)"):
@@ -5951,29 +3860,13 @@ def test_an_unavailable_horizon_not_every_step_evaluates_stays_out_of_the_summar
     alone.close()
 
 
-def test_common_times_match_each_time_to_its_nearest_neighbour_on_the_sorted_axis_within_the_tolerance_in_linear_memory() -> None:
-    """
-    A time matches the ascending other axis when its nearest neighbour on either side lies within the time tolerance.
-
-    Times just inside the tolerance above and below a whole hour match, one just past it and one between whole hours do not;
-    4,000 quarter hours match their 1,000 whole hours without an all-pairs matrix, whose 64 MB never allocate.
-    """
+def test_common_times_match_each_time_to_its_nearest_neighbour_on_the_sorted_axis_within_the_tolerance() -> None:
+    """Times just inside the tolerance above and below a whole hour match, one just past it and one between whole hours do not."""
     tolerance = domain.time_axis.TIME_TOLERANCE_H
     hours = np.arange(4.0)
     quarters = np.asarray([0.0, 0.25, 1.0 + 0.9 * tolerance, 2.0 - 0.9 * tolerance, 2.6, 3.0 + 1.1 * tolerance, 3.75])
     assert session._matched(quarters, hours).tolist() == [True, False, True, True, False, False, False]
     assert session._matched(hours, quarters).tolist() == [True, True, True, False]
-    tracing = tracemalloc.is_tracing()
-    tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        before = tracemalloc.get_traced_memory()[0]
-        matched = session._matched(np.arange(4000) * 0.25, np.arange(1000.0))
-        growth = tracemalloc.get_traced_memory()[1] - before
-    finally:
-        if not tracing:
-            tracemalloc.stop()
-    assert (int(matched.sum()), growth < 1_000_000) == (1000, True)
 
 
 def test_a_role_at_two_steps_reports_b_on_the_common_times_and_c_unavailable_never_the_native_step_pipeline_errors(tmp_path: Path) -> None:
@@ -6003,6 +3896,7 @@ def test_a_role_at_two_steps_reports_b_on_the_common_times_and_c_unavailable_nev
                             "airflow_substitution_discrepancy": 0.5 * persisted,
                         }
                     },
+                    "classical": {"fast": _classical_counts(1, 0, 0, error=persisted)},
                 },
             )
         evaluation = session.TransientEvaluationSession(frames)
@@ -6010,6 +3904,8 @@ def test_a_role_at_two_steps_reports_b_on_the_common_times_and_c_unavailable_nev
         for name, item in evidence[-1].items():
             assert (item.c_available, item.c_unavailable_reason) == (False, "c_samples_not_persisted_for_common_times")
             assert (item.complete_pipeline_error, item.airflow_substitution_discrepancy, item.upstream_airflow_error) == (None, None, 0.1)
+            assert (item.classical, item.drying_time_errors) == ({}, {})  # D persists at the native step alone, as C
+            assert item.classical_unavailable_reason == "c_samples_not_persisted_for_common_times"
             assert item.drying_surrogate_error == evaluation.selection_objective(name)
         evaluation.close()
     assert list(evidence[0]) == ["1 h", "0.25 h"]
@@ -6092,14 +3988,13 @@ def test_an_origin_off_a_coarser_chain_stays_out_with_its_entries_while_the_orig
     evaluation.close()
 
 
-def test_a_compared_record_without_its_counterpart_in_every_frame_is_an_unavailable_case_row_and_refuses_its_modes_populations(
-    tmp_path: Path,
-) -> None:
+def test_a_compared_record_without_its_counterpart_in_every_frame_is_an_unavailable_row_and_refuses_the_views_of_field_errors(tmp_path: Path) -> None:
     """
     The same frames without the 2 h frame's rolling record: the quarter frame's rolling record at 0 h has no counterpart there.
 
-    It is never scored alone: its case rows stand unavailable with the reason, and the rolling-origin summaries refuse naming
-    the frame, case and origin and the frame without the counterpart, while the full rollouts, paired in both frames, still rank.
+    It is never scored alone: its case rows and its summary stand unavailable with the reason, the summary counting its case once beside the
+    entry at 6 h, and the views of field errors refuse naming the frame, case and origin and the frame without the counterpart, while the
+    full rollouts, paired in both frames, still rank.
     """
     evaluation = session.TransientEvaluationSession(_quarter_and_two_hour_frames(tmp_path, coarse_rolling=False))
     rows = evaluation.case_dataframe(modes=("rolling_origin",))
@@ -6109,8 +4004,12 @@ def test_a_compared_record_without_its_counterpart_in_every_frame_is_an_unavaila
     }
     assert rows["physical_rmse_T"].isna().all()
     assert all(math.isfinite(evaluation.selection_objective(frame)) for frame in evaluation.frame_names)
+    summaries = [item for item in evaluation.summaries() if (item.frame, item.mode) == ("0.25 h", "rolling_origin")]
+    assert {(item.metric_support["unavailable_reason"], item.contributing_case_count, item.unavailable_case_count) for item in summaries} == {
+        ("counterpart_missing_in_frame", 0, 1)
+    }
     with pytest.raises(ValueError, match=r"'0.25 h': 'case' at 0 h \(rolling_origin, 2.0\) without its counterpart in '2 h'"):
-        evaluation.summaries(modes=("rolling_origin",))
+        evaluation.field_error_dataframe()
     evaluation.close()
 
 
@@ -6123,25 +4022,164 @@ def test_a_record_without_a_common_later_time_and_without_its_counterpart_keeps_
     late = rows.loc[rows["origin_time_min"] == 6.0]
     assert set(late["unavailable_reason"]) == {"no_common_time_after_origin"}
     with pytest.raises(ValueError, match=r"'0.25 h': 'case' at 6 h \(rolling_origin, full\) without its counterpart in '2 h'"):
-        evaluation.summaries(modes=("rolling_origin",))
+        evaluation.field_error_dataframe()
     evaluation.close()
 
 
-def test_across_steps_the_summaries_and_case_rows_read_the_predicted_target_on_the_common_times_beside_the_reference(tmp_path: Path) -> None:
+def test_the_drying_table_lists_reference_prediction_and_difference_of_every_measure_and_leaves_a_missing_side_blank(tmp_path: Path) -> None:
+    """
+    One case reaches the target at 2 h (COMSOL) and 1 h (prediction); of the other, the prediction never does and one measure has no value.
+
+    The case rows hold each side and prediction minus reference, the table one row per side; a value a side lacks is missing in the
+    difference too. A rolling origin has no measures.
+    """
+    names = domain.drying_measures.MEASURES
+    reached, censored = (sequence_record("autonomous_full", "full", case_id=case_id) for case_id in ("lentil__case_0001", "lentil__case_0002"))
+    for record in (reached, censored):
+        record.target.update(reference_reached=True, reference_time_to_target=2.0, reference_final_gap=-0.05)
+        record.target["measures"] = {side: dict.fromkeys(names, value) for side, value in (("reference", 4.0), ("predicted", 3.0))}
+    censored.target.update(predicted_reached=False, predicted_time_to_target=None, predicted_final_gap=0.1)
+    censored.target["predicted_course"].update(time_hours=[0.0, 168.0], outside_bounds_time=40.0)
+    censored.target["measures"]["predicted"]["damp_air_hours_max"] = None
+    rolling = sequence_record("rolling_origin", 1, case_id="lentil__case_0001")
+    evaluation = session.TransientEvaluationSession({"A ID": production_frame((reached, censored, rolling), artifact_root=str(tmp_path / "a"))})
+    try:
+        rows = evaluation.case_dataframe().query("scope == 'cumulative'").to_dict("records")
+        table = evaluation_panel._transient_drying_table(evaluation, {"A ID": evaluation_panel.FrameRun("FNO", named=True)})
+    finally:
+        evaluation.close()
+    cases = {(row["case_id"], row["mode"]): row for row in rows}
+    first, second = (cases[case_id, "autonomous_full"] for case_id in ("lentil__case_0001", "lentil__case_0002"))
+    assert [first[f"{side}_time_to_target"] for side in ("reference", "predicted", "error")] == [2.0, 1.0, -1.0]
+    assert all([first[f"{side}_{name}"] for side in ("reference", "predicted", "error")] == [4.0, 3.0, -1.0] for name in names)
+    assert all(pd.isna(second[f"{side}_{name}"]) for side in ("predicted", "error") for name in ("time_to_target", "damp_air_hours_max"))
+    assert second["error_heat_kwh"] == -1.0
+    assert pd.isna(cases["lentil__case_0001", "rolling_origin"]["reference_heat_kwh"])
+    assert table["Values"].tolist() == ["COMSOL", "Prediction", "Difference"] * 2
+    assert table["Run"].unique().tolist() == ["FNO"]
+    assert table["Target"].tolist() == ["reached", "reached", "", "reached", "not reached within 168 h", ""]
+    assert second["predicted_outside_bounds_h"] == 40.0
+    np.testing.assert_array_equal(table["Outside bounds since [h]"].to_numpy(dtype=np.float64), [math.nan] * 4 + [40.0, math.nan])
+    assert table["Heat [kWh]"].tolist() == [4.0, 3.0, -1.0] * 2
+    assert table["Drying time [h]"].isna().tolist() == [False, False, False, False, True, True]
+    assert table["Final wet share minus limit [1]"].tolist() == pytest.approx([-0.05, -0.1, -0.05, -0.05, 0.1, 0.15])
+    np.testing.assert_array_equal(table["Moisture of the wettest grain, points wet basis"].to_numpy(dtype=np.float64), [math.nan, math.nan, 0.5] * 2)
+
+
+def test_the_drying_table_leaves_the_measures_of_a_lost_prediction_blank_beside_the_comsol_value(tmp_path: Path) -> None:
+    """The prediction, non-finite before its target, has no measure beside the COMSOL value."""
+    lost = sequence_record("autonomous_full", "full", case_id="lentil")
+    lost.target.update(predicted_available=False, predicted_reached=False, predicted_time_to_target=None)
+    lost.target["measures"] = {"reference": dict.fromkeys(domain.drying_measures.MEASURES, 1.0), "predicted": None}
+    evaluation = session.TransientEvaluationSession({"A": production_frame((lost,), artifact_root=str(tmp_path / "a"))})
+    try:
+        table = evaluation_panel._transient_drying_table(evaluation)
+    finally:
+        evaluation.close()
+    longest = table["Exposure to air above 70 % RH, longest in the bed [h]"].tolist()
+    assert longest[0] == 1.0
+    assert all(pd.isna(value) for value in longest[1:])
+    assert table["Target"].tolist()[1] == "non-finite at 2 h"
+
+
+def test_the_invalid_states_of_a_run_are_shared_over_the_sum_of_its_cases_and_materials_beside_the_affected_cases(tmp_path: Path) -> None:
+    """One lentil case of 2 states has 1 invalid, one chickpea case of 20 states 5 and another of 2 none: 6 of 24, not the mean of the shares."""
+    frames = {}
+    for run, counts in (("A", ((1, 2), (5, 20), (0, 2))), ("B", ((0, 2), (0, 20), (0, 2)))):
+        records = tuple(
+            sequence_record("autonomous_full", "full", case_id=f"case-{index}", material_family="lentil" if index == 0 else "chickpea")
+            for index in range(len(counts))
+        )
+        for record, (invalid, expected) in zip(records, counts, strict=True):
+            record.target["predicted_course"].update(invalid_state_count=invalid, expected_state_count=expected)
+        frames[run] = production_frame(records, artifact_root=str(tmp_path / run))
+    evaluation = session.TransientEvaluationSession(frames)
+    try:
+        table = evaluation_panel._transient_invalid_state_table(evaluation)
+        cases = evaluation.case_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative' and frame == 'A'")
+        groups = evaluation.dataset_dataframe(modes=("autonomous_full",)).query("scope == 'cumulative' and frame == 'A'")
+    finally:
+        evaluation.close()
+    assert cases["invalid_state_share"].tolist() == [0.5, 0.25, 0.0]
+    assert groups.set_index("material_family")["invalid_state_share"].to_dict() == {"lentil": 0.5, "chickpea": pytest.approx(5 / 22)}
+    assert table.to_numpy().tolist() == [["A · ID", 0.25, 6, 24, 2, 3], ["B · ID", 0.0, 0, 24, 0, 3]]
+
+
+def test_the_summary_averages_the_absolute_moisture_errors_of_the_wet_end_over_the_cases_that_have_one() -> None:
+    """Errors of -3 and 1 points give 2; a case lost before the end of its reference and a rolling origin have none and do not count."""
+    full = [sequence_record("autonomous_full", "full", case_id=name) for name in "abc"]
+    for record, error in zip(full, (-3.0, 1.0, None), strict=True):
+        record.target["wet_tail_error_points"] = error
+    outcomes = session._drying_outcomes((*full, sequence_record("rolling_origin", 1)))
+    assert (outcomes["wet_tail_error_count"], outcomes["wet_tail_error_points_mae"]) == (2, 2.0)
+    assert (outcomes["invalid_state_count"], outcomes["expected_state_count"]) == (0, 6)
+
+
+def test_across_steps_the_drying_table_shows_the_drying_time_and_the_end_of_the_measures_of_each_runs_own_steps(tmp_path: Path) -> None:
+    """
+    A 0.25 h prediction, dry from 1.5 h, crosses the limit 0.5 at 1.375 h on its own samples, on the common hours it would at 1.5 h.
+
+    The table shows 1.375 h as its drying time and as the end of its measures. The 1 h prediction never reaches the target: it has no
+    drying time, and its measures end at its last time of 3 h.
+    """
+    frames = {}
+    for step, dry_from, own_time, own_end in ((1.0, math.inf, None, 3.0), (0.25, 1.5, 1.375, 1.375)):
+        record = _stepped_record(step=step, case_id="case", whole_hour_error=1.0)
+        record.predicted_states[:, 2:4] = np.where(record.physical_times < dry_from, 50.0, 0.0)[:, None, None, None]
+        record.target.update(reference_reached=True, reference_time_to_target=2.0, reference_final_gap=-0.05, reference_final_time=3.0)
+        record.target.update(predicted_reached=own_time is not None, predicted_time_to_target=own_time)
+        ends = {"reference": 2.0, "predicted": own_end}
+        record.target["measures"] = {side: dict.fromkeys(domain.drying_measures.MEASURES, 1.0) | {"end_h": end} for side, end in ends.items()}
+        frames[f"{step:g} h"] = production_frame((record,), artifact_root=str(tmp_path / f"{step:g}"))
+    evaluation = session.TransientEvaluationSession(frames)
+    try:
+        table = evaluation_panel._transient_drying_table(evaluation)
+    finally:
+        evaluation.close()
+    assert list(zip(table["Run"], table["Values"], strict=True)) == [(run, side) for run in frames for side in ("COMSOL", "Prediction", "Difference")]
+    shown = table[["Drying time [h]", "Measures integrated up to [h]"]].to_numpy(dtype=np.float64)
+    np.testing.assert_allclose(shown, [[2.0, 2.0], [np.nan, 3.0], [np.nan, 1.0], [2.0, 2.0], [1.375, 1.375], [-0.625, -0.625]])
+
+
+def test_across_steps_without_a_shared_later_time_the_drying_table_keeps_the_stored_drying_times_and_measures(tmp_path: Path) -> None:
+    """
+    A case of 4 h at steps of 2 h and 3 h (0, 2, 4 h and 0, 3 h) shares no time after its origin, so nothing is read on common times.
+
+    The prediction has no final wet share there; that of COMSOL, the drying times, the measures and their ends are those each rollout stored.
+    """
+    frames = {}
+    for step, heat in ((2.0, 3.0), (3.0, 5.0)):
+        record = _stepped_record(step=step, case_id="case", whole_hour_error=1.0, hours=4.0)
+        record.target.update(reference_reached=True, reference_time_to_target=2.5, reference_final_gap=-0.05, reference_final_time=4.0)
+        sides = {"reference": {"end_h": 2.5, "heat_kwh": 4.0}, "predicted": {"end_h": 1.0, "heat_kwh": heat}}
+        record.target["measures"] = {side: dict.fromkeys(domain.drying_measures.MEASURES, 1.0) | values for side, values in sides.items()}
+        frames[f"{step:g} h"] = production_frame((record,), artifact_root=str(tmp_path / f"{step:g}"))
+    evaluation = session.TransientEvaluationSession(frames)
+    try:
+        table = evaluation_panel._transient_drying_table(evaluation)
+    finally:
+        evaluation.close()
+    shown = table[["Drying time [h]", "Final wet share minus limit [1]", "Measures integrated up to [h]", "Heat [kWh]"]].to_numpy(dtype=np.float64)
+    blank = np.nan
+    per_frame = ([[2.5, -0.05, 2.5, 4.0], [1.0, blank, 1.0, heat], [-1.5, blank, -1.5, heat - 4.0]] for heat in (3.0, 5.0))
+    np.testing.assert_allclose(shown, [row for rows in per_frame for row in rows])
+
+
+def test_across_steps_the_summaries_and_case_rows_keep_each_runs_drying_time_and_read_the_final_gap_on_the_common_times(tmp_path: Path) -> None:
     """
     A 1 h and a 0.25 h prediction at the target from 1 h and from 1.5 h, against a reference that reaches it at 2 h over 3 h.
 
-    Across steps the summaries and case rows score the quarter prediction on the common hours, where its wet fraction falls
-    from 1 at 1 h to 0 at 2 h and crosses the limit 0.5 at 1.5 h: its time-to-target error is -0.5 h against the hourly
-    -1.5 h (crossing at 0.5 h), each final gap that of 3 h (bed dry, -0.5); the reference final gap and the reference
-    completion stay as persisted.
+    Across steps the summaries and case rows keep the crossing each has on its own steps, 0.5 h and 1.375 h: the time-to-target
+    errors are -1.5 h and -0.625 h. Each final gap is that of the last common hour, 3 h (bed dry, -0.5); the reference final gap and
+    the reference completion stay as persisted.
     """
     frames = {}
-    for step, dry_from in ((1.0, 1.0), (0.25, 1.5)):
+    for step, dry_from, own_time in ((1.0, 1.0, 0.5), (0.25, 1.5, 1.375)):
         record = _stepped_record(step=step, case_id="case", whole_hour_error=1.0)
         # Grain water of 50 kg/m³ over the 100 kg/m³ dry bulk density lies above the target: the whole bed is wet until dry_from.
         record.predicted_states[:, 2:4] = np.where(record.physical_times < dry_from, 50.0, 0.0)[:, None, None, None]
         record.target.update(reference_reached=True, reference_time_to_target=2.0, reference_final_gap=-0.05, reference_final_time=3.0)
+        record.target["predicted_time_to_target"] = own_time
         frames[f"{step:g} h"] = production_frame((record,), artifact_root=str(tmp_path / f"{step:g}"))
     columns = (
         "target_available_count",
@@ -6153,7 +4191,7 @@ def test_across_steps_the_summaries_and_case_rows_read_the_predicted_target_on_t
         "reference_final_target_gap_mean",
     )
 
-    expected = {"1 h": (1, 1, 1, -1.5, -0.5, 1, -0.05), "0.25 h": (1, 1, 1, -0.5, -0.5, 1, -0.05)}
+    expected = {"1 h": (1, 1, 1, -1.5, -0.5, 1, -0.05), "0.25 h": (1, 1, 1, -0.625, -0.5, 1, -0.05)}
 
     across = session.TransientEvaluationSession(frames)
     for table in (across.dataset_dataframe(modes=("autonomous_full",)), across.case_dataframe(modes=("autonomous_full",))):

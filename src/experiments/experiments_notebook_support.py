@@ -5,11 +5,11 @@ Responsibilities:
   - List the built Datasets of a configuration's task and apply explicit training-Dataset selection
   - Prepare deterministic table specifications from already resolved values
   - Inspect saved configuration, summary, and split identities with truthful artifact paths
-  - Represent optional completed-run inspection and validation displays
+  - Represent optional completed-run inspection
 
 Design principles:
   - Notebook preparation is atomic so failed re-execution cannot reuse stale state
-  - Scientific admission delegates to config, task, metadata, run, and validation owners
+  - Scientific admission delegates to config, task, metadata, and run owners
   - Table specifications remain ordered, immutable, and independent of pandas
 
 This module does NOT:
@@ -33,7 +33,6 @@ from .config import experiments_config_transient_plan as transient_plan
 
 if TYPE_CHECKING:
     from src.domain.tasks.domain_task_spec import TaskSpec
-    from src.experiments.validation.experiments_validation_data_pipeline import FullDataValidationResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,14 +82,6 @@ class NotebookTable:
     rows: tuple[tuple[object, ...], ...]
 
 
-@dataclass(frozen=True, slots=True)
-class ValidationPresentation:
-    """Store complete full-validation tables and their concise conclusion."""
-
-    tables: tuple[NotebookTable, ...]
-    conclusion: str
-
-
 def _dataset_preview(
     *,
     role: str,
@@ -101,11 +92,7 @@ def _dataset_preview(
 ) -> DatasetPreview:
     """Return one validated metadata preview or an explicit absent marker."""
     dataset_path = common.paths.resolve_dataset_path(task.id, dataset_id, dataset_root=dataset_root)
-    metadata_directory = common.paths.resolve_dataset_metadata_dir(
-        task.id,
-        dataset_id,
-        metadata_root=metadata_root,
-    )
+    metadata_directory = common.paths.resolve_dataset_dir(task.id, dataset_id, dataset_root=metadata_root)
     if not metadata_directory.is_dir():
         return DatasetPreview(
             role=role,
@@ -377,7 +364,8 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
                 ("Case partition", "Dataset manifest", "Fixed case membership independent of training seed"),
                 ("Material-OOD datasets", data["material_ood_datasets"], "Optional explicitly assigned scientific roles"),
                 ("Model inputs", config["model_inputs"], "Switches that select the network inputs from the task's candidate fields"),
-                ("Output fields", context.task.output_names, "Ordered predicted increment channels"),
+                ("Output fields", context.task.output_names, "Ordered state channels of the prediction"),
+                ("Output form", model["output"], "The network predicts each channel's increment or its next state"),
                 ("Spatial stride", data["spatial_stride"], "Endpoint-preserving training grid stride; 1 is the full grid"),
                 ("Model steps (h)", data["time_steps_h"], "Physical steps the model is trained on; every duration below is in hours"),
             ),
@@ -423,7 +411,7 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
                 ("Evaluation batch", data["evaluation_batch_size"], "Whole trajectories per evaluation batch"),
                 ("Workers", data["num_workers"], "Dataloader worker count"),
                 ("Optimizer", config["optimizer"], "Production optimization settings"),
-                ("Scheduler", config["scheduler"], "Learning-rate schedule over the stage budget; null is a constant rate"),
+                ("Scheduler", config["scheduler"], "Learning-rate schedule over the stage budget"),
                 ("Data loss", config["loss"]["data"], "Group-weighted error of the Train-scaled reconstructed states"),
                 ("Physics loss", config["loss"]["physics"], "Resolved transient physics selection"),
             ),
@@ -451,7 +439,6 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
     training = config["training"]
     data = config["data"]
     optimizer = config["optimizer"]
-    scheduler = config["scheduler"]
     loss_data = config["loss"]["data"]
     physics = config["loss"]["physics"]
     wandb = config["tracking"]["wandb"]
@@ -507,7 +494,7 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
         ("Interior crop", physics["interior_crop"], "Boundary cells excluded from residual diagnostics"),
     ]
     if physics["enabled"]:
-        for term in ("momentum", "continuity", "boundary"):
+        for term in learning.losses.factory.STEADY_PHYSICS_TERMS:
             weight = physics[f"{term}_weight"]
             physics_rows.extend(
                 [
@@ -544,6 +531,8 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                 ("ID dataset", data["train_dataset"], "Fixed Train/validation/ID-test partition"),
                 ("Material-OOD datasets", data["material_ood_datasets"], "Dataset-declared material holdouts"),
                 ("Input fields", task.input_names, "Ordered model input channels"),
+                ("Flow reference", data["flow_reference"], "Per-case scale of the learned flow: inlet pressure, or also the bed's permeability"),
+                ("Inlet pressure", data["inlet_pressure"], "Rows on which the network sees the prescribed inlet pressure"),
                 ("Output fields", task.output_names, "Ordered prediction channels"),
                 ("Tensor layout", task.tensor_layout, "Saved tensor dimension order"),
                 ("Normalizer fit role", task.preprocessing.fit_split, "Only ID training membership is fitted"),
@@ -579,7 +568,7 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                 ("Learning rate", optimizer["lr"], "Initial learning rate"),
                 ("Weight decay", optimizer["weight_decay"], "AdamW regularization"),
                 ("Betas", optimizer["betas"], "First and second moment factors"),
-                ("Scheduler", "constant" if scheduler is None else scheduler["kind"], "Learning-rate schedule over the stage budget"),
+                ("Scheduler", config["scheduler"]["kind"], "Learning-rate schedule over the stage budget"),
                 ("Data loss", loss_data["kind"], "Group-weighted error of the Train-scaled states"),
                 ("Data-loss weight", loss_data["weight"], "Supervised contribution weight"),
                 *physics_rows,
@@ -801,119 +790,3 @@ def prepare_run_inspection_tables(
         _table(columns=("Summary field", "Value"), rows=summary_rows),
         _table(columns=("File or directory", "Exists"), rows=existence_rows),
     )
-
-
-def prepare_validation_presentation(
-    result: FullDataValidationResult,
-) -> ValidationPresentation:
-    """Prepare complete display tables without changing validation evidence."""
-    tables = (
-        _table(
-            title="Overall status",
-            columns=("Check", "Evidence", "Result"),
-            rows=((record.check, record.evidence, record.result) for record in result.overall),
-        ),
-        _table(
-            title="Dataset membership",
-            columns=(
-                "Role",
-                "Dataset ID",
-                "Full samples",
-                "Expected",
-                "Observed",
-                "Duplicates",
-                "Missing",
-                "Shape",
-                "Dtype",
-                "Fingerprint",
-                "Data contract digest",
-                "Finite",
-                "Policy",
-                "Result",
-            ),
-            rows=(
-                (
-                    record.role,
-                    record.dataset_id,
-                    record.full_samples,
-                    record.expected,
-                    record.observed,
-                    record.duplicates,
-                    record.missing,
-                    record.shape,
-                    record.dtype,
-                    record.fingerprint,
-                    record.data_contract_digest,
-                    record.finite,
-                    record.policy,
-                    record.result,
-                )
-                for record in result.dataset_membership
-            ),
-        ),
-        _table(
-            title="Channel normalization",
-            columns=(
-                "Tensor role",
-                "Channel",
-                "Fitted mean",
-                "Fitted scale",
-                "Normalized mean",
-                "Normalized scale",
-                "Finite",
-                "Result",
-            ),
-            rows=(
-                (
-                    record.tensor_role,
-                    record.channel,
-                    record.fitted_mean,
-                    record.fitted_scale,
-                    record.normalized_mean,
-                    record.normalized_scale,
-                    record.finite,
-                    record.result,
-                )
-                for record in result.channels
-            ),
-        ),
-        _table(
-            title="Loader coverage",
-            columns=(
-                "Loader",
-                "Sampler",
-                "Batches",
-                "Batch size",
-                "Final batch",
-                "Drop last",
-                "Inverse",
-                "Finite",
-                "Result",
-            ),
-            rows=(
-                (
-                    record.loader,
-                    record.sampler,
-                    record.batches,
-                    record.batch_size,
-                    record.final_batch,
-                    record.drop_last,
-                    record.inverse_checked,
-                    record.finite,
-                    record.result,
-                )
-                for record in result.coverage
-            ),
-        ),
-        _table(
-            title="Execution footprint",
-            columns=("Measure", "Value"),
-            rows=(("Elapsed seconds", result.elapsed_seconds), ("Peak memory (GiB)", result.peak_gib)),
-        ),
-    )
-    conclusion = (
-        "**PASS:** complete mounted data and metadata, production split, "
-        "train-only normalization, preprocessing, loader coverage, inverse "
-        "transforms, and sampler restoration satisfy the maintained contracts."
-    )
-    return ValidationPresentation(tables=tables, conclusion=conclusion)

@@ -41,7 +41,7 @@ _MATCHED_PLAN_KEYS = frozenset({"mode", "units_per_update", "weight_average", "a
 # Every stage authors its own memory batch: an execution setting outside identity that changes only floating-point rounding.
 _MATCHED_A0_KEYS = frozenset({"budget_epochs", "sampling", "memory_batch", "start_state_noise"})
 _MATCHED_B_KEYS = frozenset({"sampling", "curriculum", "lr_scale", "memory_batch"})
-_MATCHED_A1_KEYS = frozenset({"lr_scale", "memory_batch"})
+_MATCHED_A1_KEYS = frozenset({"lr_scale", "memory_batch", "units_per_update"})
 _MATCHED_INITIALIZATION = "a0_best_full_common_fresh_controller"
 
 
@@ -108,12 +108,13 @@ def stage_a_only_experiment(raw: Mapping[str, Any], *, budget_epochs: int) -> di
     Raises
     ------
     loader.ConfigError
-        If the plan's shared or A0 schema is invalid or ``budget_epochs`` is not a positive integer.
+        If the plan or one of its stages lacks a key or has an unknown one, or ``budget_epochs`` is not a positive integer.
 
     Notes
     -----
-    This is the A0 an Optuna study tunes: it needs no B or A1 setting, so only the plan's
-    shared keys and its A0 are validated here; the plan is validated whole when it trains.
+    This is the A0 an Optuna study tunes. No trial trains B or A1, but the study exports its best
+    trial as the whole plan, so an incomplete plan is refused before the first trial; the values of
+    B and A1 are validated when the plan trains.
 
     """
     authored = copy.deepcopy(dict(raw))
@@ -123,8 +124,9 @@ def stage_a_only_experiment(raw: Mapping[str, Any], *, budget_epochs: int) -> di
         raise loader.ConfigError(msg)
     _validate_exact_keys(training, _MATCHED_PLAN_KEYS, path="training")
     _validate_exact_keys(_mapping(authored.get("temporal"), path="temporal"), _TEMPORAL_KEYS, path="temporal")
-    a0 = _mapping(training["a0"], path="training.a0")
-    _validate_exact_keys(a0, _MATCHED_A0_KEYS, path="training.a0")
+    for name, keys in (("a0", _MATCHED_A0_KEYS), ("b", _MATCHED_B_KEYS), ("a1", _MATCHED_A1_KEYS)):
+        _validate_exact_keys(_mapping(training[name], path=f"training.{name}"), keys, path=f"training.{name}")
+    a0 = training["a0"]
     if type(budget_epochs) is not int or budget_epochs < 1:
         msg = "A stage-A-only budget must be a positive integer number of epochs."
         raise loader.ConfigError(msg)
@@ -175,8 +177,10 @@ def resolve_matched_a1_b_plan(
     -----
     A1 is A0's teacher-forced protocol continued from A0's selected checkpoint, so its
     sampling is taken from ``a0``, its start-state noise is not; ``units_per_update`` and
-    ``weight_average`` are authored once and shared by all three stages, the memory batch once per stage; only A1's learning-rate scale and memory
-    batch are authored. Only B has a curriculum: teacher forcing draws no rollout horizon.
+    ``weight_average`` are authored once and shared by all three stages, but an A1 may state
+    its own k (``null`` shares it), and the memory batch is authored once per stage; only A1's
+    learning-rate scale, k and memory batch are authored. Only B has a curriculum: teacher
+    forcing draws no rollout horizon.
     A0 trains for ``budget_epochs`` K of the full Train set, B for K x N supervised
     transitions (N the full Train set's), A1 for B's committed transitions from its receipt;
     every stage validates at the same budget fractions and starts its own schedule.
@@ -205,6 +209,8 @@ def resolve_matched_a1_b_plan(
             msg = f"training.{name}.lr_scale must be a positive finite continuation learning-rate factor."
             raise loader.ConfigError(msg)
     stages = {"a0": dict(a0), "b": b, "a1": {"sampling": a0["sampling"], "memory_batch": a1_authored["memory_batch"]}}
+    shared_units, a1_units = training["units_per_update"], a1_authored["units_per_update"]
+    units = {"a0": shared_units, "b": shared_units, "a1": shared_units if a1_units is None else a1_units}
     lr_scales = {"a0": None, "b": float(b["lr_scale"]), "a1": float(a1_authored["lr_scale"])}
     schedule = {"mode": protocol_key, "budget_unit": "supervised_transitions", "a0_budget_epochs": a0["budget_epochs"]}
 
@@ -218,8 +224,8 @@ def resolve_matched_a1_b_plan(
             "stage_schedule": copy.deepcopy(schedule),
             "stage": "b" if name == "b" else "a",
             "comparison_arm": name,
-            # One k serves every stage, each counting it in its own unit; the memory batch is the stage's own.
-            "units_per_update": training["units_per_update"],
+            # One k serves every stage, each counting it in its own unit, unless A1 states its own; the memory batch is the stage's own.
+            "units_per_update": units[name],
             "memory_batch": stage["memory_batch"],
             "weight_average": training["weight_average"],
             **({"start_state_noise": stage["start_state_noise"]} if name == "a0" else {}),
@@ -230,6 +236,7 @@ def resolve_matched_a1_b_plan(
                 "receipt_source_run_name": b_name if name == "a1" else None,
                 "initialization": _MATCHED_INITIALIZATION,
                 "lr_scale": lr_scales[name],
+                **({"a0_units_per_update": shared_units} if name == "a1" else {}),  # A0's k names the seed group A1 shares
             },
         }
         resolved = loader.resolve_config(
@@ -245,6 +252,8 @@ def resolve_matched_a1_b_plan(
     resolved_a1 = derive("a1", a0_name=resolved_a0["run"]["name"], b_name=resolved_b["run"]["name"])
     identity_b = learning.training.checkpoint.effective_config_identity_payload(resolved_b)
     identity_a1 = learning.training.checkpoint.effective_config_identity_payload(resolved_a1)
+    # The pair, and with it B's layout and receipt, stays the same whatever k its A1 trains.
+    identity_a1["training"]["units_per_update"] = shared_units
     identity_a1["training"][protocol_key]["receipt_source_run_name"] = "b"
     branch_id = common.serialization.canonical_json_sha256({"protocol": protocol_key, "b": identity_b, "a1": identity_a1})[:16]
     a0_id = resolved_a0["run"]["layout"]["a0_id"]

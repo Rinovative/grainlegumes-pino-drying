@@ -6,10 +6,13 @@ Responsibilities:
   - Evaluate teacher-forced, autonomous and rolling-origin requests at that step, origins and horizons in hours
   - Roll one prepared case autonomously over its full chain, on COMSOL or external airflow, for Evaluation and condition C
   - Build validated sequence records and truthful unavailable origin and horizon evidence
-  - Classify predicted target evidence on given samples, the native chain of a record or the common times of a
-    cross-step comparison, with the first-crossing rule the Dataset reference uses
+  - Classify predicted target evidence on given samples with the first-crossing rule the Dataset reference uses
+  - Continue a full rollout past the end of its reference until the prediction reaches the target, turns non-finite or has no
+    step left within the schedule and the network's time horizon, for Evaluation and the rollout variants on either airflow
   - Admit the reference completion record with the Dataset's shared validator and carry it, exact as persisted, as the
     full rollout's reference target evidence
+  - Evaluate the practical measures of a full rollout and of its stored reference, each up to its own end
+  - Compare the moisture of the wettest grain at their last shared time and count a full rollout's invalid states on the reference
   - Benchmark bounded full rollouts and validate the canonical Source stop against the stored clock
 
 Design principles:
@@ -18,6 +21,8 @@ Design principles:
   - Reference states are the stored states at the chain's positions, never reconstructed from increments
   - A regular tail after the last chain position is support loss of the step, distinct from the exact stop
   - Generation-admitted target evidence remains distinct from prediction diagnostics
+  - Whatever is compared with reference states, and every timing, ends with the reference; the continuation gives only the
+    drying time, its status, its call count and the practical measures
 
 This module does NOT:
   - Load checkpoints, construct models or fit scaling
@@ -47,7 +52,6 @@ from src.datasets.contracts import dataset_contracts_transient as transient_cont
 from src.learning.inference import learning_inference_transient as inference
 from src.learning.models import learning_models_factory as model_factory
 
-from . import evaluation_prediction_validity as validity_contract
 from . import evaluation_transient_metrics as transient_metrics
 from . import evaluation_transient_validity as transient_validity
 from .evaluation_transient_artifact import (
@@ -58,13 +62,18 @@ from .evaluation_transient_artifact import (
     DatasetRole,
     TransientSequenceRecord,
     UnavailableHorizon,
+    course_evidence,
+    measures_end_h,
     rolling_inventory,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
-_MAX_BENCHMARK_REPETITIONS = 32
+# A complete stored case with the conditions its practical measures need.
+type _MeasuredSource = tuple[transient_contract.StoredTransientCase, domain.drying_measures.CaseConditions]
+# One predicted state: its wet fraction, None where it is not finite, whether it holds negative grain water and whether it leaves the bounds.
+type _StateRow = tuple[float | None, bool, bool]
 _F_SURF_SCALAR_INDEX = SCALAR_ORDER.index("f_surf")
 _RHO_BULK_DENSITY_STATIC_INDEX = STATIC_ORDER.index("rho_bu_dry")
 _SURFACE_MOISTURE_STATE_INDEX = STATE_ORDER.index("w_surf")
@@ -89,11 +98,13 @@ class TransientEvaluationCase:
     scalar_conditioning: np.ndarray
     last_regular_time_h: float
     exact_stop_time_h: float | None
+    horizon_times: np.ndarray  # the chain continued to the last time of the inlet schedule, its own times first
+    horizon_boundary: np.ndarray
     metadata: Mapping[str, Any]
 
     @property
     def transition_count(self) -> int:
-        """Return the number of model calls along the chain."""
+        """Return the number of model calls along the chain, none where the case ends before one step."""
         return int(self.reference_states.shape[0] - 1)
 
     @property
@@ -104,14 +115,17 @@ class TransientEvaluationCase:
 
 @dataclass(frozen=True, slots=True)
 class PreparedTransientEvaluationCase:
-    """Hold one case and its immutable inputs on the inference device."""
+    """Hold one case and its own copies of its inputs on the inference device."""
 
     case: TransientEvaluationCase
-    request: inference.TransientPreparedRequest
+    horizon_request: inference.TransientPreparedRequest  # the chain continued to the horizon of the network's time input
     reference_states: torch.Tensor
-    _reference_states_version: int
     airflow_source: Literal["comsol_reference", "external"]
-    external_airflow: np.ndarray | None
+
+    @property
+    def request(self) -> inference.TransientPreparedRequest:
+        """Return the request over the chain on the reference alone, which refuses a step without a call there."""
+        return inference.window_transient_prepared_request(self.horizon_request, origin=0, length=self.case.transition_count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +147,7 @@ class FullAutonomousRollout:
     decoded_deltas: np.ndarray
     prediction_available: np.ndarray
     timing: inference.TransientTiming
+    final_hidden: object | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,13 +179,16 @@ def assemble_transient_evaluation_case(
 
     The references are the stored states at the chain's positions, the boundary rows come from
     :func:`dataset_contracts_transient.boundary_rows` on the stored schedule, and the stored clock's
-    last regular time and exact stop stay the Source support the records are checked against.
+    last regular time and exact stop stay the Source support the records are checked against. The horizon
+    times and rows repeat the chain's steps up to the last time of the stored schedule, never past it, for a
+    prediction that dries later than the reference. The chain of a case that ends before one step holds its initial
+    state alone, for a rollout that takes the step only after the reference; a role with such a case is refused by name
+    when its Dataset is opened, and a request on the reference refuses it here.
 
     Raises
     ------
     ValueError
-        If the role or step mode is unknown, the step is not a whole multiple of the stored interval, or
-        the case has no transition at the step.
+        If the role or step mode is unknown, or the step is not a whole multiple of the stored interval.
 
     """
     if not isinstance(stored, transient_contract.StoredTransientCase):
@@ -180,13 +198,13 @@ def assemble_transient_evaluation_case(
         message = f"Transient Evaluation needs a role of {list(get_args(DatasetRole))} and a step mode of {list(STEP_MODES)}."
         raise ValueError(message)
     clock = stored.clock
-    chains = clock.chains(time_step_h)
-    if not chains:
-        message = f"Stored case {stored.package_case_id!r} ends at {clock.extent_h} h, before one model step of {time_step_h} h."
-        raise ValueError(message)
-    positions = chains[0]
+    stride, schedule_end = clock.stride(time_step_h), float(stored.schedule.times_h[-1])
+    positions = np.arange(0, clock.count, stride, dtype=np.int64)
     times = np.ascontiguousarray(stored.state_time[positions], dtype=np.float64)
-    boundary = transient_contract.boundary_rows(stored.schedule, times[:-1], times[1:], T_amb=float(stored.T_amb))
+    later = np.arange(positions[-1] + stride, math.floor((schedule_end + _TOLERANCE_H) / clock.interval_h) + 1, stride)
+    horizon_times = np.concatenate((times, later * clock.interval_h))
+    rows = transient_contract.boundary_rows(stored.schedule, horizon_times[:-1], horizon_times[1:], T_amb=float(stored.T_amb))
+    horizon_boundary = np.ascontiguousarray(rows, dtype=np.float32)
     return TransientEvaluationCase(
         case_id=stored.package_case_id,
         dataset_role=dataset_role,
@@ -197,10 +215,12 @@ def assemble_transient_evaluation_case(
         physical_times=times,
         reference_states=np.ascontiguousarray(stored.states[positions]),
         static_conditioning=np.ascontiguousarray(stored.static),
-        boundary_conditioning=np.ascontiguousarray(boundary, dtype=np.float32),
+        boundary_conditioning=horizon_boundary[: times.size - 1],
         scalar_conditioning=np.ascontiguousarray(stored.scalars),
         last_regular_time_h=float(clock.extent_h),
         exact_stop_time_h=None if stored.exact_stop_time is None else float(stored.exact_stop_time),
+        horizon_times=horizon_times,
+        horizon_boundary=horizon_boundary,
         metadata=dict(metadata),
     )
 
@@ -214,14 +234,12 @@ def _tensor(value: np.ndarray, *, add_batch: bool = True) -> torch.Tensor:
 def _request(
     case: TransientEvaluationCase,
     *,
-    origin: int,
-    length: int,
-    state: np.ndarray,
+    calls: int,
     airflow_source: Literal["comsol_reference", "external"],
     external_airflow: np.ndarray | None,
 ) -> dict[str, torch.Tensor | str | None]:
-    """Build one exact public-inference request over a case-local interval."""
-    stop = origin + length
+    """Build one exact public-inference request over a case's first ``calls`` steps from its initial reference state."""
+    times = case.horizon_times[: calls + 1]
     airflow = None
     if external_airflow is not None:
         admitted_airflow = np.asarray(external_airflow, dtype=np.float32)
@@ -230,13 +248,13 @@ def _request(
             raise ValueError(message)
         airflow = _tensor(admitted_airflow)
     return {
-        "state": _tensor(state),
+        "state": _tensor(case.reference_states[0]),
         "static": _tensor(case.static_conditioning),
-        "boundary": _tensor(case.boundary_conditioning[origin:stop]),
+        "boundary": _tensor(case.horizon_boundary[:calls]),
         "scalars": _tensor(case.scalar_conditioning),
-        "t_n": _tensor(case.physical_times[origin:stop], add_batch=True),
-        "t_next": _tensor(case.physical_times[origin + 1 : stop + 1], add_batch=True),
-        "dt": _tensor(np.diff(case.physical_times[origin : stop + 1]), add_batch=True),
+        "t_n": _tensor(times[:-1], add_batch=True),
+        "t_next": _tensor(times[1:], add_batch=True),
+        "dt": _tensor(np.diff(times), add_batch=True),
         "airflow_source": airflow_source,
         "external_airflow": airflow,
     }
@@ -249,18 +267,16 @@ def prepare_transient_evaluation_case(
     airflow_source: Literal["comsol_reference", "external"] = "comsol_reference",
     external_airflow: np.ndarray | None = None,
 ) -> PreparedTransientEvaluationCase:
-    """Validate and move one complete case once for benchmark and record inference."""
-    if not isinstance(context, inference.TransientInferenceContext) or not isinstance(
-        case,
-        TransientEvaluationCase,
-    ):
-        message = "Transient preparation requires admitted inference context and case evidence."
-        raise TypeError(message)
+    """
+    Validate and move one complete case once for benchmark and record inference.
+
+    The horizon request holds the calls of the chain, its ``request``, and those after it that fit into the schedule and into the time horizon
+    the network was scaled for.
+    """
+    fitting = int(np.count_nonzero(case.horizon_times[1:] <= context.scaling.regular_horizon + _TOLERANCE_H))
     request = _request(
         case,
-        origin=0,
-        length=case.transition_count,
-        state=case.reference_states[0],
+        calls=max(fitting, case.transition_count),
         airflow_source=airflow_source,
         external_airflow=external_airflow,
     )
@@ -270,19 +286,11 @@ def prepare_transient_evaluation_case(
         step_h=case.time_step_h,
         step_mode=case.step_mode,
     )
-    reference_states = _tensor(case.reference_states).to(
-        device=context.device,
-        dtype=torch.float32,
-        copy=True,
-    )
-    admitted_airflow = None if external_airflow is None else np.array(external_airflow, dtype=np.float32, copy=True, order="C")
     return PreparedTransientEvaluationCase(
         case=case,
-        request=prepared,
-        reference_states=reference_states,
-        _reference_states_version=reference_states._version,  # noqa: SLF001 -- PyTorch mutation evidence
+        horizon_request=prepared,
+        reference_states=_tensor(case.reference_states).to(device=context.device, dtype=torch.float32, copy=True),
         airflow_source=airflow_source,
-        external_airflow=admitted_airflow,
     )
 
 
@@ -292,38 +300,12 @@ def _prepared_evaluation_case(
     *,
     prepared_case: PreparedTransientEvaluationCase | None,
     airflow_source: Literal["comsol_reference", "external"],
-    external_airflow: np.ndarray | None,
 ) -> PreparedTransientEvaluationCase:
-    """Create or admit one exact reusable case-runtime binding."""
+    """Prepare a case, or return the given prepared one, which must be of exactly this context, case and airflow policy."""
     if prepared_case is None:
-        return prepare_transient_evaluation_case(
-            context,
-            case,
-            airflow_source=airflow_source,
-            external_airflow=external_airflow,
-        )
-    if (
-        not isinstance(prepared_case, PreparedTransientEvaluationCase)
-        or prepared_case.case is not case
-        or prepared_case.request.context is not context
-        or prepared_case.airflow_source != airflow_source
-    ):
+        return prepare_transient_evaluation_case(context, case, airflow_source=airflow_source)
+    if prepared_case.case is not case or prepared_case.horizon_request.context is not context or prepared_case.airflow_source != airflow_source:
         message = "Prepared transient case contradicts the requested context, case, or airflow policy."
-        raise ValueError(message)
-    if prepared_case.reference_states.device != context.device or prepared_case.reference_states.dtype != torch.float32:
-        message = "Prepared transient reference-state placement drifted from its inference context."
-        raise RuntimeError(message)
-    if prepared_case.reference_states._version != prepared_case._reference_states_version:  # noqa: SLF001 -- owned mutation evidence
-        message = "Prepared transient reference states were mutated after strict admission."
-        raise RuntimeError(message)
-    admitted_airflow = prepared_case.external_airflow
-    if external_airflow is not None:
-        candidate = np.asarray(external_airflow, dtype=np.float32)
-        if admitted_airflow is None or not np.array_equal(candidate, admitted_airflow):
-            message = "Prepared transient case contradicts external airflow evidence."
-            raise ValueError(message)
-    elif airflow_source == "external" and admitted_airflow is None:
-        message = "Prepared external-airflow case lacks its airflow evidence."
         raise ValueError(message)
     return prepared_case
 
@@ -348,7 +330,6 @@ def benchmark_transient_full_rollout(
     case: TransientEvaluationCase,
     *,
     airflow_source: Literal["comsol_reference", "external"] = "comsol_reference",
-    external_airflow: np.ndarray | None = None,
     prepared_case: PreparedTransientEvaluationCase | None = None,
     warmup_passes: int = 1,
     repetitions: int = 3,
@@ -360,27 +341,9 @@ def benchmark_transient_full_rollout(
     prepared diagnostic rollout, including its non-model operations; it is not
     end-to-end inference latency. Cold and warmed refer to the first and repeated
     prepared rollout invocations, not process or model-loading cold starts.
+    External airflow comes with its ``prepared_case``.
     """
-    if not isinstance(context, inference.TransientInferenceContext) or not isinstance(case, TransientEvaluationCase):
-        message = "Transient benchmark requires admitted inference context and case evidence."
-        raise TypeError(message)
-    if (
-        isinstance(warmup_passes, bool)
-        or not isinstance(warmup_passes, int)
-        or warmup_passes < 0
-        or isinstance(repetitions, bool)
-        or not isinstance(repetitions, int)
-        or not 1 <= repetitions <= _MAX_BENCHMARK_REPETITIONS
-    ):
-        message = "Transient benchmark requires non-negative warmup and 1..32 warmed repetitions."
-        raise ValueError(message)
-    runtime_case = _prepared_evaluation_case(
-        context,
-        case,
-        prepared_case=prepared_case,
-        airflow_source=airflow_source,
-        external_airflow=external_airflow,
-    )
+    runtime_case = _prepared_evaluation_case(context, case, prepared_case=prepared_case, airflow_source=airflow_source)
     request = _prepared_request(
         runtime_case,
         origin=0,
@@ -511,18 +474,56 @@ def wet_fraction_series(
     return np.asarray(values, dtype=np.float64)
 
 
-def unavailable_predicted_target_evidence(reason: str) -> dict[str, Any]:
-    """Return the predicted target evidence of a prediction that cannot be classified, with ``reason``."""
-    return {
-        "predicted_available": False,
-        "predicted_unavailable_reason": reason,
-        "predicted_reached": False,
-        "predicted_time_to_target": None,
-        "predicted_censored": False,
-        "predicted_final_gap": None,
-        "predicted_final_time": None,
-        "predicted_negative_water": False,
+def wet_tail_error_points(reference: np.ndarray, predicted: np.ndarray, *, static: np.ndarray, scalars: np.ndarray, limit: float) -> float | None:
+    """
+    Return the error of the wet end of the bed in one state ``[4, Y, X]``, prediction minus reference in points of wet-basis moisture.
+
+    The wet end is the moisture that at most ``limit``, the target's fraction limit, of the dry-solid mass exceeds, weighted as in
+    :func:`wet_fraction_series`: the 95 % quantile at the limit of 5 %, so a bed is dry exactly when it is at the target or below. Negative
+    water keeps its sign. ``None`` where the prediction is not finite or its wet end has no positive total mass.
+    """
+    if not np.isfinite(predicted).all():
+        return None
+    rho = np.asarray(static[_RHO_BULK_DENSITY_STATIC_INDEX], dtype=np.float64)
+    mass = (rho * transient_metrics.trapezoidal_cell_weights(rho.shape)).ravel()
+    tails = []
+    for water in _grain_water(np.stack((predicted, reference)), scalars):
+        dry_basis = (water / rho).ravel()  # orders the cells as the wet basis does and stays defined without a positive total mass
+        wettest = np.argsort(-dry_basis)
+        exceeding = np.append(0.0, np.cumsum(mass[wettest])[:-1]) / mass.sum()  # the share of the dry mass in the wetter cells
+        tails.append(float(dry_basis[wettest][exceeding <= limit][-1]))
+    if min(tails) <= -1.0:
+        return None
+    end, reference_end = (100.0 * tail / (1.0 + tail) for tail in tails)
+    return end - reference_end
+
+
+def _state_rows(states: np.ndarray, *, static: np.ndarray, scalars: np.ndarray, target_wet_basis: float) -> list[_StateRow]:
+    """Return one row per state up to the first non-finite one, whose row has no wet fraction and ends the list."""
+    finite = np.asarray(np.isfinite(states).all(axis=(1, 2, 3)))
+    kept = len(finite) if finite.all() else int(np.argmin(finite))
+    wet = wet_fraction_series(states[:kept], static=static, scalars=scalars, target_wet_basis=target_wet_basis)
+    negative = np.asarray((_grain_water(states[:kept], scalars) < 0.0).any(axis=(1, 2)))
+    outside = np.asarray(transient_validity.prediction_physical_invalid_mask(states).any(axis=(1, 2, 3)))[:kept]
+    rows: list[_StateRow] = list(zip(wet.tolist(), negative.tolist(), outside.tolist(), strict=True))
+    return rows if kept == len(finite) else [*rows, (None, False, False)]
+
+
+def _course_target(rows: Sequence[_StateRow], times: Sequence[float] | np.ndarray, *, calls: int, limit: float) -> dict[str, Any]:
+    """Return the predicted target evidence and the course of the states of ``rows`` at ``times``, the reference ending after ``calls`` calls."""
+    wet, negative, outside = (list(column) for column in zip(*rows, strict=True))
+    hours = [float(time) for time in times[: len(rows)]]
+    course = {
+        "time_hours": hours,
+        "f_wet_dm": wet,
+        "outside_bounds_time": next((hour for hour, left in zip(hours[1:], outside[1:], strict=True) if left), None),
+        "invalid_state_count": calls - sum(fraction is not None and not left for fraction, _negative, left in rows[1 : calls + 1]),
+        "expected_state_count": calls,
     }
+    evidence = course_evidence(course, calls=calls, limit=limit)
+    crossed = next((index for index, fraction in enumerate(wet) if fraction is not None and fraction <= limit), len(wet))
+    mark = evidence["predicted_available"] and any(negative[: crossed + 1])
+    return {**evidence, "predicted_negative_water": mark, "predicted_course": course}
 
 
 def predicted_target_evidence(
@@ -533,7 +534,6 @@ def predicted_target_evidence(
     scalars: np.ndarray,
     target_wet_basis: float,
     target_fraction_limit: float,
-    prediction_status: validity_contract.PredictionValidityStatus,
 ) -> dict[str, Any]:
     """
     Classify predicted states at ``times`` (the origin first) against the target, on exactly these samples.
@@ -541,54 +541,95 @@ def predicted_target_evidence(
     The predicted time to target is ``domain.time_axis.first_crossing`` of the wet fraction at the given times through
     ``target_fraction_limit``, the rule of the Dataset reference; its final gap and final time are those of the last
     given time. ``predicted_negative_water`` marks a prediction with negative grain water in any cell of a state up to the
-    crossing (its later bracketing sample included), or of any given state without one. A prediction whose validity status is
-    non-finite, or with non-finite grain water at any given time, is unavailable with that reason. The keys exclude the
-    evidence scope, which the caller names for the samples it passes.
+    crossing (its later bracketing sample included), or of any given state without one. A prediction with a non-finite
+    value at any given time has no final gap and final time, and without a crossing before it is unavailable with that reason.
+    ``predicted_course`` holds the times and wet fractions up to the first non-finite state, whose fraction is ``None``, the first
+    time after the origin with a value outside the physical bounds, and how many of the states expected after the origin are
+    invalid: outside these bounds, not finite or, after the first non-finite one, missing.
     """
     if not 0.0 < target_fraction_limit < 1.0:
         message = "target_fraction_limit must lie strictly inside (0, 1)."
         raise ValueError(message)
-    unavailable = unavailable_predicted_target_evidence("prediction_contains_nonfinite_model_output")
-    if prediction_status == validity_contract.NONFINITE:  # before any arithmetic on its infinities
-        return unavailable
-    values = wet_fraction_series(predicted, static=static, scalars=scalars, target_wet_basis=target_wet_basis)
-    if not bool(np.isfinite(values).all()):
-        return unavailable
-    time_to_target, reached = domain.time_axis.first_crossing(times, values, target_fraction_limit)
-    considered = int(np.argmax(values <= target_fraction_limit)) + 1 if reached else len(values)
-    return {
-        "predicted_available": True,
-        "predicted_unavailable_reason": None,
-        "predicted_reached": reached,
-        "predicted_time_to_target": time_to_target,
-        "predicted_censored": not reached,
-        "predicted_final_gap": float(values[-1] - target_fraction_limit),
-        "predicted_final_time": float(times[-1]),
-        "predicted_negative_water": bool((_grain_water(predicted[:considered], scalars) < 0.0).any()),
-    }
+    rows = _state_rows(predicted, static=static, scalars=scalars, target_wet_basis=target_wet_basis)
+    return _course_target(rows, times, calls=len(times) - 1, limit=target_fraction_limit)
 
 
-def _target_evidence(
-    predicted: np.ndarray,
+def roll_window(
+    prepared_case: PreparedTransientEvaluationCase, *, origin: int, calls: int, state: torch.Tensor, hidden: object | None
+) -> inference.TransientRolloutResult:
+    """Run ``calls`` autonomous calls from chain index ``origin``, also past the reference, up to the first non-finite state."""
+    request = inference.window_transient_prepared_request(prepared_case.horizon_request, origin=origin, length=calls, state=state)
+    return inference.rollout_prepared_transient_autonomous_diagnostic(request.context, request, initial_hidden=hidden)
+
+
+def predict_to_target(
+    full: FullAutonomousRollout,
     times: np.ndarray,
+    calls: Iterable[tuple[PreparedTransientEvaluationCase, int, bool]],
     *,
     static: np.ndarray,
     scalars: np.ndarray,
     target_wet_basis: float,
     target_fraction_limit: float,
+    conditions: domain.drying_measures.CaseConditions,
+) -> tuple[dict[str, Any], dict[str, float | None] | None]:
+    """
+    Continue a full autonomous rollout after the end of its reference until the prediction ends by itself, and evaluate its course.
+
+    A finite prediction that has not reached the target at the reference's end goes on from its last state and hidden state, one
+    call at a time, until it reaches the target, turns non-finite or has no step left. One that ended before is not continued.
+
+    Parameters
+    ----------
+    full : FullAutonomousRollout
+        Rollout over the reference.
+    times : numpy.ndarray
+        Times of its states in h, the origin first.
+    calls : Iterable[tuple[PreparedTransientEvaluationCase, int, bool]]
+        Steps after ``times``: the prepared case of the step, the chain index it starts at and whether it starts without a
+        hidden state.
+    static, scalars : numpy.ndarray
+        Static and scalar conditioning of the case.
+    target_wet_basis, target_fraction_limit : float
+        Target moisture and the limit of the dry-mass fraction above it.
+    conditions : domain.drying_measures.CaseConditions
+        Inlet air, airflow and bed of the case for its practical measures.
+
+    Returns
+    -------
+    tuple[dict[str, Any], dict[str, float | None] | None]
+        The predicted target evidence as :func:`predicted_target_evidence` gives it, but of the whole course up to the prediction's own
+        end; only its final gap and final time stay those of the last of ``times``, where the prediction is compared with the
+        reference, whatever follows. Then the practical measures up to that end, ``None`` for a prediction that turned non-finite before
+        it reached the target.
+
+    """
+    states, hours, hidden = list(full.predicted), list(times), full.final_hidden
+    rows = _state_rows(full.predicted, static=static, scalars=scalars, target_wet_basis=target_wet_basis)
+    for prepared_case, origin, fresh in calls:
+        if any(wet is None or wet <= target_fraction_limit for wet, _negative, _outside in rows):
+            break
+        state = torch.from_numpy(states[-1][None]).to(prepared_case.horizon_request.context.device)
+        result = roll_window(prepared_case, origin=origin, calls=1, state=state, hidden=None if fresh else hidden)
+        hidden = result.final_hidden
+        states.append(result.states[0, 0].cpu().numpy())
+        hours.append(prepared_case.case.horizon_times[origin + 1])
+        rows += _state_rows(states[-1][None], static=static, scalars=scalars, target_wet_basis=target_wet_basis)
+    target = _course_target(rows, hours, calls=len(times) - 1, limit=target_fraction_limit)
+    if not target["predicted_available"]:
+        return target, None
+    end = measures_end_h(target, "predicted")
+    return target, domain.drying_measures.case_measures(states, np.asarray(hours), conditions, end_h=end)
+
+
+def _target_evidence(
+    predicted_evidence: Mapping[str, Any],
+    *,
+    target_wet_basis: float,
+    target_fraction_limit: float,
     reference_completion: transient_contract.TransientCompletionRecord | None,
-    prediction_status: validity_contract.PredictionValidityStatus,
 ) -> dict[str, Any]:
-    """Build distinct canonical-reference and regular-grid prediction target evidence."""
-    predicted_evidence = predicted_target_evidence(
-        predicted,
-        times,
-        static=static,
-        scalars=scalars,
-        target_wet_basis=target_wet_basis,
-        target_fraction_limit=target_fraction_limit,
-        prediction_status=prediction_status,
-    )
+    """Join the canonical-reference and the prediction's target evidence; only a full rollout's holds a predicted course."""
     if reference_completion is None:
         reference = {
             "reference_evidence_scope": "unavailable_partial_interval",
@@ -616,9 +657,20 @@ def _target_evidence(
         "limit": float(target_fraction_limit),
         "target_moisture_wb": float(target_wet_basis),
         **reference,
-        "predicted_evidence_scope": "regular_sequence_grid",
+        "measures": None,
+        "wet_tail_error_points": None,
         **predicted_evidence,
     }
+
+
+def _reference_measures(source: _MeasuredSource, completion: transient_contract.TransientCompletionRecord) -> dict[str, float | None]:
+    """Return the practical measures of the stored reference over every state and the exact stop, up to its time to target, else its stop."""
+    stored, conditions = source
+    states, hours = list(stored.states), stored.state_time
+    if stored.exact_stop_time is not None and stored.exact_stop_state is not None:
+        states, hours = [*states, stored.exact_stop_state], np.append(hours, stored.exact_stop_time)
+    end = completion.physical_duration_hours if completion.time_to_target_hours is None else completion.time_to_target_hours
+    return domain.drying_measures.case_measures(states, hours, conditions, end_h=end)
 
 
 def _record(
@@ -636,8 +688,13 @@ def _record(
     target_wet_basis: float,
     target_fraction_limit: float,
     reference_completion: transient_contract.TransientCompletionRecord | None,
+    own_course: Mapping[str, Any] | None = None,
 ) -> TransientSequenceRecord:
-    """Construct one validated artifact record for an available interval."""
+    """
+    Construct one artifact record, which the stager checks when it writes it.
+
+    ``own_course`` is the predicted evidence of a full rollout, with the measures of both sides and the moisture error of its wet end.
+    """
     carries_completion = mode == "autonomous_full" and origin == 0 and requested_horizon == "full"
     if carries_completion is not (reference_completion is not None):
         message = "Only the full-autonomous record may carry canonical completed-case target evidence."
@@ -662,18 +719,19 @@ def _record(
         mode=mode,
         origin_index=origin,
     )
-    target = _target_evidence(
-        predicted,
-        times,
-        static=case.static_conditioning,
-        scalars=case.scalar_conditioning,
-        target_wet_basis=target_wet_basis,
-        target_fraction_limit=target_fraction_limit,
-        reference_completion=reference_completion,
-        prediction_status=cast(
-            "validity_contract.PredictionValidityStatus",
-            prediction_validity["status"],
+    predicted_evidence = own_course or {
+        **predicted_target_evidence(
+            predicted,
+            times,
+            static=case.static_conditioning,
+            scalars=case.scalar_conditioning,
+            target_wet_basis=target_wet_basis,
+            target_fraction_limit=target_fraction_limit,
         ),
+        "predicted_course": None,
+    }
+    target = _target_evidence(
+        predicted_evidence, target_wet_basis=target_wet_basis, target_fraction_limit=target_fraction_limit, reference_completion=reference_completion
     )
     computed_mask = available[:, None, None, None]
     prediction_nonfinite = (~np.isfinite(state_outputs)) & computed_mask
@@ -706,7 +764,7 @@ def _record(
         target=target,
         timing=timing,
         exclusion={"excluded": False, "reason": None},
-    ).validated()
+    )
 
 
 def rollout_full_autonomous(
@@ -719,15 +777,13 @@ def rollout_full_autonomous(
         context,
         _prepared_request(prepared_case, origin=0, length=case.transition_count),
     )
-    if result.decoded_deltas is None or result.prediction_available is None:
-        message = "Diagnostic autonomous inference omitted raw availability evidence."
-        raise RuntimeError(message)
     return FullAutonomousRollout(
         predicted=np.concatenate((case.reference_states[0:1], result.states.detach().cpu().numpy()[0]), axis=0),
         scaled_deltas=result.scaled_deltas.detach().cpu().numpy()[0],
         decoded_deltas=result.decoded_deltas.detach().cpu().numpy()[0],
         prediction_available=result.prediction_available.detach().cpu().numpy()[0],
         timing=result.timing,
+        final_hidden=result.final_hidden,
     )
 
 
@@ -735,12 +791,12 @@ def evaluate_transient_case(
     context: inference.TransientInferenceContext,
     case: TransientEvaluationCase,
     *,
+    source: _MeasuredSource,
     identity: Mapping[str, Any],
     reference_completion: Mapping[str, Any],
     target_wet_basis: float,
     target_fraction_limit: float,
     airflow_source: Literal["comsol_reference", "external"] = "comsol_reference",
-    external_airflow: np.ndarray | None = None,
     prepared_case: PreparedTransientEvaluationCase | None = None,
 ) -> TransientRolloutEvaluation:
     """
@@ -752,19 +808,11 @@ def evaluate_transient_case(
     state the model reaches on the true trajectory up to that origin; the
     autonomous full rollout starts from the model's own initial state. Rolling
     origins and fixed horizons follow :func:`evaluation_transient_artifact.rolling_inventory`.
+    The full rollout also carries the drying time of the prediction's own course (:func:`predict_to_target`) and the practical
+    measures (``domain.drying_measures``) of the prediction and of the reference: ``source`` is the complete stored case the
+    chain was assembled from, with its conditions. ``model_calls`` and every timing count the reference extent alone.
+    External airflow comes with its ``prepared_case``.
     """
-    if not isinstance(context, inference.TransientInferenceContext):
-        message = "context must be one public TransientInferenceContext."
-        raise TypeError(message)
-    if context.model_kind not in model_factory.TRANSIENT_MODEL_KINDS:
-        message = "Transient Evaluation supports only FNO, U-NO, RNO, and U-RNO contexts."
-        raise ValueError(message)
-    if airflow_source == "comsol_reference" and external_airflow is not None:
-        message = "COMSOL-airflow Evaluation cannot accept external airflow fields."
-        raise ValueError(message)
-    if airflow_source == "external" and external_airflow is None:
-        message = "External-airflow Evaluation requires explicit u, v, p fields."
-        raise ValueError(message)
     canonical_completion = _admit_canonical_target_completion(
         reference_completion,
         expected_limit=target_fraction_limit,
@@ -781,13 +829,7 @@ def evaluate_transient_case(
     if admitted_identity.get("model_kind") != context.model_kind or admitted_identity.get("inference_airflow_source") != airflow_source:
         message = "Rollout identity contradicts the admitted model or airflow policy."
         raise ValueError(message)
-    runtime_case = _prepared_evaluation_case(
-        context,
-        case,
-        prepared_case=prepared_case,
-        airflow_source=airflow_source,
-        external_airflow=external_airflow,
-    )
+    runtime_case = _prepared_evaluation_case(context, case, prepared_case=prepared_case, airflow_source=airflow_source)
 
     available, unavailable = rolling_inventory(
         case_id=case.case_id,
@@ -832,6 +874,20 @@ def evaluate_transient_case(
     ]
 
     full = rollout_full_autonomous(context, runtime_case)
+    evidence, measures = predict_to_target(
+        full,
+        case.physical_times,
+        ((runtime_case, index, False) for index in range(case.transition_count, runtime_case.horizon_request.length)),
+        static=case.static_conditioning,
+        scalars=case.scalar_conditioning,
+        target_wet_basis=target_wet_basis,
+        target_fraction_limit=target_fraction_limit,
+        conditions=source[1],
+    )
+    wet_tail = wet_tail_error_points(
+        case.reference_states[-1], full.predicted[-1], static=case.static_conditioning, scalars=case.scalar_conditioning, limit=target_fraction_limit
+    )
+    sides = {"reference": _reference_measures(source, canonical_completion), "predicted": measures}
     records.append(
         _record(
             case=case,
@@ -853,6 +909,7 @@ def evaluate_transient_case(
             target_wet_basis=target_wet_basis,
             target_fraction_limit=target_fraction_limit,
             reference_completion=canonical_completion,
+            own_course={**evidence, "measures": sides, "wet_tail_error_points": wet_tail},
         )
     )
 
@@ -868,9 +925,6 @@ def evaluate_transient_case(
             origin_request,
             initial_hidden=warm.captured_hidden.get(origin),
         )
-        if origin_result.decoded_deltas is None or origin_result.prediction_available is None:
-            message = "Diagnostic rolling inference omitted raw availability evidence."
-            raise RuntimeError(message)
         origin_predicted = np.concatenate(
             (
                 case.reference_states[origin : origin + 1],

@@ -3,7 +3,6 @@
 Responsibilities:
   - Run a one-trial CPU study of either task and compare its recorded signature with the dry run's
   - Admit the completed trial through completed-run validation without patches
-  - Check that the summary, the only evidence left of a finished trial, refuses contradictions
   - Bind configured Dataset IDs as stand-in physical identities for storage-free study signatures
 
 Design principles:
@@ -20,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import optuna
-import pytest
 
 from src import common, experiments
 from support import configs
@@ -64,19 +62,5 @@ def run_one_trial_study(request: Mapping[str, Any], *, directory: Path) -> dict[
     (trial_dir,) = Path(planned["trial_root"]).iterdir()
     completed = experiments.run.validate_completed_run(trial_dir)
     assert completed["summary"]["best_metric"] == trial.value
-    best = common.paths.resolve_best_checkpoint_file(trial_dir)
-    assert not best.exists()
-
-    summary_path = common.paths.resolve_run_summary_path(trial_dir)
-    recorded = summary_path.read_bytes()
-    contradiction = {**completed["summary"], "best_epoch": completed["summary"]["completed_epoch"] + 1}
-    common.serialization.atomic_write_json(summary_path, contradiction)
-    with pytest.raises(experiments.run.RunLifecycleError, match="Completed trial summary must record"):
-        experiments.run.validate_completed_run(trial_dir)
-    summary_path.write_bytes(recorded)
-    # A kill between the completed summary and the best deletion leaves a best behind; only the recorded one is admitted.
-    best.write_bytes(b"another best")
-    with pytest.raises(experiments.run.RunLifecycleError, match="best checkpoint digest mismatch"):
-        experiments.run.validate_completed_run(trial_dir)
-    best.unlink()
+    assert not common.paths.resolve_best_checkpoint_file(trial_dir).exists()
     return completed

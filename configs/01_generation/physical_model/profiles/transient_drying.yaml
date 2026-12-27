@@ -3,10 +3,9 @@
 schema_kind: generation_profile
 simulation_profile: transient_drying
 template: simulation/transient_drying/transient_drying_template.mph
-# Artifact roles, source filenames, temporal meaning, and column mapping emitted by this profile.
+# Artifact roles, source filenames, and column mapping emitted by this profile.
 exports:
 - role: steady_flow_fields
-  temporal_kind: stationary
   source: stationary_fields.csv
   delimiter: ','
   columns:
@@ -23,7 +22,6 @@ exports:
     p: p
     rho_bu_dry: rho_bu_dry
 - role: transient_fields
-  temporal_kind: regular_time_series
   source: transient_states.csv
   delimiter: ','
   columns:
@@ -35,7 +33,6 @@ exports:
     w_surf: w_surf
     w_int: w_int
 - role: global_time_series
-  temporal_kind: regular_time_series
   source: global_timeseries.csv
   delimiter: ','
   columns:
@@ -60,7 +57,6 @@ exports:
     M_v_in: M_v_in
     M_v_out: M_v_out
 - role: final_status
-  temporal_kind: final_status
   source: final_status.csv
   delimiter: ','
   columns:

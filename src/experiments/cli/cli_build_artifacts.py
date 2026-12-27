@@ -80,11 +80,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rebuild",
         action="store_true",
         help=(
-            "Deliberately regenerate existing selected artifact targets and replace each by renames: a run's selected roles "
-            "all or none when a rename fails, and a failed rollback names the roles it could not restore. A hard crash between "
-            "renames can leave some roles published: it leaves a backup, which the next build refuses, only where an existing "
-            "target was already renamed; after only new targets were published no backup remains, and readers refuse roles of "
-            "different producers. Not required for initial generation."
+            "Deliberately regenerate existing selected artifact targets and replace each by renames once every selected role of the "
+            "run is valid. A crash between renames can leave some roles published; readers refuse roles of different producers. "
+            "Not required for initial generation."
         ),
     )
     scope = parser.add_mutually_exclusive_group()
@@ -133,8 +131,8 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Completed steady_flow run whose predicted airflow adds condition C (drying surrogate on predicted airflow) to "
-            "transient artifacts, canonical or bounded; an incompatible run refuses the build."
+            "Completed steady_flow run whose predicted airflow adds condition C (drying surrogate on predicted airflow) and beside it D "
+            "(classical solver for both) to transient artifacts, canonical or bounded; an incompatible run refuses the build."
         ),
     )
     return parser
@@ -192,18 +190,17 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("bounded generation names exactly one role with --split")
             if args.time_steps_h is not None and len(args.time_steps_h) != 1:
                 parser.error("bounded generation evaluates at most one --time-step-h")
-            scoped = analysis.artifacts.service.build_scoped_transient_artifact(
+            output = analysis.artifacts.service.build_scoped_transient_artifact(
                 run_dir=args.run_dirs[0],
                 dataset_root=dataset_root,
                 output_root=args.output_root,
                 split=args.splits[0],
                 case_ids=args.case_ids,
-                one_case=args.one_case,
                 device_policy=args.device,
                 airflow_run_dir=args.airflow_run_dir,
                 time_step_h=None if args.time_steps_h is None else args.time_steps_h[0],
             )
-            print(f"artifacts done: scoped transient artifact for {len(scoped.case_ids)} case(s) in {scoped.root}")
+            print(f"artifacts done: scoped transient artifact in {output}")
             return 0
         if args.output_root is not None:
             parser.error("--output-root requires --one-case or --case-id")

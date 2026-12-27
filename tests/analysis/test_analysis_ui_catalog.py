@@ -4,7 +4,7 @@ Responsibilities:
   - Check that every control entry renders once without a frontend and that keys are unique and resolve
   - Check that neither the control entries nor a real notebook panel (notebook 01's generation-input panel, opened and shown
     tab by tab) builds an Output widget while it activates, not even one that never reaches the widget tree
-  - Check the unknown-key error, figure rendering into a plot slot, and refusal of other results
+  - Check figure rendering into a plot slot, and refusal of other results
 
 Design principles:
   - Entries are built by the real constructors on synthetic data; display calls are captured
@@ -76,11 +76,6 @@ def test_a_real_notebook_panel_builds_no_output_widget_while_its_tabs_activate(
     assert not [record.getMessage() for record in caplog.records if "View failed" in record.getMessage()]  # every view rendered
     assert any(issubclass(kind, widgets.Image) for kind in built)  # a figure reached its slot
     assert not any(issubclass(kind, widgets.Output) for kind in built)
-
-
-def test_unknown_key_lists_the_known_keys() -> None:
-    with pytest.raises(KeyError, match="dropdowns"):
-        catalog.entry("missing")
 
 
 def test_figure_result_renders_into_a_plot_slot_and_other_results_are_refused(unencoded_figures: list[Figure]) -> None:

@@ -51,7 +51,7 @@ from src import datasets, domain, learning
 from src.datasets.packages import dataset_packages_selection as selection
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from src.datasets.packages.dataset_packages_planning import PreparedPackage
@@ -174,7 +174,7 @@ def predict_admitted_airflow(steady: SteadyModelContext, case: AdmittedAirflowCa
         msg = "Airflow timing requires non-negative integer warmup passes and repetitions."
         raise ValueError(msg)
     steady_task = domain.tasks.registry.get_task(datasets.preprocessing.normalization.STEADY_TASK)
-    _shape, inputs, outputs, _metadata, _source, _fingerprint = datasets.packages.generated_batch.interpret_admitted_source_case(
+    _shape, inputs, outputs, _metadata, _source = datasets.packages.generated_batch.interpret_admitted_source_case(
         case.admitted, package_case_id=case.package_case_id, task=steady_task
     )
     model_inputs = inputs[[steady_task.input_names.index(name) for name in steady.input_names]].unsqueeze(0).to(steady.device)
@@ -219,11 +219,12 @@ def admit_cases_airflow(
     storage_root: Path | str | None = None,
 ) -> tuple[AdmittedAirflowCase, ...]:
     """
-    Admit Generation cases for steady airflow as one exact selection checked against the run's Train evidence.
+    Admit Generation cases for steady airflow as one exact selection checked against the run's Train evidence, in pick order.
 
-    Every run-level incompatibility is refused here, before any prediction: a run without u, v, p outputs, a pick that
-    is not one successful case offering the steady view, cases whose grids or stationary conditioning differ from each
-    other or from the run's Train Dataset (``ValueError``), and a changed Train Dataset manifest (``RuntimeError``).
+    Each pick names one case of ``task`` by ``source_name``, ``material_family`` and ``case_id``. Every run-level
+    incompatibility is refused here, before any prediction: a run without u, v, p outputs, a pick that is not one
+    successful case offering the steady view, cases whose grids or stationary conditioning differ from each other or from
+    the run's Train Dataset (``ValueError``), and a changed Train Dataset manifest (``RuntimeError``).
     """
     missing = [name for name in AIRFLOW_FIELDS if name not in steady.output_names]
     if missing:
@@ -235,63 +236,3 @@ def admit_cases_airflow(
         AdmittedAirflowCase(admitted=admitted, package_case_id=str(entry["package_case_id"]), source_identity=entry["source"])
         for admitted, entry in zip(prepared.cases, prepared.source_case_identities, strict=True)
     )
-
-
-def predict_cases_airflow(
-    steady: SteadyModelContext,
-    *,
-    task: str,
-    picks: Sequence[Mapping[str, str]],
-    storage_root: Path | str | None = None,
-) -> Iterator[CaseAirflow]:
-    """
-    Predict the steady airflow of Generation cases and compare each with the case's COMSOL airflow, in pick order.
-
-    All picks are admitted by :func:`admit_cases_airflow` before the first prediction; the forward pass and the
-    non-finite refusal then run per case as the iterator advances, so a refusal ends the iteration. A caller that
-    continues after a refused case predicts each admitted case with :func:`predict_admitted_airflow`.
-
-    Parameters
-    ----------
-    steady : SteadyModelContext
-        Completed steady run from ``learning.inference.context.load_steady_model``.
-    task : str
-        Generation task of the cases, ``"steady_flow"`` or ``"transient_drying"``.
-    picks : Sequence[Mapping[str, str]]
-        Each case's Generation Source, material and case folder as ``source_name``, ``material_family`` and ``case_id``.
-    storage_root : Path | str | None, optional
-        Storage root holding the Generation cases, the run's Train Dataset and its Sources; defaults to the central
-        resolution.
-
-    Returns
-    -------
-    Iterator[CaseAirflow]
-        Reference, prediction, error and relative L2 in the order u, v, p on the full canonical grid, per pick.
-
-    Raises
-    ------
-    ValueError
-        If a pick is not one successful case offering the steady view, the cases' coordinate grids or stationary
-        conditioning differ from each other or from the run's Train Dataset, the run predicts no u, v, p, or it
-        predicts non-finite values for a case.
-    RuntimeError
-        If the run's Train Dataset manifest changed since training.
-
-    """
-    admitted = admit_cases_airflow(steady, task=task, picks=picks, storage_root=storage_root)
-    return (predict_admitted_airflow(steady, case) for case in admitted)
-
-
-def predict_case_airflow(
-    steady: SteadyModelContext,
-    *,
-    task: str,
-    source_name: str,
-    material_family: str,
-    case_id: str,
-    storage_root: Path | str | None = None,
-) -> CaseAirflow:
-    """Predict the steady airflow of one Generation case; ``predict_cases_airflow`` with one pick, with its errors."""
-    pick = {"source_name": source_name, "material_family": material_family, "case_id": case_id}
-    (airflow,) = predict_cases_airflow(steady, task=task, picks=[pick], storage_root=storage_root)
-    return airflow

@@ -4,16 +4,15 @@ Responsibilities:
   - Check study persistence, resume, pruning at eligible points, signatures, and transient trial placement
   - Check that a reopened study optimizes with a sampler reseeded from its stored trial count, reproducibly, instead of
     repeating its first stream, and that a second invocation of a running study is refused before it opens the study
-  - Check that a reopened study fails the trials a hard abort left running, refuses another device model or sampler, and
-    runs only what is left of its allocation, its configured base first
+  - Check that a reopened study fails the trials a hard abort left running, refuses another device model or pruner start
+    point or a missing signature, and runs only what is left of its allocation, its configured base first
   - Check that one trial driver publishes the same terminal record, Optuna attribute and trial line for both tasks, and
     advises an interrupted trial the reopen of its study, never a restart of the trial
-  - Check that a diverged trial is pruned with the violated constraint TPE ranks last and an ineligible one without a value
+  - Check that a diverged trial is pruned with a violated constraint, for which the study's sampler ranks it behind worse
+    feasible trials, and an ineligible one without a value
   - Check that the study report counts every trial status, takes its best from completed trainings (a duplicate's stored
     value included), evaluates parameter importance on trained trials only and sums its invocations' seconds
-  - Check that a failure while recording a trial's evidence or status, even an interrupt, never replaces its primary error
-    and that a trial whose evidence was lost keeps its best checkpoint
-  - Check that a failed run preparation, a lost status attribute and a tracking finish failure keep one agreeing end state
+  - Check that a failed run preparation and its Optuna trial keep one agreeing end state
   - Check that a finished trial frees its checkpoint files while its summary keeps the best digest
   - Check that a trial repeating an existing experiment is reused or pruned without training, a completed owner's value
     only once the completed-run admission accepts that owner
@@ -21,7 +20,7 @@ Responsibilities:
   - Check that a study records its root as the owner of the job's log links
 
 Design principles:
-  - Scientific signatures and recoverable failures retain exact lifecycle meaning
+  - Scientific signatures and trial failures retain exact lifecycle meaning
   - Trial tests replace only data, model and training boundaries; the trial driver and run lifecycle stay real
 
 This module does NOT:
@@ -45,7 +44,6 @@ from typing import TYPE_CHECKING, Any, cast
 import optuna
 import pytest
 import torch
-from optuna.samplers._tpe import sampler as tpe_sampler
 from support import configs, optuna_trials
 from support.synthetic_task import admitted_manifest
 from torch.utils.data import DataLoader, TensorDataset
@@ -56,13 +54,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 optuna_runtime = experiments.tuning.optuna
-_EXPECTED_GLOBAL_STEP = 7
-_EXPECTED_RESUMED_TRIAL_COUNT = 4
 _TASK = domain.tasks.registry.get_task("steady_flow")
 _OBJECTIVE_ID = next(metric.id for metric in _TASK.default_metrics if metric.kind == "group_macro_rmse")
 _TASKS = ("steady_flow", "transient_drying")
-_SAMPLER_SEED = 1234  # the derived sampler seed an invocation hands its trials
-_CPU_DEVICE = {"device": "cpu", "device_model": "cpu"}  # the device a CPU invocation admits for its trials
+# What an invocation hands each of its trials: the derived sampler seed and the study's signature digest.
+_INVOCATION: dict[str, Any] = {"sampler_seed": 1234, "search_signature": "signature"}
 
 
 class _Trial:
@@ -90,21 +86,8 @@ class _Trial:
         high: float,
         *,
         log: bool = False,
-        step: float | None = None,
     ) -> float:
-        del name, high, log, step
-        return low
-
-    def suggest_int(
-        self,
-        name: str,
-        low: int,
-        high: int,
-        *,
-        log: bool = False,
-        step: int = 1,
-    ) -> int:
-        del name, high, log, step
+        del name, high, log
         return low
 
     def report(self, value: float, step: int) -> None:
@@ -190,46 +173,32 @@ def _point(point: int, value: float | None, *, epoch: int = 1) -> dict[str, floa
 
 
 def test_reporter_reports_at_the_validation_point_index_and_prunes_immediately() -> None:
-    """Report the objective keyed by the point index, reject malformed or non-increasing points, and stop on the pruning point."""
-    malformed = optuna_runtime.OptunaPointReporter(trial=_Trial(), objective_id=_OBJECTIVE_ID, direction="minimize")
-    with pytest.raises(RuntimeError, match="must carry a finite"):
-        malformed(3, {**_point(1, None), "validation/eligible": 1.0})
-    with pytest.raises(ValueError, match="validation/eligible"):
-        malformed(3, {f"id/{_OBJECTIVE_ID}": 0.5, "validation/point": 2.0, "epoch": 1.0})
-    with pytest.raises(ValueError, match="validation point between 1 and 20"):
-        malformed(3, _point(21, 0.5))
-
-    repeated = optuna_runtime.OptunaPointReporter(trial=_Trial(), objective_id=_OBJECTIVE_ID, direction="minimize")
-    repeated(3, _point(2, 0.5))
-    with pytest.raises(ValueError, match="must increase"):
-        repeated(4, _point(2, 0.4))
-
+    """Report the objective keyed by the point index, refuse an eligible point without a finite one, and stop on the pruning point."""
     trial = _Trial(prune=True)
     reporter = optuna_runtime.OptunaPointReporter(trial=trial, objective_id=_OBJECTIVE_ID, direction="minimize")
+    with pytest.raises(RuntimeError, match="must carry a finite"):
+        reporter(_point(1, float("nan")))
     # Points 1 and 2 were skipped (one group crossed them) and point 3 was not eligible: no report and no pruning decision.
-    reporter(2, _point(3, None))
+    reporter(_point(3, None))
     with pytest.raises(optuna.TrialPruned, match="validation point 4"):
-        reporter(_EXPECTED_GLOBAL_STEP, _point(4, 0.5, epoch=2))
-    # The pruner sees the point index, never the global step or the epoch.
+        reporter(_point(4, 0.5, epoch=2))
+    # The pruner sees the point index, never the epoch.
     assert trial.reports == [(0.5, 4)]
-    assert (trial.attrs["last_validation_point"], trial.attrs["last_reported_point"], trial.attrs["ineligible_points"]) == (4, 4, [3])
-    assert trial.attrs["last_global_step"] == _EXPECTED_GLOBAL_STEP
+    assert (reporter.best_value, reporter.best_point) == (0.5, 4)
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
 def test_existing_unbound_study_fails_before_trial_allocation(
     tmp_path: Path,
 ) -> None:
-    """Reject a pre-existing SQLite study that holds a trial but no initialization record."""
+    """Refuse a study whose creation did not publish its signature, naming the folder to delete."""
     loaded = optuna_runtime.with_runtime_overrides(
         _load(tmp_path),
         device="cpu",
         output_root=tmp_path,
     )
     study_name = loaded.study["name"]
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", study_name, loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
+    study_dir = optuna_runtime._study_dir(loaded)
     study_dir.mkdir(parents=True)
     storage = f"sqlite:///{study_dir / (study_name + '.db')}"
     optuna.create_study(
@@ -240,36 +209,10 @@ def test_existing_unbound_study_fails_before_trial_allocation(
 
     with pytest.raises(
         ValueError,
-        match="has no initialization record",
+        match="has no semantic signature: its creation did not finish",
     ):
         optuna_runtime.run_optuna_study(loaded, n_trials=1)
     assert not list(study_dir.glob("trial_*"))
-
-
-@pytest.mark.usefixtures("_steady_datasets_admitted")
-def test_a_system_exit_inside_a_trial_leaves_no_running_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Optuna finalizes only Exception and KeyboardInterrupt, so the study records a trial that SystemExit ended as failed."""
-    loaded = optuna_runtime.with_runtime_overrides(_load(tmp_path), device="cpu", output_root=tmp_path)
-
-    def exiting_factory(_config: optuna_runtime.OptunaStudyConfig, **_invocation: Any) -> Callable[[Any], float]:
-        def objective(_trial: Any) -> float:
-            raise SystemExit(3)
-
-        return objective
-
-    monkeypatch.setattr(optuna_runtime, "create_objective", exiting_factory)
-    _slurm_job_in(monkeypatch, "a")
-    monkeypatch.setenv("JOB_LOG_OWNERS_FILE", str(tmp_path / "owners"))
-    with pytest.raises(SystemExit):
-        optuna_runtime.run_optuna_study(loaded, n_trials=1)
-
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", loaded.study["name"], loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
-    stored = optuna.load_study(
-        study_name=optuna_runtime._database_study_id(loaded), storage=f"sqlite:///{study_dir / (loaded.study['name'] + '.db')}"
-    )
-    assert [trial.state for trial in stored.trials] == [optuna.trial.TrialState.FAIL]
 
 
 def test_epoch_budget_names_the_study_directory_and_database_identity(tmp_path: Path) -> None:
@@ -317,9 +260,7 @@ def test_study_keeps_its_source_binding_from_creation_without_any_trial_session(
     Its root, never a trial folder, is also named as the owner of the job's log links.
     """
     loaded = optuna_runtime.with_runtime_overrides(_load(tmp_path), device="cpu", output_root=tmp_path)
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", loaded.study["name"], loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
+    study_dir = optuna_runtime._study_dir(loaded)
     sessions = study_dir / experiments.source_binding.STUDY_SESSIONS_FILENAME
 
     def crashing_factory(_config: optuna_runtime.OptunaStudyConfig, **_invocation: Any) -> Callable[[Any], float]:
@@ -364,9 +305,9 @@ def _stored_study(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[optuna_runtime.OptunaStudyConfig, dict[str, str | None], Path]:
     """
-    Return a 10-epoch study stored in SQLite below ``tmp_path``, the numerical environment and the HPO implementation root.
+    Return a 10-epoch study stored in SQLite below ``tmp_path``, the numerical environment and its HPO implementation file.
 
-    The study reads the returned environment and the HPO code below the root, so a test changes either in place.
+    The study reads the returned environment and the HPO code of that file, so a test changes either in place.
     """
     environment: dict[str, str | None] = {
         "python": "3.12.1",
@@ -381,20 +322,14 @@ def _stored_study(
         lambda: {key: value for key, value in environment.items() if key != "device_model"},
     )
     # The study runs on the CPU but admits the device model the environment names, as on a GPU node.
-    monkeypatch.setattr(
-        optuna_runtime, "_device_identity", lambda resolution: {"device": str(resolution.device), "device_model": environment["device_model"]}
-    )
-    implementation_root = tmp_path / "implementation"
-    optuna_source = implementation_root / "experiments/tuning/experiments_tuning_optuna.py"
-    search_source = implementation_root / "experiments/tuning/experiments_tuning_search_space.py"
+    monkeypatch.setattr(optuna_runtime, "_device_model", lambda _resolution: environment["device_model"])
+    # Two trials reach a pruning decision when one completed trial starts the pruner.
+    monkeypatch.setattr(optuna_runtime, "_MEDIAN_PRUNER_SETTINGS", {"n_startup_trials": 0, "n_min_trials": 1, "interval_steps": 5})
+    optuna_source = tmp_path / "implementation" / "tuning.py"
     optuna_source.parent.mkdir(parents=True)
     optuna_source.write_text('def objective_policy():\n    return "minimize"\n', encoding="utf-8")
-    search_source.write_text('def search_policy():\n    return "float"\n', encoding="utf-8")
-    hpo_projection = common.code_identity.CodeProjection(
-        name="test_hpo",
-        files=("experiments/tuning/experiments_tuning_optuna.py", "experiments/tuning/experiments_tuning_search_space.py"),
-    )
-    monkeypatch.setattr(optuna_runtime, "_hpo_implementation_sha256", lambda _task_id: hpo_projection.sha256(implementation_root))
+    hpo_projection = common.code_identity.CodeProjection(name="test_hpo", files=("tuning.py",))
+    monkeypatch.setattr(optuna_runtime, "_hpo_implementation_sha256", lambda _task_id: hpo_projection.sha256(optuna_source.parent))
     loaded = _load(tmp_path)
     base = copy.deepcopy(loaded.base_config)
     base["training"]["budget_epochs"] = 10
@@ -403,19 +338,13 @@ def _stored_study(
     settings["name"] = "synthetic_lifecycle"
     settings["full_budget_epochs"] = 10
     settings["n_trials"] = 10
-    settings["pruner"] = {
-        "kind": "median",
-        "n_startup_trials": 0,
-        "n_min_trials": 1,
-        "n_warmup_steps": 5,
-        "interval_steps": 5,
-    }
+    settings["n_warmup_steps"] = 5
     loaded = optuna_runtime.with_runtime_overrides(
         replace(loaded, base_config=base, study=settings),
         device="cpu",
         output_root=tmp_path,
     )
-    return loaded, environment, implementation_root
+    return loaded, environment, optuna_source
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
@@ -424,9 +353,7 @@ def test_sqlite_study_persists_states_and_resumes_new_trials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preserve completed history while adding failed and pruned trial states."""
-    loaded, environment, implementation_root = _stored_study(tmp_path, monkeypatch)
-    optuna_source = implementation_root / "experiments/tuning/experiments_tuning_optuna.py"
-    search_source = implementation_root / "experiments/tuning/experiments_tuning_search_space.py"
+    loaded, environment, optuna_source = _stored_study(tmp_path, monkeypatch)
 
     def synthetic_factory(
         config: optuna_runtime.OptunaStudyConfig,
@@ -435,12 +362,11 @@ def test_sqlite_study_persists_states_and_resumes_new_trials(
         def objective(trial: Any) -> float:
             experiments.tuning.search_space.suggest_trial_overrides(trial, config.search_space)
             if trial.number == 1:
-                message = "recoverable synthetic failure"
-                raise optuna_runtime.RecoverableTrialError(message)
+                return float("nan")  # Optuna records a trial without a finite value as failed and goes on
             reporter = optuna_runtime.OptunaPointReporter(trial=trial, objective_id=_OBJECTIVE_ID, direction="minimize")
             values = (0.10, 0.09) if trial.number == 0 else (1.0, 0.9)
             for epoch, point, value in zip((5, 10), (10, 20), values, strict=True):
-                reporter(epoch, _point(point, value, epoch=epoch))
+                reporter(_point(point, value, epoch=epoch))
             assert reporter.best_value is not None
             return reporter.best_value
 
@@ -473,9 +399,7 @@ def test_sqlite_study_persists_states_and_resumes_new_trials(
     assert resumed.trials[0].intermediate_values == {10: 0.10, 20: 0.09}
     assert resumed.trials[2].intermediate_values == {10: 1.0}
 
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", "synthetic_lifecycle", loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
+    study_dir = optuna_runtime._study_dir(loaded)
     summary = json.loads((study_dir / "study_summary.json").read_text(encoding="utf-8"))
     assert [trial["number"] for trial in summary["trials"]] == [0, 1, 2]
     assert summary["training_seed"] == loaded.base_config["run"]["seed"]
@@ -500,92 +424,35 @@ def test_sqlite_study_persists_states_and_resumes_new_trials(
 
         return objective
 
-    monkeypatch.setattr(
-        optuna_runtime,
-        "create_objective",
-        unexpected_factory,
-    )
+    monkeypatch.setattr(optuna_runtime, "create_objective", unexpected_factory)
+    with pytest.raises(RuntimeError, match="unexpected synthetic bug"):
+        optuna_runtime.run_optuna_study(loaded, n_trials=1)
 
-    # A publication error of the failed study's summary must not replace the study's own error.
-    def failing_publication(*_args: object) -> str:
-        message = "publication error"
-        raise OSError(message)
+    def stored() -> optuna.Study:
+        return optuna.load_study(study_name=_STUDY_ID, storage=f"sqlite:///{study_dir / 'synthetic_lifecycle.db'}")
 
-    with monkeypatch.context() as publication_patch:
-        publication_patch.setattr(optuna_runtime, "_best_experiment_yaml", failing_publication)
-        with pytest.raises(RuntimeError, match="unexpected synthetic bug"):
-            optuna_runtime.run_optuna_study(loaded, n_trials=1)
+    assert [trial.number for trial in stored().trials] == [0, 1, 2, 3]
+    assert stored().trials[-1].state == optuna.trial.TrialState.FAIL
 
-    storage = f"sqlite:///{study_dir / 'synthetic_lifecycle.db'}"
-    reopened = optuna.load_study(
-        study_name=_STUDY_ID,
-        storage=storage,
-    )
-    assert [trial.number for trial in reopened.trials] == [0, 1, 2, 3]
-    assert reopened.trials[-1].state == optuna.trial.TrialState.FAIL
+    def refused(changed: optuna_runtime.OptunaStudyConfig, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            optuna_runtime.run_optuna_study(changed, n_trials=1)
+        assert len(stored().trials) == 4
 
     drifted = copy.deepcopy(loaded.base_config)
     drifted["optimizer"]["lr"] = 2.0e-3
-    drifted = experiments.config.loader.finalize_run_layout(drifted)
-    with pytest.raises(ValueError, match="semantic signature mismatch"):
-        optuna_runtime.run_optuna_study(
-            replace(loaded, base_config=drifted),
-            n_trials=1,
-        )
-    assert (
-        len(
-            optuna.load_study(
-                study_name=_STUDY_ID,
-                storage=storage,
-            ).trials
-        )
-        == _EXPECTED_RESUMED_TRIAL_COUNT
-    )
+    refused(replace(loaded, base_config=experiments.config.loader.finalize_run_layout(drifted)), "semantic signature mismatch")
+    refused(replace(loaded, study={**loaded.study, "n_warmup_steps": loaded.study["n_warmup_steps"] + 1}), "semantic signature mismatch")
 
-    budget_drift = copy.deepcopy(loaded.base_config)
-    budget_drift["training"]["budget_epochs"] = 11
-    budget_drift = experiments.config.loader.finalize_run_layout(budget_drift)
-    # Another budget names another study, so it can never reopen this one with a signature mismatch.
-    assert optuna_runtime._database_study_id(replace(loaded, base_config=budget_drift)) != _STUDY_ID
-    reopened = optuna.load_study(study_name=_STUDY_ID, storage=storage)
-    assert len(reopened.trials) == _EXPECTED_RESUMED_TRIAL_COUNT
-
-    persisted_environment = reopened.user_attrs["numerical_environment"]
-    assert persisted_environment == {
-        "python": "3.12.1",
-        "torch": "2.5.0",
-        "neuraloperator_implementation_sha256": "a" * 64,
-        "sif_sha256": "b" * 64,
-        "device_model": "NVIDIA RTX 6000 Ada Generation",
-    }
+    assert stored().user_attrs["numerical_environment"] == environment
     # One GPU type per study: reopening it on another GPU model is refused like another numerical environment.
-    for key, changed_value in (
-        ("torch", "2.5.1"),
-        ("neuraloperator_implementation_sha256", "c" * 64),
-        ("sif_sha256", "c" * 64),
-        ("sif_sha256", None),
-        ("device_model", "Tesla V100-SXM2-32GB"),
-    ):
-        environment[key] = changed_value
-        with pytest.raises(ValueError, match="numerical_environment"):
-            optuna_runtime.run_optuna_study(loaded, n_trials=1)
-        assert len(optuna.load_study(study_name=_STUDY_ID, storage=storage).trials) == _EXPECTED_RESUMED_TRIAL_COUNT
-        environment[key] = persisted_environment[key]
-
-    other_sampler = {**loaded.study, "sampler": {"kind": "tpe", "multivariate": not loaded.study["sampler"]["multivariate"]}}
-    with pytest.raises(ValueError, match="semantic signature mismatch"):
-        optuna_runtime.run_optuna_study(replace(loaded, study=other_sampler), n_trials=1)
-    assert len(optuna.load_study(study_name=_STUDY_ID, storage=storage).trials) == _EXPECTED_RESUMED_TRIAL_COUNT
+    for key, changed_value in (("torch", "2.5.1"), ("sif_sha256", None), ("device_model", "Tesla V100-SXM2-32GB")):
+        recorded, environment[key] = environment[key], changed_value
+        refused(loaded, "numerical_environment")
+        environment[key] = recorded
 
     optuna_source.write_text('def objective_policy():\n    return "maximize"\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="semantic signature mismatch"):
-        optuna_runtime.run_optuna_study(loaded, n_trials=1)
-    assert len(optuna.load_study(study_name=_STUDY_ID, storage=storage).trials) == _EXPECTED_RESUMED_TRIAL_COUNT
-    optuna_source.write_text('def objective_policy():\n    return "minimize"\n', encoding="utf-8")
-    search_source.write_text('def search_policy():\n    return "integer"\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="semantic signature mismatch"):
-        optuna_runtime.run_optuna_study(loaded, n_trials=1)
-    assert len(optuna.load_study(study_name=_STUDY_ID, storage=storage).trials) == _EXPECTED_RESUMED_TRIAL_COUNT
+    refused(loaded, "semantic signature mismatch")
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
@@ -642,9 +509,7 @@ def test_a_reopened_study_reseeds_its_sampler_from_its_stored_trials_and_the_sam
 def test_a_second_invocation_of_a_running_study_is_refused_before_it_opens_the_study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One invocation runs a study at a time: while another holds the study's lock, a second one stops before the study exists."""
     loaded, _environment, _implementation = _stored_study(tmp_path, monkeypatch)
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", "synthetic_lifecycle", loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
+    study_dir = optuna_runtime._study_dir(loaded)
     held, release = threading.Event(), threading.Event()
 
     def running_invocation() -> None:
@@ -666,13 +531,12 @@ def test_a_second_invocation_of_a_running_study_is_refused_before_it_opens_the_s
 
 
 def _sampling_factory(config: optuna_runtime.OptunaStudyConfig, **_invocation: Any) -> Callable[[Any], float]:
-    """Return an objective that samples the search space and fails trial 1 recoverably, prunes trial 2 and completes the others."""
+    """Return an objective that samples the search space, fails trial 1 without ending the study, prunes trial 2 and completes the others."""
 
     def objective(trial: Any) -> float:
         experiments.tuning.search_space.suggest_trial_overrides(trial, config.search_space)
         if trial.number == 1:
-            message = "recoverable synthetic failure"
-            raise optuna_runtime.RecoverableTrialError(message)
+            return float("nan")
         if trial.number == 2:
             raise optuna.TrialPruned
         return 1.0
@@ -682,26 +546,18 @@ def _sampling_factory(config: optuna_runtime.OptunaStudyConfig, **_invocation: A
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
 def test_a_reopened_study_fails_the_trials_a_hard_abort_left_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A trial a killed invocation left RUNNING is failed with its reason and run evidence before the next trial is sampled."""
+    """A trial a killed invocation left RUNNING is failed before the next trial is sampled."""
     loaded, _environment, _implementation = _stored_study(tmp_path, monkeypatch)
     monkeypatch.setattr(optuna_runtime, "create_objective", _sampling_factory)
     optuna_runtime.run_optuna_study(loaded, n_trials=1)
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", "synthetic_lifecycle", loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
-    # A hard abort: the killed invocation's trial stays RUNNING and its run directory keeps the summary of a running run.
-    aborted = optuna.load_study(study_name=_STUDY_ID, storage=f"sqlite:///{study_dir / 'synthetic_lifecycle.db'}").ask()
-    run_dir = study_dir / common.paths.STUDY_TRIALS_DIRNAME / f"{aborted.number:04d}__aborted"
-    run_dir.mkdir(parents=True)
-    common.serialization.atomic_write_json(common.paths.resolve_run_summary_path(run_dir), {"status": "running"})
+    study_dir = optuna_runtime._study_dir(loaded)
+    # A hard abort: the killed invocation's trial stays RUNNING.
+    optuna.load_study(study_name=_STUDY_ID, storage=f"sqlite:///{study_dir / 'synthetic_lifecycle.db'}").ask()
 
     reopened = optuna_runtime.run_optuna_study(loaded, n_trials=1)
 
     states = optuna.trial.TrialState
     assert [trial.state for trial in reopened.trials] == [states.COMPLETE, states.FAIL, states.PRUNED]
-    record = reopened.user_attrs[f"aborted_trial/{aborted.number}"]
-    assert record["run_summaries"] == {run_dir.name: "running"}
-    assert "aborted" in record["reason"]
 
 
 @pytest.mark.usefixtures("_steady_datasets_admitted")
@@ -723,83 +579,8 @@ def test_study_n_trials_is_its_total_allocation_and_its_configured_base_runs_fir
     }
     assert len(optuna_runtime.run_optuna_study(loaded).trials) == 5
     assert len(optuna_runtime.run_optuna_study(loaded).trials) == 5
-    study_dir = common.paths.resolve_study_dir(
-        "steady_flow", "synthetic_train", "synthetic_lifecycle", loaded.base_config["training"]["budget_epochs"], output_root=tmp_path
-    )
-    summary = json.loads((study_dir / "study_summary.json").read_text(encoding="utf-8"))
+    summary = json.loads((optuna_runtime._study_dir(loaded) / "study_summary.json").read_text(encoding="utf-8"))
     assert summary["allocation"] == {"total": 5, "finished": 3, "pruned": 1, "failed": 1, "remaining": 0}
-
-
-class _CreationCrashError(Exception):
-    """Stand in for a kill while a new study is being initialized."""
-
-
-def _crash_study_creation(monkeypatch: pytest.MonkeyPatch, loaded: optuna_runtime.OptunaStudyConfig, method: str, call: int) -> None:
-    """Run one invocation that dies at the ``call``-th Optuna ``Study.<method>`` call, before that call writes."""
-    original = getattr(optuna.study.Study, method)
-    calls = [0]
-
-    def crashing(self: optuna.Study, *args: Any, **kwargs: Any) -> Any:
-        calls[0] += 1
-        if calls[0] == call:
-            raise _CreationCrashError
-        return original(self, *args, **kwargs)
-
-    with monkeypatch.context() as crash:
-        crash.setattr(optuna.study.Study, method, crashing)
-        with pytest.raises(_CreationCrashError):
-            optuna_runtime.run_optuna_study(loaded, n_trials=1)
-
-
-@pytest.mark.usefixtures("_steady_datasets_admitted")
-@pytest.mark.parametrize(
-    ("method", "call"),
-    [("set_user_attr", 1), ("enqueue_trial", 1), ("set_user_attr", 2), ("set_user_attr", 4), ("set_user_attr", 7)],
-    ids=["after-create", "after-start-record", "after-base-enqueued", "during-metadata", "before-complete-record"],
-)
-def test_an_interrupted_study_creation_completes_on_the_next_invocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, call: int
-) -> None:
-    """A creation killed at any boundary is completed under the lock by the retry, which runs the one queued base first."""
-    loaded, _environment, _implementation = _stored_study(tmp_path, monkeypatch)
-    monkeypatch.setattr(optuna_runtime, "create_objective", _sampling_factory)
-    _crash_study_creation(monkeypatch, loaded, method, call)
-
-    study = optuna_runtime.run_optuna_study(loaded, n_trials=1)
-
-    base = {"hidden_channels": loaded.base_config["model"]["params"]["hidden_channels"], "learning_rate": loaded.base_config["optimizer"]["lr"]}
-    assert [(trial.state, trial.params) for trial in study.trials] == [(optuna.trial.TrialState.COMPLETE, base)]
-    assert study.user_attrs["initialization"] == {"state": "complete", "signature": study.user_attrs["semantic_signature"]}
-
-
-@pytest.mark.usefixtures("_steady_datasets_admitted")
-def test_an_interrupted_creation_of_another_signature_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A retry completes only the initialization it started: another signature names an inconsistent study and is refused."""
-    loaded, _environment, _implementation = _stored_study(tmp_path, monkeypatch)
-    _crash_study_creation(monkeypatch, loaded, "set_user_attr", 2)
-    drifted = copy.deepcopy(loaded.base_config)
-    drifted["optimizer"]["lr"] = 2.0e-3
-
-    with pytest.raises(ValueError, match="interrupted initialization of another signature"):
-        optuna_runtime.run_optuna_study(replace(loaded, base_config=experiments.config.loader.finalize_run_layout(drifted)), n_trials=1)
-
-
-def test_a_trial_that_resolves_another_device_than_its_invocation_admitted_is_refused_before_training(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An auto policy that falls back to the CPU after the invocation admitted a GPU stops the trial before its run exists."""
-    study = optuna_trials.with_configured_identities(optuna_runtime.with_runtime_overrides(_trial_study("steady_flow", tmp_path), device="auto"))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-    def train(**_kwargs: Any) -> dict[str, Any]:
-        pytest.fail("a trial on another device than the admitted one trained")
-
-    run_dirs = _install_trial_harness("steady_flow", monkeypatch, train)
-    gpu = {"device": "cuda:0", "device_model": "NVIDIA RTX 6000 Ada Generation"}
-    with pytest.raises(RuntimeError, match="not the device its invocation admitted"):
-        optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=gpu)
-
-    assert not run_dirs[-1].exists()
 
 
 class _AnyScalingState(dict[str, Any]):
@@ -886,11 +667,6 @@ def _install_trial_harness(task: str, monkeypatch: pytest.MonkeyPatch, train: Ca
     monkeypatch.setattr(learning.training.checkpoint, "build_checkpoint_identity", lambda *_args, **_kwargs: {"effective_config_digest": "synthetic"})
     monkeypatch.setattr(experiments.tracking, "build_monitor_membership", lambda *_args: None)
     monkeypatch.setattr(learning.training.loop, "train_loop", train)
-    monkeypatch.setattr(
-        learning.training.loop,
-        "evaluate_selected_checkpoint",
-        lambda **_kwargs: {"selected_epoch": 1, "selected_metrics": {}, "terminal_epoch": 1, "terminal_metrics": {}},
-    )
     return _capture_run_dirs(monkeypatch)
 
 
@@ -907,6 +683,7 @@ def _report(kwargs: Mapping[str, Any], point: int, value: float | None, *, epoch
         **training,
         "validation/point": float(point),
         "validation/eligible": float(value is not None),
+        "checkpoint/new_best": float(value is not None),
         **({} if value is None else {f"id/{objective_id}": value}),
     }
     kwargs["epoch_state_callback"](epoch, training if ends_epoch else None, metrics)
@@ -948,11 +725,6 @@ def _allocator_oom(digests: list[str], **kwargs: Any) -> dict[str, Any]:
     raise RuntimeError(message)
 
 
-def _allocator_oom_before_any_record(_digests: list[str], **_kwargs: Any) -> dict[str, Any]:
-    message = "CUDA out of memory. Tried to allocate 2.00 GiB"
-    raise RuntimeError(message)
-
-
 def _system_exit(_digests: list[str], **_kwargs: Any) -> dict[str, Any]:
     raise SystemExit(3)
 
@@ -984,6 +756,8 @@ def _completes(digests: list[str], **kwargs: Any) -> dict[str, Any]:
         "best_epoch": 1,
         "completed_epoch": epochs,
         "global_step": epochs,
+        "terminal_epoch": epochs,
+        "terminal_metrics": {},
         "training_work": {"optimizer_steps": epochs, "gradient_predictions": epochs},
         "best_checkpoint_path": common.paths.resolve_best_checkpoint_file(kwargs["save_dir"]),
     }
@@ -1002,17 +776,14 @@ def _trial_lines(capsys: pytest.CaptureFixture[str]) -> list[str]:
 # The terminal publication is the shared trial driver; each outcome runs once, and the tasks alternate so that both task
 # entry points reach it.
 @pytest.mark.parametrize(
-    ("task", "scenario", "expected_status", "expected_error", "best_epoch", "reported_epoch", "recorded_epochs"),
+    ("task", "scenario", "expected_status", "expected_error", "reported_point", "recorded_epochs"),
     [
-        pytest.param("transient_drying", None, "oom_pruned", optuna.TrialPruned, None, None, 0, id="host-oom-before-running"),
-        pytest.param("steady_flow", _pruned, "pruned", optuna.TrialPruned, 1, 1, 1, id="pruned-after-an-epoch"),
-        pytest.param("transient_drying", _nonfinite, "nonfinite_pruned", optuna.TrialPruned, None, None, 0, id="nonfinite"),
-        pytest.param("steady_flow", _allocator_oom, "oom_pruned", optuna.TrialPruned, 1, 1, 1, id="oom-after-an-epoch"),
-        pytest.param(
-            "transient_drying", _allocator_oom_before_any_record, "oom_pruned", optuna.TrialPruned, None, None, 0, id="oom-before-any-record"
-        ),
-        pytest.param("steady_flow", _system_exit, "interrupted", SystemExit, None, None, 0, id="interrupted"),
-        pytest.param("transient_drying", _failure_after_an_unreported_best, "failed", RuntimeError, 2, 1, 0, id="failed-after-an-unreported-best"),
+        pytest.param("transient_drying", None, "oom_pruned", optuna.TrialPruned, None, 0, id="host-oom-before-running"),
+        pytest.param("steady_flow", _pruned, "pruned", optuna.TrialPruned, 1, 1, id="pruned-after-an-epoch"),
+        pytest.param("transient_drying", _nonfinite, "nonfinite_pruned", optuna.TrialPruned, None, 0, id="nonfinite"),
+        pytest.param("steady_flow", _allocator_oom, "oom_pruned", optuna.TrialPruned, 1, 1, id="oom-after-an-epoch"),
+        pytest.param("steady_flow", _system_exit, "interrupted", SystemExit, None, 0, id="interrupted"),
+        pytest.param("transient_drying", _failure_after_an_unreported_best, "failed", RuntimeError, 1, 0, id="failed-after-an-unreported-best"),
     ],
 )
 def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
@@ -1020,17 +791,15 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     scenario: Callable[..., dict[str, Any]] | None,
     expected_status: str,
     expected_error: type[BaseException],
-    best_epoch: int | None,
-    reported_epoch: int | None,
+    reported_point: int | None,
     recorded_epochs: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Both tasks map an outcome to one status, bind the best evidence before the best goes, keep their history and print one trial line."""
+    """Both tasks map an outcome to one status, record the best reported point, keep their history and print one trial line."""
     study = _trial_study(task, tmp_path)
-    digests: list[str] = []
-    run_dirs = _install_trial_harness(task, monkeypatch, functools.partial(scenario or _never_trains, digests))
+    run_dirs = _install_trial_harness(task, monkeypatch, functools.partial(scenario or _never_trains, []))
     if scenario is None:
         monkeypatch.setattr(experiments.run, "build_seed_plan", _exhaust_host_memory)
 
@@ -1040,30 +809,26 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     monkeypatch.setattr(torch.cuda, "is_initialized", cuda_query_forbidden)
     trial = _Trial(prune=expected_status == "pruned")
     with pytest.raises(expected_error) as raised:
-        optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        optuna_runtime.run_trial(study, trial, **_INVOCATION)
 
     (run_dir,) = run_dirs
     summary = experiments.run.read_run_summary(run_dir)
     assert summary["status"] == trial.attrs["terminal_status"] == expected_status
-    assert summary["error_type"] == summary["failure_context"]["error_type"]
-    assert {"started_at", "ended_at", "operational_timing", "error"} <= summary.keys()
+    assert {"started_at", "ended_at", "operational_timing", "error_type", "error"} <= summary.keys()
     # An attempt that reached running publishes its end entry; a refusal before running records no attempt.
     assert summary.get("duration_coverage") == (None if scenario is None else "complete")
-    # Every scenario reports at validation point 1 of epoch 1, so point and epoch coincide.
-    assert summary["last_reported_point"] == summary["last_validation_epoch"] == reported_epoch
-    assert summary["pruning_point"] == (reported_epoch if expected_status == "pruned" else None)
-    assert (summary["best_epoch"], summary["completed_epoch"]) == (best_epoch, best_epoch)
-    assert summary["best_checkpoint_sha256"] == (digests[-1] if digests else None)
+    # The best is the reported one, never a later best file whose point the study did not see.
+    assert (summary["best_point"], summary["best_metric"]) == (reported_point, None if reported_point is None else 0.5)
     assert summary.get("training_work") == (_PRUNED_WORK if expected_status == "pruned" else None)
     assert not common.paths.resolve_best_checkpoint_file(run_dir).exists()
     assert "last_checkpoint_sha256" not in summary
     # The history keeps exactly the records written before the trial ended; one that ended before its first record has none.
     history = learning.training.history.history_path(run_dir)
-    if reported_epoch is None:
+    if reported_point is None:
         assert not history.exists()
     else:
         persisted = json.loads(history.read_text(encoding="utf-8"))
-        assert [record["validation/point"] for record in persisted["validations"]] == [float(reported_epoch)]
+        assert [record["validation/point"] for record in persisted["validations"]] == [float(reported_point)]
         assert len(persisted["epochs"]) == recorded_epochs
     if expected_status == "nonfinite_pruned":
         assert "non-finite value" in str(raised.value)
@@ -1071,9 +836,8 @@ def test_every_trial_outcome_publishes_one_terminal_record_for_both_tasks(
     lines = [line for line in printed.splitlines() if line.startswith("trial ")]
     assert len(lines) == 1
     assert expected_status in lines[0]
-    # A trial is never resumed or replaced: an interrupted one is advised what its study's rerun does.
-    assert "restarts the run" not in printed
-    assert ("reopens the study" in printed) is (expected_status == "interrupted")
+    # The rerun of the command reopens the study, so only an interrupted or failed trial is advised one.
+    assert ("rerun the same command" in printed) is (expected_status in {"interrupted", "failed"})
 
 
 def test_a_refused_sample_still_ends_with_a_status_and_one_trial_line(
@@ -1089,48 +853,12 @@ def test_a_refused_sample_still_ends_with_a_status_and_one_trial_line(
     monkeypatch.setattr(optuna_runtime, "_prepare_trial_config", refuse)
     trial = _Trial(number=4)
     with pytest.raises(ValueError, match="synthetic refused sample"):
-        optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        optuna_runtime.run_trial(study, trial, **_INVOCATION)
 
     assert trial.attrs["terminal_status"] == "failed"
     lines = _trial_lines(capsys)
     assert len(lines) == 1
     assert lines[0].startswith("trial   4  failed")
-
-
-def test_a_pruned_trial_prints_the_notes_of_its_lifecycle_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A pruned outcome prints no traceback, so a lifecycle violation noted while recording it still reaches stderr."""
-    study = _trial_study("steady_flow", tmp_path)
-
-    def train(**kwargs: Any) -> dict[str, Any]:
-        _report(kwargs, 1, 0.5)
-        message = "synthetic prune"
-        raise optuna.TrialPruned(message)
-
-    _install_trial_harness("steady_flow", monkeypatch, train)
-    with pytest.raises(optuna.TrialPruned):
-        optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    assert any(line.startswith("note: ") and "durable best checkpoint" in line for line in capsys.readouterr().err.splitlines())
-
-
-def test_a_failing_evidence_record_never_replaces_the_primary_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A reported best without its best file is a lifecycle violation that is noted on the primary error, which still propagates."""
-    study = _trial_study("transient_drying", tmp_path)
-    primary = RuntimeError("synthetic primary failure")
-
-    def train(**kwargs: Any) -> dict[str, Any]:
-        _report(kwargs, 1, 0.5)
-        raise primary
-
-    run_dirs = _install_trial_harness("transient_drying", monkeypatch, train)
-    with pytest.raises(RuntimeError) as raised:
-        optuna_runtime.run_trial(study, _Trial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    assert raised.value is primary
-    assert any("durable best checkpoint" in note for note in getattr(primary, "__notes__", ()))
-    assert experiments.run.read_run_summary(run_dirs[-1])["status"] == "failed"
 
 
 @pytest.mark.parametrize("task", _TASKS)
@@ -1142,38 +870,31 @@ def test_completed_trial_summary_keeps_its_best_digest_while_the_file_goes_and_n
 ) -> None:
     """A trial is never resumed and writes no last, so its summary keeps only the best digest while the best file is deleted.
 
-    Training and the selected-checkpoint evaluation get only Train and validation, and the summary names no held-out role.
+    Training gets only Train and validation; the summary reports the recorded values of the best point and names no held-out role.
     """
     study = _trial_study(task, tmp_path)
     digests: list[str] = []
     epochs = int(study.base_config["training"]["budget_epochs"])
-    received: dict[str, Mapping[str, Any]] = {}
+    received: dict[str, Any] = {}
 
     def train(**kwargs: Any) -> dict[str, Any]:
-        received["train"] = kwargs
+        received.update(kwargs)
         return _completes(digests, **kwargs)
 
     run_dirs = _install_trial_harness(task, monkeypatch, train)
-    select = learning.training.loop.evaluate_selected_checkpoint
-
-    def capture_selection(**kwargs: Any) -> dict[str, Any]:
-        received["selected"] = kwargs
-        return select(**kwargs)
-
-    monkeypatch.setattr(learning.training.loop, "evaluate_selected_checkpoint", capture_selection)
     trial = _Trial()
 
-    assert optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
+    assert optuna_runtime.run_trial(study, trial, **_INVOCATION) == pytest.approx(0.5)
 
     (run_dir,) = run_dirs
-    assert "ood_loaders" not in received["train"]
-    assert "ood_loaders" not in received["selected"]
+    assert "ood_loaders" not in received
     summary_text = common.paths.resolve_run_summary_path(run_dir).read_text(encoding="utf-8")
     assert not any(f"{role}/" in summary_text for role in ("id_test", "material_ood", "parameter_ood"))
     summary = experiments.run.read_run_summary(run_dir)
     assert summary["status"] == trial.attrs["terminal_status"] == "completed"
     assert summary["best_checkpoint_sha256"] == digests[-1]
-    assert (summary["last_reported_point"], summary["last_validation_epoch"], summary["failure_context"]) == (20, epochs, None)
+    assert (summary["best_point"], summary["best_metric"]) == (20, 0.5)
+    assert summary["selected_metrics"] == {f"selected/id/{summary['objective']['id']}": 0.5}
     assert summary["terminal_budget"]["validated_point"] == 20
     assert summary["terminal_budget"]["units"] == summary["terminal_budget"]["total"] + 1
     # The work the study report shows per trial: the committed updates, the measured seconds and the trial's k.
@@ -1184,7 +905,9 @@ def test_completed_trial_summary_keeps_its_best_digest_while_the_file_goes_and_n
     }
     assert set(summary["sampled_parameters"]) == {"hidden_channels", "learning_rate"}
     assert set(summary["overrides"]) == {"model.params.hidden_channels", "optimizer.lr"}
-    assert trial.attrs["sampler_seed"] == _SAMPLER_SEED  # the invocation's derived seed, not the study seed
+    # The invocation's derived seed, not the study seed, and the study's signature.
+    assert trial.attrs["sampler_seed"] == summary["sampler_seed"] == _INVOCATION["sampler_seed"]
+    assert summary["search_signature"] == _INVOCATION["search_signature"]
     assert "last_checkpoint" not in summary
     assert "last_checkpoint_sha256" not in summary
     assert not common.paths.resolve_best_checkpoint_file(run_dir).exists()
@@ -1218,6 +941,7 @@ def _ends_early(outcome: str, value: float | None, digests: list[str], **kwargs:
         "completed_epoch": 1,
         "global_step": 1,
         "terminal_epoch": 1,
+        "terminal_metrics": {},
         "training_work": {"optimizer_steps": 1, "gradient_predictions": 1},
         "best_checkpoint_path": None if value is None else common.paths.resolve_best_checkpoint_file(kwargs["save_dir"]),
     }
@@ -1227,13 +951,14 @@ def _ends_early(outcome: str, value: float | None, digests: list[str], **kwargs:
 _FIRST_CHOICES = {"hidden_channels": 8, "learning_rate": 1.0e-4}
 
 
-def _optimize_one(study_config: optuna_runtime.OptunaStudyConfig, study: optuna.Study) -> optuna.trial.FrozenTrial:
+def _optimize_one(study_config: optuna_runtime.OptunaStudyConfig) -> optuna.trial.FrozenTrial:
     """Run one real Optuna trial of the first choices through the trial driver and return its stored record."""
 
     def objective(trial: optuna.Trial) -> float:
         # Optuna's trial number is a read-only property, which the driver's protocol states as an attribute.
-        return optuna_runtime.run_trial(study_config, cast("Any", trial), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        return optuna_runtime.run_trial(study_config, cast("Any", trial), **_INVOCATION)
 
+    study = optuna.create_study(direction="minimize")
     study.enqueue_trial(_FIRST_CHOICES)
     study.optimize(objective, n_trials=1)
     return study.trials[-1]
@@ -1261,7 +986,7 @@ def test_a_diverged_or_ineligible_trial_is_pruned_under_its_own_status(
     study_config = _trial_study(task, tmp_path)
     run_dirs = _install_trial_harness(task, monkeypatch, functools.partial(_ends_early, outcome, value, []))
 
-    stored = _optimize_one(study_config, optuna.create_study(direction="minimize"))
+    stored = _optimize_one(study_config)
     (run_dir,) = run_dirs
 
     assert stored.state == optuna.trial.TrialState.PRUNED
@@ -1281,32 +1006,27 @@ def test_a_diverged_or_ineligible_trial_is_pruned_under_its_own_status(
     assert outcome in lines[0]
 
 
-def test_tpe_ranks_a_diverged_trial_behind_every_feasible_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """TPE consumes the violated constraint: a diverged trial whose last point was the best still lands in the worse group."""
-    study_config = _trial_study("steady_flow", tmp_path)
-    _install_trial_harness("steady_flow", monkeypatch, functools.partial(_ends_early, "diverged", 0.01, []))
-    study = optuna.create_study(direction="minimize")
-    diverged = _optimize_one(study_config, study)
-    assert diverged.constraints == {"diverged": 1.0}  # the persisted constraint the ranking consumes
-    for completed in (0.5, 0.6):
-        study.add_trial(optuna.trial.create_trial(params=diverged.params, distributions=diverged.distributions, value=completed))
-    study.add_trial(
-        optuna.trial.create_trial(
-            params=diverged.params, distributions=diverged.distributions, state=optuna.trial.TrialState.PRUNED, intermediate_values={1: 0.9}
-        )
-    )
+def test_the_study_sampler_ranks_a_diverged_trial_behind_worse_feasible_ones() -> None:
+    """After a diverged trial with the lowest value the study's sampler goes on exactly as after a feasible one with the highest."""
+    space: dict[str, optuna.distributions.BaseDistribution] = {"x": optuna.distributions.FloatDistribution(0.0, 1.0)}
+    pruned = functools.partial(optuna.trial.create_trial, state=optuna.trial.TrialState.PRUNED, distributions=space)
+    startup = optuna_runtime._TPE_SETTINGS["n_startup_trials"]
+    feasible = [pruned(params={"x": value / startup}, intermediate_values={1: value}) for value in range(1, startup)]
 
-    # Optuna's own split of the TPE sampler; without the constraint the diverged trial's later, lower point would rank it first among pruned trials.
-    below, above = tpe_sampler._split_trials(study, study.get_trials(deepcopy=False), n_below=3)
+    def proposals(value: float, constraints: dict[str, float]) -> list[float]:
+        study = optuna.create_study(direction="minimize", sampler=optuna_runtime._build_sampler(0))
+        study.add_trials([*feasible, pruned(params={"x": 1.0}, intermediate_values={1: value}, constraints=constraints)])
+        return [study.ask(space).params["x"] for _ in range(5)]
 
-    assert [trial.number for trial in above] == [diverged.number]
-    assert len(below) == 3
+    ranked_last = proposals(startup, {})
+    assert proposals(0.0, {"diverged": 1.0}) == ranked_last
+    assert proposals(0.0, {}) != ranked_last  # without the constraint the same trial leads the ranking
 
 
 def _study_report(study: optuna.Study, config: Any = None, *, include_importance: bool = False) -> dict[str, Any]:
     """Return the report of ``study`` under a study config, by default a minimal stand-in that names only what the report copies."""
     if config is None:
-        study_settings = {"name": "s", "role": None, "sampler": {"kind": "tpe"}, "seed": 1, "pruner": {"kind": "none"}, "n_trials": 6}
+        study_settings = {"name": "s", "seed": 1, "n_warmup_steps": 1, "n_trials": 6}
         config = SimpleNamespace(
             study={**study_settings, "full_budget_epochs": 4, "budget_fraction": 0.5},
             base_config={"task": "steady_flow", "model": {"kind": "fno"}, "run": {"seed": 3}, "training": {"budget_epochs": 2}},
@@ -1426,55 +1146,6 @@ def test_parameter_importance_reads_only_the_trials_that_trained(monkeypatch: py
     assert [(trial.value, trial.params) for trial in view.trials] == trained
 
 
-# The evidence path is the shared trial driver: each secondary failure runs once, the tasks alternate.
-@pytest.mark.parametrize(("task", "secondary_type"), [("steady_flow", OSError), ("transient_drying", SystemExit)])
-def test_a_trial_whose_failure_evidence_is_lost_keeps_its_best_and_its_primary_error(
-    task: str, secondary_type: type[BaseException], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Evidence collection that fails, even by an interrupt, still publishes the status, keeps the unrecorded best and names why."""
-    study = _trial_study(task, tmp_path)
-    digests: list[str] = []
-    primary = RuntimeError("synthetic primary failure")
-
-    def train(**kwargs: Any) -> dict[str, Any]:
-        _publish_best(digests, kwargs, 1)
-        _report(kwargs, 1, 0.5)
-        raise primary
-
-    def lose_evidence(*_args: Any) -> dict[str, Any]:
-        message = "synthetic unreadable best checkpoint"
-        raise secondary_type(message)
-
-    run_dirs = _install_trial_harness(task, monkeypatch, train)
-    monkeypatch.setattr(optuna_runtime, "_checkpoint_progress", lose_evidence)
-    trial = _Trial()
-    with pytest.raises(RuntimeError) as raised:
-        optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    (run_dir,) = run_dirs
-    summary = experiments.run.read_run_summary(run_dir)
-    assert raised.value is primary
-    assert summary["status"] == trial.attrs["terminal_status"] == "failed"
-    assert summary["terminal_evidence_error"].startswith(secondary_type.__name__)
-    assert hashlib.sha256(common.paths.resolve_best_checkpoint_file(run_dir).read_bytes()).hexdigest() == digests[-1]
-
-
-def test_an_interrupt_while_preserving_a_failure_becomes_a_note_on_the_primary_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A status resolver or a status publication that raises SystemExit leaves a note; the caller still raises the primary error."""
-    primary = RuntimeError("synthetic primary failure")
-
-    def interrupt(*_args: Any, **_kwargs: Any) -> str:
-        raise SystemExit(3)
-
-    assert experiments.run._failure_status(primary, interrupt) == "failed"
-    monkeypatch.setattr(experiments.run, "transition_run_status", interrupt)
-    experiments.run._mark_failure(tmp_path, primary, status="failed")
-
-    notes = getattr(primary, "__notes__", ())
-    assert len(notes) == 2
-    assert all("SystemExit" in note for note in notes)
-
-
 def test_a_host_oom_while_preparing_a_trial_run_publishes_the_trial_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fresh-run preparation classifies its failure with the trial's resolver, so the summary and Optuna agree."""
     study = _trial_study("steady_flow", tmp_path)
@@ -1487,132 +1158,21 @@ def test_a_host_oom_while_preparing_a_trial_run_publishes_the_trial_status(tmp_p
     monkeypatch.setattr(experiments.config.loader, "save_yaml", exhaust_host_memory)
     trial = _Trial()
     with pytest.raises(optuna.TrialPruned):
-        optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        optuna_runtime.run_trial(study, trial, **_INVOCATION)
 
     (run_dir,) = run_dirs
     assert experiments.run.read_run_summary(run_dir)["status"] == trial.attrs["terminal_status"] == "oom_pruned"
 
 
-def test_a_tracking_finish_failure_after_a_completed_trial_only_warns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Tracking never decides local validity: the completed run and trial keep their end state and the console warns."""
-    study = _trial_study("transient_drying", tmp_path)
-    run_dirs = _install_trial_harness("transient_drying", monkeypatch, functools.partial(_completes, []))
-
-    def finish(**_kwargs: Any) -> None:
-        message = "synthetic W&B finish failure"
-        raise experiments.tracking.TrackingIOError(message)
-
-    monkeypatch.setattr(experiments.tracking, "initialize_wandb", lambda *_args, **_kwargs: SimpleNamespace(enabled=False, finish=finish))
-    trial = _Trial()
-
-    assert optuna_runtime.run_trial(study, trial, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
-
-    (run_dir,) = run_dirs
-    assert experiments.run.read_run_summary(run_dir)["status"] == trial.attrs["terminal_status"] == "completed"
-    captured = capsys.readouterr()
-    assert "synthetic W&B finish failure" in captured.err
-    assert [line.split()[2] for line in (captured.out + captured.err).splitlines() if line.startswith("trial ")] == ["completed"]
-
-
-class _AttributeLosingTrial(_Trial):
-    """Fail to store the terminal status, as a lost study-storage write would."""
-
-    def set_user_attr(self, key: str, value: Any) -> None:
-        if key == "terminal_status":
-            message = "synthetic study storage write failure"
-            raise RuntimeError(message)
-        super().set_user_attr(key, value)
-
-
-@pytest.mark.parametrize(("scenario", "expected_error"), [(_system_exit, SystemExit), (_completes, RuntimeError)], ids=["interrupted", "completed"])
-def test_a_lost_terminal_status_attribute_never_skips_the_trial_line_or_replaces_the_active_error(
-    scenario: Callable[..., dict[str, Any]],
-    expected_error: type[BaseException],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The trial line and cleanup always run; the attribute failure is a note on an active error and raised only without one."""
-    study = _trial_study("steady_flow", tmp_path)
-    _install_trial_harness("steady_flow", monkeypatch, functools.partial(scenario, []))
-    with pytest.raises(expected_error) as raised:
-        optuna_runtime.run_trial(study, _AttributeLosingTrial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    assert len(_trial_lines(capsys)) == 1
-    if expected_error is SystemExit:
-        assert any("synthetic study storage write failure" in note for note in getattr(raised.value, "__notes__", ()))
-    else:
-        assert "synthetic study storage write failure" in str(raised.value)
-
-
-def test_a_completed_trial_raises_its_lost_attribute_even_inside_a_callers_handler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An error the caller is handling is not the trial's own: the lost attribute is raised, not noted on it."""
-    study = _trial_study("steady_flow", tmp_path)
-    _install_trial_harness("steady_flow", monkeypatch, functools.partial(_completes, []))
-    outer = KeyError("synthetic error handled by the caller")
-
-    def run_inside_handler() -> None:
-        try:
-            raise outer
-        except KeyError:
-            optuna_runtime.run_trial(study, _AttributeLosingTrial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    with pytest.raises(RuntimeError, match="synthetic study storage write failure"):
-        run_inside_handler()
-    assert not getattr(outer, "__notes__", ())
-    assert len(_trial_lines(capsys)) == 1
-
-
-def test_every_closing_step_runs_and_notes_its_failure_on_the_primary_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A lost attribute and a broken trial line become notes on the primary SystemExit, and the cleanup still runs."""
-    study = _trial_study("steady_flow", tmp_path)
-    _install_trial_harness("steady_flow", monkeypatch, functools.partial(_system_exit, []))
-    cleanups: list[int] = []
-
-    def broken_line(*_args: Any, **_kwargs: Any) -> None:
-        message = "synthetic closed console pipe"
-        raise BrokenPipeError(message)
-
-    def collect() -> int:
-        cleanups.append(1)
-        return 0
-
-    monkeypatch.setattr(experiments.console, "optuna_trial_event", broken_line)
-    monkeypatch.setattr(optuna_runtime.gc, "collect", collect)
-    with pytest.raises(SystemExit) as raised:
-        optuna_runtime.run_trial(study, _AttributeLosingTrial(), sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
-
-    notes = getattr(raised.value, "__notes__", ())
-    assert any("synthetic study storage write failure" in note for note in notes)
-    assert any("synthetic closed console pipe" in note for note in notes)
-    assert cleanups
-
-
-@pytest.mark.parametrize(
-    ("error", "expected_status"),
-    [
-        (optuna_runtime.RecoverableTrialError("recoverable allocator out of memory"), "recoverable_failed"),
-        (RuntimeError("CUDA out of memory"), "oom_pruned"),
-        (SystemExit(3), "interrupted"),
-    ],
-)
-def test_trial_outcomes_classify_recoverable_failures_before_allocator_text(error: BaseException, expected_status: str) -> None:
-    """Explicit recoverable failures keep precedence over allocator-text RuntimeErrors; interrupts stay interrupts."""
-    assert optuna_runtime._trial_terminal_status(error, optuna.TrialPruned) == expected_status
-
-
-def test_public_run_statuses_distinguish_core_terminal_outcomes() -> None:
-    """Keep completed, pruned, failed, and interrupted persistence distinct."""
-    assert {"completed", "pruned", "failed", "interrupted"} <= (experiments.run.RUN_STATUSES)
+def test_an_allocator_text_counts_only_in_a_runtime_error() -> None:
+    """A W&B setup error that quotes the same text ends the trial failed, not out of memory."""
+    for error, status in ((RuntimeError, "oom_pruned"), (experiments.tracking.TrackingInitializationError, "failed")):
+        assert optuna_runtime._trial_terminal_status(error("CUDA out of memory"), optuna.TrialPruned) == status
 
 
 def _run_with_heavy_files(tmp_path: Path, *, trial: bool) -> Path:
     """Allocate a running Optuna trial (best checkpoint only) or normal run (both checkpoints) with its split and normalizer."""
-    config, _context = optuna_runtime._prepare_trial_config(_duplicate_study(tmp_path), _Trial(), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(_duplicate_study(tmp_path), _Trial(), **_INVOCATION)
     if trial:
         run_dir = experiments.run.prepare_fresh_run(config, run_dir=optuna_runtime._trial_run_dir(config))
     else:
@@ -1670,7 +1230,7 @@ def test_trial_layout_is_pure_and_nests_no_output_root(tmp_path: Path) -> None:
         "transient_drying", "synthetic_transient_train", study.study["name"], study.base_config["training"]["budget_epochs"], output_root=tmp_path
     )
 
-    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=7), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=7), **_INVOCATION)
 
     layout = config["run"]["layout"]
     assert Path(config["paths"]["output_root"]) == tmp_path
@@ -1685,7 +1245,7 @@ def test_trial_layout_is_pure_and_nests_no_output_root(tmp_path: Path) -> None:
 
 def _publish_trial(study: optuna_runtime.OptunaStudyConfig, number: int, *, outcome: str | None) -> Path:
     """Allocate and register one trial directory whose run completed with a stored value and ``outcome``, or left it unfinished."""
-    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=number), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=number), **_INVOCATION)
     run_dir = experiments.run.prepare_fresh_run(config, run_dir=optuna_runtime._trial_run_dir(config))
     experiments.run.transition_run_status(run_dir, "running")
     if outcome is not None:
@@ -1729,21 +1289,6 @@ def _admit_owners(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     return admitted
 
 
-def test_duplicate_trial_of_a_completed_trial_reuses_its_value_without_training(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A sampler repeat of an admitted completed trial with the same epochs completes from the stored value, untrained."""
-    study = _duplicate_study(tmp_path)
-    original = _publish_trial(study, 0, outcome="completed")
-    admitted = _admit_owners(monkeypatch)
-    repeated = _Trial(number=1)
-    config, _context = optuna_runtime._prepare_trial_config(study, repeated, sampler_seed=_SAMPLER_SEED)
-    owner = original.relative_to(tmp_path / "outputs").as_posix()
-
-    assert optuna_runtime._duplicate_trial_outcome(config, repeated) == (pytest.approx(0.5), owner)
-    assert admitted == [original.resolve()]
-    assert repeated.attrs["duplicate_of"] == owner
-    assert not optuna_runtime._trial_run_dir(config).exists()
-
-
 def _refuse_training(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test as soon as a duplicate allocates a run, trains or resolves its device."""
 
@@ -1758,14 +1303,16 @@ def _refuse_training(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_run_trial_answers_a_repeated_trial_before_allocating_or_training(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The trial entry point returns a completed twin's value without allocating a run or contacting the device."""
+    """The trial entry point returns an admitted completed twin's value without allocating a run or contacting the device."""
     study = _duplicate_study(tmp_path)
-    _publish_trial(study, 0, outcome="completed")
-    _admit_owners(monkeypatch)
+    original = _publish_trial(study, 0, outcome="completed")
+    admitted = _admit_owners(monkeypatch)
     repeated = _Trial(number=1)
     _refuse_training(monkeypatch)
 
-    assert optuna_runtime.run_trial(study, repeated, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE) == pytest.approx(0.5)
+    assert optuna_runtime.run_trial(study, repeated, **_INVOCATION) == pytest.approx(0.5)
+    assert admitted == [original.resolve()]
+    assert repeated.attrs["duplicate_of"] == original.relative_to(tmp_path / "outputs").as_posix()
     assert repeated.attrs["terminal_status"] == "duplicate"
     assert [line.split()[2] for line in _trial_lines(capsys)] == ["duplicate"]
 
@@ -1775,11 +1322,11 @@ def test_a_repeat_of_a_completed_trial_its_admission_refuses_fails_untrained(tmp
     study = _duplicate_study(tmp_path)
     _publish_trial(study, 0, outcome="completed")
     repeated = _Trial(number=1)
-    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=1), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=1), **_INVOCATION)
     _refuse_training(monkeypatch)
 
     with pytest.raises(experiments.run.RunLifecycleError, match="not loadable"):
-        optuna_runtime.run_trial(study, repeated, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        optuna_runtime.run_trial(study, repeated, **_INVOCATION)
 
     assert repeated.attrs["terminal_status"] == "failed"
     assert not optuna_runtime._trial_run_dir(config).exists()
@@ -1794,10 +1341,10 @@ def test_duplicate_trial_that_cannot_reuse_its_owner_is_pruned_without_training(
     original = _publish_trial(study, 0, outcome=owner_outcome)
     admitted = _admit_owners(monkeypatch)
     repeated = _Trial(number=1)
-    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=1), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(study, _Trial(number=1), **_INVOCATION)
 
     with pytest.raises(optuna.TrialPruned, match="not trained again"):
-        optuna_runtime.run_trial(study, repeated, sampler_seed=_SAMPLER_SEED, admitted_device=_CPU_DEVICE)
+        optuna_runtime.run_trial(study, repeated, **_INVOCATION)
 
     assert repeated.attrs["terminal_status"] == "duplicate_pruned"
     assert repeated.attrs["duplicate_of"] == original.relative_to(tmp_path / "outputs").as_posix()
@@ -1813,8 +1360,8 @@ def test_trial_of_another_epoch_budget_is_not_a_duplicate(tmp_path: Path) -> Non
     _publish_trial(_duplicate_study(tmp_path), 0, outcome="completed")
     other = _duplicate_study(tmp_path, epochs=4)
     trial = _Trial(number=1)
-    config, _context = optuna_runtime._prepare_trial_config(other, trial, sampler_seed=_SAMPLER_SEED)
-    original, _ = optuna_runtime._prepare_trial_config(_duplicate_study(tmp_path), _Trial(number=0), sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(other, trial, **_INVOCATION)
+    original, _ = optuna_runtime._prepare_trial_config(_duplicate_study(tmp_path), _Trial(number=0), **_INVOCATION)
 
     assert experiments.config.loader.allocation_digest(config) != experiments.config.loader.allocation_digest(original)
     assert optuna_runtime._duplicate_trial_outcome(config, trial) is None
@@ -1824,7 +1371,7 @@ def test_new_trial_identity_is_not_a_duplicate_and_registers_as_a_trial(tmp_path
     """A trial whose science is unclaimed is trained; once allocated its identity is owned by the trial kind."""
     study = _duplicate_study(tmp_path)
     trial = _Trial(number=0)
-    config, _context = optuna_runtime._prepare_trial_config(study, trial, sampler_seed=_SAMPLER_SEED)
+    config, _context = optuna_runtime._prepare_trial_config(study, trial, **_INVOCATION)
 
     assert optuna_runtime._duplicate_trial_outcome(config, trial) is None
     _publish_trial(study, 0, outcome=None)

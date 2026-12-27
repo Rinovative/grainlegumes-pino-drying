@@ -1,7 +1,7 @@
 """Measure Train-fitted scaled increments, their group-weighted loss shares, and stored time steps.
 
 Responsibilities:
-  - Fit the transient scaling on the selected membership through the maintained scaling service
+  - Fit the transient scaling on Train cases through the maintained scaling service, whichever membership is shown
   - Accumulate per-channel RMS, quantiles, exact zeros, and the share of the group-weighted state loss
   - Tabulate the stored intervals of every case's stored clock with a uniformity flag
   - Scan transient reference cases once for the spectral, stride, increment, and time-step tables,
@@ -29,7 +29,7 @@ Notes:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 import pandas as pd
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
     from src.learning.losses.learning_losses_state import StateErrorLoss
 
-    from .component_checks_sources import Membership, TransientReferenceCase
+    from .component_checks_sources import TransientReferenceCase
 
 QUANTILES: Final = (0.5, 0.9, 0.99)
 DT_TOLERANCE_HOURS: Final = 1e-6
@@ -82,23 +82,16 @@ class TransientComponentTables:
     time_steps: pd.DataFrame
 
 
-def fit_membership_scaling(
-    dataset_id: str,
-    *,
-    membership: Membership,
-    config: Mapping[str, Any],
-    storage_root: Path | str | None = None,
-    max_cases: int | None = None,
+def fit_train_scaling(
+    dataset_id: str, *, config: Mapping[str, Any], storage_root: Path | str | None = None, max_cases: int | None = None
 ) -> datasets.preprocessing.normalization.TrainScaling:
     """
-    Fit the transient scaling on one membership exactly as training fits it on Train.
+    Fit the transient scaling on Train cases exactly as training does, whichever membership a check applies it to.
 
     Parameters
     ----------
     dataset_id : str
         Published transient Dataset identifier.
-    membership : {"train", "validation"}
-        Partition role whose leading cases are fitted.
     config : Mapping[str, Any]
         Maintained transient learning configuration; ``data.spatial_stride``,
         ``model_inputs`` and ``temporal`` are read. The fit is step-independent, so the PT view
@@ -106,54 +99,46 @@ def fit_membership_scaling(
     storage_root : pathlib.Path or str, optional
         Scientific storage root; defaults to the canonical resolution.
     max_cases : int, optional
-        Leading membership cases to fit; all when omitted.
+        Train cases to fit, balanced over the materials; all when omitted.
 
     Returns
     -------
     TrainScaling
-        In-memory case-equal scaling; its membership digest hashes the fitted case IDs.
+        In-memory case-equal scaling; its membership digest hashes the fitted Train case IDs.
 
     """
     factory = datasets.runtime.factory
+    case_ids = sources.select_published_cases(_TASK_ID, dataset_id, "train", storage_root=storage_root, max_cases=max_cases)
     dataset = factory.create_dataset(
         factory.DatasetRequest(
             dataset_id=dataset_id,
             dataset_view=_TASK_ID,
+            case_ids=case_ids,
             transient_sampling=datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition"),
             storage_root=storage_root,
             spatial_stride=config["data"]["spatial_stride"],
         )
     )
-    if not isinstance(dataset, datasets.runtime.transient.TransientPTShardDataset):
-        msg = f"Dataset {dataset_id!r} did not resolve to a transient PT-shard runtime."
+    if not isinstance(dataset, datasets.runtime.transient.TransientPTShardDataset) or dataset.manifest_binding is None:
+        msg = f"Dataset {dataset_id!r} did not resolve to a manifest-bound transient PT-shard runtime."
         raise TypeError(msg)
-    try:
-        binding = dataset.manifest_binding
-        partition = None if binding is None else binding.case_partition
-        case_ids = sources.select_membership_cases(partition, membership, dataset_id=dataset_id, max_cases=max_cases)
-        identity = datasets.preprocessing.splits.split_dataset_identity(binding, dataset.payload_identity) if binding else {}
-        # The selection rebuilds the same runtime class, so it stays a PT-shard runtime.
-        selected = cast("datasets.runtime.transient.TransientPTShardDataset", datasets.runtime.transient.select_transient_cases(dataset, case_ids))
-    except BaseException:
-        dataset.close()
-        raise
     try:
         tensorizer = transient_contracts.TransientTensorizerSpec.from_mapping(
             {"model_inputs": config["model_inputs"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
         )
         return transient_scaling.fit_transient_scaling(
-            selected.iter_stored_cases(),
+            dataset.iter_stored_cases(),
             preprocessing=datasets.preprocessing.normalization.preprocessing_spec(
                 _TASK_ID,
-                spatial_view=selected.spatial_representation().view_evidence(),
+                spatial_view=dataset.spatial_representation().view_evidence(),
                 tensorizer=tensorizer.as_dict(),
             ),
-            dataset_identity=identity,
+            dataset_identity=datasets.preprocessing.splits.split_dataset_identity(dataset.manifest_binding, dataset.payload_identity),
             train_membership_digest=common.serialization.canonical_json_sha256(list(case_ids)),
-            horizon=selected.configured_regular_horizon,
+            horizon=dataset.configured_regular_horizon,
         )
     finally:
-        selected.close()
+        dataset.close()
 
 
 def scaled_increment_statistics(batches: Iterable[Tensor], *, channels: Sequence[str], loss: StateErrorLoss) -> pd.DataFrame:
@@ -250,7 +235,7 @@ def scan_transient_cases(
     cases : Iterable[TransientReferenceCase]
         Membership cases, e.g. from :func:`component_checks_sources.iter_transient_reference_cases`.
     scaling : TrainScaling
-        Scaling fitted on the same membership; it also scales the loss terms.
+        :func:`fit_train_scaling` of the same Dataset; it also scales the loss terms.
     spatial_stride : int
         Training stride of the spectral and increment views.
     time_step_h : float
@@ -273,7 +258,7 @@ def scan_transient_cases(
                 spectral.transient_truncation_errors(case, scaling=scaling, spatial_stride=spatial_stride, time_step_h=time_step_h, settings=settings)
             )
             stride_rows.append(spectral.stride_floor(case, time_step_h=time_step_h))
-            times[case.label] = case.time_hours
+            times[case.case_id] = case.time_hours
             step_stride = spectral.model_step_stride(case, time_step_h)
             states = spectral.strided_states(case, spatial_stride).to(scaling.dtype)
             yield scaling.encode_delta(states[step_stride:] - states[:-step_stride])

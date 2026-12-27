@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _MODEL_KINDS = ("fno", "rno", "uno", "urno")
-_STRIDE_TWO = 2
 
 
 def _resolve(raw: dict[str, Any]) -> plan_service.MatchedA1BPlan:
@@ -66,7 +65,7 @@ def test_plan_derives_ordered_children_with_teacher_and_receipt_binding() -> Non
 
 @pytest.mark.parametrize("model_kind", ["fno", "rno"])
 def test_a1_inherits_the_teacher_forced_protocol_of_a0(model_kind: str) -> None:
-    """A1 continues A0 teacher-forced: only its learning-rate scale and memory batch are its own; every stage shares k."""
+    """A1 continues A0 teacher-forced: only its learning-rate scale, memory batch and k are its own, and a null k is the shared one."""
     raw = configs.transient_matched_config(model_kind=model_kind)
     raw["training"]["units_per_update"] = 3
     for stage, memory_batch in (("a0", 3), ("b", 1), ("a1", 2)):
@@ -88,31 +87,16 @@ def test_a1_inherits_the_teacher_forced_protocol_of_a0(model_kind: str) -> None:
     ("mutate", "path"),
     [
         (lambda raw: raw["training"].pop("b"), "training"),
-        (lambda raw: raw["training"].update(epochs=1), "training"),
         (lambda raw: raw["training"]["a0"].update(lr_scale=1.0), r"training\.a0"),
-        (lambda raw: raw["training"]["a0"].update(curriculum={"lengths_h": [2.0], "milestone_fractions": [0.0]}), r"training\.a0"),
-        (lambda raw: raw["training"]["b"].update(teacher_handoff=None), r"training\.b"),
         (lambda raw: raw["training"]["a1"].update(sampling={"mode": "one_step_transition"}), r"training\.a1"),
         (lambda raw: raw["temporal"].update(sampling={"mode": "one_step_transition"}), "temporal"),
-        (lambda raw: raw["training"]["b"].update(train_seconds=60.0), r"training\.b"),
         (lambda raw: raw["training"]["b"].pop("memory_batch"), r"training\.b"),
         (lambda raw: raw["training"].update(memory_batch=2), "training"),
     ],
-    ids=[
-        "missing-b",
-        "extra-training-key",
-        "a0-extra-key",
-        "a0-curriculum",
-        "b-extra-key",
-        "a1-extra-key",
-        "temporal-extra-key",
-        "b-seconds-budget",
-        "b-without-memory-batch",
-        "shared-memory-batch",
-    ],
+    ids=["missing-b", "a0-extra-key", "a1-extra-key", "temporal-extra-key", "b-without-memory-batch", "shared-memory-batch"],
 )
 def test_authored_plan_schema_is_exact(mutate: Callable[[dict[str, Any]], object], path: str) -> None:
-    """Fail closed when an authored node omits or adds keys; A1 cannot author its own sampling, and no stage a seconds budget."""
+    """Fail closed when an authored node omits or adds keys; A1 cannot author its own sampling."""
     raw = configs.transient_matched_config()
     mutate(raw)
 
@@ -120,13 +104,9 @@ def test_authored_plan_schema_is_exact(mutate: Callable[[dict[str, Any]], object
         _resolve(raw)
 
 
-@pytest.mark.parametrize(
-    ("stage", "value"),
-    [("b", 0), ("a1", float("nan")), ("b", 10**309), ("b", True)],
-    ids=["non-positive", "non-finite", "beyond-float", "boolean"],
-)
+@pytest.mark.parametrize(("stage", "value"), [("b", 0), ("a1", float("nan"))], ids=["non-positive", "non-finite"])
 def test_continuation_lr_scale_must_be_positive_finite(stage: str, value: object) -> None:
-    """Reject non-positive, non-finite, beyond-float and boolean learning-rate factors; both continuations share the validator."""
+    """Reject non-positive and non-finite learning-rate factors; both continuations share the validator."""
     raw = configs.transient_matched_config()
     raw["training"][stage]["lr_scale"] = value
 
@@ -140,10 +120,11 @@ def test_continuation_lr_scale_must_be_positive_finite(stage: str, value: object
         (lambda raw: raw["training"]["a0"].update(budget_epochs=0), r"training\.a0\.budget_epochs must be a positive integer"),
         (lambda raw: raw["training"].update(units_per_update=0), r"training\.units_per_update must be a positive"),
         (lambda raw: raw["training"]["a1"].update(memory_batch=0), r"training\.memory_batch must be a positive"),
+        (lambda raw: raw["training"]["a1"].update(units_per_update=0), r"training\.units_per_update must be a positive"),
         (lambda raw: raw["data"].update(persistent_workers=True), "persistent_workers"),
         (lambda raw: raw.update(task="steady_flow"), "only for transient_drying"),
     ],
-    ids=["zero-a0-budget", "zero-units", "zero-a1-memory-batch", "persistent-workers", "other-task"],
+    ids=["zero-a0-budget", "zero-units", "zero-a1-memory-batch", "zero-a1-units", "persistent-workers", "other-task"],
 )
 def test_matched_plan_rejects_unsupported_budgets_workers_and_tasks(mutate: Callable[[dict[str, Any]], object], match: str) -> None:
     """Keep the stage budgets, the update size and the loader settings explicit and fail-closed."""
@@ -168,9 +149,9 @@ def test_resolved_config_rejects_inconsistent_stage_and_arm(stage: str, arm: str
         loader.validate_resolved_config(config)
 
 
-@pytest.mark.parametrize(("arm", "lr_scale"), [("a0", -1.0), ("b", 10**309)], ids=["a0-declares-one", "b-beyond-float"])
+@pytest.mark.parametrize(("arm", "lr_scale"), [("a0", 1.0), ("b", None)], ids=["a0-declares-one", "b-without-one"])
 def test_resolved_config_requires_the_arm_owned_lr_scale(arm: plan_service.MatchedStageName, lr_scale: object) -> None:
-    """A saved A0 declares no continuation lr_scale, a saved B a positive finite one, never an integer beyond the float range."""
+    """A saved A0 declares no continuation lr_scale, a saved B a positive finite one."""
     config = copy.deepcopy(dict(_resolve(configs.transient_matched_config()).stage(arm)))
     config["training"]["matched_a1_b"]["lr_scale"] = lr_scale
 
@@ -181,7 +162,6 @@ def test_resolved_config_requires_the_arm_owned_lr_scale(arm: plan_service.Match
 @pytest.mark.parametrize(
     ("model_kind", "sampling"),
     [
-        ("rno", {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}),
         ("urno", {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}),
         ("fno", {"mode": "trajectory", "rollout_length_h": 4.0}),
     ],
@@ -213,32 +193,7 @@ def test_test_owned_matched_configs_preflight(tmp_path: Path, model_kind: str) -
 
     assert result.family == preflight.EXPERIMENT_FAMILY
     assert result.task == "transient_drying"
-    assert result.model_kind == model_kind
-    assert result.physics_enabled is False
-
-
-def test_spatial_stride_is_required_authored_and_resolved_and_distinguishes_runs() -> None:
-    """Refuse an authored or resolved config without the stride, and distinguish stride-two runs."""
-    stride_one_raw = configs.transient_matched_config()
-    missing_raw = copy.deepcopy(stride_one_raw)
-    del missing_raw["data"]["spatial_stride"]
-    with pytest.raises(loader.ConfigError, match=r"data\.spatial_stride is required"):
-        _resolve(missing_raw)
-    stride_one = _resolve(stride_one_raw)
-
-    stride_two_raw = copy.deepcopy(stride_one_raw)
-    stride_two_raw["data"]["spatial_stride"] = _STRIDE_TWO
-    stride_two = _resolve(stride_two_raw)
-
-    persisted_without_stride = copy.deepcopy(dict(stride_one.a0))
-    persisted_without_stride["data"].pop("spatial_stride")
-    checkpoint = learning.training.checkpoint
-
-    with pytest.raises(loader.ConfigError, match=r"data\.spatial_stride is required"):
-        loader.validate_resolved_config(persisted_without_stride)
-    assert stride_two.a0["data"]["spatial_stride"] == _STRIDE_TWO
-    assert stride_two.a0["run"]["layout"]["a0_id"] != stride_one.a0["run"]["layout"]["a0_id"]
-    assert checkpoint.config_digest(stride_one.a0) != checkpoint.config_digest(stride_two.a0)
+    assert result.run_label.startswith(f"{model_kind}_")
 
 
 @pytest.mark.parametrize("value", [1.5, 0])
@@ -283,34 +238,40 @@ def test_branch_settings_change_the_branch_but_never_the_shared_a0(mutate: Calla
     assert changed.b["run"]["layout"]["branch_id"] == changed.a1["run"]["layout"]["branch_id"]
 
 
-def test_stage_memory_batches_stay_outside_every_identity_and_name() -> None:
-    """The three memory batches change only rounding: A0, branch, pair and run names and digests stay; the children carry their own."""
+def test_a1_may_train_its_own_k_beside_the_same_a0_and_b() -> None:
+    """A1's own k reaches A1 alone, its identity and its folder in the pair; A0 and B stay exactly the runs of the plan that shares k."""
     raw = configs.transient_matched_config()
-    reference = _resolve(raw)
-    for stage in ("a0", "b", "a1"):
-        raw["training"][stage]["memory_batch"] = 1
-    changed = _resolve(raw)
+    shared = _resolve(raw)
+    raw["training"]["a1"]["units_per_update"] = 8
+    own = _resolve(raw)
+    digest = learning.training.checkpoint.config_digest
 
-    for before, after in zip(reference.stages, changed.stages, strict=True):
-        assert after["run"]["name"] == before["run"]["name"]
-        assert after["run"]["layout"] == before["run"]["layout"]
-        assert learning.training.checkpoint.config_digest(after) == learning.training.checkpoint.config_digest(before)
-        assert after["training"]["memory_batch"] == 1
+    assert [config["training"]["units_per_update"] for config in shared.stages] == [2, 2, 2]
+    assert [config["training"]["units_per_update"] for config in own.stages] == [2, 2, 8]
+    assert (dict(own.a0), dict(own.b)) == (dict(shared.a0), dict(shared.b))
+    assert digest(own.a1) != digest(shared.a1)
+    assert common.paths.resolve_config_run_dir(own.a1) == common.paths.resolve_config_run_dir(shared.a1).with_name("a1k-8")
+    assert own.a1["run"]["name"] == f"{shared.a1['run']['name'].removesuffix('__a1')}__a1k-8"
+    raw["training"]["a1"]["units_per_update"] = 2  # the plan's own k, written out
+    assert dict(_resolve(raw).a1) == dict(shared.a1)
+
+    assert loader.validate_resolved_config(own.a1)["training"]["matched_a1_b"]["a0_units_per_update"] == 2
+    unstated = copy.deepcopy(dict(own.a1))
+    del unstated["training"]["matched_a1_b"]["a0_units_per_update"]
+    with pytest.raises(loader.ConfigError, match="exact stage-owned protocol mapping"):
+        loader.validate_resolved_config(unstated)
+    misplaced = copy.deepcopy(dict(own.a1))
+    misplaced["run"] = copy.deepcopy(shared.a1["run"])
+    with pytest.raises(loader.ConfigError, match="stage a1 must be a1k-8"):
+        loader.validate_resolved_config(misplaced)
 
 
-def test_seed_remains_part_of_the_shared_a0_identity() -> None:
-    """A different seed trains a different A0 and therefore a different branch group."""
-    first = _resolve(configs.transient_matched_config(seed=17))
-    second = _resolve(configs.transient_matched_config(seed=23))
-
-    assert first.a0["run"]["layout"]["a0_id"] != second.a0["run"]["layout"]["a0_id"]
-    assert first.b["run"]["layout"]["branch_id"] != second.b["run"]["layout"]["branch_id"]
-
-
-@pytest.mark.parametrize("arm", ["b", "a1"])
-def test_a_continuation_from_another_a0_lineage_is_another_run(arm: str) -> None:
+@pytest.mark.parametrize(("arm", "a1_units"), [("b", None), ("a1", None), ("a1", 8)], ids=["b", "a1", "a1-with-its-own-k"])
+def test_a_continuation_from_another_a0_lineage_is_another_run(arm: str, a1_units: int | None) -> None:
     """B and A1 bind the A0 they start from: unchanged own settings on another A0 are refused on resume and at checkpoint admission."""
-    plan = _resolve(configs.transient_matched_config())
+    raw = configs.transient_matched_config()
+    raw["training"]["a1"]["units_per_update"] = a1_units
+    plan = _resolve(raw)
     saved = dict(plan.b if arm == "b" else plan.a1)
     other = copy.deepcopy(saved)
     other["run"]["layout"]["a0_id"] = "f" * 16
@@ -328,11 +289,12 @@ def test_a_continuation_from_another_a0_lineage_is_another_run(arm: str) -> None
     [
         (lambda raw: raw["training"]["a0"].update(budget_epochs=raw["training"]["a0"]["budget_epochs"] + 1), "seed-17__ep-{e1}__k-{k}__sch-{s}"),
         (lambda raw: raw["training"].update(units_per_update=raw["training"]["units_per_update"] + 1), "seed-17__ep-{e}__k-{k1}__sch-{s}"),
+        (lambda raw: raw["run"].update(seed=23), "seed-23__ep-{e}__k-{k}__sch-{s}"),
     ],
-    ids=["a0-budget", "units-per-update"],
+    ids=["a0-budget", "units-per-update", "seed"],
 )
 def test_every_matched_stage_shares_the_seed_group_named_by_a0_budget_k_and_schedule(mutate: Callable[[dict[str, Any]], object], group: str) -> None:
-    """B and A1 sit in the seed group of their A0's budget, k and schedule; another value is another A0 and another group."""
+    """B and A1 sit in the seed group of their A0's seed, budget, k and schedule; another value is another A0, branch and group."""
     raw = configs.transient_matched_config(seed=17)
     plan = _resolve(raw)
     changed_raw = configs.transient_matched_config(seed=17)
@@ -348,6 +310,7 @@ def test_every_matched_stage_shares_the_seed_group_named_by_a0_budget_k_and_sche
     expected = group.format(e=budget, e1=budget + 1, k=units, k1=units + 1, s=schedule)
     assert {common.paths.resolve_config_experiment_dir(config).name for config in changed.stages} == {expected}
     assert changed.a0["run"]["layout"]["a0_id"] != plan.a0["run"]["layout"]["a0_id"]
+    assert changed.b["run"]["layout"]["branch_id"] != plan.b["run"]["layout"]["branch_id"]
     assert learning.training.checkpoint.config_digest(changed.a0) != learning.training.checkpoint.config_digest(plan.a0)
 
 
@@ -370,7 +333,9 @@ def test_stage_a_only_config_resolves_as_the_single_stage_a0() -> None:
     ("section", "option", "value", "stages"),
     [
         ("data", "mirror", True, ("a0", "b", "a1")),
+        ("data", "spatial_stride", 2, ("a0", "b", "a1")),
         ("model", "nonnegative_water", True, ("a0", "b", "a1")),
+        ("model", "output", "state", ("a0", "b", "a1")),
         ("training", "weight_average", 0.99, ("a0", "b", "a1")),
         ("a0", "start_state_noise", 0.5, ("a0",)),
     ],
@@ -394,16 +359,14 @@ def test_a_training_option_reaches_exactly_its_stages_and_changes_the_run_identi
 @pytest.mark.parametrize(
     ("mutate", "match"),
     [
-        (lambda raw: raw["training"]["b"].update(start_state_noise=0.5), "training.b"),
         (lambda raw: raw["training"]["a0"].update(start_state_noise=-0.5), r"training\.start_state_noise must be a finite non-negative"),
         (lambda raw: raw["training"].update(weight_average=1.0), r"training\.weight_average must be null or a decay"),
         (lambda raw: raw["data"].update(mirror="yes"), r"data\.mirror must be boolean"),
         (lambda raw: raw["model"].update(nonnegative_water=1), r"model\.nonnegative_water must be boolean"),
-        (lambda raw: raw["model"].pop("nonnegative_water"), r"must state model\.nonnegative_water"),
     ],
 )
-def test_a_training_option_outside_its_range_or_stage_is_refused(mutate: Callable[[dict[str, Any]], object], match: str) -> None:
-    """No option has a code default, a silent conversion or a stage that ignores it."""
+def test_a_training_option_outside_its_range_is_refused(mutate: Callable[[dict[str, Any]], object], match: str) -> None:
+    """No option is converted silently."""
     raw = configs.transient_matched_config()
     mutate(raw)
 

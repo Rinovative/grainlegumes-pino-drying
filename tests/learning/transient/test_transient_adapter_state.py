@@ -1,7 +1,7 @@
-"""Protect transient adapter evaluation preparation and transactional restore.
+"""Protect transient adapter evaluation preparation, training shares and restore.
 
 Responsibilities:
-  - Check evaluation preparation, nested restore rollback, work accounting, and schema admission
+  - Check evaluation preparation, work accounting, and the refusal of another stage's saved state
   - Check that every stage selects checkpoints on whole autonomous trajectories, and that a finite rollout whose
     standardized final state overflows is an incomplete case
   - Check that the teacher-forced state loss equals the group-weighted Train-scaled increment error
@@ -11,6 +11,7 @@ Responsibilities:
     window and at per-row Stage-B origins
   - Check that a Stage-B case shorter than the window forms one window with a capped horizon, and that a
     Stage-B update steps alike for any memory split
+  - Check that a divergence, in the first group of a stretch or a later one, leaves no draw of the failed group
   - Check that the windows of one RNO Stage-B trajectory weigh equally whatever their drawn horizons
   - Check that RNO windows convert hours to calls of each unit's step and that a microbatch's dt must match it
   - Check that validation views carry the trained step of every row
@@ -37,6 +38,7 @@ from torch.utils.data import DataLoader
 
 from src import domain, learning
 from src.datasets.runtime.dataset_runtime_units import UnitGroup, UnitSampler
+from src.learning.transient import learning_transient_adapter as adapter_module
 from src.learning.transient.learning_transient_adapter import TransientTrainingAdapter
 from src.learning.transient.learning_transient_curriculum import (
     MatchedComputeController,
@@ -45,6 +47,7 @@ from src.learning.transient.learning_transient_curriculum import (
     TeacherHandoffIdentity,
     TransientTrainingSpec,
 )
+from src.learning.transient.learning_transient_rollout import self_fed_rollout, teacher_forced_rollout
 from src.learning.transient.learning_transient_tensorizer import TransientBatch
 
 
@@ -83,24 +86,6 @@ def _stage_a(adapter: Any, controller: MatchedComputeController, **changes: Any)
     adapter.curriculum_state = None
 
 
-def _batch(length: int = 2) -> TransientBatch:
-    state = torch.zeros(1, 4, 1, 1)
-    next_state = torch.zeros(1, length, 4, 1, 1)
-    sequence = torch.zeros(1, length, 5, 1, 1)
-    return TransientBatch(
-        state=state,
-        next_state=next_state,
-        static=torch.zeros(1, 7, 1, 1),
-        boundary=torch.zeros(1, length, 7),
-        scalars=torch.zeros(1, 8),
-        t_n=torch.zeros(1, length),
-        t_n_plus_1=torch.ones(1, length),
-        dt=torch.ones(1, length),
-        step_input=sequence[:, 0],
-        sequence_input=sequence,
-    )
-
-
 def _adapter_with_fake_tensorizer() -> TransientTrainingAdapter:
     adapter: Any = object.__new__(TransientTrainingAdapter)
     spec = _spec()
@@ -136,44 +121,22 @@ class _UnitMSE(torch.nn.Module):
         return {"total": (prediction - y).square().flatten(1).mean(dim=1)}
 
 
-def test_evaluation_preparation_does_not_consume_curriculum_rng() -> None:
-    """Keep evaluation trajectories intact without consuming curriculum randomness."""
+def test_validation_neither_draws_from_the_curriculum_nor_advances_it_but_its_time_is_saved() -> None:
+    """Validation keeps whole trajectories and the curriculum's draws; its seconds are secondary evidence."""
     adapter = _adapter_with_fake_tensorizer()
     curriculum = adapter.curriculum_state
     assert curriculum is not None
-    raw = {"batch": _batch()}
+    raw = {"batch": _trajectory_batch()}
     before = curriculum.state_dict()
-    prepared = adapter.prepare_batch(raw, device=torch.device("cpu"), training=False)
-    assert prepared is raw["batch"]
-    assert curriculum.state_dict() == before
-
-
-def test_adapter_restore_is_transactional_when_nested_curriculum_is_invalid() -> None:
-    """Leave all live adapter continuation evidence unchanged after nested failure."""
-    adapter = _adapter_with_fake_tensorizer()
-    before = copy.deepcopy(adapter.state_dict())
-    invalid = copy.deepcopy(before)
-    invalid["curriculum"]["completed_milestones"] = ["invalid"]
-    with pytest.raises(ValueError, match="completed_milestones"):
-        adapter.load_state_dict(invalid)
-    assert adapter.state_dict() == before
-
-
-def test_validation_work_is_persisted_but_excluded_from_curriculum_progress() -> None:
-    """Keep completed validation time as secondary evidence; the curriculum never advances by it."""
-    adapter = _adapter_with_fake_tensorizer()
-    curriculum = adapter.curriculum_state
-    assert curriculum is not None
-    before = curriculum.state_dict()
+    assert adapter.prepare_batch(raw, device=torch.device("cpu"), training=False) is raw["batch"]
     adapter.record_validation_work(1.25)
-    assert adapter.spec.controller.validation_seconds == pytest.approx(1.25)
     assert curriculum.state_dict() == before
     assert adapter.telemetry_state()["validation_seconds"] == pytest.approx(1.25)
     assert adapter.state_dict()["controller"]["validation_seconds"] == pytest.approx(1.25)
 
 
 def test_a_stage_a_adapter_has_no_curriculum_state_telemetry_or_saved_entry() -> None:
-    """Teacher-forced Stage A draws no horizon: no curriculum, seed, state, telemetry or saved entry, and a saved one is refused."""
+    """Stage A has no curriculum, seed, state, telemetry or saved entry; a saved one is refused, and so is another stage's state."""
     adapter = _adapter_with_fake_tensorizer()
     stage_b_curriculum = adapter.state_dict()["curriculum"]
     controller = MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest=_digest("a0-state"))
@@ -183,8 +146,9 @@ def test_a_stage_a_adapter_has_no_curriculum_state_telemetry_or_saved_entry() ->
     assert "curriculum" not in state
     assert not any(key.startswith("curriculum") or key == "selected_rollout_horizon" for key in adapter.telemetry_state())
     adapter.load_state_dict(copy.deepcopy(state))
-    with pytest.raises(ValueError, match="conflicts with the configured semantic specification"):
-        adapter.load_state_dict({**copy.deepcopy(state), "curriculum": stage_b_curriculum})
+    for foreign in ({"curriculum": stage_b_curriculum}, {"spec_digest": _digest("another-stage")}):
+        with pytest.raises(ValueError, match="conflicts with the configured semantic specification"):
+            adapter.load_state_dict({**copy.deepcopy(state), **foreign})
     with pytest.raises(ValueError, match="Exactly Stage B"):
         TransientTrainingSpec(
             stage="stage_a_teacher_forcing",
@@ -194,52 +158,6 @@ def test_a_stage_a_adapter_has_no_curriculum_state_telemetry_or_saved_entry() ->
             curriculum_seed=19,
             time_steps_h=(1.0,),
         )
-
-
-def test_every_stage_selects_checkpoints_on_the_whole_autonomous_trajectory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate teacher-forced Stage A by the self-fed rollout of the whole trajectory, as Stage B."""
-    from src.learning.transient import learning_transient_adapter as adapter_module  # noqa: PLC0415
-
-    adapter = _adapter_with_fake_tensorizer()
-    _stage_a(adapter, MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest=_digest("a0")))
-    batch = _batch(8)
-    prepared = adapter.prepare_batch({"batch": batch}, device=torch.device("cpu"), training=True)
-    assert prepared is batch
-    self_fed_lengths: list[int] = []
-    teacher_windows: list[tuple[float, int]] = []
-
-    def self_fed(_model: Any, _tensorizer: Any, *, boundary: torch.Tensor, model_kind: str, **_inputs: Any) -> Any:
-        assert model_kind == "fno"
-        self_fed_lengths.append(int(boundary.shape[1]))
-        return SimpleNamespace(physical_prediction=batch.next_state)
-
-    def teacher(
-        _model: Any,
-        window: TransientBatch,
-        _tensorizer: Any,
-        *,
-        model_kind: str,
-        initial_hidden: object | None,
-        capture: tuple[int, ...],
-        require_finite: bool,
-    ) -> Any:
-        assert (model_kind, initial_hidden, capture, require_finite) == ("fno", None, (), False)
-        teacher_windows.append((float(window.t_n[0, 0]), window.rollout_length))
-        return SimpleNamespace(physical_prediction=window.t_n[:, :, None, None, None].expand(-1, -1, 4, 1, 1), captured_hidden={})
-
-    monkeypatch.setattr(adapter_module, "teacher_forced_rollout", teacher)
-    monkeypatch.setattr(adapter_module, "autonomous_rollout", self_fed)
-    monkeypatch.setattr(adapter_module, "_TEACHER_FORCED_CHUNK", 3)
-    batch.t_n.copy_(torch.arange(8, dtype=torch.float32))
-    views = adapter.evaluation_step(torch.nn.Identity(), batch)
-
-    assert self_fed_lengths == [8]
-    assert views.processed_target_transitions == 8
-    assert views.physical_prediction.shape[1] == 8
-    # The one-step view covers every transition in memory-bounded chunks, in order.
-    assert teacher_windows == [(0.0, 3), (3.0, 3), (6.0, 2)]
-    assert torch.equal(views.one_step_physical_prediction[0, :, 0, 0, 0], torch.arange(8, dtype=torch.float32))
-    assert views.one_step_physical_prediction.shape == views.physical_target.shape
 
 
 _STATE_MEAN = torch.tensor((300.0, 0.5, 0.1, 0.2), dtype=torch.float64).view(4, 1, 1)
@@ -276,7 +194,7 @@ def test_stage_a_state_loss_is_the_group_weighted_train_scaled_increment_mse() -
     """
     task = domain.tasks.registry.get_task("transient_drying")
     loss = learning.losses.factory.build_training_loss(
-        {"task": task.id, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": False}}}, device=torch.device("cpu")
+        {"task": task.id, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": False}}}
     )
     assert isinstance(loss, learning.losses.transient.TransientStateLoss)
     loss.set_scaling(_StateScales(task.metric_names, _STATE_SCALE.flatten()))
@@ -347,26 +265,19 @@ def _trajectory_batch(batch_size: int = 2, length: int = 6, increments: torch.Te
 
 
 def _rno_adapter(stage: str, model_kind: str = "rno") -> TransientTrainingAdapter:
-    """Return one adapter of a recurrent kind on four-step trajectory windows with an identity tensorizer."""
+    """Return one adapter with an identity tensorizer, whose recurrent kinds train on four-step trajectory windows."""
     adapter: Any = _adapter_with_fake_tensorizer()
     if stage == "a":
         _stage_a(
             adapter,
             MatchedComputeController(arm="A0", stage="stage_a_teacher_forcing", config_digest=_digest("rno-a0")),
             model_kind=model_kind,
-            trajectory_window_h=4.0,
+            trajectory_window_h=None if model_kind == "fno" else 4.0,
         )
     else:
-        adapter.spec = TransientTrainingSpec(
-            stage="stage_b_self_fed",
-            model_kind=model_kind,
-            controller=replace(adapter.spec.controller, config_digest=_digest("rno-b")),
-            curriculum=RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,)),
-            curriculum_seed=19,
-            time_steps_h=(1.0,),
-            trajectory_window_h=4.0,
-        )
-        adapter.curriculum_state = RolloutCurriculumState.create(RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,)), seed=19)
+        curriculum = RolloutCurriculum(lengths_h=(2.0,), milestone_fractions=(0.0,))
+        adapter.spec = replace(adapter.spec, model_kind=model_kind, curriculum=curriculum, trajectory_window_h=4.0)
+        adapter.curriculum_state = RolloutCurriculumState.create(curriculum, seed=19)
     adapter.tensorizer = SimpleNamespace(
         scaling=SimpleNamespace(device=torch.device("cpu"), encode_state=lambda value: value, encode_delta=lambda value: value),
         nonnegative_water=False,
@@ -379,35 +290,39 @@ def _rno_adapter(stage: str, model_kind: str = "rno") -> TransientTrainingAdapte
 
 
 @pytest.mark.parametrize("model_kind", ["rno", "urno"])
-def test_recurrent_stage_a_trains_consecutive_windows_with_the_carried_state(model_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_recurrent_stage_a_trains_consecutive_windows_with_the_carried_state(model_kind: str) -> None:
     """
     Cut a six-step trajectory into a four-step window and a two-step rest window.
 
     The second window's carried state equals one teacher-forced pass from hour 0, and
     each window's share is its transition fraction of the unit's mean loss.
     """
-    from src.learning.transient import learning_transient_adapter as adapter_module  # noqa: PLC0415
-    from src.learning.transient import learning_transient_rollout as rollout_module  # noqa: PLC0415
-
     adapter = _rno_adapter("a", model_kind)
     model = _StateRNO()
     batch = _trajectory_batch()
     adapter.begin_group(_group((6, 6)), progress=0.0)
     shares = list(adapter.unit_losses(model, {"batch": batch}, _UnitMSE(), positions=(0, 1)))
-    full = rollout_module.teacher_forced_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
+    full = teacher_forced_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
 
     assert [share.supervised_transitions for share in shares] == [8, 4]
     for share, (start, length) in zip(shares, ((0, 4), (4, 2)), strict=True):
         window_error = full.normalized_prediction[:, start : start + length] - batch.next_state[:, start : start + length]
         assert torch.allclose(share.components["total"], length / 6 * window_error.square().flatten(1).mean(dim=1))
 
+
+@pytest.mark.parametrize("model_kind", ["fno", "rno", "urno"])
+def test_teacher_forced_stage_a_is_selected_on_the_whole_autonomous_trajectory(model_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validation rolls out all six steps from the start; the one-step view covers them in chunks of four that carry a recurrent state."""
+    adapter = _rno_adapter("a", model_kind)
+    model = _TanhOperator() if model_kind == "fno" else _StateRNO()
+    batch = _trajectory_batch()
     monkeypatch.setattr(adapter_module, "_TEACHER_FORCED_CHUNK", 4)
     views = adapter.evaluation_step(model, batch)
-    autonomous = rollout_module.self_fed_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
+    full = teacher_forced_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
+    autonomous = self_fed_rollout(model, batch, adapter.tensorizer, model_kind=model_kind)
     assert views.sample_count == 2
     assert views.case_complete.tolist() == [True, True]
     assert views.processed_target_transitions == 12
-    # Selection rolls out the whole trajectory from its start; the one-step view carries the state across chunks.
     assert torch.allclose(views.physical_prediction, autonomous.physical_prediction)
     assert torch.allclose(views.one_step_physical_prediction, full.physical_prediction)
     assert not torch.allclose(views.physical_prediction, views.one_step_physical_prediction)
@@ -486,32 +401,6 @@ def test_rno_stage_a_windows_consumed_like_the_training_loop_stop_gradients_at_t
     assert gradients == pytest.approx([4 / 6 * first_gradient, 2 / 6 * second_gradient], rel=1e-5)
 
 
-def test_rno_stage_b_starts_each_origin_from_its_reference_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Origins at the trajectory start keep the initial state; later origins receive the warm state."""
-    from src.learning.transient import learning_transient_adapter as adapter_module  # noqa: PLC0415
-
-    adapter = _rno_adapter("b")
-    calls: list[tuple[int, bool]] = []
-    real_self_fed = adapter_module.self_fed_rollout
-
-    def recording_self_fed(model: Any, batch: TransientBatch, tensorizer: Any, *, model_kind: str, initial_hidden: object | None = None) -> Any:
-        calls.append((batch.batch_size, initial_hidden is not None))
-        return real_self_fed(model, batch, tensorizer, model_kind=model_kind, initial_hidden=initial_hidden)
-
-    monkeypatch.setattr(adapter_module, "self_fed_rollout", recording_self_fed)
-    # One draw per window of each unit, in unit then window order: unit 0 starts at origin 0, unit 1 at origin 1.
-    monkeypatch.setattr(RolloutCurriculumState, "draw", lambda _self, **_kwargs: ((2, 0), (2, 0), (2, 1), (2, 1)))
-    adapter.begin_group(_group((6, 6)), progress=0.0)
-    shares = list(adapter.unit_losses(_StateRNO(), {"batch": _trajectory_batch()}, _UnitMSE(), positions=(0, 1)))
-
-    assert len(shares) == 2
-    assert all(torch.isfinite(share.components["total"]).all() for share in shares)
-    # First window: one sample still at the initial state and one warm sample; second window: both warm.
-    assert calls == [(1, False), (1, True), (2, True)]
-    assert [share.forward_transitions for share in shares] == [4 + 8, 4 + 8]
-    assert [share.supervised_transitions for share in shares] == [4, 4]
-
-
 class _RecordingPhysicsLoss(torch.nn.Module):
     """Record the stored start times each physics-loss call receives and return the unit state MSE as its total."""
 
@@ -566,8 +455,8 @@ def _collate_units(items: list[dict[str, TransientBatch]]) -> dict[str, Transien
     return {"batch": TransientBatch(**{name: torch.cat([getattr(part, name) for part in parts]) for name in _STORED_FIELDS})}
 
 
-def _rno_stage_b_update(memory_batch: int) -> float:
-    """Train one Stage-B RNO update of two trajectories split into microbatches of ``memory_batch``; return the new weight."""
+def _rno_stage_b_epoch(adapter: Any, loss: torch.nn.Module, *, units_per_update: int, memory_batch: int) -> tuple[dict[str, Any], float]:
+    """Train one Stage-B RNO epoch of two trajectories without a validation point inside; return its telemetry and the new weight."""
     batch = _trajectory_batch(2, 6, torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 1.0, 4.0, 3.0, 6.0, 5.0]]))
     items: Any = [  # A list serves as the map-style dataset of the two trajectories.
         {"batch": TransientBatch(**{name: getattr(batch, name)[row : row + 1] for name in _STORED_FIELDS})} for row in range(2)
@@ -576,27 +465,52 @@ def _rno_stage_b_update(memory_batch: int) -> float:
         unit_kind="trajectory",
         cases=(0, 1),
         keys=((1.0, 6), (1.0, 6)),
-        units_per_update=2,
+        units_per_update=units_per_update,
         memory_batch=memory_batch,
         seed=0,
         full_set_transitions=12,
     )
     sampler.begin_epoch(0)
-    adapter: Any = _rno_adapter("b")
     model = _StateRNO()
     loader = DataLoader(items, batch_sampler=sampler, collate_fn=_collate_units)
     values = learning.training.loop.train_update_groups(
         model,
         loader,
         SGD(model.parameters(), lr=0.01),
-        _UnitMSE(),
+        loss,
         torch.device("cpu"),
         adapter,
-        budget=learning.training.budget.StageBudget(unit="supervised_transitions", total=12),
+        budget=learning.training.budget.StageBudget(unit="supervised_transitions", total=1000),
         adapter=adapter,
     )
-    assert values["train/updates"] == 1.0
-    return model.weight.item()
+    return values, model.weight.item()
+
+
+class _DivergingUnitMSE(_UnitMSE):
+    """Turn non-finite after ``finite_calls`` calls; a trajectory of two windows makes two."""
+
+    def __init__(self, finite_calls: int) -> None:
+        super().__init__()
+        self.finite_calls = finite_calls
+
+    def unit_components(self, prediction: torch.Tensor, *, y: torch.Tensor, x: object = None) -> dict[str, torch.Tensor]:
+        """Return the unit state error, NaN once the finite calls are used up."""
+        self.finite_calls -= 1
+        total = super().unit_components(prediction, y=y, x=x)["total"]
+        return {"total": total if self.finite_calls >= 0 else total * torch.nan}
+
+
+@pytest.mark.parametrize("committed", [0, 1], ids=["in-the-first-group", "in-a-later-group"])
+def test_a_divergence_returns_the_adapter_to_its_last_committed_group(committed: int) -> None:
+    """A group draws its horizons before its loss turns non-finite; the adapter then holds the draws of the committed groups alone."""
+    adapter: Any = _rno_adapter("b")
+    values, _weight = _rno_stage_b_epoch(adapter, _DivergingUnitMSE(2 * committed), units_per_update=1, memory_batch=1)
+    expected = RolloutCurriculumState.create(adapter.spec.curriculum, seed=adapter.spec.curriculum_seed)
+    for _ in range(committed):
+        expected.draw(progress=0.0, windows=((1.0, 4), (1.0, 4)))
+
+    assert (values["optimizer_steps"], "non-finite" in values["divergence"]) == (committed, True)
+    assert adapter.curriculum_state.state_dict() == expected.state_dict()
 
 
 class _UnitConstant(torch.nn.Module):
@@ -624,8 +538,10 @@ def test_rno_stage_b_weights_every_window_equally_whatever_its_horizon(monkeypat
 
 def test_rno_stage_b_update_does_not_depend_on_the_memory_split() -> None:
     """Horizons and origins are drawn per window before the split, so 1 x 2 and 2 x 1 microbatches step alike."""
-    assert _rno_stage_b_update(1) == pytest.approx(_rno_stage_b_update(2), rel=1e-12)
-    assert _rno_stage_b_update(1) != 0.5
+    split, whole = (_rno_stage_b_epoch(_rno_adapter("b"), _UnitMSE(), units_per_update=2, memory_batch=size) for size in (1, 2))
+    assert split[0]["train/updates"] == whole[0]["train/updates"] == 1.0
+    assert split[1] == pytest.approx(whole[1], rel=1e-12)
+    assert split[1] != 0.5
 
 
 def test_stage_b_short_case_forms_one_window_with_the_capped_horizon() -> None:
@@ -678,16 +594,13 @@ def _reference_state(increments: list[float], position: int, weight: float) -> f
 
 def _stage_b_start_states(monkeypatch: pytest.MonkeyPatch, increments: torch.Tensor, origins: torch.Tensor) -> list[dict[int, torch.Tensor | None]]:
     """Return per window the hidden state each numbered sample's self-fed rollout starts from (``None``: initial state)."""
-    from src.learning.transient import learning_transient_adapter as adapter_module  # noqa: PLC0415
-    from src.learning.transient import learning_transient_rollout as rollout_module  # noqa: PLC0415
-
     adapter = _rno_adapter("b")
     started: dict[int, torch.Tensor | None] = {}
 
     def recording_self_fed(model: Any, batch: TransientBatch, tensorizer: Any, *, model_kind: str, initial_hidden: Any = None) -> Any:
         for row, sample in enumerate(batch.scalars[:, 0].long().tolist()):
             started[sample] = None if initial_hidden is None else initial_hidden[0][row, :, 0, 0].clone()
-        return rollout_module.self_fed_rollout(model, batch, tensorizer, model_kind=model_kind, initial_hidden=initial_hidden)
+        return self_fed_rollout(model, batch, tensorizer, model_kind=model_kind, initial_hidden=initial_hidden)
 
     monkeypatch.setattr(adapter_module, "self_fed_rollout", recording_self_fed)
     draws = tuple((2, origin) for origin in origins.tolist() for _window in range(2))
@@ -696,7 +609,9 @@ def _stage_b_start_states(monkeypatch: pytest.MonkeyPatch, increments: torch.Ten
     batch = _trajectory_batch(increments.shape[0], increments.shape[1], increments)
     units = tuple(range(batch.batch_size))
     adapter.begin_group(_group((batch.rollout_length,) * batch.batch_size), progress=0.0)
-    for _share in adapter.unit_losses(_StateRNO(), {"batch": batch}, _UnitMSE(), positions=units):
+    for share in adapter.unit_losses(_StateRNO(), {"batch": batch}, _UnitMSE(), positions=units):
+        # Two supervised calls of every unit follow a warm-up pass over its four-step window.
+        assert (share.supervised_transitions, share.forward_transitions) == (2 * len(units), (2 + 4) * len(units))
         windows.append(dict(started))
         started.clear()
     return windows

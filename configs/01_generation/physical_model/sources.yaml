@@ -1,5 +1,5 @@
 # Role: reference data of the physical model. Edit: only with new physical evidence or a deliberate model change.
-# Bibliographic catalogue referenced by material and model provenance; source_key values are stable identifiers, not claims that every value is measured.
+# Bibliographic catalogue referenced by material and model provenance and by the comparison with a measured column; source_key values are stable identifiers, not claims that every value is measured.
 schema_kind: generation_sources
 # Each record supplies citation, identifier, locator, and source type used by provenance references.
 sources:
@@ -81,6 +81,9 @@ sources:
 - source_key: kidney_oswin_source
   citation: Campos, R. C. et al. (2016). Bean grain hysteresis with induced mechanical
     damage. Revista Brasileira de Engenharia Agricola e Ambiental, 20(10), 930-935.
+    Desorption at 20-50 degC and relative humidity 0.3-0.9; Table 2 gives the modified
+    Oswin constants of the intact control beans, Table 3 those of mechanically damaged
+    beans.
   identifier: doi:10.1590/1807-1929/agriambi.v20n10p930-935
   canonical_locator: https://doi.org/10.1590/1807-1929/agriambi.v20n10p930-935
   alternate_locators:
@@ -123,6 +126,15 @@ sources:
   canonical_locator: https://doi.org/10.1016/j.jfoodeng.2015.05.012
   alternate_locators: []
   source_type: journal_article
+- source_key: rapeseed_density_izli_2009
+  citation: Izli, N., Unal, H. & Sincik, M. (2009). Physical and mechanical properties
+    of rapeseed at different moisture content. International Agrophysics, 23(2), 137-145.
+    Bulk density, true density and porosity of the cultivars Capitol, Jetneuf and
+    Samurai at 7.3 to 27.4 % db.
+  identifier: International Agrophysics 23(2):137-145
+  canonical_locator: https://bibliotekanauki.pl/articles/25436.pdf
+  alternate_locators: []
+  source_type: journal_article
 - source_key: canola_airflow
   citation: Jayas, D. S., Sokhansanj, S., Moysey, E. B. & Barber, E. M. (1987). Airflow
     Resistance of Canola (Rapeseed). Transactions of the ASAE, 30(5), 1484-1488.
@@ -160,6 +172,15 @@ sources:
   canonical_locator: https://doi.org/10.3390/agriculture9010001
   alternate_locators: []
   source_type: journal_article
+- source_key: sunflower_density_santalla_mascheroni_2003
+  citation: 'Santalla, E. M. & Mascheroni, R. H. (2003). Note: Physical Properties
+    of High Oleic Sunflower Seeds. Food Science and Technology International, 9(6),
+    435-442. Read as abstract only.'
+  identifier: doi:10.1177/1082013203040756
+  canonical_locator: https://doi.org/10.1177/1082013203040756
+  alternate_locators:
+  - https://ri.conicet.gov.ar/handle/11336/128077
+  source_type: journal_article
 - source_key: sunflower_density_isik_izli_2007
   citation: Isik, E. & Izli, N. (2007). Physical Properties of Sunflower Seeds (Helianthus
     annuus L.). International Journal of Agricultural Research, 2(8), 677-686.
@@ -195,12 +216,6 @@ sources:
   canonical_locator: local:upload/transient_drying_template(3).docx
   alternate_locators: []
   source_type: model_report
-- source_key: vm2_project
-  citation: Albertin, R. M. (2026). VM2 Vertiefungsprojekt. OST.
-  identifier: local project report
-  canonical_locator: local:project_sources/02-VM2_Vertiefungsprojekt_Rino_Moreno_Albertin-3-.pdf
-  alternate_locators: []
-  source_type: project_report
 - source_key: lentil_airflow_resistance_sokhansanj
   citation: Sokhansanj, S., Falacinski, A. A., Sosulski, F. W., Jayas, D. S. & Tang,
     J. (1990). Resistance of bulk lentils to airflow. Transactions of the ASAE.
@@ -236,14 +251,40 @@ sources:
   source_type: journal_article
 - source_key: harvest_climate_meteoswiss_swissmetnet
   citation: MeteoSwiss (2026). SwissMetNet open government data, daily station records
-    1991-2020 (vapour pressure and station pressure) of Changins, Payerne and Taenikon;
-    humidity ratio computed at p_ref 101325 Pa for July-September days, percentiles 1 %
-    0.0052, median 0.0090, 99 % 0.0122 to 0.0125, maximum 0.0137 kg/kg.
+    1991-2020 (mean, minimum and maximum temperature, vapour pressure) of Changins,
+    Payerne and Taenikon; 8280 July-September days and 7740 windows of seven days.
+    The quantiles 5, 50 and 95 % of the windows are 12.1, 17.9 and 22.6 degC for the
+    mean temperature, 0.57, 0.72 and 0.84 for the relative humidity of the means, 3.6,
+    5.5 and 7.3 K for the mean half day range, 0.74, 1.65 and 3.20 K for the standard
+    deviation of the daily means, and 0.0067, 0.0091 and 0.0111 kg/kg for the humidity
+    ratio at p_ref; inside the windows the lag-one-day correlation of the temperature
+    is 0.30 on average and its correlation with the humidity ratio 0.70 (median).
   identifier: STAC collection ch.meteoschweiz.ogd-smn, files ogd-smn_<station>_d_historical.csv
     downloaded 2026-12-09
   canonical_locator: https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-smn
   alternate_locators: []
   source_type: institutional_record
+- source_key: hay_ventilation_agroscope_2014
+  citation: Aschauer, Jakschitz-Wild, Kittl, Neuhofer & Nydegger (2014). Richtlinien
+    fuer Heubelueftungsanlagen. Agroscope Transfer, 38. Page 5 gives 33 kW per 10000
+    m^3/h for 10 degC of heating, heater sizes for 5 to 15 degC, and calls more than
+    15 to 20 degC not sensible.
+  identifier: Agroscope Transfer 38/2014, ISSN 2296-7206
+  canonical_locator: https://lfl.bayern.de/mam/cms07/ilt/dateien/agroscope_transfer_38_2014_richtlinien_f%C3%BCr_heubel%C3%BCftungsanlagen.pdf
+  alternate_locators: []
+  source_type: official_guidance
+- source_key: supply_air_limits_rkl_isensee_2013
+  citation: Marshall, S., Spreu, A. & Reckleben, Y. (2020). Steigerung der Energieeffizienz
+    von Getreideanlagen durch nachhaltige Prozessoptimierung bei Trocknung und Lagerung.
+    Final report to EKSH (project period 2019-2020), FuE-Zentrum FH Kiel, RKL and
+    Fachhochschule Kiel. Table 7 (page 23) gives the highest supply-air temperatures
+    of batch dryers after Isensee, E., Keiser, H. & Spreu, A. (2013), Getreidetrocknung,
+    Hallenbuch, RKL, Rendsburg, 35 degC for legumes (Leguminosen) and 35 degC for
+    rapeseed (Raps). The original of 2013 was not read.
+  identifier: EKSH final report Getreideanlagen 2019-2020, Table 7
+  canonical_locator: https://eksh.org/fileadmin/redakteure/downloads/foerderung/Abschlussberichte_HWT/Abschlussbericht_EKSH_Getreideanlagen_240621_YR.pdf
+  alternate_locators: []
+  source_type: project_report
 - source_key: lentil_drying_tahmasebi_2025
   citation: Tahmasebi, M., Gundoshmian, T. M., Roshanianfard, A., Akbari, R., Agdam,
     B. R. & Nowacka, M. (2025). Modeling and Optimization of Quality Properties of
@@ -364,6 +405,16 @@ sources:
   canonical_locator: https://doi.org/10.1590/S0100-69162007000300020
   alternate_locators: []
   source_type: journal_article
+- source_key: bean_quality_hellevang_henson_2000
+  citation: Hellevang, K. & Henson, R. A. (2000). Management Practices to Maintain Dry
+    Bean Grain Quality. North Dakota State University, Carrington Research Extension
+    Center. Gives, after Swanson et al. (1977), 163-167 g/kg as the grain moisture of dry
+    beans in equilibrium with a relative humidity of 75 % (temperature not stated), and
+    160 g/kg in a passage on mould growth.
+  identifier: NDSU Carrington Research Extension Center, Drybean Quality
+  canonical_locator: https://www.ag.ndsu.edu/carringtonrec/archive/documents/agronomyrd/docs1999/Drybean%20Quality.pdf
+  alternate_locators: []
+  source_type: institutional_record
 - source_key: rapeseed_drying_lee_2016
   citation: Lee, H.-J., Lee, S.-K., Kim, H., Kim, W. & Han, J.-W. (2016). Thin-layer
     drying characteristics of rapeseed. Journal of Biosystems Engineering, 41(3),
@@ -373,6 +424,100 @@ sources:
   canonical_locator: https://doi.org/10.5307/JBE.2016.41.3.232
   alternate_locators: []
   source_type: journal_article
+- source_key: canola_rewetting_shatadal_1989
+  citation: Shatadal, P. (1989). Thin-layer rewetting rates of canola (Brassica campestris
+    L.). M.Sc. thesis, University of Manitoba. Rewetting at 7.5 to 30 degC and relative
+    humidity 0.80 and 0.90; its Page constants give activation energies of 43 to 49
+    kJ/mol (computed in this project).
+  identifier: hdl:1993/3603
+  canonical_locator: https://mspace.lib.umanitoba.ca/handle/1993/3603
+  alternate_locators: []
+  source_type: institutional_record
+- source_key: rapeseed_column_sharma_muir_1974
+  citation: Sharma, S. C. & Muir, W. E. (1974). Simulation of heat and mass transfer
+    during ventilation of wheat and rapeseed bulks. Canadian Agricultural Engineering,
+    16(1), 41-44. Table I and Figure 6 give the conditions and the measured moisture
+    profile of a ventilated rapeseed column; compared with the drying model in
+    src/analysis/component_checks, no parameter value rests on it.
+  identifier: Canadian Agricultural Engineering 16(1):41-44
+  canonical_locator: https://library.csbe-scgab.ca/docs/journal/16/16_1_41_ocr.pdf
+  alternate_locators: []
+  source_type: journal_article
+- source_key: lentil_drying_tang_sokhansanj_1994
+  citation: Tang, J. & Sokhansanj, S. (1994). A model for thin-layer drying of lentils.
+    Drying Technology, 12(4), 849-867. Not read; its curves at 40 and 60 degC are taken
+    from Melo et al. (2021), Fig. 4.
+  identifier: doi:10.1080/07373939408959998
+  canonical_locator: https://doi.org/10.1080/07373939408959998
+  alternate_locators: []
+  source_type: journal_article
+- source_key: lentil_drying_melo_2021
+  citation: Melo, J. C. S., Delgado, J. M. P. Q., Silva, W. P., Lima, A. G. B. et al.
+    (2021). Non-Equilibrium Thermodynamics-Based Convective Drying Model Applied to
+    Oblate Spheroidal Porous Bodies. A Finite-Volume Analysis. Energies, 14(12), 3405.
+    Fig. 4 shows the lentil curves of Tang and Sokhansanj (1994), Eq. 49 the lentil
+    isotherm of Menkov (2000).
+  identifier: doi:10.3390/en14123405
+  canonical_locator: https://doi.org/10.3390/en14123405
+  alternate_locators: []
+  source_type: journal_article
+- source_key: kidney_drying_tagawa_1998
+  citation: Tagawa, A., Muramatsu, Y., Ai, F. & Murata, S. (1998). Thin Layer Drying
+    Characteristics of Kidney Beans. Journal of the Japanese Society of Agricultural
+    Machinery, 60(3), 23-29. Drying at 25 to 45 degC and relative humidity 0.15 to 0.40.
+  identifier: J-STAGE jsam1937/60/3/60_3_23
+  canonical_locator: https://www.jstage.jst.go.jp/article/jsam1937/60/3/60_3_23/_article
+  alternate_locators: []
+  source_type: journal_article
+- source_key: kidney_drying_muramatsu_2007
+  citation: Muramatsu, Y., Tagawa, A., Sakaguchi, E. & Kasai, T. (2007). Prediction of
+    Moisture Content Changes of Kidney Beans during Drying. Food Preservation Science,
+    33(6), 295-302. Two cultivars at 30 to 60 degC.
+  identifier: doi:10.5891/jafps.33.295
+  canonical_locator: https://doi.org/10.5891/jafps.33.295
+  alternate_locators: []
+  source_type: journal_article
+- source_key: bean_drying_resende_2007
+  citation: Resende, O., Correa, P. C., Jaren, C. & Moure, A. J. (2007). Bean moisture
+    diffusivity and drying kinetics, a comparison of the liquid diffusion model when
+    taking into account and neglecting grain shrinkage. Spanish Journal of Agricultural
+    Research, 5(1), 51-58. Common beans dried from 0.92 db at 25 to 55 degC.
+  identifier: doi:10.5424/sjar/2007051-222
+  canonical_locator: https://doi.org/10.5424/sjar/2007051-222
+  alternate_locators: []
+  source_type: journal_article
+- source_key: sunflower_drying_smaniotto_2017
+  citation: Smaniotto, T. A. de S., Resende, O., de Sousa, K. A., de Oliveira, D. E.
+    C. & Campos, R. C. (2017). Drying kinetics of sunflower grains. Revista Brasileira
+    de Engenharia Agricola e Ambiental, 21(3), 203-208. Drying at 35 to 95 degC.
+  identifier: doi:10.1590/1807-1929/agriambi.v21n3p203-208
+  canonical_locator: https://doi.org/10.1590/1807-1929/agriambi.v21n3p203-208
+  alternate_locators: []
+  source_type: journal_article
+- source_key: lentil_sorption_menkov_2000
+  citation: Menkov, N. D. (2000). Moisture sorption isotherms of lentil seeds at several
+    temperatures. Journal of Food Engineering, 44(4), 205-211. Not read; the isotherm
+    is taken from Melo et al. (2021), Eq. 49.
+  identifier: doi:10.1016/S0260-8774(00)00028-5
+  canonical_locator: https://doi.org/10.1016/S0260-8774(00)00028-5
+  alternate_locators: []
+  source_type: journal_article
+- source_key: lentil_sorption_barrozo_2000
+  citation: Barrozo, M. A. S., Oliveira, D. T., Sancineti, G. P. & Rodrigues, M. V.
+    (2000). A study of the desorption isotherms of lentils. Brazilian Journal of Chemical
+    Engineering, 17(1), 105-109.
+  identifier: doi:10.1590/S0104-66322000000100010
+  canonical_locator: https://doi.org/10.1590/S0104-66322000000100010
+  alternate_locators: []
+  source_type: journal_article
+- source_key: harvest_temperature_prasad_1974
+  citation: Prasad, D. C. (1974). Abiotic and Biotic Characteristics of Freshly-harvested
+    Grain. M.Sc. thesis, University of Manitoba. Measured grain temperatures in swath,
+    combine hopper and truck box above the ambient air.
+  identifier: hdl:1993/13475
+  canonical_locator: https://mspace.lib.umanitoba.ca/handle/1993/13475
+  alternate_locators: []
+  source_type: institutional_record
 - source_key: sunflower_sorption_campos_2019
   citation: Campos, Correa, Zaidan, Zaidan & Leite (2019). Moisture sorption isotherms
     of sunflower seeds, thermodynamic analysis. Ciencia e Agrotecnologia, 43, e011619.

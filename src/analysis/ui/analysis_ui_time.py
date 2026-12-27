@@ -313,30 +313,15 @@ def phase_cohort(times_by_case: Sequence[Sequence[float] | np.ndarray], completi
     )
 
 
-def format_terminal_physical_time_hours(
-    physical_time_hours: float,
-    *,
-    include_unit: bool = True,
-) -> str:
+def format_terminal_physical_time_hours(physical_time_hours: float) -> str:
     """Format one final or terminal physical time with the time labels' hour format, so a hold at 0.75 h reads 0.75 h."""
-    if isinstance(physical_time_hours, bool):
-        message = "Terminal physical time must be one finite non-negative scalar."
-        raise TypeError(message)
-    value = float(physical_time_hours)
-    if not np.isfinite(value) or value < 0.0:
-        message = "Terminal physical time must be one finite non-negative scalar."
-        raise ValueError(message)
-    if not isinstance(include_unit, bool):
-        message = "include_unit must be boolean."
-        raise TypeError(message)
-    formatted = _hours_text(value)
-    return f"{formatted} h" if include_unit else formatted
+    return f"{_hours_text(physical_time_hours)} h"
 
 
 def physical_time_display(
     physical_hours: Iterable[float],
     *,
-    preferred_unit: str = "auto",
+    preferred_unit: Literal["auto", "h", "d"] = "auto",
     include_zero: bool = False,
     right_margin_hours: float = 0.0,
     major_interval_hours: float | None = None,
@@ -349,25 +334,10 @@ def physical_time_display(
     if values.ndim != 1 or values.size == 0 or not np.isfinite(values).all():
         message = "Physical-time axes require one non-empty finite sequence in hours."
         raise ValueError(message)
-    if preferred_unit not in {"auto", "h", "d"}:
-        message = "preferred_unit must be 'auto', 'h', or 'd'."
-        raise ValueError(message)
-    if not isinstance(include_zero, bool):
-        message = "include_zero must be boolean."
-        raise TypeError(message)
-    margin = float(right_margin_hours)
-    if not np.isfinite(margin) or margin < 0.0:
-        message = "right_margin_hours must be finite and non-negative."
-        raise ValueError(message)
-    if major_interval_hours is not None and (
-        isinstance(major_interval_hours, bool) or not np.isfinite(float(major_interval_hours)) or float(major_interval_hours) <= 0.0
-    ):
-        message = "major_interval_hours must be positive finite hours or None."
-        raise ValueError(message)
     minimum = float(np.min(values))
     if include_zero:
         minimum = min(0.0, minimum)
-    maximum = float(np.max(values)) + margin
+    maximum = float(np.max(values)) + right_margin_hours
     span = maximum - minimum
     unit = "d" if preferred_unit == "d" or (preferred_unit == "auto" and span >= _LONG_RANGE_DAY_THRESHOLD_HOURS) else "h"
     return PhysicalTimeDisplay(
@@ -375,7 +345,7 @@ def physical_time_display(
         divisor_hours=(_HOURS_PER_DAY if unit == "d" else 1.0),
         minimum_hours=minimum,
         maximum_hours=maximum,
-        major_interval_hours=(None if major_interval_hours is None else float(major_interval_hours)),
+        major_interval_hours=major_interval_hours,
     )
 
 

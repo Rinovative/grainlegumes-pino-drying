@@ -1,30 +1,26 @@
 # Role: steady_flow Optuna study; its experiment section states only what differs from base.yaml and the U-NO defaults. Edit: freely.
-# Supervised U-NO search: 30 trials of half the 600-epoch budget on validation; copy the selected values into experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-5p3em4.yaml (renamed with the selected learning rate, `lr`, which best_config.yaml rounds to two significant digits) and the pi-uno_search study.
+# Supervised U-NO search: 16 trials of a quarter of the 600-epoch budget on validation. docs/05_training.md (Study rules) says how the best trials get their longer runs; the winner replaces experiments/architecture_comparison/uno_m64x64_h32_l7_p0p1_s1-05-05-1-1-2-2_r0p495__lr-5p3em4.yaml, under its own name, and gives the pi-uno_search study its model, learning rate and k.
 
 study:
-  n_trials: 30  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
+  n_trials: 16  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
   seed: 9  # Seed controlling Optuna sampling/pruning randomness.
-  budget_fraction: 0.5  # Trial budget as a fraction of the budget K (training.budget_epochs): 300 of 600 passes, each trial with its own cosine.
-  sampler:
-    kind: tpe  # Optuna sampler family used to propose trial values.
-    multivariate: true  # Allow the TPE sampler to model parameter interactions.
-  pruner:
-    kind: median  # Optuna pruning rule for stopping unpromising trials.
-    n_startup_trials: 5  # Completed trials before pruning decisions begin.
-    n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
-    n_warmup_steps: 4  # Start point: the first of the 20 validation points at which a trial can be pruned, 60 of 300 epochs.
-    interval_steps: 1  # Validation-point interval between pruning checks.
+  budget_fraction: 0.25  # Trial budget as a fraction of the budget K (training.budget_epochs): 150 of 600 passes, each trial with its own cosine.
+  n_warmup_steps: 4  # Start point of the median pruner: the first of the 20 validation points at which a trial can be pruned, 30 of 150 epochs.
 
 # One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
 # Admission rule (169 D3): every corner trains within 2x the time per case of the configured experiment and fits in at most 85 %
 # of a V100 (31.75 GiB). Cut by the GPU probes: memory passes everywhere (at most 57.5 % of a V100), but the 64-channel corners
 # take 2.03-2.09x on the A6000 (882530) and 1.84x on the Ada (882592); 32 channels pass on both, so the cut holds on either GPU.
+# The ranges are the experiment plan's; configs/README.md lists the differences. The probes above did not measure more than 64 modes, 24 channels, a coarsening apart from the depth or the inner width 1: probe the corners on the production Dataset before the study runs.
+# Coarsening 1/8 is decided after step S3 of the experiment plan. It needs 7 layers, so this space then drops n_layers (the base has 7), searches the coarsenings [2, 4, 8] and ends modes_y at 64 and modes_x at 96: an eighth of the unpadded grid holds 32 x 50 points.
 search_space:
-  model.params.modes_x: {name: modes_x, kind: categorical, values: [32, 48, 64]}
-  model.params.modes_y: {name: modes_y, kind: categorical, values: [32, 48, 64]}
-  model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 32]}
-  model.params.n_layers: {name: n_layers, kind: categorical, values: [5, 7]}
-  model.params.mode_ratio: {name: mode_ratio, kind: float, low: 0.4, high: 0.6}
+  model.params.modes_x: {name: modes_x, kind: categorical, values: [48, 64, 84, 96, 128]}
+  model.params.modes_y: {name: modes_y, kind: categorical, values: [48, 52, 64, 96, 126]}  # 126 instead of the plan's 128: the last layer's input, half of the unpadded grid, has 126 rows. 52 with 84 along x costs as much as 64 x 64.
+  model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 24, 32]}  # 48 only after a memory probe.
+  model.params.n_layers: {name: n_layers, kind: categorical, values: [5, 7]}  # A U shape has exactly 5 or 7 layers.
+  model.params.coarsening: {name: coarsening, kind: categorical, values: [2, 4]}  # Coarsest grid 1/2 or 1/4 at either depth; 1/8 only as described above.
+  model.params.mode_ratio: {name: mode_ratio, kind: float, low: 0.3, high: 0.5}  # 126 modes keep at most 63 inside, the rows of a quarter of the unpadded grid.
+  model.params.channel_mlp_expansion: {name: channel_mlp, kind: categorical, values: [0.5, 1.0]}  # Inner width of every Fourier block, relative to hidden_channels.
   optimizer.lr: {name: lr, kind: float, low: 1.0e-4, high: 1.0e-2, log: true}
   training.units_per_update: {name: k, kind: categorical, values: [2, 4, 8, 16, 32]}  # Cases per update.
 
@@ -35,8 +31,9 @@ experiment:
       modes_x: 64  # Search base value: Fourier modes along the x axis.
       modes_y: 64  # Search base value: Fourier modes along the y axis.
       hidden_channels: 32  # Search base value: width of the hidden feature representation.
-      n_layers: 7  # Search base value: number of U-NO layers; uno_scalings stays unset so each depth uses its default scaling schedule.
+      n_layers: 7  # Search base value: number of U-NO layers.
       mode_ratio: 0.4951318201313778  # Search base value: fraction controlling the intermediate Fourier-mode allocation.
+      uno_scalings: [[1, 1], [0.5, 0.5], [0.5, 0.5], [1, 1], [1, 1], [2, 2], [2, 2]]  # Search base value: per-layer [y, x] scaling schedule of coarsening 4; each trial takes the one of its depth and coarsening.
   optimizer:
     lr: 5.3e-4  # Search base value: initial learning rate.
   tracking:

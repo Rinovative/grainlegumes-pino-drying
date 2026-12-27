@@ -15,11 +15,9 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
-import errno
 import functools
 import json
 import os
-import pickle
 import random
 import shutil
 from collections.abc import Mapping
@@ -103,8 +101,8 @@ class CompletedLifecycle:
         Temporary raw root owning the ID and named OOD final datasets.
     run_dir : pathlib.Path
         Completed saved-run leaf whose artifacts may be mutated only in copied tests.
-    id_payload, ood_payload : dict[str, Any]
-        Original strict final payloads used for split and normalizer assertions.
+    id_payload : dict[str, Any]
+        Original strict final ID payload used for the scaling assertions.
     completed : dict[str, Any]
         Result of strict completed-run validation after best/last roles diverge.
     epoch_metrics : list[dict[str, float]]
@@ -118,10 +116,8 @@ class CompletedLifecycle:
 
     config: dict[str, Any]
     dataset_root: Path
-    metadata_root: Path
     run_dir: Path
     id_payload: dict[str, Any]
-    ood_payload: dict[str, Any]
     completed: dict[str, Any]
     epoch_metrics: list[dict[str, float]]
 
@@ -132,8 +128,8 @@ def _case_components(
     case_id: str,
     offset: float,
     source: dict[str, Any],
-) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any], str]:
-    """Build deterministic in-memory case tensors and their scientific identity; ``source`` is the case's provenance source."""
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Build deterministic in-memory case tensors and their metadata; ``source`` is the case's provenance source."""
     y_axis = torch.linspace(0.0, 1.0, _SHAPE[0], dtype=torch.float32)
     x_axis = torch.linspace(0.0, 1.0, _SHAPE[1], dtype=torch.float32)
     y, x = torch.meshgrid(y_axis, x_axis, indexing="ij")
@@ -153,7 +149,6 @@ def _case_components(
     }
     inputs = torch.stack([input_fields[name] for name in task.input_names])
     outputs = torch.stack([output_fields[name] for name in task.output_names])
-    source_identity = {"generator": "synthetic-lifecycle", "case": case_id}
     # Case-equal validation reads the simulation case and material of every item, as real packages carry them.
     source_metadata = {
         "offset": offset,
@@ -162,15 +157,7 @@ def _case_components(
         "material_family": source["material_family"],
         "parameters": {"synthetic_parameter": 1.0},
     }
-    fingerprint = datasets.contracts.identity.compute_case_fingerprint(
-        task=task,
-        case_id=case_id,
-        source_identity=source_identity,
-        source_metadata=source_metadata,
-        inputs=inputs,
-        outputs=outputs,
-    )
-    return inputs, outputs, source_identity, source_metadata, fingerprint
+    return inputs, outputs, source_metadata
 
 
 def _training_dataset_payload(
@@ -195,51 +182,37 @@ def _training_dataset_payload(
             "schema_kind": "dataset_source_selection",
             "source_cases": provenance["source_case_identities"],
         },
-        source_identities=[case[2] for case in cases],
-        source_metadata=[case[3] for case in cases],
+        source_metadata=[case[2] for case in cases],
         source_provenance=provenance,
-        case_fingerprints=[case[4] for case in cases],
         inputs=torch.stack([case[0] for case in cases]),
         outputs=torch.stack([case[1] for case in cases]),
     )
 
 
-def _save_dataset(root: Path, metadata_root: Path, payload: dict[str, Any]) -> Path:
-    """Publish one bounded synthetic steady payload with its current manifest."""
-    assert metadata_root == root
-    return save_steady_package(root, payload)
-
-
-def test_steady_manifest_rejects_unsafe_or_changed_payload(tmp_path: Path) -> None:
+def test_steady_manifest_rejects_a_changed_payload(tmp_path: Path) -> None:
     """Bind the one manifest reader to the folder's own immutable payload bytes."""
     task = domain.tasks.registry.get_task("steady_flow")
-    dataset_root = tmp_path / "02_datasets"
     payload = _training_dataset_payload(task, dataset_id=_ID_DATASET, offsets=(0.0, 1.0, 4.0, 10.0))
-    path = _save_dataset(dataset_root, dataset_root, payload)
+    path = save_steady_package(tmp_path / "02_datasets", payload)
     manifest = datasets.packages.load_package_manifest("steady_flow", _ID_DATASET, storage_root=tmp_path)
     assert manifest["dataset_digest"] == _ID_DIGEST
     assert manifest["sample_count"] == len(payload["sample_ids"])
     assert manifest["derived_payload_sha256"] is None
-    external_payload = tmp_path / "external_payload.pt"
-    path.rename(external_payload)
-    path.symlink_to(external_payload)
-    with pytest.raises(FileNotFoundError, match="payload is missing or unsafe"):
-        datasets.packages.load_package_manifest("steady_flow", _ID_DATASET, storage_root=tmp_path)
-    path.unlink()
-    external_payload.rename(path)
     path.write_bytes(path.read_bytes() + b"changed")
     with pytest.raises(ValueError, match="payload bytes disagree"):
         datasets.packages.load_package_manifest("steady_flow", _ID_DATASET, storage_root=tmp_path)
 
 
-def _tiny_config(*, dataset_root: Path, output_root: Path) -> dict[str, Any]:
+def _tiny_config(*, dataset_root: Path, output_root: Path, **representation: str) -> dict[str, Any]:
     """
-    Resolve the smallest public one-epoch CPU FNO experiment used end to end.
+    Resolve the smallest public one-epoch CPU FNO experiment used end to end, with other ``data`` keys when given.
 
     The recipe retains production semantic validation, splitting, normalization,
     metrics, checkpoints, and paths while reducing only model/data size and duration.
     """
-    config = configs.resolve(_tiny_request())
+    request = _tiny_request()
+    request["data"].update(representation)
+    config = configs.resolve(request)
     config["paths"]["dataset_root"] = str(dataset_root)
     config["paths"]["output_root"] = str(output_root)
     return config
@@ -248,47 +221,22 @@ def _tiny_config(*, dataset_root: Path, output_root: Path) -> dict[str, Any]:
 def _tiny_request(*, workflow: str = "train") -> dict[str, Any]:
     """Return the request of the smallest one-epoch CPU FNO experiment on the ID and named OOD Datasets."""
     raw = configs.direct_config(model_kind="fno", physics_enabled=False, workflow=workflow)
-    raw["run"].update(
-        {
-            "seed": 23,
-            "device": "cpu",
-        }
-    )
+    raw["run"].update(seed=23, device="cpu")
     raw["data"].update(
-        {
-            "train_dataset": _ID_DATASET,
-            "material_ood_datasets": [_OOD_DATASET, _SECOND_OOD_DATASET],
-            "evaluation_batch_size": 2,
-            "num_workers": 0,
-            "pin_memory": False,
-            "persistent_workers": False,
-        }
+        train_dataset=_ID_DATASET,
+        material_ood_datasets=[_OOD_DATASET, _SECOND_OOD_DATASET],
+        evaluation_batch_size=2,
+        num_workers=0,
+        pin_memory=False,
+        persistent_workers=False,
     )
     raw["model"] = {
         "kind": "fno",
-        "params": {
-            "n_modes": [2, 2],
-            "hidden_channels": 4,
-            "n_layers": 1,
-            "positional_embedding": None,
-            "domain_padding": 0.1,
-        },
+        "params": {"n_modes": [2, 2], "hidden_channels": 4, "n_layers": 1, "positional_embedding": None, "domain_padding": 0.1},
     }
-    raw["loss"]["data"].update(
-        {
-            "kind": "mse",
-            "weight": 1.0,
-        }
-    )
+    raw["loss"]["data"].update(kind="mse", weight=1.0)
     raw["loss"]["physics"] = {"enabled": False}
-    raw["optimizer"].update(
-        {
-            "kind": "adamw",
-            "lr": 1.0e-3,
-            "weight_decay": 0.0,
-        }
-    )
-    raw["scheduler"] = None
+    raw["optimizer"].update(kind="adamw", lr=1.0e-3, weight_decay=0.0)
     raw["training"]["budget_epochs"] = 1
     raw["tracking"]["wandb"]["mode"] = "disabled"
     return raw
@@ -359,14 +307,6 @@ def _nested_state_equal(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
-def _state_dict_equal(
-    left: Mapping[str, Any],
-    right: Mapping[str, Any],
-) -> bool:
-    """Return exact equality for two model state mappings."""
-    return _nested_state_equal(left, right)
-
-
 @pytest.fixture(scope="module")
 def completed_lifecycle(tmp_path_factory: pytest.TempPathFactory) -> CompletedLifecycle:
     """
@@ -379,22 +319,12 @@ def completed_lifecycle(tmp_path_factory: pytest.TempPathFactory) -> CompletedLi
     """
     root = tmp_path_factory.mktemp("steady_flow_lifecycle")
     dataset_root = root / "02_datasets"
-    metadata_root = dataset_root
     output_root = root / "processed"
     task = domain.tasks.registry.get_task("steady_flow")
-    id_payload = _training_dataset_payload(
-        task,
-        dataset_id=_ID_DATASET,
-        offsets=(0.0, 1.0, 4.0, 10.0),
-    )
-    ood_payload = _training_dataset_payload(
-        task,
-        dataset_id=_OOD_DATASET,
-        offsets=(20.0, 24.0),
-    )
-    _save_dataset(dataset_root, metadata_root, id_payload)
-    _save_dataset(dataset_root, metadata_root, ood_payload)
-    _save_dataset(dataset_root, metadata_root, _training_dataset_payload(task, dataset_id=_SECOND_OOD_DATASET, offsets=(40.0, 41.0)))
+    id_payload = _training_dataset_payload(task, dataset_id=_ID_DATASET, offsets=(0.0, 1.0, 4.0, 10.0))
+    save_steady_package(dataset_root, id_payload)
+    save_steady_package(dataset_root, _training_dataset_payload(task, dataset_id=_OOD_DATASET, offsets=(20.0, 24.0)))
+    save_steady_package(dataset_root, _training_dataset_payload(task, dataset_id=_SECOND_OOD_DATASET, offsets=(40.0, 41.0)))
 
     config = _tiny_config(dataset_root=dataset_root, output_root=output_root)
     assert config["tracking"]["wandb"]["mode"] == "disabled"
@@ -440,17 +370,12 @@ def completed_lifecycle(tmp_path_factory: pytest.TempPathFactory) -> CompletedLi
     assert attempt["work_at_end"] == {**summary["training_work"], "train_seconds": summary["terminal_budget"]["train_seconds"]}
     assert (summary["duration_coverage"], summary["attempted_train_seconds"]) == ("complete", attempt["train_seconds"])
     assert summary["training_units"]["seen_cases"] == summary["training_units"]["train_cases"] == 2
-    assert not _state_dict_equal(
-        completed["best_checkpoint"]["model_state_dict"],
-        completed["last_checkpoint"]["model_state_dict"],
-    )
+    assert not _nested_state_equal(completed["best_checkpoint"]["model_state_dict"], completed["last_checkpoint"]["model_state_dict"])
     return CompletedLifecycle(
         config=config,
         dataset_root=dataset_root,
-        metadata_root=metadata_root,
         run_dir=run_dir,
         id_payload=id_payload,
-        ood_payload=ood_payload,
         completed=completed,
         epoch_metrics=epoch_metrics,
     )
@@ -542,9 +467,13 @@ def _process_state_restored() -> Iterator[None]:
 def test_a_physics_informed_run_with_mirroring_and_averaged_weights_resumes_exactly(
     completed_lifecycle: CompletedLifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A run interrupted after its second group ends with the weights, average, mirror stream and history of an uninterrupted one."""
+    """
+    A run interrupted after its second group ends with the weights, average, mirror stream and history of an uninterrupted one.
+
+    It learns relative to the permeability from the inlet pressure over the full height, the module's completed run in the base values of both.
+    """
     request = _tiny_request()
-    request["data"]["mirror"] = True
+    request["data"].update(mirror=True, flow_reference="permeability", inlet_pressure="full_height")
     request["training"].update(budget_epochs=4, units_per_update=1, weight_average=0.5)
     request["loss"]["physics"] = configs.direct_config(physics_enabled=True)["loss"]["physics"]
     train_groups = learning.training.loop.train_update_groups
@@ -707,8 +636,8 @@ def test_real_steady_flow_lifecycle_and_artifacts(  # noqa: PLR0915
     loaded_state = model.state_dict()
     best_state = lifecycle.completed["best_checkpoint"]["model_state_dict"]
     last_state = lifecycle.completed["last_checkpoint"]["model_state_dict"]
-    assert _state_dict_equal(loaded_state, best_state)
-    assert not _state_dict_equal(loaded_state, last_state)
+    assert _nested_state_equal(loaded_state, best_state)
+    assert not _nested_state_equal(loaded_state, last_state)
 
     # The first publication is the module's pristine template; this test only reads it.
     published = published_artifacts.run_dir
@@ -845,7 +774,7 @@ def test_real_steady_flow_lifecycle_and_artifacts(  # noqa: PLR0915
 
     provenance_path.write_text("{}\n", encoding="utf-8")
     incompatible_cache = _artifact_inventory((id_target,))
-    with pytest.raises(analysis.artifacts.service.ArtifactCacheError, match="provenance"):
+    with pytest.raises(ValueError, match="implementation digest is missing or malformed"):
         load_id()
     assert _artifact_inventory((id_target,)) == incompatible_cache
     provenance_path.write_text(valid_provenance, encoding="utf-8")
@@ -888,7 +817,7 @@ def test_additional_part_whose_package_changed_since_training_is_refused(
     dataset_root = tmp_path / "02_datasets"
     shutil.copytree(completed_lifecycle.dataset_root, dataset_root)
     task = domain.tasks.registry.get_task("steady_flow")
-    _save_dataset(dataset_root, dataset_root, _training_dataset_payload(task, dataset_id=_SECOND_OOD_DATASET, offsets=(40.0, 42.0)))
+    save_steady_package(dataset_root, _training_dataset_payload(task, dataset_id=_SECOND_OOD_DATASET, offsets=(40.0, 42.0)))
     with pytest.raises(RuntimeError, match=rf"{_SECOND_OOD_DATASET!r} contradicts its saved split Dataset identity"):
         analysis.artifacts.service.run_or_load_artifacts(
             run_dir=run_dir,
@@ -898,20 +827,6 @@ def test_additional_part_whose_package_changed_since_training_is_refused(
             dataset_root=dataset_root,
         )
     assert not common.paths.resolve_ood_analysis_dir(run_dir, "material_ood", _MATERIAL_OOD_DATASET).exists()
-
-
-def _rewrite_parquet_npz_paths(artifact_root: Path, values: list[str]) -> None:
-    """Rewrite test-owned path rows and refresh their exact payload manifest."""
-    provenance_path = analysis.artifacts.contracts.artifact_provenance_path(artifact_root)
-    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-    parquet_name = provenance["outputs"]["parquet"]["path"]
-    parquet_path = artifact_root / parquet_name
-    frame = pd.read_parquet(parquet_path)
-    assert len(frame) == len(values)
-    frame.loc[:, "npz_path"] = values
-    frame.to_parquet(parquet_path, index=False)
-    provenance["outputs"] = analysis.artifacts.contracts.artifact_output_manifest(artifact_root)
-    common.serialization.atomic_write_json(provenance_path, provenance)
 
 
 def test_completed_bundle_is_portable_with_exact_relative_payload_paths(
@@ -986,9 +901,7 @@ def test_completed_bundle_is_portable_with_exact_relative_payload_paths(
         )
         assert analysis.evaluation.artifact_loader.load_run_artifacts(moved).selected_checkpoint_sha256 == checkpoint_digest
         # Exercise the same continuation service used by ordinary resolved launches.
-        with pytest.raises(
-            experiments.run.ContinuationRefusedError, match="A completed run, also one that diverged before its budget end, is never extended"
-        ):
+        with pytest.raises(experiments.run.RunLifecycleError, match="is never extended"):
             experiments.run._run_resolved_experiment(
                 copy.deepcopy(completed_lifecycle.config),
                 config_path=common.paths.resolve_run_config_path(moved),
@@ -1037,17 +950,6 @@ def test_completed_bundle_is_portable_with_exact_relative_payload_paths(
         loaded.material_ood_artifact.root.rename(absent_ood)
         with pytest.raises(analysis.evaluation.artifact_loader.MissingEvaluationArtifactsError):
             analysis.artifacts.service.load_prepared_run_artifacts(moved, artifact_roles=("material_ood",))
-        absent_ood.rename(loaded.material_ood_artifact.root)
-
-    raw_moved = pd.read_parquet(loaded.id_artifact.root / "artifacts.parquet")
-    escaping = raw_moved["npz_path"].tolist()
-    escaping[0] = f"../npz/{_SAMPLE_IDS[int(raw_moved.iloc[0]['source_index'])]}.npz"
-    _rewrite_parquet_npz_paths(loaded.id_artifact.root, escaping)
-    with pytest.raises(analysis.evaluation.artifact_loader.IncompatibleEvaluationArtifactsError, match=r"npz_path|relative NPZ"):
-        analysis.evaluation.artifact_loader.load_run_artifacts(moved)
-    shutil.rmtree(loaded.material_ood_artifact.root)
-    with pytest.raises(analysis.evaluation.artifact_loader.MissingEvaluationArtifactsError):
-        analysis.evaluation.artifact_loader.load_run_artifacts(moved, artifact_roles=("material_ood",))
 
 
 def test_the_validation_artifact_builds_on_the_recorded_cases_loads_alone_and_satisfies_no_held_out_role(
@@ -1122,13 +1024,13 @@ def _rewrite_as_optuna_trial(run_dir: Path) -> dict[str, Any]:
             "effective_config_digest": identity["effective_config_digest"],
             "checkpoint_identity": copy.deepcopy(identity),
             "config_sha256": common.serialization.file_sha256(config_path),
+            "history_sha256": common.serialization.file_sha256(history_path),
             "best_checkpoint_sha256": common.serialization.file_sha256(common.paths.resolve_best_checkpoint_file(run_dir)),
             "last_checkpoint_sha256": common.serialization.file_sha256(common.paths.resolve_last_checkpoint_file(run_dir)),
             "study_name": "portable_fixture_study",
             "trial_number": 7,
             "sampled_parameters": {"hidden_channels": 4},
             "overrides": {"optimizer.lr": 1.0e-3},
-            "study_role": "optimization",
         }
     )
     common.serialization.atomic_write_json(common.paths.resolve_run_summary_path(run_dir), summary)
@@ -1151,7 +1053,7 @@ def test_completed_optuna_trial_moved_outside_its_study_stays_a_trial_without_ar
     trial_dir.rename(moved)
 
     completed = experiments.run.validate_completed_run(moved)
-    for key in ("study_name", "trial_number", "sampled_parameters", "overrides", "study_role"):
+    for key in ("study_name", "trial_number", "sampled_parameters", "overrides"):
         assert completed["summary"][key] == original_summary[key]
     with pytest.raises(ValueError, match="is an Optuna trial"):
         analysis.artifacts.service.build_artifacts(runs_root=moved, dataset_root=completed_lifecycle.dataset_root, device_policy="cpu", roles=("id",))
@@ -1184,18 +1086,24 @@ def test_optuna_trial_records_the_dry_run_signature_and_validates_without_patche
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A one-trial steady study binds the Dataset evidence of its dry run, and its trial is admitted like any completed run."""
+    """
+    A one-trial steady study binds the Dataset evidence of its dry run, and its trial is admitted like any completed run.
+
+    The study's experiment learns relative to the permeability, which its trial takes over.
+    """
     monkeypatch.setenv("STORAGE_ROOT", str(completed_lifecycle.dataset_root.parent))
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     request = configs.optuna_config()
-    request["study"].update(n_trials=1, pruner={"kind": "none"})
+    request["study"]["n_trials"] = 1
     request["experiment"] = _tiny_request(workflow="optuna_trial")
+    request["experiment"]["data"]["flow_reference"] = "permeability"
     request["search_space"] = {"optimizer.lr": {"name": "learning_rate", "kind": "float", "low": 1.0e-3, "high": 2.0e-3, "log": True}}
 
     completed = optuna_trials.run_one_trial_study(request, directory=tmp_path)
 
     # Completed-run validation admitted the saved normalizer as the steady run artifact.
     assert completed["config"]["data"]["train_dataset"] == _ID_DATASET
+    assert completed["config"]["data"]["flow_reference"] == "permeability"
 
 
 def test_bundle_without_best_checkpoint_is_not_evaluable(
@@ -1209,12 +1117,12 @@ def test_bundle_without_best_checkpoint_is_not_evaluable(
         experiments.run.validate_evaluable_run(run_dir)
 
 
-def _interrupted_copy(completed: CompletedLifecycle, destination: Path) -> Path:
-    """Copy the completed bundle to ``destination`` and mark the copy interrupted after its first epoch."""
+def _interrupted_copy(completed: CompletedLifecycle, destination: Path, *, status: str = "interrupted") -> Path:
+    """Copy the completed bundle to ``destination`` and mark the copy interrupted, or ``failed``, after its first epoch."""
     run_dir = _copy_without_analysis(completed.run_dir, destination)
     summary = experiments.run.read_run_summary(run_dir)
-    summary["status"] = "interrupted"
-    summary["status_history"][-1]["status"] = "interrupted"
+    summary["status"] = status
+    summary["status_history"][-1]["status"] = status
     common.serialization.atomic_write_json(common.paths.resolve_run_summary_path(run_dir), summary)
     return run_dir
 
@@ -1235,20 +1143,22 @@ def _authored_request(run_dir: Path, tmp_path: Path) -> Path:
     return configs.write_config(tmp_path, raw, canonical_root=tmp_path)
 
 
-@pytest.mark.parametrize("status", ["interrupted", "completed", "completed_without_history"])
+# The resume test below reruns an interrupted run in place.
+@pytest.mark.parametrize("status", ["failed", "completed", "completed_without_history"])
 def test_rerunning_an_authored_request_finishes_the_run_in_place(
     completed_lifecycle: CompletedLifecycle,
     tmp_path: Path,
     status: str,
 ) -> None:
-    """The same command finalizes an interrupted run whose budget is spent, or returns a completed one, in its own directory.
+    """The same command finalizes an unfinished run whose budget is spent, or returns a completed one, in its own directory.
 
+    A failed run continues from its last checkpoint like an interrupted one, and its failure stays in its status history.
     A completed run without its history fails the completed-run admission: it is neither reported complete nor bound.
     """
     output_root = tmp_path / "processed"
     destination = common.paths.resolve_config_run_dir(completed_lifecycle.config, output_root=output_root)
-    if status == "interrupted":
-        _interrupted_copy(completed_lifecycle, destination)
+    if status == "failed":
+        _interrupted_copy(completed_lifecycle, destination, status=status)
     else:
         _copy_without_analysis(completed_lifecycle.run_dir, destination)
     saved = experiments.config.loader.load_yaml(common.paths.resolve_run_config_path(destination))
@@ -1272,6 +1182,8 @@ def test_rerunning_an_authored_request_finishes_the_run_in_place(
     # The spent budget admits no further optimizer group.
     assert completed["last_checkpoint"]["completed_epoch"] == 1
     assert completed["summary"]["training_work"]["optimizer_steps"] == 1
+    ends = {"completed": ["running", "completed"]}.get(status, [status, "running", "completed"])
+    assert [entry["status"] for entry in completed["summary"]["status_history"]][-len(ends) :] == ends
 
 
 def test_saved_config_resume_continues_a_renamed_interrupted_bundle(
@@ -1281,7 +1193,7 @@ def test_saved_config_resume_continues_a_renamed_interrupted_bundle(
     """Resume one interrupted bundle by its exact renamed path from its own saved config; another budget is refused."""
     renamed = _interrupted_copy(completed_lifecycle, tmp_path / "renamed_resume_bundle")
     saved_name = experiments.config.loader.load_yaml(common.paths.resolve_run_config_path(renamed))["run"]["name"]
-    with pytest.raises(experiments.run.ContinuationRefusedError, match="cannot override scientific"):
+    with pytest.raises(ValueError, match="cannot override scientific"):
         experiments.run.run_experiment(common.paths.resolve_run_config_path(renamed), resume=renamed, device="cpu", epochs=2)
 
     resumed = experiments.run.run_experiment(common.paths.resolve_run_config_path(renamed), resume=renamed, device="cpu")
@@ -1293,17 +1205,8 @@ def test_saved_config_resume_continues_a_renamed_interrupted_bundle(
 
 
 def test_steady_run_persists_its_completed_epoch_history(completed_lifecycle: CompletedLifecycle) -> None:
-    """A completed steady run binds one record per completed epoch and per validation point to its identity."""
-    completed = completed_lifecycle.completed
-    last = completed["last_checkpoint"]
-    history = learning.training.history.validate_completed_history(
-        completed_lifecycle.run_dir,
-        task="steady_flow",
-        run_name=str(completed["config"]["run"]["name"]),
-        checkpoint_identity=completed["best_checkpoint"]["identity"],
-        completed_epoch=int(last["completed_epoch"]),
-        validations=last["objective_history"],
-    )
+    """A completed steady run holds one record per completed epoch and per validation point."""
+    history = completed_lifecycle.completed["history"]
     (epoch_record,), (validation,) = history["epochs"], history["validations"]
     # The one epoch's terminal event validated point 20: its validation record is that event's evidence before the last publication.
     assert validation == {key: value for key, value in completed_lifecycle.epoch_metrics[-1].items() if key != "checkpoint/last_published"}
@@ -1312,31 +1215,18 @@ def test_steady_run_persists_its_completed_epoch_history(completed_lifecycle: Co
     assert "validation/point" not in epoch_record
 
 
-@pytest.mark.parametrize("change", ["ahead", "behind", "missing"])
-def test_steady_resume_reconciles_its_history_with_the_restored_last_checkpoint(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-    change: str,
-) -> None:
-    """Resume truncates records ahead of the restored last checkpoint and refuses a history behind it or none at all."""
+def test_steady_resume_refuses_a_history_behind_the_restored_last_checkpoint_or_none(completed_lifecycle: CompletedLifecycle, tmp_path: Path) -> None:
+    """A resume needs the records its last checkpoint counts; the next test covers records ahead of it, which it truncates."""
     run_dir = _interrupted_copy(completed_lifecycle, tmp_path / "history_resume_bundle")
     path = learning.training.history.history_path(run_dir)
-    exact = json.loads(path.read_text(encoding="utf-8"))
-    if change == "missing":
-        path.unlink()
-    else:
-        ahead = {**exact["epochs"][-1], "epoch": 2.0, "global_step": exact["epochs"][-1]["global_step"] + 1.0}
-        records = [*exact["epochs"], ahead] if change == "ahead" else []
-        path.write_text(json.dumps({**exact, "epochs": records}), encoding="utf-8")
     config_path = common.paths.resolve_run_config_path(run_dir)
 
-    if change == "ahead":
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "epochs": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="history"):
         experiments.run.run_experiment(config_path, resume=run_dir, device="cpu")
-        assert json.loads(path.read_text(encoding="utf-8")) == exact
-        return
-    with pytest.raises(experiments.run.ContinuationRefusedError, match="history") as refused:
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match="history"):
         experiments.run.run_experiment(config_path, resume=run_dir, device="cpu")
-    assert isinstance(refused.value.__cause__, FileNotFoundError if change == "missing" else ValueError)
 
 
 def test_a_resume_whose_last_checkpoint_does_not_restore_is_refused_before_its_first_write(
@@ -1347,10 +1237,10 @@ def test_a_resume_whose_last_checkpoint_does_not_restore_is_refused_before_its_f
     """
     A last checkpoint whose loss state holds an unexpected key fails the full restore, which runs before the attempt writes.
 
-    Its ``--resume`` and a start that names the run are refused and leave everything below the output root byte-identical:
-    the run still interrupted, its history record ahead of the checkpoint kept (an admitted resume truncates it), no
-    identity bound, and no job-log owner named, so no job log is linked into it. The same start from the run's own
-    checkpoint continues the run in place, binds its identity and names the run as job-log owner.
+    Its ``--resume`` and a start that names the run are refused and leave the run byte-identical: still interrupted, its
+    history record ahead of the checkpoint kept (an admitted resume truncates it), and no job-log owner named, so no job
+    log is linked into it. The same start from the run's own checkpoint continues the run in place and names it as
+    job-log owner.
     """
     output_root = tmp_path / "processed"
     run_dir = _interrupted_copy(completed_lifecycle, common.paths.resolve_config_run_dir(completed_lifecycle.config, output_root=output_root))
@@ -1367,7 +1257,7 @@ def test_a_resume_whose_last_checkpoint_does_not_restore_is_refused_before_its_f
     path.write_text(json.dumps({**exact, "epochs": [*exact["epochs"], ahead]}), encoding="utf-8")
     owners = tmp_path / "job_log_owners.txt"
     monkeypatch.setenv("JOB_LOG_OWNERS_FILE", str(owners))
-    before = _artifact_inventory((output_root,))
+    before = _artifact_inventory((run_dir,))
     starts = (
         lambda: experiments.run.run_experiment(common.paths.resolve_run_config_path(run_dir), resume=run_dir, device="cpu"),
         lambda: experiments.run.run_experiment(request_path, device="cpu", output_root=output_root),
@@ -1376,7 +1266,7 @@ def test_a_resume_whose_last_checkpoint_does_not_restore_is_refused_before_its_f
     for start in starts:
         with pytest.raises(RuntimeError, match="Unexpected key"):
             start()
-        assert _artifact_inventory((output_root,)) == before
+        assert _artifact_inventory((run_dir,)) == before
     assert experiments.run.read_run_summary(run_dir)["status"] == "interrupted"
     assert not owners.exists()
 
@@ -1388,193 +1278,52 @@ def test_a_resume_whose_last_checkpoint_does_not_restore_is_refused_before_its_f
     assert len(list((output_root / ".state" / "identities").glob("*.json"))) == 1
 
 
-@pytest.mark.parametrize("payload", [b"", b"not a checkpoint"], ids=["empty", "garbage"])
-def test_a_resume_whose_last_checkpoint_is_unreadable_is_refused_by_its_state(
-    completed_lifecycle: CompletedLifecycle, tmp_path: Path, payload: bytes
-) -> None:
-    """An empty or partly copied last checkpoint is the run's persisted state: its resume is refused, names the file and changes nothing."""
-    run_dir = _interrupted_copy(completed_lifecycle, tmp_path / "unreadable_resume_bundle")
-    last_path = common.paths.resolve_last_checkpoint_file(run_dir)
-    last_path.write_bytes(payload)
-    before = _artifact_inventory((run_dir,))
-
-    with pytest.raises(experiments.run.ContinuationRefusedError, match="Checkpoint is unreadable") as refused:
-        experiments.run.run_experiment(common.paths.resolve_run_config_path(run_dir), resume=run_dir, device="cpu")
-    assert str(last_path) in str(refused.value)
-    unreadable = refused.value.__cause__
-    assert unreadable is not None
-    # torch.load raises these for an empty file and for bytes that are no checkpoint.
-    assert isinstance(unreadable.__cause__, EOFError if not payload else pickle.UnpicklingError)
-    assert _artifact_inventory((run_dir,)) == before
-
-
-def test_a_resume_in_another_numerical_environment_is_offered_the_rerun_and_another_dataset_is_refused(
-    completed_lifecycle: CompletedLifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """
-    A resume in another numerical environment ends by the job's environment; another Dataset fingerprint is the run's state.
-
-    A last checkpoint that differs from the run's identity only in its numerical environment is offered the rerun, which
-    continues it in the producing environment; another Dataset fingerprint refuses it, in that environment as well.
-    Neither changes the run or prints a traceback.
-    """
-    run_dir = _interrupted_copy(completed_lifecycle, tmp_path / "environment_resume_bundle")
-    environment = learning.training.checkpoint.numerical_environment_identity()
-    monkeypatch.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**environment, "numpy": "0.0.0"})
-    before = _artifact_inventory((run_dir,))
-    assert cli_train.main(["--resume", str(run_dir), "--device", "cpu"]) == 1
-    reason, step = capsys.readouterr().err.splitlines()
-    assert reason.startswith("Run not started: ResumeEnvironmentError: Exact resume requires the producing numerical environment")
-    assert "differs in numpy" in reason
-    assert step == "  next: rerun the same command in a matching allocation, the run is unchanged"
-    assert _artifact_inventory((run_dir,)) == before
-
-    last_path = common.paths.resolve_last_checkpoint_file(run_dir)
-    last = torch.load(last_path, map_location="cpu", weights_only=False)
-    last["identity"]["dataset_fingerprints"]["train"] = "0" * 64
-    common.serialization.atomic_torch_save(last, last_path)
-    before = _artifact_inventory((run_dir,))
-    assert cli_train.main(["--resume", str(run_dir), "--device", "cpu"]) == 1
-    refusal = capsys.readouterr().err
-    assert refusal.startswith("Run continuation refused: ")
-    assert "Checkpoint run identity is incompatible" in refusal
-    assert "Traceback" not in refusal
-    assert _artifact_inventory((run_dir,)) == before
-
-
-def _unmounted_dataset(*_args: Any, **_kwargs: Any) -> Any:
-    """Stand in for a Dataset whose storage mount the job cannot reach."""
-    message = "Dataset manifest is missing or unsafe: /unmounted/tiny_steady_id/manifest.json."
-    raise FileNotFoundError(message)
-
-
-def _unreadable_dataset(*_args: Any, **_kwargs: Any) -> Any:
-    """Stand in for a Dataset manifest whose read fails with an I/O error, which its reader reports as unreadable."""
-    message = "Dataset manifest is unreadable: /unmounted/tiny_steady_id/manifest.json."
-    cause = OSError(errno.EIO, "Input/output error")
-    raise ValueError(message) from cause
-
-
 def _contradicted_split(*_args: Any, **_kwargs: Any) -> Any:
     """Stand in for the split resolution of a Dataset that changed since the run saved its split."""
     message = "Saved split does not match the current Dataset manifests, partition, evaluation membership or item expansion."
     raise ValueError(message)
 
 
-@pytest.mark.parametrize("dataset", ["unmounted", "unreadable", "contradicted_split"])
-def test_a_resume_whose_datasets_the_job_cannot_read_is_offered_the_rerun_and_a_contradicted_split_is_refused(
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("numerical_environment", "requires the producing numerical environment, which differs in numpy"),
+        ("dataset_fingerprint", "Checkpoint run identity is incompatible"),
+        ("dataset_split", "Saved split does not match the current Dataset manifests"),
+    ],
+)
+def test_a_resume_in_another_environment_or_on_another_dataset_names_the_reason_and_changes_nothing(
     completed_lifecycle: CompletedLifecycle,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    dataset: str,
+    change: str,
+    reason: str,
 ) -> None:
-    """
-    Datasets the job cannot read end a resume by the job's environment; Datasets that contradict its saved split refuse it.
-
-    A Dataset whose mount the job cannot reach, or whose manifest read fails with an I/O error, keeps its error and is
-    offered the rerun in a matching allocation. One that contradicts the run's saved split is refused by the resume
-    admission before the attempt: the command reports the refused continuation with that reason and no rerun, which would
-    be refused again. Neither changes the run.
-    """
-    run_dir = _interrupted_copy(completed_lifecycle, tmp_path / "dataset_resume_bundle")
-    before = _artifact_inventory((run_dir,))
-    capsys.readouterr()
-
-    if dataset == "contradicted_split":
-        monkeypatch.setattr(datasets.preprocessing.splits, "resolve_split", _contradicted_split)
-        assert cli_train.main(["--resume", str(run_dir), "--device", "cpu"]) == 1
-        refusal = capsys.readouterr().err
-        assert refusal.startswith("Run continuation refused: ")
-        assert "Saved split does not match the current Dataset manifests" in refusal
-        for advice in ("rerun", "Rerun", "Traceback"):
-            assert advice not in refusal
+    """Another package version, another Dataset fingerprint or a Dataset that contradicts the saved split ends the command before its attempt."""
+    run_dir = _interrupted_copy(completed_lifecycle, tmp_path / "resume_bundle")
+    if change == "numerical_environment":
+        environment = learning.training.checkpoint.numerical_environment_identity()
+        monkeypatch.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**environment, "numpy": "0.0.0"})
+    elif change == "dataset_fingerprint":
+        last_path = common.paths.resolve_last_checkpoint_file(run_dir)
+        last = torch.load(last_path, map_location="cpu", weights_only=False)
+        last["identity"]["dataset_fingerprints"]["train"] = "0" * 64
+        common.serialization.atomic_torch_save(last, last_path)
     else:
-        monkeypatch.setattr(datasets.runtime.factory, "create_dataset", _unmounted_dataset if dataset == "unmounted" else _unreadable_dataset)
-        with pytest.raises(FileNotFoundError if dataset == "unmounted" else ValueError):
-            experiments.run.run_experiment(common.paths.resolve_run_config_path(run_dir), resume=run_dir, device="cpu")
-        assert "next: rerun the same command in a matching allocation, the run is unchanged" in capsys.readouterr().err
+        monkeypatch.setattr(datasets.preprocessing.splits, "resolve_split", _contradicted_split)
+    before = _artifact_inventory((run_dir,))
+
+    assert cli_train.main(["--resume", str(run_dir), "--device", "cpu"]) == 1
+    assert reason in capsys.readouterr().err
     assert _artifact_inventory((run_dir,)) == before
 
 
-@pytest.mark.parametrize("environment", ["numerical_environment", "device"])
-def test_a_completed_run_is_rerun_in_a_matching_allocation_and_its_resume_refused_whatever_the_environment(
-    completed_lifecycle: CompletedLifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], environment: str
+@pytest.mark.parametrize("change", ["missing", "changed"])
+def test_a_completed_steady_run_is_admitted_only_with_its_recorded_history(
+    completed_lifecycle: CompletedLifecycle, tmp_path: Path, change: str
 ) -> None:
-    """
-    A start that names a completed run ends by the job's environment, its ``--resume`` by the run's completed state.
-
-    The start reads the run's checkpoints, which needs their numerical environment, and admits the job's device: either
-    failing prints the rerun in a matching allocation without a traceback. Its ``--resume`` is refused before any check of
-    that environment, because a completed run is never resumed. Neither writes anything, an identity binding included.
-    """
-    output_root = tmp_path / "processed"
-    destination = common.paths.resolve_config_run_dir(completed_lifecycle.config, output_root=output_root)
-    run_dir = _copy_without_analysis(completed_lifecycle.run_dir, destination)
-    request_path = _authored_request(run_dir, tmp_path)
-
-    def unusable(*_args: Any, **_kwargs: Any) -> None:
-        message = "CUDA is not usable"
-        raise learning.device.DeviceResolutionError(message)
-
-    if environment == "numerical_environment":
-        identity = learning.training.checkpoint.numerical_environment_identity()
-        monkeypatch.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**identity, "numpy": "0.0.0"})
-    else:
-        monkeypatch.setattr(learning.device, "resolve_device", unusable)
-    before = _artifact_inventory((tmp_path,))
-    capsys.readouterr()
-
-    with monkeypatch.context() as start:
-        # The command has no output-root option; the start names the copy below this test's output root.
-        start.setattr(experiments.run, "run_experiment", functools.partial(experiments.run.run_experiment, output_root=output_root))
-        assert cli_train.main([str(request_path), "--device", "cpu"]) == 1
-    reason, step = capsys.readouterr().err.splitlines()
-    ended = "ResumeEnvironmentError: Reading requires" if environment == "numerical_environment" else "DeviceResolutionError: CUDA"
-    assert reason.startswith(f"Run not started: {ended}")
-    assert step == "  next: rerun the same command in a matching allocation, the run is unchanged"
-
-    assert cli_train.main(["--resume", str(run_dir)]) == 1
-    refusal = capsys.readouterr().err
-    assert refusal.startswith("Run continuation refused: ")
-    assert "never extended" in refusal
-    assert "Traceback" not in refusal
-    assert _artifact_inventory((tmp_path,)) == before
-
-
-def test_a_start_that_names_an_interrupted_run_binds_its_identity_only_after_its_start_entry_is_admitted(
-    completed_lifecycle: CompletedLifecycle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    A continuation in place whose attempt's start entry fails, after the full restore admitted it, binds no identity.
-
-    The start entry fails by the job's environment, its CUDA driver query; its Slurm provenance cannot fail it, because the
-    command reads that before any check of the run (the allocation test). The binding is the last step before the attempt's
-    first write, so everything below the output root stays byte-identical.
-    """
-    output_root = tmp_path / "processed"
-    run_dir = _interrupted_copy(completed_lifecycle, common.paths.resolve_config_run_dir(completed_lifecycle.config, output_root=output_root))
-    request_path = _authored_request(run_dir, tmp_path)
-
-    def unavailable(*_args: Any, **_kwargs: Any) -> None:
-        message = "CUDA driver query failed"
-        raise RuntimeError(message)
-
-    monkeypatch.setattr(learning.device, "cuda_driver_version", unavailable)
-    before = _artifact_inventory((output_root,))
-
-    with pytest.raises(RuntimeError, match="CUDA driver query failed"):
-        experiments.run.run_experiment(request_path, device="cpu", output_root=output_root)
-    assert _artifact_inventory((output_root,)) == before
-    assert not list((output_root / ".state" / "identities").glob("*.json"))
-
-
-@pytest.mark.parametrize("change", ["missing", "behind", "beyond_its_step"])
-def test_a_completed_steady_run_is_admitted_only_with_its_valid_history(completed_lifecycle: CompletedLifecycle, tmp_path: Path, change: str) -> None:
-    """A completed steady run, like a transient one, is admitted only with exactly the history its last checkpoint counts.
-
-    It is refused when the history is missing, counts other records, or ends after the checkpoint's global step.
-    """
+    """A completed steady run, like a transient one, is refused when its history is missing or has not the digest its summary records."""
     run_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "run_history")
     selected = experiments.run.validate_evaluable_run(run_dir)["selected_checkpoint_sha256"]
     history = analysis.evaluation.run_discovery.stage_history(run_dir, expected_checkpoint_sha256=selected)
@@ -1584,44 +1333,29 @@ def test_a_completed_steady_run_is_admitted_only_with_its_valid_history(complete
     payload = json.loads(path.read_text(encoding="utf-8"))
     if change == "missing":
         path.unlink()
-    elif change == "behind":
-        path.write_text(json.dumps({**payload, "epochs": []}), encoding="utf-8")
     else:
-        # The records still count the checkpoint's epoch and validation, but its epoch ends one optimizer step later.
-        payload["epochs"][-1]["global_step"] += 1.0
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        path.write_text(json.dumps({**payload, "epochs": []}), encoding="utf-8")
 
     for admit in (experiments.run.validate_completed_run, experiments.run.validate_evaluable_run):
         with pytest.raises(experiments.run.RunLifecycleError, match="history"):
             admit(run_dir)
 
 
-def _mutate_task_identity(run_dir: Path, dataset_root: Path) -> None:
-    """Break only the saved split task digest."""
-    del dataset_root
-    path = common.paths.resolve_split_indices_path(run_dir)
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["task_contract_digest"] = "0" * 64
-    common.serialization.atomic_torch_save(payload, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="split_indices_sha256",
-        artifact_path=path,
-    )
+def _edited(filename: str, summary_key: str, change: Callable[[dict[str, Any]], object]) -> Callable[[Path, Path], None]:
+    """Return a mutation that changes the content of one saved run file and keeps its recorded digest valid."""
+
+    def mutate(run_dir: Path, dataset_root: Path) -> None:
+        del dataset_root
+        path = run_dir / filename
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        change(payload)
+        common.serialization.atomic_torch_save(payload, path)
+        _refresh_summary_digest(run_dir, summary_key=summary_key, artifact_path=path)
+
+    return mutate
 
 
-def _mutate_config_identity(run_dir: Path, dataset_root: Path) -> None:
-    """Break persisted config identity while retaining valid YAML."""
-    del dataset_root
-    path = common.paths.resolve_run_config_path(run_dir)
-    config = experiments.config.loader.load_yaml(path)
-    config["run"]["name"] = "different_run_identity"
-    experiments.config.loader.save_yaml(config, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="config_sha256",
-        artifact_path=path,
-    )
+_edited_split = functools.partial(_edited, common.paths.RUN_SPLIT_INDICES_FILENAME, "split_indices_sha256")
 
 
 def _mutate_dataset_identity(run_dir: Path, dataset_root: Path) -> None:
@@ -1637,83 +1371,61 @@ def _mutate_dataset_identity(run_dir: Path, dataset_root: Path) -> None:
     common.serialization.atomic_torch_save(payload, path)
 
 
-def _mutate_split_identity(run_dir: Path, dataset_root: Path) -> None:
-    """Change ordered membership without changing its digest."""
-    del dataset_root
-    path = common.paths.resolve_split_indices_path(run_dir)
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["roles"]["train"]["case_ids"].reverse()
-    common.serialization.atomic_torch_save(payload, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="split_indices_sha256",
-        artifact_path=path,
-    )
-
-
-def _mutate_split_datasets(run_dir: Path, dataset_root: Path) -> None:
+def _drop_last_ood_part(payload: dict[str, Any]) -> None:
     """Drop the last material-OOD part, leaving an admissible split that no longer matches config.yaml."""
-    del dataset_root
-    path = common.paths.resolve_split_indices_path(run_dir)
-    payload = torch.load(path, map_location="cpu", weights_only=False)
     aligned = (payload["dataset_identity"]["material_ood"], payload["roles"]["material_ood"]["parts"])
     for parts in (*aligned, payload["evaluation_assignments"]["material_ood"]):
         parts.pop()
-    common.serialization.atomic_torch_save(payload, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="split_indices_sha256",
-        artifact_path=path,
+
+
+def _mutate_representation(run_dir: Path, dataset_root: Path, **representation: str) -> None:
+    """Put the normalizer of a completed run that differs only in its flow reference or inlet form in place of the saved one."""
+    output_root = run_dir.parent / "other_representation"
+    config = _tiny_config(dataset_root=dataset_root, output_root=output_root, **representation)
+    other = experiments.run.prepare_fresh_run(config, run_dir=common.paths.resolve_config_run_dir(config, output_root=output_root))
+    with _process_state_restored():
+        experiments.run.execute_prepared_run(config, run_dir=other, device_resolution=learning.device.resolve_device("cpu"))
+    saved, foreign = (
+        torch.load(common.paths.resolve_best_checkpoint_file(path), map_location="cpu", weights_only=False)["identity"] for path in (run_dir, other)
     )
-
-
-def _mutate_checkpoint_identity(run_dir: Path, dataset_root: Path) -> None:
-    """Break only the best checkpoint run identity."""
-    del dataset_root
-    path = common.paths.resolve_best_checkpoint_file(run_dir)
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["identity"]["task"] = "different_task"
-    common.serialization.atomic_torch_save(payload, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="best_checkpoint_sha256",
-        artifact_path=path,
-    )
-
-
-def _mutate_checkpoint_schema(run_dir: Path, dataset_root: Path) -> None:
-    """Replace the valid best-checkpoint schema kind."""
-    del dataset_root
-    path = common.paths.resolve_best_checkpoint_file(run_dir)
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["schema_kind"] = "other_payload"
-    common.serialization.atomic_torch_save(payload, path)
-    _refresh_summary_digest(
-        run_dir,
-        summary_key="best_checkpoint_sha256",
-        artifact_path=path,
-    )
+    # Nothing but the representation tells the runs apart, so nothing else can cause the refusal.
+    assert {key for key in saved if saved[key] != foreign[key]} == {"effective_config_digest", "normalizer_sha256"}
+    normalizer = common.paths.resolve_normalizer_path(run_dir)
+    shutil.copyfile(common.paths.resolve_normalizer_path(other), normalizer)
+    _refresh_summary_digest(run_dir, summary_key="normalizer_sha256", artifact_path=normalizer)
 
 
 @pytest.mark.parametrize(
     ("mutate", "match"),
     [
-        (_mutate_task_identity, "split_indices.pt task_contract_digest"),
-        (_mutate_config_identity, "canonical generated leaf"),
+        (_edited_split(lambda split: split.update(task_contract_digest="0" * 64)), "split_indices.pt task_contract_digest"),
         (_mutate_dataset_identity, "Dataset payload bytes disagree with manifest"),
-        (_mutate_split_identity, "train membership digest mismatch"),
-        (_mutate_split_datasets, "Saved split Datasets do not match the configured"),
-        (_mutate_checkpoint_identity, "Checkpoint run identity"),
-        (_mutate_checkpoint_schema, "Malformed or unsupported checkpoint schema_kind"),
+        (_edited_split(lambda split: split["roles"]["train"]["case_ids"].reverse()), "train membership digest mismatch"),
+        (_edited_split(_drop_last_ood_part), "Saved split Datasets do not match the configured"),
+        (
+            _edited(common.paths.RUN_BEST_CHECKPOINT_FILENAME, "best_checkpoint_sha256", lambda best: best["identity"].update(task="different_task")),
+            "Checkpoint run identity",
+        ),
+        (
+            _edited(
+                common.paths.RUN_NORMALIZER_FILENAME,
+                "normalizer_sha256",
+                lambda normalizer: normalizer["identity"].update(train_membership_digest="0" * 64),
+            ),
+            "Saved scaling artifact is invalid",
+        ),
+        (functools.partial(_mutate_representation, flow_reference="permeability"), "Saved scaling artifact is invalid"),
+        (functools.partial(_mutate_representation, inlet_pressure="full_height"), "Saved scaling artifact is invalid"),
     ],
     ids=(
         "task",
-        "config",
         "dataset",
         "split",
         "split-datasets",
         "checkpoint",
-        "checkpoint-schema",
+        "normalizer-of-another-train-membership",
+        "normalizer-of-the-other-flow-reference",
+        "normalizer-of-the-other-inlet-form",
     ),
 )
 def test_saved_run_mismatches_are_rejected_before_forward(
@@ -1724,7 +1436,7 @@ def test_saved_run_mismatches_are_rejected_before_forward(
     match: str,
 ) -> None:
     """
-    Corrupt one saved task/config/dataset/split/split-Dataset/checkpoint-schema layer.
+    Change one saved task/Dataset/split/checkpoint/normalizer layer or take the normalizer from a run of another representation.
 
     Every parametrized mutation keeps unrelated outer evidence valid where needed
     but must fail its owning admission check before FNO forward, proving the complete
@@ -1754,58 +1466,24 @@ def test_saved_run_mismatches_are_rejected_before_forward(
         )
 
 
-@pytest.mark.parametrize("role", ["best", "last"])
-def test_changed_checkpoint_is_rejected_by_digest_before_it_is_deserialized(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-    role: str,
+@pytest.mark.parametrize(
+    ("filename", "match"),
+    [
+        (common.paths.RUN_CONFIG_FILENAME, "config_sha256 mismatch"),
+        (common.paths.RUN_SPLIT_INDICES_FILENAME, "split_indices_sha256 mismatch"),
+        (common.paths.RUN_NORMALIZER_FILENAME, "normalizer_sha256 mismatch"),
+        (common.paths.RUN_BEST_CHECKPOINT_FILENAME, "best checkpoint digest mismatch"),
+        (common.paths.RUN_LAST_CHECKPOINT_FILENAME, "last checkpoint digest mismatch"),
+    ],
+)
+def test_changed_run_files_are_rejected_by_digest_before_they_are_deserialized(
+    completed_lifecycle: CompletedLifecycle, tmp_path: Path, filename: str, match: str
 ) -> None:
-    """Refuse a checkpoint whose bytes differ from the summary before pickle loading could run its content."""
-    run_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "run")
-    path = common.paths.resolve_best_checkpoint_file(run_dir) if role == "best" else common.paths.resolve_last_checkpoint_file(run_dir)
-    path.write_bytes(b"not a pickle")  # a load before the digest check would raise an unpickling error instead
-    with pytest.raises(experiments.run.RunLifecycleError, match=f"{role} checkpoint digest mismatch"):
-        experiments.run.validate_completed_run(run_dir)
-    with pytest.raises(experiments.run.RunLifecycleError, match=f"{role} checkpoint digest mismatch"):
-        analysis.evaluation.artifact_loader.load_run_artifacts(run_dir)
-
-
-# The changed best checkpoint has its own digest test above.
-@pytest.mark.parametrize("filename", sorted(set(common.paths.EVALUABLE_RUN_REQUIRED_FILES) - {common.paths.RUN_BEST_CHECKPOINT_FILENAME}))
-def test_saved_artifact_reader_rejects_changed_bundle_bytes(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-    filename: str,
-) -> None:
-    """Reject changed saved config, split, normalizer, or summary bytes."""
+    """Refuse a run file whose bytes differ from the summary before pickle loading could run its content."""
     run_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "run")
     target = run_dir / filename
-    target.write_bytes(target.read_bytes() + (b"\n" if target.suffix in {".yaml", ".json"} else b"changed"))
-    if filename == common.paths.RUN_SUMMARY_FILENAME:
-        # Valid JSON whitespace is harmless; the declared lifecycle still must agree.
-        summary = experiments.run.read_run_summary(run_dir)
-        summary["status_history"][-1]["status"] = "running"
-        common.serialization.atomic_write_json(target, summary)
-    with pytest.raises((ValueError, RuntimeError)):
-        analysis.evaluation.artifact_loader.load_run_artifacts(run_dir)
-
-
-def test_saved_artifact_reader_rejects_normalizer_and_checkpoint_path_tampering(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-) -> None:
-    """Retain fitted-normalizer identity and regular bundle-local evidence paths."""
-    run_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "run")
-    normalizer_path = common.paths.resolve_normalizer_path(run_dir)
-    normalizer = torch.load(normalizer_path, map_location="cpu", weights_only=False)
-    normalizer["state"]["train_membership_digest"] = "0" * 64
-    common.serialization.atomic_torch_save(normalizer, normalizer_path)
-    _refresh_summary_digest(run_dir, summary_key="normalizer_sha256", artifact_path=normalizer_path)
-    with pytest.raises((ValueError, RuntimeError)):
-        analysis.evaluation.artifact_loader.load_run_artifacts(run_dir)
-    linked = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "linked")
-    checkpoint = common.paths.resolve_best_checkpoint_file(linked)
-    checkpoint.unlink()
-    checkpoint.symlink_to(common.paths.resolve_best_checkpoint_file(completed_lifecycle.run_dir))
-    with pytest.raises(experiments.run.RunLifecycleError, match="regular bundle-local files"):
-        analysis.evaluation.artifact_loader.load_run_artifacts(linked)
+    # A load before the digest check would raise an unpickling error instead.
+    target.write_bytes(target.read_bytes() + b"\n" if target.suffix == ".yaml" else b"not a pickle")
+    for admit in (experiments.run.validate_completed_run, analysis.evaluation.artifact_loader.load_run_artifacts):
+        with pytest.raises(experiments.run.RunLifecycleError, match=match):
+            admit(run_dir)

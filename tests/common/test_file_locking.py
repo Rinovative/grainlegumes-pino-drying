@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check that a held exclusive or shared lock blocks another process's POSIX write lock until it is released
-  - Check that another process's POSIX write lock makes both fail-fast leases report contention and the probe report a writer
+  - Check that another process's POSIX write lock makes both fail-fast leases report contention
 
 Design principles:
   - Another process's ``lockf`` lock stands in for the POSIX lock the NFS server holds on behalf of a compute node
@@ -60,8 +60,8 @@ def test_a_held_lock_blocks_the_posix_lock_the_file_server_takes_for_another_nod
     assert _another_process_takes_lockf(path)
 
 
-def test_a_posix_lock_of_another_process_is_contention_for_every_lease_and_the_probe(tmp_path: Path) -> None:
-    """A writer lock held for another node is seen here: both fail-fast leases raise and the probe reports a writer until it ends."""
+def test_a_posix_lock_of_another_process_is_contention_for_every_lease(tmp_path: Path) -> None:
+    """A writer lock held for another node is seen here: both fail-fast leases raise until it ends."""
     path = tmp_path / "campaign.lock"
     path.touch()
     holder = subprocess.Popen(  # noqa: S603 -- test-owned lock holder
@@ -70,13 +70,11 @@ def test_a_posix_lock_of_another_process_is_contention_for_every_lease_and_the_p
     try:
         assert holder.stdout is not None
         assert holder.stdout.readline() == "held\n"
-        assert common.locking.file_lock_is_active(path)
         for lease in (common.locking.exclusive_file_lock, common.locking.shared_file_lock):
             with pytest.raises(common.locking.FileLockUnavailableError), lease(path, blocking=False):
                 pytest.fail("a lease must not be granted while another process holds the writer lock")
     finally:
         holder.communicate("", timeout=60)
     assert holder.returncode == 0
-    assert not common.locking.file_lock_is_active(path)
     with common.locking.exclusive_file_lock(path, blocking=False):
-        assert common.locking.file_lock_is_active(path)
+        pass

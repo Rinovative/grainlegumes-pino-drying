@@ -52,6 +52,7 @@ INFRASTRUCTURE_MODULES: Mapping[str, str] = MappingProxyType(
         "common/common_identity_registry.py": "one-owner registry of content digests; the digests it stores decide identity",
         "experiments/experiments_console.py": "console reporting of lifecycle payloads only",
         "experiments/experiments_tracking.py": "optional external tracking observer of local state",
+        "experiments/experiments_wandb_schema.py": "names of reported metric values; it computes none",
         "experiments/experiments_run_registry.py": "run-directory bookkeeping; the resolved-config digest decides identity",
         "experiments/experiments_run_identity.py": "run identity evidence is recorded, not recomputed from code",
         "experiments/experiments_run_source_binding.py": "execution-tree selection from saved sessions, bound by the frozen source tree",

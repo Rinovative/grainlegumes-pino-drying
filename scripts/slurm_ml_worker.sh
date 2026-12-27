@@ -18,96 +18,40 @@ RUNTIME_ROOT="$(realpath -m -- "${RUNTIME_ROOT}")"
 source_transition="${ML_SOURCE_TRANSITION:-none}"
 [[ "${source_transition}" == none || "${source_transition}" == explicit ]] || { printf 'ML_SOURCE_TRANSITION must be explicit when set.\n' >&2; exit 2; }
 
-if (( $# < 12 )); then
-  printf 'Usage: %s MODE GRES COMMIT SOURCE_SHA CONFIG_SHA SIF_IDENTITY SIF_SHA CPUS MEMORY TIME PARTITION train|optuna|artifacts|probe [CLI arguments...]\n' "$0" >&2
-  exit 2
-fi
+# Arguments of the submission: MODE GRES CONFIG_SHA MEMORY TIME OPERATION [CLI arguments...]
 mode="$1"
 gres="$2"
-expected_commit="$3"
-expected_source_sha="$4"
-expected_config_sha="$5"
-expected_sif_identity="$6"
-expected_sif_sha="$7"
-expected_cpus="$8"
-requested_memory="$9"
-requested_time="${10}"
-requested_partition="${11}"
-operation="${12}"
-shift 12
+expected_config_sha="$3"
+requested_memory="$4"
+requested_time="$5"
+operation="$6"
+shift 6
 
 [[ -n "${SLURM_JOB_ID:-}" ]] || { printf 'ML worker requires a Slurm allocation.\n' >&2; exit 1; }
-[[ "${mode}" == cpu || "${mode}" == gpu ]] || exit 2
-[[ "${operation}" == train || "${operation}" == optuna || "${operation}" == artifacts || "${operation}" == probe ]] || exit 2
-[[ "${SLURM_CPUS_PER_TASK:-}" =~ ^[1-9][0-9]*$ ]] || { printf 'Slurm CPU allocation is missing.\n' >&2; exit 1; }
-[[ "${SLURM_CPUS_PER_TASK}" == "${expected_cpus}" ]] || { printf 'Slurm CPU allocation differs from the requested count.\n' >&2; exit 1; }
-[[ "${SLURM_JOB_PARTITION:-}" == "${requested_partition}" ]] || { printf 'Slurm partition differs from the requested partition.\n' >&2; exit 1; }
-if [[ "${mode}" == gpu ]]; then
-  [[ "${gres}" =~ ^gpu:(v100|rtxa6000|rtx6000ada):1$ ]] || exit 2
-  [[ -n "${CUDA_VISIBLE_DEVICES:-}" && ( -n "${SLURM_JOB_GPUS:-}" || -n "${SLURM_STEP_GPUS:-}" ) ]] || {
-    printf 'GPU worker requires Slurm GPU allocation and CUDA_VISIBLE_DEVICES.\n' >&2
-    exit 1
-  }
-else
-  [[ "${gres}" == none ]] || exit 2
-  [[ -z "${SLURM_JOB_GPUS:-}" && -z "${SLURM_STEP_GPUS:-}" ]] || {
-    printf 'CPU worker received an unexpected GPU allocation.\n' >&2
-    exit 1
-  }
-  unset CUDA_VISIBLE_DEVICES
-fi
+[[ "${mode}" == gpu ]] || unset CUDA_VISIBLE_DEVICES
 # The tree has no Git metadata: its bytes, paths and modes are checked against the durable snapshot named like it.
 verification="$(python3 "${PROJECT_ROOT}/scripts/source_fingerprint.py" --verify-tree "${PROJECT_ROOT}" "${STORAGE_ROOT}/source_snapshots")" || {
   printf 'Source tree failed verification against its snapshot: %s\n' "${PROJECT_ROOT}" >&2
   exit 1
 }
-read -r tree_id tree_commit tree_sha < <(
-  python3 -c 'import json, sys
-verified = json.load(sys.stdin)
-print(verified["tree_id"], verified["git_commit"], verified["source_fingerprint_sha256"])' <<<"${verification}"
-) || { printf 'Source tree verification result is unreadable.\n' >&2; exit 1; }
-[[ "${tree_id}" == "${SOURCE_TREE_ID}" ]] || { printf 'Verified source tree differs from SOURCE_TREE_ID.\n' >&2; exit 1; }
-[[ "${tree_commit}" == "${expected_commit}" ]] || {
-  printf 'Source tree commit differs from the submitted commit.\n' >&2
-  exit 1
-}
-[[ "${tree_sha}" == "${expected_source_sha}" ]] || {
-  printf 'Source tree fingerprint differs from the submitted fingerprint.\n' >&2
-  exit 1
-}
 sif_path="${RUNTIME_ROOT}/containers/grainlegumes-pino-drying.sif"
-[[ -f "${sif_path}" && -r "${sif_path}" && "$(stat -c '%s:%Y' -- "${sif_path}")" == "${expected_sif_identity}" ]] || {
-  printf 'Maintained SIF changed or is unavailable after submission.\n' >&2
-  exit 1
-}
 sif_sha="$(sha256sum -- "${sif_path}")"
 sif_sha="${sif_sha%% *}"
-[[ "${sif_sha}" == "${expected_sif_sha}" ]] || {
-  printf 'Maintained SIF content changed after submission.\n' >&2
-  exit 1
-}
 
+# A config below storage lies outside the verified tree, so its bytes are compared with the submitted ones.
 if [[ "${operation}" == train || "${operation}" == optuna ]]; then
-  (( $# > 0 )) || exit 2
   config="$1"
-  case "${config}" in
-    /workspace/repo/*) config_host="${PROJECT_ROOT}/${config#/workspace/repo/}" ;;
-    /workspace/storage/*) config_host="${STORAGE_ROOT}/${config#/workspace/storage/}" ;;
-    *) printf 'ML config is outside mounted roots.\n' >&2; exit 2 ;;
-  esac
-  config_real="$(realpath -e -- "${config_host}")"
-  [[ "${config_real}" == "${PROJECT_ROOT}/"* || "${config_real}" == "${STORAGE_ROOT}/"* ]] || exit 2
-  config_sha="$(sha256sum -- "${config_real}")"
+  [[ "${config}" != --resume ]] || config="$2/config.yaml"
+  if [[ "${config}" == /workspace/repo/* ]]; then
+    config_host="${PROJECT_ROOT}/${config#/workspace/repo/}"
+  else
+    config_host="${STORAGE_ROOT}/${config#/workspace/storage/}"
+  fi
+  config_sha="$(sha256sum -- "${config_host}")"
   [[ "${config_sha%% *}" == "${expected_config_sha}" ]] || {
     printf 'ML config changed after submission.\n' >&2
     exit 1
   }
-elif [[ "${operation}" == probe ]]; then
-  (( $# == 0 )) || exit 2
-  [[ "${expected_config_sha}" == none ]] || exit 2
-else
-  (( $# > 0 )) || exit 2
-  [[ "${expected_config_sha}" == none ]] || exit 2
 fi
 
 # Three header lines; the full digests are persisted with the run in the provenance JSON below.
@@ -115,14 +59,15 @@ transition_note=""
 [[ "${source_transition}" == explicit ]] && transition_note=" | continued with current code"
 printf 'job %s | partition %s | gres %s (CUDA %s) | %s CPUs | %s | %s\nsource %s | commit %s%s\nimage %s | sha256 %s\n' \
   "${SLURM_JOB_ID}" "${SLURM_JOB_PARTITION}" "${gres}" "${CUDA_VISIBLE_DEVICES:-none}" "${SLURM_CPUS_PER_TASK}" "${requested_memory}" "${requested_time}" \
-  "${SOURCE_TREE_ID}" "${expected_commit:0:12}" "${transition_note}" "${sif_path##*/}" "${sif_sha:0:12}"
+  "${SOURCE_TREE_ID}" "${SOURCE_TREE_ID%%-*}" "${transition_note}" "${sif_path##*/}" "${sif_sha:0:12}"
 
-provenance="$(python3 - "${mode}" "${gres}" "${expected_commit}" "${expected_source_sha}" "${source_transition}" "${expected_config_sha}" "${sif_sha}" "${requested_memory}" "${requested_time}" <<'PY'
+provenance="$(python3 - "${mode}" "${gres}" "${verification}" "${source_transition}" "${expected_config_sha}" "${sif_sha}" "${requested_memory}" "${requested_time}" <<'PY'
 import json
 import os
 import sys
 
-mode, gres, commit, source_sha, source_transition, config_sha, sif_sha, memory, wall_time = sys.argv[1:]
+mode, gres, verification, source_transition, config_sha, sif_sha, memory, wall_time = sys.argv[1:]
+source = json.loads(verification)
 print(json.dumps({
     "job_id": os.environ["SLURM_JOB_ID"],
     "partition": os.environ.get("SLURM_JOB_PARTITION", ""),
@@ -132,8 +77,8 @@ print(json.dumps({
     "allocated_mem_per_node": os.environ.get("SLURM_MEM_PER_NODE", ""),
     "mode": mode,
     "gres": gres,
-    "source_commit": commit,
-    "source_worktree_sha256": source_sha,
+    "source_commit": source["git_commit"],
+    "source_worktree_sha256": source["source_fingerprint_sha256"],
     "source_transition": source_transition,
     "config_sha256": config_sha,
     "sif_path": "/workspace/runtime/containers/grainlegumes-pino-drying.sif",

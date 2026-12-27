@@ -1,174 +1,184 @@
 # Role: reference data of the physical model. Edit: only with new physical evidence or a deliberate model change.
-# Operation and inlet-schedule distributions (registry block operation); bed and field statistics are in bed_fields.yaml, the fixed schedule rules in the loader.
+# Weather, heater and start-temperature distributions (registry block operation); bed and field statistics are in bed_fields.yaml, the formulas of the inlet air in the loader.
 schema_kind: generation_operations
 # Named operation coordinates with natural and optional parameter-OOD supports. Nominals and supports use each registry transform (registry.yaml).
 parameter_values:
-  # Base inlet temperature; T_in_amp adds the scheduled variation.
-  T_in_base:
-    lower: 303.15
-    upper: 309.15
+  # Ambient air: the weeks of July to September 1991 to 2020 at three MeteoSwiss stations. The daily mean is T_mean + day_to_day_std*z_w(t),
+  # with z_w a Gaussian process of unit variance and the time scale weather_timescale (common.yaml); the day cycle is added to it.
+  weather.T_mean:
+    lower: 285.15
+    upper: 296.15
     ood:
-    - lower: 298.15
-      upper: 300.15
-    - lower: 311.15
-      upper: 313.15
-    nominal: 308.15
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: project_baseline
-      source_refs:
-      - ba
-      applicability:
-        limitation: The shared support exceeds the SaskPulse bean quality recommendation (32 degC) for kidney bean;
-          grain quality is not modelled.
-  T_in_amp:
-    lower: 0.0
-    upper: 8.0
-    ood:
-    - lower: 9.25
-      upper: 10.0
-      hard_boundary: true
-    nominal: 2.5
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - ba
-      note: Exact symmetric maximum deviation widened to create a random lower-temperature tail; complete infeasible schedules are rejected without clipping.
-  # Base inlet humidity ratio; omega_in_amp adds the scheduled variation.
-  omega_in_base:
-    lower: 0.0045
-    upper: 0.0125
-    ood:
-    - lower: 0.0138
-      upper: 0.0145
-      hard_boundary: true
-    nominal: 0.009
+    - lower: 280.65
+      upper: 283.45
+    - lower: 297.85
+      upper: 300.65
+    nominal: 291.05
     distribution: uniform_in_registry_transform_space
     provenance:
       evidence: literature_fit
       source_refs:
       - harvest_climate_meteoswiss_swissmetnet
-      method: Nominal is the median 0.0090 of the July-September daily humidity ratios 1991-2020 at three MeteoSwiss stations (vapour pressure converted at p_ref); the support 0.0045 to 0.0125 covers more than 98 % of those days (1 % quantile 0.0052, 99 % quantile 0.0122 to 0.0125; owner decision D4b, 2026-12-11). The OOD band lies beyond the wettest observed day (0.0137) with the loader's 15 % gap (owner decision 250 (3) a, 2026-12-14). There is no dry band; inlet air drier than the support (driest observed day 0.0042) does not occur in the harvest months.
-  omega_in_amp:
+      method: Support 12 to 23 degC, the 5 and 95 percent quantiles 12.1 and 22.6 degC of the means of all windows of seven days,
+        rounded; nominal is their median 17.9 degC.
+  weather.rh_mean:
+    lower: 0.55
+    upper: 0.85
+    ood:
+    - lower: 0.42
+      upper: 0.5
+    - lower: 0.9
+      upper: 0.95
+      hard_boundary: true
+    nominal: 0.72
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: literature_fit
+      source_refs:
+      - harvest_climate_meteoswiss_swissmetnet
+      method: The 5 and 95 percent quantiles 0.57 and 0.84 of the relative humidity of the mean vapour pressure at the mean
+        temperature of the windows of seven days, rounded; nominal is their median 0.72. The upper tail ends at
+        weather_saturation_limit.
+  # Half of the difference between the daily maximum and minimum.
+  weather.day_half_range:
+    lower: 3.5
+    upper: 7.5
+    ood:
+    - lower: 1.7
+      upper: 2.8
+    - lower: 8.2
+      upper: 9.3
+    nominal: 5.5
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: literature_fit
+      source_refs:
+      - harvest_climate_meteoswiss_swissmetnet
+      method: The 5 and 95 percent quantiles 3.6 and 7.3 K of the mean half range of the windows of seven days, rounded; nominal
+        is their median 5.5 K.
+  weather.day_to_day_std:
+    lower: 0.5
+    upper: 3.0
+    ood:
+    - lower: 3.4
+      upper: 4.1
+    nominal: 1.7
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: literature_fit
+      source_refs:
+      - harvest_climate_meteoswiss_swissmetnet
+      method: Standard deviation of the daily means inside the windows of seven days, 0.74, 1.65 and 3.20 K at 5, 50 and 95 percent;
+        the support is rounded and starts at the 1 percent quantile, the nominal is the rounded median.
+      note: No low tail, because it would reach zero.
+      applicability:
+        limitation: The coordinate is the standard deviation of the process. Inside one simulated week the daily means spread only
+          0.69 times as much (median), because the mean of the week takes the rest, so simulated weeks vary less from day to day
+          than the measured ones.
+  weather.start_hour:
     lower: 0.0
-    upper: 0.003
-    ood:
-    - lower: 0.004
-      upper: 0.0055
-    nominal: 0.0015
+    upper: 24.0
+    nominal: 12.0
     distribution: uniform_in_registry_transform_space
     provenance:
       evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
-  # Correlation between generated inlet-temperature and humidity-ratio schedule components.
-  schedule.corr:
-    lower: -0.75
-    upper: 0.25
+      source_refs: []
+      method: A batch can start at any hour of the day; the coordinate is circular, so it has no value outside its range.
+  # Heater plan: rise(t) = max(0, rise_mean + rise_std*z_h(t)), heated at most to inlet_cap; the stretches at zero are the pauses.
+  heater.rise_mean:
+    lower: 0.0
+    upper: 15.0
     ood:
-    - lower: 0.55
-      upper: 0.85
-    nominal: -0.35
+    - lower: 19.0
+      upper: 25.5
+    nominal: 7.5
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: engineering_estimate
+      source_refs:
+      - hay_ventilation_agroscope_2014
+      method: The guideline sizes the heaters of hay ventilation for 5, 7, 10 and 15 K and calls more than 15 to 20 K not sensible,
+        so the upper bound is its largest heater. The lower bound is a heater without a planned rise; the pauses come from
+        heater.rise_std. The nominal is the centre of the support, between the 7 and 10 K heaters of the guideline. With both ranges
+        the heater is off for 13 percent of the time in the median of 512 natural plans, and none never heats.
+      note: Owner decision of 2026-12-23, 0 to 20 K of heating with pauses. A mean down to -10 K left 40 percent of the 1008 planned
+        production cases without their target after 168 h (own solver). No low tail, because a mean below zero gives a heater that is
+        mostly off.
+      applicability:
+        limitation: Transferred from hay ventilation to grain dryers.
+  heater.rise_std:
+    lower: 0.0
+    upper: 15.0
+    ood:
+    - lower: 17.25
+      upper: 21.0
+    nominal: 5.0
     distribution: uniform_in_registry_transform_space
     provenance:
       evidence: synthetic_design
-      source_refs:
-      - vm2_project
-  schedule.timescale_rel:
-    lower: 0.05
-    upper: 0.18
+      source_refs: []
+      method: Design range from a constant to a strongly varying rise, as wide as that of heater.rise_mean, so that a heater can pause at
+        every mean; with it the plans go from a heater that never pauses (29 percent of 512 natural plans) to one that is off for
+        more than half of the time (56 percent at the 95 percent quantile).
+  heater.timescale:
+    lower: 4.0
+    upper: 24.0
     ood:
-    - lower: 0.024
-      upper: 0.036
-    - lower: 0.25
-      upper: 0.4
-    nominal: 0.08
+    - lower: 1.9
+      upper: 3.0
+    - lower: 32.0
+      upper: 52.0
+    nominal: 10.0
     distribution: uniform_in_log_transform_space
     provenance:
       evidence: synthetic_design
-      source_refs:
-      - vm2_project
-  # Truncated simplex weights for smooth, event, and trend schedule components.
-  schedule.component_weights:
-    selection: truncated_dirichlet
-    alpha:
-    - 5.5
-    - 3.0
-    - 1.5
-    minimum_each: 0.05
-    maximum_each: 0.8
-    nominal:
-      smooth: 0.55
-      event: 0.3
-      trend: 0.15
-    distribution: Dirichlet_with_truncation_and_full_simplex_selection
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - vm2_project
-    record_id: schedule_component_simplex_v1
-  # Discrete count of schedule events; duration and width control their relative scales.
-  schedule.event_count:
-    lower: 0
-    upper: 4
+      source_refs: []
+      method: Design range from a plan that changes within hours to one that changes from day to day.
+  # One natural value; only the parameter-OOD tail lies above it. The cap limits the heater, not the weather: ambient air that is
+  # warmer than the cap passes unheated.
+  heater.inlet_cap:
+    lower: 308.15
+    upper: 308.15
     ood:
-    - lower: 6.0
-      upper: 9.0
-    nominal: 2
-    distribution: discrete_uniform_inclusive
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - vm2_project
-  schedule.event_duration_rel:
-    lower: 0.08
-    upper: 0.16
-    ood:
-    - lower: 0.04
-      upper: 0.06
-    - lower: 0.22
-      upper: 0.32
-    nominal: 0.1
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - vm2_project
-  schedule.event_width_rel:
-    lower: 0.02
-    upper: 0.04
-    ood:
-    - lower: 0.012
-      upper: 0.016
-    - lower: 0.06
-      upper: 0.09
-    nominal: 0.03
-    distribution: uniform_in_log_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - vm2_project
-  # Ambient temperature used by the operation and initial-state contract.
-  T_amb:
-    lower: 288.15
-    upper: 298.15
-    ood:
-    - lower: 281.15
-      upper: 285.15
-    - lower: 300.15
-      upper: 303.15
-    nominal: 293.15
+    - lower: 310.15
+      upper: 313.15
+    nominal: 308.15
     distribution: uniform_in_registry_transform_space
     provenance:
-      evidence: project_baseline
+      evidence: literature_direct
       source_refs:
-      - ba
+      - supply_air_limits_rkl_isensee_2013
+      - saskpulse_storage
+      - usapulses_storage_manual
+      method: 35 degC is the published highest supply-air temperature for legumes and for rapeseed in batch dryers (Isensee et al.
+        2013, reprinted in the cited report). The tail 37 to 40 degC ends at the owner's hard limit of 40 degC for the heater, below
+        the grain-quality limits of SaskPulse (peas and lentils at most 45 degC) and USA Pulses (below 43 degC).
+      applicability:
+        limitation: SaskPulse gives beans 27 to 32 degC; grain quality is not modelled.
+  # Temperature of the harvested grain above ambient at the start: T_init = T_amb + dT_init, for all materials.
+  dT_init:
+    lower: 0.0
+    upper: 10.0
+    ood:
+    - lower: 11.5
+      upper: 14.0
+    nominal: 4.0
+    distribution: uniform_in_registry_transform_space
+    provenance:
+      evidence: literature_transfer
+      source_refs:
+      - harvest_temperature_prasad_1974
+      method: Owner decision of 2026-12-23 (item 275). Prasad (1974, Manitoba) measured freshly harvested wheat 7.6, 3.5 and
+        3.1 K and rapeseed 4.7, 1.8 and 2.7 K above the ambient air on sunny days, on cloudy days and at night, with single
+        values from -0.6 to +10.1 K. Support and nominal are rounded design choices informed by these measurements, not their cover.
+      note: No low tail, because grain cooler than the air was hardly measured.
+      applicability:
+        limitation: No data for pulses; transferred from wheat and rapeseed.
 # Startup handoff for transient inlet conditions (decision D8, evidence T18, T30 and T30b): at t = 0 the inlet air is in
 # equilibrium with the mean initial equilibrium RH of the bottom (inlet) cell row at T_init, without margin or ceiling;
-# T_in_bc and omega_in_bc then move linearly over duration_minutes onto the schedule-knot function.
+# the inlet temperature and the relative humidity then move linearly over duration_minutes onto the schedule-knot function, on
+# table rows at most one minute apart whose humidity ratio follows from both.
 # The ramp is independent of the output clock (common.time): it must be positive and end before the last schedule knot.
 boundary_schedule:
   startup_ramp:
-    enabled: true
     duration_minutes: 10

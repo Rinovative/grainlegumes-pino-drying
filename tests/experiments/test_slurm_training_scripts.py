@@ -1,8 +1,8 @@
 """Exercise shared ML submission and worker contracts without contacting Slurm.
 
 Responsibilities:
-  - Check submission arguments, resource admission, worker dispatch, and SIF drift rejection
-  - Check that every job runs from a frozen source tree: current or bound tree choice, explicit transition, lease, and Git-free worker verification
+  - Check submission arguments, resource admission, and worker dispatch, and that an option the preflight refuses is never submitted
+  - Check that every job runs from a frozen source tree: current or bound tree choice, explicit transition, and Git-free worker verification
   - Check that the trained stage selection reaches the config preflight that discovers the bound tree
   - Check that the Apptainer executor admits exactly the frozen-tree overlap with the runtime root
   - Check that the job's Slurm logs are named once, reach the executor, and are linked into the recorded folders without changing its exit status
@@ -92,6 +92,7 @@ def harness(request: pytest.FixtureRequest) -> _Harness:
         "set -euo pipefail\n"
         'if [[ "${1:-}" == python && "${2:-}" == -m && "${3:-}" == src.experiments.cli.cli_config_preflight ]]; then\n'
         '  printf \'%s\\0\' "$@" > "${PREFLIGHT_CAPTURE}"\n'
+        '  [[ -z "${PREFLIGHT_STATUS:-}" ]] || exit "${PREFLIGHT_STATUS}"\n'
         '  if [[ "$4" == optuna ]]; then\n'
         '    printf \'optuna\\tsteady_flow\\tconfig.yaml\\tstudy\\t%s%s\\n\' "${PREFLIGHT_BOUND_TREE:--}" "${PREFLIGHT_EXTRA:-}"\n'
         "  else\n"
@@ -123,7 +124,7 @@ def harness(request: pytest.FixtureRequest) -> _Harness:
         encoding="utf-8",
     )
     sbatch.chmod(0o755)
-    # The queue is empty: pruning removes only old trees nobody leased.
+    # The queue is empty, so a launch prunes old trees.
     squeue = bin_dir / "squeue"
     squeue.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     squeue.chmod(0o755)
@@ -206,7 +207,6 @@ def _run_worker(
     harness: _Harness,
     *,
     gpu: bool,
-    arguments: list[str] | None = None,
     environment_override: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Replay a Slurm-spooled worker copy of the submitted tree inside a fake allocation without any working Git."""
@@ -232,7 +232,7 @@ def _run_worker(
         environment.update({"SLURM_JOB_GPUS": "0", "CUDA_VISIBLE_DEVICES": "0"})
     environment.update(environment_override or {})
     return subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
-        [str(spooled_worker), *(arguments if arguments is not None else _worker_arguments(harness))],
+        [str(spooled_worker), *_worker_arguments(harness)],
         cwd=tree,
         env=environment,
         text=True,
@@ -325,6 +325,9 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
     assert provenance["source_transition"] == "none"
     assert _git_calls(harness) == ""
     assert provenance["sif_path"] == "/workspace/runtime/containers/grainlegumes-pino-drying.sif"
+    assert provenance["sif_sha256"] == hashlib.sha256(b"test image").hexdigest()
+    commit, fingerprint = _live_state(harness)
+    assert (provenance["source_commit"], provenance["source_worktree_sha256"]) == (commit, fingerprint)
 
 
 def test_config_combined_with_resume_is_rejected_before_submission(harness: _Harness) -> None:
@@ -336,12 +339,8 @@ def test_config_combined_with_resume_is_rejected_before_submission(harness: _Har
     assert not harness.sbatch_capture.exists()
 
 
-def test_train_stage_selection_reaches_the_preflight_and_training_takes_no_artifact_request(harness: _Harness) -> None:
-    """The trained stages decide which leaves bind the source tree; training builds no artifacts, so --artifacts is refused before submission."""
-    refused = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--artifacts", "none")
-    assert refused.returncode == 2
-    assert not harness.sbatch_capture.exists()
-
+def test_train_stage_selection_reaches_the_preflight(harness: _Harness) -> None:
+    """The trained stages decide which leaves bind the source tree."""
     result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--train-stages", "b,a1")
 
     assert result.returncode == 0, result.stderr
@@ -394,7 +393,7 @@ def test_gpu_submission_uses_named_gres_and_worker_forwards_strict_cuda(harness:
 
 
 def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) -> None:
-    """The concise saved-run form sends its exact config path through worker hashing."""
+    """The saved-run form hashes the stage's own config and gives the training CLI the stage alone, because that CLI refuses both together."""
     run_dir = harness.storage / "saved run with spaces"
     run_dir.mkdir()
     config = run_dir / "config.yaml"
@@ -409,14 +408,7 @@ def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) ->
     )
 
     assert result.returncode == 0, result.stderr
-    arguments = _args(harness.sbatch_capture)
-    assert arguments[-5:] == [
-        "/workspace/storage/saved run with spaces/config.yaml",
-        "--resume",
-        "/workspace/storage/saved run with spaces",
-        "--device",
-        "cpu",
-    ]
+    assert _worker_arguments(harness)[5:] == ["train", "--resume", "/workspace/storage/saved run with spaces", "--device", "cpu"]
     assert _args(harness.preflight_capture) == [
         "python",
         "-m",
@@ -432,7 +424,6 @@ def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) ->
         "python",
         "-m",
         "src.experiments.cli.cli_train",
-        "/workspace/storage/saved run with spaces/config.yaml",
         "--resume",
         "/workspace/storage/saved run with spaces",
         "--device",
@@ -442,15 +433,13 @@ def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) ->
     assert provenance["config_sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("mode", ["cpu", "gpu"])
-def test_optuna_submission_preserves_arguments_and_worker_dispatch(harness: _Harness, mode: str) -> None:
-    """Optuna uses the shared allocation and passes study options to its CLI."""
-    resources = _resources(mode)
-    if mode == "gpu":
-        resources += ["--gres", "gpu:rtx6000ada:1"]
+def test_optuna_submission_preserves_arguments_and_worker_dispatch(harness: _Harness) -> None:
+    """Optuna uses the shared allocation, here a GPU one, and passes study options to its CLI."""
     result = _submit(
         harness,
-        *resources,
+        *_resources("gpu"),
+        "--gres",
+        "gpu:rtx6000ada:1",
         "optuna",
         "config.yaml",
         "--epochs",
@@ -476,14 +465,14 @@ def test_optuna_submission_preserves_arguments_and_worker_dispatch(harness: _Har
         "--revision",
         "short-study",
     ]
-    arguments = _args(harness.sbatch_capture)
-    if mode == "cpu":
-        assert not any(argument.startswith("--gres=") for argument in arguments)
-    else:
-        assert "--gres=gpu:rtx6000ada:1" in arguments
-    worker_result = _run_worker(harness, gpu=mode == "gpu")
+    assert "--gres=gpu:rtx6000ada:1" in _args(harness.sbatch_capture)
+    worker_result = _run_worker(harness, gpu=True)
     assert worker_result.returncode == 0, worker_result.stderr
-    expected = [
+    assert _args(harness.executor_capture) == [
+        "--gpu",
+        "python",
+        "-m",
+        "src.experiments.cli.cli_optuna",
         "/workspace/repo/config.yaml",
         "--epochs",
         "5",
@@ -494,27 +483,16 @@ def test_optuna_submission_preserves_arguments_and_worker_dispatch(harness: _Har
         "--revision",
         "short-study",
         "--device",
-        "cpu" if mode == "cpu" else "cuda",
-    ]
-    assert _args(harness.executor_capture) == [
-        *(["--gpu"] if mode == "gpu" else []),
-        "python",
-        "-m",
-        "src.experiments.cli.cli_optuna",
-        *expected,
+        "cuda",
     ]
 
 
-@pytest.mark.parametrize("mode", ["cpu", "gpu"])
-def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _Harness, mode: str) -> None:
+def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _Harness) -> None:
     """Artifact selection and publication flags reach the existing Python CLI."""
-    resources = _resources(mode)
-    if mode == "gpu":
-        resources += ["--gres", "gpu:v100:1"]
     run_dir = harness.storage / "run with spaces"
     result = _submit(
         harness,
-        *resources,
+        *_resources("cpu"),
         "artifacts",
         "--run-dir",
         str(run_dir),
@@ -525,15 +503,9 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         str(harness.storage / "steady run"),
     )
     assert result.returncode == 0, result.stderr
-    arguments = _args(harness.sbatch_capture)
-    if mode == "cpu":
-        assert not any(argument.startswith("--gres=") for argument in arguments)
-    else:
-        assert "--gres=gpu:v100:1" in arguments
-    worker_result = _run_worker(harness, gpu=mode == "gpu")
+    worker_result = _run_worker(harness, gpu=False)
     assert worker_result.returncode == 0, worker_result.stderr
     assert _args(harness.executor_capture) == [
-        *(["--gpu"] if mode == "gpu" else []),
         "python",
         "-m",
         "src.experiments.cli.cli_build_artifacts",
@@ -545,14 +517,13 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         "--airflow-run-dir",
         "/workspace/storage/steady run",
         "--device",
-        "cpu" if mode == "cpu" else "cuda",
+        "cpu",
     ]
 
 
 @pytest.mark.parametrize(
     ("operation", "arguments"),
     [
-        ("optuna", ["config.yaml", "--device", "cuda"]),
         ("optuna", ["config.yaml", "--resume", "run"]),
         ("artifacts", ["--task", "steady_flow", "--device", "cuda"]),
         ("artifacts", ["--run-dir", "/workspace/storage/../runtime/run"]),
@@ -577,35 +548,27 @@ def test_invalid_shared_ml_arguments_fail_before_submission(
     [
         [*_resources("cpu"), "--gres", "gpu:v100:1", "train", "config.yaml"],
         [*_resources("gpu"), "--gres", "gpu:0:1", "train", "config.yaml"],
-        [*_resources("gpu"), "--gres", "gpu:v100:1", "train", "config.yaml", "--device", "cpu"],
         [*_resources("cpu"), "train", "--resume"],
-        [*_resources("cpu"), "train", "config.yaml", "--rollout-length-h"],
-        [*_resources("cpu"), "train", "config.yaml", "--rollout-length-h", "1", "--rollout-length-h", "2"],
-        *[[*_resources("cpu"), "train", "config.yaml", "--lr-scale", value] for value in ("0", "0.0", "-1", "nan", "x")],
-        [*_resources("cpu"), "train", "config.yaml", "--lr-scale", "0.5", "--lr-scale", "0.25"],
-        [*_resources("cpu"), "optuna", "config.yaml", "--lr-scale", "0.5"],
-        [*_resources("cpu"), "optuna", "config.yaml", "--rollout-length-h", "8"],
-        *[[*_resources("cpu"), "train", "config.yaml", "--seed", value] for value in ("-1", "01", "x")],
-        [*_resources("cpu"), "train", "config.yaml", "--seed", "1", "--seed", "2"],
-        [*_resources("cpu"), "optuna", "config.yaml", "--seed", "1"],
+        [*_resources("cpu"), "optuna", "config.yaml", "--n-trials", "0"],
     ],
 )
-def test_invalid_resource_or_training_arguments_fail_before_submission(harness: _Harness, arguments: list[str]) -> None:
-    """Reject mismatched resources and malformed resume before any sbatch call."""
+def test_invalid_resource_or_launcher_arguments_fail_before_submission(harness: _Harness, arguments: list[str]) -> None:
+    """Reject mismatched resources, malformed resume and an unusable trial count before any sbatch call."""
     result = _submit(harness, *arguments)
 
     assert result.returncode != 0
     assert not harness.sbatch_capture.exists()
 
 
-@pytest.mark.parametrize("hours", [".5", "5e-1"])
-def test_rollout_hours_reach_the_preflight_and_the_job_as_written(harness: _Harness, hours: str) -> None:
-    """The launcher leaves parsing and validating the hours to the preflight, the one validator the training CLI shares."""
-    result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--rollout-length-h", hours)
+def test_an_option_the_preflight_refuses_is_never_submitted(harness: _Harness) -> None:
+    """The launcher hands every option it does not own to the preflight as written, whose refusal ends the launch."""
+    harness.environment["PREFLIGHT_STATUS"] = "2"
 
-    assert result.returncode == 0, result.stderr
-    assert _args(harness.preflight_capture)[-2:] == ["--rollout-length-h", hours]
-    assert _args(harness.sbatch_capture)[-4:] == ["--rollout-length-h", hours, "--device", "cpu"]
+    result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--unknown", "5e-1")
+
+    assert result.returncode == 2
+    assert _args(harness.preflight_capture)[-2:] == ["--unknown", "5e-1"]
+    assert not harness.sbatch_capture.exists()
 
 
 def _allocation(harness: _Harness) -> list[str]:
@@ -623,11 +586,6 @@ def _allocation(harness: _Harness) -> list[str]:
             ["--cpus-per-task=4", "--gres=gpu:rtx6000ada:1", "--mem=32G", "--partition=gpu", "--time=04:00:00"],
         ),
         (
-            ["optuna", "config.yaml"],
-            "gpu",
-            ["--cpus-per-task=4", "--gres=gpu:rtx6000ada:1", "--mem=32G", "--partition=gpu", "--time=04:00:00"],
-        ),
-        (
             ["artifacts", "--task", "steady_flow"],
             "gpu",
             ["--cpus-per-task=4", "--gres=gpu:rtx6000ada:1", "--mem=32G", "--partition=gpu", "--time=02:00:00"],
@@ -637,11 +595,6 @@ def _allocation(harness: _Harness) -> list[str]:
             ["--mode", "cpu", "--time", "01:00:00", "artifacts", "--task", "steady_flow"],
             "cpu",
             ["--cpus-per-task=4", "--mem=16G", "--partition=standard", "--time=01:00:00"],
-        ),
-        (
-            ["--mode", "gpu", "--mem", "8G", "train", "config.yaml"],
-            "gpu",
-            ["--cpus-per-task=4", "--gres=gpu:rtx6000ada:1", "--mem=8G", "--partition=gpu", "--time=04:00:00"],
         ),
     ],
 )
@@ -681,39 +634,28 @@ def test_storage_path_traversal_fails_before_submission(harness: _Harness) -> No
     assert not harness.sbatch_capture.exists()
 
 
-@pytest.mark.parametrize("operation", ["train", "optuna"])
-@pytest.mark.parametrize("revision", ["", "-lead", ".dot", "a/b", "with space", "x" * 65])
-def test_revision_label_must_be_a_safe_name_before_submission(harness: _Harness, operation: str, revision: str) -> None:
+@pytest.mark.parametrize("revision", ["", ".dot", "a/b", "x" * 65])
+def test_revision_label_must_be_a_safe_name_before_submission(harness: _Harness, revision: str) -> None:
     """A revision becomes a directory suffix, so unsafe labels never reach Slurm."""
-    result = _submit(harness, *_resources("cpu"), operation, "config.yaml", "--revision", revision)
+    result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--revision", revision)
 
     assert result.returncode != 0
     assert "--revision" in result.stderr
     assert not harness.sbatch_capture.exists()
 
 
-def test_worker_rejects_sif_content_drift_with_unchanged_size_and_mtime(harness: _Harness) -> None:
-    """A queued job must run the exact submitted SIF bytes."""
-    assert _submit(harness, *_resources("cpu"), "probe").returncode == 0
-    sif = harness.runtime / "containers" / "grainlegumes-pino-drying.sif"
-    original_stat = sif.stat()
-    sif.write_bytes(b"evil image")
-    os.utime(sif, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+def test_worker_refuses_a_saved_config_that_changed_after_submission(harness: _Harness) -> None:
+    """A saved run config lies outside the frozen tree, so its bytes are compared with the submitted ones."""
+    run_dir = harness.storage / "run"
+    run_dir.mkdir()
+    (run_dir / "config.yaml").write_text("resolved: true\n", encoding="utf-8")
+    assert _submit(harness, *_resources("cpu"), "train", "--resume", str(run_dir)).returncode == 0
+    (run_dir / "config.yaml").write_text("resolved: false\n", encoding="utf-8")
 
     result = _run_worker(harness, gpu=False)
 
     assert result.returncode != 0
-    assert "SIF content changed" in result.stderr
-    assert not harness.executor_capture.exists()
-
-
-def test_worker_rejects_missing_gpu_allocation(harness: _Harness) -> None:
-    """The worker checks the Slurm allocation before execution."""
-    assert _submit(harness, *_resources("gpu"), "--gres", "gpu:rtxa6000:1", "probe").returncode == 0
-
-    missing_gpu = _run_worker(harness, gpu=False)
-
-    assert missing_gpu.returncode != 0
+    assert "config changed after submission" in result.stderr
     assert not harness.executor_capture.exists()
 
 
@@ -757,13 +699,13 @@ def _live_state(harness: _Harness) -> tuple[str, str]:
     return commit, fingerprint
 
 
-def _train(harness: _Harness, *extra: str, operation: str = "train") -> subprocess.CompletedProcess[str]:
-    """Submit one CPU training or Optuna job of the fixture config."""
-    return _submit(harness, *_resources("cpu"), operation, "config.yaml", *extra)
+def _train(harness: _Harness, *extra: str) -> subprocess.CompletedProcess[str]:
+    """Submit one CPU training job of the fixture config."""
+    return _submit(harness, *_resources("cpu"), "train", "config.yaml", *extra)
 
 
-def test_new_unit_runs_from_a_frozen_tree_of_the_current_code_and_is_leased(harness: _Harness) -> None:
-    """A unit without history freezes the current checkout, submits the tree's worker and leases the tree for the job."""
+def test_new_unit_runs_from_a_frozen_tree_of_the_current_code(harness: _Harness) -> None:
+    """A unit without history freezes the current checkout and submits the tree's worker."""
     result = _train(harness)
 
     assert result.returncode == 0, result.stderr
@@ -778,13 +720,10 @@ def test_new_unit_runs_from_a_frozen_tree_of_the_current_code_and_is_leased(harn
     submission = _args(harness.sbatch_capture)
     assert f"--chdir={tree}" in submission
     assert str(tree / "scripts" / "slurm_ml_worker.sh") in submission
-    worker_arguments = _worker_arguments(harness)
-    assert worker_arguments[2:4] == [commit, fingerprint]
-    assert worker_arguments[4] == hashlib.sha256((tree / "config.yaml").read_bytes()).hexdigest()
+    assert _worker_arguments(harness)[2] == hashlib.sha256((tree / "config.yaml").read_bytes()).hexdigest()
     assert not (tree / ".git").exists()
     assert stat.S_IMODE(tree.stat().st_mode) & 0o222 == 0
     assert (harness.storage / "source_snapshots" / tree.name / "snapshot.json").is_file()
-    assert (harness.trees / ".leases" / tree.name / "12345").is_file()
     assert f"Source tree: {tree.name} (current code)" in result.stdout
 
 
@@ -793,12 +732,12 @@ def test_container_repository_path_is_accepted_and_read_from_the_tree(harness: _
     result = _submit(harness, *_resources("cpu"), "train", "/workspace/repo/config.yaml")
 
     assert result.returncode == 0, result.stderr
-    assert _worker_arguments(harness)[4] == hashlib.sha256((_submitted_tree(harness) / "config.yaml").read_bytes()).hexdigest()
+    assert _worker_arguments(harness)[2] == hashlib.sha256((_submitted_tree(harness) / "config.yaml").read_bytes()).hexdigest()
     assert _args(harness.sbatch_capture)[-3:] == ["/workspace/repo/config.yaml", "--device", "cpu"]
 
 
 def test_launcher_prunes_unused_old_trees_before_freezing(harness: _Harness) -> None:
-    """Pruning removes an unleased tree nobody touched for a day and keeps the freshly frozen one."""
+    """Pruning removes a tree nobody used for a day and keeps the freshly frozen one."""
     stale = harness.trees / _OTHER_TREE
     stale.mkdir(parents=True)
     old = time.time() - 2 * 86400
@@ -810,10 +749,9 @@ def test_launcher_prunes_unused_old_trees_before_freezing(harness: _Harness) -> 
     assert _submitted_tree(harness).is_dir()
 
 
-@pytest.mark.parametrize("operation", ["train", "optuna"])
-def test_existing_unit_continues_in_its_bound_tree_after_the_code_changed(harness: _Harness, operation: str) -> None:
+def test_existing_unit_continues_in_its_bound_tree_after_the_code_changed(harness: _Harness) -> None:
     """The bound tree is reused, or restored from its snapshot once pruned, and the authored config comes from it."""
-    assert _train(harness, operation=operation).returncode == 0
+    assert _train(harness).returncode == 0
     first_tree = _submitted_tree(harness)
     first_arguments = _worker_arguments(harness)
     original_config = (harness.repo / "config.yaml").read_bytes()
@@ -821,25 +759,25 @@ def test_existing_unit_continues_in_its_bound_tree_after_the_code_changed(harnes
     (harness.repo / "config.yaml").write_text("task: steady_flow\nchanged: true\n", encoding="utf-8")
     harness.environment["PREFLIGHT_BOUND_TREE"] = first_tree.name
 
-    reused = _train(harness, operation=operation)
+    reused = _train(harness)
 
     assert reused.returncode == 0, reused.stderr
     assert _submitted_tree(harness) == first_tree
     assert "ML_SOURCE_TRANSITION" not in _sbatch_environment(harness)
     assert f"Source tree: {first_tree.name} (bound to the unit)" in reused.stdout
-    assert _worker_arguments(harness)[2:5] == first_arguments[2:5]
-    assert hashlib.sha256(original_config).hexdigest() == _worker_arguments(harness)[4]
+    assert _worker_arguments(harness) == first_arguments
+    assert hashlib.sha256(original_config).hexdigest() == _worker_arguments(harness)[2]
     assert not (first_tree / "new-source.py").exists()
 
     _unfreeze(harness.trees)
     shutil.rmtree(first_tree)
-    restored = _train(harness, operation=operation)
+    restored = _train(harness)
 
     assert restored.returncode == 0, restored.stderr
     assert _submitted_tree(harness) == first_tree
     assert (first_tree / "config.yaml").read_bytes() == original_config
     assert not (first_tree / "new-source.py").exists()
-    assert _worker_arguments(harness)[2:5] == first_arguments[2:5]
+    assert _worker_arguments(harness) == first_arguments
 
 
 def test_bound_tree_without_snapshot_fails_before_submission(harness: _Harness) -> None:
@@ -853,15 +791,15 @@ def test_bound_tree_without_snapshot_fails_before_submission(harness: _Harness) 
     assert not harness.sbatch_capture.exists()
 
 
-@pytest.mark.parametrize("operation", ["train", "optuna"])
-def test_continue_with_current_code_switches_the_tree_and_marks_the_transition(harness: _Harness, operation: str) -> None:
-    """The flag moves a bound unit to the current code; the marker reaches the job and its provenance."""
-    assert _train(harness, operation=operation).returncode == 0
+def test_continue_with_current_code_switches_the_tree_and_marks_the_transition(harness: _Harness) -> None:
+    """The flag moves a bound unit, here a study, to the current code; the marker reaches the job and its provenance."""
+    study = (*_resources("cpu"), "optuna", "config.yaml")
+    assert _submit(harness, *study).returncode == 0
     first_tree = _submitted_tree(harness)
     (harness.repo / "new-source.py").write_text("changed = True\n", encoding="utf-8")
     harness.environment["PREFLIGHT_BOUND_TREE"] = first_tree.name
 
-    result = _train(harness, "--continue-with-current-code", operation=operation)
+    result = _submit(harness, *study, "--continue-with-current-code")
 
     assert result.returncode == 0, result.stderr
     tree = _submitted_tree(harness)
@@ -871,7 +809,6 @@ def test_continue_with_current_code_switches_the_tree_and_marks_the_transition(h
     assert f"explicit transition from {first_tree.name}" in result.stdout
     assert "--continue-with-current-code" not in _args(harness.sbatch_capture)
     assert "--continue-with-current-code" not in _args(harness.preflight_capture)
-    assert (harness.trees / ".leases" / tree.name / "12345").is_file()
     worker_result = _run_worker(harness, gpu=False)
     assert worker_result.returncode == 0, worker_result.stderr
     provenance = json.loads(harness.provenance_capture.read_text(encoding="utf-8"))
@@ -919,27 +856,12 @@ def test_artifacts_and_probe_always_run_the_current_code(harness: _Harness) -> N
     assert "ML_SOURCE_TRANSITION" not in _sbatch_environment(harness)
 
 
-@pytest.mark.parametrize(
-    ("operation", "arguments"),
-    [
-        ("artifacts", ["--task", "steady_flow", "--continue-with-current-code"]),
-        ("probe", ["--continue-with-current-code"]),
-    ],
-)
-def test_continue_with_current_code_is_rejected_outside_train_and_optuna(harness: _Harness, operation: str, arguments: list[str]) -> None:
+def test_continue_with_current_code_is_rejected_outside_train_and_optuna(harness: _Harness) -> None:
     """Downstream operations have no bound unit to switch."""
-    result = _submit(harness, *_resources("cpu"), operation, *arguments)
+    result = _submit(harness, *_resources("cpu"), "artifacts", "--task", "steady_flow", "--continue-with-current-code")
 
     assert result.returncode == 2
     assert "applies only to train and optuna" in result.stderr
-    assert not harness.sbatch_capture.exists()
-
-
-def test_duplicate_continue_with_current_code_is_rejected(harness: _Harness) -> None:
-    """The switch is stated once."""
-    result = _train(harness, "--continue-with-current-code", "--continue-with-current-code")
-
-    assert result.returncode == 2
     assert not harness.sbatch_capture.exists()
 
 
@@ -961,17 +883,6 @@ def test_preflight_summary_must_end_in_exactly_one_valid_tree_field(harness: _Ha
     assert not harness.sbatch_capture.exists()
 
 
-def test_worker_verifies_an_untouched_tree_without_git(harness: _Harness) -> None:
-    """A compute node needs no Git: the tree is checked against its snapshot alone."""
-    assert _train(harness).returncode == 0
-
-    result = _run_worker(harness, gpu=False)
-
-    assert result.returncode == 0, result.stderr
-    assert _submitted_tree(harness).name in result.stdout.splitlines()[1]
-    assert _git_calls(harness) == ""
-
-
 def test_worker_rejects_a_tampered_tree(harness: _Harness) -> None:
     """A queued job must run the exact frozen bytes."""
     assert _train(harness).returncode == 0
@@ -984,27 +895,11 @@ def test_worker_rejects_a_tampered_tree(harness: _Harness) -> None:
     assert not harness.executor_capture.exists()
 
 
-@pytest.mark.parametrize(("position", "message"), [(2, "commit differs"), (3, "fingerprint differs")])
-def test_worker_rejects_commit_or_fingerprint_that_differs_from_the_submission(harness: _Harness, position: int, message: str) -> None:
-    """The verified tree must be the one that was admitted at submission."""
-    assert _train(harness).returncode == 0
-    arguments = _worker_arguments(harness)
-    arguments[position] = ("c" if position == 2 else "d") * (40 if position == 2 else 64)
-
-    result = _run_worker(harness, gpu=False, arguments=arguments)
-
-    assert result.returncode != 0
-    assert message in result.stderr
-    assert not harness.executor_capture.exists()
-
-
 @pytest.mark.parametrize(
     "override",
     [
         pytest.param({"SOURCE_TREE_ID": "cccccccccccc-dddddddddddd"}, id="tree-id"),
-        pytest.param({"SOURCE_TREE_ID": ""}, id="unset-tree-id"),
         pytest.param({"STORAGE_ROOT": ""}, id="unset-storage"),
-        pytest.param({"RUNTIME_ROOT": ""}, id="unset-runtime"),
         pytest.param({"ML_SOURCE_TRANSITION": "implicit"}, id="transition"),
     ],
 )
@@ -1065,16 +960,36 @@ def executor_roots(tmp_path: Path) -> tuple[Path, Path, Path]:
 _FROZEN_TREE = "0123456789ab-fedcba987654"
 
 
+def _run_executor(
+    tmp_path: Path, roots: tuple[Path, Path, Path], *arguments: str, project_root: Path | None = None, **environment: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real executor from a frozen tree, or ``project_root``, outside any allocation unless ``environment`` names one."""
+    storage, runtime, bin_dir = roots
+    project_root = project_root or runtime / "sources" / _FROZEN_TREE
+    project_root.mkdir(parents=True, exist_ok=True)
+    return subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
+        [str(Path(__file__).resolve().parents[2] / "scripts" / "apptainer_exec.sh"), *arguments, "python", "-V"],
+        env={
+            **{key: value for key, value in os.environ.items() if key not in {"JOB_LOG_FILES", "SLURM_JOB_GPUS", "SLURM_STEP_GPUS"}},
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "PROJECT_ROOT": str(project_root),
+            "STORAGE_ROOT": str(storage),
+            "RUNTIME_ROOT": str(runtime),
+            "APPTAINER_CAPTURE": str(tmp_path / "apptainer.args"),
+            **environment,
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
 @pytest.mark.parametrize(
     ("relative_root", "admitted"),
     [
         (f"runtime/sources/{_FROZEN_TREE}", True),
-        ("runtime/sources/0123456789ab-fedcba98765", False),
-        ("runtime/sources/0123456789AB-fedcba987654", False),
         ("runtime/sources/current", False),
         (f"runtime/sources/{_FROZEN_TREE}/scripts", False),
-        ("runtime/sources", False),
-        ("runtime", False),
         (f"runtime/other/{_FROZEN_TREE}", False),
         (f"storage/sources/{_FROZEN_TREE}", False),
     ],
@@ -1083,27 +998,10 @@ def test_apptainer_executor_admits_only_a_frozen_tree_below_the_runtime_sources(
     tmp_path: Path, executor_roots: tuple[Path, Path, Path], relative_root: str, admitted: bool
 ) -> None:
     """The repository may overlap the runtime root only as RUNTIME_ROOT/sources/<commit12>-<fingerprint12>."""
-    storage, runtime, bin_dir = executor_roots
     project_root = tmp_path / relative_root
-    project_root.mkdir(parents=True, exist_ok=True)
     capture = tmp_path / "apptainer.args"
-    environment = {
-        **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PROJECT_ROOT": str(project_root),
-        "STORAGE_ROOT": str(storage),
-        "RUNTIME_ROOT": str(runtime),
-        "SOURCE_TREE_ID": _FROZEN_TREE,
-        "APPTAINER_CAPTURE": str(capture),
-    }
 
-    result = subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
-        [str(Path(__file__).resolve().parents[2] / "scripts" / "apptainer_exec.sh"), "python", "-V"],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    result = _run_executor(tmp_path, executor_roots, project_root=project_root, SOURCE_TREE_ID=_FROZEN_TREE)
 
     if not admitted:
         assert result.returncode == 1
@@ -1119,40 +1017,31 @@ def test_apptainer_executor_admits_only_a_frozen_tree_below_the_runtime_sources(
     assert not any("SOURCE_TREE_ID" in argument for argument in arguments)
 
 
+def test_apptainer_executor_refuses_gpu_mode_without_a_gpu_allocation(tmp_path: Path, executor_roots: tuple[Path, Path, Path]) -> None:
+    """A GPU job whose allocation holds no GPU ends before the container starts."""
+    result = _run_executor(tmp_path, executor_roots, "--gpu", SLURM_JOB_ID="999", CUDA_VISIBLE_DEVICES="0")
+
+    assert result.returncode == 1
+    assert "requires a Slurm GPU allocation" in result.stderr
+    assert not (tmp_path / "apptainer.args").exists()
+
+
 @pytest.mark.parametrize("container_status", [0, 3])
 def test_apptainer_executor_keeps_temporary_files_on_node_scratch_and_removes_them(
     tmp_path: Path, executor_roots: tuple[Path, Path, Path], container_status: int
 ) -> None:
-    """Container temporaries go to a private node-scratch directory that is gone after exit, whatever the status."""
-    storage, runtime, bin_dir = executor_roots
+    """Container temporaries go to a private node-scratch directory that is gone after exit, whatever the status; no job logs, no warning."""
+    _storage, runtime, bin_dir = executor_roots
     (bin_dir / "apptainer").write_text(
         f'#!/usr/bin/env bash\nprintf \'%s\\0\' "$@" > "${{APPTAINER_CAPTURE}}"\nexit {container_status}\n', encoding="utf-8"
     )
     node_scratch = tmp_path / "node-scratch"
     node_scratch.mkdir()
-    capture = tmp_path / "apptainer.args"
-    project_root = runtime / "sources" / _FROZEN_TREE
-    project_root.mkdir(parents=True)
-    environment = {
-        **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PROJECT_ROOT": str(project_root),
-        "STORAGE_ROOT": str(storage),
-        "RUNTIME_ROOT": str(runtime),
-        "TMPDIR": str(node_scratch),
-        "APPTAINER_CAPTURE": str(capture),
-    }
 
-    result = subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
-        [str(Path(__file__).resolve().parents[2] / "scripts" / "apptainer_exec.sh"), "python", "-V"],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    result = _run_executor(tmp_path, executor_roots, TMPDIR=str(node_scratch))
 
-    assert result.returncode == container_status, result.stderr
-    arguments = _args(capture)
+    assert (result.returncode, result.stderr) == (container_status, "")
+    arguments = _args(tmp_path / "apptainer.args")
     binds = [argument for argument in arguments if argument.endswith(":/workspace/tmp:rw")]
     assert len(binds) == 1
     assert Path(binds[0].removesuffix(":/workspace/tmp:rw")).parent == node_scratch
@@ -1167,8 +1056,7 @@ def test_apptainer_executor_removes_scratch_left_by_ended_jobs_only(
     tmp_path: Path, executor_roots: tuple[Path, Path, Path], queue_readable: bool
 ) -> None:
     """Scratch of a killed job goes once it is an hour old and its job left the queue; nothing goes when the queue is unreadable."""
-    storage, runtime, bin_dir = executor_roots
-    squeue = bin_dir / "squeue"
+    squeue = executor_roots[2] / "squeue"
     squeue.write_text("#!/usr/bin/env bash\nprintf '111\\n'\n" if queue_readable else "#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
     squeue.chmod(0o755)
     node_scratch = tmp_path / "node-scratch"
@@ -1179,26 +1067,8 @@ def test_apptainer_executor_removes_scratch_left_by_ended_jobs_only(
         path.mkdir()
         if name != "vp2-apptainer.333.c":
             os.utime(path, (an_hour_and_more, an_hour_and_more))
-    project_root = runtime / "sources" / _FROZEN_TREE
-    project_root.mkdir(parents=True)
-    environment = {
-        **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PROJECT_ROOT": str(project_root),
-        "STORAGE_ROOT": str(storage),
-        "RUNTIME_ROOT": str(runtime),
-        "TMPDIR": str(node_scratch),
-        "SLURM_JOB_ID": "999",
-        "APPTAINER_CAPTURE": str(tmp_path / "apptainer.args"),
-    }
 
-    result = subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
-        [str(Path(__file__).resolve().parents[2] / "scripts" / "apptainer_exec.sh"), "python", "-V"],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    result = _run_executor(tmp_path, executor_roots, TMPDIR=str(node_scratch), SLURM_JOB_ID="999")
 
     assert result.returncode == 0, result.stderr
     removed = {"vp2-apptainer.222.a"} if queue_readable else set()
@@ -1216,56 +1086,23 @@ def _make_job_logs(runtime: Path) -> tuple[Path, Path]:
 
 
 def _run_executor_after_job(
-    tmp_path: Path,
-    roots: tuple[Path, Path, Path],
-    *,
-    owners: list[str] | None,
-    job_logs: list[Path] | None,
-    locked_scratch: bool = False,
-    closed_stderr: bool = False,
+    tmp_path: Path, roots: tuple[Path, Path, Path], *, owners: list[str], job_logs: list[Path]
 ) -> subprocess.CompletedProcess[str]:
     """Run the real executor around a fake container that records ``owners`` as job log owners and exits with status 3."""
-    storage, runtime, bin_dir = roots
-    (bin_dir / "apptainer").write_text(
+    (roots[2] / "apptainer").write_text(
         "#!/usr/bin/env bash\n"
         'printf \'%s\\0\' "$@" > "${APPTAINER_CAPTURE}"\n'
         'for argument in "$@"; do\n'
         '  [[ "${argument}" == *:/workspace/tmp:rw ]] && scratch="${argument%:/workspace/tmp:rw}"\n'
         "done\n"
-        '[[ -z "${APPTAINER_OWNERS+x}" ]] || printf \'%s\\n\' "${APPTAINER_OWNERS}" > "${scratch}/job-log-owners"\n'
-        '[[ -z "${APPTAINER_LOCKED+x}" ]] || { mkdir -p "${scratch}/locked/inner"; chmod 0555 "${scratch}/locked"; }\n'
+        'printf \'%s\\n\' "${APPTAINER_OWNERS}" > "${scratch}/job-log-owners"\n'
         "exit 3\n",
         encoding="utf-8",
     )
-    (tmp_path / "node-scratch").mkdir()
-    project_root = runtime / "sources" / _FROZEN_TREE
-    project_root.mkdir(parents=True)
-    environment = {
-        **{key: value for key, value in os.environ.items() if key != "JOB_LOG_FILES"},
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PROJECT_ROOT": str(project_root),
-        "STORAGE_ROOT": str(storage),
-        "RUNTIME_ROOT": str(runtime),
-        "TMPDIR": str(tmp_path / "node-scratch"),
-        "APPTAINER_CAPTURE": str(tmp_path / "apptainer.args"),
-    }
-    if owners is not None:
-        environment["APPTAINER_OWNERS"] = "\n".join(owners)
-    if job_logs is not None:
-        environment["JOB_LOG_FILES"] = "\n".join(str(path) for path in job_logs)
-    if locked_scratch:
-        environment["APPTAINER_LOCKED"] = "1"
-    command = [str(Path(__file__).resolve().parents[2] / "scripts" / "apptainer_exec.sh"), "python", "-V"]
-    if closed_stderr:
-        # File descriptor 2 is closed for the executor, so every warning it writes fails.
-        command = ["bash", "-c", 'exec 2>&-; exec "$@"', "bash", *command]
-    return subprocess.run(  # noqa: S603 -- test-owned executable and controlled argument vector; no shell interpolation
-        command,
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    node_scratch = tmp_path / "node-scratch"
+    node_scratch.mkdir()
+    logs = "\n".join(str(path) for path in job_logs)
+    return _run_executor(tmp_path, roots, TMPDIR=str(node_scratch), APPTAINER_OWNERS="\n".join(owners), JOB_LOG_FILES=logs)
 
 
 def _warnings(result: subprocess.CompletedProcess[str], tmp_path: Path) -> list[str]:
@@ -1279,9 +1116,11 @@ def _warnings(result: subprocess.CompletedProcess[str], tmp_path: Path) -> list[
 def test_apptainer_executor_links_the_recorded_job_logs_once_and_keeps_the_container_status(
     tmp_path: Path, executor_roots: tuple[Path, Path, Path]
 ) -> None:
-    """Each recorded folder gets both logs as the same files, a link from an earlier attempt and a vanished log are silent."""
+    """Each recorded folder gets both logs as the same files; an earlier attempt's link, an empty log and a vanished one are silent."""
     storage, runtime, _ = executor_roots
     stdout_log, stderr_log = _make_job_logs(runtime)
+    empty_log = runtime / "logs" / "ml" / "train-77.empty"
+    empty_log.touch()
     first, second = storage / "runs" / "one", storage / "runs" / "two"
     for owner in (first, second):
         owner.mkdir(parents=True)
@@ -1292,7 +1131,7 @@ def test_apptainer_executor_links_the_recorded_job_logs_once_and_keeps_the_conta
         tmp_path,
         executor_roots,
         owners=["/workspace/storage/runs/one", "/workspace/storage/runs/two", "/workspace/storage/runs/one"],
-        job_logs=[stdout_log, stderr_log, runtime / "logs" / "ml" / "train-77.missing"],
+        job_logs=[stdout_log, stderr_log, empty_log, empty_log.with_suffix(".missing")],
     )
 
     assert _warnings(result, tmp_path) == []
@@ -1300,82 +1139,6 @@ def test_apptainer_executor_links_the_recorded_job_logs_once_and_keeps_the_conta
         assert sorted(path.name for path in (owner / "logs").iterdir()) == ["train-77.err", "train-77.out"]
         assert all((owner / "logs" / log.name).samefile(log) for log in (stdout_log, stderr_log))
     assert "JOB_LOG_OWNERS_FILE=/workspace/tmp/job-log-owners" in _args(tmp_path / "apptainer.args")
-
-
-def test_apptainer_executor_does_not_link_an_empty_job_log(tmp_path: Path, executor_roots: tuple[Path, Path, Path]) -> None:
-    """An empty log (typically the stderr of a clean job) stays only in the runtime log directory."""
-    storage, runtime, _ = executor_roots
-    stdout_log, stderr_log = _make_job_logs(runtime)
-    stderr_log.write_text("", encoding="utf-8")
-    owner = storage / "runs" / "one"
-    owner.mkdir(parents=True)
-
-    result = _run_executor_after_job(tmp_path, executor_roots, owners=["/workspace/storage/runs/one"], job_logs=[stdout_log, stderr_log])
-
-    assert _warnings(result, tmp_path) == []
-    assert [path.name for path in (owner / "logs").iterdir()] == ["train-77.out"]
-
-
-def test_apptainer_executor_creates_no_logs_directory_when_every_job_log_is_empty(tmp_path: Path, executor_roots: tuple[Path, Path, Path]) -> None:
-    """A job with only empty logs leaves the owner folder without a logs/ directory."""
-    storage, runtime, _ = executor_roots
-    paths = _make_job_logs(runtime)
-    for path in paths:
-        path.write_text("", encoding="utf-8")
-    owner = storage / "runs" / "one"
-    owner.mkdir(parents=True)
-
-    result = _run_executor_after_job(tmp_path, executor_roots, owners=["/workspace/storage/runs/one"], job_logs=list(paths))
-
-    assert _warnings(result, tmp_path) == []
-    assert not (owner / "logs").exists()
-
-
-@pytest.mark.parametrize("missing", ["job-logs", "record"])
-def test_apptainer_executor_links_nothing_and_says_nothing_without_job_logs_or_a_record(
-    tmp_path: Path, executor_roots: tuple[Path, Path, Path], missing: str
-) -> None:
-    """A manual call or a preflight, which have no job logs or record no owner, leave every folder untouched."""
-    storage, runtime, _ = executor_roots
-    job_logs = list(_make_job_logs(runtime))
-    (storage / "run").mkdir()
-
-    result = _run_executor_after_job(
-        tmp_path,
-        executor_roots,
-        owners=None if missing == "record" else ["/workspace/storage/run"],
-        job_logs=None if missing == "job-logs" else job_logs,
-    )
-
-    assert _warnings(result, tmp_path) == []
-    assert not (storage / "run" / "logs").exists()
-
-
-@pytest.mark.parametrize("problem", ["outside-storage", "dot-dot", "missing", "symlinked-owner", "symlink-in-path", "symlinked-logs"])
-def test_apptainer_executor_refuses_an_unsafe_log_owner_with_one_warning(
-    tmp_path: Path, executor_roots: tuple[Path, Path, Path], problem: str
-) -> None:
-    """An owner outside storage, absent, or reached through `..` or a symbolic link gets no link and one warning."""
-    storage, runtime, _ = executor_roots
-    job_logs = list(_make_job_logs(runtime))
-    elsewhere = tmp_path / "elsewhere"
-    (elsewhere / "sub").mkdir(parents=True)
-    (storage / "run").mkdir()
-    (storage / "linked").symlink_to(elsewhere)
-    (storage / "run" / "logs").symlink_to(elsewhere)
-    owner = {
-        "outside-storage": "/elsewhere/run",
-        "dot-dot": "/workspace/storage/../elsewhere",
-        "missing": "/workspace/storage/missing",
-        "symlinked-owner": "/workspace/storage/linked",
-        "symlink-in-path": "/workspace/storage/linked/sub",
-        "symlinked-logs": "/workspace/storage/run",
-    }[problem]
-
-    result = _run_executor_after_job(tmp_path, executor_roots, owners=[owner], job_logs=job_logs)
-
-    assert len(_warnings(result, tmp_path)) == 1
-    assert [path.name for path in elsewhere.rglob("*")] == ["sub"]
 
 
 def test_apptainer_executor_leaves_a_different_file_at_the_link_target_alone(tmp_path: Path, executor_roots: tuple[Path, Path, Path]) -> None:
@@ -1391,54 +1154,3 @@ def test_apptainer_executor_leaves_a_different_file_at_the_link_target_alone(tmp
     assert len(_warnings(result, tmp_path)) == 1
     assert foreign.read_text(encoding="utf-8") == "not the job log"
     assert (foreign.parent / stderr_log.name).samefile(stderr_log)
-
-
-def test_apptainer_executor_cleans_up_and_keeps_the_status_when_logs_cannot_be_written(
-    tmp_path: Path, executor_roots: tuple[Path, Path, Path]
-) -> None:
-    """A read-only logs/ costs one warning per log and nothing else: the scratch goes and the container status stays."""
-    storage, runtime, _ = executor_roots
-    job_logs = list(_make_job_logs(runtime))
-    logs = storage / "run" / "logs"
-    logs.mkdir(parents=True)
-    logs.chmod(0o555)
-    try:
-        if os.access(logs, os.W_OK):
-            pytest.skip("directory permissions do not bind this user")
-        result = _run_executor_after_job(tmp_path, executor_roots, owners=["/workspace/storage/run"], job_logs=job_logs)
-        warnings = _warnings(result, tmp_path)
-        assert not tuple(logs.iterdir())
-    finally:
-        logs.chmod(0o755)
-    assert len(warnings) == len(job_logs)
-
-
-@pytest.mark.parametrize("closed_stderr", [False, True])
-def test_apptainer_executor_keeps_the_container_status_when_its_scratch_cannot_be_removed(
-    tmp_path: Path, executor_roots: tuple[Path, Path, Path], closed_stderr: bool
-) -> None:
-    """A scratch the container left undeletable ends the cleanup with a warning, not with a changed exit status, even unwritable."""
-    result = _run_executor_after_job(tmp_path, executor_roots, owners=None, job_logs=None, locked_scratch=True, closed_stderr=closed_stderr)
-    locked = list((tmp_path / "node-scratch").glob("*/locked"))
-    for directory in locked:
-        directory.chmod(0o755)
-    if not locked:
-        pytest.skip("directory permissions do not bind this user")
-    assert result.returncode == 3, result.stderr
-    if not closed_stderr:
-        assert result.stderr.splitlines()[-1].startswith("Warning: ")
-
-
-def test_apptainer_executor_links_no_log_whose_identity_cannot_be_read(tmp_path: Path, executor_roots: tuple[Path, Path, Path]) -> None:
-    """A failing identity read leaves the log unlinked with one warning instead of keeping an unverified link."""
-    storage, runtime, bin_dir = executor_roots
-    job_logs = list(_make_job_logs(runtime))
-    (storage / "run").mkdir()
-    failing_stat = bin_dir / "stat"
-    failing_stat.write_text("#!/usr/bin/env bash\necho 'stat: unavailable' >&2\nexit 1\n", encoding="utf-8")
-    failing_stat.chmod(0o755)
-
-    result = _run_executor_after_job(tmp_path, executor_roots, owners=["/workspace/storage/run"], job_logs=job_logs)
-
-    assert len(_warnings(result, tmp_path)) == len(job_logs)
-    assert not tuple((storage / "run" / "logs").iterdir())

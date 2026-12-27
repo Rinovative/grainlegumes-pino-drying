@@ -38,7 +38,6 @@ from torch.utils.data import Sampler
 UnitKind = Literal["case", "transition", "window", "trajectory"]
 UNIT_KINDS: Final[tuple[UnitKind, ...]] = ("case", "transition", "window", "trajectory")
 _STATE_KEYS: Final = frozenset({"unit_kind", "size", "units_per_update", "epoch", "permutation", "cursor", "generator_state"})
-_BYTE_MAX: Final = 255
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,10 +352,9 @@ def validate_state(state: Mapping[str, Any]) -> None:
     Raises
     ------
     ValueError
-        If keys, the unit kind, the order, the mirror decisions, the epoch, the stop (only a transition
+        If the keys, the order, the mirror decisions, the stop (only a transition
         sampler's) or the cursor are invalid, or the cursor lies neither on an update-group boundary nor at the epoch
-        end or the stage's stop. Whether a stop belongs to a matched A1 and fits its remaining budget
-        is the checkpoint validation's check.
+        end or the stage's stop.
 
     """
     if not isinstance(state, Mapping) or set(state) - {"stop", "mirrored"} != _STATE_KEYS:
@@ -365,32 +363,17 @@ def validate_state(state: Mapping[str, Any]) -> None:
             "a mirroring sampler's also mirrored."
         )
         raise ValueError(message)
-    size, epoch, cursor, permutation = state["size"], state["epoch"], state["cursor"], state["permutation"]
-    units_per_update = _positive_int(state["units_per_update"], label="units_per_update")
-    if state["unit_kind"] not in UNIT_KINDS or type(size) is not int or size < 1 or type(epoch) is not int or epoch < -1:
-        message = "Unit sampler state has an invalid unit kind, size or epoch."
-        raise ValueError(message)
-    if not isinstance(permutation, list) or (permutation and sorted(permutation) != list(range(size))) or (epoch >= 0) != bool(permutation):
+    size, cursor, permutation, stop = state["size"], state["cursor"], state["permutation"], state.get("stop")
+    if (permutation and sorted(permutation) != list(range(size))) or (state["epoch"] >= 0) != bool(permutation):
         message = "Unit sampler state order is not one permutation of its units for its epoch."
         raise ValueError(message)
-    mirrored = state.get("mirrored", [False] * len(permutation))
-    if not isinstance(mirrored, list) or len(mirrored) != len(permutation) or any(type(flag) is not bool for flag in mirrored):
+    if "mirrored" in state and len(state["mirrored"]) != len(permutation):
         message = "Unit sampler state must hold one mirror decision per unit of its epoch order."
         raise ValueError(message)
-    stop = state.get("stop")
-    if "stop" in state and (state["unit_kind"] != "transition" or type(stop) is not int or not 0 < stop < len(permutation)):
+    if stop is not None and (state["unit_kind"] != "transition" or not 0 < stop < len(permutation)):
         message = "Unit sampler state stop must be a transition sampler's position inside its epoch order."
         raise ValueError(message)
     end = len(permutation) if stop is None else stop
-    if type(cursor) is not int or not 0 <= cursor <= end or (cursor % units_per_update and cursor not in {size, stop}):
+    if not 0 <= cursor <= end or (cursor % state["units_per_update"] and cursor not in {size, stop}):
         message = "Unit sampler state cursor does not lie on an update-group boundary."
         raise ValueError(message)
-    generator_state = state["generator_state"]
-    if not isinstance(generator_state, list) or any(type(value) is not int or not 0 <= value <= _BYTE_MAX for value in generator_state):
-        message = "Unit sampler generator state must be a list of bytes."
-        raise ValueError(message)
-    try:
-        torch.Generator().set_state(torch.tensor(generator_state, dtype=torch.uint8))
-    except RuntimeError as error:
-        message = "Unit sampler generator state is not a valid Torch generator state."
-        raise ValueError(message) from error

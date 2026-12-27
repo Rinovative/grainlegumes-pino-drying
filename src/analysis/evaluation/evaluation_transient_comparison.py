@@ -6,7 +6,7 @@ Responsibilities:
   - Admit a diverged A0 with its best eligible checkpoint as the common handoff, reporting its end like the other arms'
   - Admit a B or A1 without an eligible checkpoint by its end status, budget progress and eligible points, without a result
   - Bind every B and A1 arm to the one shared receipt and to the selected A0's handoff
-  - Calculate paired airflow-degradation metrics and retain truthful unavailable C evidence
+  - Calculate paired airflow-degradation metrics, retain truthful unavailable C evidence and hold the classical solver's beside them
 
 Design principles:
   - The primary method comparison is B versus A1 at matched measured training time
@@ -20,12 +20,10 @@ This module does NOT:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
 
 _COMPUTE_TOLERANCE = 1.0e-9
-_TRAINING_ARM_COUNT = 3
-_MINIMUM_SHARED_MEMBERSHIP_RUNS = 2
 # A stage's end: its budget with an eligible checkpoint, a non-finite training loss, or no eligible checkpoint.
 _END_STATUSES = frozenset({"completed", "diverged", "no_eligible_checkpoint"})
 
@@ -105,10 +103,18 @@ class LineageComparison:
 
 @dataclass(frozen=True, slots=True)
 class AirflowDegradationMetrics:
-    """Store B/A, C/A, and C/B downstream errors without causal overclaiming."""
+    """
+    Store B/A, C/A, and C/B downstream errors without causal overclaiming, and those of the classical solver, condition D, beside them.
+
+    B/A is None only where a B rollout is not finite, C pairs no case and D still has its own evidence. ``classical`` holds per solver
+    setting its ``error`` D/A, None without a compared case, and how many cases it is compared on (``case_count``), solved where C pairs no
+    rollouts (``outside_case_count``) and failed on (``failed_case_count``); it does not depend on C, and ``classical_unavailable_reason``
+    names why there is none. ``drying_time_errors`` holds for B/A and each D/A the mean absolute error of the time to target in h over the
+    compared cases in which both reach it, with their number.
+    """
 
     metric_id: str
-    drying_surrogate_error: float
+    drying_surrogate_error: float | None
     complete_pipeline_error: float | None
     airflow_substitution_discrepancy: float | None
     signed_airflow_degradation: float | None
@@ -116,6 +122,9 @@ class AirflowDegradationMetrics:
     upstream_airflow_error: float | None
     c_available: bool
     c_unavailable_reason: str | None
+    classical: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    classical_unavailable_reason: str | None = None
+    drying_time_errors: dict[str, tuple[float, int]] = field(default_factory=dict)
 
 
 def _positive(value: float, *, label: str) -> float:
@@ -136,31 +145,10 @@ def validate_shared_role_membership(
     memberships: tuple[SharedRoleMembership, ...],
 ) -> SharedRoleMembership:
     """Require every comparison run of either task to evaluate identical role membership."""
-    if not isinstance(role, str) or not role:
-        msg = "Comparison role must be non-empty text."
+    if any(membership != memberships[0] for membership in memberships):
+        msg = f"Comparison runs disagree on exact {role!r} dataset membership; select runs evaluated on the same cases."
         raise ValueError(msg)
-    if len(memberships) < _MINIMUM_SHARED_MEMBERSHIP_RUNS:
-        msg = "Shared-membership validation requires at least two runs."
-        raise ValueError(msg)
-    reference = memberships[0]
-    for membership in memberships:
-        if (
-            not isinstance(membership.dataset_name, str)
-            or not membership.dataset_name
-            or not membership.source_dataset_ids
-            or not all(isinstance(value, str) and value for value in membership.source_dataset_ids)
-            or not membership.membership_digests
-            or not all(isinstance(value, str) and value for value in membership.membership_digests)
-            or not membership.case_ids
-            or not all(isinstance(value, str) and value for value in membership.case_ids)
-            or membership.case_ids != tuple(sorted(set(membership.case_ids)))
-        ):
-            msg = f"Comparison {role!r} membership evidence is malformed."
-            raise ValueError(msg)
-        if membership != reference:
-            msg = f"Comparison runs disagree on exact {role!r} dataset membership; select runs evaluated on the same cases."
-            raise ValueError(msg)
-    return reference
+    return memberships[0]
 
 
 def matched_lineage_mismatch(
@@ -218,16 +206,13 @@ def validate_matched_a1_b_lineage_comparison(
     b: TrainingArmEvidence | UnavailableArm,
 ) -> LineageComparison:
     """
-    Admit the real A0/B/A1 branch and B-receipt-matched training time, reporting each arm's end.
+    Admit the B-receipt-matched training time of three arms of one lineage (``matched_lineage_mismatch`` found none), with each arm's end.
 
     A diverged arm keeps its best eligible checkpoint and a negative actual - planned; a
     diverged A0 stays the common handoff with zero post-handoff compute and reports its status.
     A B or A1 without an eligible checkpoint enters as an :class:`UnavailableArm` bound by the
     shared receipt, so the comparison reports its status instead of refusing the set.
     """
-    mismatch = matched_lineage_mismatch(a0=a0, a1=a1, b=b)
-    if mismatch is not None:
-        raise ValueError(mismatch)
     if a0.parent_experiment_sha256 is not None:
         msg = "Shared A0 identity must remain independent of a B/A1 branch."
         raise ValueError(msg)
@@ -285,7 +270,7 @@ def validate_matched_a1_b_lineage_comparison(
 def build_airflow_degradation_metrics(
     *,
     metric_id: str,
-    drying_surrogate_error: float,
+    drying_surrogate_error: float | None,
     complete_pipeline_error: float | None,
     airflow_substitution_discrepancy: float | None,
     upstream_airflow_error: float | None,
@@ -296,7 +281,7 @@ def build_airflow_degradation_metrics(
     if not metric_id:
         msg = "Pipeline degradation requires one explicit metric identifier."
         raise ValueError(msg)
-    baseline = _positive(drying_surrogate_error, label="drying surrogate error")
+    baseline = None if drying_surrogate_error is None else _positive(drying_surrogate_error, label="drying surrogate error")
     if not isinstance(epsilon, Real) or isinstance(epsilon, bool) or not 0.0 < float(epsilon) < float("inf"):
         msg = "Pipeline degradation epsilon must be finite and positive."
         raise ValueError(msg)
@@ -316,8 +301,8 @@ def build_airflow_degradation_metrics(
             False,
             unavailable_reason,
         )
-    if unavailable_reason is not None:
-        msg = "Available C metrics must not carry an unavailable reason."
+    if unavailable_reason is not None or baseline is None:
+        msg = "Available C metrics need B/A and must not carry an unavailable reason."
         raise ValueError(msg)
     complete = _positive(complete_pipeline_error, label="complete pipeline error")
     discrepancy = _positive(airflow_substitution_discrepancy, label="airflow substitution discrepancy")

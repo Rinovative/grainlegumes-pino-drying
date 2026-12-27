@@ -1,7 +1,7 @@
 """Admit exact spatial comparisons and sample presentation endpoints.
 
 Responsibilities:
-  - Bind spatial grid identity to coordinates, source indexes and field order
+  - Bind spatial grid identity to coordinates, units and field order
   - Reject direct comparisons with incompatible spatial representation
   - Produce deterministic endpoint-preserving display indexes and samples
   - Give the physical extent of a coordinate grid, the one extent rule of its identity and of the maps drawn on it
@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, fields
-from itertools import pairwise
 from typing import Literal
 
 import numpy as np
@@ -28,32 +27,23 @@ import numpy as np
 DisplayStride = Literal[1, 2, 4, "auto"]
 _SPATIAL_AXES = 2
 _COORDINATE_RANK = 3
-_MINIMUM_AXIS_LENGTH = 1
 _AUTO_MEDIUM_AXIS = 400
 _AUTO_LARGE_AXIS = 800
 
 
 @dataclass(frozen=True, slots=True)
 class SpatialGridIdentity:
-    """Identify coordinates and the declared artifact spatial representation."""
+    """Identify the coordinates, units and field order of one stored grid."""
 
     shape: tuple[int, int]
     coordinate_digest: str
     coordinate_units: tuple[str, str]
-    source_shape: tuple[int, int]
-    axis_indices: tuple[tuple[int, ...], tuple[int, ...]]
     field_order: tuple[str, ...]
     physical_extent: tuple[float, float, float, float]
 
 
 def endpoint_indices(length: int, stride: int) -> np.ndarray:
     """Return exact integer samples with both physical endpoints present."""
-    if isinstance(length, bool) or not isinstance(length, int) or length < _MINIMUM_AXIS_LENGTH:
-        msg = "A display axis must have at least one coordinate."
-        raise ValueError(msg)
-    if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
-        msg = "Display stride must be a positive integer."
-        raise ValueError(msg)
     indices = np.arange(0, length, stride, dtype=np.intp)
     if indices[-1] != length - 1:
         indices = np.append(indices, length - 1)
@@ -63,12 +53,6 @@ def endpoint_indices(length: int, stride: int) -> np.ndarray:
 
 def resolve_display_stride(shape: tuple[int, int], selection: DisplayStride) -> int:
     """Select a deterministic map sampling rate without affecting reductions."""
-    if selection not in (1, 2, 4, "auto") or isinstance(selection, bool):
-        msg = "Display stride must be 1, 2, 4, or 'auto'."
-        raise ValueError(msg)
-    if len(shape) != _SPATIAL_AXES or min(shape) < _MINIMUM_AXIS_LENGTH:
-        msg = "Display grid shape must contain two non-empty axes."
-        raise ValueError(msg)
     if selection != "auto":
         return selection
     longest = max(shape)
@@ -101,48 +85,16 @@ def spatial_grid_identity(
     *,
     coordinate_units: tuple[str, str],
     field_order: tuple[str, ...],
-    source_shape: tuple[int, int] | None = None,
-    axis_indices: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> SpatialGridIdentity:
-    """Bind exact coordinate bytes, source indices, extent, and field order."""
+    """Bind exact coordinate bytes, extent, units and field order; the digest lets a session keep the identity of every case without its arrays."""
     array = np.asarray(coordinates)
-    if (
-        array.ndim != _COORDINATE_RANK
-        or array.shape[0] != _SPATIAL_AXES
-        or min(array.shape[-2:]) < _MINIMUM_AXIS_LENGTH
-        or not np.issubdtype(array.dtype, np.floating)
-    ):
-        msg = "Coordinates must be floating x/y grids with shape [2,Y,X]."
+    if array.ndim != _COORDINATE_RANK or array.shape[0] != _SPATIAL_AXES or not np.isfinite(array).all():
+        msg = "Coordinates must be finite x/y grids with shape [2,Y,X]."
         raise ValueError(msg)
-    if not np.isfinite(array).all():
-        msg = "Spatial coordinates must be finite."
-        raise ValueError(msg)
-    shape = (int(array.shape[1]), int(array.shape[2]))
-    source = shape if source_shape is None else source_shape
-    indices = (tuple(range(shape[0])), tuple(range(shape[1]))) if axis_indices is None else axis_indices
-    if len(indices[0]) != shape[0] or len(indices[1]) != shape[1]:
-        msg = "Artifact index map does not match the coordinate shape."
-        raise ValueError(msg)
-    if any(
-        values[0] != 0 or values[-1] != source[axis] - 1 or any(right <= left for left, right in pairwise(values))
-        for axis, values in enumerate(indices)
-    ):
-        msg = "Artifact index map must be ordered and retain both endpoints."
-        raise ValueError(msg)
-    if len(coordinate_units) != _SPATIAL_AXES or not all(coordinate_units) or not field_order or len(set(field_order)) != len(field_order):
-        msg = "Grid units and field order must be declared exactly."
-        raise ValueError(msg)
-    digest = hashlib.sha256()
-    for component in array:
-        contiguous = np.ascontiguousarray(component)
-        digest.update(contiguous.dtype.str.encode("ascii"))
-        digest.update(contiguous.tobytes())
     return SpatialGridIdentity(
-        shape=shape,
-        coordinate_digest=digest.hexdigest(),
+        shape=(int(array.shape[1]), int(array.shape[2])),
+        coordinate_digest=hashlib.sha256(array.tobytes()).hexdigest(),
         coordinate_units=coordinate_units,
-        source_shape=source,
-        axis_indices=indices,
         field_order=field_order,
         physical_extent=physical_extent(array[0], array[1]),
     )

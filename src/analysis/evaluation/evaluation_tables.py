@@ -48,7 +48,6 @@ class SteadyEvaluationMetadata:
     dataset_role: str | None = None
     normalized_group_macro_rmse: Mapping[str, Any] | None = None
     artifact_kind: Literal["steady_field"] | None = None
-    artifact_scope: Literal["canonical"] | None = None
     completed_run_config: Mapping[str, Any] | None = None
     completed_run_summary: Mapping[str, Any] | None = None
     source_artifact_provenance: Mapping[str, Any] | None = None
@@ -76,16 +75,12 @@ class TransientEvaluationMetadata:
     unavailable_horizons: tuple[Mapping[str, Any], ...]
     scaling_state: Mapping[str, Any]
     artifact_root: str | None = None
-    artifact_scope: Literal["canonical", "scoped_partial"] | None = None
     completed_run_config: Mapping[str, Any] | None = None
     completed_run_summary: Mapping[str, Any] | None = None
     physical_split: Mapping[str, Any] | None = None
-    output_fields: tuple[str, ...] | None = None
-    field_metadata: Mapping[str, Mapping[str, object]] | None = None
-    field_units: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
-        """Hold the documents as read-only snapshots and the typed map as a read-only copy, whoever builds the record."""
+        """Hold the documents as read-only snapshots, whoever builds the record."""
         tables.detach_record_fields(
             self,
             documents=(
@@ -95,9 +90,7 @@ class TransientEvaluationMetadata:
                 "completed_run_config",
                 "completed_run_summary",
                 "physical_split",
-                "field_metadata",
             ),
-            maps=("field_units",),
         )
 
 

@@ -1,10 +1,10 @@
-"""Exercise the explicit complete-data validator with production-shaped datasets.
+"""Exercise the construction of training loaders from a configuration with production-shaped datasets.
 
 Responsibilities:
-  - Check split persistence before fitting and complete Dataset/normalizer/loader validation
+  - Check that the split is persisted before the Train scaling is fitted
   - Check that loader construction caps the worker count at the CPUs available to the process
-  - Check that the validator refuses a transient request instead of checking it partially
-  - Check that a training run gets no ID-test or OOD loader and only the explicit acceptance asks for them
+  - Check that a training run gets no ID-test or OOD loader unless the caller asks for them explicitly
+  - Check that a saved transient scaling state repeats the identity of its envelope
 
 Design principles:
   - Tiny fixtures preserve real admission boundaries while replacing external I/O
@@ -24,17 +24,15 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import torch
 from support import configs
-from support.scaling import model_inputs, steady_inputs, steady_scaling, tensorizer_spec
+from support.scaling import model_inputs, steady_scaling, tensorizer_spec
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import Dataset
 
 from src import common, datasets, domain, experiments
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
-
-validation = experiments.validation.data_pipeline
 
 
 def _close_dataset(dataset: Dataset[Any]) -> None:
@@ -54,8 +52,6 @@ class _SyntheticDataset(Dataset[dict[str, Any]]):
         outputs: Tensor,
         task_id: str,
         data_digest: str,
-        input_fields: tuple[str, ...] = ("input",),
-        output_fields: tuple[str, ...] = ("output",),
     ) -> None:
         """Store tensors, ordered field names, metadata, and exact identity."""
         sample_ids = tuple(f"{dataset_id}_case_{index}" for index in range(len(inputs)))
@@ -64,8 +60,8 @@ class _SyntheticDataset(Dataset[dict[str, Any]]):
             "outputs": outputs,
             "source_metadata": [{"case_id": case_id} for case_id in sample_ids],
         }
-        self.input_fields = list(input_fields)
-        self.output_fields = list(output_fields)
+        self.input_fields = ["input"]
+        self.output_fields = ["output"]
         self.identity = datasets.contracts.identity.DatasetIdentity(
             dataset_id=dataset_id,
             task=task_id,
@@ -101,7 +97,7 @@ class _SyntheticDataset(Dataset[dict[str, Any]]):
 
 
 def _task() -> SimpleNamespace:
-    """Return the TaskSpec attributes consumed by complete validation."""
+    """Return the TaskSpec attributes consumed by loader construction."""
     # The split schema binds the registered steady task; the channel counts stay fixture-sized.
     return SimpleNamespace(
         id="steady_flow",
@@ -117,45 +113,15 @@ def _task() -> SimpleNamespace:
     )
 
 
-def _steady_tensors(task: domain.tasks.spec.TaskSpec, *, offset: float, inlet_pressure: float | None = None) -> tuple[Tensor, Tensor]:
-    """
-    Return four 2 x 2 steady cases on a coordinate grid with distinct static fields, positive inlet pressures and outputs.
-
-    With ``inlet_pressure`` every case has that constant P and a velocity ``v`` whose physical Train std (about 2e-4)
-    lies above the scale floor while its dimensionless std (about 2e-9) lies below it.
-    """
-    inputs = steady_inputs(4, (2, 2))
-    values = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2) + offset
-    for factor, name in enumerate(("Kxx", "Kxy", "Kyy", "eps_bed", "p_in_bc"), start=1):
-        inputs[:, task.input_names.index(name)] = 1.0 + factor * values
-    outputs = torch.stack([values.mul(2).add(3), values.mul(0.5), values.neg()], dim=1)
-    if inlet_pressure is not None:
-        inputs[:, task.input_names.index("p_in_bc")] = inlet_pressure
-        outputs[:, task.output_names.index("v")] = 1.0e-4 * values
-    return inputs, outputs
-
-
-def _fit_scaling(source: _SyntheticDataset, indices: tuple[int, ...]) -> datasets.preprocessing.normalization.TrainScaling:
-    """Fit the production steady scaling on the given Train membership of one steady-shaped source."""
-    normalization = datasets.preprocessing.normalization
-    view = source.spatial_representation().view_evidence()
-    return normalization.fit_steady_scaling(
-        (source[index] for index in indices),
-        preprocessing=normalization.preprocessing_spec("steady_flow", spatial_view=view),
-        dataset_identity={"dataset_id": source.identity.dataset_id},
-        train_membership_digest="c" * 64,
-    )
-
-
 def _design_kinds(source: _SyntheticDataset, *, material: str) -> dict[str, str]:
-    """Return the design kind of each case: Train, Train, validation, test for the ID material, test for the OOD one."""
+    """Return the design kind of each case: Train but for the last two, validation and test, of the ID material; test for the OOD one."""
     case_ids = list(source.identity.sample_ids)
-    kinds = ["train", "train", "validation", "test"] if material == "lentil" else ["test"] * len(case_ids)
+    kinds = ["train"] * (len(case_ids) - 2) + ["validation", "test"] if material == "lentil" else ["test"] * len(case_ids)
     return dict(zip(case_ids, kinds, strict=True))
 
 
 def _partition(id_source: _SyntheticDataset) -> dict[str, Any]:
-    """Build the Dataset-owned fixed 2/1/1 partition from the design kinds through the production contract."""
+    """Build the Dataset-owned fixed partition from the design kinds through the production contract."""
     case_ids = list(id_source.identity.sample_ids)
     return datasets.contracts.partition.build_fixed_partition(
         case_ids,
@@ -200,28 +166,6 @@ def _bind(source: _SyntheticDataset, *, material: str, partition: Mapping[str, A
     }
     source.manifest_binding = datasets.contracts.identity.manifest_binding(manifest)
     return manifest
-
-
-def _split_info(*, id_source: _SyntheticDataset, ood_source: _SyntheticDataset) -> dict[str, Any]:
-    """Build the current persisted split payload for a fixed 2/1/1 partition and one declared OOD source."""
-    splits = datasets.preprocessing.splits
-    _bind(id_source, material="lentil", partition=_partition(id_source))
-    _bind(ood_source, material="chickpea", partition=_ood_partition(ood_source))
-
-    def identity(source: _SyntheticDataset) -> dict[str, Any]:
-        assert source.manifest_binding is not None
-        return splits.split_dataset_identity(source.manifest_binding, source.payload_identity)
-
-    ood_cases = _ood_partition(ood_source)["ood"]
-    return splits.build_split(
-        task="steady_flow",
-        train_dataset=identity(id_source),
-        case_partition=_partition(id_source),
-        train_subset=None,
-        material_by_case=dict.fromkeys(id_source.identity.sample_ids, "lentil"),
-        ood_parts={"material_ood": [(identity(ood_source), ood_cases, _ASSIGNMENT)]},
-        extension=None,
-    ).as_payload()
 
 
 def test_steady_experiment_persists_dataset_partition_before_fitting(
@@ -304,6 +248,8 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "flow_reference": "pressure",
+            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
@@ -320,7 +266,7 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
     assert {"train", "eval", "scaling_artifact"}.issubset(loaders)
     assert not set(loaders).intersection(_HELD_OUT_ROLES)
     assert loaders["split_indices"]["case_partition"] == manifests["id_data"]["case_partition"]
-    # Only the explicit data-pipeline acceptance asks for the held-out loaders.
+    # The held-out loaders exist only on an explicit request.
     held_out = experiments.config.loader.create_dataloaders_from_config(
         config,
         seed_plan=experiments.run.build_seed_plan(9, stage=None),
@@ -366,6 +312,8 @@ def test_dataloader_workers_never_exceed_the_cpus_available_to_the_process(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "flow_reference": "pressure",
+            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
@@ -379,111 +327,6 @@ def test_dataloader_workers_never_exceed_the_cpus_available_to_the_process(
     capped = f"data workers {effective} of {configured} configured ({available} CPUs)"
     assert (capped in capsys.readouterr().out) is (effective < configured)
     assert config["data"]["num_workers"] == configured
-
-
-@pytest.mark.parametrize("inlet_pressure", [None, 1.0e5], ids=("varying-inlet-pressure", "dimensionless-v-below-the-floor"))
-def test_full_validator_checks_complete_datasets_split_normalizer_and_loaders(monkeypatch: pytest.MonkeyPatch, inlet_pressure: float | None) -> None:
-    """
-    Return typed PASS evidence while using the maintained scientific owners.
-
-    The second case checks the normalized outputs against the dimensionless statistics that encode them: its
-    v is degenerate after the division by P although its physical std lies above the floor.
-    """
-    task = domain.tasks.registry.get_task("steady_flow")
-    id_inputs, id_outputs = _steady_tensors(task, offset=0.0, inlet_pressure=inlet_pressure)
-    ood_inputs, ood_outputs = _steady_tensors(task, offset=200.0, inlet_pressure=inlet_pressure)
-    fields = {"input_fields": task.input_names, "output_fields": task.output_names}
-    id_source = _SyntheticDataset(
-        dataset_id="id_data",
-        inputs=id_inputs,
-        outputs=id_outputs,
-        task_id=task.id,
-        data_digest=task.data_contract_digest,
-        **fields,
-    )
-    ood_source = _SyntheticDataset(
-        dataset_id="ood_data",
-        inputs=ood_inputs,
-        outputs=ood_outputs,
-        task_id=task.id,
-        data_digest=task.data_contract_digest,
-        **fields,
-    )
-    config = {
-        "task": task.id,
-        "run": {"seed": 9},
-        "data": {
-            "train_dataset": "id_data",
-            "material_ood_datasets": ["ood_data"],
-        },
-    }
-    build_calls: list[dict[str, int]] = []
-    held_out_requests: list[bool] = []
-
-    def build_loaders(_config: dict[str, Any], *, seed_plan: dict[str, int], held_out_loaders: bool = False) -> dict[str, Any]:
-        """Create fresh loaders, Train scaling, and split state for each production call."""
-        held_out_requests.append(held_out_loaders)
-        build_calls.append(seed_plan)
-        split = _split_info(id_source=id_source, ood_source=ood_source)
-        contract = datasets.preprocessing.splits.admit_split(split)
-        scaling = _fit_scaling(id_source, contract.train.index_values)
-        train_cases = list(contract.train.index_values)
-        sampler = datasets.runtime.units.UnitSampler(
-            unit_kind="case", cases=range(len(train_cases)), keys=None, units_per_update=2, memory_batch=2, seed=seed_plan["loader"]
-        )
-        return {
-            "train": DataLoader(Subset(id_source, train_cases), batch_sampler=sampler),
-            "eval": DataLoader(
-                Subset(id_source, list(contract.validation.index_values)),
-                batch_size=2,
-                shuffle=False,
-            ),
-            "id_test": DataLoader(
-                Subset(id_source, list(contract.id_test.index_values)),
-                batch_size=2,
-                shuffle=False,
-            ),
-            "material_ood": DataLoader(
-                Subset(ood_source, list(contract.material_ood[0].index_values)),
-                batch_size=2,
-                shuffle=False,
-            ),
-            "parameter_ood": None,
-            "scaling": scaling,
-            "split_indices": split,
-        }
-
-    monkeypatch.setattr(validation.config_loader, "validate_resolved_config", dict)
-    monkeypatch.setattr(validation.config_loader, "validate_resolved_task_contract", lambda _value: task)
-    monkeypatch.setattr(validation.config_loader, "create_dataloaders_from_config", build_loaders)
-
-    result = validation.validate_full_data_pipeline(config)
-
-    assert isinstance(result, validation.FullDataValidationResult)
-    assert len(build_calls) == 2
-    # The acceptance checks every role's loader coverage, so it asks for the held-out loaders explicitly; its repeat checks membership only.
-    assert held_out_requests == [True, False]
-    assert len(result.dataset_membership) == 5
-    assert len(result.channels) == task.in_channels + task.out_channels
-    assert len(result.coverage) == 4
-    assert {record.result for record in result.dataset_membership} == {"PASS"}
-    assert {record.result for record in result.channels} == {"PASS"}
-    assert {record.result for record in result.coverage} == {"PASS"}
-    assert {record.loader for record in result.coverage} == {"ID train", "ID validation", "ID test", "Material OOD"}
-    assert all(record.inverse_checked for record in result.coverage)
-    assert [record.result for record in result.overall[-2:]] == ["INFO", "INFO"]
-
-
-def test_full_validator_refuses_a_transient_request_before_loading_data(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The validator recomputes per-sample standardization, which the transient pipeline does not use; it refuses instead of half-checking."""
-
-    def load_forbidden(*_args: Any, **_kwargs: Any) -> Any:
-        pytest.fail("a refused request must not load data")
-
-    monkeypatch.setattr(validation.config_loader, "create_dataloaders_from_config", load_forbidden)
-
-    with pytest.raises(ValueError, match="transient_drying"):
-        validation.validate_full_data_pipeline(configs.resolve(configs.transient_stage_a_only_config()))
 
 
 def test_transient_training_factory_opens_only_the_training_dataset_and_builds_no_held_out_loader(
@@ -549,10 +392,12 @@ def test_transient_training_gets_no_held_out_loader(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(
     ("field", "foreign"),
-    [("dataset_identity", {"dataset_id": "foreign"}), ("train_membership_digest", "b" * 64)],
+    [("dataset", {"dataset_id": "foreign"}), ("train_membership_digest", "b" * 64)],
 )
-def test_saved_transient_scaling_state_must_repeat_the_envelope_identity(transient_package: dict[str, Any], field: str, foreign: Any) -> None:
-    """Admit the saved scaling state of a matching envelope only when its repeated identity fields equal the envelope identity."""
+def test_a_saved_transient_scaling_of_another_dataset_or_train_membership_is_refused(
+    transient_package: dict[str, Any], field: str, foreign: Any
+) -> None:
+    """Admit the saved scaling of a run only under the identity that its split and configuration give."""
     sampling = datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition")
     loaders = datasets.runtime.transient_training.create_transient_training_loaders(
         train_dataset_id=transient_package["train_dataset"],
@@ -587,6 +432,6 @@ def test_saved_transient_scaling_state_must_repeat_the_envelope_identity(transie
 
     admitted: Any = experiments.run._validate_saved_data_contract(config, split, envelope)
     assert admitted.digest == loaders.scaling.digest
-    envelope["state"][field] = foreign
-    with pytest.raises(experiments.run.RunLifecycleError, match=field):
+    envelope["identity"][field] = foreign
+    with pytest.raises(experiments.run.RunLifecycleError, match="Scaling artifact identity does not match"):
         experiments.run._validate_saved_data_contract(config, split, envelope)

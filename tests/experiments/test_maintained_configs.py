@@ -4,8 +4,9 @@ Responsibilities:
   - Preflight each YAML under configs/03_learning with a synthetic train Dataset name
   - Validate each Optuna study against the study contract (shared cadence, pruner, search-space candidates)
   - Load each Dataset plan under configs/02_datasets and derive its Generation campaign
-  - Resolve the documented matched A0/B/A1 command for every transient experiment
-  - Check that maintained transient experiments keep the hourly model step and its call counts (decision 246)
+  - Resolve the documented matched A0/B/A1 command for every transient experiment that trains B
+  - Check that every transient experiment can run on data of the maintained Generation output interval
+  - Check that these experiments keep the hourly model step and its call counts (decision 246)
 
 Design principles:
   - Maintained configurations are mutable scientific inputs: only admission is checked,
@@ -20,9 +21,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import yaml
 from support import optuna_trials
 
-from src import common, datasets
+from src import common, datasets, domain
 from src.datasets import dataset_plan
 from src.experiments.config import experiments_config_loader as loader
 from src.experiments.config import experiments_config_naming as naming
@@ -78,6 +80,12 @@ def _admit_within_the_name_limit(path: Path) -> None:
         common.paths.validate_logical_name(name, label=f"{path.name} name")
 
 
+def _plans_that_train_b() -> list[Path]:
+    """Return the maintained transient plans without the screening, whose files train A0 alone and may hold a 4 h step."""
+    plans = sorted((_REPOSITORY / "configs/03_learning/transient_drying/experiments").glob("*/*.yaml"))
+    return [path for path in plans if path.parent.name != "screening"]
+
+
 def test_every_learning_config_passes_preflight() -> None:
     """Experiment and Optuna YAMLs resolve with the documented overrides and keep their names within one path component."""
     paths = sorted(path for path in (_REPOSITORY / "configs/03_learning").rglob("*.yaml") if path.name != "base.yaml")
@@ -112,7 +120,7 @@ def test_every_dataset_plan_loads_and_derives_its_campaign() -> None:
 
 def test_documented_matched_command_resolves_for_every_transient_experiment() -> None:
     """The matched A0/B/A1 overrides shown in docs/05_training.md stay admissible."""
-    paths = sorted((_REPOSITORY / "configs/03_learning/transient_drying/experiments").glob("*/*.yaml"))
+    paths = _plans_that_train_b()
 
     assert paths
     assert (
@@ -129,14 +137,30 @@ def test_documented_matched_command_resolves_for_every_transient_experiment() ->
     )
 
 
-def test_maintained_transient_experiments_keep_the_hourly_call_counts_at_their_step() -> None:
-    """Decision 246 keeps the 1 h step outside time_step_comparison (0.25 h); every B keeps 32-call windows and a 2..32 call curriculum."""
+def test_the_output_interval_divides_the_stop_grid_and_every_maintained_model_step() -> None:
+    """Data generated from the maintained model serve every transient experiment; the studies take their step from the same base."""
+    physical = yaml.safe_load((_REPOSITORY / "configs/01_generation/physical_model/common.yaml").read_text(encoding="utf-8"))
+    interval, stop_grid = physical["time"]["interval"], physical["scientific_fixed_values"]["t_stop_grid"]["value"]
     paths = sorted((_REPOSITORY / "configs/03_learning/transient_drying/experiments").glob("*/*.yaml"))
 
     assert paths
-    milestones = set()
+    assert domain.time_axis.step_stride(stop_grid, interval) >= 1
+    assert (
+        _admission_failures(
+            paths,
+            lambda path: [domain.time_axis.step_stride(step, interval) for step in loader.load_authored_config(path)["data"]["time_steps_h"]],
+        )
+        == []
+    )
+
+
+def test_maintained_transient_experiments_keep_the_hourly_call_counts() -> None:
+    """Decision 246 keeps the 1 h step; every B keeps 32-call windows and a 2..32 call curriculum."""
+    paths = _plans_that_train_b()
+
+    assert paths
+    milestones, step = set(), 1.0
     for path in paths:
-        step = 0.25 if path.parent.name == "time_step_comparison" else 1.0
         requested = loader.apply_training_overrides(loader.load_authored_config(path), train_dataset="synthetic_dataset")
         b = plan_service.resolve_matched_a1_b_plan(requested, source=naming.config_source_from_path(path)).b
         counts = datasets.contracts.transient.TransientSamplingSpec.from_mapping(b["temporal"]["sampling"]).counts(step)

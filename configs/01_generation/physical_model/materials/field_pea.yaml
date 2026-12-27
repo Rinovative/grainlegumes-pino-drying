@@ -195,16 +195,16 @@ density_calibration:
       (15 percent gap plus 25 percent width) above and below that band, and their dry
       bulk densities follow at the fixed reference inferred dry particle density.
     verification: mathematically_reproduced
-# Coupled Oswin equilibrium-isotherm coefficients; preserve each material record and its stated units/evidence as one parameter set.
+# Coupled Oswin equilibrium-isotherm coefficients (A_osw and B_osw of a case are the reference values times its isotherm factor); preserve each material record and its stated units/evidence as one parameter set.
 oswin:
   record_id: field_pea_production_oswin_v1
   components:
-    A_osw: 12.06202053
-    B_osw: -0.0573838
+    A_osw_ref: 12.06202053
+    B_osw_ref: -0.0573838
     C_osw: 0.34338283
   units:
-    A_osw: '1'
-    B_osw: 1/K
+    A_osw_ref: '1'
+    B_osw_ref: 1/K
     C_osw: '1'
   equation: X_eq_db=0.01*(A_osw+B_osw*(T-273.15[K]))*(phi_eff/(1-phi_eff))^C_osw
   temperature_variable: T_C=T_K-273.15 K; numerical coefficient B is per kelvin or
@@ -268,4 +268,34 @@ two_compartment_kinetics:
     source_refs: []
     method: Complete slow and fast records follow the common nominal-multiplier kinetics
       stress design equation.
+    verification: mathematically_reproduced
+# Activation energy E_a of the surface rate in J/mol: r_surf = r_surf_0*exp(-E_a/R*(1/T-1/T_kin_ref)), T_kin_ref in common.yaml; r_int follows r_surf.
+activation_energy:
+  nominal: 25000.0
+  support:
+    lower: 15000.0
+    upper: 40000.0
+  transform: linear
+  distribution: uniform
+  ood_supports:
+  - lower: 5000.0
+    upper: 11250.0
+  - lower: 43750.0
+    upper: 50000.0
+  provenance:
+    evidence: literature_transfer
+    source_refs:
+    - lentil_drying_tang_sokhansanj_1994
+    - lentil_drying_melo_2021
+    - kidney_drying_tagawa_1998
+    - kidney_drying_muramatsu_2007
+    - bean_drying_resende_2007
+    method: Transferred from lentil and bean, one range for the four pulses. Activation energies in kJ/mol of the lumped thin-layer rate at a fixed isotherm, computed in this project from published drying data, are 24 to 26 for lentil (Tang and Sokhansanj 1994 at 40 and 60 degC, digitised from Melo et al. 2021, Fig. 4), 25 (Tagawa 1998, 25 to 45 degC) and 25 to 28 (Muramatsu 2007, 30 to 60 degC) for kidney bean with the isotherm of its record and 38 for wet common bean (Resende 2007, 25 to 55 degC).
+    applicability:
+      limitation: No activation energy for field pea was found. No drying data below 25 degC; cooler air extrapolates.
+  ood_provenance:
+    evidence: synthetic_design
+    source_refs: []
+    method: Explicit synthetic stress intervals admitted by the registry-wide transformed
+      gap and width policy.
     verification: mathematically_reproduced

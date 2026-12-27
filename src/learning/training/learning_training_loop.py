@@ -8,7 +8,7 @@ Responsibilities:
   - Consume the resolved semantic objective for plateau-schedule and best-metric updates
   - With a weight average, update it after every optimizer step, validate it beside the current weights and select the better
   - Manage checkpoints, histories, and reproducibility state
-  - Annotate a failure with its lifecycle phase and declare the phases that write the attempt's own history and checkpoints
+  - Annotate a failure with its lifecycle phase
   - Run one update path for both tasks: per update group, weight each unit's loss by its case weight,
     accumulate the memory microbatches, average over the group's units, then step once
   - Measure every group on the one optimisation clock and commit its units, supervised transitions and seconds to the
@@ -72,9 +72,6 @@ EpochStateCallback = Callable[[int, dict[str, float] | None, dict[str, float] | 
 NONFINITE_CASES_KEY = "nonfinite_cases"
 # An epoch's last group holds the units left over, and its loss is their mean (see train_update_groups).
 LAST_GROUP_RULE: Final = "epoch_remainder_mean_over_its_units"
-# The phases that write the attempt's own history and checkpoint files, each replaced atomically, so the last checkpoint
-# before a failed write stays intact.
-PERSISTENCE_PHASES: Final = frozenset({"epoch_state", "best_checkpoint", "last_checkpoint"})
 
 
 @dataclass(slots=True)
@@ -87,14 +84,11 @@ class AttemptWork:
     stage); ``durable`` is the work a continuation restores: that of the newest ``last``
     checkpoint, or, for an Optuna trial, which never resumes, that of its latest event. Both
     stay ``None`` until training starts. Groups after ``durable`` are computed but not
-    committed: a resume trains them again. ``interrupted_group_seconds`` holds the optimisation
-    seconds of a group an exception or a divergence ended, from its clock start to that end;
-    the budget never commits them.
+    committed: a resume trains them again.
     """
 
     at_start: dict[str, Any] | None = None
     durable: dict[str, Any] | None = None
-    interrupted_group_seconds: float = 0.0
 
 
 def attempt_precision(model: nn.Module) -> dict[str, Any]:
@@ -246,7 +240,7 @@ def _prepare_batch(
 
     Model inputs are always standardized; targets are standardized for training
     and stay physical for evaluation. The final batch contains tensor ``x`` and ``y`` keys on the device and,
-    with a scaling, the per-case ``reference`` P derived once from the physical inputs,
+    with a scaling, the per-case ``reference`` derived once from the physical inputs,
     which every later encode or decode of the batch takes.
     """
     batch = _move_batch_to_device(raw_batch, device)
@@ -340,15 +334,15 @@ def _backward_microbatch(
     return supervised, forward
 
 
-def _interrupted_group_seconds(device: torch.device, *, group_started: float, loader_wait: float, waiting: float | None) -> float:
-    """Return the optimisation seconds an uncommitted group computed up to its end, loader waits excluded."""
-    # Queued device work of this group still counts. A failing synchronize returns only once the device
-    # stopped executing the queue, so the time read after it covers all work the group computed.
-    with suppress(Exception):
-        _synchronize_device(device)
-    now = time.perf_counter()
-    pending_wait = 0.0 if waiting is None else now - waiting
-    return max(0.0, now - group_started - loader_wait - pending_wait)
+def _require_finite_gradients(model: nn.Module) -> None:
+    """Refuse a non-finite accumulated gradient, reduced on the device to one flag that the host reads once per update."""
+    # The batched norm of clip_grad_norm_ takes every tensor at once, a complex spectral gradient by its real view, because a GPU
+    # batches real tensors only. The largest magnitude keeps NaN and infinity and, unlike a sum of squares, never overflows.
+    gradients = [torch.view_as_real(grad) if grad.is_complex() else grad for parameter in model.parameters() if (grad := parameter.grad) is not None]
+    norms = torch._foreach_norm(gradients, math.inf) if gradients else ()  # noqa: SLF001  # pyright: ignore[reportPrivateImportUsage] -- torch 2.4 has no public get_total_norm
+    if norms and not bool(torch.isfinite(torch.stack(norms)).all().item()):
+        msg = "Accumulated gradients are non-finite before the optimizer step."
+        raise FloatingPointError(msg)
 
 
 def _set_group_warmup(loss_fn: nn.Module, budget: StageBudget, full_set_units: int) -> dict[str, Any] | None:
@@ -363,7 +357,7 @@ def _set_group_warmup(loss_fn: nn.Module, budget: StageBudget, full_set_units: i
     return committed
 
 
-def train_update_groups(  # noqa: C901 -- one linear update path; its optional parts are single guarded calls
+def train_update_groups(
     model: nn.Module,
     train_loader: DataLoader,
     optimizer: Optimizer,
@@ -374,7 +368,6 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
     budget: StageBudget,
     scheduler: LearningRateSchedule | None = None,
     adapter: Any | None = None,
-    attempt: AttemptWork | None = None,
     weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
@@ -412,9 +405,7 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
         Stage schedule advanced to the committed budget fraction after every committed group;
         the caller sets it for the progress at entry.
     adapter : Any | None, optional
-        Transient compute accounting that receives every committed group's work.
-    attempt : AttemptWork | None, optional
-        Attempt record that receives the optimisation seconds of a group an exception or a divergence ends.
+        Transient adapter that receives every committed group's work; a divergence returns it to its last committed group.
     weight_average : torch.optim.swa_utils.AveragedModel | None, optional
         Exponential average of ``model``, updated after every optimizer step inside the clock of its group.
 
@@ -424,10 +415,8 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
         Telemetry of the trained groups: unit-weighted mean loss components, per-update unit,
         distinct-case and supervised-transition means, the last group's unit count, and the
         internal ``optimizer_steps``, ``gradient_predictions``, ``units`` and
-        ``update_distinct_cases`` counts and ``update_work`` rows (units, distinct cases and
-        supervised transitions of every committed update, in order) the checkpoint lifecycle
-        consumes, plus the internal ``divergence``: ``None``,
-        or the message of the non-finite loss or training prediction that stopped the stretch
+        ``update_distinct_cases`` counts the checkpoint lifecycle consumes, plus the internal ``divergence``: ``None``,
+        or the message of the non-finite loss, training prediction or gradient that stopped the stretch
         before its group's step (the loss and per-update keys are then absent when no group
         was committed). A steady case is one gradient prediction, a transient supervised
         transition is one.
@@ -459,7 +448,6 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
     sums: dict[str, float] = {}
     units = microbatches = optimizer_steps = supervised = forwarded = distinct_cases = 0
     last_group_units = 0
-    update_work: list[list[int]] = []
     divergence: str | None = None
     _synchronize_device(device)
     started = time.perf_counter()
@@ -467,10 +455,10 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
     iterator = iter(train_loader)
     for group in groups:
         committed_loss_state = _set_group_warmup(loss_fn, budget, sampler.full_set_units)
+        committed_adapter_state = None if adapter is None else adapter.state_dict()
         _synchronize_device(device)
         group_started = time.perf_counter()
         loader_wait = 0.0
-        waiting: float | None = None
         # Detached device tensors: converting them to Python numbers waits for the device, so it happens after the clock.
         group_components: dict[str, list[torch.Tensor]] = {}
         group_supervised = group_forward = 0
@@ -481,31 +469,27 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
                 waiting = time.perf_counter()
                 raw_batch = _next_microbatch(iterator)
                 loader_wait += time.perf_counter() - waiting
-                waiting = None
                 microbatch_supervised, microbatch_forward = _backward_microbatch(
                     model, raw_batch, loss_fn, task, group, positions=positions, components=group_components
                 )
                 group_supervised += microbatch_supervised
                 group_forward += microbatch_forward
+            _require_finite_gradients(model)
             optimizer.step()
             if weight_average is not None:
                 weight_average.update_parameters(model)
             optimizer.zero_grad()
             _synchronize_device(device)
-        except BaseException as error:
-            # The attempt computed this group up to its end; the budget never commits it, a divergence included.
-            if attempt is not None:
-                attempt.interrupted_group_seconds += _interrupted_group_seconds(
-                    device, group_started=group_started, loader_wait=loader_wait, waiting=waiting
-                )
-            if not isinstance(error, FloatingPointError):
-                raise
-            # Divergence: a non-finite loss or training prediction ends the stage before this group's step;
+        except FloatingPointError as error:
+            # Divergence: a non-finite loss, training prediction or gradient ends the stage before this group's step;
             # the faulty update is neither applied nor skipped over.
             optimizer.zero_grad()
+            # The failed group never committed, so the loss keeps the warm-up position of the last committed group, and the
+            # adapter its curriculum and noise streams, from which the failed group had already drawn.
             if committed_loss_state is not None:
-                # The failed group never committed, so the loss keeps the warm-up position of the last committed group.
                 loss_fn.load_state_dict(committed_loss_state)
+            if adapter is not None:
+                adapter.load_state_dict(committed_adapter_state)
             divergence = str(error)
             break
         microbatches += len(group.microbatches)
@@ -525,7 +509,6 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
         forwarded += group_forward
         distinct_cases += group.distinct_cases
         last_group_units = len(group.items)
-        update_work.append([len(group.items), group.distinct_cases, group_supervised])
         if adapter is not None:
             adapter.record_optimizer_work(
                 OptimizerWork(
@@ -553,7 +536,6 @@ def train_update_groups(  # noqa: C901 -- one linear update path; its optional p
         "gradient_predictions": float(supervised),
         "units": float(units),
         "update_distinct_cases": float(distinct_cases),
-        "update_work": update_work,
     }
     if not optimizer_steps:
         # Only a divergence in this stretch's first group leaves no committed group to describe.
@@ -1069,78 +1051,6 @@ def _eval_adapter_one_epoch(
     return result
 
 
-def evaluate_selected_checkpoint(
-    *,
-    config: Mapping[str, Any],
-    model: nn.Module,
-    train_loss: nn.Module,
-    eval_loader: DataLoader,
-    eval_metrics: dict[str, Any],
-    device: torch.device,
-    scaling: Any | None,
-    checkpoint_identity: Mapping[str, Any],
-    best_checkpoint_path: Path | str,
-    scheduler_expected: bool,
-    max_physics_cases: int,
-    adapter: Any | None = None,
-) -> dict[str, Any]:
-    """Load and evaluate the authoritative best checkpoint on one shared science state, on validation membership only."""
-    payload = checkpoints.load_checkpoint(
-        best_checkpoint_path,
-        expected_identity=checkpoint_identity,
-        expected_role="best",
-        payload_kind=checkpoints.best_payload_kind(config),
-        scheduler_expected=scheduler_expected,
-        require_best=True,
-        adapter_expected=adapter is not None,
-    )
-    model.load_state_dict(payload["model_state_dict"], strict=True)
-    train_loss.load_state_dict(payload["loss_state_dict"], strict=True)
-
-    selected_epoch = int(payload["completed_epoch"])
-    if selected_epoch != int(payload["best_epoch"]):
-        msg = "Selected best checkpoint epoch disagrees with its best-objective epoch."
-        raise RuntimeError(msg)
-    extra = () if adapter is None else (adapter,)
-    id_metrics = eval_one_epoch(model, eval_loader, eval_metrics, device, scaling, *extra, time_steps_h=_validation_steps(config, adapter))
-    objective_id = str(cast("Mapping[str, Any]", config["evaluation"])["objective"]["id"])
-    # The selected checkpoint's ID validation was eligible.
-    if not validation_eligible(id_metrics, objective_id):
-        msg = f"Selected checkpoint evaluation did not reproduce its eligible ID objective {objective_id!r}."
-        raise RuntimeError(msg)
-
-    # One rule for every event and summary: a metric without a finite value is absent.
-    selected: dict[str, float] = {f"selected/id/{name}": float(value) for name, value in id_metrics.items() if math.isfinite(value)}
-    if adapter is None:
-        physics = evaluate_physics_monitor(
-            model,
-            eval_loader,
-            train_loss,
-            device,
-            scaling,
-            max_cases=max_physics_cases,
-        )
-        for history_key, value in physics.items():
-            suffix = history_key.removeprefix("physics/id/")
-            selected[f"selected/physics/{suffix}"] = float(value)
-
-    physics_config = cast("Mapping[str, Any]", cast("Mapping[str, Any]", config["loss"])["physics"])
-    telemetry = getattr(train_loss, "telemetry_state", None)
-    if bool(physics_config["enabled"]) and callable(telemetry):
-        # The restored loss state holds the warm-up position of the selected checkpoint's last group.
-        weights = cast("Mapping[str, float]", telemetry())
-        terms = cast("tuple[str, ...]", train_loss.physics_terms)
-        schedules = {term: cast("Mapping[str, Any]", physics_config[f"{term}_weight"]) for term in terms}
-        applied = {term: float(weights[f"weight_{term}"]) for term in schedules}
-        dynamic = any(float(cast("Mapping[str, Any]", schedule["warmup"])["budget_share"]) > 0 for schedule in schedules.values())
-        differs_from_terminal = any(applied[term] != float(schedule["target"]) for term, schedule in schedules.items())
-        if dynamic and differs_from_terminal:
-            for term, value in applied.items():
-                selected[f"selected/training/{term}_weight"] = value
-
-    return {"selected_epoch": selected_epoch, "selected_metrics": selected}
-
-
 @contextmanager
 def _checkpoint_publication_timer(timing: dict[str, Any], device: torch.device) -> Iterator[None]:
     """Measure capture and publication, including a failed publication attempt."""
@@ -1166,7 +1076,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     scaling: Any | None = None,
     scheduler: LearningRateSchedule | None = None,
     save_dir: Path | str | None = None,
-    resume_from: Path | str | None = None,
+    resume_from: Mapping[str, Any] | None = None,
     event_callback: EventCallback | None = None,
     epoch_state_callback: EpochStateCallback | None = None,
     checkpoint_identity: Mapping[str, Any] | None = None,
@@ -1191,8 +1101,8 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     written together with that ``last``: both files are written and flushed to
     temporary siblings first, then renamed back to back (best, then last), so a
     crash or failure before the renames keeps the previous consistent pair; only
-    a crash between the two renames leaves best newer than last, which run
-    admission refuses to resume and completed finalization rejects. Every normal
+    an end between the two renames, by a crash or a failed second rename, leaves
+    best newer than last, which run admission refuses to resume. Every normal
     return therefore has a ``last`` for its terminal event.
     A crash loses the groups since the newest ``last``: resume continues from it at the
     committed group and trains them again.
@@ -1215,8 +1125,9 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         The stage's own learning-rate schedule; ``None`` keeps the start rate.
     save_dir : Path | str | None, optional
         Canonical run directory. Required for lifecycle execution.
-    resume_from : Path | str | None, optional
-        Exact ``last_checkpoint.pt`` continuation source.
+    resume_from : Mapping[str, Any] | None, optional
+        Last checkpoint the caller restored into these components (:func:`checkpoints.restore_checkpoint`);
+        the loop continues its progress and sets its RNG states again right before the first group.
     event_callback : Callable | None, optional
         Callback invoked with the run's committed optimizer step after every event once its
         evidence is durable: a new best is published, the epoch history is written, and
@@ -1253,8 +1164,7 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     -------
     dict[str, Any]
         Completed progress, best/last paths, finite objective, history, the
-        run's cumulative ``training_work`` counts, its per-update ``update_work`` rows
-        and the terminal ``budget`` state.
+        run's cumulative ``training_work`` counts and the terminal ``budget`` state.
 
     Raises
     ------
@@ -1336,46 +1246,22 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     # with a gradient; a fresh run or stage starts at zero, a resume continues its last checkpoint's counts.
     training_work = dict.fromkeys(sorted(checkpoints.TRAINING_WORK_KEYS), 0)
     attempt = AttemptWork() if attempt_work is None else attempt_work
-    # One checkpoint.UPDATE_WORK_COLUMNS row per committed update, kept with the counts it sums to.
-    update_work: list[list[int]] = []
     start_epoch_index = 0
     finalize_only = False
     divergence: str | None = None
 
     if resume_from is not None:
-        resume_path = Path(resume_from)
-        last_payload = checkpoints.load_checkpoint(
-            resume_path,
-            expected_identity=identity,
-            expected_role="last",
-            payload_kind="full",
-            scheduler_expected=scheduler is not None,
-            require_best=False,
-            adapter_expected=adapter is not None,
-            resume=True,
-        )
-        restored = checkpoints.restore_checkpoint(
-            last_payload,
-            expected_identity=identity,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            loss=train_loss,
-            train_loader=train_loader,
-            budget=budget,
-            adapter=adapter,
-            adapter_expected=adapter is not None,
-            weight_average=weight_average,
-        )
-        start_epoch_index = int(restored["next_epoch"]) - 1
-        global_step = int(restored["global_step"])
-        training_work.update(restored["training_work"])
-        update_work = restored["update_work"]
-        best_metric = restored["best_metric"]
-        best_epoch = restored["best_epoch"]
-        best_weights = restored["best_weights"]
-        objective_history = list(restored["objective_history"])
-        divergence = restored["divergence"]
+        last_payload = resume_from
+        start_epoch_index = int(last_payload["next_epoch"]) - 1
+        global_step = int(last_payload["global_step"])
+        training_work.update(last_payload["training_work"])
+        best_metric = last_payload["best_metric"]
+        best_epoch = last_payload["best_epoch"]
+        best_weights = last_payload["best_weights"]
+        objective_history = list(last_payload["objective_history"])
+        divergence = last_payload["divergence"]
+        # What the caller set up since its restore, for example W&B, may have drawn from the process-global streams.
+        checkpoints.restore_rng_states(last_payload, model)
         # A completed stage budget or a recorded divergence already published the terminal best and last
         # checkpoints; resuming them only finalizes, because no further optimizer group is admitted.
         finalize_only = budget.complete or divergence is not None
@@ -1421,7 +1307,6 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             train_loader=train_loader,
             runtime_device=device,
             training_work=training_work,
-            update_work=update_work,
             budget=budget,
             adapter=adapter,
             divergence=divergence if role == "last" else None,
@@ -1547,7 +1432,6 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
                     budget=budget,
                     scheduler=scheduler,
                     adapter=adapter,
-                    attempt=attempt,
                     weight_average=weight_average,
                 )
             if exact_end and budget.overrun > 0:
@@ -1558,7 +1442,6 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             training_work["optimizer_steps"] += optimizer_steps
             for key in ("gradient_predictions", "units", "update_distinct_cases"):
                 training_work[key] += int(train_metrics.pop(key))
-            update_work.extend(train_metrics.pop("update_work"))
             divergence = train_metrics.pop("divergence")
             epoch_complete = sampler.epoch_complete
             # A divergence before this epoch's first committed group ends the stage at the previous epoch's end,
@@ -1647,8 +1530,6 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
     if divergence is None and not budget.complete:
         msg = "Training ended before its stage budget completed."
         raise RuntimeError(msg)
-    if adapter is not None and best_metric is not None:
-        adapter.validate_terminal_state(best_metric=best_metric, best_epoch=best_epoch)
     status = "diverged" if divergence is not None else ("completed" if best_metric is not None else "no_eligible_checkpoint")
     # A diverged run's result is its best eligible checkpoint up to the divergence; without one it is unsuccessful.
     training_outcome = {
@@ -1675,35 +1556,8 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
             "training_outcome": training_outcome,
             "operational_timing": copy.deepcopy(timing),
             "training_work": dict(training_work),
-            "update_work": [list(row) for row in update_work],
             "budget": budget.state_dict(),
         }
-    best_checkpoint = checkpoints.load_checkpoint(
-        best_path,
-        expected_identity=identity,
-        expected_role="best",
-        payload_kind=best_kind,
-        scheduler_expected=scheduler is not None,
-        require_best=True,
-        adapter_expected=adapter is not None,
-    )
-    if not trial_run:
-        last_checkpoint = checkpoints.load_checkpoint(
-            last_path,
-            expected_identity=identity,
-            expected_role="last",
-            payload_kind="full",
-            scheduler_expected=scheduler is not None,
-            require_best=True,
-            adapter_expected=adapter is not None,
-        )
-        if last_checkpoint["completed_epoch"] != terminal_epoch:
-            msg = "Last checkpoint does not represent the configured terminal epoch."
-            raise RuntimeError(msg)
-        if any(best_checkpoint[key] != last_checkpoint[key] for key in ("best_metric", "best_epoch", "best_weights")):
-            msg = "Best and last checkpoints disagree about the selected objective state."
-            raise RuntimeError(msg)
-
     return {
         "completed_epoch": terminal_epoch,
         "next_epoch": None if trial_run else last_payload["next_epoch"],
@@ -1721,6 +1575,5 @@ def train_loop(  # noqa: C901, PLR0912, PLR0915
         "training_outcome": training_outcome,
         "operational_timing": copy.deepcopy(timing),
         "training_work": dict(training_work),
-        "update_work": [list(row) for row in update_work],
         "budget": budget.state_dict(),
     }

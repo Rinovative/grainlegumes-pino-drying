@@ -1,4 +1,4 @@
-"""Protect the start-state noise of A0 and the hard bound of non-negative grain water.
+"""Protect the start-state noise of A0, the two output forms and the hard bound of non-negative grain water.
 
 Responsibilities:
   - Check the per-step increment deviation against the closed-form case-equal computation
@@ -6,11 +6,14 @@ Responsibilities:
   - Check that A0 feeds perturbed states against stored targets, for the recurrent models at every step of a window, that the physics
     evidence keeps the stored states, and that a saved stream continues exactly
   - Check that an A0 with both options off trains bit for bit the plain teacher-forced step, and with noise another one
-  - Check that the one reconstruction bounds finite water at zero without a gradient, keeps non-finite evidence and
-    reports the clamped cells
+  - Check a step and a rollout of both output forms against states computed by hand, and that the adapter a run builds for
+    A0, B and A1 reads a recurrent network's output by the configured form at every model step
+  - Check that the one reconstruction bounds finite water at zero without a gradient, in either output form, keeps
+    non-finite evidence and reports the clamped cells
 
 Design principles:
-  - A real tensorizer with constant scales and a model that predicts constant increments, so every state is known
+  - A real tensorizer with constant scales and a model that predicts constant increments, so every state is known; where the stages are
+    compared, a model whose output counts the calls it remembers and scales with the model step, so a lost hidden state or step shows
 
 This module does NOT:
   - Test which cases the deviation is fitted on; the Train-only fit tests of the Dataset loaders own it
@@ -27,13 +30,15 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from support import configs
 from support.scaling import STORED_SCALARS, spatial_view, tensorizer_spec, transient_scaling
 
 from src import datasets, domain
 from src.datasets.runtime.dataset_runtime_units import UnitGroup
-from src.learning.transient.learning_transient_adapter import TransientTrainingAdapter
-from src.learning.transient.learning_transient_curriculum import MatchedComputeController, TransientTrainingSpec
-from src.learning.transient.learning_transient_rollout import self_fed_rollout
+from src.learning.transient.learning_transient_adapter import TransientTrainingAdapter, build_transient_training_adapter
+from src.learning.transient.learning_transient_contracts import STEP_CHANNEL
+from src.learning.transient.learning_transient_curriculum import MatchedComputeController, TeacherHandoffIdentity, TransientTrainingSpec
+from src.learning.transient.learning_transient_rollout import autonomous_rollout, self_fed_rollout
 from src.learning.transient.learning_transient_start_noise import StartStateNoise, fit_increment_std
 from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
 
@@ -41,6 +46,7 @@ _SHAPE = (17, 21)
 _STATE_SCALE = 2.0
 _LEVELS = (300.0, 0.5, 100.0, 110.0)
 _STD = (0.4, 0.01, 3.0, 2.0)
+_RAW_OUTPUTS = torch.tensor((1.0, 2.0, 3.0, 4.0))  # of _RememberingNetwork in its first call at the 1 h step
 
 
 def _states(units: int, length: int) -> torch.Tensor:
@@ -49,17 +55,17 @@ def _states(units: int, length: int) -> torch.Tensor:
     return torch.tensor(_LEVELS).view(4, 1, 1) * (1.0 + 0.001 * wobble)
 
 
-def _raw(stored: torch.Tensor) -> dict[str, Any]:
-    """Collate stored states as one physical batch of hourly chains."""
+def _raw(stored: torch.Tensor, steps_h: tuple[float, ...] | None = None) -> dict[str, Any]:
+    """Collate stored states as one physical batch of chains, each at its own model step, hourly by default."""
     units, length = stored.shape[0], stored.shape[1] - 1
-    hours = torch.arange(length + 1, dtype=torch.float32).expand(units, -1)
+    hours = torch.arange(length + 1) * torch.tensor(steps_h or (1.0,) * units)[:, None]
     return {
         "state": stored[:, 0],
         "next_state": stored[:, 1:],
         "static": torch.full((units, 7, *_SHAPE), 600.0),
         "boundary": torch.tensor([300.0, 301.0, 0.01, 0.02, 295.0, 300.5, 0.015]).repeat(units, length, 1),
         "scalars": torch.tensor(STORED_SCALARS).repeat(units, 1),
-        "time": {"t_n": hours[:, :-1], "t_n_plus_1": hours[:, 1:], "dt": torch.ones(units, length)},
+        "time": {"t_n": hours[:, :-1], "t_n_plus_1": hours[:, 1:], "dt": hours.diff(dim=1)},
     }
 
 
@@ -77,6 +83,16 @@ class _ConstantIncrement(torch.nn.Module):
         self.fed.append(step[:, :4] * _STATE_SCALE)
         prediction = self.increment.expand(step.shape[0], -1, *step.shape[-2:])
         return (prediction, [prediction]) if recurrent else prediction
+
+
+class _RememberingNetwork(torch.nn.Module):
+    """Predict the raw outputs 1, 2, 3 and 4 times the model step in hours plus the number of calls its hidden state remembers."""
+
+    def forward(self, value: torch.Tensor, *, init_hidden_states: list[torch.Tensor] | None = None, **_options: Any) -> Any:
+        """Return the outputs of one recurrent step and the hidden state that remembers it too."""
+        step_h = value[:, 0, tensorizer_spec().model_channel_names.index(STEP_CHANNEL), None]
+        remembered = torch.zeros_like(step_h) if init_hidden_states is None else init_hidden_states[0]
+        return _RAW_OUTPUTS.view(1, 4, 1, 1) * step_h + remembered, [remembered + 1.0]
 
 
 class _RecordingLoss(torch.nn.Module):
@@ -103,10 +119,12 @@ def _noise(strength: float = 0.5) -> StartStateNoise:
     return StartStateNoise(strength=strength, increment_std={1.0: _STD}, seed=7)
 
 
-def _adapter(*, kind: str = "fno", noise: StartStateNoise | None = None, nonnegative_water: bool = False) -> TransientTrainingAdapter:
+def _adapter(
+    *, kind: str = "fno", noise: StartStateNoise | None = None, nonnegative_water: bool = False, output: str = "increment", state_mean: float = 0.0
+) -> TransientTrainingAdapter:
     """Return an A0 adapter with a real tensorizer; the RNO and U-RNO train on two-hour windows."""
-    scaling = transient_scaling(spatial_view(_SHAPE), state_std=_STATE_SCALE)
-    tensorizer = TransientTensorizer(tensorizer_spec(), scaling, nonnegative_water=nonnegative_water)
+    scaling = transient_scaling(spatial_view(_SHAPE), state_mean=state_mean, state_std=_STATE_SCALE)
+    tensorizer = TransientTensorizer(tensorizer_spec(), scaling, nonnegative_water=nonnegative_water, output=output)
     spec = TransientTrainingSpec(
         stage="stage_a_teacher_forcing",
         model_kind=kind,
@@ -337,6 +355,127 @@ def test_validation_rolls_out_bounded_water_and_counts_what_the_bound_changed() 
     assert unbounded.physical_prediction[0, :, 2, 0, 0].tolist() == [40.0, -20.0, -80.0]
     assert unbounded.bound_violations == views.bound_violations
     assert unbounded.clamped_cells is None
+
+
+@pytest.mark.parametrize(
+    ("output", "first", "second", "increments"),
+    [
+        ("increment", (302.0, 4.5, 106.0, 118.0), (304.0, 8.5, 112.0, 126.0), ((2.0, 4.0, 6.0, 8.0), (2.0, 4.0, 6.0, 8.0))),
+        ("state", (12.0, 14.0, 16.0, 18.0), (12.0, 14.0, 16.0, 18.0), ((-288.0, 13.5, -84.0, -92.0), (0.0, 0.0, 0.0, 0.0))),
+    ],
+)
+def test_a_step_and_a_rollout_read_the_output_as_the_increment_or_as_the_next_state(
+    output: str, first: tuple[float, ...], second: tuple[float, ...], increments: tuple[tuple[float, ...], ...]
+) -> None:
+    """
+    The raw outputs 1, 2, 3 and 4 with the Train mean 10 and deviation 2, by hand, from the states 300, 0.5, 100 and 110.
+
+    An increment is scaled without the mean and added to the current state; a state is decoded like a state input, so it does not depend on the
+    current state, and its reported increment is next state minus current state. Training, validation and the one-step view agree.
+    """
+    adapter = _adapter(output=output, state_mean=10.0)
+    model = _ConstantIncrement((1.0, 2.0, 3.0, 4.0))
+    stored = torch.tensor(_LEVELS).view(4, 1, 1).expand(1, 3, 4, *_SHAPE).clone()
+    batch = adapter.prepare_batch(_raw(stored), device=torch.device("cpu"), training=False)
+    expected = torch.tensor((first, second)).view(1, 2, 4, 1, 1).expand(1, 2, 4, *_SHAPE)
+
+    raw = model.increment.expand(1, 4, *_SHAPE)
+    assert torch.equal(adapter.tensorizer.reconstruct_next_state(batch.state, raw), expected[:, 0])
+    rollout = autonomous_rollout(
+        model,
+        adapter.tensorizer,
+        state=batch.state,
+        static=batch.static,
+        boundary=batch.boundary,
+        scalars=batch.scalars,
+        t_n=batch.t_n,
+        dt=batch.dt,
+        model_kind="fno",
+    )
+    assert torch.equal(rollout.physical_prediction, expected)
+    assert rollout.decoded_delta[0, :, :, 0, 0].tolist() == [list(values) for values in increments]
+    trained = self_fed_rollout(model, batch, adapter.tensorizer, model_kind="fno")
+    assert torch.equal(trained.physical_prediction, expected)
+    torch.testing.assert_close(trained.normalized_prediction, (expected - 10.0) / _STATE_SCALE)
+    one_step = adapter.evaluation_step(model, batch).one_step_physical_prediction
+    assert torch.equal(one_step, expected[:, :1].expand(-1, 2, -1, -1, -1))
+
+
+@pytest.mark.parametrize("stage", ["a0", "b", "a1"])
+@pytest.mark.parametrize("output", ["increment", "state"])
+def test_every_stage_of_a_plan_forms_its_next_states_by_the_output_form_at_every_step(output: str, stage: Any) -> None:
+    """
+    The adapter a run builds for its RNO reads outputs that depend on the model step and on the calls remembered, as computed by hand.
+
+    One group holds a chain at the 1 h and one at the 2 h step, of four calls each; the Train mean is 10, the deviation 2. In call n of its
+    chain, whatever window it lies in, the network remembers the n calls before: for T it answers 1, 2, 3, 4 at 1 h and 2, 3, 4, 5 at 2 h.
+    As next states these are 12, 14, 16, 18 K and 14, 16, 18, 20 K. As increments they add twice their value to the stored 300 K under
+    the teacher forcing of A0 and A1 and in the one-step view, 302, 304, 306, 308 K at 1 h, and to the state before in B's self-fed windows,
+    from their stored origin on, and in every stage's validation rollout, 302, 306, 312, 320 K at 1 h.
+    """
+    raw = configs.transient_matched_config(model_kind="rno")
+    raw["model"]["output"], raw["data"]["time_steps_h"] = output, [1.0, 2.0]
+    digest = "a" * 64
+    adapter = build_transient_training_adapter(
+        configs.resolve_plan(raw).stage(stage),
+        scaling=transient_scaling(spatial_view(_SHAPE), state_mean=10.0, state_std=_STATE_SCALE),
+        device=torch.device("cpu"),
+        curriculum_seed=5 if stage == "b" else None,
+        teacher_handoff=None if stage == "a0" else TeacherHandoffIdentity("a0", digest, digest, digest, digest, "rno"),
+        matched_receipt_sha256=digest if stage == "a1" else None,
+    )
+
+    def by_hand(step_h: float, first: int, transitions: int, *, self_fed: bool) -> torch.Tensor:
+        """Return the next states ``[1, L, 4, Y, X]`` of the consecutive transitions of one chain from call ``first`` on."""
+        scaled = _STATE_SCALE * (_RAW_OUTPUTS * step_h + torch.arange(first, first + transitions)[:, None])
+        added = scaled.cumsum(0) if self_fed else scaled
+        states = 10.0 + scaled if output == "state" else torch.tensor(_LEVELS) + added
+        return states.view(1, transitions, 4, 1, 1).expand(-1, -1, -1, *_SHAPE)
+
+    stored = torch.tensor(_LEVELS).view(4, 1, 1).expand(2, 5, 4, *_SHAPE).clone()
+    model, loss, steps_h = _RememberingNetwork(), _RecordingLoss(), (1.0, 2.0)
+    group = UnitGroup(items=(0, 1), keys=tuple((step, 4) for step in steps_h), weights=(1.0, 1.0), cases=(0, 1), microbatches=((0,), (1,)))
+    adapter.begin_group(group, progress=0.9)
+    for unit, step in enumerate(steps_h):
+        shares = list(adapter.unit_losses(model, _raw(stored[unit : unit + 1], (step,)), loss, positions=(unit,)))
+        for evidence in loss.physics[-len(shares) :]:
+            assert torch.equal(evidence.dt_hours, torch.full_like(evidence.dt_hours, step))
+            first = round(float(evidence.start_hours[0, 0]) / step)
+            assert torch.equal(evidence.prediction, by_hand(step, first, evidence.prediction.shape[1], self_fed=stage == "b"))
+
+    views = adapter.evaluation_step(model, adapter.prepare_batch(_raw(stored, steps_h), device=torch.device("cpu"), training=False))
+    assert views.time_steps_h == steps_h
+    assert torch.equal(views.physical_prediction, torch.cat([by_hand(step, 0, 4, self_fed=True) for step in steps_h]))
+    assert torch.equal(views.one_step_physical_prediction, torch.cat([by_hand(step, 0, 4, self_fed=False) for step in steps_h]))
+    rolled, one_step = (view[0, :, 0, 0, 0].tolist() for view in (views.physical_prediction, views.one_step_physical_prediction))
+    assert rolled == ([302.0, 306.0, 312.0, 320.0] if output == "increment" else [12.0, 14.0, 16.0, 18.0])
+    assert one_step == ([302.0, 304.0, 306.0, 308.0] if output == "increment" else [12.0, 14.0, 16.0, 18.0])
+
+
+@pytest.mark.parametrize(
+    ("raw_water", "increments"),
+    [pytest.param(-8.0, (-106.0, -6.0), id="far-below-zero"), pytest.param(-5.0000005, (-100.0, -(2.0**-20)), id="within-the-rounding-of-100")],
+)
+def test_the_water_bound_acts_on_a_predicted_next_state_and_leaves_its_increment_free(raw_water: float, increments: tuple[float, float]) -> None:
+    """
+    A predicted ``w_surf`` of -6 or -1e-6 becomes zero in every step; the increment to it stays that of the network, from 100 and from zero.
+
+    Every cell of both steps counts as clamped and as a violation of the first hour, also where the float32 increment of -100 no longer
+    tells -1e-6 from zero, and ``w_int`` above the bound keeps its value.
+    """
+    adapter = _adapter(output="state", nonnegative_water=True, state_mean=10.0)
+    model = _ConstantIncrement((145.0, -4.75, raw_water, 45.0))
+    stored = torch.tensor(_LEVELS).view(4, 1, 1).expand(1, 3, 4, *_SHAPE).clone()
+    batch = adapter.prepare_batch(_raw(stored), device=torch.device("cpu"), training=False)
+    views = adapter.evaluation_step(model, batch)
+
+    assert views.physical_prediction[0, :, :, 0, 0].tolist() == [[300.0, 0.5, 0.0, 100.0]] * 2
+    assert views.clamped_cells == {"w_surf": 2 * _SHAPE[0] * _SHAPE[1], "w_int": 0}
+    assert (views.bound_violations["w_surf"], views.bound_violations["w_int"]) == ((1.0,), (None,))
+    raw = model.increment.expand(1, 4, *_SHAPE)
+    for current, increment in zip((batch.state, views.physical_prediction[:, 0]), increments, strict=True):
+        state, decoded = adapter.tensorizer.reconstruct_next_state_diagnostic(current, raw)
+        assert (float(state[0, 2, 0, 0]), float(decoded[0, 2, 0, 0])) == (0.0, increment)
 
 
 def test_only_finite_negative_cells_count_as_clamped() -> None:

@@ -124,8 +124,8 @@ def _spacing_float(spacing: float | Tensor, *, reference: Tensor, label: str) ->
     """
     Return one validated physical spacing as the host scalar the library operators take.
 
-    Conversion follows the reference dtype and device. Transferring the scalar
-    to the host does not move or copy the differentiated field.
+    The value is rounded to the reference dtype. A host scalar stays on the host, so only a spacing
+    tensor on an accelerator costs a transfer.
 
     Raises
     ------
@@ -134,11 +134,11 @@ def _spacing_float(spacing: float | Tensor, *, reference: Tensor, label: str) ->
         value.
 
     """
-    value = torch.as_tensor(spacing, dtype=reference.dtype, device=reference.device)
+    value = torch.as_tensor(spacing, dtype=reference.dtype)
     if value.numel() != 1:
         msg = f"{label} must be scalar, got shape {tuple(value.shape)}."
         raise ValueError(msg)
-    host_value = float(value.detach().cpu().item())
+    host_value = float(value.item())
     if not math.isfinite(host_value) or host_value <= 0.0:
         msg = f"{label} must be finite and positive, got {host_value}."
         raise ValueError(msg)

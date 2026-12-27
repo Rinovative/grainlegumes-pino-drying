@@ -12,6 +12,8 @@ data:
   train_subset: null  # null trains on every Train case; a power of two N trains on the first N Train cases per ID material (learning curve).
   evaluation_batch_size: 32  # Cases per evaluation batch; memory only, metrics accumulate over the whole role.
   spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 only for the stride comparison, and a stride that does not tile the grid is refused.
+  flow_reference: pressure  # Per-case reference the network learns the flow relative to: pressure (u, v and p over the mean inlet pressure P), or permeability (u and v also over the bed's Darcy velocity P kappa_ref / (mu L_y), and Kxx and Kyy relative to kappa_ref, so K -> cK scales u and v exactly by c).
+  inlet_pressure: inlet_row  # Where the network sees the prescribed inlet pressure: inlet_row (the profile at y = 0, zero elsewhere, as the Dataset stores it) or full_height (that profile on every row, standardized by its own Train statistics); physics loss, metrics and Dataset keep the stored field.
   mirror: true  # Reflect each drawn Train case left to right with probability one half (u and Kxy change sign), exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built Datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
   num_workers: 8  # Data-loader worker processes; the loader benchmark measured 893 items/s with 8 workers against 763 with 0.
@@ -40,6 +42,8 @@ model:
   params:
     positional_embedding: null  # No positional embedding: x and y are explicit input channels, and an embedding grid would give one physical point different coordinates at different strides.
     domain_padding: 0.1  # Symmetric zero padding of 10 % per side of the lifted field; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
+    norm: null  # Normalization inside every Fourier block; null trains without one, group_norm normalizes each case over all channels and points together (one group).
+    channel_mlp_expansion: 0.5  # Width of the channel MLP in every Fourier block, relative to hidden_channels.
 
 run:
   seed: 9  # Base seed for derived data-loader, initialization, and training randomness.

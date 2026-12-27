@@ -6,7 +6,7 @@ Responsibilities:
   - Inspect checkpoint and analysis-artifact availability without mutation, taking the recorded best digest without opening checkpoints
   - Admit available artifacts through exact run, Dataset, and payload evidence
   - List a transient run once per evaluated step: each trained step its saved config names and each untrained step one of its
-    published or exactly bound scoped artifacts records; a scoped artifact serves only the entry of its own step and mode
+    published artifacts records
   - Identify an entry's Evaluation protocol for cross-run compatibility by the digest of its persisted Evaluation config,
     which runs evaluated at different steps share
   - Return deterministic catalog evidence and bounded per-candidate issues
@@ -21,7 +21,7 @@ Responsibilities:
 Design principles:
   - Persisted config, summary, saved split, and parent records remain authoritative; current Dataset manifests are never consulted
   - Discovery never contacts tracking services or infers scientific identity
-  - One malformed candidate cannot prevent inspection of unrelated runs
+  - One malformed candidate cannot prevent inspection of unrelated runs, and a refused A1 hides no other run of its pair
   - An entry's key is its run directory and its step folder, so one run at two steps is two distinct entries
   - A work quantity the summary does not record is ``None``, never zero
   - A history is read only from an admitted completed run, bound to the epochs and points its last checkpoint counts
@@ -60,16 +60,18 @@ from . import evaluation_transient_artifact as transient_artifact
 if TYPE_CHECKING:
     from .evaluation_tables import SteadyTable, TransientTable
 
-ArtifactState = Literal["ready", "generating", "scoped_partial", "missing", "invalid"]
+ArtifactState = Literal["ready", "generating", "missing", "invalid"]
 RunAvailability = Literal["available", "unavailable"]
 
 _SHA256_HEX_LENGTH = 64
 # The text of a work quantity a run did not record, also inside a value joined over its attempts.
 UNAVAILABLE: Final = "unavailable"
 _HANDOFF_STAGES: Final = frozenset({"B", "A1"})  # stages that start from the A0 teacher handoff
+# What a damaged or contradictory record, config or summary raises; the run service refuses an unreadable summary by a RuntimeError.
+_CANDIDATE_ERRORS: Final = (OSError, RuntimeError, ValueError, TypeError, LookupError, yaml.YAMLError)
 _OBJECTIVE_DIRECTIONS: Final = frozenset({"minimize", "maximize"})
 # The finished trial statuses: the only ones whose values the study summary counts towards the best so far
-# (``experiments_tuning_optuna._BEST_STATUSES`` and its use in ``_study_lifecycle_summary``).
+# (``experiments_tuning_optuna._BEST_STATUSES``).
 STUDY_FINISHED_STATUSES: Final = ("completed", "duplicate")
 
 
@@ -125,29 +127,14 @@ class EvaluationArtifactInspection:
     state: ArtifactState
     digest: str | None
     capabilities: frozenset[str]
-    case_count: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _ScopedArtifactCandidate:
-    """Bind one marker-complete selected-case artifact to exact run evidence."""
-
-    inspection: EvaluationArtifactInspection
-    task: str
-    run_name: str
-    effective_config_digest: str
-    checkpoint_sha256: str
-    dataset_name: str
-    evaluation_step: artifact_plan.EvaluationStep | None
 
 
 @dataclass(frozen=True, slots=True)
 class EvaluationCheckpointInspection:
-    """Describe the best and latest checkpoint paths and the producer-recorded best digest (verified at selection)."""
+    """Describe the best checkpoint's path and its producer-recorded digest (verified at selection)."""
 
     best_path: Path
     best_digest: str | None
-    latest_path: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,73 +384,6 @@ def _artifact(root: Path, *, role: transient_artifact.DatasetRole, task: str) ->
     )
 
 
-def _scoped_artifact_candidate(marker: Path) -> _ScopedArtifactCandidate:
-    """Admit one exact marker-complete selected-case artifact candidate."""
-    payload = _read_json(marker)
-    if payload.get("artifact_kind") != transient_artifact.TRANSIENT_ARTIFACT_KIND:
-        message = "Scoped candidate is not a transient sequence artifact."
-        raise ValueError(message)
-    task = _text(payload.get("task"))
-    run = _mapping(payload.get("run"), label="scoped artifact run")
-    dataset = _mapping(
-        payload.get("dataset"),
-        label="scoped artifact Dataset",
-    )
-    evaluation = _mapping(
-        payload.get("evaluation"),
-        label="scoped artifact Evaluation",
-    )
-    scope = _mapping(
-        evaluation.get("scope"),
-        label="scoped artifact scope",
-    )
-    role = dataset.get("role")
-    selected = scope.get("selected_case_ids")
-    if (
-        task != "transient_drying"
-        or role not in transient_artifact.DATASET_ROLES
-        or scope.get("kind") != "selected_cases"
-        or scope.get("canonical_publication_eligible") is not False
-        or not isinstance(selected, list)
-        or not selected
-        or len(selected) != len(set(selected))
-        or any(not isinstance(case_id, str) or not case_id for case_id in selected)
-    ):
-        message = "Scoped artifact scope is invalid."
-        raise ValueError(message)
-    root = marker.parent
-    inspected = _artifact(
-        root,
-        role=role,
-        task=task,
-    )
-    if inspected.state != "ready":
-        message = "Scoped artifact payload is not marker-complete."
-        raise ValueError(message)
-    run_name = _text(run.get("name"))
-    effective = _text(run.get("effective_config_digest"))
-    checkpoint = _text(run.get("best_checkpoint_sha256"))
-    dataset_name = _text(dataset.get("name"))
-    if run_name is None or effective is None or checkpoint is None or dataset_name is None:
-        message = "Scoped artifact binding evidence is incomplete."
-        raise ValueError(message)
-    capabilities = inspected.capabilities.difference({"aggregate"})
-    return _ScopedArtifactCandidate(
-        inspection=replace(
-            inspected,
-            state="scoped_partial",
-            capabilities=frozenset(capabilities),
-            case_count=len(selected),
-        ),
-        task=task,
-        run_name=run_name,
-        effective_config_digest=effective,
-        checkpoint_sha256=checkpoint,
-        dataset_name=dataset_name,
-        evaluation_step=_recorded_step(evaluation),
-    )
-
-
 def _recorded_step(evaluation: Mapping[str, Any]) -> artifact_plan.EvaluationStep | None:
     """Return the evaluated step and mode an artifact marker's Evaluation block records, None where it records none."""
     recorded = evaluation.get("evaluated_step")
@@ -490,40 +410,6 @@ def _untrained_steps(roots: Iterable[Path], trained: tuple[float, ...]) -> set[a
         if step is not None and _untrained(step, trained) and step.folder_name == folder.name:
             found.add(step)
     return found
-
-
-def _scoped_artifact_candidates(
-    experiments_root: Path,
-) -> tuple[
-    tuple[_ScopedArtifactCandidate, ...],
-    tuple[EvaluationDiscoveryIssue, ...],
-]:
-    """Discover marker-complete scoped transient artifacts from exact provenance."""
-    candidates: list[_ScopedArtifactCandidate] = []
-    issues: list[EvaluationDiscoveryIssue] = []
-    for marker in sorted(
-        experiments_root.rglob(
-            artifact_contracts.ARTIFACT_PROVENANCE_FILENAME,
-        )
-    ):
-        if "scoped_artifacts" not in marker.parts:
-            continue
-        try:
-            candidates.append(_scoped_artifact_candidate(marker))
-        except (
-            OSError,
-            RuntimeError,
-            TypeError,
-            ValueError,
-            json.JSONDecodeError,
-        ) as error:
-            issues.append(
-                EvaluationDiscoveryIssue(
-                    marker.parent,
-                    f"invalid scoped artifact: {type(error).__name__}",
-                )
-            )
-    return tuple(candidates), tuple(issues)
 
 
 def _recorded_checkpoint_digest(path: Path, recorded: object) -> str | None:
@@ -572,16 +458,12 @@ def _evaluation_config_identity(evaluation: Mapping[str, Any]) -> str | None:
     return common.serialization.canonical_json_sha256(evaluation) if evaluation else None
 
 
-def _run_from_leaf(
-    run_dir: Path,
-    *,
-    scoped_candidates: tuple[_ScopedArtifactCandidate, ...] = (),
-) -> tuple[EvaluationRunDiscovery, ...]:
+def _run_from_leaf(run_dir: Path) -> tuple[EvaluationRunDiscovery, ...]:
     """
     Build one entry per evaluated step of a leaf from its authoritative config and summary files; Optuna trials yield none.
 
-    A transient run's steps are its trained steps and every untrained step one of its published or scoped artifacts records; a
-    steady run, or a transient run whose config names no step, has one entry without a step.
+    A transient run's steps are its trained steps and every untrained step one of its published artifacts records; a steady
+    run, or a transient run whose config names no step, has one entry without a step.
     """
     config = _read_yaml(run_dir / common.paths.RUN_CONFIG_FILENAME)
     summary = _read_json(run_dir / common.paths.RUN_SUMMARY_FILENAME)
@@ -639,7 +521,6 @@ def _run_from_leaf(
     objective_mapping = _optional_mapping(evaluation_mapping.get("objective"))
     stage = _stage_label(training_mapping)
     best = run_dir / common.paths.RUN_BEST_CHECKPOINT_FILENAME
-    latest = run_dir / common.paths.RUN_LAST_CHECKPOINT_FILENAME
     best_digest = _recorded_checkpoint_digest(best, summary.get("best_checkpoint_sha256"))
     run_digest = _text(summary.get("effective_config_digest"))
     role_roots = {
@@ -647,46 +528,23 @@ def _run_from_leaf(
         "validation": common.paths.resolve_validation_analysis_dir(run_dir),
         **{role: common.paths.resolve_ood_analysis_dir(run_dir, role, name) for role, name in ood_names.items()},
     }
-    # Scoped artifacts bound to this exact run and best checkpoint; each serves only the entry of its own step and mode.
-    bound = tuple(
-        candidate
-        for candidate in scoped_candidates
-        if (candidate.task, candidate.run_name, candidate.effective_config_digest, candidate.checkpoint_sha256)
-        == (task, run_name, run_digest, best_digest)
-        and best_digest is not None
-    )
     trained = _trained_steps(task, data_mapping)
-    hours = tuple(step.time_step_h for step in trained)
-    untrained = _untrained_steps(role_roots.values(), hours) if trained else set()
-    scoped_steps = (candidate.evaluation_step for candidate in bound if trained)
-    untrained.update(step for step in scoped_steps if step is not None and _untrained(step, hours))
+    untrained = _untrained_steps(role_roots.values(), tuple(step.time_step_h for step in trained)) if trained else set()
     ordered_untrained = sorted(untrained, key=lambda step: step.time_step_h)
     steps: tuple[artifact_plan.EvaluationStep | None, ...] = (*trained, *ordered_untrained) or (None,)
     evaluable = status == "completed" and best_digest is not None
 
-    def inspect(
-        role: transient_artifact.DatasetRole, dataset_name: str | None, step: artifact_plan.EvaluationStep | None
-    ) -> EvaluationArtifactInspection:
-        """Inspect one role at one step: its step folder, else one unambiguous exact scoped artifact of that step when canonical is missing."""
-        inspection = _artifact(role_roots[role] if step is None else role_roots[role] / step.folder_name, role=role, task=task)
-        if inspection.state != "missing" or dataset_name is None:
-            return inspection
-        matches = tuple(
-            candidate
-            for candidate in bound
-            if candidate.dataset_name == dataset_name and candidate.inspection.role == role and candidate.evaluation_step == step
-        )
-        return matches[0].inspection if len(matches) == 1 else inspection
+    def inspect(role: transient_artifact.DatasetRole, step: artifact_plan.EvaluationStep | None) -> EvaluationArtifactInspection:
+        """Inspect one role at one step, a transient role in its step folder."""
+        return _artifact(role_roots[role] if step is None else role_roots[role] / step.folder_name, role=role, task=task)
 
     def entry(step: artifact_plan.EvaluationStep | None) -> EvaluationRunDiscovery:
         """Return the catalog entry of the run at one evaluated step."""
-        id_artifact = inspect("id", _text(data_mapping.get("train_dataset")), step)
-        ood_artifacts: dict[str, EvaluationArtifactInspection] = {role: inspect(role, name, step) for role, name in ood_names.items()}
-        validation = inspect("validation", _text(data_mapping.get("train_dataset")), step)
+        id_artifact = inspect("id", step)
+        ood_artifacts: dict[str, EvaluationArtifactInspection] = {role: inspect(role, step) for role in ood_names}
+        validation = inspect("validation", step)
         action_enabled = (
-            evaluable
-            and not metadata_issues
-            and any(artifact.state in {"ready", "scoped_partial"} for artifact in (id_artifact, *ood_artifacts.values(), validation))
+            evaluable and not metadata_issues and any(artifact.state == "ready" for artifact in (id_artifact, *ood_artifacts.values(), validation))
         )
         return EvaluationRunDiscovery(
             task=task,
@@ -715,7 +573,7 @@ def _run_from_leaf(
             availability="available" if action_enabled else "unavailable",
             evaluable=evaluable,
             action_enabled=action_enabled,
-            checkpoints=EvaluationCheckpointInspection(best, best_digest, latest),
+            checkpoints=EvaluationCheckpointInspection(best, best_digest),
             id_artifact=id_artifact,
             ood_dataset_ids=ood_dataset_ids,
             ood_artifacts=ood_artifacts,
@@ -741,7 +599,12 @@ def _reject_parent_record(message: str) -> None:
 
 
 def _parent_records(experiments_root: Path) -> tuple[dict[Path, Mapping[str, Any]], tuple[EvaluationDiscoveryIssue, ...]]:
-    """Read immutable transient parents through admitted exact-path mappings."""
+    """
+    Read immutable transient parents through admitted exact-path mappings.
+
+    A refused A0 or B refuses its whole pair, which rests on them. Nothing rests on an A1: the recorded one, like one with its
+    own k, is refused alone, as an issue of its own leaf.
+    """
     children: dict[Path, Mapping[str, Any]] = {}
     conflicting: set[Path] = set()
     portable: set[Path] = set()
@@ -752,14 +615,22 @@ def _parent_records(experiments_root: Path) -> tuple[dict[Path, Mapping[str, Any
             record = located["record"]
             layout_root = located["output_root"]
             pending: dict[Path, Mapping[str, Any]] = {}
-            for role, raw_child in record["children"].items():
-                child = _mapping(raw_child, label="parent child")
-                child_path = run_identity.resolve_readonly_experiment_child(
-                    record,
-                    child,
-                    marker=path,
-                    output_root=layout_root,
-                )
+            recorded = record["children"]
+            leaves = {role: path.parent / child["path"] for role, child in recorded.items()}
+            for config_path in sorted(path.parent.glob(f"*/{common.paths.RUN_CONFIG_FILENAME}")):
+                if (stage := config_path.parent.name) != common.paths.matched_stage(stage):  # an A1 with its own k beside the recorded one
+                    leaves[stage] = config_path.parent
+            for role, leaf in leaves.items():
+                try:
+                    child = recorded.get(role)
+                    if child is None:  # the record does not name it, its saved config does
+                        child = run_identity.experiment_children(record, _read_yaml(leaf / common.paths.RUN_CONFIG_FILENAME))["stage_a1"]
+                    child_path = run_identity.resolve_readonly_experiment_child(record, child, marker=path, output_root=layout_root)
+                except _CANDIDATE_ERRORS as error:
+                    if role in {"stage_a0", "stage_b"}:
+                        raise
+                    issues.append(EvaluationDiscoveryIssue(leaf.resolve(), f"invalid run candidate: {type(error).__name__}: {error}"))
+                    continue
                 if role == "stage_a0":
                     continue
                 remapped = not Path(child["path"]).is_absolute()
@@ -777,7 +648,7 @@ def _parent_records(experiments_root: Path) -> tuple[dict[Path, Mapping[str, Any
                     portable.add(child_path)
                 pending[child_path] = record
             children.update(pending)
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, yaml.YAMLError) as error:
+        except _CANDIDATE_ERRORS as error:
             issues.append(EvaluationDiscoveryIssue(path, f"invalid parent record: {type(error).__name__}: {error}"))
     return children, tuple(issues)
 
@@ -810,15 +681,15 @@ def discover_evaluation_runs(experiments_root: Path | str) -> EvaluationRunCatal
     if not root.exists():
         return EvaluationRunCatalog((), (), (), {}, {}, {}, {})
     parent_by_child, parent_issues = _parent_records(root)
-    scoped_candidates, scoped_issues = _scoped_artifact_candidates(root)
-    issues = [*parent_issues, *scoped_issues]
+    issues = list(parent_issues)
+    refused = {issue.path for issue in parent_issues}  # an A1 its parent record refuses is reported there, once
     records: list[EvaluationRunDiscovery] = []
     for config_path in sorted(root.rglob(common.paths.RUN_CONFIG_FILENAME)):
         run_dir = config_path.parent
-        if not (run_dir / common.paths.RUN_SUMMARY_FILENAME).is_file():
+        if run_dir.resolve() in refused or not (run_dir / common.paths.RUN_SUMMARY_FILENAME).is_file():
             continue
         try:
-            entries = _run_from_leaf(run_dir.resolve(), scoped_candidates=scoped_candidates)
+            entries = _run_from_leaf(run_dir.resolve())
             if not entries:
                 continue
             parent = parent_by_child.get(entries[0].run_dir)
@@ -836,7 +707,7 @@ def discover_evaluation_runs(experiments_root: Path | str) -> EvaluationRunCatal
                 )
             records.extend(entries)
             issues.extend(EvaluationDiscoveryIssue(entries[0].run_dir, reason) for reason in entries[0].metadata_issues)
-        except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError, json.JSONDecodeError) as error:
+        except _CANDIDATE_ERRORS as error:
             issues.append(EvaluationDiscoveryIssue(run_dir, f"invalid run candidate: {type(error).__name__}"))
     runs = _ordered(records)
     grouped: dict[str, list[EvaluationRunDiscovery]] = {}
@@ -991,10 +862,8 @@ def stage_history(run_dir: Path | str, *, expected_checkpoint_sha256: str) -> St
     The run is admitted first (``experiments.run.saved_artifact_run_lease``: completed, digests, identities and checkpoints, with
     the numerical environment its checkpoints recorded). Under that same lease its selected checkpoint's digest must be
     ``expected_checkpoint_sha256`` (the one the loaded artifact records), so a replaced run is refused, not read. The history
-    is the one that admission read under the lease, bound to the run's task, name and checkpoint identity, to the completed
-    epochs of its last checkpoint and to every entry of that checkpoint's objective history (point, epoch, eligibility,
-    value), with ordered steps ending at the checkpoint's global step. The selected point is the first entry at the best
-    checkpoint's epoch and value; B and A1 start at their A0 handoff epoch.
+    is the one that admission read under the lease, bound by the digest the run's summary recorded. The selected point is the
+    first entry at the best checkpoint's epoch and value; B and A1 start at their A0 handoff epoch.
 
     A stage without ``history.json`` or with a refused one fails the lease and raises ``RunLifecycleError``.
 
@@ -1070,35 +939,19 @@ def _study_trial(record: object, *, previous: int | None) -> StudyTrial:
     )
 
 
-def _require_running_best(trials: Iterable[StudyTrial], *, direction: str) -> None:
-    """Require every trial's best so far to be the producer's: the strictly better values of completed and duplicate trials so far."""
-    best: float | None = None
-    minimize = direction == "minimize"
-    for trial in trials:
-        value = trial.value
-        # Strictly better only, so the earlier trial keeps a tie.
-        if value is not None and trial.status in STUDY_FINISHED_STATUSES and (best is None or (value < best if minimize else value > best)):
-            best = value
-        if trial.best_so_far != best:
-            message = f"Study summary trial {trial.number} best_objective_so_far {trial.best_so_far!r} is not the running best {best!r}."
-            raise ValueError(message)
-
-
 def read_study_summary(path: Path | str) -> StudySummary:
     """
     Read the study name, objective, trial counts and trials of one Optuna ``study_summary.json``.
 
-    Only the keys the study curve draws are checked; the tuning service owns the full schema. Every trial records its value
-    and best so far (null when it has none). The counts must equal the trials' statuses, so the curve's points and its
-    counts describe the same trials, and every best so far must be the running best of the completed and duplicate trials
-    in the objective's direction, as the tuning service derives it.
+    Only the keys the study curve draws are checked; the tuning service owns the full schema and derives the counts and
+    the best so far. Every trial records its value and best so far (null when it has none).
 
     Raises
     ------
     TypeError
         If the summary, its objective, counts or a trial is not a mapping, or its trials are not a list.
     ValueError
-        If a checked key is missing or invalid, or the counts disagree with the trials.
+        If a checked key is missing or invalid.
 
     """
     payload = _read_json(Path(path))
@@ -1118,8 +971,4 @@ def read_study_summary(path: Path | str) -> StudySummary:
     trials: list[StudyTrial] = []
     for record in records:
         trials.append(_study_trial(record, previous=trials[-1].number if trials else None))
-    if Counter(trial.status for trial in trials) != Counter({status: count for status, count in counts.items() if count}):
-        message = "Study summary trial_counts disagree with the statuses of its trials."
-        raise ValueError(message)
-    _require_running_best(trials, direction=str(direction))
     return StudySummary(study_name, objective_id, str(direction), dict(counts), tuple(trials))

@@ -1,21 +1,11 @@
 # Role: transient_drying U-NO A0 study (stage_a_only); its experiment section states only what differs from base.yaml and the U-NO defaults. Edit: freely.
-# Tunes the teacher-forced A0 of the matched plan alone, without B's budget; copy the selected values into the matched experiment config under experiments/architecture_comparison/.
+# Tunes the teacher-forced A0 of the matched plan alone, without B's budget; best_config.yaml is the whole matched plan with the best trial's values. docs/05_training.md (Study rules) says how the best trials get their longer runs; the winner replaces the U-NO in experiments/architecture_comparison/ and gives the pi-uno_a0_search study its model, learning rate and k.
 
 study:
-  n_trials: 24  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
-  mode: stage_a_only  # Transient protocol searched by this study: the plan's A0 alone.
-  role: production  # Study role used by the experiment workflow.
+  n_trials: 21  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
   seed: 9  # Seed controlling Optuna sampling/pruning randomness.
-  budget_fraction: 0.5  # Trial budget as a fraction of the A0 budget K (training.a0.budget_epochs): 50 of 100 passes, each trial with its own cosine.
-  sampler:
-    kind: tpe  # Optuna sampler family used to propose trial values.
-    multivariate: true  # Allow the TPE sampler to model parameter interactions.
-  pruner:
-    kind: median  # Optuna pruning rule for stopping unpromising trials.
-    n_startup_trials: 5  # Completed trials before pruning decisions begin.
-    n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
-    n_warmup_steps: 4  # Start point: the first of the 20 validation points at which a trial can be pruned.
-    interval_steps: 1  # Validation-point interval between pruning checks.
+  budget_fraction: 0.25  # Trial budget as a fraction of the A0 budget K (training.a0.budget_epochs): 25 of 100 passes, each trial with its own cosine.
+  n_warmup_steps: 4  # Start point of the median pruner: the first of the 20 validation points at which a trial can be pruned.
 
 # One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
 # Admission rule (decided 13.11., before the HPO): every corner of this space must train within 2x the cost per supervised transition
@@ -24,12 +14,16 @@ study:
 # changes the resolution path); the axes are cut until the corners pass.
 # Cut by the GPU probes (169 D3; jobs 882530 on the A6000 and 882592 on the Ada): 64 channels need 91-92 % in B at both depths
 # with any other axis at its top; with 32 channels every corner passes (55-60 %, at most 1.05x).
+# The ranges are the experiment plan's; configs/README.md lists the differences. The probes above did not measure 96 modes, 24 channels, a coarsening apart from the depth or the inner width 1: probe the corners on the production Dataset before the study runs.
+# Coarsening 1/8 is decided after step S3 of the experiment plan. It needs 7 layers, so this space then drops n_layers (the base has 7), searches the coarsenings [2, 4, 8] and ends mode_ratio at 0.5: an eighth of the unpadded grid holds 32 x 50 points.
 search_space:
-  model.params.modes_x: {name: modes_x, kind: categorical, values: [32, 48, 64]}
-  model.params.modes_y: {name: modes_y, kind: categorical, values: [32, 48, 64]}  # A 5-layer U-NO admits at most 126 Y modes on the full 251 x 401 grid.
-  model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 32]}
-  model.params.n_layers: {name: n_layers, kind: categorical, values: [5, 7]}  # U-NO supports exactly 5 or 7 layers.
+  model.params.modes_x: {name: modes_x, kind: categorical, values: [32, 48, 64, 96]}
+  model.params.modes_y: {name: modes_y, kind: categorical, values: [20, 30, 40, 64]}  # 64 is the configured experiment's, which its own space must hold; it covers the experiment plan's end, 60.
+  model.params.hidden_channels: {name: hidden_channels, kind: categorical, values: [16, 24, 32]}  # 48 only after a memory probe.
+  model.params.n_layers: {name: n_layers, kind: categorical, values: [5, 7]}  # A U shape has exactly 5 or 7 layers.
+  model.params.coarsening: {name: coarsening, kind: categorical, values: [2, 4]}  # Coarsest grid 1/2 or 1/4 at either depth; 1/8 only as described above.
   model.params.mode_ratio: {name: mode_ratio, kind: float, low: 0.4, high: 0.6}
+  model.params.channel_mlp_expansion: {name: channel_mlp, kind: categorical, values: [0.5, 1.0]}  # Inner width of every Fourier block, relative to hidden_channels.
   optimizer.lr: {name: lr, kind: float, low: 1.0e-4, high: 1.0e-2, log: true}
   training.units_per_update: {name: k, kind: categorical, values: [2, 4, 8, 16, 32]}  # Transitions per update.
 
@@ -40,8 +34,9 @@ experiment:
       modes_x: 64  # Search base value: Fourier modes along the x axis.
       modes_y: 64  # Search base value: Fourier modes along the y axis.
       hidden_channels: 32  # Search base value: width of the hidden feature representation.
-      n_layers: 7  # Search base value: number of U-NO layers; uno_scalings stays unset so each depth uses its default [y, x] scaling schedule.
+      n_layers: 7  # Search base value: number of U-NO layers.
       mode_ratio: 0.4951318201313778  # Search base value: fraction controlling the intermediate Fourier-mode allocation.
+      uno_scalings: [[1, 1], [0.5, 0.5], [0.5, 0.5], [1, 1], [1, 1], [2, 2], [2, 2]]  # Search base value: per-layer [y, x] scaling schedule of coarsening 4; each trial takes the one of its depth and coarsening.
   optimizer:
     lr: 5.3e-4  # Search base value: initial learning rate.
   training:
@@ -49,6 +44,14 @@ experiment:
       memory_batch: 16  # The matched experiment's A0 memory batch; it changes only floating-point rounding.
       sampling:
         mode: one_step_transition  # Teacher-forced single-transition training examples.
+    b:  # The matched experiment's B and A1. No trial trains them; best_config.yaml carries them, so that it is the whole matched plan.
+      memory_batch: 2  # Rollout windows computed at once.
+      sampling:
+        mode: rollout_window  # Self-fed rollout windows of the base rollout_length_h.
+        window_stride_h: 32  # Hours between rollout-window starts along a chain.
+        window_offset_h: 0  # Hours from the chain start to the first rollout-window placement.
+    a1:
+      memory_batch: 16  # Transitions computed at once, as in A0.
   run:
     device: auto  # Requested compute device; auto selects an available supported device.
   tracking:

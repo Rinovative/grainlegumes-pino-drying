@@ -4,7 +4,7 @@ Responsibilities:
   - Compute Darcy-Brinkman momentum residuals with the stationary COMSOL stress
   - Compute the cross-section volume-flux balance implied by div(u) = 0
   - Derive per-sample characteristic scales from task inputs only
-  - Provide the one mean prescribed inlet pressure dp, which also nondimensionalizes the steady representation
+  - Provide the one mean prescribed inlet pressure dp and the reference permeability that nondimensionalize the steady representation
   - Bind the steady-flow task fields outside generic numerical kernels
   - Return full-grid fields and dimensionless scalar loss terms
 
@@ -33,11 +33,14 @@ Notes:
   interpolated onto the regular grid, is not pointwise divergence-free there.
   It is the solved mass balance integrated over a strip when the side walls carry
   no flux.
+  The reference permeability of the steady representation is the geometric mean of
+  sqrt(det K) instead of K_g; det K does not depend on the axes K is written in.
 
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -187,7 +190,7 @@ def mean_inlet_pressure(inputs: Tensor, *, input_fields: Sequence[str]) -> Tenso
     Parameters
     ----------
     inputs : torch.Tensor
-        Task-ordered physical BCHW inputs with ``x``, ``y`` and ``p_in_bc``.
+        Task-ordered physical BCHW inputs with ``y``, uniformly spaced along the rows, and ``p_in_bc``.
     input_fields : Sequence[str]
         Exact task-owned input field declaration.
 
@@ -198,10 +201,39 @@ def mean_inlet_pressure(inputs: Tensor, *, input_fields: Sequence[str]) -> Tenso
         :func:`brinkman_scales`. The value is not checked for sign.
 
     """
-    values = _field_mapping(inputs, input_fields, ("x", "y", "p_in_bc"), label="input")
-    _, spacing_y = infer_uniform_spacing(values["x"], values["y"], axes=_SPATIAL_AXES)
-    masks = pressure_boundary_masks(values["y"], spacing_y, spatial_axes=_SPATIAL_AXES)
+    values = _field_mapping(inputs, input_fields, ("y", "p_in_bc"), label="input")
+    y_coordinate = values["y"]
+    extent_y = y_coordinate.amax(dim=_SPATIAL_AXES, keepdim=True) - y_coordinate.amin(dim=_SPATIAL_AXES, keepdim=True)
+    spacing_y = extent_y / (y_coordinate.shape[_SPATIAL_AXES[0]] - 1)
+    masks = pressure_boundary_masks(y_coordinate, spacing_y, spatial_axes=_SPATIAL_AXES)
     return _inlet_mean(values["p_in_bc"], masks.inlet)
+
+
+def permeability_reference(inputs: Tensor, *, input_fields: Sequence[str]) -> tuple[Tensor, Tensor]:
+    """
+    Return the per-sample reference permeability ``kappa_ref`` and its Darcy velocity per inlet pressure, both in float64.
+
+    Parameters
+    ----------
+    inputs : torch.Tensor
+        Task-ordered physical BCHW inputs with ``y``, the log10 permeabilities ``Kxx`` and ``Kyy`` and the
+        cross ratio ``Kxy``.
+    input_fields : Sequence[str]
+        Exact task-owned input field declaration.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        ``[batch]`` log10 of ``kappa_ref = exp(mean over the grid of ln sqrt(det K))`` in m², and
+        ``[batch]`` ``kappa_ref / (mu L_y)`` in m/(s Pa). A cross ratio of magnitude one or more, whose
+        determinant is not positive, gives a zero or NaN velocity, which is not checked here.
+
+    """
+    values = {name: field.double() for name, field in _field_mapping(inputs, input_fields, ("y", "Kxx", "Kxy", "Kyy"), label="input").items()}
+    log10_determinant = values["Kxx"] + values["Kyy"] + torch.log1p(-values["Kxy"].square()) / math.log(10.0)
+    log10_permeability = 0.5 * log10_determinant.mean(dim=_SPATIAL_AXES)
+    length_y = values["y"].amax(dim=_SPATIAL_AXES) - values["y"].amin(dim=_SPATIAL_AXES)
+    return log10_permeability, torch.pow(10.0, log10_permeability) / (AIR_DYNAMIC_VISCOSITY * length_y)
 
 
 def brinkman_scales(
@@ -238,8 +270,11 @@ def brinkman_scales(
     Raises
     ------
     ValueError
-        If shapes differ, viscosity is not positive, or any sample has a
-        non-positive or non-finite inlet pressure, extent, or velocity scale.
+        If shapes differ or viscosity is not positive.
+
+    Notes
+    -----
+    The sign of the scales is not checked: the encoding of the inputs refuses a non-positive mean inlet pressure.
 
     """
     fields = (inlet_mask, permeability_xx, permeability_yy, x_coordinate, y_coordinate)
@@ -258,10 +293,6 @@ def brinkman_scales(
         pressure_gradient = pressure / length_y
         velocity = geometric_permeability * pressure_gradient / viscosity
         flux = velocity * length_x
-    for name, value in (("inlet pressure", pressure), ("x extent", length_x), ("y extent", length_y), ("velocity scale", velocity)):
-        if not bool(torch.isfinite(value).all().item()) or not bool((value > 0).all().item()):
-            msg = f"Brinkman {name} must be finite and positive for every sample."
-            raise ValueError(msg)
     return BrinkmanScales(pressure=pressure, pressure_gradient=pressure_gradient, velocity=velocity, flux=flux)
 
 
@@ -505,6 +536,7 @@ def evaluate_steady_2d_brinkman(
     derivatives: DerivativeOperator,
     boundary: str,
     interior_crop: int = 0,
+    grid_spacing: tuple[float, float] | None = None,
 ) -> BrinkmanDiagnostics:
     """
     Evaluate task-bound steady-flow residuals on physical tensor views.
@@ -525,6 +557,9 @@ def evaluate_steady_2d_brinkman(
     interior_crop : int, optional
         Cells removed from every spatial edge before the momentum reduction.
         The flux balance and the pressure boundary always use the full grid.
+    grid_spacing : tuple[float, float] | None, optional
+        Physical grid spacing in m along rows and columns that the caller already checked, as the training loss
+        does once per run. ``None`` infers it from the coordinates and refuses a grid that is not uniform.
 
     Returns
     -------
@@ -536,8 +571,8 @@ def evaluate_steady_2d_brinkman(
     TypeError
         If tensor/coordinate dtypes violate derivative or boundary contracts.
     ValueError
-        If semantic identifiers, channel declarations, BCHW geometry, Cartesian
-        spacing, crop, scales, or physical field shapes violate the contract.
+        If semantic identifiers, channel declarations, BCHW geometry, inferred
+        Cartesian spacing, crop, or physical field shapes violate the contract.
 
     """
     if boundary != physics_contracts.PRESSURE_BOUNDARY_KIND:
@@ -555,11 +590,12 @@ def evaluate_steady_2d_brinkman(
         ("p", "u", "v"),
         label="output",
     )
-    spacing_x, spacing_y = infer_uniform_spacing(
-        input_values["x"],
-        input_values["y"],
-        axes=_SPATIAL_AXES,
-    )
+    spacing_x: float | Tensor
+    spacing_y: float | Tensor
+    if grid_spacing is None:
+        spacing_x, spacing_y = infer_uniform_spacing(input_values["x"], input_values["y"], axes=_SPATIAL_AXES)
+    else:
+        spacing_y, spacing_x = grid_spacing
     permeability_xx = torch.pow(10.0, input_values["Kxx"])
     permeability_yy = torch.pow(10.0, input_values["Kyy"])
     momentum = brinkman_momentum_residuals(

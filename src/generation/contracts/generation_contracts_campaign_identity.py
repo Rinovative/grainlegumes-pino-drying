@@ -1,8 +1,8 @@
 """Derive and validate source campaign names from their original designs.
 
 Responsibilities:
-  - Encode ordered material design sizes per design kind, domain profile, the units of parameter-OOD designs, root seed and a
-    deviating transient horizon, and own the one token of a Sobol design that Source and Dataset names share
+  - Encode ordered material design sizes per design kind, domain profile, root seed and a deviating transient horizon, and
+    own the one token of a Sobol design that Source and Dataset names share
   - Name an authored point list by its point counts per material, domain profile, a short list digest and its root seed
   - Derive the domain profile from the design kinds and own the short filesystem token of every supported profile
   - Own the revision grammar and the one Source label that a revision derives from a campaign name
@@ -29,7 +29,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
 from src import common
 
@@ -37,11 +37,10 @@ from . import generation_contracts_material_registry as material_registry
 from .generation_contracts_vocabulary import DESIGN_KINDS
 
 _DOMAIN_TOKENS: Final = MappingProxyType({"reference_range": "ref-range", "reference_and_parameter_extension": "ref-param-ext"})
-SUPPORTED_DOMAIN_PROFILES: Final[frozenset[str]] = frozenset(_DOMAIN_TOKENS)
 # A material's design kinds take one of these shapes: a test design alone (held-out material) or the ID designs.
 DESIGN_SHAPES: Final = (("test",), ("train", "validation", "test"), DESIGN_KINDS)
 _MAX_COMPONENT_BYTES: Final = 255
-# Leading hex characters of the digest of a point list or of an ordered OOD-unit list in a name.
+# Leading hex characters of the digest of a point list in a name.
 LIST_DIGEST_CHARACTERS: Final = 12
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _NAME = re.compile(r"[a-z0-9]+(?:[-_+][a-z0-9]+)*(?:__[a-z0-9]+(?:[-_+][a-z0-9]+)*)*\Z")
@@ -79,14 +78,9 @@ def deviating_horizon_hours(effective_hours: float, configured_hours: float) -> 
     return None if same else effective_hours
 
 
-def sobol_design_token(root_seed: int, ood_units: Sequence[str]) -> str:
-    """Return the name token of a Sobol design of the second recipe: ``sobol2-seed-<root_seed>``, or ``sobol2-ood-<digest>-seed-<root_seed>``.
-
-    ``<digest>`` holds the first :data:`LIST_DIGEST_CHARACTERS` characters of the digest of the ordered units over which
-    parameter-OOD designs deal their points, so another list or order names another design.
-    """
-    dealt = f"ood-{common.serialization.canonical_json_sha256(list(ood_units))[:LIST_DIGEST_CHARACTERS]}-" if ood_units else ""
-    return f"sobol2-{dealt}seed-{_root_seed(root_seed)}"
+def sobol_design_token(root_seed: int) -> str:
+    """Return the name token of a Sobol design of the current recipe, ``sobol3-seed-<root_seed>``; its number is the recipe's version."""
+    return f"sobol3-seed-{_root_seed(root_seed)}"
 
 
 def canonical_campaign_name(
@@ -94,16 +88,14 @@ def canonical_campaign_name(
     *,
     root_seed: int,
     horizon_hours: float | None,
-    ood_units: Sequence[str] = (),
 ) -> str:
     """Name the full source design, independent of successful selections.
 
     Each material is ``<slug>-<n>...`` with its design sizes in :data:`DESIGN_KINDS` order, one number per kind of its
     shape (:data:`DESIGN_SHAPES`): ``kidney-bean-128`` is a test design alone, ``lentil-512-64-128-128`` the Train,
-    validation, test and parameter-OOD designs. Materials follow registry order, then come the derived domain token and
-    the :func:`sobol_design_token` with the units that parameter-OOD designs deal. A horizon from
-    :func:`deviating_horizon_hours` is named as ``__h-<hours>``; ``None`` (steady flow or the configured horizon) adds no
-    horizon token.
+    validation and test designs and the parameter-OOD twins. Materials follow registry order, then come the derived domain
+    token and the :func:`sobol_design_token`. A horizon from :func:`deviating_horizon_hours` is named as
+    ``__h-<hours>``; ``None`` (steady flow or the configured horizon) adds no horizon token.
     """
     members: list[str] = []
     for material in _ordered_materials(designs):
@@ -116,7 +108,7 @@ def canonical_campaign_name(
             message = f"Original design sizes for {material!r} must be positive integers."
             raise ValueError(message)
         members.append("-".join((material_registry.material_slug(material), *map(str, counts))))
-    return _joined_name(members, designs, sobol_design_token(root_seed, ood_units), horizon_hours)
+    return _joined_name(members, designs, sobol_design_token(root_seed), horizon_hours)
 
 
 def point_list_campaign_name(

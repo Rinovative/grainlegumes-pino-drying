@@ -3,7 +3,7 @@
 Responsibilities:
   - Resolve repository, replaceable runtime, and scientific-storage root contracts
   - Detect source-tree mode and require its explicit repository, storage, and runtime roots
-  - Derive generation, dataset, experiment, field-test, and coordination-state paths
+  - Derive generation, dataset, experiment, and coordination-state paths
   - Resolve Dataset bundles, config-named runs, Optuna studies and trials, and artifacts
   - Compose and invert run directories from the saved ``run.layout`` contract
   - Identify completed and evaluable saved-run directories by required local files
@@ -28,8 +28,7 @@ Notes:
   Root and lifecycle navigation:
     Explicit storage/runtime roots take precedence over their environment overrides;
     otherwise the defaults are siblings of the resolved repository root. Scientific
-    areas are 01_generation, 02_datasets, 03_experiments and 04_field_tests (per-parameter
-    Generation field-test records, outside every Source namespace) beneath storage;
+    areas are 01_generation, 02_datasets and 03_experiments beneath storage;
     source_snapshots/ (exact source evidence shared by all three areas) sits
     directly beneath storage, and runtime/sources/ holds the frozen read-only
     execution copies restored from those snapshots.
@@ -65,8 +64,9 @@ Notes:
     <task>/<dataset>/<family>/<config_name>/seed-<n>__ep-<epochs>__k-<k>__sch-<schedule>[__rev-<revision>]/
     holds a steady run directly; a transient seed directory names A0's epoch budget
     and holds the shared A0 in a0/ and each B/A1 pair in <pair>/{b,a1}/ beside the
-    pair's experiment.json. Budget, units per update and learning-rate schedule
-    name every run, because a run never changes them.
+    pair's experiment.json, an A1 with its own k in <pair>/a1k-<k>/. Budget, units
+    per update and learning-rate schedule name every run, because a run never
+    changes them.
     <task>/<dataset>/optuna/<study>__ep-<epochs>[__rev-<revision>]/ holds the study
     database and summary and numbered trial runs in trials/<trial>/. The epoch
     budget names the unit because it is part of its scientific identity; a revision
@@ -87,7 +87,6 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,7 +118,6 @@ JOB_LOGS_DIRNAME = "logs"
 JOB_LOG_OWNERS_ENVIRONMENT_VARIABLE = "JOB_LOG_OWNERS_FILE"
 GENERATION_EXECUTION_DIRNAME = "execution"
 GENERATION_RUN_MANIFEST_FILENAME = "run.json"
-GENERATION_CANCELLATIONS_FILENAME = "cancellations.json"
 GENERATION_CAMPAIGN_PLAN_FILENAME = "campaign_plan.json"
 GENERATION_SELECTED_POOL_FILENAME = "selected_pool.json"
 GENERATION_CASES_VIEW_FILENAME = "cases.csv"
@@ -135,7 +133,6 @@ GENERATION_INPUT_REFERENCE_FILENAME = "input_reference.json"
 GENERATION_INPUT_STORE_FILENAME = "inputs.h5"
 GENERATION_RESULT_HDF5_FILENAME = "case.h5"
 GENERATION_RESERVATION_STAGING_DIRNAME = "reservation-staging"
-GENERATION_RECORD_STAGING_DIRNAME = "record-staging"
 GENERATION_INPUT_TRANSACTIONS_DIRNAME = "input-transactions"
 _GENERATION_STATE_NAME_SEPARATOR = "~"
 _CAMPAIGN_BATCH_PART_COUNT = 5
@@ -146,10 +143,6 @@ _GENERATION_CASE_ID = re.compile(r"case_[0-9]{4,}")
 _GENERATION_ATTEMPT_RUN = re.compile(r"run_[0-9]{4,}")
 DATASETS_AREA_NAME = "02_datasets"
 EXPERIMENTS_AREA_NAME = "03_experiments"
-FIELD_TESTS_AREA_NAME = "04_field_tests"
-_FIELD_TEST_TASK = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
-_FIELD_TEST_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
-_FIELD_TEST_ID_MAX_LENGTH = 96
 OPTUNA_FAMILY = "optuna"
 STUDY_TRIALS_DIRNAME = "trials"
 EXPERIMENT_RECORD_FILENAME = "experiment.json"
@@ -175,6 +168,8 @@ _LAYOUT_KEYS = frozenset(
 )
 _LAYOUT_STAGES = frozenset({"a0", "b", "a1", "single"})
 _PAIRED_STAGES = frozenset({"b", "a1"})
+# The layout stage of an A1 with its own k: its folder beside its pair's b/ and a1/, for example a1k-512.
+_OWN_K_A1_STAGE = re.compile(r"a1k-[1-9][0-9]*")
 CURRENT_RUN_REQUIRED_FILES = (
     RUN_CONFIG_FILENAME,
     RUN_SPLIT_INDICES_FILENAME,
@@ -366,14 +361,11 @@ def get_generation_root(*, storage_root: Path | str | None = None) -> Path:
     return get_storage_root(storage_root=storage_root) / GENERATION_AREA_NAME
 
 
-def _campaign_batch_parts(batch_storage_name: str) -> tuple[str, str, str, str] | None:
-    """Decode only the versioned locator for one campaign-owned material batch."""
-    name = validate_logical_name(batch_storage_name, label="batch_storage_name")
-    if not name.startswith("source~"):
-        return None
-    parts = name.split("~")
+def campaign_batch_parts(batch_storage_name: str) -> tuple[str, str, str, str]:
+    """Return task, campaign, material and regime of the locator ``source~<task>~<campaign>~<material>~<regime>`` of one material batch."""
+    parts = validate_logical_name(batch_storage_name, label="batch_storage_name").split("~")
     if len(parts) != _CAMPAIGN_BATCH_PART_COUNT or parts[0] != "source":
-        message = "Malformed canonical campaign batch locator."
+        message = f"Batch storage name is not a campaign locator: {batch_storage_name!r}."
         raise ValueError(message)
     task, campaign, material, regime = parts[1:]
     if any(re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", part) is None for part in (task, material, regime)):
@@ -383,11 +375,6 @@ def _campaign_batch_parts(batch_storage_name: str) -> tuple[str, str, str, str] 
         message = "Canonical campaign batch name is malformed."
         raise ValueError(message)
     return task, campaign, material, regime
-
-
-def campaign_batch_parts(batch_storage_name: str) -> tuple[str, str, str, str] | None:
-    """Expose one validated versioned batch locator to Generation admission."""
-    return _campaign_batch_parts(batch_storage_name)
 
 
 def campaign_run_parts(run_id: str) -> tuple[str, str] | None:
@@ -427,11 +414,7 @@ def generation_execution_key(batch_storage_name: str) -> str:
     The key is injective in (material, regime): neither token may contain a hyphen, so one
     campaign can hold at most one batch per key.
     """
-    parts = _campaign_batch_parts(batch_storage_name)
-    if parts is None:
-        message = "Canonical source batch locator is required."
-        raise ValueError(message)
-    _task, _campaign, material, regime = parts
+    _task, _campaign, material, regime = campaign_batch_parts(batch_storage_name)
     return f"{material}-{regime}"
 
 
@@ -483,29 +466,6 @@ def resolve_generation_campaign_record_directory(campaign_directory: Path | str)
     return Path(campaign_directory) / GENERATION_RECORD_DIRNAME
 
 
-def admit_generation_campaign_record_directory(campaign_directory: Path | str) -> Path:
-    """
-    Return a campaign's ``_record/`` once it is admitted as absent or as a real directory directly below the campaign.
-
-    Raises
-    ------
-    ValueError
-        If ``_record`` is a symlink, not a directory, or resolves elsewhere, or if the campaign keeps its plan
-        beside ``_record/`` (the superseded layout), so nothing is read from or published into another tree.
-
-    """
-    campaign = Path(campaign_directory)
-    superseded = campaign / GENERATION_CAMPAIGN_PLAN_FILENAME
-    if superseded.exists() or superseded.is_symlink():
-        message = f"Campaign uses the superseded storage layout (its plan is not in _record/) and is not readable: {campaign}"
-        raise ValueError(message)
-    record = resolve_generation_campaign_record_directory(campaign)
-    if record.is_symlink() or (record.exists() and (not record.is_dir() or record.resolve() != campaign.resolve() / GENERATION_RECORD_DIRNAME)):
-        message = f"Campaign record directory is not a real directory below its campaign: {record}"
-        raise ValueError(message)
-    return record
-
-
 def resolve_generation_campaign_plan_path(campaign_directory: Path | str) -> Path:
     """Return the frozen resolved plan of a campaign."""
     return resolve_generation_campaign_record_directory(campaign_directory) / GENERATION_CAMPAIGN_PLAN_FILENAME
@@ -535,9 +495,8 @@ def record_job_log_owner(owner: Path | str) -> None:
     try:
         with Path(record_path).open("a", encoding="utf-8") as record:
             record.write(f"{Path(owner).resolve()}\n")
-    except (OSError, ValueError) as error:  # ValueError: a path UTF-8 cannot encode
-        with suppress(OSError, ValueError):  # a broken stderr must not turn the warning into a job failure
-            print(f"Warning: could not record the job log owner {owner}: {error}", file=sys.stderr, flush=True)
+    except OSError as error:
+        print(f"Warning: could not record the job log owner {owner}: {error}", file=sys.stderr, flush=True)
 
 
 def resolve_generation_execution_directory(campaign_directory: Path | str) -> Path:
@@ -548,11 +507,6 @@ def resolve_generation_execution_directory(campaign_directory: Path | str) -> Pa
 def resolve_generation_run_manifest_path(execution_directory: Path | str) -> Path:
     """Return the scheduler and submission ledger of a campaign."""
     return Path(execution_directory) / GENERATION_RUN_MANIFEST_FILENAME
-
-
-def resolve_generation_cancellations_path(execution_directory: Path | str) -> Path:
-    """Return the cancellation receipt ledger of a campaign."""
-    return Path(execution_directory) / GENERATION_CANCELLATIONS_FILENAME
 
 
 def resolve_generation_epochs_directory(execution_directory: Path | str) -> Path:
@@ -571,7 +525,7 @@ def resolve_generation_interruptions_directory(execution_directory: Path | str) 
 
 
 def resolve_generation_license_case_directory(execution_directory: Path | str, execution_key: str, case_id: str) -> Path:
-    """Return the license-wait, checkout-window and status-recovery directory of one case."""
+    """Return the directory of one case's licence-wait records."""
     return (
         Path(execution_directory)
         / "license"
@@ -580,53 +534,9 @@ def resolve_generation_license_case_directory(execution_directory: Path | str, e
     )
 
 
-def resolve_generation_reconciliation_case_directory(execution_directory: Path | str, execution_key: str, case_id: str) -> Path:
-    """Return the Slurm-accounting reconciliation directory of one case."""
-    return (
-        Path(execution_directory)
-        / "reconciliation"
-        / validate_logical_name(execution_key, label="execution_key")
-        / validate_logical_name(case_id, label="case_id")
-    )
-
-
-def resolve_generation_reconciliation_failures_directory(execution_directory: Path | str, execution_key: str, case_id: str) -> Path:
-    """Return the case-local reconciliation-failure receipt directory of one case."""
-    return (
-        Path(execution_directory)
-        / "reconciliation_failures"
-        / validate_logical_name(execution_key, label="execution_key")
-        / validate_logical_name(case_id, label="case_id")
-    )
-
-
-def _refuse_symlinks(*paths: Path) -> None:
-    """Fail closed when any of ``paths`` is a symbolic link, present or dangling, so nothing leaves its campaign through it."""
-    for path in paths:
-        if path.is_symlink():
-            message = f"Generation material namespace contains a symbolic link: {path}"
-            raise ValueError(message)
-
-
 def resolve_generation_campaign_material_directory(campaign_directory: Path | str, material: str) -> Path:
-    """
-    Locate the directory that owns one material's designs and cases, ``<campaign>/materials/<material>``.
-
-    This is the one place every reader and writer of the material namespace obtains its path from (the other
-    resolvers below it call this one), so the invariant holds for each of them: ``materials/``, the material
-    folder and its ``_record/`` are never symbolic links, whether they exist yet or not, and every path below the
-    returned directory stays inside the campaign.
-
-    Raises
-    ------
-    ValueError
-        If ``materials/``, the material folder or its ``_record/`` is a symbolic link.
-
-    """
-    materials = Path(campaign_directory) / GENERATION_MATERIALS_DIRNAME
-    directory = materials / validate_logical_name(material, label="material")
-    _refuse_symlinks(materials, directory, directory / GENERATION_RECORD_DIRNAME)
-    return directory
+    """Locate the directory that owns one material's designs and cases, ``<campaign>/materials/<material>``."""
+    return Path(campaign_directory) / GENERATION_MATERIALS_DIRNAME / validate_logical_name(material, label="material")
 
 
 def resolve_generation_material_directory(
@@ -681,11 +591,7 @@ def generation_material_case_directories(material_directory: Path | str) -> tupl
 
 def _campaign_batch_material_directory(batch_storage_name: str, *, storage_root: Path | str | None) -> tuple[Path, str]:
     """Return the material directory and regime of one canonical batch locator."""
-    parts = _campaign_batch_parts(batch_storage_name)
-    if parts is None:
-        message = "Canonical source batch locator is required."
-        raise ValueError(message)
-    task, campaign, material, regime = parts
+    task, campaign, material, regime = campaign_batch_parts(batch_storage_name)
     return resolve_generation_material_directory(task, campaign, material, storage_root=storage_root), regime
 
 
@@ -694,11 +600,9 @@ def resolve_generation_batch_metadata_directory(
     *,
     storage_root: Path | str | None = None,
 ) -> Path:
-    """Resolve one canonical batch-owned design directory ``<material>/_record/<regime>``, never a symbolic link."""
+    """Resolve one canonical batch-owned design directory ``<material>/_record/<regime>``."""
     material_directory, regime = _campaign_batch_material_directory(batch_storage_name, storage_root=storage_root)
-    directory = material_directory / GENERATION_RECORD_DIRNAME / regime
-    _refuse_symlinks(directory)
-    return directory
+    return material_directory / GENERATION_RECORD_DIRNAME / regime
 
 
 def resolve_generation_material_amendments_directory(
@@ -710,9 +614,7 @@ def resolve_generation_material_amendments_directory(
 ) -> Path:
     """Resolve the append-only minimum-success-rate amendments of one campaign material, ``<material>/_record/amendments``."""
     material_directory = resolve_generation_material_directory(task, campaign_name, material, storage_root=storage_root)
-    directory = material_directory / GENERATION_RECORD_DIRNAME / GENERATION_AMENDMENTS_DIRNAME
-    _refuse_symlinks(directory)
-    return directory
+    return material_directory / GENERATION_RECORD_DIRNAME / GENERATION_AMENDMENTS_DIRNAME
 
 
 def resolve_generation_cases_directory(
@@ -723,17 +625,6 @@ def resolve_generation_cases_directory(
     """Resolve the material directory, the case namespace that holds one canonical batch's cases beside its ``_record/``."""
     material_directory, _regime = _campaign_batch_material_directory(batch_storage_name, storage_root=storage_root)
     return material_directory
-
-
-def resolve_generation_input_generation_cases_directory(
-    batch_storage_name: str,
-    input_generation_id: str,
-    *,
-    storage_root: Path | str | None = None,
-) -> Path:
-    """Resolve the case namespace that holds the inputs of one exact canonical input generation."""
-    validate_logical_name(input_generation_id, label="input_generation_id")
-    return resolve_generation_cases_directory(batch_storage_name, storage_root=storage_root)
 
 
 def resolve_generation_case_directory(
@@ -853,12 +744,6 @@ def resolve_generation_reservation_staging_directory(campaign_directory: Path | 
     )
 
 
-def resolve_generation_record_staging_directory(campaign_directory: Path | str) -> Path:
-    """Return the private area where an immutable campaign record is written before it is linked to its name."""
-    state_root, task, campaign_name = _campaign_state_location(campaign_directory)
-    return _generation_staging_directory(state_root, task, campaign_name) / GENERATION_RECORD_STAGING_DIRNAME
-
-
 @dataclass(frozen=True, slots=True)
 class GenerationCaseLocation:
     """Task, campaign, material, and case of one canonical case directory."""
@@ -919,14 +804,10 @@ def locate_generation_attempt_case_directory(attempt_run_directory: Path | str) 
 def resolve_generation_input_metadata_storage_root(directory: Path | str, batch_storage_name: str, input_generation_id: str) -> Path:
     """Invert the exact canonical or staged-transaction design location of an input generation to its storage root."""
     generation_id = validate_logical_name(input_generation_id, label="input_generation_id")
-    batch = validate_logical_name(batch_storage_name, label="batch_storage_name")
-    if _campaign_batch_parts(batch) is None:
-        message = f"Input-generation batch locator is not a campaign locator: {batch!r}"
-        raise ValueError(message)
-    transaction = resolve_generation_input_transaction_directory(batch, generation_id, storage_root=Path())
+    transaction = resolve_generation_input_transaction_directory(batch_storage_name, generation_id, storage_root=Path())
     for suffix in (
-        transaction / "meta" / batch / "input_generations" / generation_id,
-        resolve_generation_batch_metadata_directory(batch, storage_root=Path()),
+        transaction / "meta" / batch_storage_name / "input_generations" / generation_id,
+        resolve_generation_batch_metadata_directory(batch_storage_name, storage_root=Path()),
     ):
         try:
             return _physical_layout_root(directory, suffix)
@@ -962,39 +843,6 @@ def storage_root_for_datasets_root(datasets_root: Path | str) -> Path:
 def get_experiments_root(*, storage_root: Path | str | None = None) -> Path:
     """Return the run, study, log, and analysis lifecycle area."""
     return get_storage_root(storage_root=storage_root) / EXPERIMENTS_AREA_NAME
-
-
-def resolve_field_test_dir(task: str, test_id: str, *, storage_root: Path | str | None = None) -> Path:
-    """
-    Resolve one Generation field test's record directory ``STORAGE_ROOT/04_field_tests/<task>/<test_id>/``.
-
-    Field tests sit beside, never below, the Generation area, so Source discovery, Dataset admission and EDA never see them.
-    The field-test area, the task directory and the test directory must not be symbolic links (checked with lstat), because
-    a link redirects both sides of the containment check.
-
-    Raises
-    ------
-    ValueError
-        If ``task`` or ``test_id`` is not a lowercase slug, a component from the area down is a symbolic link, or the
-        resolved directory escapes the field-test area.
-
-    """
-    if not isinstance(task, str) or _FIELD_TEST_TASK.fullmatch(task) is None:
-        message = f"Field-test task must be a lowercase task slug, got {task!r}."
-        raise ValueError(message)
-    if not isinstance(test_id, str) or len(test_id) > _FIELD_TEST_ID_MAX_LENGTH or _FIELD_TEST_ID.fullmatch(test_id) is None:
-        message = f"Field-test id must be a lowercase slug of at most {_FIELD_TEST_ID_MAX_LENGTH} characters, got {test_id!r}."
-        raise ValueError(message)
-    area = (get_storage_root(storage_root=storage_root) / FIELD_TESTS_AREA_NAME).expanduser()
-    directory = area / task / test_id
-    linked = [component for component in (area, area / task, directory) if component.is_symlink()]
-    if linked:
-        message = f"Field-test path component is a symbolic link: {linked[0]}"
-        raise ValueError(message)
-    if not directory.resolve(strict=False).is_relative_to(area.resolve(strict=False)):
-        message = f"Field-test directory escapes {FIELD_TESTS_AREA_NAME}/: {directory}"
-        raise ValueError(message)
-    return directory
 
 
 def get_generation_state_root(*, storage_root: Path | str | None = None) -> Path:
@@ -1041,39 +889,19 @@ def resolve_identity_registry_lock(namespace_root: Path | str, digest: str) -> P
     return entry.parent / "locks" / f"{digest}.lock"
 
 
-def resolve_generation_input_generation_metadata_directory(
-    batch_storage_name: str,
-    input_generation_id: str,
-    *,
-    storage_root: Path | str | None = None,
-) -> Path:
-    """Resolve metadata for one exact canonical input generation."""
-    batch = validate_logical_name(batch_storage_name, label="batch_storage_name")
-    validate_logical_name(input_generation_id, label="input_generation_id")
-    return resolve_generation_batch_metadata_directory(batch, storage_root=storage_root)
-
-
 def resolve_generation_state_batch_directory(
     batch_storage_name: str,
     *,
     storage_root: Path | str | None = None,
 ) -> Path:
     """Resolve the private staging area of one generation batch, ``.state/staging/<task>~<campaign>/<material>/<regime>``."""
-    parts = _campaign_batch_parts(batch_storage_name)
-    if parts is None:
-        message = "Canonical source batch locator is required."
-        raise ValueError(message)
-    task, campaign, material, regime = parts
+    task, campaign, material, regime = campaign_batch_parts(batch_storage_name)
     return _generation_staging_directory(get_generation_state_root(storage_root=storage_root), task, campaign) / material / regime
 
 
 def _batch_lock_path(batch_storage_name: str, kind: str, *, storage_root: Path | str | None) -> Path:
     """Return the lock anchor ``.state/locks/<task>~<campaign>~<material>~<regime>~<kind>.lock`` of one batch."""
-    parts = _campaign_batch_parts(batch_storage_name)
-    if parts is None:
-        message = "Canonical source batch locator is required."
-        raise ValueError(message)
-    return _generation_lock_path(get_generation_state_root(storage_root=storage_root), *parts, kind)
+    return _generation_lock_path(get_generation_state_root(storage_root=storage_root), *campaign_batch_parts(batch_storage_name), kind)
 
 
 def resolve_generation_case_lock_path(
@@ -1275,26 +1103,6 @@ def resolve_dataset_dir(task: str, dataset_id: str, *, dataset_root: Path | str 
     return root / task / dataset_id
 
 
-def resolve_dataset_metadata_dir(
-    task: str,
-    dataset_id: str,
-    *,
-    metadata_root: Path | str | None = None,
-) -> Path:
-    """
-    Resolve one dataset's validated metadata snapshot directory.
-
-    The directory owns the manifest, ordered source selection and scientific payload
-    for this exact Dataset identity.
-    """
-    return resolve_dataset_dir(task, dataset_id, dataset_root=metadata_root)
-
-
-def resolve_dataset_manifest_path(task: str, dataset_id: str, *, dataset_root: Path | str | None = None) -> Path:
-    """Resolve ``<dataset_root>/<task>/<dataset_id>/dataset_manifest.json``."""
-    return resolve_dataset_dir(task, dataset_id, dataset_root=dataset_root) / DATASET_MANIFEST_FILENAME
-
-
 def get_dataset_payload_filename(task: str) -> str:
     """Return the fixed payload file name of a task's Dataset: the tensor payload or the transient index."""
     try:
@@ -1359,6 +1167,18 @@ def seed_group_name(layout: Mapping[str, Any]) -> str:
     return name if layout["revision"] is None else f"{name}__rev-{layout['revision']}"
 
 
+def a1_layout_stage(units_per_update: int, group_units_per_update: int) -> str:
+    """Return an A1's layout stage: ``a1``, or ``a1k-<k>`` when it trains another k than its seed group, so its pair and B keep their names."""
+    if units_per_update == group_units_per_update:
+        return "a1"
+    return f"a1k-{_positive_name_integer(units_per_update, label='A1 units per update')}"
+
+
+def matched_stage(layout_stage: str) -> str:
+    """Return the stage a layout stage names: ``a1`` also for an A1 with its own k (``a1k-<k>``), any other value itself."""
+    return "a1" if _OWN_K_A1_STAGE.fullmatch(str(layout_stage)) else layout_stage
+
+
 def study_group_name(study: str, epochs: int, revision: str | None = None) -> str:
     """Return the study directory name ``<study>__ep-<epochs>[__rev-<revision>]``."""
     name = f"{study}__ep-{_positive_name_integer(epochs, label='study epochs')}"
@@ -1400,10 +1220,11 @@ def _config_layout(config: Mapping[str, Any]) -> Mapping[str, Any]:
         if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{16}", value) is None:
             message = f"run.layout.{key} must be a lowercase 16-character content identity."
             raise ValueError(message)
-    if layout["stage"] not in _LAYOUT_STAGES:
-        message = "run.layout.stage must be a0, b, a1 or single."
+    stage = matched_stage(layout["stage"])
+    if stage not in _LAYOUT_STAGES:
+        message = "run.layout.stage must be a0, b, a1, a1k-<k> or single."
         raise ValueError(message)
-    paired = layout["stage"] in _PAIRED_STAGES
+    paired = stage in _PAIRED_STAGES
     if paired != (layout["branch_id"] is not None) or paired != (layout["pair"] is not None):
         message = "Only B and A1 carry a pair and a branch identity, and both are required for them."
         raise ValueError(message)
@@ -1465,7 +1286,7 @@ def resolve_config_run_dir(
     *,
     output_root: Path | str | None = None,
 ) -> Path:
-    """Resolve the run directory of a single, a0, b or a1 stage from its saved layout."""
+    """Resolve the run directory of a single, a0, b or a1 stage, or of an A1 with its own k, from its saved layout."""
     layout = _config_layout(config)
     stage = layout["stage"]
     if stage == "single":
@@ -1477,19 +1298,11 @@ def resolve_config_run_dir(
 
 def _physical_layout_root(actual_path: Path | str, suffix: Path) -> Path:
     """Invert an exact declared layout suffix without fixed-depth navigation."""
-    original = Path(actual_path).expanduser().absolute()
-    actual = original.resolve(strict=False)
+    actual = Path(actual_path).expanduser().resolve(strict=False)
     if len(actual.parts) <= len(suffix.parts) or actual.parts[-len(suffix.parts) :] != suffix.parts:
-        msg = f"Physical result path contradicts its declared layout: {original}"
+        msg = f"Physical result path contradicts its declared layout: {actual_path}"
         raise ValueError(msg)
-    root = Path(*actual.parts[: -len(suffix.parts)])
-    current = original
-    while current not in {current.parent, root}:
-        if current.is_symlink():
-            msg = f"Scientific layout contains a symlink: {current}"
-            raise ValueError(msg)
-        current = current.parent
-    return root
+    return Path(*actual.parts[: -len(suffix.parts)])
 
 
 def resolve_config_output_root(config: Mapping[str, Any], actual_run_dir: Path | str) -> Path:

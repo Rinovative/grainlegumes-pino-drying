@@ -1,107 +1,67 @@
-"""Load one current-schema artifact case for every evaluation plot and viewer.
+"""Load one current-schema steady artifact case for every evaluation plot and viewer.
 
 Responsibilities:
-  - Parse explicit NPZ paths already validated by the artifact service
-  - Enforce TaskSpec field order, units, case identity, and finite reference, input and geometry arrays
+  - Read an NPZ payload only from bytes whose digest equals the recorded one, and match its case identity to its table row
   - Keep the non-finite prediction values of a NONFINITE case as gaps instead of failing presentation
-  - Expose coordinates, learned outputs, inputs, and steady residuals uniformly
-  - Reject every undeclared array and duplicate parsing convention
+  - Expose coordinates, learned outputs, permeability, pressure boundary, and residuals uniformly
 
 Design principles:
   - One reader serves static figures, widgets, outliers, and W&B renderers
+  - The artifact writer checks the payload content; the digest binds it, so the reader does not check it again
   - Learned output fields remain separate from optional derived artifact fields
   - Full-grid residual arrays remain distinct from cropped scalar diagnostics
 
 This module does NOT:
   - Admit raw Parquet tables or validate cross-artifact provenance compatibility
+  - Read transient sequence payloads
   - Aggregate cases or answer plot-specific scientific questions
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
 from dataclasses import dataclass
-from numbers import Integral
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from src.analysis.artifacts import contracts
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from .evaluation_session import EvaluationSession
     from .evaluation_tables import SteadyTable
 
-_COMMON_ARRAY_NAMES = frozenset(
-    {
-        "case_index",
-        "source_index",
-        "split_local_index",
-        "pred",
-        "gt",
-        "err",
-        "artifact_fields",
-        "artifact_units",
-        "input_fields",
-        "output_fields",
-        "output_units",
-        "x_raw",
-        "y_raw",
-        "meta",
-    }
-)
-_STEADY_ARRAY_NAMES = frozenset(
-    {
-        "kappa_encoded",
-        "kappa",
-        "kappa_names",
-        "p_in_bc",
-        "coordinates",
-        "Rx",
-        "Ry",
-        "flux_balance",
-    }
-)
-_STEADY_MAP_RESIDUAL_NAMES = ("Rx", "Ry")
-_STEADY_RESIDUAL_NAMES = (*_STEADY_MAP_RESIDUAL_NAMES, "flux_balance")
+_CASE_IDENTITY = ("case_index", "source_index", "split_local_index")
+_RESIDUAL_NAMES = ("Rx", "Ry", "flux_balance")
 
 
 @dataclass(frozen=True, slots=True)
 class EvaluationCase:
     """
-    Store one validated task-aware artifact case.
+    Store one steady artifact case.
 
     Parameters
     ----------
-    case_index, source_index, split_local_index : int
-        Exact identities cross-checked between Parquet and NPZ payloads.
+    case_index, source_index : int
+        Exact identities shared by the Parquet row and the NPZ payload.
     fields, units : tuple[str, ...]
         Learned TaskSpec output fields and physical units in declared order.
     prediction, reference, error : numpy.ndarray
-        Finite learned-output arrays with shape ``(field, y, x)``. ``error`` is
-        validated as prediction minus reference.
+        Learned-output arrays with shape ``(field, y, x)``; ``error`` is prediction minus reference.
     coordinates : numpy.ndarray
-        Coordinate grids with shape ``(2, y, x)``. Pixel coordinates are used
-        only when the artifact has no explicit coordinate inputs.
+        Physical coordinate grids with shape ``(2, y, x)``.
     coordinate_units : tuple[str, str]
-        Units for x/y coordinates, or ``index`` for a disclosed fallback grid.
-    input_fields, input_units : tuple[str, ...]
-        Exact stored input-field order and provenance-declared units.
-    inputs : numpy.ndarray
-        Finite raw input tensor with shape ``(input_field, y, x)``.
-    metadata : Mapping[str, Any]
-        Source metadata without authoritative identity duplication.
+        Units of the x and y coordinates.
     residuals : Mapping[str, numpy.ndarray]
-        Dimensionless steady residuals, empty for generic tasks: full-grid
-        ``Rx``/``Ry`` maps and the per-row ``flux_balance`` profile.
-    permeability : numpy.ndarray | None
-        Physical permeability components in square metres when available.
+        Dimensionless residuals: full-grid ``Rx``/``Ry`` maps and the per-row ``flux_balance`` profile.
+    permeability : numpy.ndarray
+        Physical permeability components in square metres.
     permeability_names : tuple[str, ...]
         Names aligned with the permeability channel axis.
-    pressure_boundary : numpy.ndarray | None
-        Optional pressure boundary field with shape ``(1, y, x)``.
+    pressure_boundary : numpy.ndarray
+        Pressure boundary field with shape ``(1, y, x)``.
 
     Notes
     -----
@@ -112,7 +72,6 @@ class EvaluationCase:
 
     case_index: int
     source_index: int
-    split_local_index: int
     fields: tuple[str, ...]
     units: tuple[str, ...]
     prediction: np.ndarray
@@ -120,14 +79,10 @@ class EvaluationCase:
     error: np.ndarray
     coordinates: np.ndarray
     coordinate_units: tuple[str, str]
-    input_fields: tuple[str, ...]
-    input_units: tuple[str, ...]
-    inputs: np.ndarray
-    metadata: Mapping[str, Any]
     residuals: Mapping[str, np.ndarray]
-    permeability: np.ndarray | None
+    permeability: np.ndarray
     permeability_names: tuple[str, ...]
-    pressure_boundary: np.ndarray | None
+    pressure_boundary: np.ndarray
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -142,370 +97,75 @@ class EvaluationCase:
         """
         return int(self.prediction.shape[-2]), int(self.prediction.shape[-1])
 
-    @property
-    def field_units(self) -> dict[str, str]:
-        """
-        Return learned field units in declared order.
 
-        Returns
-        -------
-        dict[str, str]
-            Learned field names mapped to their physical units.
-
-        """
-        return dict(zip(self.fields, self.units, strict=True))
+def coordinate_units(frame: SteadyTable) -> tuple[str, str]:
+    """Return the units of the x and y coordinate inputs the table's record declares."""
+    units = dict(zip(frame.metadata.input_fields or (), frame.metadata.input_units or (), strict=True))
+    return units["x"], units["y"]
 
 
-def _string_vector(
-    value: np.ndarray,
-    *,
-    label: str,
-    require_unique: bool = True,
-) -> tuple[str, ...]:
+def read_case(frame: SteadyTable, row_position: int) -> EvaluationCase:
     """
-    Decode one rank-one non-empty NPZ string vector.
-
-    Every element must stringify to non-empty text. Field-name vectors additionally
-    reject duplicates while unit vectors may repeat physical units.
-    """
-    if value.ndim != 1:
-        msg = f"{label} must be a rank-one string vector."
-        raise ValueError(msg)
-    result = tuple(str(item) for item in value.tolist())
-    if not result or any(not item for item in result):
-        msg = f"{label} must contain non-empty strings."
-        raise ValueError(msg)
-    if require_unique and len(result) != len(set(result)):
-        msg = f"{label} must contain unique strings."
-        raise ValueError(msg)
-    return result
-
-
-def _scalar_integer(value: np.ndarray, *, label: str) -> int:
-    """
-    Return one exact non-boolean integer scalar.
-
-    Parameters
-    ----------
-    value : numpy.ndarray
-        Candidate scalar loaded from an NPZ payload.
-    label : str
-        Field name included in validation errors.
-
-    Returns
-    -------
-    int
-        Exact validated integer value.
-
-    Raises
-    ------
-    TypeError
-        If the payload is not a scalar integer or is a boolean.
-
-    """
-    raw = value.item() if value.ndim == 0 else None
-    if isinstance(raw, bool) or not isinstance(raw, Integral):
-        msg = f"{label} must be an integer scalar."
-        raise TypeError(msg)
-    return int(raw)
-
-
-def _finite_array(
-    value: np.ndarray,
-    *,
-    label: str,
-    rank: int,
-    prediction_derived: bool = False,
-) -> np.ndarray:
-    """
-    Normalize one NPZ array to real float values at an exact rank.
-
-    Non-numeric, complex or rank-mismatched payloads fail before shape relationships are checked by the
-    calling case parser. Reference, input and geometry arrays must be finite. A prediction-derived array
-    keeps the non-finite values of a NONFINITE case unchanged, so its maps show them as gaps instead of failing.
-    """
-    array = np.asarray(value)
-    if array.ndim != rank or not np.issubdtype(array.dtype, np.number) or np.iscomplexobj(array):
-        msg = f"{label} must be a real numeric rank-{rank} array."
-        raise TypeError(msg)
-    result = np.asarray(array, dtype=float)
-    if not prediction_derived and not np.isfinite(result).all():
-        msg = f"{label} contains non-finite values."
-        raise ValueError(msg)
-    return result
-
-
-def _coordinate_units(frame: SteadyTable) -> tuple[str, str]:
-    """
-    Return x and y units from artifact provenance when available.
+    Read one NPZ case by its row position, without any cache.
 
     Parameters
     ----------
     frame : SteadyTable
-        Evaluation table with optional artifact provenance.
-
-    Returns
-    -------
-    tuple[str, str]
-        Declared coordinate units or explicit index-unit fallbacks.
-
-    """
-    provenance = frame.metadata.artifact_provenance
-    evaluator = provenance.get("evaluator") if provenance is not None else None
-    raw_units = evaluator.get("input_units") if isinstance(evaluator, Mapping) else None
-    if isinstance(raw_units, Mapping):
-        return str(raw_units.get("x", "index")), str(raw_units.get("y", "index"))
-    return "index", "index"
-
-
-def _coordinates(
-    payload: Mapping[str, np.ndarray],
-    *,
-    input_fields: tuple[str, ...],
-    inputs: np.ndarray,
-    shape: tuple[int, int],
-) -> tuple[np.ndarray, bool]:
-    """
-    Resolve validated physical coordinates or a disclosed pixel-index fallback.
-
-    An explicit ``coordinates`` payload wins. Otherwise declared ``x``/``y``
-    input channels may supply the grid. Only when neither exact shape is
-    available is a unit-index mesh synthesized and flagged as non-physical.
-    """
-    if "coordinates" in payload:
-        coordinates = _finite_array(payload["coordinates"], label="coordinates", rank=3)
-        if coordinates.shape != (2, *shape):
-            msg = f"coordinates shape {coordinates.shape} does not match (2, {shape[0]}, {shape[1]})."
-            raise ValueError(msg)
-        return coordinates, True
-    if "x" in input_fields and "y" in input_fields:
-        coordinates = inputs[[input_fields.index("x"), input_fields.index("y")]]
-        if coordinates.shape == (2, *shape):
-            return coordinates, True
-    y_index, x_index = np.meshgrid(
-        np.arange(shape[0], dtype=float),
-        np.arange(shape[1], dtype=float),
-        indexing="ij",
-    )
-    return np.stack((x_index, y_index), axis=0), False
-
-
-def _metadata(value: np.ndarray) -> Mapping[str, Any]:
-    """
-    Parse one scalar JSON metadata object without duplicated authoritative identity.
-
-    Non-scalar/non-text payloads, invalid JSON, non-object results, and duplicated
-    case/source/split identity all fail before constructing :class:`EvaluationCase`.
-    """
-    if value.ndim != 0:
-        msg = "Artifact case meta must be a scalar JSON string."
-        raise ValueError(msg)
-    raw = value.item()
-    if not isinstance(raw, str):
-        msg = "Artifact case meta must be a JSON string."
-        raise TypeError(msg)
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as error:
-        msg = "Artifact case meta is invalid JSON."
-        raise ValueError(msg) from error
-    if not isinstance(parsed, dict):
-        msg = "Artifact case meta must decode to an object."
-        raise TypeError(msg)
-    if {"case_index", "source_index", "split_local_index"}.intersection(parsed):
-        msg = "Artifact case meta duplicates authoritative identity."
-        raise ValueError(msg)
-    return parsed
-
-
-def _load_case_uncached(frame: SteadyTable, row_position: int) -> EvaluationCase:  # noqa: C901, PLR0912, PLR0915
-    """
-    Load one NPZ case by deterministic DataFrame row position.
-
-    Parameters
-    ----------
-    frame : SteadyTable
-        Evaluation table built through :mod:`evaluation_dataframe` with complete
-        field, unit, identity, and provenance metadata.
+        Evaluation table with complete provenance.
     row_position : int
         Zero-based position in exact saved artifact membership order.
 
     Returns
     -------
     EvaluationCase
-        Validated learned fields, coordinates, inputs, metadata, and optional
-        steady-flow diagnostics.
+        Learned fields, coordinates and steady-flow diagnostics as float64 arrays.
 
     Raises
     ------
     IndexError
         If ``row_position`` lies outside the frame membership.
-    FileNotFoundError
-        If the explicitly stored NPZ path is absent.
-    KeyError, TypeError, ValueError
-        If required arrays, identities, fields, units, shapes, finite values, or
-        numerical relationships violate the current case contract.
-
-    Notes
-    -----
-    The function never searches for a replacement NPZ or infers identity from a
-    filename. Parquet and NPZ scalar identities must agree exactly.
+    ValueError
+        If the payload is unreadable, its digest differs from the recorded one, or it holds another case than its row.
 
     """
-    if isinstance(row_position, bool) or not isinstance(row_position, Integral):
-        msg = "row_position must be an integer."
-        raise TypeError(msg)
-    position = int(row_position)
     rows, metadata = frame.rows, frame.metadata
-    if not 0 <= position < len(rows):
-        msg = f"row_position {position} is outside [0, {len(rows)})."
+    if not 0 <= row_position < len(rows):
+        msg = f"row_position {row_position} is outside [0, {len(rows)})."
         raise IndexError(msg)
-    row = rows.iloc[position]
-    raw_path = row.loc["npz_path"]
-    if not isinstance(raw_path, str) or not raw_path:
-        msg = "Evaluation row npz_path must be a non-empty string."
-        raise TypeError(msg)
-    path = Path(raw_path)
-    if not path.is_file():
-        msg = f"Artifact case NPZ does not exist: {path}"
-        raise FileNotFoundError(msg)
+    row = rows.iloc[row_position]
+    path = Path(row.loc["npz_path"])
+    payload = contracts.verified_case_payload(metadata.artifact_root or "", metadata.artifact_provenance or {}, path)
+    with np.load(payload, allow_pickle=False) as stored:
+        for name in _CASE_IDENTITY:
+            if int(stored[name]) != int(row.loc[name]):
+                msg = f"Artifact NPZ {name} does not match its Parquet row."
+                raise ValueError(msg)
 
-    task_id = metadata.task_id
-    if not isinstance(task_id, str) or not task_id:
-        msg = "Evaluation table must carry one validated task_id."
-        raise ValueError(msg)
-    expected_names = set(_COMMON_ARRAY_NAMES)
-    if task_id == "steady_flow":
-        expected_names.update(_STEADY_ARRAY_NAMES)
-    with (
-        contracts.open_verified_case_payload(metadata.artifact_root or "", metadata.artifact_provenance or {}, path) as handle,
-        np.load(handle, allow_pickle=False) as stored,
-    ):
-        names = set(stored.files)
-        missing = sorted(expected_names.difference(names))
-        unexpected = sorted(names.difference(expected_names))
-        if missing or unexpected:
-            msg = f"Artifact case schema mismatch: missing={missing}, unexpected={unexpected}."
-            raise ValueError(msg)
-        payload = {name: np.asarray(stored[name]) for name in stored.files}
+        def values(name: str) -> np.ndarray:
+            """Return one stored array as float64."""
+            return np.asarray(stored[name], dtype=float)
 
-    identities = {
-        "case_index": _scalar_integer(payload["case_index"], label="case_index"),
-        "source_index": _scalar_integer(payload["source_index"], label="source_index"),
-        "split_local_index": _scalar_integer(payload["split_local_index"], label="split_local_index"),
-    }
-    for name, value in identities.items():
-        if int(row.loc[name]) != value:
-            msg = f"Artifact NPZ {name} does not match its Parquet row."
-            raise ValueError(msg)
-
-    output_fields = _string_vector(payload["output_fields"], label="output_fields")
-    output_units = _string_vector(payload["output_units"], label="output_units", require_unique=False)
-    if output_fields != metadata.output_fields or output_units != metadata.output_units:
-        msg = "Artifact NPZ output fields/units contradict the evaluation DataFrame."
-        raise ValueError(msg)
-
-    artifact_fields = _string_vector(payload["artifact_fields"], label="artifact_fields")
-    artifact_units = _string_vector(payload["artifact_units"], label="artifact_units", require_unique=False)
-    if artifact_fields[: len(output_fields)] != output_fields or artifact_units[: len(output_units)] != output_units:
-        msg = "Artifact derived field order does not begin with the learned TaskSpec outputs."
-        raise ValueError(msg)
-
-    prediction_all = _finite_array(payload["pred"], label="pred", rank=3, prediction_derived=True)
-    reference_all = _finite_array(payload["gt"], label="gt", rank=3)
-    error_all = _finite_array(payload["err"], label="err", rank=3, prediction_derived=True)
-    if prediction_all.shape != reference_all.shape or prediction_all.shape != error_all.shape:
-        msg = "Artifact pred, gt, and err arrays must have identical shapes."
-        raise ValueError(msg)
-    if prediction_all.shape[0] != len(artifact_fields):
-        msg = "Artifact field names do not match pred/gt/err channel count."
-        raise ValueError(msg)
-    if not np.allclose(error_all, prediction_all - reference_all, rtol=1e-6, atol=1e-9, equal_nan=True):
-        msg = "Artifact err array does not equal pred minus gt."
-        raise ValueError(msg)
-
-    learned_count = len(output_fields)
-    prediction = prediction_all[:learned_count]
-    reference = reference_all[:learned_count]
-    error = error_all[:learned_count]
-    inputs = _finite_array(payload["x_raw"], label="x_raw", rank=3)
-    input_fields = _string_vector(payload["input_fields"], label="input_fields")
-    if inputs.shape[0] != len(input_fields):
-        msg = "Artifact input_fields do not match x_raw channel count."
-        raise ValueError(msg)
-    frame_input_fields = metadata.input_fields or ()
-    frame_input_units = metadata.input_units or ()
-    if input_fields != frame_input_fields or len(frame_input_units) != len(input_fields):
-        msg = "Artifact NPZ input fields contradict complete evaluator provenance."
-        raise ValueError(msg)
-    coordinates, physical_coordinates = _coordinates(
-        payload,
-        input_fields=input_fields,
-        inputs=inputs,
-        shape=(prediction.shape[-2], prediction.shape[-1]),
-    )
-    coordinate_units = _coordinate_units(frame) if physical_coordinates else ("index", "index")
-
-    residual_presence = tuple(name in payload for name in _STEADY_RESIDUAL_NAMES)
-    if any(residual_presence) and not all(residual_presence):
-        msg = "Steady residual arrays must contain Rx, Ry, and flux_balance together."
-        raise ValueError(msg)
-    residuals = {
-        name: _finite_array(payload[name], label=name, rank=2, prediction_derived=True) for name in _STEADY_MAP_RESIDUAL_NAMES if name in payload
-    }
-    if any(array.shape != prediction.shape[-2:] for array in residuals.values()):
-        msg = "Steady residual maps must use the full learned-output grid."
-        raise ValueError(msg)
-    if "flux_balance" in payload:
-        residuals["flux_balance"] = _finite_array(payload["flux_balance"], label="flux_balance", rank=1, prediction_derived=True)
-        if residuals["flux_balance"].shape != prediction.shape[-2:-1]:
-            msg = "Steady flux_balance must hold one value per learned-output grid row."
-            raise ValueError(msg)
-
-    permeability = None
-    permeability_names: tuple[str, ...] = ()
-    if "kappa" in payload or "kappa_names" in payload:
-        if "kappa" not in payload or "kappa_names" not in payload:
-            msg = "Steady permeability requires kappa and kappa_names together."
-            raise ValueError(msg)
-        permeability = _finite_array(payload["kappa"], label="kappa", rank=3)
-        permeability_names = _string_vector(payload["kappa_names"], label="kappa_names")
-        if permeability.shape[0] != len(permeability_names):
-            msg = "kappa_names do not match the permeability channel count."
-            raise ValueError(msg)
-
-    pressure_boundary = None
-    if "p_in_bc" in payload:
-        pressure_boundary = _finite_array(payload["p_in_bc"], label="p_in_bc", rank=3)
-        if pressure_boundary.shape[0] != 1 or pressure_boundary.shape[-2:] != prediction.shape[-2:]:
-            msg = "p_in_bc must have shape (1, y, x) on the learned-output grid."
-            raise ValueError(msg)
-
-    return EvaluationCase(
-        case_index=identities["case_index"],
-        source_index=identities["source_index"],
-        split_local_index=identities["split_local_index"],
-        fields=output_fields,
-        units=output_units,
-        prediction=prediction,
-        reference=reference,
-        error=error,
-        coordinates=coordinates,
-        coordinate_units=coordinate_units,
-        input_fields=input_fields,
-        input_units=frame_input_units,
-        inputs=inputs,
-        metadata=_metadata(payload["meta"]),
-        residuals=residuals,
-        permeability=permeability,
-        permeability_names=permeability_names,
-        pressure_boundary=pressure_boundary,
-    )
+        learned = slice(len(metadata.output_fields))  # derived fields follow the learned ones
+        return EvaluationCase(
+            case_index=int(row.loc["case_index"]),
+            source_index=int(row.loc["source_index"]),
+            fields=metadata.output_fields,
+            units=metadata.output_units,
+            prediction=values("pred")[learned],
+            reference=values("gt")[learned],
+            error=values("err")[learned],
+            coordinates=values("coordinates"),
+            coordinate_units=coordinate_units(frame),
+            residuals={name: values(name) for name in _RESIDUAL_NAMES},
+            permeability=values("kappa"),
+            permeability_names=tuple(stored["kappa_names"].tolist()),
+            pressure_boundary=values("p_in_bc"),
+        )
 
 
 def load_case(frame: SteadyTable, row_position: int, *, session: EvaluationSession | None = None) -> EvaluationCase:
     """
-    Load one case through a supplied session or the uncached contract reader.
+    Load one case through a supplied session or the uncached reader.
 
     Parameters
     ----------
@@ -519,26 +179,17 @@ def load_case(frame: SteadyTable, row_position: int, *, session: EvaluationSessi
     Returns
     -------
     EvaluationCase
-        Fully validated physical case. Session-owned results are immutable.
+        Physical case. Session-owned results are immutable.
 
     Raises
     ------
-    IndexError, FileNotFoundError, KeyError, TypeError, ValueError
-        If the row or persisted NPZ payload violates the case contract.
-    EvaluationSessionClosedError, EvaluationArtifactChangedError
-        If the supplied session ended or detects changed artifact identity.
-    ValueError
-        Also if the supplied session does not bind ``frame``.
-
-    Notes
-    -----
-    The session passed by the public load-only workflow owns selected-case
-    reuse. Direct callers retain the exact uncached behavior.
+    IndexError, ValueError
+        As :func:`read_case`, and ValueError if the supplied session does not bind ``frame``.
+    EvaluationSessionClosedError
+        If the supplied session ended.
 
     """
-    if session is not None:
-        return session.load_case(frame, row_position)
-    return _load_case_uncached(frame, row_position)
+    return read_case(frame, row_position) if session is None else session.load_case(frame, row_position)
 
 
 def grid_spacing(case: EvaluationCase) -> tuple[float, float]:

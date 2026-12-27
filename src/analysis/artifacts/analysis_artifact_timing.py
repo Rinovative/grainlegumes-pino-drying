@@ -36,7 +36,6 @@ import torch
 from src import common
 
 from . import analysis_artifact_contracts as contracts
-from . import analysis_artifact_performance as artifact_performance
 
 if TYPE_CHECKING:
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
@@ -310,6 +309,16 @@ def runtime_dataset_identity(provenance: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def runtime_model_identity(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the run and checkpoint identity a runtime comparison binds."""
+    run = provenance["run"]
+    return {
+        "run_name": run["name"],
+        "effective_config_digest": run["effective_config_digest"],
+        "best_checkpoint_sha256": run["best_checkpoint_sha256"],
+    }
+
+
 def _validate_identity(value: Any, *, fields: set[str], label: str) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != fields:
         msg = f"{label} has invalid fields."
@@ -444,22 +453,17 @@ def validate_runtime_comparison(value: Any) -> dict[str, Any]:
     return payload
 
 
-def timing_block(provenance: Mapping[str, Any], *, records: frozenset[str], bounded: bool = False) -> dict[str, Any]:
+def timing_block(provenance: Mapping[str, Any], *, records: frozenset[str]) -> dict[str, Any]:
     """
     Return the required non-identity timing block of one artifact of either task.
 
-    The block holds the task's timing records (``records``) and the operational
-    performance snapshot; both stay outside the scientific artifact identity. A refusal names the remedy of the build:
-    a full one is rerun with ``--rebuild``, a ``bounded`` one (which takes no ``--rebuild``) is deleted and generated again.
+    The block holds exactly the task's timing ``records``, outside the scientific artifact identity.
     """
     block = provenance.get(TIMING_KEY)
-    expected = records | {"operational_performance"}
-    if not isinstance(block, Mapping) or set(block) != expected:
+    if not isinstance(block, Mapping) or set(block) != records:
         found = sorted(block) if isinstance(block, Mapping) else type(block).__name__
-        remedy = "delete the bounded output and generate it again" if bounded else "rerun the exact target with --rebuild"
-        msg = f"Artifact timing block must hold exactly {sorted(expected)}, found {found}; {remedy}."
+        msg = f"Artifact timing block must hold exactly {sorted(records)}, found {found}; rerun the exact target with --rebuild."
         raise ValueError(msg)
-    artifact_performance.validate_operational_performance(block["operational_performance"])
     return dict(block)
 
 

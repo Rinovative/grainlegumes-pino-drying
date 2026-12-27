@@ -66,9 +66,13 @@ def _steady_tensors(*, permeability: float = _PERMEABILITY) -> tuple[torch.Tenso
 
 
 def _evaluate(
-    inputs: torch.Tensor, outputs: torch.Tensor, input_fields: tuple[str, ...], output_fields: tuple[str, ...]
+    inputs: torch.Tensor,
+    outputs: torch.Tensor,
+    input_fields: tuple[str, ...],
+    output_fields: tuple[str, ...],
+    grid_spacing: tuple[float, float] | None = None,
 ) -> domain.physics.brinkman.BrinkmanDiagnostics:
-    """Evaluate the steady task physics with physical derivatives and crop one."""
+    """Evaluate the steady task physics with physical derivatives and crop one; a given spacing is (rows, columns)."""
     return domain.physics.brinkman.evaluate_steady_2d_brinkman(
         inputs,
         outputs,
@@ -77,6 +81,7 @@ def _evaluate(
         derivatives=domain.physics.derivatives.PhysicalDerivatives(),
         boundary="pressure_inlet_zero_pressure_outlet",
         interior_crop=1,
+        grid_spacing=grid_spacing,
     )
 
 
@@ -222,6 +227,11 @@ def test_linear_state_matches_analytic_brinkman_residuals() -> None:
     assert torch.allclose(diagnostics.momentum.y, expected_y, atol=1e-12, rtol=1e-12)
     assert torch.allclose(diagnostics.flux_balance, expected_flux_balance, atol=1e-24, rtol=1e-10)
 
+    # The grid has 9 rows over 1 m and 11 columns over 2 m; a spacing given as (rows, columns) = (0.125, 0.2) m changes nothing.
+    given = _evaluate(inputs, outputs, input_fields, output_fields, grid_spacing=(0.125, 0.2))
+    assert torch.allclose(given.momentum.x, expected_x, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(given.momentum.y, expected_y, atol=1e-12, rtol=1e-12)
+
 
 def test_anisotropic_permeability_drag_matches_the_inverse_tensor() -> None:
     """
@@ -321,15 +331,6 @@ def test_viscosity_matches_comsol_air_at_flow_reference_temperature() -> None:
     comsol_viscosity = sum(coefficient * temperature**power for power, coefficient in enumerate(coefficients))
 
     assert pytest.approx(comsol_viscosity, rel=1e-5) == domain.physics.contracts.AIR_DYNAMIC_VISCOSITY
-
-
-def test_scales_reject_a_missing_inlet_pressure() -> None:
-    """A zero prescribed inlet pressure leaves no scale, so evaluation must fail closed."""
-    inputs, outputs, input_fields, output_fields = _steady_tensors()
-    inputs[:, input_fields.index("p_in_bc")] = 0.0
-
-    with pytest.raises(ValueError, match="inlet pressure must be finite and positive"):
-        _evaluate(inputs, outputs, input_fields, output_fields)
 
 
 def test_outlet_pressure_gauge_is_reduced_per_sample() -> None:

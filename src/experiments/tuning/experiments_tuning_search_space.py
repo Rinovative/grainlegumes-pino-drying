@@ -1,9 +1,10 @@
 """Parse YAML-defined Optuna search spaces and apply trial overrides.
 
 Responsibilities:
-  - Parse exact categorical, float, integer, and fixed parameter schemas
+  - Parse exact categorical and linear or logarithmic float parameter schemas
   - Validate approved dotted paths, supported values, and base-value containment
   - Request typed Optuna suggestions and apply them to isolated config copies
+  - Turn a sampled U-shaped coarsening into the explicit schedule of the sampled depth
 
 Design principles:
   - Search dimensions are explicit, finite where required, and independently auditable
@@ -18,17 +19,20 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
+import itertools
 import math
+import operator
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
+from src.learning.losses import learning_losses_factory as loss_factory
 from src.learning.models import learning_models_factory as model_factory
 
-SearchKind = Literal["categorical", "float", "int", "fixed"]
+SearchKind = Literal["categorical", "float"]
 
 _COMMON_SEARCH_PATH_KINDS: dict[str, frozenset[SearchKind]] = {
-    "training.units_per_update": frozenset({"categorical", "int"}),
+    "training.units_per_update": frozenset({"categorical"}),
     "optimizer.lr": frozenset({"categorical", "float"}),
     "optimizer.weight_decay": frozenset({"categorical", "float"}),
 }
@@ -53,15 +57,34 @@ _MODEL_SEARCH_PATH_KINDS: dict[str, dict[str, frozenset[SearchKind]]] = {
         "model.params.n_layers": frozenset({"categorical"}),
     },
 }
+# The keys a parameter of each kind must state; a float may also state ``log``.
+_SPEC_KEYS = {"categorical": frozenset({"name", "kind", "values"}), "float": frozenset({"name", "kind", "low", "high"})}
+_DEPTH_PATH = "model.params.n_layers"
+# A coarsening exists only in a search space: a trial and its config hold the ``uno_scalings`` it gives at the trial's depth.
+COARSENING_PATH = "model.params.coarsening"
+_SCALINGS_PATH = "model.params.uno_scalings"
+_EXPANSION_PATH = "model.params.channel_mlp_expansion"
+_MODEL_SEARCH_PATH_KINDS["uno"][COARSENING_PATH] = frozenset({"categorical"})
 _MODEL_SEARCH_PATH_KINDS["urno"] = _MODEL_SEARCH_PATH_KINDS["uno"]  # the U-RNO has exactly the U-NO's parameters
-_PHYSICS_SEARCH_PATH_KINDS: dict[str, frozenset[SearchKind]] = {
-    "loss.physics.momentum_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.momentum_weight.warmup.budget_share": frozenset({"categorical", "float"}),
-    "loss.physics.continuity_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.continuity_weight.warmup.budget_share": frozenset({"categorical", "float"}),
-    "loss.physics.boundary_weight.target": frozenset({"categorical", "float"}),
-    "loss.physics.boundary_weight.warmup.budget_share": frozenset({"categorical", "float"}),
-}
+for _paths in (_MODEL_SEARCH_PATH_KINDS[kind] for kind in ("fno", "uno", "rno")):  # settings of every Fourier block
+    _paths |= {"model.params.norm": frozenset({"categorical"}), _EXPANSION_PATH: frozenset({"categorical"})}
+# Values that can fail only together: a schedule belongs to one depth, and a small expansion may leave a narrow model no channel.
+_CHECKED_TOGETHER = {_DEPTH_PATH: COARSENING_PATH, _EXPANSION_PATH: "model.params.hidden_channels"}
+# The modes a layer asks of its grid follow from the searched modes, and in a U shape from its schedule and mode ratio.
+_MODE_PATHS = frozenset({"model.params.n_modes.0", "model.params.n_modes.1", "model.params.modes_y", "model.params.modes_x"})
+_SCHEDULE_PATHS = frozenset({_DEPTH_PATH, COARSENING_PATH, "model.params.mode_ratio"})
+# The hours of the window a recurrent model trains with one gradient, and the ones the plan compares.
+MEMORY_WINDOW_PATH = "temporal.sampling.rollout_length_h"
+_MEMORY_WINDOWS_H = frozenset({4, 8, 16, 32, 64})
+
+
+def _physics_search_paths(config: Mapping[str, Any]) -> dict[str, frozenset[SearchKind]]:
+    """Return the target and warm-up share of every physics term the config's task has; a term with target 0 is off and has none."""
+    terms = loss_factory.TRANSIENT_PHYSICS_TERMS if config.get("task") == "transient_drying" else loss_factory.STEADY_PHYSICS_TERMS
+    kinds: frozenset[SearchKind] = frozenset({"categorical", "float"})
+    physics = config["loss"]["physics"]
+    active = [term for term in terms if physics[f"{term}_weight"]["target"] != 0]
+    return {f"loss.physics.{term}_weight.{leaf}": kinds for term in active for leaf in ("target", "warmup.budget_share")}
 
 
 class TrialLike(Protocol):
@@ -71,28 +94,8 @@ class TrialLike(Protocol):
         """Suggest one value from categorical choices."""
         ...
 
-    def suggest_float(
-        self,
-        name: str,
-        low: float,
-        high: float,
-        *,
-        log: bool = False,
-        step: float | None = None,
-    ) -> float:
+    def suggest_float(self, name: str, low: float, high: float, *, log: bool = False) -> float:
         """Suggest a floating-point value."""
-        ...
-
-    def suggest_int(
-        self,
-        name: str,
-        low: int,
-        high: int,
-        *,
-        log: bool = False,
-        step: int = 1,
-    ) -> int:
-        """Suggest an integer value."""
         ...
 
 
@@ -108,19 +111,15 @@ class SearchSpaceParameter:
     name : str
         Optuna parameter name stored in the study
     kind : SearchKind
-        Suggestion type: categorical, float, int, or fixed
+        Suggestion type: categorical or float
     values : tuple[Any, ...]
         Categorical choices, used for categorical parameters
-    low : int | float | None
-        Lower bound for numeric suggestions
-    high : int | float | None
-        Upper bound for numeric suggestions
-    step : int | float | None
-        Optional numeric step
+    low : float
+        Lower bound of a float parameter
+    high : float
+        Upper bound of a float parameter
     log : bool
-        Whether numeric sampling should use log scale
-    value : Any
-        Fixed value, used for fixed parameters.
+        Whether a float parameter is sampled on a log scale
 
     Notes
     -----
@@ -134,11 +133,9 @@ class SearchSpaceParameter:
     name: str
     kind: SearchKind
     values: tuple[Any, ...] = ()
-    low: int | float | None = None
-    high: int | float | None = None
-    step: int | float | None = None
+    low: float = math.nan
+    high: float = math.nan
     log: bool = False
-    value: Any = None
 
 
 def _require_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
@@ -171,14 +168,13 @@ def _require_nonempty_string(value: Any, *, label: str) -> str:
 def _parse_kind(value: Any, *, path: str) -> SearchKind:
     """Parse one exact YAML search parameter kind."""
     kind = _require_nonempty_string(value, label=f"search_space.{path}.kind")
-    valid_kinds = {"categorical", "float", "int", "fixed"}
-    if kind not in valid_kinds:
-        msg = f"search_space.{path}.kind must be one of {sorted(valid_kinds)}, got: {kind!r}"
+    if kind not in _SPEC_KEYS:
+        msg = f"search_space.{path}.kind must be one of {sorted(_SPEC_KEYS)}, got: {kind!r}"
         raise ValueError(msg)
     return cast("SearchKind", kind)
 
 
-def _require_finite_number(value: Any, *, label: str) -> int | float:
+def _require_finite_number(value: Any, *, label: str) -> float:
     """Return one finite YAML number while rejecting booleans and strings."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         msg = f"{label} must be a finite number, got: {value!r}"
@@ -189,47 +185,10 @@ def _require_finite_number(value: Any, *, label: str) -> int | float:
     return value
 
 
-def _require_exact_int(value: Any, *, label: str) -> int:
-    """Return one exact integer while rejecting booleans and integral floats."""
-    if type(value) is not int:
-        msg = f"{label} must be an integer, got: {value!r}"
-        raise TypeError(msg)
-    return value
-
-
-def _parse_numeric_spec(
-    spec: Mapping[str, Any],
-    *,
-    path: str,
-    kind: Literal["float", "int"],
-) -> tuple[int | float, int | float, int | float | None, bool]:
-    """
-    Parse one exact numeric parameter domain without scalar coercion.
-
-    Required/optional keys depend on integer versus float kind. Bounds must be
-    finite and ordered, log sampling requires positive bounds and forbids a
-    step, and any step must divide the closed bound span exactly.
-    """
-    required_keys = {"name", "kind", "low", "high"}
-    optional_keys = {"step", "log"}
-    missing_keys = sorted(required_keys.difference(spec))
-    if missing_keys:
-        msg = f"search_space.{path} is missing required key(s): {missing_keys}."
-        raise KeyError(msg)
-    unknown_keys = sorted(set(spec).difference(required_keys | optional_keys))
-    if unknown_keys:
-        msg = f"search_space.{path} contains key(s) invalid for {kind}: {unknown_keys}."
-        raise ValueError(msg)
-
-    low: int | float
-    high: int | float
-    if kind == "int":
-        low = _require_exact_int(spec["low"], label=f"search_space.{path}.low")
-        high = _require_exact_int(spec["high"], label=f"search_space.{path}.high")
-    else:
-        low = _require_finite_number(spec["low"], label=f"search_space.{path}.low")
-        high = _require_finite_number(spec["high"], label=f"search_space.{path}.high")
-
+def _parse_float_spec(spec: Mapping[str, Any], *, path: str) -> tuple[float, float, bool]:
+    """Parse one float domain without scalar coercion: finite ordered bounds, positive ones for log sampling."""
+    low = _require_finite_number(spec["low"], label=f"search_space.{path}.low")
+    high = _require_finite_number(spec["high"], label=f"search_space.{path}.high")
     if low >= high:
         msg = f"search_space.{path} requires low < high, got low={low!r}, high={high!r}"
         raise ValueError(msg)
@@ -241,29 +200,7 @@ def _parse_numeric_spec(
     if log and (low <= 0 or high <= 0):
         msg = f"search_space.{path} log sampling requires positive bounds"
         raise ValueError(msg)
-
-    step: int | float | None = None
-    if "step" in spec:
-        if kind == "int":
-            step = _require_exact_int(spec["step"], label=f"search_space.{path}.step")
-        else:
-            step = _require_finite_number(spec["step"], label=f"search_space.{path}.step")
-        if step <= 0:
-            msg = f"search_space.{path}.step must be positive, got: {step!r}"
-            raise ValueError(msg)
-    if log and step is not None:
-        msg = f"search_space.{path} cannot combine log sampling with step"
-        raise ValueError(msg)
-    if step is not None:
-        if kind == "int":
-            divisible = (int(high) - int(low)) % int(step) == 0
-        else:
-            step_count = (float(high) - float(low)) / float(step)
-            divisible = math.isclose(step_count, round(step_count), rel_tol=1e-9, abs_tol=1e-9)
-        if not divisible:
-            msg = f"search_space.{path}.step must divide the bound span exactly"
-            raise ValueError(msg)
-    return low, high, step, log
+    return low, high, log
 
 
 def parse_search_space(raw_search_space: Any) -> tuple[SearchSpaceParameter, ...]:
@@ -285,7 +222,7 @@ def parse_search_space(raw_search_space: Any) -> tuple[SearchSpaceParameter, ...
     TypeError
         If the search_space block or a spec has the wrong type
     ValueError
-        If a domain, choice, bound, step, or parameter name is invalid.
+        If a domain, choice, bound, or parameter name is invalid.
     KeyError
         If a kind-specific required key is absent.
 
@@ -302,22 +239,18 @@ def parse_search_space(raw_search_space: Any) -> tuple[SearchSpaceParameter, ...
         if "kind" not in spec:
             msg = f"search_space.{path}.kind is required"
             raise KeyError(msg)
-        if "name" not in spec:
-            msg = f"search_space.{path}.name is required"
-            raise KeyError(msg)
         kind = _parse_kind(spec["kind"], path=path)
+        missing_keys = sorted(_SPEC_KEYS[kind].difference(spec))
+        if missing_keys:
+            msg = f"search_space.{path} is missing required key(s): {missing_keys}."
+            raise KeyError(msg)
+        unknown_keys = sorted(set(spec).difference(_SPEC_KEYS[kind], {"log"} if kind == "float" else ()))
+        if unknown_keys:
+            msg = f"search_space.{path} contains key(s) invalid for {kind}: {unknown_keys}."
+            raise ValueError(msg)
         name = _require_nonempty_string(spec["name"], label=f"search_space.{path}.name")
 
         if kind == "categorical":
-            expected_keys = {"name", "kind", "values"}
-            unknown_keys = sorted(set(spec).difference(expected_keys))
-            missing_keys = sorted(expected_keys.difference(spec))
-            if unknown_keys:
-                msg = f"search_space.{path} contains key(s) invalid for categorical: {unknown_keys}."
-                raise ValueError(msg)
-            if missing_keys:
-                msg = f"search_space.{path} is missing required key(s): {missing_keys}."
-                raise KeyError(msg)
             values = tuple(
                 copy.deepcopy(value)
                 for value in _require_sequence(
@@ -338,39 +271,8 @@ def parse_search_space(raw_search_space: Any) -> tuple[SearchSpaceParameter, ...
             parameters.append(SearchSpaceParameter(path=path, name=name, kind=kind, values=values))
             continue
 
-        if kind == "fixed":
-            expected_keys = {"name", "kind", "value"}
-            unknown_keys = sorted(set(spec).difference(expected_keys))
-            missing_keys = sorted(expected_keys.difference(spec))
-            if unknown_keys:
-                msg = f"search_space.{path} contains key(s) invalid for fixed: {unknown_keys}."
-                raise ValueError(msg)
-            if missing_keys:
-                msg = f"search_space.{path} is missing required key(s): {missing_keys}."
-                raise KeyError(msg)
-            parameters.append(
-                SearchSpaceParameter(
-                    path=path,
-                    name=name,
-                    kind=kind,
-                    value=copy.deepcopy(spec["value"]),
-                )
-            )
-            continue
-
-        numeric_kind = cast('Literal["float", "int"]', kind)
-        low, high, step, log = _parse_numeric_spec(spec, path=path, kind=numeric_kind)
-        parameters.append(
-            SearchSpaceParameter(
-                path=path,
-                name=name,
-                kind=kind,
-                low=low,
-                high=high,
-                step=step,
-                log=log,
-            )
-        )
+        low, high, log = _parse_float_spec(spec, path=path)
+        parameters.append(SearchSpaceParameter(path=path, name=name, kind=kind, low=low, high=high, log=log))
 
     names = [parameter.name for parameter in parameters]
     duplicate_names = sorted({name for name in names if names.count(name) > 1})
@@ -388,29 +290,74 @@ def _resolved_path_value(config: dict[str, Any], path: str) -> Any:
     return current
 
 
+def base_parameter_value(config: dict[str, Any], path: str) -> Any:
+    """
+    Return the value a resolved base config has at one search path.
+
+    The base value of a searched coarsening is the one whose schedule the config states as ``uno_scalings``; a config that
+    states none raises ``KeyError``, and a schedule that no coarsening gives raises ``ValueError``.
+    """
+    if path != COARSENING_PATH:
+        return _resolved_path_value(config, path)
+    scalings = _resolved_path_value(config, _SCALINGS_PATH)
+    coarsening = round(1 / min(itertools.accumulate((pair[0] for pair in scalings), operator.mul)))
+    if model_factory.coarsened_uno_scalings(_resolved_path_value(config, _DEPTH_PATH), coarsening) != scalings:
+        msg = f"A searched coarsening requires a base uno_scalings that a coarsening gives, got {scalings}."
+        raise ValueError(msg)
+    return coarsening
+
+
+def resolve_search_overrides(config: dict[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """Return overrides as a config holds them: a coarsening as the schedule of the trial's depth, a memory window as float hours."""
+    resolved = dict(overrides)
+    if COARSENING_PATH in resolved:
+        n_layers = resolved.get(_DEPTH_PATH, config["model"]["params"]["n_layers"])
+        resolved[_SCALINGS_PATH] = model_factory.coarsened_uno_scalings(n_layers, resolved.pop(COARSENING_PATH))
+    if MEMORY_WINDOW_PATH in resolved:
+        resolved[MEMORY_WINDOW_PATH] = float(resolved[MEMORY_WINDOW_PATH])
+    return resolved
+
+
+def _candidates(parameter: SearchSpaceParameter) -> tuple[Any, ...]:
+    """Return a parameter's choices or its two endpoints."""
+    return parameter.values if parameter.kind == "categorical" else (parameter.low, parameter.high)
+
+
+def candidate_overrides(parameter: SearchSpaceParameter, search_space: Sequence[SearchSpaceParameter]) -> list[dict[str, Any]]:
+    """
+    Return the overrides that check one parameter's endpoints or choices on the base config, one candidate each.
+
+    Values that can fail only together are checked together: every searched depth with every searched coarsening and every
+    searched channel MLP expansion with every searched width.
+    """
+    partner = next((other for other in search_space if other.path == _CHECKED_TOGETHER.get(parameter.path)), None)
+    if partner is None:
+        return [{parameter.path: candidate} for candidate in _candidates(parameter)]
+    return [{parameter.path: candidate, partner.path: value} for candidate in _candidates(parameter) for value in _candidates(partner)]
+
+
+def largest_mode_overrides(search_space: Sequence[SearchSpaceParameter]) -> list[dict[str, Any]]:
+    """
+    Return the largest searched modes with every searched depth, coarsening and mode ratio, one combination each.
+
+    They ask the most of a training grid: a grid that holds them holds the modes of every trial.
+    """
+    searched = {parameter.path: _candidates(parameter) for parameter in search_space}
+    largest = {path: max(values) for path, values in searched.items() if path in _MODE_PATHS}
+    schedules = {path: values for path, values in searched.items() if path in _SCHEDULE_PATHS}
+    return [{**largest, **dict(zip(schedules, values, strict=True))} for values in itertools.product(*schedules.values())]
+
+
 def _parameter_contains_value(parameter: SearchSpaceParameter, value: Any) -> bool:
     """
-    Test whether a parsed domain contains the resolved base value exactly.
+    Test whether a parsed domain contains the resolved base value.
 
-    Categorical and fixed domains use equality. Numeric domains require type,
-    inclusive bounds, and step-grid alignment. This admission rule guarantees
-    the embedded base experiment is itself a member of the declared study.
+    This admission rule guarantees the embedded base experiment is itself a
+    member of the declared study.
     """
     if parameter.kind == "categorical":
         return value in parameter.values
-    if parameter.kind == "fixed":
-        return value == parameter.value
-    if parameter.low is None or parameter.high is None:
-        return False
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    numeric_value = float(value)
-    if not float(parameter.low) <= numeric_value <= float(parameter.high):
-        return False
-    if parameter.step is None:
-        return True
-    offset = (numeric_value - float(parameter.low)) / float(parameter.step)
-    return math.isclose(offset, round(offset), rel_tol=1e-9, abs_tol=1e-9)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and parameter.low <= value <= parameter.high
 
 
 def validate_search_space_paths(
@@ -451,7 +398,9 @@ def validate_search_space_paths(
     loss = _require_mapping(config.get("loss"), label="config.loss")
     physics = _require_mapping(loss.get("physics"), label="config.loss.physics")
     if physics.get("enabled") is True:
-        allowed.update(_PHYSICS_SEARCH_PATH_KINDS)
+        allowed.update(_physics_search_paths(config))
+    if model_factory.carries_hidden_state(model_kind):
+        allowed[MEMORY_WINDOW_PATH] = frozenset({"categorical"})
 
     for parameter in search_space:
         tokens = parameter.path.split(".")
@@ -465,12 +414,15 @@ def validate_search_space_paths(
         if parameter.kind not in allowed_kinds:
             msg = f"Search-space path {parameter.path!r} does not support kind {parameter.kind!r}. Allowed kinds are {sorted(allowed_kinds)}."
             raise ValueError(msg)
-        if model_kind in model_factory.UNO_SCHEDULE_KINDS and parameter.path == "model.params.n_layers" and parameter.kind == "categorical":
+        if model_kind in model_factory.UNO_SCHEDULE_KINDS and parameter.path == _DEPTH_PATH:
             unsupported_depths = sorted(set(parameter.values).difference({5, 7}))
             if unsupported_depths:
                 msg = f"UNO search-space depths must be structurally supported values 5 or 7, got {unsupported_depths}."
                 raise ValueError(msg)
-        base_value = _resolved_path_value(config, parameter.path)
+        if parameter.path == MEMORY_WINDOW_PATH and not _MEMORY_WINDOWS_H.issuperset(parameter.values):
+            msg = f"A searched memory window must be {sorted(_MEMORY_WINDOWS_H)} h, got {sorted(set(parameter.values) - _MEMORY_WINDOWS_H)}."
+            raise ValueError(msg)
+        base_value = base_parameter_value(config, parameter.path)
         if not _parameter_contains_value(parameter, base_value):
             msg = f"Search-space parameter {parameter.path!r} must contain its resolved base value {base_value!r}."
             raise ValueError(msg)
@@ -493,38 +445,12 @@ def suggest_trial_overrides(trial: TrialLike, search_space: Sequence[SearchSpace
         Mapping from config dotted paths to sampled override values
 
     """
-    overrides: dict[str, Any] = {}
-    for parameter in search_space:
-        if parameter.kind == "categorical":
-            overrides[parameter.path] = trial.suggest_categorical(parameter.name, list(parameter.values))
-        elif parameter.kind == "float":
-            if parameter.low is None or parameter.high is None:
-                msg = f"Float parameter {parameter.path!r} is missing bounds"
-                raise ValueError(msg)
-            overrides[parameter.path] = trial.suggest_float(
-                parameter.name,
-                float(parameter.low),
-                float(parameter.high),
-                log=parameter.log,
-                step=float(parameter.step) if parameter.step is not None else None,
-            )
-        elif parameter.kind == "int":
-            if parameter.low is None or parameter.high is None:
-                msg = f"Int parameter {parameter.path!r} is missing bounds"
-                raise ValueError(msg)
-            overrides[parameter.path] = trial.suggest_int(
-                parameter.name,
-                int(parameter.low),
-                int(parameter.high),
-                log=parameter.log,
-                step=int(parameter.step) if parameter.step is not None else 1,
-            )
-        elif parameter.kind == "fixed":
-            overrides[parameter.path] = copy.deepcopy(parameter.value)
-        else:
-            msg = f"Unsupported search parameter kind: {parameter.kind!r}"
-            raise ValueError(msg)
-    return overrides
+    return {
+        parameter.path: trial.suggest_categorical(parameter.name, list(parameter.values))
+        if parameter.kind == "categorical"
+        else trial.suggest_float(parameter.name, float(parameter.low), float(parameter.high), log=parameter.log)
+        for parameter in search_space
+    }
 
 
 def _descend(container: Any, token: str, *, full_path: str) -> Any:
@@ -629,7 +555,8 @@ def apply_trial_overrides(config: dict[str, Any], overrides: Mapping[str, Any]) 
     config : dict[str, Any]
         Resolved base experiment config
     overrides : Mapping[str, Any]
-        Mapping from dotted config paths to override values
+        Mapping from dotted search paths to override values, applied as
+        :func:`resolve_search_overrides` returns them
 
     Returns
     -------
@@ -638,7 +565,7 @@ def apply_trial_overrides(config: dict[str, Any], overrides: Mapping[str, Any]) 
 
     """
     trial_config = copy.deepcopy(config)
-    for path, value in overrides.items():
+    for path, value in resolve_search_overrides(config, overrides).items():
         set_config_path(trial_config, path, value)
     return trial_config
 
@@ -667,11 +594,7 @@ def search_space_summary(search_space: Sequence[SearchSpaceParameter]) -> list[d
         }
         if parameter.kind == "categorical":
             item["values"] = list(parameter.values)
-        elif parameter.kind in ("float", "int"):
+        else:
             item.update({"low": parameter.low, "high": parameter.high, "log": parameter.log})
-            if parameter.step is not None:
-                item["step"] = parameter.step
-        elif parameter.kind == "fixed":
-            item["value"] = parameter.value
         summary.append(item)
     return summary

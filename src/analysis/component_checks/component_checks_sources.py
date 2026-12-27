@@ -7,12 +7,15 @@ Responsibilities:
   - Read transient stored cases (regular states on the stored clock and the inlet schedule)
     through the canonical HDF5 runtime, independent of any model step
   - Read COMSOL global balance series and case constants from admitted sources
+  - Read the wall condition from the COMSOL template the sources record, where the repository still has it
+  - Give the reason of the Dataset readers when they refuse a Dataset
   - Merge maintained learning configurations over the task defaults for read-only inspection
 
 Design principles:
-  - Dataset runtimes own membership, conversion, and source admission
+  - The published manifest owns membership, the Dataset runtimes own conversion and source admission
   - Only Train or validation membership is admitted, filtered before any case limit
-  - Source HDF5 files are re-hashed against the Dataset index before any read
+  - Drying cases are selected from the manifest first, so no Source file of another case is opened
+  - The Dataset runtime hashes every selected Source file at admission; the balances are read from the files it admitted
   - Field and unit order of every persisted array is checked, never assumed
 
 This module does NOT:
@@ -24,18 +27,22 @@ This module does NOT:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import zipfile
+from collections import Counter
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
+from xml.etree import ElementTree as ET
 
 import h5py
 import numpy as np
 import torch
 
 from src import common, datasets, domain, experiments, generation
+from src.domain.physics import domain_physics_transient_drying as drying
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from torch import Tensor
 
@@ -44,7 +51,8 @@ MEMBERSHIPS: Final[tuple[str, ...]] = get_args(Membership)
 _STEADY_TASK_ID: Final = "steady_flow"
 _TRANSIENT_TASK_ID: Final = "transient_drying"
 _COORDINATE_ULP_TOLERANCE = 1.0
-_CASE_CONSTANTS = ("Lz", "M_v", "p_ref", "phi_clip_min", "phi_clip_max")
+# The fixed values of the drying equations and the wet dry-mass fraction that ends a case, all recorded positive.
+_FIXED_VALUES = (*(item.name for item in fields(drying.DryingFixedValues)), "f_wet_dm_max")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +91,8 @@ class SteadyReference:
         Immutable published Dataset identifier.
     membership : {"train", "validation"}
         Dataset partition role of every case.
-    case_ids, material_families : tuple[str, ...]
-        Package case identifiers and their material families, in tensor order.
+    case_ids, material_families, template_sha256 : tuple[str, ...]
+        Package case identifiers, their material families and the digest of the COMSOL template each records, in tensor order.
     input_fields, output_fields : tuple[str, ...]
         Task-owned channel names of ``inputs`` and ``outputs``.
     inputs, outputs : torch.Tensor
@@ -97,6 +105,7 @@ class SteadyReference:
     membership: Membership
     case_ids: tuple[str, ...]
     material_families: tuple[str, ...]
+    template_sha256: tuple[str, ...]
     input_fields: tuple[str, ...]
     output_fields: tuple[str, ...]
     inputs: Tensor
@@ -142,14 +151,6 @@ class SteadyReference:
         y = self.inputs[case_index, self.input_fields.index("y")]
         return float(x.min()), float(x.max()), float(y.min()), float(y.max())
 
-    @property
-    def case_labels(self) -> tuple[str, ...]:
-        """Return compact ``material/case`` labels in tensor order."""
-        return tuple(
-            f"{material}/{case_id.split('__')[1] if '__' in case_id else case_id}"
-            for material, case_id in zip(self.material_families, self.case_ids, strict=True)
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class TransientReferenceCase:
@@ -179,9 +180,13 @@ class TransientReferenceCase:
         COMSOL global series keyed by Generation name, including the
         diagnostic exact-stop row when present.
     constants : dict[str, float]
-        Case-recorded ``Lz``, ``M_v``, ``p_ref``, and relative-humidity clips.
+        Case-recorded thickness ``Lz``, the fixed values of the drying equations and the wet fraction ``f_wet_dm_max`` that ends a case.
+    T_amb : float
+        Ambient temperature in K.
     exact_stop_time : float | None
         Irregular stop time in h, if the case stopped before the horizon.
+    template_sha256 : str
+        Digest of the COMSOL template the source records.
 
     """
 
@@ -197,13 +202,9 @@ class TransientReferenceCase:
     scalars: dict[str, float]
     global_series: dict[str, np.ndarray]
     constants: dict[str, float]
+    T_amb: float
     exact_stop_time: float | None
-
-    @property
-    def label(self) -> str:
-        """Return a compact ``material/case`` label."""
-        parts = self.case_id.split("__")
-        return f"{self.material_family}/{parts[1] if len(parts) > 1 else self.case_id}"
+    template_sha256: str
 
 
 def uniform_float64_coordinate(coordinate: Tensor, *, axis: int) -> Tensor:
@@ -261,7 +262,7 @@ def select_membership_cases(
     max_cases: int | None = None,
 ) -> tuple[str, ...]:
     """
-    Return the leading case IDs of one Train or validation membership.
+    Return the case IDs of one Train or validation membership, a limited selection balanced over its materials.
 
     Parameters
     ----------
@@ -272,12 +273,12 @@ def select_membership_cases(
     dataset_id : str
         Dataset identifier for error messages.
     max_cases : int, optional
-        Leading cases kept after the membership filter; all when omitted.
+        Cases kept after the membership filter, the leading ones of every material in turn; all when omitted.
 
     Returns
     -------
     tuple[str, ...]
-        Case IDs in stored partition order.
+        Case IDs in stored partition order; a package case ID starts with its material family.
 
     Raises
     ------
@@ -296,12 +297,55 @@ def select_membership_cases(
     if not cases:
         msg = f"Dataset {dataset_id!r} has no {membership} membership in its case partition."
         raise ValueError(msg)
-    return tuple(str(case) for case in cases)[:max_cases]
+    case_ids = tuple(str(case) for case in cases)
+    seen: Counter[str] = Counter()
+    turns: list[tuple[int, int]] = []
+    for position, case_id in enumerate(case_ids):
+        material = case_id.split("__")[0]
+        turns.append((seen[material], position))
+        seen[material] += 1
+    return tuple(case_ids[position] for position in sorted(position for _turn, position in sorted(turns)[:max_cases]))
 
 
-def membership_caption(membership: str, labels: Sequence[str]) -> str:
+def select_published_cases(task: str, dataset_id: str, membership: str, *, storage_root: Path | str | None, max_cases: int | None) -> tuple[str, ...]:
+    """Return :func:`select_membership_cases` of a published Dataset from its manifest alone, so that a reader opens only their files."""
+    manifest = datasets.packages.load_package_manifest_evidence(task, dataset_id, storage_root=storage_root)
+    return select_membership_cases(manifest["case_partition"], membership, dataset_id=dataset_id, max_cases=max_cases)
+
+
+def membership_caption(membership: str, case_ids: Sequence[str]) -> str:
     """Return a table caption naming the membership and its case count; the notebook shows the Dataset id once."""
-    return f"{membership} membership · {len(labels)} cases"
+    return f"{membership} membership · {len(case_ids)} cases"
+
+
+def refusal(read: Callable[[], object]) -> str | None:
+    """
+    Return why the Dataset readers refuse what ``read`` reads, in their own words, or None once it is read.
+
+    They raise ValueError, the base of their typed contract errors, for a broken contract and FileNotFoundError for a missing file; any
+    other error passes.
+    """
+    try:
+        read()
+    except (ValueError, FileNotFoundError) as error:
+        return str(error)
+    return None
+
+
+def recorded_slip(template_sha256: Iterable[str]) -> bool | None:
+    """
+    Return whether the air slips along the side walls of the COMSOL template that the cases record.
+
+    None when they record several templates, when no template of the repository has their digest, or when its wall has another condition.
+    """
+    recorded, templates = set(template_sha256), generation.cases.config.discover_profile_template_identities().values()
+    path = next((template.absolute_path for template in templates if {template.sha256} == recorded), None)
+    if path is None:
+        return None
+    with zipfile.ZipFile(path) as archive:
+        model = ET.fromstring(archive.read("dmodel.xml"))  # noqa: S314 -- a repository file bound by the recorded digest
+    wall = model.find(".//PhysicsFeature[@tag='wallbc1']/param[@param='BoundaryCondition']")
+    return {"1|1,'Slip'": True, "1|1,'NoSlip'": False}.get("" if wall is None else wall.get("value", ""))
 
 
 def _learning_config_root(task: str, config_root: Path | str | None) -> Path:
@@ -362,7 +406,7 @@ def load_steady_reference(
     storage_root : pathlib.Path or str, optional
         Scientific storage root; defaults to the canonical resolution.
     max_cases : int, optional
-        Leading membership cases to keep; all when omitted.
+        Membership cases to keep, balanced over the materials; all when omitted.
 
     Returns
     -------
@@ -373,6 +417,11 @@ def load_steady_reference(
     ------
     ValueError
         If the membership is not admitted or absent, or ``max_cases`` is not positive.
+
+    Notes
+    -----
+    A steady Dataset is one tensor file, which its runtime reads and verifies as a whole before
+    the selection is taken; no Source file is opened.
 
     """
     factory = datasets.runtime.factory
@@ -393,6 +442,7 @@ def load_steady_reference(
         membership=membership,
         case_ids=case_ids,
         material_families=tuple(str(meta["material_family"]) for meta in metadata),
+        template_sha256=tuple(str(meta["template_sha256"]) for meta in metadata),
         input_fields=tuple(task.input_names),
         output_fields=tuple(task.output_names),
         inputs=torch.stack([item["x"] for item in items]),
@@ -420,49 +470,23 @@ def _named_array(handle: h5py.File, name: str, *, names: tuple[str, ...], units:
 
 
 def _case_constants(handle: h5py.File) -> dict[str, float]:
-    """Read case-recorded geometry and gas constants from digest-admitted source provenance."""
-    dataset = handle.get("provenance/scientific_config_json")
-    if not isinstance(dataset, h5py.Dataset):
-        msg = "Source HDF5 lacks its scientific configuration provenance."
-        raise TypeError(msg)
-    raw = dataset[()]
-    if isinstance(raw, np.ndarray) and raw.shape == ():
-        raw = raw.item()
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if not isinstance(raw, str):
-        msg = "Source scientific configuration provenance must be JSON text."
-        raise TypeError(msg)
-    config: Mapping[str, Any] = json.loads(raw)
-    digest = handle.attrs.get("scientific_config_digest")
-    digest = digest.decode("utf-8") if isinstance(digest, bytes) else digest
-    if not isinstance(config, dict) or generation.cases.config.compute_scientific_config_digest(config) != digest:
-        msg = "Source scientific configuration provenance disagrees with its HDF5 identity digest."
-        raise ValueError(msg)
+    """Read case-recorded geometry and gas constants from the source's scientific configuration."""
+    config: Mapping[str, Any] = json.loads(cast("h5py.Dataset", handle["provenance/scientific_config_json"])[()])
     fixed = config["scientific_fixed_values"]
-    values = {"Lz": config["grid"]["Lz"], **{name: fixed[name] for name in _CASE_CONSTANTS if name != "Lz"}}
-    constants = {name: float(values[name]) for name in _CASE_CONSTANTS}
+    constants = {"Lz": float(config["grid"]["Lz"]), **{name: float(fixed[name]) for name in _FIXED_VALUES}}
     if not all(np.isfinite(value) and value > 0 for value in constants.values()):
         msg = "Source case constants must be finite and positive."
         raise ValueError(msg)
     return constants
 
 
-def _file_stat(path: Path) -> tuple[int, int]:
-    """Return the size and modification time used to detect a changed source."""
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns
-
-
-def _read_source_balances(path: Path, *, expected_sha256: str, admitted_stat: tuple[int, int]) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-    """Read one admitted source's global series and constants, re-hashing it only if it changed."""
-    if _file_stat(path) != admitted_stat:
-        datasets.contracts.identity.require_admitted_source_bytes(path, expected_sha256)
+def _read_source_balances(path: Path) -> tuple[dict[str, np.ndarray], dict[str, float], str]:
+    """Read the global series, constants and recorded template digest of one source the Dataset runtime admitted."""
     profiles = generation.contracts.profiles
     with h5py.File(path, "r") as handle:
         values = _named_array(handle, "global/values", names=tuple(profiles.GLOBAL_FIELD_NAMES), units=tuple(profiles.GLOBAL_FIELD_UNITS))
-        constants = _case_constants(handle)
-    return {name: np.ascontiguousarray(values[:, index]) for index, name in enumerate(profiles.GLOBAL_FIELD_NAMES)}, constants
+        constants, template = _case_constants(handle), str(handle.attrs["template_sha256"])
+    return {name: np.ascontiguousarray(values[:, index]) for index, name in enumerate(profiles.GLOBAL_FIELD_NAMES)}, constants, template
 
 
 def iter_transient_reference_cases(
@@ -484,7 +508,7 @@ def iter_transient_reference_cases(
     storage_root : pathlib.Path or str, optional
         Scientific storage root; defaults to the canonical resolution.
     max_cases : int, optional
-        Leading membership cases to yield; all when omitted.
+        Membership cases to yield, balanced over the materials; all when omitted.
 
     Yields
     ------
@@ -500,18 +524,18 @@ def iter_transient_reference_cases(
     Notes
     -----
     Trajectories come from the canonical-HDF5 Dataset runtime at spatial
-    stride one, which hashes every Dataset source on construction, also when
-    fewer cases are selected. The COMSOL global series are not part of the
-    Dataset contract; they are read from the same source, which is re-hashed
-    only if its size or modification time changed since admission.
+    stride one. The COMSOL global series are not part of the Dataset contract;
+    they are read from the same source, whose hash the runtime checked at admission.
 
     """
     factory = datasets.runtime.factory
     contract = datasets.contracts.transient
+    case_ids = select_published_cases(_TRANSIENT_TASK_ID, dataset_id, membership, storage_root=storage_root, max_cases=max_cases)
     dataset = factory.create_hdf5_source_dataset(
         factory.DatasetRequest(
             dataset_id=dataset_id,
             dataset_view=_TRANSIENT_TASK_ID,
+            case_ids=case_ids,
             transient_sampling=contract.TransientSamplingSpec(mode="trajectory"),
             storage_root=storage_root,
         )
@@ -520,22 +544,15 @@ def iter_transient_reference_cases(
     state_names = tuple(field.name for field in step.dynamic_state)
     static_names = tuple(field.name for field in step.static_spatial_conditioning)
     scalar_names = tuple(field.name for field in step.scalar_conditioning)
-    binding = dataset.manifest_binding
     try:
-        partition = None if binding is None else binding.case_partition
-        case_ids = select_membership_cases(partition, membership, dataset_id=dataset_id, max_cases=max_cases)
         by_id = {str(case["package_case_id"]): case for case in dataset.payload["cases"]}
-        selected = [by_id[case_id] for case_id in case_ids]
-        source_paths = [(dataset.source_root / str(case["source_relative_path"])).resolve() for case in selected]
-        admitted_stats = [_file_stat(path) for path in source_paths]
-        for case, source_path, admitted_stat in zip(selected, source_paths, admitted_stats, strict=True):
-            stored = dataset.read_stored_case(str(case["package_case_id"]))
-            global_series, constants = _read_source_balances(
-                source_path, expected_sha256=str(case["source_hdf5_sha256"]), admitted_stat=admitted_stat
-            )
+        for case_id in case_ids:
+            case = by_id[case_id]
+            stored = dataset.read_stored_case(case_id)
+            global_series, constants, template = _read_source_balances(dataset.source_root / str(case["source_relative_path"]))
             yield TransientReferenceCase(
                 dataset_id=dataset_id,
-                case_id=str(case["package_case_id"]),
+                case_id=case_id,
                 material_family=str(case["material_family"]),
                 membership=membership,
                 time_hours=stored.state_time,
@@ -546,7 +563,9 @@ def iter_transient_reference_cases(
                 scalars={name: float(stored.scalars[index]) for index, name in enumerate(scalar_names)},
                 global_series=global_series,
                 constants=constants,
+                T_amb=stored.T_amb,
                 exact_stop_time=stored.exact_stop_time,
+                template_sha256=template,
             )
     finally:
         dataset.close()

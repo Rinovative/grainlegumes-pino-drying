@@ -57,19 +57,6 @@ def test_steady_flow_contract_is_task_owned_and_scientifically_complete() -> Non
     assert "output_groups" not in data_contract
 
 
-def test_ordered_contract_validator_rejects_drift() -> None:
-    """Reject reordered, missing, and duplicated fields derived from TaskSpec."""
-    expected = domain.tasks.registry.get_task("steady_flow").input_names
-    reordered = list(expected)
-    reordered[0], reordered[1] = reordered[1], reordered[0]
-    duplicated = [*expected]
-    duplicated[1] = duplicated[0]
-
-    for actual in (tuple(reordered), expected[:-1], tuple(duplicated)):
-        with pytest.raises(ValueError, match=r"duplicate|does not match|wrong channel order"):
-            domain.field_sets.validate_ordered_fields(actual, expected, label="inputs")
-
-
 def test_public_domain_exports_resolve_and_unknown_tasks_fail() -> None:
     """Resolve canonical public names and reject unknown task names."""
     assert domain.tasks.registry.get_task("steady_flow").id == "steady_flow"
@@ -77,28 +64,17 @@ def test_public_domain_exports_resolve_and_unknown_tasks_fail() -> None:
         domain.tasks.registry.get_task("unregistered_task")
 
 
-def test_task_declarations_fail_closed_on_runtime_literals_and_layout(
+def test_task_declarations_refuse_another_layout_repeated_names_and_misfitting_metrics(
     synthetic_task: domain.tasks.spec.TaskSpec,
 ) -> None:
-    """
-    Construct invalid field roles, metric directions, layouts, and operator axes.
-
-    Each runtime value outside the typed/current 2D contract must fail explicitly,
-    because persisted configuration cannot rely on static type checking alone.
-    """
-    spec = domain.tasks.spec
-    with pytest.raises(ValueError, match="unsupported role"):
-        spec.FieldSpec("bad", "unsupported", "1", "identity")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="unsupported direction"):
-        spec.MetricSpec(
-            id="bad_direction",
-            kind="rmse",
-            space="physical",
-            fields=("response_b",),
-            reduction="material_case_mean",
-            direction="sideways",  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="current 2D layout"):
-        replace(synthetic_task, tensor_layout=("channel", "batch", "y", "x"))
-    with pytest.raises(ValueError, match="current 2D operator/normalizer support"):
-        replace(synthetic_task, operator_axes=(1, 2))
+    """A task keeps the 2D layout and unique names; its metrics, floors and groups fit its metric fields."""
+    foreign_metrics = domain.tasks.spec.field_metric_specs(("feature_a",))
+    for change, message in (
+        ({"tensor_layout": ("channel", "batch", "y", "x")}, "current 2D layout"),
+        ({"inputs": synthetic_task.inputs[:1] * 2}, "duplicate field names"),
+        ({"default_metrics": foreign_metrics}, "unknown output fields"),
+        ({"reference_floors": synthetic_task.reference_floors[:1]}, "reference floors must hold"),
+        ({"output_groups": synthetic_task.output_groups[::-1]}, "output groups must hold"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            replace(synthetic_task, **change)

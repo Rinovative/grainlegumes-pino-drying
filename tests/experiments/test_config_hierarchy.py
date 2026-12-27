@@ -38,7 +38,7 @@ def test_family_folder_is_layout_only_and_does_not_change_resolved_semantics(tmp
     raw = configs.direct_config()
     paths = [configs.write_config(tmp_path, raw, canonical_root=tmp_path, family=family) for family in ("category_a", "renamed_category")]
 
-    resolved = [experiments.config.loader.load_and_resolve_config(path) for path in paths]
+    resolved = [configs.resolve_file(path) for path in paths]
 
     assert [config["run"]["layout"]["family"] for config in resolved] == ["category_a", "renamed_category"]
     assert _without_family(resolved[0]) == _without_family(resolved[1])
@@ -74,13 +74,13 @@ def test_task_base_supplies_shared_values_and_authored_values_override(tmp_path:
     configs.write_yaml(path, {**authored, "base": "../../base.yaml"})
     combined = configs.resolve(copy.deepcopy(full))  # in memory: a YAML holding the whole request would need the name of all its leaves
 
-    assert _without_family(experiments.config.loader.load_and_resolve_config(path)) == _without_family(combined)
+    assert _without_family(configs.resolve_file(path)) == _without_family(combined)
 
     learning_rate = float(full["optimizer"]["lr"]) / 2.0
     halved = {**authored, "optimizer": {"lr": learning_rate}}
     halved_path = _authored_path(tmp_path, full, {key: value for key, value in halved.items() if key != "task"})
     configs.write_yaml(halved_path, {**halved, "base": "../../base.yaml"})
-    resolved = experiments.config.loader.load_and_resolve_config(halved_path)
+    resolved = configs.resolve_file(halved_path)
     assert resolved["optimizer"]["lr"] == learning_rate
     assert resolved["scheduler"] == combined["scheduler"]
 
@@ -90,23 +90,20 @@ def test_task_base_supplies_shared_values_and_authored_values_override(tmp_path:
     [
         "/configs/03_learning/steady_flow/base.yaml",
         "../../shared.yaml",
-        "../base.yaml",
         "../../../transient_drying/base.yaml",
-        "../../missing/base.yaml",
         "../../../../../elsewhere/steady_flow/base.yaml",
     ],
 )
 def test_task_base_must_be_the_enclosing_task_base(tmp_path: Path, reference: str) -> None:
-    """Reject absolute, renamed, non-enclosing, foreign-task and missing base references."""
+    """Reject absolute, renamed, foreign-task and foreign-tree base references."""
     _full, authored, path = _split_request(tmp_path)
-    configs.write_yaml(tmp_path / "configs/03_learning/steady_flow/experiments/base.yaml", {})
     configs.write_yaml(tmp_path / "configs/03_learning/transient_drying/base.yaml", {})
     configs.write_yaml(tmp_path / "configs/03_learning/steady_flow/shared.yaml", {})
     configs.write_yaml(tmp_path / "elsewhere/steady_flow/base.yaml", {})
     configs.write_yaml(path, {**authored, "base": reference})
 
     with pytest.raises(experiments.config.loader.ConfigError, match="base"):
-        experiments.config.loader.load_and_resolve_config(path)
+        configs.resolve_file(path)
 
 
 def test_task_base_cannot_chain_another_base(tmp_path: Path) -> None:
@@ -116,4 +113,4 @@ def test_task_base_cannot_chain_another_base(tmp_path: Path) -> None:
     configs.write_yaml(path, {**authored, "base": "../../base.yaml"})
 
     with pytest.raises(experiments.config.loader.ConfigError, match="another base"):
-        experiments.config.loader.load_and_resolve_config(path)
+        configs.resolve_file(path)

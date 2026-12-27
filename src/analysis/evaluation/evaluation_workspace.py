@@ -53,7 +53,6 @@ import ipywidgets as widgets
 from IPython.display import HTML
 
 from src import analysis, common
-from src.analysis.presentation import analysis_compute as compute
 
 from . import evaluation_run_discovery as run_discovery
 from . import evaluation_selection as selection
@@ -74,7 +73,6 @@ _VALUE_CELL = "text-align:left;vertical-align:top"
 ArtifactRole = transient_artifact.DatasetRole
 _ARTIFACT_ROLES: tuple[ArtifactRole, ...] = transient_artifact.DATASET_ROLES
 _VALIDATION_ALONE = "never shown beside held-out cases"
-_GPU_NOTE = "GPU work is limited to transient aggregate error reductions under a Slurm GPU allocation; other views use CPU."
 _NAMED_FACETS = ("architecture", "stage", "seed")  # the facets of a run label by name; every other one is a saved training token
 _PAIR_HEAD = "b-a1"  # the fixed first token of every B/A1 pair key (``experiments_config_naming.pair_key``)
 
@@ -325,18 +323,8 @@ def _run_labels(
 def _artifact_state_label(
     inspection: run_discovery.EvaluationArtifactInspection,
 ) -> str:
-    """Return one concise human lifecycle state with scoped coverage."""
-    labels = {
-        "ready": "available",
-        "generating": "generating",
-        "scoped_partial": "scoped partial",
-        "missing": "missing",
-        "invalid": "invalid",
-    }
-    label = labels[inspection.state]
-    if inspection.state == "scoped_partial" and inspection.case_count is not None:
-        return f"{label} ({inspection.case_count} case{'s' if inspection.case_count != 1 else ''})"
-    return label
+    """Return one concise human lifecycle state."""
+    return "available" if inspection.state == "ready" else inspection.state
 
 
 def _compatibility_issues(
@@ -365,11 +353,6 @@ def _compatibility_issues(
     return tuple(issues)
 
 
-def _compute_text(requested: str) -> str:
-    """Return the HTML paragraph that states the analysis compute route."""
-    return f"<p><b>Analysis compute:</b> {escape(compute.selection_status(requested))}. {_GPU_NOTE}</p>"
-
-
 def _dispose_workflow(prepared: workflow.PreparedEvaluationWorkflow) -> None:
     """Close the panel and its rendered views before the session they read from, and the session whatever happens."""
     try:
@@ -387,7 +370,6 @@ class _EvaluationWorkspaceController:
         *,
         kind: WorkspaceKind,
         title: str,
-        evaluation_compute_device: str,
         keys: Mapping[Path, str],
         names: Mapping[Path, str],
     ) -> None:
@@ -399,13 +381,7 @@ class _EvaluationWorkspaceController:
         self._keys = dict(keys)
         self._names = dict(names)
         self.widths = ui.notebook.WidthScope()
-        self.compute_preference = compute.AnalysisComputePreference(evaluation_compute_device)
-        self._compute_text = _compute_text(self.compute_preference.requested)
         self._details = ""
-        self._updating_compute = False
-        compute_options = tuple(dict.fromkeys((evaluation_compute_device, "auto", "cpu", "cuda", *compute.visible_cuda_options())))
-        self.compute_selector = ui.controls.dropdown(compute_options, description="Evaluation compute", value=evaluation_compute_device)
-        self.compute_selector.observe(self._compute_device_changed, names="value")
         self.state = selection.EvaluationSelectionState(
             catalog,
             comparison=kind == "comparison",
@@ -435,7 +411,7 @@ class _EvaluationWorkspaceController:
         self.runs.observe(self._render)
         details_header, details_body = ui.panel.disclosure("Details", self.detail_slot.widget)
         self.view = ui.panel.ViewPanel(
-            [ui.panel.row(self.runs.header, self.compute_selector, details_header)],
+            [ui.panel.row(self.runs.header, details_header)],
             slot=ui.panel.PlotSlot(),
             popovers=[(self.runs.header, self.runs.body), (details_header, details_body)],
         )
@@ -468,30 +444,7 @@ class _EvaluationWorkspaceController:
         """Show the one-line summary under the selectors and the details behind the «Details» disclosure."""
         self.view.status.set(summary, level)
         self._details = details
-        self._show_details()
-
-    def _show_details(self) -> None:
-        self.detail_slot.show((HTML(f"{self._compute_text}{self._details}"),))
-
-    def _compute_device_changed(self, change: Mapping[str, object]) -> None:
-        """Update the one shared route while retaining mounted field choices."""
-        if self._updating_compute:
-            return
-        requested = change.get("new")
-        if not isinstance(requested, str):
-            return
-        try:
-            self.compute_preference.set_requested(requested)
-        except (ValueError, RuntimeError) as error:
-            self._updating_compute = True
-            try:
-                self.compute_selector.value = self.compute_preference.requested
-            finally:
-                self._updating_compute = False
-            self.view.status.set(f"Analysis compute unavailable: {error}", "warning")
-            return
-        self._compute_text = _compute_text(requested)
-        self._show_details()
+        self.detail_slot.show((HTML(details),))
 
     def _run_by_key(self, key: str) -> run_discovery.EvaluationRunDiscovery:
         """Return one exact catalog entry, a run at its evaluated step, by its catalog key."""
@@ -516,13 +469,9 @@ class _EvaluationWorkspaceController:
     def _available_roles(
         run: run_discovery.EvaluationRunDiscovery,
     ) -> tuple[ArtifactRole, ...]:
-        """Return every complete or explicitly scoped artifact role of one run that one panel may show (``_shown_together``)."""
+        """Return every complete artifact role of one run that one panel may show (``_shown_together``)."""
         return _shown_together(
-            tuple(
-                role
-                for role in _ARTIFACT_ROLES
-                if (artifact := _artifact_for_role(run, role)) is not None and artifact.state in {"ready", "scoped_partial"}
-            )
+            tuple(role for role in _ARTIFACT_ROLES if (artifact := _artifact_for_role(run, role)) is not None and artifact.state == "ready")
         )
 
     @staticmethod
@@ -664,9 +613,8 @@ class _EvaluationWorkspaceController:
         table = "".join(
             f"<tr><th style='{_LABEL_CELL}'>{escape(label)}</th><td style='{_VALUE_CELL}'>{escape(value)}</td></tr>" for label, value in rows
         )
-        states = {artifact.state for artifact in run.artifacts()}
         command = ""
-        if states.intersection({"missing", "scoped_partial"}):
+        if any(artifact.state == "missing" for artifact in run.artifacts()):
             command = f"<p><b>Generate full artifact coverage</b><br><code>{escape(run.artifact_command)}</code></p>"
         extra = "" if detail is None else f"<p>{escape(detail)}</p>"
         return f"<h3>Run overview</h3><table style='overflow-wrap:anywhere;margin-left:0'>{table}</table>{extra}{command}"
@@ -734,13 +682,6 @@ class _EvaluationWorkspaceController:
             else:
                 detail = "No completed artifact is available; generation remains an explicit host workflow."
             return _Outcome(None, detail, "warning", self._status_html(run, selected_roles=(), detail=detail))
-        scoped_roles: tuple[ArtifactRole, ...] = tuple(
-            role for role in selected_roles if (artifact := _artifact_for_role(run, role)) is not None and artifact.state == "scoped_partial"
-        )
-        artifact_roots: dict[workflow.ArtifactSelectionRole, Path] = {
-            role: artifact.root for role in scoped_roles if (artifact := _artifact_for_role(run, role)) is not None
-        }
-        sections: Sequence[str] | str = ("sample_viewer",) if scoped_roles and run.task == "transient_drying" else "all"
         try:
             prepared = workflow.prepare_single_model_evaluation_workspace(
                 run.run_dir,
@@ -748,17 +689,14 @@ class _EvaluationWorkspaceController:
                 evaluation_step=run.evaluation_step,
                 expected_task=run.task,
                 artifact_roles=selected_roles,
-                artifact_roots=artifact_roots or None,
-                sections=sections,
                 selection_state=self.state,
-                evaluation_compute_device=self.compute_preference,
                 widths=self.widths,
             )
         except Exception as error:  # noqa: BLE001 -- bounded notebook status
             detail = f"Artifact admission failed ({type(error).__name__}): {error}"
             return _Outcome(None, detail, "error", self._status_html(run, selected_roles=selected_roles, detail=detail))
         try:
-            return self._single_outcome(run, selected_roles, scoped_roles, prepared)
+            return self._single_outcome(run, selected_roles, prepared)
         except BaseException:
             _dispose_workflow(prepared)  # nothing publishes it: its session must not stay open
             raise
@@ -767,16 +705,13 @@ class _EvaluationWorkspaceController:
         self,
         run: run_discovery.EvaluationRunDiscovery,
         selected_roles: tuple[ArtifactRole, ...],
-        scoped_roles: tuple[ArtifactRole, ...],
         prepared: workflow.PreparedEvaluationWorkflow,
     ) -> _Outcome:
         """Return the outcome of one prepared single-run workflow: its summary and the run overview with the material coverage."""
         listed = _listed_roles((run,))
         unavailable = tuple(role for role in listed if role not in selected_roles)
         availability_detail: str | None = None
-        if scoped_roles:
-            availability_detail = "Selected-case evidence is admitted for Single-case Evaluation only; aggregate coverage remains unavailable."
-        elif unavailable:
+        if unavailable:
             availability_detail = (
                 "Available Dataset roles were loaded automatically; unavailable roles remain capability-gated: "
                 + ", ".join(f"{_role_label(role)} ({_VALIDATION_ALONE})" if role == "validation" else _role_label(role) for role in unavailable)
@@ -857,7 +792,6 @@ class _EvaluationWorkspaceController:
                 artifact_roles=roles,
                 sections="all",
                 selection_state=self.state,
-                evaluation_compute_device=self.compute_preference,
                 widths=self.widths,
                 refused_roles=self._unshared_roles(selected, roles),
             )
@@ -926,7 +860,6 @@ def prepare_evaluation_workspace(
     storage_root: Path | str | None = None,
     kind: WorkspaceKind,
     title: str,
-    evaluation_compute_device: str = "auto",
     run_names: Mapping[str, str] | None = None,
 ) -> PreparedEvaluationWorkspace:
     """
@@ -944,8 +877,6 @@ def prepare_evaluation_workspace(
     if experiments_root is not None and storage_root is not None:
         message = "Provide experiments_root or storage_root, not both."
         raise ValueError(message)
-    compute.admit_analysis_request(evaluation_compute_device)
-    compute_status = compute.selection_status(evaluation_compute_device)
     root = Path(experiments_root) if experiments_root is not None else common.paths.get_experiments_root(storage_root=storage_root)
     catalog = run_discovery.discover_evaluation_runs(root)
     keys = _run_keys(catalog.runs, root)
@@ -969,7 +900,7 @@ def prepare_evaluation_workspace(
             catalog=empty_catalog,
             selection_state=None,
             panel=placeholder.widget,
-            summary_text=_summary(empty_catalog, kind=kind) + f"\nAnalysis compute: {compute_status}",
+            summary_text=_summary(empty_catalog, kind=kind),
             kind=kind,
             _controller=None,
         )
@@ -977,7 +908,6 @@ def prepare_evaluation_workspace(
         catalog,
         kind=kind,
         title=title,
-        evaluation_compute_device=evaluation_compute_device,
         keys=keys,
         names=names,
     )
@@ -985,7 +915,7 @@ def prepare_evaluation_workspace(
         catalog=catalog,
         selection_state=controller.state,
         panel=controller.panel,
-        summary_text=_summary(catalog, kind=kind) + f"\nAnalysis compute: {compute_status}",
+        summary_text=_summary(catalog, kind=kind),
         kind=kind,
         _controller=controller,
     )
@@ -996,7 +926,6 @@ def prepare_single_model_evaluation_workspace(
     experiments_root: Path | str | None = None,
     storage_root: Path | str | None = None,
     title: str = "Single-model Evaluation",
-    evaluation_compute_device: str = "auto",
     run_names: Mapping[str, str] | None = None,
 ) -> PreparedEvaluationWorkspace:
     """Prepare automatic single-model Evaluation without run-name cells; ``run_names`` as in ``prepare_evaluation_workspace``."""
@@ -1005,7 +934,6 @@ def prepare_single_model_evaluation_workspace(
         storage_root=storage_root,
         kind="single",
         title=title,
-        evaluation_compute_device=evaluation_compute_device,
         run_names=run_names,
     )
 
@@ -1015,7 +943,6 @@ def prepare_model_comparison_evaluation_workspace(
     experiments_root: Path | str | None = None,
     storage_root: Path | str | None = None,
     title: str = "Model comparison",
-    evaluation_compute_device: str = "auto",
     run_names: Mapping[str, str] | None = None,
 ) -> PreparedEvaluationWorkspace:
     """Prepare automatic compatible-run comparison without a Python run list; ``run_names`` as in ``prepare_evaluation_workspace``."""
@@ -1024,6 +951,5 @@ def prepare_model_comparison_evaluation_workspace(
         storage_root=storage_root,
         kind="comparison",
         title=title,
-        evaluation_compute_device=evaluation_compute_device,
         run_names=run_names,
     )

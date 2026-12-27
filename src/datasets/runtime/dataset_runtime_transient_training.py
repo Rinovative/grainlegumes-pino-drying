@@ -427,7 +427,7 @@ def create_transient_training_loaders(
     return TransientTrainingLoaders(
         train=train_loader,
         evaluation=evaluation_loader,
-        scaling=normalization.admit_scaling_state(envelope["state"], identity=scaling_identity),
+        scaling=normalization.TrainScaling.from_state_dict(envelope["state"]),
         scaling_artifact=envelope,
         split=split_payload,
         spatial_view=copy.deepcopy(spatial_view),

@@ -140,7 +140,7 @@ def _bounded_group(group: str) -> str:
 
 
 def selected_summary_key(source_key: str) -> str | None:
-    """Return the ``selected/`` key under which the checkpoint evaluation publishes a projected source, if it does."""
+    """Return the ``selected/`` key under which a validation or physics value of the best point is reported, or None for any other source."""
     if source_key.startswith("id/"):
         return f"selected/{source_key}"
     if source_key.startswith("physics/id/"):
@@ -162,8 +162,7 @@ def curated_metric_projections(
 ) -> tuple[MetricProjection, ...]:
     """Return the ordered curated history of one run; a series no producer fills is not listed.
 
-    The transient objective and metrics are configurable (``evaluation.objective.id``, ``evaluation.metrics``), so a validation
-    panel that names a metric id appears only when the resolved metrics contain it; its place stays empty otherwise.
+    A validation panel that names a metric id appears only when the resolved metrics contain it; its place stays empty otherwise.
     ``rollout_curriculum`` marks a transient run whose stage draws rollout horizons (Stage B); only it fills the horizon series.
     """
     if not isinstance(objective_id, str) or not objective_id:

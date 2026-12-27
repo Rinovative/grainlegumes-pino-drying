@@ -1,20 +1,12 @@
 # Role: steady_flow Optuna study; its experiment section states only what differs from base.yaml and the FNO defaults. Edit: freely.
-# Physics-informed FNO weight search: 20 trials of half the 600-epoch budget on validation; model and learning rate are the supervised FNO twin's (fno_search); copy the selected weights into the pi-fno experiment under experiments/architecture_comparison/ and rename it: its name lists the weights (`w`) and warm-up (`wu`) the file sets (configs/README.md), and every other value comes from base.yaml.
+# Physics-informed FNO weight search: 8 trials of a quarter of the 600-epoch budget on validation; model, learning rate and k are the supervised FNO twin's (fno_search). best_config.yaml, with the selected weights, replaces the pi-fno experiment in experiments/architecture_comparison/, under the name its header gives: it lists the weights (`w`) and warm-up (`wu`) the file sets (configs/README.md).
 
 study:
-  n_trials: 20  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
+  n_trials: 8  # Total trial allocation of the study, its configured base first; a rerun runs only the trials left.
   seed: 9  # Seed controlling Optuna sampling/pruning randomness.
   twin_of: ../experiments/architecture_comparison/fno_m128x160_h64_l3_p0p1__lr-3p9em4.yaml  # Supervised twin: every value outside loss.physics, k (training.units_per_update, base.yaml's 16 there) included, must equal it.
-  budget_fraction: 0.5  # Trial budget as a fraction of the budget K (training.budget_epochs): 300 of 600 passes, each trial with its own cosine.
-  sampler:
-    kind: tpe  # Optuna sampler family used to propose trial values.
-    multivariate: true  # Allow the TPE sampler to model parameter interactions.
-  pruner:
-    kind: median  # Optuna pruning rule for stopping unpromising trials.
-    n_startup_trials: 5  # Completed trials before pruning decisions begin.
-    n_min_trials: 5  # Trials that must have reported at the same validation point before a trial can be pruned there.
-    n_warmup_steps: 7  # Start point: point 7 is 105 of 300 epochs, after the physics warm-up over a sixth of the budget (50 epochs).
-    interval_steps: 1  # Validation-point interval between pruning checks.
+  budget_fraction: 0.25  # Trial budget as a fraction of the budget K (training.budget_epochs): 150 of 600 passes, each trial with its own cosine.
+  n_warmup_steps: 7  # Start point of the median pruner: point 7 of the 20 validation points is 52.5 of 150 epochs, after the physics warm-up over a sixth of the budget (25 epochs).
 
 # One entry per searched config path: name (Optuna parameter name), kind (categorical or float) and its values or low, high and log (default false).
 search_space:
@@ -39,15 +31,15 @@ experiment:
       momentum_weight:
         target: 1.0e-1  # Search base value: target multiplier for the dimensionless Brinkman momentum residual.
         warmup:
-          budget_share: 0.16666666666666666  # Share of the budget over which the momentum weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes; fixed for all three weights.
+          budget_share: 0.16666666666666666  # Share of the budget over which the momentum weight ramps linearly to its target, the experiment's: 25 of a trial's 150 passes; fixed for all three weights.
       continuity_weight:
         target: 1.0e+1  # Search base value: target multiplier for the dimensionless cross-section flux balance.
         warmup:
-          budget_share: 0.16666666666666666  # Share of the budget over which the continuity weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes.
+          budget_share: 0.16666666666666666  # Share of the budget over which the continuity weight ramps linearly to its target, the experiment's: 25 of a trial's 150 passes.
       boundary_weight:
         target: 1.0e+1  # Search base value: target multiplier for the dimensionless pressure-boundary residual.
         warmup:
-          budget_share: 0.16666666666666666  # Share of the budget over which the boundary weight ramps linearly to its target, the experiment's: 50 of a trial's 300 passes.
+          budget_share: 0.16666666666666666  # Share of the budget over which the boundary weight ramps linearly to its target, the experiment's: 25 of a trial's 150 passes.
   tracking:
     wandb:
       workflow: optuna_trial  # Workflow label attached to tracking metadata.

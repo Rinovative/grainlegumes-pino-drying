@@ -1,5 +1,5 @@
 # Role: reference data of the physical model. Edit: only with new physical evidence or a deliberate model change.
-# Bed, permeability, porosity, airflow-target, inlet-pressure-shape and initial-moisture field statistics: every operator-owned registry coordinate outside the operation block.
+# Bed, permeability, porosity, airflow-target, inlet-pressure-shape and initial-moisture field statistics and the isotherm factor of all materials: every operator-owned registry coordinate outside the operation block.
 schema_kind: generation_bed_fields
 # Named field coordinates with natural and optional parameter-OOD supports. Nominals and supports use each registry transform (registry.yaml).
 parameter_values:
@@ -153,7 +153,7 @@ parameter_values:
       evidence: project_baseline
       source_refs:
       - pino_airflow_project
-      note: May be visually weak after normalization; sentinel field test required.
+      note: May be visually weak after normalization.
   # Largest principal-permeability ratio minus one: local r = 1 + ratio_excess*|b|^exponent, |b| <= 1; k1 = kappa*sqrt(r), k2 = kappa/sqrt(r), k1/k2 = r.
   # It is the product of a strength (first factor) and a ratio at unit strength minus one (second factor), each uniform.
   permeability.anisotropy.ratio_excess:
@@ -269,9 +269,9 @@ parameter_values:
       note: Owner decision of 2026-11-15 (item 199) replaces the sampled base inlet pressure, which gave physically
         impossible velocities for permeable materials. One synthetic OOD tail above the fan's reach; no low tail. The base
         pressure is neither capped nor used to reject cases.
-  # Inlet-pressure shape (decision D10, 2026-12-11): the steepness g is drawn and the shape scale solved to it on the whole
-  # inlet node row; the shape mixes a wall-flat cosine and a wall-mirrored comb of dips or bumps; no redraw. The only inlet
-  # OOD unit is the smoothed plateau of pressure_bc.plateau_width (decision D3A, 2026-12-11).
+  # Inlet-pressure shape (decision D10, 2026-12-11, changed 2026-12-23): the steepness g is drawn and the shape scale solved to
+  # it on the whole inlet node row; the shape is a wall-flat smooth random profile; no redraw. The only inlet OOD unit is the
+  # sawtooth of pressure_bc.form.
   pressure_bc.steepness:
     lower: 0.0
     upper: 0.6
@@ -284,70 +284,22 @@ parameter_values:
       method: Decision D10 (2026-12-11). Template tests T31, T31b and T31c on the final transient template put the onset
         of the first inlet backflow pocket at g of about 0.60 1/m in the worst tested case (chickpea case_0050, a 10 mm
         dip over the most permeable inlet spot); every wall-flat shape ran without a stall below 0.9 1/m.
-      note: No OOD tail; the plateau OOD unit draws g from this same range.
-  pressure_bc.cos_share:
-    lower: 0.0
-    upper: 1.0
-    nominal: 0.5
-    distribution: uniform_in_registry_transform_space
+      note: No OOD tail; a sawtooth OOD case keeps the g of its base case.
+  # Gaussian correlation length of the random inlet shape; the numbers of the shape come from the case's inlet random stream.
+  pressure_bc.correlation_length:
+    lower: 0.02
+    upper: 0.4
+    nominal: 0.09
+    distribution: uniform_in_log_transform_space
     provenance:
       evidence: synthetic_design
       source_refs:
       - transient_comsol_model_report
-      method: Decision D10 (2026-12-11); both components are scaled to unit maximum slope before mixing, so w is the
-        cosine's share of the shape steepness.
-  pressure_bc.cos_half_waves:
-    lower: 1
-    upper: 6
-    nominal: 3
-    distribution: discrete_uniform_inclusive
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
-      method: Decision D10 (2026-12-11); 0.5 to 3 full waves of cos(pi*n*x/L_x), flat at both side walls. T31b ran n = 2
-        and 6 at g 0.9 without a stall, where the wall-steep sine stalled at 0.7.
-  pressure_bc.feature_count:
-    lower: 1
-    upper: 5
-    nominal: 3
-    distribution: discrete_uniform_inclusive
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      method: Decision D10 (2026-12-11); the feature count range of the former Gaussian inlet terms.
-  pressure_bc.feature_sigma:
-    lower: 0.01
-    upper: 0.12
-    nominal: 0.05
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
-      method: Decision D10 (2026-12-11), dips 10 to 120 mm wide, drawn uniformly; T31 tested 10, 40 and 120 mm dips.
-  pressure_bc.feature_offset:
-    lower: 0.0
-    upper: 1.0
-    nominal: 0.5
-    distribution: uniform_in_registry_transform_space
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - pino_airflow_project
-      method: Decision D10 (2026-12-11), feature positions independent of their count; the equally spaced comb is shifted
-        cyclically by this fraction of its spacing.
-  pressure_bc.feature_bump:
-    lower: 0
-    upper: 1
-    nominal: 0
-    distribution: discrete_uniform_inclusive
-    provenance:
-      evidence: synthetic_design
-      source_refs:
-      - transient_comsol_model_report
-      method: Decision D10 (2026-12-11), dips and bumps both kept, one sign per case.
+      method: Change of decision D10 (2026-12-23). A smooth random profile replaces the regular comb with a cosine, from which
+        5 to 13 % of other shapes cannot be composed; the random profiles cover every smooth shape to 0.3 % and a sawtooth
+        to 1.2 %. At equal steepness they change the flow of a Darcy model by 3 to 5 % instead of 5 to 9 %
+        (the random structure of the bed 24 %) and stay further from backflow.
+      note: No OOD tail; the inlet leaves its range through the form alone.
   # Relative linear tilt of the inlet pressure along x, separate from the solved shape.
   pressure_bc.linear_amp:
     lower: -0.03
@@ -362,36 +314,47 @@ parameter_values:
         tails. Decision 250 (5) (2026-12-12) bounds it per case to |a| <= b = min(0.03, g*L_x/4) for the drawn steepness g,
         mapping the same coordinate onto [-b, b] without redraw, so the tilt's slope is at most g/2; from g = 0.10 1/m on
         (L_x = 1.2 m) it keeps the full +-3 %.
-  pressure_bc.plateau_width:
+  # The one inlet OOD unit: a form that no natural case has, at the steepness of the base case.
+  pressure_bc.form:
     choices:
-    - 0.0
+    - random
     ood_choices:
-    - 0.1
-    - 0.125
-    - 0.15
-    - 0.175
-    - 0.2
-    - 0.225
-    - 0.25
-    - 0.275
-    - 0.3
-    nominal: 0.0
+    - sawtooth
+    nominal: random
     distribution: uniform_over_choices
     provenance:
       evidence: synthetic_design
       source_refs:
       - transient_comsol_model_report
-      method: Decision D3A (2026-12-11), one inlet OOD unit of unknown functional form at valid steepness, a smoothed
-        top-hat 100 to 300 mm wide; T31 ran a 200 mm plateau at g 0.9 without a backflow pocket. The width is drawn from a
-        25 mm grid by the categorical selection stream, so the unit adds no design dimension.
-  pressure_bc.plateau_flank_max:
-    value: 0.06
+      method: Change of decision D3A (2026-12-23), one inlet OOD unit of unknown functional form at valid steepness, the
+        sawtooth of an inlet fed by 2 to 5 ducts along each of which the pressure falls or rises. The random profiles
+        compose it to 1.2 %, every smooth shape to 0.3 %. Its duct count, phase, direction and smoothing (10 to 30 mm) come from
+        the inlet random stream, so the unit adds no design dimension.
+  # Factor on the equilibrium moisture of every material: A_osw and B_osw of a case are the material's reference values times it.
+  isotherm_factor:
+    lower: 0.9
+    upper: 1.2
+    ood:
+    - lower: 0.77
+      upper: 0.85
+    - lower: 1.25
+      upper: 1.4
+    nominal: 1.0
+    distribution: uniform_in_registry_transform_space
     provenance:
-      evidence: synthetic_design
+      evidence: engineering_estimate
       source_refs:
-      - transient_comsol_model_report
-      method: Decision D3A (2026-12-11), plateau flanks with Gaussian sigma 10 to 60 mm; the lower end is the
-        feature_sigma lower bound.
+      - lentil_oswin_source
+      - lentil_sorption_menkov_2000
+      - lentil_drying_melo_2021
+      - lentil_sorption_barrozo_2000
+      method: Owner decision of 2026-12-23 (item 275). Published isotherms of one grain differ in level. At 35 degC and relative
+        humidity 0.5 to 0.8 the lentil record is the lowest of the compared ones; Menkov (2000) lies 4 to 7 % and Barrozo et al.
+        (2000) 31 to 37 % above it. The natural support is a design range around the record that includes Menkov; the upper
+        OOD tail contains 1.35, the level of Barrozo, the highest published lentil isotherm.
+      applicability:
+        limitation: Compared for lentil only and transferred to the other materials; the factor changes the level of an isotherm,
+          not its shape or temperature dependence.
   # Relative coarse correlation length of the initial-moisture field.
   initial_moisture.structure.coarse_len_rel:
     lower: 0.08

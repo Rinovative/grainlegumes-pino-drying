@@ -7,6 +7,8 @@ Responsibilities:
   - Mark each case's regular output samples apart from its final schedule line, both keyed
   - Derive RH after display-time interpolation and average per-case curves
   - Report unavailable pointwise means when dataset supports differ
+  - Draw the inlet profiles that the sampler gives the first test cases of a Dataset plan, in the natural and in the OOD form,
+    and the weather, heater rise and inlet air of such cases
 
 Design principles:
   - Cases are solid and dataset means are dashed in the colour of their case, keyed by the case captions; a one-case
@@ -26,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from src import datasets, generation
 from src.analysis.generation_inputs import generation_input_diagnostics as diagnostics
 from src.analysis.presentation import analysis_field_labels as field_labels
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
@@ -35,6 +38,7 @@ from . import generation_input_plot_layout as layout
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from pathlib import Path
 
     import ipywidgets as widgets
     from matplotlib.axes import Axes
@@ -67,6 +71,73 @@ def boundary_comparison_table(
     )
 
 
+def _plan_test_batch(plan_path: Path, *, cases: int) -> generation.cases.config.GenerationConfig:
+    """Return the first ``cases`` points of the test design of a plan's first material."""
+    plan = datasets.dataset_plan.load_dataset_plan(plan_path)
+    material = next(iter(plan["materials"]))
+    authored = datasets.dataset_plan.authored_campaign(plan)
+    authored["materials"] = [material]
+    authored["sampling"]["designs"] = {material: {"test": cases}}
+    (batch,) = generation.cases.config.load_campaign_config(plan_path, authored_value=authored).batches
+    return batch
+
+
+def plan_weather_and_heater(plan_path: Path, *, cases: int = 3) -> Figure:
+    """Draw source and inlet temperature, the heater rise and the relative humidity of the first test cases of a plan's first material."""
+    batch = _plan_test_batch(plan_path, cases=cases)
+    science, service = batch.scientific_values, generation.cases.schedule
+    fixed = science["scientific_fixed_values"]
+    figure, axes = figure_layout.panel_figure(
+        3, cases, panel_in=(layout.FIGURE_LAYOUT.column_width, layout.FIGURE_LAYOUT.schedule_row_height), sharey="row"
+    )
+    for column, case_index in enumerate(batch.case_indices):
+        subseeds = generation.cases.case.case_subseeds(batch, case_index)
+        plan = service.generate_schedule(
+            generation.cases.sampling.sample_case(batch, case_index).values,
+            science.get("schedule_time", science["time"]),
+            fixed,
+            seeds={name: subseeds[name] for name in service.SCHEDULE_STREAMS},
+        )
+        hours, inlet, humidity_ratio = plan.values.T
+        source = np.asarray(plan.metadata["source_air_temperature_K"])
+        for temperature, color, label in ((source, "C0", "Ambient air"), (inlet, "C3", "Inlet air")):
+            humidity = service.humidity_ratio_to_relative_humidity(humidity_ratio, temperature, pressure=float(fixed["p_ref"]))
+            axes[0][column].plot(hours, temperature - 273.15, color=color, linewidth=layout.FIGURE_LAYOUT.line_width, label=label)
+            axes[2][column].plot(hours, 100.0 * humidity, color=color, linewidth=layout.FIGURE_LAYOUT.line_width)
+        axes[1][column].plot(hours, inlet - source, color="C3", linewidth=layout.FIGURE_LAYOUT.line_width)
+        axes[2][column].set_xlabel("Time [h]")
+        figure_layout.set_panel_title(axes[0][column], f"Test point {column}")
+    for row, label in enumerate(("Temperature [°C]", "Heating [K]", "Relative humidity [% RH]")):
+        axes[row][0].set_ylabel(label)
+        for axis in axes[row]:
+            axis.grid(alpha=0.24)
+    figure_layout.set_figure_title(figure, axes, "Weather, heater and inlet air", note="The heater keeps the humidity ratio of the ambient air.")
+    figure_layout.add_legend(figure, axes, *axes[0][0].get_legend_handles_labels())
+    return figure
+
+
+def plan_inlet_profiles(plan_path: Path, *, cases: int = 4) -> Figure:
+    """Draw the inlet profiles of the first test cases of a plan's first material beside their sawtooth twins, over the mean pressure."""
+    batch = _plan_test_batch(plan_path, cases=cases)
+    figure, axes = figure_layout.panel_figure(
+        1, 2, panel_in=(layout.FIGURE_LAYOUT.column_width, layout.FIGURE_LAYOUT.schedule_row_height), sharey="row"
+    )
+    for axis, form, title in zip(axes[0], ("random", "sawtooth"), ("Natural: smooth random profile", "Parameter OOD: sawtooth"), strict=True):
+        for case_index in batch.case_indices:
+            values = generation.cases.sampling.sample_case(batch, case_index).values | {"pressure_bc.form": form}
+            seed = generation.cases.case.case_subseeds(batch, case_index)["inlet"]
+            nodes, row = generation.cases.fields.inlet_profile(batch.scientific_values["grid"], values, seed=seed)
+            label = f"Test point {case_index - 1}: {values['pressure_bc.steepness']:.2f} 1/m"
+            axis.plot(nodes, row / np.mean(row), linewidth=layout.FIGURE_LAYOUT.line_width, label=label)
+        axis.set_xlabel("x [m]")
+        axis.grid(alpha=0.24)
+        figure_layout.set_panel_title(axis, title)
+    axes[0][0].set_ylabel("Inlet pressure over its mean [-]")
+    figure_layout.set_figure_title(figure, axes, "Inlet profiles", note="A twin keeps the steepness and the tilt of its test point.")
+    figure_layout.add_legend(figure, axes, *axes[0][0].get_legend_handles_labels())
+    return figure
+
+
 def _schedule_axes() -> tuple[Figure, np.ndarray]:
     """Create three channel rows with operating and early-view columns of equal panels."""
     return figure_layout.panel_figure(3, 2, panel_in=(layout.FIGURE_LAYOUT.column_width, layout.FIGURE_LAYOUT.schedule_row_height))
@@ -77,24 +148,16 @@ def _early_operation_ticks(end_h: float, *supports: Iterable[float]) -> tuple[fl
     return tuple(sorted({60.0 * float(value) for support in supports for value in support if 0.0 <= float(value) <= end_h}))
 
 
-def _matching_startup_policy(
+def _matching_startup_duration(
     first: diagnostics.GenerationInputDiagnostics,
     second: diagnostics.GenerationInputDiagnostics,
-) -> tuple[bool, float]:
-    """Return matching persisted startup enablement and duration."""
-    first_startup = diagnostics.transient_evidence(first)[3]
-    second_startup = diagnostics.transient_evidence(second)[3]
-    if (first_startup.enabled, first_startup.duration_h) != (
-        second_startup.enabled,
-        second_startup.duration_h,
-    ):
-        msg = (
-            "Compared transient schedules have different persisted startup policies: "
-            f"A=({first_startup.enabled}, {first_startup.duration_h:g} h), "
-            f"B=({second_startup.enabled}, {second_startup.duration_h:g} h)."
-        )
+) -> float:
+    """Return the startup-ramp duration that both schedules must share."""
+    first_h, second_h = (diagnostics.transient_evidence(record)[3].duration_h for record in (first, second))
+    if first_h != second_h:
+        msg = f"Compared transient schedules have different startup ramps: A={first_h:g} h, B={second_h:g} h."
         raise ValueError(msg)
-    return first_startup.enabled, first_startup.duration_h
+    return first_h
 
 
 def _display_times(schedule: np.ndarray, operating_start_h: float, early_end_h: float | None) -> np.ndarray:
@@ -145,8 +208,7 @@ def schedule_comparison(
     """
     first_schedule = diagnostics.transient_evidence(first)[0]
     second_schedule = diagnostics.transient_evidence(second)[0]
-    startup_enabled, startup_duration_h = _matching_startup_policy(first, second)
-    operating_start_h = startup_duration_h if startup_enabled else 0.0
+    operating_start_h = _matching_startup_duration(first, second)
     early_end_h = max(_EARLY_OPERATION_END_H, float(math.ceil(operating_start_h)))
     samples = {
         role: diagnostics.case_boundary_schedule(record, diagnostics.transient_evidence(record)[2][:, 0])
@@ -257,13 +319,8 @@ def schedule_comparison(
         axes[row][1].set_xlim(0.0, 60.0 * early_end_h)
         axes[row][1].set_xticks(early_operation_ticks)
 
-    figure_layout.set_panel_title(
-        axes[0][0], f"Operating schedule: {60.0 * startup_duration_h:g} min onward" if startup_enabled else "Operating schedule"
-    )
-    figure_layout.set_panel_title(
-        axes[0][1],
-        f"Startup and early operation: 0-{60.0 * early_end_h:g} min" if startup_enabled else f"Early operation: 0-{60.0 * early_end_h:g} min",
-    )
+    figure_layout.set_panel_title(axes[0][0], f"Operating schedule: {60.0 * operating_start_h:g} min onward")
+    figure_layout.set_panel_title(axes[0][1], f"Startup and early operation: 0-{60.0 * early_end_h:g} min")
     axes[-1][0].set_xlabel("Time [h]")
     axes[-1][1].set_xlabel("Time [min]")
 

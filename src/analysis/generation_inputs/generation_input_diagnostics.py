@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Real
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, overload
+from typing import TYPE_CHECKING, Any, Final, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -49,14 +49,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-SCALAR_NAMES: Final = profiles.TRANSIENT_SCALAR_INPUT_FIELDS
 COMMON_DERIVED_FIELD_NAMES: Final = ("K_min", "K_max", "K_anisotropy")
 TRANSIENT_DERIVED_FIELD_NAMES: Final = ("rho_bu_dry", "w_gr0", "phi_eq")
-PERMEABILITY_FIELD_NAMES: Final = ("Kxx", "Kxy", "Kyy", *COMMON_DERIVED_FIELD_NAMES)
-PERMEABILITY_DISTRIBUTION_NAMES: Final = ("K_min", "K_max", "K_anisotropy")
 SPATIAL_OVERVIEW_FIELD_NAMES: Final = ("eps_bed", "p_in_bc")
 MOISTURE_FIELD_NAMES: Final = ("X_0_db_field", "phi_eq")
-MOISTURE_DISTRIBUTION_NAMES: Final = ("X_0_db_field", "phi_eq", "eps_bed")
 
 # Concise names of the quantities the shared field table does not declare (no symbols are invented for them).
 _UNDECLARED_NAMES: Final = MappingProxyType(
@@ -93,7 +89,8 @@ _ABSOLUTE_TEMPERATURE_DISPLAY_NAMES: Final = frozenset(
     (
         "T_amb",
         "T_flow_ref",
-        "T_in_base",
+        "heater.inlet_cap",
+        "weather.T_mean",
         "T_init",
         "T_in_bc",
         "T_in_bc start",
@@ -101,17 +98,7 @@ _ABSOLUTE_TEMPERATURE_DISPLAY_NAMES: Final = frozenset(
     )
 )
 _STARTUP_DELTA: Final = "startup delta"
-_MINIMUM_SCHEDULE_NODES: Final = 2
 _SPATIAL_DIMENSIONS: Final = 2
-if set(profiles.TRANSIENT_SPATIAL_INPUT_FIELDS).union(
-    COMMON_DERIVED_FIELD_NAMES,
-    TRANSIENT_DERIVED_FIELD_NAMES,
-) != set(FIELD_UNITS):
-    msg = "Generation-input field units must cover all maintained raw and derived fields."
-    raise RuntimeError(msg)
-if any(not field_labels.has_declared_field_metadata(name) and name not in _UNDECLARED_NAMES for name in FIELD_UNITS):
-    msg = "Every generation-input field needs a name in the shared field table or the undeclared names."
-    raise RuntimeError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,8 +133,6 @@ class StartupDiagnostics:
 
     Attributes
     ----------
-    enabled : bool
-        Whether the configured startup ramp is enabled.
     duration_h : float
         Configured startup-ramp duration in hours.
     t_start_h, t_end_h : float
@@ -159,7 +144,6 @@ class StartupDiagnostics:
 
     """
 
-    enabled: bool
     duration_h: float
     t_start_h: float
     t_end_h: float
@@ -333,28 +317,17 @@ def _plain_json(value: Any) -> Any:
     return value
 
 
-def _finite_real_scalar(value: object, *, label: str) -> float:
-    """Return one finite Python or NumPy real scalar."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
-        msg = f"{label} must be a finite real scalar."
-        raise TypeError(msg)
-    number = float(value)
-    if not math.isfinite(number):
-        msg = f"{label} must be finite."
-        raise ValueError(msg)
-    return number
-
-
 def _numeric_parameter(value: Any) -> float | None:
-    """Return one finite scalar parameter or None for structured evidence."""
-    try:
-        return _finite_real_scalar(value, label="Parameter value")
-    except (TypeError, ValueError):
+    """Return one finite real scalar parameter or None for a flag, a text or structured evidence."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not math.isfinite(value):
         return None
+    return float(value)
 
 
 def _parameter_display(value: Any) -> float | str:
-    """Return a numeric cell or stable compact JSON for structured parameters."""
+    """Return a numeric cell, a categorical choice as written, or stable compact JSON for structured parameters."""
+    if isinstance(value, str):
+        return value
     number = _numeric_parameter(value)
     if number is not None:
         return number
@@ -390,7 +363,7 @@ def _fixed_value(payload: Mapping[str, Any], name: str) -> float:
 def _canonical_schedule(
     schedule: np.ndarray,
     handoff: Mapping[str, Any],
-) -> tuple[np.ndarray, np.ndarray, bool, float]:
+) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Reconstruct the canonical knot rows and the output samples from persisted handoff evidence.
 
@@ -399,35 +372,22 @@ def _canonical_schedule(
     the declared regular output grid, independent of the knot interval.
     """
     grid = handoff["canonical_regular_grid"]
-    start = float(grid["start_h"])
-    stop = float(grid["stop_h"])
-    interval = float(grid["interval_h"])
-    node_count = int(grid["node_count"])
-    if node_count < _MINIMUM_SCHEDULE_NODES or not np.isfinite((start, stop, interval)).all() or interval <= 0.0:
-        msg = "Canonical regular-grid metadata is invalid."
-        raise ValueError(msg)
-    times = start + interval * np.arange(node_count, dtype=np.float64)
-    if times[-1] != stop:
-        msg = "Canonical regular-grid stop does not match its declared node count."
-        raise ValueError(msg)
-    ramp = handoff["startup_ramp"]
-    enabled = bool(ramp["enabled"])
-    duration_h = float(ramp["duration_h"])
-    canonical = schedule_service.canonical_knot_rows(schedule, handoff, knot_times=times, ramp_duration_h=duration_h if enabled else None)
+    times = float(grid["start_h"]) + float(grid["interval_h"]) * np.arange(int(grid["node_count"]), dtype=np.float64)
+    duration_h = float(handoff["startup_ramp"]["duration_h"])
+    canonical = schedule_service.canonical_knot_rows(schedule, handoff, knot_times=times, ramp_duration_h=duration_h)
     output_times = schedule_service.regular_output_times(handoff, times)
     output = domain.time_axis.PiecewiseLinearSchedule(schedule[:, 0], schedule[:, 1:]).at(output_times)
-    return _immutable(canonical), _immutable(np.column_stack((output_times, output))), enabled, duration_h
+    return _immutable(canonical), _immutable(np.column_stack((output_times, output))), duration_h
 
 
 def _startup_diagnostics(
     case: admission.AdmittedInputCase,
     schedule: np.ndarray,
     *,
-    enabled: bool,
     duration_h: float,
 ) -> StartupDiagnostics:
     """Build primitive startup values and derived psychrometric endpoints."""
-    end_index = 1 if enabled else 0
+    end_index = schedule_service.ramp_times(duration_h).size - 1
     variables: dict[str, StartupVariableDiagnostics] = {
         name: StartupVariableDiagnostics(
             name=name,
@@ -456,7 +416,6 @@ def _startup_diagnostics(
     )
     support = _immutable(schedule[schedule[:, 0] <= duration_h, 0])
     return StartupDiagnostics(
-        enabled=enabled,
         duration_h=duration_h,
         t_start_h=float(schedule[0, 0]),
         t_end_h=float(schedule[end_index, 0]),
@@ -479,28 +438,16 @@ def build_case_diagnostics(case: admission.AdmittedInputCase) -> GenerationInput
     GenerationInputDiagnostics
         Raw evidence plus exact profile-appropriate derived diagnostics.
 
-    Raises
-    ------
-    ValueError
-        If admitted evidence disagrees with its profile contract or contains an
-        invalid calibration state.
-
     Notes
     -----
+    Admission has bound the case to its profile, so nothing is checked again.
     Shared permeability diagnostics are available for both maintained profiles.
     Transient schedules and moisture diagnostics remain explicitly absent for
     steady inputs rather than being synthesized. Source arrays are not mutated.
 
     """
     profile_id = case.profile_id
-    if case.payload["simulation_profile"] != profile_id:
-        msg = "Admitted profile identity disagrees with case.json."
-        raise ValueError(msg)
-    expected_raw = profiles.spatial_input_fields(profile_id)
-    if tuple(case.fields) != expected_raw:
-        msg = "Admitted spatial inventory does not match its profile contract."
-        raise ValueError(msg)
-    raw = {name: _immutable(case.fields[name]) for name in expected_raw}
+    raw = {name: _immutable(values) for name, values in case.fields.items()}
     principal = domain.permeability.symmetric_tensor_diagnostics(raw["Kxx"], raw["Kxy"], raw["Kyy"])
     fields: dict[str, np.ndarray] = {
         **raw,
@@ -509,10 +456,7 @@ def build_case_diagnostics(case: admission.AdmittedInputCase) -> GenerationInput
         "K_anisotropy": _immutable(principal.anisotropy_ratio),
     }
 
-    if profile_id == profiles.STEADY_FLOW_PROFILE:
-        if case.scalars or case.schedule is not None:
-            msg = "Steady inputs cannot contain transient scalar or schedule adapters."
-            raise ValueError(msg)
+    if case.schedule is None:  # a steady-flow input
         return GenerationInputDiagnostics(
             case=case,
             profile_id=profile_id,
@@ -524,15 +468,8 @@ def build_case_diagnostics(case: admission.AdmittedInputCase) -> GenerationInput
             startup=None,
         )
 
-    if tuple(case.scalars) != SCALAR_NAMES or case.schedule is None:
-        msg = "Transient scalar or schedule inventory does not match its profile contract."
-        raise ValueError(msg)
-    scalars = MappingProxyType({name: float(case.scalars[name]) for name in SCALAR_NAMES})
-    eps_bed_ref = scalars["eps_bed_ref"]
-    if not 0.0 < eps_bed_ref < 1.0:
-        msg = "Reference porosity must lie strictly inside (0, 1)."
-        raise ValueError(msg)
-    dry_density = scalars["rho_bu_dry_ref"] * (1.0 - raw["eps_bed"]) / (1.0 - eps_bed_ref)
+    scalars = MappingProxyType({name: float(value) for name, value in case.scalars.items()})
+    dry_density = scalars["rho_bu_dry_ref"] * (1.0 - raw["eps_bed"]) / (1.0 - scalars["eps_bed_ref"])
     initial_temperature = float(case.payload["sampled_values"]["T_init"])
     equilibrium_humidity = domain.moisture.oswin_equilibrium_relative_humidity(
         raw["X_0_db_field"],
@@ -551,8 +488,8 @@ def build_case_diagnostics(case: admission.AdmittedInputCase) -> GenerationInput
 
     schedule = _immutable(case.schedule)
     handoff = case.payload["schedule_diagnostics"]["boundary_handoff"]
-    canonical, output, enabled, duration_h = _canonical_schedule(schedule, handoff)
-    startup = _startup_diagnostics(case, schedule, enabled=enabled, duration_h=duration_h)
+    canonical, output, duration_h = _canonical_schedule(schedule, handoff)
+    startup = _startup_diagnostics(case, schedule, duration_h=duration_h)
     return GenerationInputDiagnostics(
         case=case,
         profile_id=profile_id,
@@ -654,6 +591,11 @@ def field_statistics(record: GenerationInputDiagnostics) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("quantity")
 
 
+def _statistic(statistics: pd.DataFrame, quantity: str, statistic: str) -> float:
+    """Return one number of a ``field_statistics`` table."""
+    return float(cast("float", statistics.loc[quantity, statistic]))
+
+
 def _schedule_mean(
     records: tuple[GenerationInputDiagnostics, ...],
 ) -> tuple[np.ndarray | None, str | None]:
@@ -699,17 +641,7 @@ def _dataset_boundary_means(
     for name in profiles.STATIONARY_FIXED_FIELDS:
         result[name] = float(np.mean([_fixed_value(record.case.payload, name) for record in records]))
     for statistic in STAT_NAMES:
-        result[f"p_in_bc {statistic}"] = float(
-            np.mean(
-                [
-                    _finite_real_scalar(
-                        field_statistics(record).loc["p_in_bc", statistic],
-                        label=f"p_in_bc {statistic}",
-                    )
-                    for record in records
-                ]
-            )
-        )
+        result[f"p_in_bc {statistic}"] = float(np.mean([_statistic(field_statistics(record), "p_in_bc", statistic) for record in records]))
     if is_transient(records[0]):
         for name in _SCHEDULE_NAMES:
             for label, attribute in (
@@ -734,93 +666,32 @@ def _dataset_boundary_means(
 def build_dataset_diagnostics(
     records: Sequence[GenerationInputDiagnostics],
 ) -> DatasetDiagnostics:
-    """
-    Calculate empirical means over every unique admitted case in one dataset.
-
-    Raises
-    ------
-    ValueError
-        If records are empty, duplicated, cross-profile, cross-batch, or expose
-        incompatible parameter and field contracts.
-
-    """
+    """Calculate empirical means over every admitted case of one input batch, whose cases share its metadata and parameters."""
     selected = tuple(records)
-    if not selected:
-        msg_0 = "Dataset diagnostics require at least one admitted case."
-        raise ValueError(msg_0)
-    identities = tuple(str(record.case.payload["case_input_id"]) for record in selected)
-    if len(identities) != len(set(identities)):
-        msg_0 = "Dataset diagnostics require unique case-input identities."
-        raise ValueError(msg_0)
     first = selected[0]
     payload = first.case.payload
-    if first.case.batch_storage_name is None or first.case.campaign_purpose is None:
-        msg_0 = "Dataset diagnostics require canonical batch storage and campaign-purpose metadata."
-        raise ValueError(msg_0)
-    contract = (
-        first.profile_id,
-        str(payload["batch_id"]),
-        first.case.batch_storage_name,
-        str(payload["batch_identity"]),
-        str(payload["material_family"]),
-        str(payload["sampling_regime"]),
-        first.case.campaign_purpose,
-    )
-    for record in selected[1:]:
-        other = record.case.payload
-        if (
-            record.profile_id,
-            str(other["batch_id"]),
-            record.case.batch_storage_name,
-            str(other["batch_identity"]),
-            str(other["material_family"]),
-            str(other["sampling_regime"]),
-            record.case.campaign_purpose,
-        ) != contract:
-            msg_0 = "Dataset means require one canonical batch dataset."
-            raise ValueError(msg_0)
     names = tuple(payload["sampled_values"])
     units = {name: str(payload["sampled_units"][name]) for name in names}
-    for record in selected:
-        if (
-            tuple(record.case.payload["sampled_values"]) != names
-            or {name: str(record.case.payload["sampled_units"][name]) for name in names} != units
-        ):
-            msg_0 = "Dataset parameter inventories and units must match exactly."
-            raise ValueError(msg_0)
-        if display_field_names(record) != display_field_names(first):
-            msg_0 = "Dataset field inventories must match exactly."
-            raise ValueError(msg_0)
     parameter_means = MappingProxyType(
         {name: _empirical_mean([record.case.payload["sampled_values"][name] for record in selected]) for name in names}
     )
-    summaries = {id(record): field_statistics(record) for record in selected}
+    summaries = tuple(field_statistics(record) for record in selected)
     field_means = MappingProxyType(
         {
-            (quantity, statistic): float(
-                np.mean(
-                    [
-                        _finite_real_scalar(
-                            summaries[id(record)].loc[quantity, statistic],
-                            label=f"{quantity} {statistic}",
-                        )
-                        for record in selected
-                    ]
-                )
-            )
+            (quantity, statistic): float(np.mean([_statistic(summary, quantity, statistic) for summary in summaries]))
             for quantity in display_field_names(first)
             for statistic in STAT_NAMES
         }
     )
     schedule_mean, schedule_message = _schedule_mean(selected)
     return DatasetDiagnostics(
-        profile_id=contract[0],
-        batch_id=contract[1],
-        batch_storage_name=contract[2],
-        batch_identity=contract[3],
-        material_family=contract[4],
-        sampling_regime=contract[5],
-        campaign_purpose=contract[6],
+        profile_id=first.profile_id,
+        batch_id=str(payload["batch_id"]),
+        batch_storage_name=str(first.case.batch_storage_name),
+        batch_identity=str(payload["batch_identity"]),
+        material_family=str(payload["material_family"]),
+        sampling_regime=str(payload["sampling_regime"]),
+        campaign_purpose=str(first.case.campaign_purpose),
         records=selected,
         parameter_means=parameter_means,
         parameter_units=MappingProxyType(units),
@@ -887,30 +758,12 @@ def _comparison_table(
         index=index,
         columns=COMPARISON_COLUMNS,
     )
-    if tuple(frame.columns) != COMPARISON_COLUMNS:
-        msg_0 = "Generation-input comparison columns changed unexpectedly."
-        raise RuntimeError(msg_0)
     return tables.InputComparisonTable(frame, tables.InputComparisonMetadata((mean_a.case_count, mean_b.case_count)))
 
 
 def _row_sections(rows: pd.DataFrame) -> tuple[tuple[str, pd.DataFrame], ...]:
     """Split the rows of one presentation-indexed table into stable top-level sections."""
-    if not isinstance(rows.index, pd.MultiIndex) or tuple(rows.index.names) != (
-        "Section",
-        "Category",
-        rows.index.names[-1],
-    ):
-        msg_0 = "Grouped generation-input tables require a Section/Category/item index."
-        raise ValueError(msg_0)
-    sections = tuple(dict.fromkeys(str(value) for value in rows.index.get_level_values("Section")))
-    result: list[tuple[str, pd.DataFrame]] = []
-    for section in sections:
-        selected = rows.xs(section, level="Section", drop_level=True)
-        if not isinstance(selected, pd.DataFrame):
-            msg_0 = f"Grouped table section {section!r} did not preserve a DataFrame."
-            raise TypeError(msg_0)
-        result.append((section, selected.copy()))
-    return tuple(result)
+    return tuple((str(section), group.droplevel("Section")) for section, group in rows.groupby(level="Section", sort=False))
 
 
 @overload
@@ -926,57 +779,10 @@ def grouped_table_sections(
     return _row_sections(table)
 
 
-def component_weights(value: object) -> Mapping[str, Any]:
-    """Return the exact canonical schedule-component mapping ``value``, which the sampled parameter ``schedule.component_weights`` holds."""
-    if not isinstance(value, Mapping) or set(value) != set(table_schema.COMPONENT_WEIGHT_NAMES):
-        msg_0 = "schedule.component_weights must contain smooth, event, and trend values."
-        raise ValueError(msg_0)
-    return value
-
-
-def _expanded_parameter_names(values: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return category-ordered parameters with component weights expanded."""
-    available = set(values)
-    ordered = []
-    consumed = set()
-    for name in table_schema.PARAMETER_ORDER:
-        if name.startswith(f"{table_schema.COMPONENT_WEIGHTS}."):
-            if table_schema.COMPONENT_WEIGHTS in available:
-                component_weights(values[table_schema.COMPONENT_WEIGHTS])
-                ordered.append(name)
-                consumed.add(table_schema.COMPONENT_WEIGHTS)
-        elif name in available:
-            ordered.append(name)
-            consumed.add(name)
-    ordered.extend(name for name in values if name not in consumed)
-    return tuple(ordered)
-
-
-def _parameter_root(name: str) -> str:
-    """Return the persisted parameter name owning one displayed row."""
-    return table_schema.COMPONENT_WEIGHTS if name.startswith(f"{table_schema.COMPONENT_WEIGHTS}.") else name
-
-
-def _parameter_value(values: Mapping[str, Any], name: str) -> float | str:
-    """Return one scalar display value, including an expanded component."""
-    root = _parameter_root(name)
-    if root == table_schema.COMPONENT_WEIGHTS:
-        component = name.rsplit(".", maxsplit=1)[-1]
-        numeric = _numeric_parameter(component_weights(values.get(root))[component])
-        if numeric is None:
-            msg_0 = f"Schedule component weight {component!r} must be finite numeric evidence."
-            raise ValueError(msg_0)
-        return numeric
-    return _parameter_display(values[root])
-
-
-def _parameter_mean(dataset: DatasetDiagnostics, name: str) -> float | str:
-    """Return one empirical parameter mean, including an expanded component."""
-    root = _parameter_root(name)
-    if root != table_schema.COMPONENT_WEIGHTS:
-        return dataset.parameter_means[root]
-    component = name.rsplit(".", maxsplit=1)[-1]
-    return _empirical_mean(tuple(component_weights(record.case.payload["sampled_values"].get(root))[component] for record in dataset.records))
+def _ordered_parameter_names(values: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the parameter names in category order, unlisted ones last."""
+    listed = tuple(name for name in table_schema.PARAMETER_ORDER if name in values)
+    return (*listed, *(name for name in values if name not in table_schema.PARAMETER_ORDER))
 
 
 def _parameter_row_index(name: str, unit: str) -> tuple[str, str, str]:
@@ -1020,9 +826,6 @@ def case_context_table(
     inputs assembled without storage keep their recorded directory. Inputs say nothing about execution, so no execution
     status is claimed.
     """
-    if first.profile_id != second.profile_id:
-        msg_0 = "Case context comparison requires one simulation profile."
-        raise ValueError(msg_0)
     values = {
         "Dataset": (dataset_caption(mean_a), dataset_caption(mean_b)),
         "Campaign purpose": (
@@ -1071,33 +874,30 @@ def parameter_comparison_table(
     second: GenerationInputDiagnostics,
     mean_b: DatasetDiagnostics,
 ) -> tables.InputComparisonTable:
-    """Return every scalar parameter under the common four-column contract."""
-    if first.profile_id != second.profile_id or mean_a.profile_id != mean_b.profile_id:
-        msg_0 = "Parameter comparison requires compatible simulation profiles."
-        raise ValueError(msg_0)
+    """
+    Return every scalar parameter under the common four-column contract.
+
+    Raises
+    ------
+    ValueError
+        If two campaigns recorded different parameters or units, which one row cannot compare.
+
+    """
     first_values = first.case.payload["sampled_values"]
     second_values = second.case.payload["sampled_values"]
-    if (
-        tuple(first_values) != tuple(second_values)
-        or tuple(first_values) != tuple(mean_a.parameter_means)
-        or tuple(first_values) != tuple(mean_b.parameter_means)
-    ):
-        msg_0 = "Compared parameter inventories must match exactly."
-        raise ValueError(msg_0)
+    if tuple(first_values) != tuple(second_values) or dict(mean_a.parameter_units) != dict(mean_b.parameter_units):
+        message = "Compared parameter inventories and units must match exactly."
+        raise ValueError(message)
     rows = []
-    for name in _expanded_parameter_names(first_values):
-        root = _parameter_root(name)
-        unit = str(first.case.payload["sampled_units"][root])
-        if unit != str(second.case.payload["sampled_units"][root]) or unit != mean_a.parameter_units[root] or unit != mean_b.parameter_units[root]:
-            msg_0 = f"Compared parameter unit for {root!r} does not match exactly."
-            raise ValueError(msg_0)
+    for name in _ordered_parameter_names(first_values):
+        unit = mean_a.parameter_units[name]
         rows.append(
             (
                 _parameter_row_index(name, unit),
-                display_value(name, _parameter_value(first_values, name), unit),
-                display_value(name, _parameter_mean(mean_a, name), unit),
-                display_value(name, _parameter_value(second_values, name), unit),
-                display_value(name, _parameter_mean(mean_b, name), unit),
+                display_value(name, _parameter_display(first_values[name]), unit),
+                display_value(name, mean_a.parameter_means[name], unit),
+                display_value(name, _parameter_display(second_values[name]), unit),
+                display_value(name, mean_b.parameter_means[name], unit),
             )
         )
     return _comparison_table(rows, mean_a, mean_b, index_name="Parameter")
@@ -1112,9 +912,6 @@ def field_summary_comparison_table(
     quantities: Sequence[str] | None = None,
 ) -> tables.InputComparisonTable:
     """Return maintained field summaries under the common four-column contract."""
-    if first.profile_id != second.profile_id:
-        msg_0 = "Field-summary comparison requires one simulation profile."
-        raise ValueError(msg_0)
     selected_quantities = None if quantities is None else frozenset(quantities)
     specs = tuple(spec for spec in field_summary_specs(first) if selected_quantities is None or spec[0] in selected_quantities)
     first_stats = field_statistics(first)
@@ -1122,9 +919,9 @@ def field_summary_comparison_table(
     rows = [
         (
             _field_row_index(quantity, statistic),
-            display_value(quantity, _finite_real_scalar(first_stats.loc[quantity, statistic], label=f"{quantity} {statistic} Case A"), unit),
+            display_value(quantity, _statistic(first_stats, quantity, statistic), unit),
             display_value(quantity, mean_a.field_summary_means[(quantity, statistic)], unit),
-            display_value(quantity, _finite_real_scalar(second_stats.loc[quantity, statistic], label=f"{quantity} {statistic} Case B"), unit),
+            display_value(quantity, _statistic(second_stats, quantity, statistic), unit),
             display_value(quantity, mean_b.field_summary_means[(quantity, statistic)], unit),
         )
         for quantity, statistic in specs
@@ -1138,16 +935,8 @@ def _boundary_case_values(
 ) -> dict[str, float | str]:
     """Return maintained boundary scalars for one case."""
     result: dict[str, float | str] = {name: _fixed_value(record.case.payload, name) for name in profiles.STATIONARY_FIXED_FIELDS}
-    statistics = field_statistics(record).loc["p_in_bc"]
-    result.update(
-        {
-            f"p_in_bc {statistic}": _finite_real_scalar(
-                statistics[statistic],
-                label=f"p_in_bc {statistic}",
-            )
-            for statistic in STAT_NAMES
-        }
-    )
+    statistics = field_statistics(record)
+    result.update({f"p_in_bc {statistic}": _statistic(statistics, "p_in_bc", statistic) for statistic in STAT_NAMES})
     if is_transient(record):
         startup = _require_transient(record)[3]
         for name in _SCHEDULE_NAMES:
@@ -1169,14 +958,8 @@ def boundary_comparison_table(
     mean_b: DatasetDiagnostics,
 ) -> tables.InputComparisonTable:
     """Return stationary and transient boundaries under one table contract."""
-    if first.profile_id != second.profile_id:
-        msg_0 = "Boundary comparison requires one simulation profile."
-        raise ValueError(msg_0)
     first_values = _boundary_case_values(first)
     second_values = _boundary_case_values(second)
-    if tuple(first_values) != tuple(second_values):
-        msg_0 = "Compared boundary inventories must match exactly."
-        raise ValueError(msg_0)
     units: dict[str, str] = {entry["name"]: str(entry["unit"]) for entry in first.case.payload["stationary_fixed_values"]}
     units.update({f"p_in_bc {statistic}": FIELD_UNITS["p_in_bc"] for statistic in STAT_NAMES})
     if is_transient(first):
@@ -1207,25 +990,15 @@ def boundary_comparison_table(
 def dataset_parameter_table(dataset: DatasetDiagnostics) -> pd.DataFrame:
     """Return category-grouped parameter rows by actual dataset case number."""
     first_values = dataset.records[0].case.payload["sampled_values"]
-    names = _expanded_parameter_names(first_values)
+    names = _ordered_parameter_names(first_values)
     index = pd.MultiIndex.from_tuples(
-        tuple(
-            _parameter_row_index(
-                name,
-                dataset.parameter_units[_parameter_root(name)],
-            )
-            for name in names
-        ),
+        tuple(_parameter_row_index(name, dataset.parameter_units[name]) for name in names),
         names=("Section", "Category", "Parameter"),
     )
     columns = tuple(f"Case {record.case.case_index}" for record in dataset.records)
     values = tuple(
         tuple(
-            display_value(
-                name,
-                _parameter_value(record.case.payload["sampled_values"], name),
-                dataset.parameter_units[_parameter_root(name)],
-            )
+            display_value(name, _parameter_display(record.case.payload["sampled_values"][name]), dataset.parameter_units[name])
             for record in dataset.records
         )
         for name in names
@@ -1248,7 +1021,7 @@ def dataset_field_summary_table(
         tuple(
             display_value(
                 quantity,
-                _finite_real_scalar(summary.loc[quantity, statistic], label=f"{quantity} {statistic}"),
+                _statistic(summary, quantity, statistic),
                 FIELD_UNITS[quantity],
             )
             for summary in summaries

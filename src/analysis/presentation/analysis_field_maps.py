@@ -1,7 +1,7 @@
 """Define one exact discrete color-scale contract for scientific field maps.
 
 Responsibilities:
-  - Build truthful continuous, categorical, and constant field-map definitions
+  - Build truthful continuous and constant field-map definitions
   - Preserve exact comparison boundaries and semantic colormap selection
   - Supply Matplotlib-ready normalization and rendering keyword arguments
   - Give the robust percentile range of a state or an error, the one display scale rule of the Evaluation maps
@@ -68,11 +68,9 @@ class FieldMapSemantic(str, Enum):  # noqa: UP042 -- string-enum str/repr behavi
     ABSOLUTE_ERROR = "absolute_error"
     SIGNED_ERROR = "signed_error"
     RELATIVE_ERROR = "relative_error"
-    CATEGORICAL = "categorical"
     CONSTANT = "constant"
 
 
-FieldMapKind = FieldMapSemantic
 FieldMapExtend = Literal["neither", "min", "max", "both"]
 SIGNED_SEMANTICS: Final = frozenset({FieldMapSemantic.LINEAR_SIGNED, FieldMapSemantic.SIGNED_ERROR})  # symmetric about 0, neutral centre band
 ERROR_SEMANTICS: Final = frozenset({FieldMapSemantic.ABSOLUTE_ERROR, FieldMapSemantic.SIGNED_ERROR, FieldMapSemantic.RELATIVE_ERROR})
@@ -94,7 +92,6 @@ class FieldMapDefinition:
     colormap: Colormap
     normalizer: Normalize
     ticks: np.ndarray
-    category_labels: tuple[str, ...] = ()
     constant_value: float | None = None
 
     @property
@@ -142,7 +139,6 @@ def build_field_map(
     comparison_scope: str | None = None,
     locked_boundaries: FieldMapDefinition | Sequence[float] | np.ndarray | None = None,
     bound_policy: str = "data",
-    categories: Sequence[object] | None = None,
     colormap_name: str | None = None,
 ) -> FieldMapDefinition:
     """
@@ -152,12 +148,10 @@ def build_field_map(
     state bands over the values (``state_boundaries`` from their minimum to their maximum; signed: the same rules on
     ``symmetric_boundaries`` over their largest magnitude), a data-derived error the round bands (``rounded_boundaries``;
     signed: ``symmetric_boundaries``), a log-positive one eleven geometric bands, and locked boundaries their own 9 to 13
-    bands. Categorical and constant definitions retain truthful cardinality instead of fabricating intervals.
+    bands. A constant definition has its one value instead of fabricated intervals.
     """
     resolved = _semantic(semantic)
-    metadata = _metadata(field, unit, display_transform, comparison_scope, bound_policy)
-    if resolved is FieldMapSemantic.CATEGORICAL:
-        return _categorical(values, metadata, categories, colormap_name)
+    metadata = (field, unit, display_transform, comparison_scope, bound_policy)
     numeric = _numeric(values)
     _validate_values(numeric, resolved)
     is_constant = bool(np.all(numeric == numeric[0]))
@@ -186,21 +180,6 @@ def _semantic(value: FieldMapSemantic | str) -> FieldMapSemantic:
     except ValueError as error:
         msg = f"Unsupported field-map semantic {value!r}."
         raise ValueError(msg) from error
-
-
-def _metadata(field: str, unit: str, transform: str, scope: str | None, policy: str) -> tuple[str, str, str, str | None, str]:
-    """Validate exact presentation metadata."""
-    for label, value in (("field", field), ("unit", unit), ("display_transform", transform), ("bound_policy", policy)):
-        if not isinstance(value, str):
-            msg = f"{label} must be text."
-            raise TypeError(msg)
-        if value != value.strip():
-            msg = f"{label} must not have surrounding whitespace."
-            raise ValueError(msg)
-    if scope is not None and (not isinstance(scope, str) or not scope or scope != scope.strip()):
-        msg = "comparison_scope must be non-empty text without surrounding whitespace or None."
-        raise ValueError(msg)
-    return field, unit, transform, scope, policy
 
 
 def _numeric(values: Sequence[object] | np.ndarray) -> np.ndarray:
@@ -538,39 +517,6 @@ def _constant(values: np.ndarray, metadata: tuple[str, str, str, str | None, str
     )
 
 
-def _categorical(
-    values: Sequence[object] | np.ndarray, metadata: tuple[str, str, str, str | None, str], categories: Sequence[object] | None, override: str | None
-) -> FieldMapDefinition:
-    """Build actual-category state without artificial eleven-color expansion."""
-    field, unit, transform, scope, policy = metadata
-    source = tuple(categories) if categories is not None else tuple(np.asarray(values, dtype=object).reshape(-1))
-    labels = tuple(dict.fromkeys(str(value) for value in source))
-    if not labels or any(not label or label != label.strip() for label in labels):
-        msg = "Categorical labels must be non-empty text without surrounding whitespace."
-        raise ValueError(msg)
-    if categories is not None and len(labels) != len(source):
-        msg = "Declared categorical labels must be unique."
-        raise ValueError(msg)
-    count = len(labels)
-    boundaries = _readonly(np.arange(count + 1, dtype=np.float64) - 0.5)
-    cmap = _new_semantic_colormap(_colormap_name(FieldMapSemantic.CATEGORICAL, field, override), count)
-    return FieldMapDefinition(
-        FieldMapSemantic.CATEGORICAL,
-        field,
-        unit,
-        transform,
-        scope,
-        policy,
-        "neither",
-        False,
-        boundaries,
-        cmap,
-        BoundaryNorm(boundaries, cmap.N, clip=True),
-        _readonly(np.arange(count, dtype=np.float64)),
-        labels,
-    )
-
-
 def _continuous(
     semantic: FieldMapSemantic,
     metadata: tuple[str, str, str, str | None, str],
@@ -624,12 +570,11 @@ def _colormap_name(semantic: FieldMapSemantic, field: str, override: str | None)
         return visual_semantics.field_visual_semantics(field or "error", role="absolute_error").colormap
     if semantic is FieldMapSemantic.RELATIVE_ERROR:
         return "magma"
-    if semantic is FieldMapSemantic.CATEGORICAL:
-        return "tab20"
     return visual_semantics.field_visual_semantics(field or "scalar").colormap
 
 
 def _readonly(values: Sequence[float] | np.ndarray) -> np.ndarray:
-    """Return one immutable bytes-backed float64 array."""
-    source = np.ascontiguousarray(values, dtype=np.float64)
-    return np.frombuffer(source.tobytes(order="C"), dtype=np.float64).reshape(source.shape)
+    """Return a read-only float64 copy."""
+    array = np.array(values, dtype=np.float64)
+    array.setflags(write=False)
+    return array

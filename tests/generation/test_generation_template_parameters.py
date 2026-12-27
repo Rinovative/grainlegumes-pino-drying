@@ -3,6 +3,7 @@
 Responsibilities:
   - Check that every name Generation passes with -pname is a global parameter of the configured transient template
   - Check that the configured package-fixed values the command passes reproduce the template's own defaults in SI units
+  - Check that the configured humidity clip is the one the template writes out
 
 Design principles:
   - Read dmodel.xml from the .mph zip with the standard library; no COMSOL and no unit library
@@ -62,6 +63,17 @@ def test_every_passed_parameter_is_a_global_parameter_of_the_template() -> None:
     parameters = _template_parameters()
     assert len(set(passed)) == len(passed)
     assert [name for name in passed if name not in parameters] == []
+
+
+def test_the_configured_humidity_clip_is_the_one_written_out_in_the_template(generation_config_factory: Any) -> None:
+    """The bounds are no parameters: the template holds them as numbers, and Python computes its equilibrium with the configured ones."""
+    config_path, _template = generation_config_factory(simulation_profile="transient_drying")
+    science = generation.cases.config.load_campaign_config(config_path).batches[0].scientific_values
+    with zipfile.ZipFile(_REPOSITORY / yaml.safe_load(_PROFILE.read_text(encoding="utf-8"))["template"]) as archive:
+        clip = re.search(r'"min\(max\(mt\.phi,([^)]+)\),([^)]+)\)"', archive.read("dmodel.xml").decode("utf-8"))
+    assert clip is not None
+    fixed = science["scientific_fixed_values"]
+    assert (fixed["phi_clip_min"], fixed["phi_clip_max"]) == tuple(float(bound) for bound in clip.groups())
 
 
 def test_configured_fixed_values_reproduce_the_template_defaults(generation_config_factory: Any) -> None:

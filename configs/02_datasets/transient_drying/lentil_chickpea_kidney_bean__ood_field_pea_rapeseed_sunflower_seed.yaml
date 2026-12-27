@@ -1,22 +1,13 @@
 # Role: Dataset plan of the transient production set: three materials in distribution with parameter OOD; field_pea, rapeseed and sunflower_seed as material OOD. Edit: only to change the production set.
 schema_kind: dataset_plan
 task: transient_drying
-materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design.
-  lentil: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 32}
-  chickpea: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 32}
-  kidney_bean: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 32}
+materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design. parameter_ood case i is the twin of test point i mod test: that case with one unit of the registry, taken in turn, outside its range.
+  lentil: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
+  chickpea: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
+  kidney_bean: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
   field_pea: {role: ood, test: 32}
   rapeseed: {role: ood, test: 32}
   sunflower_seed: {role: ood, test: 32}
-parameter_ood_units:  # Named OOD units; the parameter_ood points of each material take them in turn (32 points, 4 per unit). The ordered list is part of that design: another list draws other cases. Default list, not yet decided for production.
-  - T_in_base
-  - omega_in_base
-  - initial_moisture.mean_db
-  - two_compartment_kinetics
-  - density_calibration
-  - kappa_mean
-  - kappa_cv
-  - airflow.superficial_velocity
 generation:
   seed_base: 9200  # Generation root of the transient task; every design seed derives from it, the material and the design kind.
   minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.

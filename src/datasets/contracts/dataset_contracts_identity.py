@@ -1,9 +1,9 @@
-"""Define and verify persisted final-dataset and split identity contracts.
+"""Define the persisted identity contracts of final Datasets.
 
 Responsibilities:
-  - Validate the single current task-aware training-dataset schema
+  - Build and validate the single current steady training-dataset payload
   - Own the schema kind and version of the Dataset manifest and of the steady source-selection identity
-  - Compute stable package, case, dataset, and split-membership fingerprints
+  - Compute stable package and dataset fingerprints
   - Project an admitted manifest into the binding every runtime Dataset carries
   - Refuse an Evaluation Dataset on another coordinate grid than the Train Dataset
   - Bind persisted tensors and ordered sample identities to task contracts
@@ -11,7 +11,7 @@ Responsibilities:
 
 Design principles:
   - Identity is content-addressed, deterministic, and fail-closed
-  - Fingerprints are computed before publication and verified on consumption
+  - The builder computes the steady fingerprint; the payload digest of the package manifest binds it with its tensors
   - Ordered membership remains distinct from dataset-level content identity
 
 This module does NOT:
@@ -29,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
-from src import common, domain
+from src import common
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 DATASET_PACKAGE_SCHEMA_KIND: Final = "dataset_selection_manifest"
 SOURCE_SELECTION_SCHEMA_KIND: Final = "dataset_source_selection"
 TRAINING_DATASET_SCHEMA_KIND = "dataset_steady_tensor_payload"
-CASE_FINGERPRINT_VERSION = 1
 TRAINING_TENSOR_DTYPE: Final = "float32"
 _SHA256_HEX_LENGTH = 64
 _TENSOR_HASH_CHUNK_BYTES = 8 * 1024 * 1024
@@ -50,7 +49,6 @@ _DATASET_CONVERSION_CONTRACTS: Final = {
     "steady_flow": {
         "schema_kind": "dataset_conversion_contract",
         "tensor_dtype": TRAINING_TENSOR_DTYPE,
-        "case_fingerprint_version": CASE_FINGERPRINT_VERSION,
         "permeability_representation": {
             "Kxx": "log10",
             "Kxy": "Kxy/sqrt(Kxx*Kyy)",
@@ -78,11 +76,8 @@ _REQUIRED_KEYS = frozenset(
         "spatial_shape",
         "sample_ids",
         "source_selection_identity",
-        "source_identities",
         "source_metadata",
         "source_provenance",
-        "case_fingerprints",
-        "tensor_metadata",
         "inputs",
         "outputs",
         "dataset_fingerprint",
@@ -384,10 +379,6 @@ def _update_hash(hasher: Any, value: bytes) -> None:
     hasher.update(value)
 
 
-def _tensor_dtype(tensor: Tensor) -> str:
-    return str(tensor.dtype).removeprefix("torch.")
-
-
 def _update_tensor_hash(hasher: Any, tensor: Tensor) -> None:
     import torch  # noqa: PLC0415
 
@@ -425,72 +416,25 @@ def _require_sha256(value: Any, *, label: str) -> str:
     return digest
 
 
-def _require_string_sequence(value: Any, *, label: str, unique: bool) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)):
-        msg = f"{label} must be a list or tuple of strings."
-        raise TypeError(msg)
-    values = tuple(_require_non_empty_string(item, label=f"{label}[{index}]") for index, item in enumerate(value))
-    if unique and len(values) != len(set(values)):
-        duplicates = sorted({item for item in values if values.count(item) > 1})
-        msg = f"{label} contains duplicate identifiers: {duplicates}."
-        raise ValueError(msg)
-    return values
+def _json_mapping_copy(value: Mapping[str, Any], *, label: str) -> dict[str, Any]:
+    return json.loads(_canonical_json(dict(value), label=label).decode("utf-8"))
 
 
-def _require_sha256_sequence(value: Any, *, label: str) -> tuple[str, ...]:
-    values = _require_string_sequence(value, label=label, unique=False)
-    return tuple(_require_sha256(item, label=f"{label}[{index}]") for index, item in enumerate(values))
-
-
-def _require_positive_int(value: Any, *, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        msg = f"{label} must be an integer."
-        raise TypeError(msg)
-    if value <= 0:
-        msg = f"{label} must be positive, got {value}."
-        raise ValueError(msg)
-    return value
-
-
-def _require_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        msg = f"{label} must be a mapping."
-        raise TypeError(msg)
-    return value
-
-
-def _json_mapping_copy(value: Any, *, label: str) -> dict[str, Any]:
-    mapping = dict(_require_mapping(value, label=label))
-    return json.loads(_canonical_json(mapping, label=label).decode("utf-8"))
-
-
-def _require_tensor(value: Any, *, label: str, rank: int) -> Tensor:
+def _require_tensor(value: Any, *, label: str, shape: tuple[int, ...]) -> None:
+    """Require one float32 tensor of exactly this shape with finite values only."""
     import torch  # noqa: PLC0415
 
-    if not isinstance(value, torch.Tensor):
-        msg = f"{label} must be a torch.Tensor."
+    if not isinstance(value, torch.Tensor) or str(value.dtype) != f"torch.{TRAINING_TENSOR_DTYPE}":
+        msg = f"{label} must be a torch.Tensor of dtype torch.{TRAINING_TENSOR_DTYPE}."
         raise TypeError(msg)
-    tensor = value
-    if tensor.layout != torch.strided:
-        msg = f"{label} must be a dense strided tensor."
-        raise TypeError(msg)
-    if tensor.ndim != rank:
-        msg = f"{label} must have rank {rank}, got shape {tuple(tensor.shape)}."
+    if tuple(value.shape) != shape:
+        msg = f"{label} must have shape {shape}, got {tuple(value.shape)}."
         raise ValueError(msg)
-    if _tensor_dtype(tensor) != TRAINING_TENSOR_DTYPE:
-        msg = f"{label} must use torch.{TRAINING_TENSOR_DTYPE}, got {tensor.dtype}."
-        raise TypeError(msg)
-    cpu_tensor = tensor.detach().cpu()
-    flat = cpu_tensor.reshape(-1)
+    flat = value.reshape(-1)
     for offset in range(0, flat.numel(), _FINITE_CHECK_CHUNK_ELEMENTS):
         if not bool(torch.isfinite(flat[offset : offset + _FINITE_CHECK_CHUNK_ELEMENTS]).all().item()):
             msg = f"{label} must contain only finite values."
             raise ValueError(msg)
-    return cpu_tensor
-
-
-def _tensor_metadata(tensor: Tensor) -> dict[str, Any]:
-    return {"dtype": _tensor_dtype(tensor), "shape": list(tensor.shape)}
 
 
 def _require_exact_keys(payload: Mapping[str, Any], *, label: str) -> None:
@@ -501,122 +445,14 @@ def _require_exact_keys(payload: Mapping[str, Any], *, label: str) -> None:
         raise ValueError(msg)
 
 
-def validate_dataset_data_contract_digest(
-    value: Any,
-    *,
-    task: TaskSpec,
-    label: str = "Dataset data_contract_digest",
-) -> str:
-    """
-    Admit one persisted digest against the task's learned-data contract.
-
-    Parameters
-    ----------
-    value : Any
-        Persisted digest from a dataset payload, identity, or metadata package.
-    task : TaskSpec
-        Authoritative current task whose learned-data contract must match.
-    label : str, optional
-        Evidence label used in validation errors.
-
-    Returns
-    -------
-    str
-        The exact admitted persisted digest.
-
-    Raises
-    ------
-    TypeError
-        If ``value`` is not a non-empty string.
-    ValueError
-        If ``value`` is not a SHA-256 digest or is not bound to the current
-        learned-data contract.
-
-    Notes
-    -----
-    Datasets persist only ``TaskSpec.data_contract_digest``; any other digest
-    is rejected.
-
-    """
-    digest = _require_sha256(value, label=label)
-    if digest != task.data_contract_digest:
-        msg = f"{label} is not compatible with the learned-data contract for task {task.id!r}."
-        raise ValueError(msg)
-    return digest
-
-
-def _validate_task_header(payload: Mapping[str, Any], task: TaskSpec, *, label: str) -> None:
-    if payload.get("schema_kind") != TRAINING_DATASET_SCHEMA_KIND:
-        msg = f"{label} schema_kind must be {TRAINING_DATASET_SCHEMA_KIND!r}."
-        raise ValueError(msg)
-    if payload.get("task") != task.id:
-        msg = f"{label} task must be {task.id!r}, got {payload.get('task')!r}."
-        raise ValueError(msg)
-    validate_dataset_data_contract_digest(
-        payload.get("data_contract_digest"),
-        task=task,
-        label=f"{label}.data_contract_digest",
-    )
-    fields = _require_mapping(payload.get("fields"), label=f"{label}.fields")
-    if set(fields) != {"inputs", "outputs"}:
-        msg = f"{label}.fields must contain exactly 'inputs' and 'outputs'."
-        raise ValueError(msg)
-    inputs = _require_string_sequence(fields["inputs"], label=f"{label}.fields.inputs", unique=True)
-    outputs = _require_string_sequence(fields["outputs"], label=f"{label}.fields.outputs", unique=True)
-    domain.field_sets.validate_ordered_fields(inputs, task.input_names, label=f"{label}.fields.inputs")
-    domain.field_sets.validate_ordered_fields(outputs, task.output_names, label=f"{label}.fields.outputs")
-    layout = _require_string_sequence(payload.get("tensor_layout"), label=f"{label}.tensor_layout", unique=True)
-    if layout != task.tensor_layout:
-        msg = f"{label}.tensor_layout must equal {list(task.tensor_layout)}, got {list(layout)}."
-        raise ValueError(msg)
-
-
-def compute_case_fingerprint(
-    *,
-    task: TaskSpec,
-    case_id: str,
-    source_identity: Mapping[str, Any],
-    source_metadata: Mapping[str, Any],
-    inputs: Tensor,
-    outputs: Tensor,
-) -> str:
-    """Compute one in-memory scientific case fingerprint without persistence."""
-    normalized_case_id = _require_non_empty_string(case_id, label="case_id")
-    rank = len(task.tensor_layout) - 1
-    normalized_inputs = _require_tensor(inputs, label="case inputs", rank=rank)
-    normalized_outputs = _require_tensor(outputs, label="case outputs", rank=rank)
-    if normalized_inputs.shape[0] != task.in_channels or normalized_outputs.shape[0] != task.out_channels:
-        msg = "Case tensor channel counts do not match the task contract."
-        raise ValueError(msg)
-    if normalized_inputs.shape[1:] != normalized_outputs.shape[1:]:
-        msg = "Case input/output spatial shapes differ."
-        raise ValueError(msg)
-    if normalized_inputs.dtype != normalized_outputs.dtype:
-        msg = "Case input/output tensor dtypes differ."
-        raise ValueError(msg)
-    metadata = {
-        "case_fingerprint_version": CASE_FINGERPRINT_VERSION,
+def _task_header(task: TaskSpec) -> dict[str, Any]:
+    """Return the payload fields that name the schema and the task's learned-data contract."""
+    return {
+        "schema_kind": TRAINING_DATASET_SCHEMA_KIND,
         "task": task.id,
         "data_contract_digest": task.data_contract_digest,
         "fields": {"inputs": list(task.input_names), "outputs": list(task.output_names)},
-        "tensor_layout": list(task.tensor_layout[1:]),
-        "case_id": normalized_case_id,
-        "source_identity": _json_mapping_copy(source_identity, label="source_identity"),
-        "source_metadata": _json_mapping_copy(source_metadata, label="source_metadata"),
-        "tensor_metadata": {
-            "inputs": _tensor_metadata(normalized_inputs),
-            "outputs": _tensor_metadata(normalized_outputs),
-        },
-    }
-    return _content_fingerprint(metadata, (("inputs", normalized_inputs), ("outputs", normalized_outputs)))
-
-
-def _training_fingerprint_metadata(
-    payload: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Select payload metadata while excluding source provenance and locators."""
-    return {
-        key: value for key, value in payload.items() if key not in {"inputs", "outputs", "dataset_fingerprint", "dataset_id", "source_provenance"}
+        "tensor_layout": list(task.tensor_layout),
     }
 
 
@@ -626,219 +462,80 @@ def build_training_dataset_payload(
     dataset_id: str,
     sample_ids: Sequence[str],
     source_selection_identity: Mapping[str, Any],
-    source_identities: Sequence[Mapping[str, Any]],
     source_metadata: Sequence[Mapping[str, Any]],
     source_provenance: Mapping[str, Any],
-    case_fingerprints: Sequence[str],
     inputs: Tensor,
     outputs: Tensor,
 ) -> dict[str, Any]:
-    """Build the only maintained final training-dataset payload."""
-    normalized_dataset_id = _require_non_empty_string(dataset_id, label="dataset_id")
-    normalized_sample_ids = _require_string_sequence(sample_ids, label="sample_ids", unique=True)
-    normalized_case_fingerprints = _require_sha256_sequence(case_fingerprints, label="case_fingerprints")
-    normalized_selection_identity = _json_mapping_copy(source_selection_identity, label="source_selection_identity")
-    if (
-        set(normalized_selection_identity) != {"schema_kind", "source_cases"}
-        or normalized_selection_identity["schema_kind"] != SOURCE_SELECTION_SCHEMA_KIND
-        or not isinstance(normalized_selection_identity["source_cases"], list)
-        or len(normalized_selection_identity["source_cases"]) != len(normalized_sample_ids)
-    ):
-        msg = "Steady Dataset source selection identity is invalid."
-        raise ValueError(msg)
-    normalized_sources = [_json_mapping_copy(value, label=f"source_identities[{index}]") for index, value in enumerate(source_identities)]
-    normalized_metadata = [_json_mapping_copy(value, label=f"source_metadata[{index}]") for index, value in enumerate(source_metadata)]
-    normalized_provenance = _json_mapping_copy(source_provenance, label="source_provenance")
-    if normalized_selection_identity["source_cases"] != normalized_provenance.get("source_case_identities"):
-        msg = "Steady payload selection identity disagrees with Dataset provenance."
-        raise ValueError(msg)
-    sample_count = len(normalized_sample_ids)
-    if sample_count <= 0:
-        msg = "Training datasets must contain at least one sample."
-        raise ValueError(msg)
-    if not (len(normalized_sources) == len(normalized_metadata) == len(normalized_case_fingerprints) == sample_count):
-        msg = "sample_ids, source identities, source metadata, and case fingerprints must align one-to-one."
-        raise ValueError(msg)
-    rank = len(task.tensor_layout)
-    normalized_inputs = _require_tensor(inputs, label="inputs", rank=rank)
-    normalized_outputs = _require_tensor(outputs, label="outputs", rank=rank)
-    if normalized_inputs.shape[0] != sample_count or normalized_outputs.shape[0] != sample_count:
-        msg = f"Dataset tensor sample counts must equal {sample_count}."
-        raise ValueError(msg)
-    if normalized_inputs.shape[1] != task.in_channels or normalized_outputs.shape[1] != task.out_channels:
-        msg = "Dataset tensor channel counts do not match the task contract."
-        raise ValueError(msg)
-    if normalized_inputs.shape[2:] != normalized_outputs.shape[2:]:
-        msg = "Dataset input/output spatial shapes differ."
-        raise ValueError(msg)
-    if normalized_inputs.dtype != normalized_outputs.dtype:
-        msg = "Dataset input/output tensor dtypes differ."
-        raise ValueError(msg)
+    """Build and validate the only maintained final training-dataset payload."""
     payload: dict[str, Any] = {
-        "schema_kind": TRAINING_DATASET_SCHEMA_KIND,
-        "dataset_id": normalized_dataset_id,
-        "task": task.id,
-        "data_contract_digest": task.data_contract_digest,
-        "fields": {"inputs": list(task.input_names), "outputs": list(task.output_names)},
-        "tensor_layout": list(task.tensor_layout),
-        "sample_count": sample_count,
-        "spatial_shape": list(normalized_inputs.shape[2:]),
-        "sample_ids": list(normalized_sample_ids),
-        "source_selection_identity": normalized_selection_identity,
-        "source_identities": normalized_sources,
-        "source_metadata": normalized_metadata,
-        "source_provenance": normalized_provenance,
-        "case_fingerprints": list(normalized_case_fingerprints),
-        "tensor_metadata": {
-            "inputs": _tensor_metadata(normalized_inputs),
-            "outputs": _tensor_metadata(normalized_outputs),
-        },
-        "inputs": normalized_inputs,
-        "outputs": normalized_outputs,
-        "dataset_fingerprint": "",
+        **_task_header(task),
+        "dataset_id": dataset_id,
+        "sample_count": len(sample_ids),
+        "spatial_shape": list(inputs.shape[2:]),
+        "sample_ids": list(sample_ids),
+        "source_selection_identity": _json_mapping_copy(source_selection_identity, label="source_selection_identity"),
+        "source_metadata": [_json_mapping_copy(value, label=f"source_metadata[{index}]") for index, value in enumerate(source_metadata)],
+        "source_provenance": _json_mapping_copy(source_provenance, label="source_provenance"),
+        "inputs": inputs,
+        "outputs": outputs,
     }
-    fingerprint_metadata = _training_fingerprint_metadata(payload)
     payload["dataset_fingerprint"] = _content_fingerprint(
-        fingerprint_metadata,
-        (("inputs", normalized_inputs), ("outputs", normalized_outputs)),
+        {key: value for key, value in payload.items() if key not in {"inputs", "outputs", "dataset_id", "source_provenance"}},
+        (("inputs", inputs), ("outputs", outputs)),
     )
     validate_training_dataset_payload(payload, task=task)
     return payload
 
 
-def validate_training_dataset_payload(
-    payload: Any,
-    *,
-    task: TaskSpec,
-    verify_content: bool = False,
-) -> DatasetIdentity:
-    """Validate one training dataset and optionally rehash all content."""
-    mapping = _require_mapping(payload, label="Training dataset")
-    _require_exact_keys(mapping, label="Training dataset")
-    _validate_task_header(mapping, task, label="Training dataset")
-    dataset_id = _require_non_empty_string(mapping.get("dataset_id"), label="Training dataset.dataset_id")
-    sample_count = _require_positive_int(mapping.get("sample_count"), label="Training dataset.sample_count")
-    sample_ids = _require_string_sequence(mapping.get("sample_ids"), label="Training dataset.sample_ids", unique=True)
-    if len(sample_ids) != sample_count:
-        msg = f"Training dataset sample_count={sample_count} does not match {len(sample_ids)} sample_ids."
-        raise ValueError(msg)
-    source_selection_identity = _json_mapping_copy(mapping.get("source_selection_identity"), label="source_selection_identity")
-    if (
-        set(source_selection_identity) != {"schema_kind", "source_cases"}
-        or source_selection_identity["schema_kind"] != SOURCE_SELECTION_SCHEMA_KIND
-        or not isinstance(source_selection_identity["source_cases"], list)
-        or len(source_selection_identity["source_cases"]) != sample_count
-    ):
-        msg_0 = "Steady Dataset source selection identity is invalid."
-        message = msg_0
-        raise ValueError(message)
-    source_identities = mapping.get("source_identities")
-    source_metadata = mapping.get("source_metadata")
-    if not isinstance(source_identities, (list, tuple)) or len(source_identities) != sample_count:
-        msg = "Training dataset.source_identities must align one-to-one with sample_ids."
-        raise ValueError(msg)
-    if not isinstance(source_metadata, (list, tuple)) or len(source_metadata) != sample_count:
-        msg = "Training dataset.source_metadata must align one-to-one with sample_ids."
-        raise ValueError(msg)
-    normalized_sources = [
-        _json_mapping_copy(value, label=f"Training dataset.source_identities[{index}]") for index, value in enumerate(source_identities)
-    ]
-    normalized_metadata = [
-        _json_mapping_copy(value, label=f"Training dataset.source_metadata[{index}]") for index, value in enumerate(source_metadata)
-    ]
-    source_provenance = _json_mapping_copy(
-        mapping.get("source_provenance"),
-        label="Training dataset.source_provenance",
-    )
-    if source_selection_identity["source_cases"] != source_provenance.get("source_case_identities"):
-        msg_0 = "Steady payload selection identity disagrees with Dataset provenance."
-        message = msg_0
-        raise ValueError(message)
-    case_fingerprints = _require_sha256_sequence(
-        mapping.get("case_fingerprints"),
-        label="Training dataset.case_fingerprints",
-    )
-    if len(case_fingerprints) != sample_count:
-        msg = "Training dataset.case_fingerprints must align one-to-one with sample_ids."
-        raise ValueError(msg)
-    rank = len(task.tensor_layout)
-    inputs = _require_tensor(mapping.get("inputs"), label="Training dataset.inputs", rank=rank)
-    outputs = _require_tensor(mapping.get("outputs"), label="Training dataset.outputs", rank=rank)
-    if inputs.shape[0] != sample_count or outputs.shape[0] != sample_count:
-        msg = f"Training dataset tensor sample counts must equal {sample_count}."
-        raise ValueError(msg)
-    if inputs.shape[1] != task.in_channels or outputs.shape[1] != task.out_channels:
-        msg = "Training dataset tensor channel counts do not match task fields."
-        raise ValueError(msg)
-    if inputs.shape[2:] != outputs.shape[2:]:
-        msg = "Training dataset input/output spatial shapes differ."
-        raise ValueError(msg)
-    spatial_shape_value = mapping.get("spatial_shape")
-    if not isinstance(spatial_shape_value, (list, tuple)) or len(spatial_shape_value) != rank - 2:
-        msg = f"Training dataset.spatial_shape must contain exactly {rank - 2} dimensions."
-        raise ValueError(msg)
-    spatial_shape = tuple(_require_positive_int(value, label="spatial_shape") for value in spatial_shape_value)
-    if tuple(inputs.shape[2:]) != spatial_shape:
-        msg = f"Training dataset spatial_shape {spatial_shape} does not match tensors {tuple(inputs.shape[2:])}."
-        raise ValueError(msg)
-    tensor_metadata = _require_mapping(mapping.get("tensor_metadata"), label="Training dataset.tensor_metadata")
-    expected_tensor_metadata = {"inputs": _tensor_metadata(inputs), "outputs": _tensor_metadata(outputs)}
-    if dict(tensor_metadata) != expected_tensor_metadata:
-        msg = "Training dataset tensor_metadata does not match its tensors."
-        raise ValueError(msg)
-    fingerprint = _require_sha256(mapping.get("dataset_fingerprint"), label="Training dataset.dataset_fingerprint")
-    if verify_content:
-        normalized_mapping = dict(mapping)
-        normalized_mapping["source_selection_identity"] = source_selection_identity
-        normalized_mapping["source_identities"] = normalized_sources
-        normalized_mapping["source_metadata"] = normalized_metadata
-        normalized_mapping["source_provenance"] = source_provenance
-        fingerprint_metadata = _training_fingerprint_metadata(normalized_mapping)
-        expected = _content_fingerprint(fingerprint_metadata, (("inputs", inputs), ("outputs", outputs)))
-        if fingerprint != expected:
-            msg = f"Training dataset fingerprint mismatch for {dataset_id!r}."
+def validate_training_dataset_payload(payload: Mapping[str, Any], *, task: TaskSpec) -> DatasetIdentity:
+    """
+    Validate one training dataset and return the identity it states.
+
+    The stated fingerprint is taken as recorded: the builder computes it, and the package manifest's payload
+    digest binds the file that holds it together with its tensors.
+
+    Raises
+    ------
+    TypeError
+        If a tensor is no dense float32 tensor.
+    ValueError
+        If the keys or the task contract differ, sample IDs repeat, a part does not align with the sample IDs,
+        or a tensor has another shape or a non-finite value.
+
+    """
+    _require_exact_keys(payload, label="Training dataset")
+    for key, expected in _task_header(task).items():
+        if payload[key] != expected:
+            msg = f"Training dataset {key} does not match the current contract of task {task.id!r}."
             raise ValueError(msg)
-    return DatasetIdentity(
-        dataset_id=dataset_id,
-        task=task.id,
-        data_contract_digest=str(mapping["data_contract_digest"]),
-        fingerprint=fingerprint,
-        sample_ids=sample_ids,
-        sample_count=sample_count,
-        spatial_shape=spatial_shape,
-        source_selection_identity=source_selection_identity,
-        source_metadata=tuple(normalized_metadata),
-        source_provenance=source_provenance,
-    )
-
-
-def membership_digest(
-    *,
-    role: str,
-    dataset_fingerprint: str,
-    sample_ids: Sequence[str],
-    indices: Sequence[int],
-) -> str:
-    """Hash exact ordered split membership against one dataset fingerprint."""
-    normalized_role = _require_non_empty_string(role, label="role")
-    normalized_fingerprint = _require_sha256(dataset_fingerprint, label="dataset_fingerprint")
-    normalized_sample_ids = _require_string_sequence(sample_ids, label="sample_ids", unique=True)
-    normalized_indices: list[int] = []
-    for position, value in enumerate(indices):
-        if isinstance(value, bool) or not isinstance(value, int):
-            msg = f"indices[{position}] must be an integer."
-            raise TypeError(msg)
-        if value < 0 or value >= len(normalized_sample_ids):
-            msg = f"indices[{position}]={value} is out of bounds for {len(normalized_sample_ids)} sample_ids."
-            raise IndexError(msg)
-        normalized_indices.append(value)
-    if len(normalized_indices) != len(set(normalized_indices)):
-        msg = "indices must not contain duplicates."
+    sample_ids = tuple(payload["sample_ids"])
+    if len(sample_ids) != len(set(sample_ids)):
+        msg = "Training dataset.sample_ids contains duplicate identifiers."
         raise ValueError(msg)
-    content = {
-        "role": normalized_role,
-        "dataset_fingerprint": normalized_fingerprint,
-        "indices": normalized_indices,
-        "sample_ids": [normalized_sample_ids[index] for index in normalized_indices],
-    }
-    return hashlib.sha256(_canonical_json(content, label="Membership payload")).hexdigest()
+    selection, metadata, provenance = payload["source_selection_identity"], payload["source_metadata"], payload["source_provenance"]
+    if not sample_ids or payload["sample_count"] != len(sample_ids) or len(metadata) != len(sample_ids):
+        msg = "Training dataset sample_count and source_metadata must align one-to-one with its non-empty sample_ids."
+        raise ValueError(msg)
+    if (
+        selection["schema_kind"] != SOURCE_SELECTION_SCHEMA_KIND
+        or len(selection["source_cases"]) != len(sample_ids)
+        or selection["source_cases"] != provenance["source_case_identities"]
+    ):
+        msg = "Steady payload selection identity disagrees with its samples or Dataset provenance."
+        raise ValueError(msg)
+    spatial_shape = tuple(payload["spatial_shape"])
+    for key, channels in (("inputs", task.in_channels), ("outputs", task.out_channels)):
+        _require_tensor(payload[key], label=f"Training dataset.{key}", shape=(len(sample_ids), channels, *spatial_shape))
+    return DatasetIdentity(
+        dataset_id=payload["dataset_id"],
+        task=task.id,
+        data_contract_digest=task.data_contract_digest,
+        fingerprint=payload["dataset_fingerprint"],
+        sample_ids=sample_ids,
+        sample_count=len(sample_ids),
+        spatial_shape=spatial_shape,
+        source_selection_identity=selection,
+        source_metadata=tuple(metadata),
+        source_provenance=provenance,
+    )

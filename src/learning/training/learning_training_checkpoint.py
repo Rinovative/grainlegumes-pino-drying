@@ -3,21 +3,17 @@
 Responsibilities:
   - Define the current checkpoint schema and run-identity binding
   - Capture model, optimizer, schedule, loss, RNG, unit sampler, stage budget, and optional adapter and weight-average state
-  - Name the weights a best checkpoint holds, the current or the averaged ones, and bind a saved average to the model's
-    parameters and the committed updates
+  - Name the weights a best checkpoint holds, the current or the averaged ones
   - Decide from the admitted config whether a run's best keeps the full training state
   - Keep schedule state out of a teacher handoff source, so a continuation inherits only optimizer state
-  - Validate the unit sampler's epoch order and committed group position as the exact continuation point
-  - Validate checkpoint identity before mutating runtime objects
+  - Validate a checkpoint's kind, role, key set and identity before mutating runtime objects
   - Admit a checkpoint only in the numerical environment it was produced in, a continuation source in its SIF too
     (native only natively) while reading admits a native and a container checkpoint alike, and refuse another
     environment as an environment error when every other identity field matches
-  - Carry the committed training-work counts across resume; the global step equals their optimizer steps
-  - Validate the objective history: a finite value exactly at eligible validation points, the best among them
+  - Carry the committed training-work counts across resume
   - Record a stage's divergence in its terminal last checkpoint, so a resume finalizes it instead of training on
   - Publish best and last checkpoints through atomic replacement, a new best together with its last; a failed write
-    before their renames keeps the previous pair and stays an ``OSError``, also one torch hides in its archive writer,
-    while a failure between their renames, which leaves a pair no resume admits, is terminal
+    before their renames keeps the previous pair and stays an ``OSError``, also one torch hides in its archive writer
   - Declare the per-task model projection and the training projection that includes it
   - Bind run identity to the producer digests a resolved config records, never to the running code
 
@@ -26,7 +22,8 @@ Design principles:
   - ``best_checkpoint.pt`` is the inference and artifact source; it carries the full state only
     as the matched-A0 teacher handoff source and evaluation state otherwise
   - Resume continues at the saved update-group boundary, an epoch end or inside an epoch
-  - Missing, extra, or mismatched state fails closed before runtime restoration; an unreadable file is a contract error
+  - :func:`make_checkpoint` alone writes the content; a reader checks what binds it to the run, not each value again
+  - Missing, extra, or mismatched state fails closed before runtime restoration; a failed restore ends the attempt
 
 This module does NOT:
   - Allocate run directories, choose resume policy, or validate mutable run status
@@ -38,14 +35,12 @@ from __future__ import annotations
 
 import copy
 import importlib.util
-import io
 import json
 import math
 import os
 import random
 import sys
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Mapping
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -67,10 +62,7 @@ if TYPE_CHECKING:
 
 CheckpointRole = Literal["best", "last"]
 CheckpointPayloadKind = Literal["full", "evaluation"]
-CHECKPOINT_SCHEMA_KIND = "experiment_training_checkpoint"
-# The RuntimeError text torch's CPU allocator raises when the host refuses an allocation: CAFFE_ENFORCE in
-# c10/core/impl/alloc_cpu.cpp (torch/lib/libc10.so), verified in the installed torch 2.4.1.
-_CPU_ALLOCATOR_OUT_OF_MEMORY: Final = "DefaultCPUAllocator: can't allocate memory"
+CHECKPOINT_SCHEMA_KIND = "experiment_training_checkpoint_v2"
 _SHA256_LENGTH: Final = 64
 _CHECKPOINT_IDENTITY_KEYS: Final = frozenset(
     {
@@ -85,6 +77,19 @@ _CHECKPOINT_IDENTITY_KEYS: Final = frozenset(
         "normalizer_sha256",
         "numerical_environment",
         "objective",
+    }
+)
+_NUMERICAL_ENVIRONMENT_KEYS: Final = frozenset(
+    {
+        "python",
+        "numpy",
+        "torch",
+        "neuraloperator",
+        "scipy",
+        "h5py",
+        "torch_cuda_build",
+        "neuraloperator_implementation_sha256",
+        "sif_sha256",
     }
 )
 _TRAINING_IDENTITY_CONTRACT: Final = {
@@ -118,7 +123,8 @@ _CONFIG_PROVENANCE_ROOT_KEYS: Final = frozenset({"paths", "tracking"})
 _RUN_SEMANTIC_KEYS: Final = frozenset({"seed", "deterministic"})
 _RUN_PROVENANCE_KEYS: Final = frozenset({"device", "name", "revision", "layout"})
 _DATA_SEMANTIC_KEYS: Final = frozenset({"train_dataset", "train_subset", "material_ood_datasets", "spatial_stride", "mirror"})
-# A transient run also trains on its model steps, so another step list is another run.
+# A steady run also learns relative to its flow reference and from its inlet form, a transient one on its model steps: another value, another run.
+_STEADY_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"flow_reference", "inlet_pressure"}
 _TRANSIENT_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"time_steps_h"}
 # Evaluation accumulates sufficient statistics over the whole role, so its batch size changes no selected value.
 _DATA_EXECUTION_KEYS: Final = frozenset({"evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers"})
@@ -128,8 +134,6 @@ _MODEL_FILES: Final = (
     "common/common_code_identity.py",
     "common/common_serialization.py",
     "datasets/packages/dataset_packages_manifest.py",
-    "domain/domain_field_sets.py",
-    "domain/domain_fields.py",
     "domain/tasks/domain_task_registry.py",
     "domain/tasks/domain_task_spec.py",
     "generation/contracts/generation_contracts_descriptors.py",
@@ -139,6 +143,7 @@ _MODEL_FILES: Final = (
     "generation/contracts/generation_contracts_registry.py",
     "generation/contracts/generation_contracts_vocabulary.py",
     "learning/models/learning_models_factory.py",
+    "learning/models/learning_models_spectral.py",
 )
 _MODEL_EXEMPTIONS: Final = {
     "datasets/packages/dataset_packages_builder.py": "Dataset publication is bound by the Dataset content identity",
@@ -149,14 +154,14 @@ _MODEL_EXEMPTIONS: Final = {
     "learning/learning_device.py": "device choice; the numerical environment is bound separately",
     "learning/learning_device_policy.py": "device choice; the numerical environment is bound separately",
 }
-_STEADY_REFERENCE_EXEMPTION: Final = "steady mean-inlet-pressure reference of the shared scaling, reached only by steady encoding"
+_STEADY_REFERENCE_EXEMPTION: Final = "steady inlet-pressure and permeability reference of the shared scaling, reached only by steady encoding"
 MODEL_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
     "steady_flow": common.code_identity.CodeProjection(
         name="model_steady_flow",
         directories=_MODEL_DIRECTORIES,
         files=(
             *_MODEL_FILES,
-            # The steady scaling divides by the mean inlet pressure that the Brinkman module defines.
+            # The steady scaling divides by the mean inlet pressure and reference permeability that the Brinkman module defines.
             "domain/physics/domain_physics_boundary.py",
             "domain/physics/domain_physics_brinkman.py",
             "domain/physics/domain_physics_contracts.py",
@@ -221,6 +226,7 @@ TRAINING_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "experiments/experiments_matched_budget.py": "transient matched-budget protocol, reached through the run module dispatch",
             "learning/learning_temporal.py": "transient time-conditioning contract, reached through the loader's transient config validation",
             "domain/domain_time_axis.py": "transient model-step tolerance, reached through the loader's config validation and the loop's step check",
+            "domain/domain_moisture.py": "transient recorded laws, reached through the fixed-value reader of the transient physics loss",
         },
         includes=(MODEL_PROJECTIONS["steady_flow"],),
     ),
@@ -229,6 +235,7 @@ TRAINING_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
         directories=(*_TRAINING_DIRECTORIES, "learning/transient"),
         files=(
             *_TRAINING_FILES,
+            "domain/domain_moist_air.py",
             "domain/physics/domain_physics_contracts.py",
             "domain/physics/domain_physics_derivatives.py",
             "domain/physics/domain_physics_transient_drying.py",
@@ -263,7 +270,6 @@ _CHECKPOINT_KEYS = frozenset(
         "torch_cuda_rng_states",
         "train_sampler_state_dict",
         "training_work",
-        "update_work",
         "budget_state_dict",
         "divergence",
         "weight_average_state_dict",
@@ -271,9 +277,6 @@ _CHECKPOINT_KEYS = frozenset(
 )
 # Committed optimizer groups, supervised predictions with a gradient, units, and distinct cases summed over updates.
 TRAINING_WORK_KEYS: Final = frozenset({"optimizer_steps", "gradient_predictions", "units", "update_distinct_cases"})
-# One row per committed update, in order; its columns sum to the matching training_work counts.
-UPDATE_WORK_COLUMNS: Final = ("units", "distinct_cases", "supervised_transitions")
-_UPDATE_WORK_TOTALS: Final = (("units", "units"), ("distinct_cases", "update_distinct_cases"), ("supervised_transitions", "gradient_predictions"))
 # Only a full payload continues optimization. An evaluation payload keeps the remaining keys:
 # completed_epoch and global_step are then the epoch (possibly a budget-ended partial one) and
 # the optimizer step at which its best was evaluated, never a continuation boundary.
@@ -399,7 +402,7 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
     )
     data = _selected_config_mapping(
         config["data"],
-        semantic_keys=_TRANSIENT_DATA_SEMANTIC_KEYS if is_transient else _DATA_SEMANTIC_KEYS,
+        semantic_keys=_TRANSIENT_DATA_SEMANTIC_KEYS if is_transient else _STEADY_DATA_SEMANTIC_KEYS,
         ignored_keys=_DATA_EXECUTION_KEYS,
         label="data",
     )
@@ -435,7 +438,7 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
         payload["model_inputs"] = copy.deepcopy(config["model_inputs"])
         payload["temporal"] = copy.deepcopy(config["temporal"])
         layout = _required_mapping(config["run"], label="config run").get("layout")
-        if isinstance(layout, Mapping) and layout.get("stage") in {"b", "a1"}:
+        if isinstance(layout, Mapping) and common.paths.matched_stage(str(layout.get("stage"))) in {"b", "a1"}:
             # A continuation is only the same run when it starts from the same A0 lineage.
             payload["a0_id"] = layout["a0_id"]
     return payload
@@ -462,120 +465,19 @@ def _required_sha256(value: Any, *, label: str) -> str:
     return value
 
 
-def _require_divergence(value: object, *, role: str) -> None:
-    """Admit a divergence record: none, or the non-empty message only a last checkpoint carries."""
-    if value is not None and (role != "last" or not isinstance(value, str) or not value):
-        msg = "Checkpoint divergence must be None, or the non-empty message of a terminal last checkpoint."
-        raise ValueError(msg)
-
-
-def _validate_bound_violations(value: object) -> None:
-    """Admit one point's per-case bound evidence: state channel to simulation case id to the finite hours of its first violation."""
-    if not isinstance(value, Mapping) or not all(
-        isinstance(channel, str)
-        and channel
-        and isinstance(cases, Mapping)
-        and cases
-        and all(
-            isinstance(case_id, str) and case_id and not isinstance(hours, bool) and isinstance(hours, (int, float)) and math.isfinite(float(hours))
-            for case_id, hours in cases.items()
-        )
-        for channel, cases in value.items()
-    ):
-        msg = "Checkpoint objective_history bound_violations must map non-empty channels to non-empty case ids with finite hours."
-        raise ValueError(msg)
-
-
-def _validate_training_work(value: Any) -> dict[str, int]:
-    """Return an isolated copy of the non-negative committed training-work counts."""
-    if (
-        not isinstance(value, Mapping)
-        or set(value) != TRAINING_WORK_KEYS
-        or any(type(value[key]) is not int or value[key] < 0 for key in TRAINING_WORK_KEYS)
-    ):
-        message = f"Checkpoint training_work must hold exactly the non-negative integers {sorted(TRAINING_WORK_KEYS)}."
-        raise ValueError(message)
-    return {key: int(value[key]) for key in sorted(TRAINING_WORK_KEYS)}
-
-
-def validate_update_work(value: Any, *, training_work: Mapping[str, int]) -> list[list[int]]:
-    """
-    Return an isolated copy of the per-update :data:`UPDATE_WORK_COLUMNS` rows.
-
-    Every committed update has one row of a positive unit count, a distinct-case count
-    between one and its units, and non-negative supervised transitions; the rows number
-    ``training_work["optimizer_steps"]`` and their columns sum to the matching counts.
-
-    Raises
-    ------
-    ValueError
-        If a row is malformed or the rows disagree with ``training_work``.
-
-    """
-    rows = value if isinstance(value, list) else None
-    if rows is None or any(
-        not isinstance(row, list)
-        or len(row) != len(UPDATE_WORK_COLUMNS)
-        or any(type(item) is not int for item in row)
-        or not 1 <= row[1] <= row[0]
-        or row[2] < 0
-        for row in rows
-    ):
-        message = f"Checkpoint update_work must hold one {list(UPDATE_WORK_COLUMNS)} integer row per committed update."
-        raise ValueError(message)
-    totals = {column: sum(row[index] for row in rows) for index, column in enumerate(UPDATE_WORK_COLUMNS)}
-    if len(rows) != training_work["optimizer_steps"] or any(totals[column] != training_work[key] for column, key in _UPDATE_WORK_TOTALS):
-        message = "Checkpoint update_work disagrees with its training_work counts."
-        raise ValueError(message)
-    return [list(row) for row in rows]
-
-
-_OBJECTIVE_KEYS = frozenset({"id", "kind", "space", "fields", "reduction", "direction"})
-
-
-def _validate_objective(value: Any, *, label: str) -> dict[str, Any]:
-    """
-    Validate and isolate one exact persisted objective identity.
-
-    All six canonical fields are required, unknown fields are rejected, ordered
-    output fields must be unique, and direction is limited to minimize/maximize.
-    The returned deep copy prevents caller mutation from altering admitted state.
-    """
-    objective = _required_mapping(value, label=label)
-    missing = sorted(_OBJECTIVE_KEYS.difference(objective))
-    unknown = sorted(set(objective).difference(_OBJECTIVE_KEYS))
-    if missing or unknown:
-        msg = f"Checkpoint {label} objective keys do not match. Missing: {missing}. Unknown: {unknown}."
-        raise ValueError(msg)
-    for key in ("id", "kind", "space", "reduction"):
-        if not isinstance(objective[key], str) or not objective[key]:
-            msg = f"Checkpoint {label}.{key} must be a non-empty string."
-            raise TypeError(msg)
-    fields = objective["fields"]
-    if not isinstance(fields, list) or not fields or not all(isinstance(field, str) and field for field in fields):
-        msg = f"Checkpoint {label}.fields must be a non-empty exact field list."
-        raise TypeError(msg)
-    if len(fields) != len(set(fields)):
-        msg = f"Checkpoint {label}.fields contains duplicates."
-        raise ValueError(msg)
-    if objective["direction"] not in {"minimize", "maximize"}:
-        msg = f"Checkpoint {label}.direction must be 'minimize' or 'maximize'."
-        raise ValueError(msg)
-    return copy.deepcopy(dict(objective))
-
-
 def validate_checkpoint_identity(value: Any, *, label: str) -> dict[str, Any]:
     """
-    Validate one current dependency-scoped checkpoint identity and return an isolated copy.
+    Admit one dependency-scoped checkpoint identity of the maintained contract and return an isolated copy.
 
-    The one schema of the identity every checkpoint carries and every finished run summary records for its producer.
+    :func:`build_checkpoint_identity` builds its values and every reader compares them with the identity it expects; only
+    a checkpoint-free trial's reader takes the numerical environment from the record, so its keys are checked here.
 
     Raises
     ------
     TypeError
-        If the identity, a nested mapping, the task or an objective field has the wrong type.
+        If the identity or its numerical environment is no mapping.
     ValueError
-        If its keys, digests, roles, numerical environment, objective or identity contract differ from the schema.
+        If its keys, its numerical environment's keys or its identity contract differ from the maintained ones.
 
     """
     identity = _required_mapping(value, label=label)
@@ -585,59 +487,13 @@ def validate_checkpoint_identity(value: Any, *, label: str) -> dict[str, Any]:
         unknown = sorted(keys.difference(_CHECKPOINT_IDENTITY_KEYS))
         message = f"Checkpoint {label} keys do not match. Missing: {missing}. Unknown: {unknown}."
         raise ValueError(message)
-    if not isinstance(identity["task"], str) or not identity["task"]:
-        message = f"Checkpoint {label}.task must be a non-empty string."
-        raise TypeError(message)
-    for key in ("task_contract_digest", "effective_config_digest"):
-        _required_sha256(identity[key], label=f"{label}.{key}")
-    environment = _required_mapping(identity["numerical_environment"], label=f"{label}.numerical_environment")
-    if set(environment) != {
-        "python",
-        "numpy",
-        "torch",
-        "neuraloperator",
-        "scipy",
-        "h5py",
-        "torch_cuda_build",
-        "neuraloperator_implementation_sha256",
-        "sif_sha256",
-    } or any(value is not None and (not isinstance(value, str) or not value) for value in environment.values()):
+    if set(_required_mapping(identity["numerical_environment"], label=f"{label}.numerical_environment")) != _NUMERICAL_ENVIRONMENT_KEYS:
         message = f"Checkpoint {label}.numerical_environment is invalid."
         raise ValueError(message)
-    objective = _validate_objective(identity["objective"], label=f"{label}.objective")
-    normalized_roles: dict[str, dict[str, Any]] = {}
-    # Both tasks bind the ordered sources of each OOD Evaluation role as one digest, an empty list included.
-    membership_roles = {"train", "validation", "id_test", "material_ood", "parameter_ood"}
-    dataset_roles = {"train", "material_ood", "parameter_ood"}
-    for key, roles in (
-        ("dataset_fingerprints", dataset_roles),
-        ("split_membership_digests", membership_roles),
-    ):
-        values = _required_mapping(identity[key], label=f"{label}.{key}")
-        if set(values) != roles:
-            message = f"Checkpoint {label}.{key} must contain exactly values for {sorted(roles)}."
-            raise ValueError(message)
-        for role, digest in values.items():
-            _required_sha256(digest, label=f"{label}.{key}.{role}")
-        normalized_roles[key] = copy.deepcopy(dict(values))
-    result = copy.deepcopy(dict(identity))
-    result["objective"] = objective
-    result.update(normalized_roles)
-    contract_digest = _required_sha256(
-        identity["identity_contract_sha256"],
-        label=f"{label}.identity_contract_sha256",
-    )
-    if contract_digest != TRAINING_IDENTITY_CONTRACT_DIGEST:
+    if identity["identity_contract_sha256"] != TRAINING_IDENTITY_CONTRACT_DIGEST:
         message = f"Checkpoint {label}.identity_contract_sha256 is not the maintained training contract."
         raise ValueError(message)
-    dataset_ids = _required_mapping(identity["dataset_ids"], label=f"{label}.dataset_ids")
-    if set(dataset_ids) != dataset_roles or not all(isinstance(item, str) and item for item in dataset_ids.values()):
-        message = f"Checkpoint {label}.dataset_ids must contain non-empty {sorted(dataset_roles)} identifiers."
-        raise ValueError(message)
-    result["dataset_ids"] = copy.deepcopy(dict(dataset_ids))
-    _required_sha256(identity["split_contract_digest"], label=f"{label}.split_contract_digest")
-    _required_sha256(identity["normalizer_sha256"], label=f"{label}.normalizer_sha256")
-    return result
+    return copy.deepcopy(dict(identity))
 
 
 def numerical_environment_identity() -> dict[str, str | None]:
@@ -678,10 +534,7 @@ def build_checkpoint_identity(
     task = config.get("task")
     task_contract = _required_mapping(config.get("task_contract"), label="config task_contract")
     evaluation = _required_mapping(config.get("evaluation"), label="config evaluation")
-    objective = _validate_objective(
-        evaluation.get("objective"),
-        label="config evaluation.objective",
-    )
+    objective = _required_mapping(evaluation.get("objective"), label="config evaluation.objective")
     task_digest = task_contract.get("digest")
     if not isinstance(task, str) or not task:
         message = "Config task must be a non-empty string for checkpoint identity."
@@ -717,7 +570,7 @@ def build_checkpoint_identity(
             "split_membership_digests": {**memberships, **{role: digest(memberships[role]) for role in ood_roles}},
             "normalizer_sha256": normalizer_digest,
             "numerical_environment": numerical_environment_identity(),
-            "objective": objective,
+            "objective": dict(objective),
         },
         label="built identity",
     )
@@ -777,24 +630,6 @@ def _set_cuda_rng_states(states: list[torch.Tensor], devices: tuple[torch.device
         torch.cuda.set_rng_state(state, device=device)
 
 
-def _attempt_rollback(
-    label: str,
-    action: Callable[[], Any],
-    errors: list[str],
-) -> None:
-    """
-    Attempt one transactional rollback action and retain any failure.
-
-    Arbitrary component exceptions are converted to bounded diagnostic strings
-    so later rollback actions still run. The original restore error remains the
-    primary exception unless the collected failures make rollback incomplete.
-    """
-    try:
-        action()
-    except Exception as error:  # noqa: BLE001 -- rollback must retain arbitrary component failures
-        errors.append(f"{label}: {type(error).__name__}: {error}")
-
-
 def is_teacher_handoff_source(config: Mapping[str, Any]) -> bool:
     """
     Return whether an admitted run's best checkpoint is the teacher handoff source.
@@ -815,11 +650,6 @@ def best_payload_kind(config: Mapping[str, Any]) -> CheckpointPayloadKind:
     return "full" if is_teacher_handoff_source(config) else "evaluation"
 
 
-def _load_weight_average(weight_average: AveragedModel, state: Mapping[str, Any]) -> None:
-    """Restore a saved average, without the metadata entry a neuraloperator model adds to its state and only itself can load."""
-    weight_average.load_state_dict({name: value for name, value in state.items() if name != "_metadata"})
-
-
 def make_checkpoint(
     *,
     role: CheckpointRole,
@@ -837,7 +667,6 @@ def make_checkpoint(
     train_loader: DataLoader[Any],
     runtime_device: torch.device,
     training_work: Mapping[str, int],
-    update_work: list[list[int]],
     budget: StageBudget,
     adapter: Any | None = None,
     divergence: str | None = None,
@@ -879,8 +708,6 @@ def make_checkpoint(
         any CUDA devices that actually own model parameters or buffers.
     training_work : Mapping[str, int]
         Committed :data:`TRAINING_WORK_KEYS` counts of this run so far.
-    update_work : list[list[int]]
-        One :data:`UPDATE_WORK_COLUMNS` row per committed update of this run so far.
     budget : StageBudget
         The stage budget with its committed units, optimisation seconds and validation points.
     adapter : Any | None, optional
@@ -897,7 +724,7 @@ def make_checkpoint(
     Returns
     -------
     dict[str, Any]
-        Complete validated checkpoint.
+        Complete checkpoint.
 
     """
     if role not in {"best", "last"}:
@@ -921,24 +748,15 @@ def make_checkpoint(
     if role == "best" and best_metric is None:
         msg = "A best checkpoint requires a finite best objective."
         raise ValueError(msg)
-    _require_divergence(divergence, role=role)
     if not isinstance(runtime_device, torch.device) or runtime_device.type not in {"cpu", "cuda"}:
         msg = f"Checkpoint capture requires one concrete CPU or CUDA torch.device, got {runtime_device!r}."
         raise TypeError(msg)
 
-    validated_identity = validate_checkpoint_identity(identity, label="identity")
-    adapter_state: dict[str, Any] | None = None
-    if adapter is not None:
-        raw_adapter_state = adapter.state_dict()
-        if not isinstance(raw_adapter_state, Mapping):
-            msg = "Checkpoint adapter.state_dict() must return a mapping."
-            raise TypeError(msg)
-        adapter_state = dict(raw_adapter_state)
     payload: dict[str, Any] = {
         "schema_kind": CHECKPOINT_SCHEMA_KIND,
         "checkpoint_role": role,
         "payload_kind": payload_kind,
-        "identity": validated_identity,
+        "identity": copy.deepcopy(dict(identity)),
         "completed_epoch": completed_epoch,
         "global_step": global_step,
         "model_state_dict": model.state_dict(),
@@ -947,8 +765,7 @@ def make_checkpoint(
         "best_epoch": best_epoch,
         "best_weights": None if best_metric is None else best_weights or "current",
         "objective_history": copy.deepcopy(objective_history),
-        "training_work": _validate_training_work(training_work),
-        "update_work": validate_update_work(update_work, training_work=training_work),
+        "training_work": dict(training_work),
         "budget_state_dict": budget.state_dict(),
     }
     if payload_kind == "full":
@@ -966,8 +783,8 @@ def make_checkpoint(
             "torch_cuda_rng_states": _capture_cuda_rng_states(active_cuda_devices),
             "train_sampler_state_dict": sampler.state_dict(),
         }
-    if adapter_state is not None:
-        payload["adapter_state_dict"] = copy.deepcopy(adapter_state)
+    if adapter is not None:
+        payload["adapter_state_dict"] = copy.deepcopy(adapter.state_dict())
     return payload
 
 
@@ -1002,7 +819,7 @@ def recorded_history_epochs(payload: Mapping[str, Any]) -> int:
     return completed_epoch
 
 
-def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
+def validate_checkpoint(
     payload: Mapping[str, Any],
     *,
     expected_identity: Mapping[str, Any],
@@ -1014,12 +831,14 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
     resume: bool = False,
 ) -> dict[str, Any]:
     """
-    Validate a checkpoint completely before runtime state restoration.
+    Require a checkpoint to be the expected run's, in kind, role, key set and identity, before any state is restored.
+
+    :func:`make_checkpoint` alone writes these payloads, so their values are not checked again.
 
     Parameters
     ----------
     payload : Mapping[str, Any]
-        Untrusted loaded checkpoint mapping.
+        Loaded checkpoint mapping.
     expected_identity : Mapping[str, Any]
         Exact task/config/dataset/split/objective identity for the current run.
     expected_role : {"best", "last"}
@@ -1048,10 +867,10 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
     Raises
     ------
     TypeError
-        If required mappings, scalar types, or RNG/sampler state shapes are invalid.
+        If the identity is no mapping.
     ValueError
-        If schema, identity, role, progress, best selection, or component presence
-        contradicts the expected run contract.
+        If schema, identity, role, payload kind, key set, or the presence of a schedule
+        or best objective contradicts the expected run contract.
     ResumeEnvironmentError
         A ``ValueError`` if a checkpoint that matches every other identity field was
         produced in another numerical environment, for a continuation source its image
@@ -1059,10 +878,7 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
 
     Notes
     -----
-    Validation mutates no runtime object. RNG payloads are tested on temporary
-    generators before the checkpoint can reach transactional restoration. An
-    evaluation payload keeps identity, role, objective-history, and selected-best
-    checks; only continuation checks are absent because it has no continuation state.
+    Validation mutates no runtime object.
 
     """
     if payload.get("schema_kind") != CHECKPOINT_SCHEMA_KIND:
@@ -1088,19 +904,14 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
     if missing or unknown:
         msg = f"Checkpoint {payload_kind} payload keys mismatch. Missing keys: {missing}. Unknown keys: {unknown}."
         raise ValueError(msg)
-    if adapter_expected and not isinstance(payload["adapter_state_dict"], Mapping):
-        msg = "Transient checkpoint adapter_state_dict must be a mapping."
-        raise TypeError(msg)
     identity = validate_checkpoint_identity(payload["identity"], label="identity")
-    expected = validate_checkpoint_identity(expected_identity, label="expected identity")
-    comparison_identity = copy.deepcopy(identity)
-    comparison_expected = copy.deepcopy(expected)
-    saved_environment = comparison_identity.pop("numerical_environment")
-    actual_environment = comparison_expected.pop("numerical_environment")
-    incompatible = "Checkpoint run identity is incompatible with config, task, dataset, split, normalizer, or objective state."
+    expected = copy.deepcopy(dict(expected_identity))
+    saved_environment = identity.pop("numerical_environment")
+    actual_environment = expected.pop("numerical_environment")
     # Every other field is the run's own identity: a difference there contradicts the run, whatever its environment.
-    if comparison_identity != comparison_expected:
-        raise ValueError(incompatible)
+    if identity != expected:
+        msg = "Checkpoint run identity is incompatible with config, task, dataset, split, normalizer, or objective state."
+        raise ValueError(msg)
     # Reading admits a native and a container run alike; two different containers stay apart.
     if not resume and None in (saved_environment["sif_sha256"], actual_environment["sif_sha256"]):
         saved_environment["sif_sha256"] = actual_environment["sif_sha256"] = None
@@ -1112,154 +923,13 @@ def validate_checkpoint(  # noqa: C901, PLR0912, PLR0915
         msg = f"{use} requires the producing numerical environment, which differs in {differing}; {rule}."
         raise ResumeEnvironmentError(msg)
 
-    completed_epoch = payload["completed_epoch"]
-    global_step = payload["global_step"]
-    integer_fields = [("completed_epoch", completed_epoch, 1), ("global_step", global_step, 0)]
-    if full:
-        integer_fields.append(("next_epoch", payload["next_epoch"], 1))
-    for label, value, minimum in integer_fields:
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            msg = f"Checkpoint {label} must be an integer >= {minimum}."
-            raise TypeError(msg)
-    training_work = _validate_training_work(payload["training_work"])
-    validate_update_work(payload["update_work"], training_work=training_work)
-    # The loop starts both at zero for a run or stage and advances both by every committed update.
-    if global_step != training_work["optimizer_steps"]:
-        msg = "Checkpoint global_step must equal its committed optimizer steps."
-        raise ValueError(msg)
-    budget = budget_state.validate_state(payload["budget_state_dict"])
-    if full:
-        _require_divergence(payload["divergence"], role=expected_role)
-        sampler_state = payload["train_sampler_state_dict"]
-        datasets.runtime.units.validate_state(sampler_state)
-        # A checkpoint follows at least one committed group of its epoch, at the epoch's end or inside it.
-        if sampler_state["epoch"] != completed_epoch - 1 or sampler_state["cursor"] < 1:
-            msg = "Checkpoint unit sampler state does not belong to a committed group of its completed epoch."
-            raise ValueError(msg)
-        if payload["next_epoch"] != completed_epoch + (0 if _partial_epoch(payload) else 1):
-            msg = "Checkpoint next_epoch conflicts with its completed or partial unit-sampler epoch."
-            raise ValueError(msg)
-        # Only a matched A1, the one budget that replays B's validations, stops inside an epoch after its remaining transitions.
-        remaining = budget["total"] - budget["supervised_transitions"]
-        if "stop" in sampler_state and ("replay" not in budget or sampler_state["stop"] != sampler_state["cursor"] + remaining):
-            msg = "Checkpoint sampler stop is not the exact end of a matched A1 of transition units at its remaining budget."
-            raise ValueError(msg)
-
-    for key in ("model_state_dict", "loss_state_dict", *(("optimizer_state_dict",) if full else ())):
-        _required_mapping(payload[key], label=key)
     # A full best is a teacher handoff source: its continuation starts its own schedule, so it carries none.
-    if full and (scheduler_expected and expected_role == "last") != isinstance(payload["scheduler_state_dict"], Mapping):
+    if full and (scheduler_expected and expected_role == "last") != (payload["scheduler_state_dict"] is not None):
         msg = "Checkpoint schedule state is absent or present inconsistently with the resolved config and role."
         raise ValueError(msg)
-
-    average = payload.get("weight_average_state_dict")
-    if average is not None and (
-        {name.removeprefix("module.") for name in _required_mapping(average, label="weight_average_state_dict")}
-        != {"n_averaged", *payload["model_state_dict"]}
-        or int(average["n_averaged"]) != global_step
-    ):
-        msg = "Checkpoint weight average must hold exactly the model's parameters and one update per committed optimizer step."
-        raise ValueError(msg)
-
-    best_metric = payload["best_metric"]
-    best_epoch = payload["best_epoch"]
-    best_weights = payload["best_weights"]
-    if (best_metric is None) != (best_epoch is None) or best_weights not in ((None,) if best_metric is None else ("current", "averaged")):
-        msg = "Checkpoint best_metric/best_epoch/best_weights presence is inconsistent; best_weights names 'current' or 'averaged'."
-        raise ValueError(msg)
-    if require_best and best_metric is None:
+    if require_best and payload["best_metric"] is None:
         msg = "Checkpoint requires a finite best objective but none is stored."
         raise ValueError(msg)
-    if best_metric is not None:
-        if isinstance(best_metric, bool) or not isinstance(best_metric, (int, float)) or not math.isfinite(float(best_metric)):
-            msg = "Checkpoint best_metric must be finite."
-            raise ValueError(msg)
-        if isinstance(best_epoch, bool) or not isinstance(best_epoch, int) or not 1 <= best_epoch <= completed_epoch:
-            msg = "Checkpoint best_epoch must identify a completed epoch."
-            raise ValueError(msg)
-
-    history = payload["objective_history"]
-    if not isinstance(history, list):
-        msg = "Checkpoint objective_history must be a list."
-        raise TypeError(msg)
-    history_values: list[tuple[int, float]] = []
-    previous_epoch = previous_point = 0
-    for entry in history:
-        if not isinstance(entry, Mapping) or set(entry) != {"point", "epoch", "objective_id", "value", "bound_violations"}:
-            msg = "Checkpoint objective_history entries must contain exactly point, epoch, objective_id, value, and bound_violations."
-            raise ValueError(msg)
-        _validate_bound_violations(entry["bound_violations"])
-        value = entry["value"]
-        epoch = entry["epoch"]
-        point = entry["point"]
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or not max(1, previous_epoch) <= epoch <= completed_epoch:
-            msg = "Checkpoint objective_history epochs must be non-decreasing epochs up to the captured one."
-            raise ValueError(msg)
-        if isinstance(point, bool) or not isinstance(point, int) or not previous_point < point <= budget["validated_point"]:
-            msg = "Checkpoint objective_history points must be strictly increasing validated budget points."
-            raise ValueError(msg)
-        previous_point = point
-        if entry["objective_id"] != identity["objective"]["id"]:
-            msg = "Checkpoint objective_history id does not match checkpoint identity."
-            raise ValueError(msg)
-        previous_epoch = epoch
-        # Only an eligible validation holds a value, always finite; a non-eligible point holds none.
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-            msg = "Checkpoint objective_history values must be finite."
-            raise ValueError(msg)
-        history_values.append((epoch, float(value)))
-    if sorted([entry["point"] for entry in history] + budget["skipped_points"]) != list(range(1, budget["validated_point"] + 1)):
-        msg = "Checkpoint objective_history and skipped budget points do not cover exactly the validated points."
-        raise ValueError(msg)
-    if (best_metric is None) != (not history_values):
-        msg = "Checkpoint best state and objective_history presence are inconsistent."
-        raise ValueError(msg)
-    if best_metric is not None:
-        selected = (
-            min(history_values, key=lambda item: item[1])
-            if identity["objective"]["direction"] == "minimize"
-            else max(history_values, key=lambda item: item[1])
-        )
-        if selected != (best_epoch, float(best_metric)):
-            msg = "Checkpoint best state does not match its direction-aware objective history."
-            raise ValueError(msg)
-        if expected_role == "best" and completed_epoch != best_epoch:
-            msg = "A best checkpoint must be captured at its selected best epoch."
-            raise ValueError(msg)
-    if not full:
-        return dict(payload)
-
-    python_rng_state = payload["python_rng_state"]
-    numpy_rng_state = payload["numpy_rng_state"]
-    if not isinstance(python_rng_state, tuple):
-        msg = "Checkpoint Python RNG state must be a tuple."
-        raise TypeError(msg)
-    if not isinstance(numpy_rng_state, tuple):
-        msg = "Checkpoint NumPy RNG state must be a tuple."
-        raise TypeError(msg)
-    try:
-        random.Random().setstate(python_rng_state)  # noqa: S311 -- validate saved non-cryptographic RNG state
-        np.random.RandomState().set_state(numpy_rng_state)
-    except (TypeError, ValueError) as error:
-        msg = "Checkpoint Python or NumPy RNG state is invalid."
-        raise ValueError(msg) from error
-    value = payload["torch_cpu_rng_state"]
-    if not isinstance(value, torch.Tensor) or value.device.type != "cpu" or value.dtype != torch.uint8 or value.ndim != 1:
-        msg = "Checkpoint torch_cpu_rng_state must be a one-dimensional CPU byte tensor."
-        raise TypeError(msg)
-    try:
-        torch.Generator().set_state(value)
-    except RuntimeError as error:
-        msg = "Checkpoint torch_cpu_rng_state is not a valid Torch generator state."
-        raise ValueError(msg) from error
-    cuda_states = payload["torch_cuda_rng_states"]
-    if not isinstance(cuda_states, list) or not all(
-        isinstance(state, torch.Tensor) and state.device.type == "cpu" and state.dtype == torch.uint8 and state.ndim == 1 for state in cuda_states
-    ):
-        msg = "Checkpoint CUDA RNG states must be one-dimensional CPU byte tensors."
-        raise TypeError(msg)
     return dict(payload)
 
 
@@ -1268,19 +938,9 @@ def _staged_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.staged")
 
 
-def _fsync_directory(directory: Path) -> None:
-    """Best-effort flush of renamed directory entries; content atomicity holds without it."""
-    with suppress(OSError):
-        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-
 def save_checkpoints(*publications: tuple[Mapping[str, Any], Path | str]) -> None:
     """
-    Atomically publish already validated checkpoint payloads as one ordered group.
+    Atomically publish checkpoint payloads as one ordered group.
 
     Parameters
     ----------
@@ -1291,12 +951,8 @@ def save_checkpoints(*publications: tuple[Mapping[str, Any], Path | str]) -> Non
     Raises
     ------
     OSError
-        If a write fails before the first rename, also inside the archive torch writes, which
-        torch reports as a ``RuntimeError`` with that ``OSError`` in its context: every
-        destination keeps its previous checkpoint.
-    RuntimeError
-        If anything ends the publication between its first and its last rename: the replaced
-        checkpoint disagrees with the kept one (a best newer than its last), which no resume admits.
+        If a write or rename fails, also inside the archive torch writes, which torch reports
+        as a ``RuntimeError`` with that ``OSError`` in its context.
 
     Notes
     -----
@@ -1305,26 +961,17 @@ def save_checkpoints(*publications: tuple[Mapping[str, Any], Path | str]) -> Non
     a failure before the renames leaves every destination unchanged. A handled
     failure removes all staged files; a crash leaves at most one staged file per
     destination, which ``discard_staged_checkpoints`` removes before the next run.
-    A failure between the renames does not restore the previous pair; it is terminal.
+    An end between the renames leaves a best newer than its last, which no resume admits.
 
     """
     staged = [(_staged_path(Path(path)), Path(path)) for _payload, path in publications]
-    renamed = 0
     try:
         for (payload, _path), (temporary, _final) in zip(publications, staged, strict=True):
             common.serialization.atomic_torch_save(dict(payload), temporary)
         for temporary, final in staged:
             temporary.replace(final)
-            renamed += 1
     except BaseException as error:
-        with suppress(OSError):  # a failed cleanup must not replace the publication error
-            discard_staged_checkpoints(*(final for _temporary, final in staged))
-        if 0 < renamed < len(staged):
-            msg = (
-                f"{staged[renamed - 1][1].name} was replaced but {staged[renamed][1].name} was not, so they disagree "
-                f"and no resume admits them: {type(error).__name__}: {error}"
-            )
-            raise RuntimeError(msg) from error
+        discard_staged_checkpoints(*(final for _temporary, final in staged))
         # torch's archive writer reports a failed write as a RuntimeError ("unexpected pos") with the OSError in its context.
         written: BaseException | None = error if isinstance(error, Exception) else None
         seen: set[int] = set()
@@ -1334,8 +981,6 @@ def save_checkpoints(*publications: tuple[Mapping[str, Any], Path | str]) -> Non
         if isinstance(written, OSError) and written is not error:
             raise type(written)(*written.args) from error
         raise
-    if staged:
-        _fsync_directory(staged[-1][1].parent)
 
 
 def discard_staged_checkpoints(*paths: Path) -> None:
@@ -1393,38 +1038,15 @@ def load_checkpoint(
     FileNotFoundError
         If the checkpoint is absent.
     ValueError
-        If its bytes are no readable checkpoint (empty, truncated or other content), or by :func:`validate_checkpoint`.
-    OSError
-        If reading the file fails: the job's environment, not the checkpoint, ended the load.
-    MemoryError
-        If decoding runs out of CPU memory, also as torch's CPU allocator reports it: the job's environment as well.
-
-    Notes
-    -----
-    The file is read whole before ``torch.load`` decodes it, so every other decoding failure reads as an unreadable
-    checkpoint.
+        By :func:`validate_checkpoint`.
 
     """
     checkpoint_path = Path(path)
     if not checkpoint_path.is_file():
         msg = f"Required {expected_role} checkpoint not found: {checkpoint_path}"
         raise FileNotFoundError(msg)
-    # A failed read or allocation is the job's environment; once the bytes are read, whatever else ends their decoding is content.
-    content = checkpoint_path.read_bytes()
-    try:
-        payload = torch.load(io.BytesIO(content), map_location="cpu", weights_only=False)
-    except MemoryError:
-        raise
-    except Exception as error:
-        if isinstance(error, RuntimeError) and _CPU_ALLOCATOR_OUT_OF_MEMORY in str(error):
-            raise MemoryError(str(error)) from error
-        msg = f"Checkpoint is unreadable: {checkpoint_path}."
-        raise ValueError(msg) from error
-    if not isinstance(payload, Mapping):
-        msg = f"Checkpoint must contain a mapping: {checkpoint_path}"
-        raise TypeError(msg)
     return validate_checkpoint(
-        payload,
+        torch.load(checkpoint_path, map_location="cpu", weights_only=False),
         expected_identity=expected_identity,
         expected_role=expected_role,
         payload_kind=payload_kind,
@@ -1433,6 +1055,20 @@ def load_checkpoint(
         adapter_expected=adapter_expected,
         resume=resume,
     )
+
+
+def restore_rng_states(payload: Mapping[str, Any], model: nn.Module) -> None:
+    """Set the process-global Python, NumPy and Torch CPU streams and those of the model's CUDA devices to a full checkpoint's."""
+    active_cuda_devices = _active_cuda_devices(model)
+    cuda_states = payload["torch_cuda_rng_states"]
+    if active_cuda_devices and cuda_states and len(cuda_states) != len(active_cuda_devices):
+        msg = "Checkpoint CUDA RNG state count does not match the model runtime devices."
+        raise RuntimeError(msg)
+    random.setstate(cast("tuple[Any, ...]", payload["python_rng_state"]))
+    np.random.set_state(cast("tuple[Any, ...]", payload["numpy_rng_state"]))  # noqa: NPY002 -- restore the exact process-global RNG state
+    torch.set_rng_state(payload["torch_cpu_rng_state"])
+    if active_cuda_devices and cuda_states:
+        _set_cuda_rng_states(cuda_states, active_cuda_devices)
 
 
 def restore_checkpoint(
@@ -1449,14 +1085,12 @@ def restore_checkpoint(
     adapter_expected: bool = False,
     continue_sampler_generator: bool = False,
     weight_average: AveragedModel | None = None,
-) -> dict[str, Any]:
+) -> None:
     """
-    Restore a validated last checkpoint transactionally.
+    Restore a last checkpoint after its identity is validated.
 
-    Schema, identity, runtime capability, and rollback-state checks happen
-    before mutation. If any component, loader, sampler, or RNG restore fails,
-    every supplied runtime object and process RNG is restored to its exact
-    pre-call state before the original failure is re-raised.
+    A component that fails to load leaves the objects partly restored; its error
+    ends the attempt that built them.
 
     Parameters
     ----------
@@ -1482,22 +1116,16 @@ def restore_checkpoint(
     weight_average : torch.optim.swa_utils.AveragedModel | None, optional
         The run's weight average, which receives the saved one; the run identity binds that both have one or none has.
 
-    Returns
-    -------
-    dict[str, Any]
-        Restored progress, best-objective state, and isolated objective history.
-
     Raises
     ------
     TypeError
         If checkpoint or current loader/sampler capabilities cannot support exact restore.
     RuntimeError
-        If CUDA state cardinality differs or rollback after a restore failure is incomplete.
+        If CUDA state cardinality differs or a component refuses its saved state.
 
     Notes
     -----
-    Process-global Python, NumPy, Torch CPU, and active-device CUDA RNG states
-    are part of both the restore transaction and its rollback snapshot.
+    The RNG states are restored last (:func:`restore_rng_states`).
 
     """
     checkpoint = validate_checkpoint(
@@ -1516,138 +1144,23 @@ def restore_checkpoint(
     sampler = _unit_sampler(train_loader)
     sampler_state = checkpoint["train_sampler_state_dict"]
 
-    active_cuda_devices = _active_cuda_devices(model)
-    cuda_states = checkpoint["torch_cuda_rng_states"]
-    if active_cuda_devices and cuda_states and len(cuda_states) != len(active_cuda_devices):
-        msg = "Checkpoint CUDA RNG state count does not match the model runtime devices."
-        raise RuntimeError(msg)
-
-    snapshot = {
-        "model_state_dict": copy.deepcopy(model.state_dict()),
-        "optimizer_state_dict": copy.deepcopy(optimizer.state_dict()),
-        "scheduler_state_dict": copy.deepcopy(scheduler.state_dict()) if scheduler is not None else None,
-        "loss_state_dict": copy.deepcopy(loss.state_dict()),
-        "adapter_state_dict": copy.deepcopy(adapter.state_dict()) if adapter is not None else None,
-        "weight_average_state_dict": copy.deepcopy(weight_average.state_dict()) if weight_average is not None else None,
-        "train_sampler_state_dict": sampler.state_dict(),
-        "budget_state_dict": budget.state_dict() if budget is not None else None,
-        "python_rng_state": random.getstate(),
-        "numpy_rng_state": copy.deepcopy(np.random.get_state()),  # noqa: NPY002 -- transactional process RNG snapshot
-        "torch_cpu_rng_state": torch.get_rng_state().clone(),
-        "torch_cuda_rng_states": _capture_cuda_rng_states(active_cuda_devices),
-    }
-
-    try:
-        model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        if scheduler is not None:
-            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-        loss.load_state_dict(checkpoint["loss_state_dict"], strict=True)
-        if adapter_expected and adapter is not None:
-            adapter.load_state_dict(dict(checkpoint["adapter_state_dict"]))
-        if budget is not None:
-            budget.load_state_dict(checkpoint["budget_state_dict"])
-        if weight_average is not None:
-            _load_weight_average(weight_average, checkpoint["weight_average_state_dict"])
-
-        if continue_sampler_generator:
-            sampler.continue_generator(sampler_state)
-        else:
-            sampler.load_state_dict(sampler_state)
-
-        random.setstate(cast("tuple[Any, ...]", checkpoint["python_rng_state"]))
-        np.random.set_state(  # noqa: NPY002 -- restore the exact process-global RNG state
-            cast("tuple[Any, ...]", checkpoint["numpy_rng_state"]),
-        )
-        torch.set_rng_state(checkpoint["torch_cpu_rng_state"])
-        if active_cuda_devices and cuda_states:
-            _set_cuda_rng_states(cuda_states, active_cuda_devices)
-    except BaseException as error:
-        rollback_errors: list[str] = []
-        _attempt_rollback(
-            "model",
-            lambda: model.load_state_dict(snapshot["model_state_dict"], strict=True),
-            rollback_errors,
-        )
-        _attempt_rollback(
-            "optimizer",
-            lambda: optimizer.load_state_dict(snapshot["optimizer_state_dict"]),
-            rollback_errors,
-        )
-        if scheduler is not None:
-            _attempt_rollback(
-                "scheduler",
-                lambda: scheduler.load_state_dict(snapshot["scheduler_state_dict"]),
-                rollback_errors,
-            )
-        _attempt_rollback(
-            "loss",
-            lambda: loss.load_state_dict(snapshot["loss_state_dict"], strict=True),
-            rollback_errors,
-        )
-        if adapter is not None:
-            _attempt_rollback(
-                "adapter",
-                lambda: adapter.load_state_dict(cast("dict[str, Any]", snapshot["adapter_state_dict"])),
-                rollback_errors,
-            )
-        if weight_average is not None:
-            _attempt_rollback(
-                "weight average",
-                lambda: _load_weight_average(weight_average, cast("dict[str, Any]", snapshot["weight_average_state_dict"])),
-                rollback_errors,
-            )
-        _attempt_rollback(
-            "train unit sampler",
-            lambda: sampler.load_state_dict(cast("dict[str, Any]", snapshot["train_sampler_state_dict"])),
-            rollback_errors,
-        )
-        if budget is not None:
-            _attempt_rollback(
-                "stage budget",
-                lambda: budget.load_state_dict(cast("dict[str, Any]", snapshot["budget_state_dict"])),
-                rollback_errors,
-            )
-        _attempt_rollback(
-            "Python RNG",
-            lambda: random.setstate(cast("tuple[Any, ...]", snapshot["python_rng_state"])),
-            rollback_errors,
-        )
-        _attempt_rollback(
-            "NumPy RNG",
-            lambda: np.random.set_state(  # noqa: NPY002 -- transactional process RNG rollback
-                cast("tuple[Any, ...]", snapshot["numpy_rng_state"]),
-            ),
-            rollback_errors,
-        )
-        _attempt_rollback(
-            "Torch CPU RNG",
-            lambda: torch.set_rng_state(snapshot["torch_cpu_rng_state"]),
-            rollback_errors,
-        )
-        _attempt_rollback(
-            "Torch CUDA RNG",
-            lambda: _set_cuda_rng_states(snapshot["torch_cuda_rng_states"], active_cuda_devices),
-            rollback_errors,
-        )
-        if rollback_errors:
-            details = "; ".join(rollback_errors)
-            msg = f"Checkpoint restore failed and runtime rollback was incomplete: {details}"
-            raise RuntimeError(msg) from error
-        raise
-
-    return {
-        "completed_epoch": checkpoint["completed_epoch"],
-        "next_epoch": checkpoint["next_epoch"],
-        "global_step": checkpoint["global_step"],
-        "best_metric": checkpoint["best_metric"],
-        "best_epoch": checkpoint["best_epoch"],
-        "best_weights": checkpoint["best_weights"],
-        "objective_history": copy.deepcopy(checkpoint["objective_history"]),
-        "training_work": _validate_training_work(checkpoint["training_work"]),
-        "update_work": validate_update_work(checkpoint["update_work"], training_work=checkpoint["training_work"]),
-        "divergence": checkpoint["divergence"],
-    }
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if scheduler is not None:
+        scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+    loss.load_state_dict(checkpoint["loss_state_dict"], strict=True)
+    if adapter_expected and adapter is not None:
+        adapter.load_state_dict(dict(checkpoint["adapter_state_dict"]))
+    if budget is not None:
+        budget.load_state_dict(checkpoint["budget_state_dict"])
+    if weight_average is not None:
+        # A neuraloperator model adds a metadata entry to its state that only the model itself can load.
+        weight_average.load_state_dict({name: value for name, value in checkpoint["weight_average_state_dict"].items() if name != "_metadata"})
+    if continue_sampler_generator:
+        sampler.continue_generator(sampler_state)
+    else:
+        sampler.load_state_dict(sampler_state)
+    restore_rng_states(checkpoint, model)
 
 
 def restore_handoff_checkpoint(
@@ -1658,7 +1171,7 @@ def restore_handoff_checkpoint(
     optimizer: Optimizer,
     loss: nn.Module,
     train_loader: DataLoader[Any],
-) -> dict[str, Any]:
+) -> None:
     """
     Restore the common state from an immutable transient teacher best checkpoint.
 
@@ -1673,7 +1186,7 @@ def restore_handoff_checkpoint(
     """
     runtime_source_identity = copy.deepcopy(dict(expected_source_identity))
     runtime_source_identity["numerical_environment"] = numerical_environment_identity()
-    source = validate_checkpoint(
+    common_payload = validate_checkpoint(
         payload,
         expected_identity=runtime_source_identity,
         expected_role="best",
@@ -1683,10 +1196,9 @@ def restore_handoff_checkpoint(
         adapter_expected=True,
         resume=True,
     )
-    common_payload = dict(source)
     common_payload.pop("adapter_state_dict")
     common_payload["checkpoint_role"] = "last"
-    restored = restore_checkpoint(
+    restore_checkpoint(
         common_payload,
         expected_identity=runtime_source_identity,
         model=model,
@@ -1699,11 +1211,3 @@ def restore_handoff_checkpoint(
         adapter_expected=False,
         continue_sampler_generator=True,
     )
-    return {
-        "source_completed_epoch": source["completed_epoch"],
-        "source_global_step": source["global_step"],
-        "source_best_metric": source["best_metric"],
-        "source_best_epoch": source["best_epoch"],
-        "source_identity": copy.deepcopy(source["identity"]),
-        "restored_common_state": restored,
-    }

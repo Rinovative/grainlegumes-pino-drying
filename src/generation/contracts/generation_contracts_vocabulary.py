@@ -1,9 +1,8 @@
-"""Define immutable campaign, design, evaluation, and Dataset-membership vocabulary.
+"""Define immutable design and Dataset-membership vocabulary.
 
 Responsibilities:
-  - Declare typed evaluation-regime and ID-membership identifiers
+  - Declare the typed ID-membership identifiers
   - Own the design kinds of a material and their canonical order
-  - Own the stable campaign purposes
 
 Design principles:
   - Vocabulary has no case-planning or runtime dependencies
@@ -18,14 +17,8 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 IdMembership: TypeAlias = Literal["train", "validation", "id_test"]  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
-EvaluationRegime: TypeAlias = Literal[  # noqa: UP040 -- public runtime aliases must remain their concrete typing or class objects
-    "id",
-    "parameter_ood",
-    "material_ood",
-]
 
 ID_MEMBERSHIPS: tuple[IdMembership, ...] = ("train", "validation", "id_test")
-# One fixed Sobol design per material and kind; a Source batch's sampling regime is its design kind.
+# A Source batch's sampling regime is its design kind: one fixed Sobol design per material for the first three, and for
+# parameter_ood the twins of the test design, whose cases it directly follows.
 DESIGN_KINDS = ("train", "validation", "test", "parameter_ood")
-EVALUATION_REGIMES: tuple[EvaluationRegime, ...] = ("id", "parameter_ood", "material_ood")
-CAMPAIGN_PURPOSES = ("source_generation",)

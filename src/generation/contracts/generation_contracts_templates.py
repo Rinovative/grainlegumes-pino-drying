@@ -10,7 +10,7 @@ Design principles:
   - Profile YAML owns the concrete path while code owns validation
   - Path containment and byte identity fail closed
   - Sidecar updates are explicit user actions
-  - Formulas are parsed from the open handle whose bytes matched the resolved digest, never from a reopened path
+  - Formulas are parsed only from a template whose bytes match the resolved digest
   - An unreadable model tree, a malformed serialized COMSOL list or a repeated required ODE parameter is refused, never skipped
 
 This module does NOT:
@@ -109,8 +109,8 @@ def read_template_formulas(template: ResolvedTemplateIdentity) -> tuple[dict[str
     Parameters
     ----------
     template : ResolvedTemplateIdentity
-        Resolved template whose ``.mph`` archive, with the model tree in ``dmodel.xml``, is parsed from the open
-        handle its bytes were verified on against the resolved SHA-256, so the formulas belong to that identity.
+        Resolved template whose ``.mph`` archive, with the model tree in ``dmodel.xml``, is parsed after its bytes were
+        checked against the resolved SHA-256, so the formulas belong to that identity.
 
     Returns
     -------
@@ -127,22 +127,22 @@ def read_template_formulas(template: ResolvedTemplateIdentity) -> tuple[dict[str
         Equations feature does not carry each of its four required parameters exactly once, carries a malformed
         list, or lists of different lengths.
     OSError
-        If the file cannot be opened or hashed, or changed in place after its digest check.
+        If the file cannot be opened or hashed.
 
     """
     path = template.absolute_path
-    mismatch = ValueError(f"COMSOL template changed after its SHA-256 was resolved, expected {template.sha256}: {path}")
-    with common.serialization.open_verified_file(path, template.sha256, mismatch) as verified:
-        try:
-            with zipfile.ZipFile(verified.stream) as archive:
-                # The template is a repository file bound by its sidecar digest, not foreign input.
-                model = ET.fromstring(archive.read("dmodel.xml"))  # noqa: S314
-        # LookupError covers both a missing dmodel.xml member (KeyError) and a declared encoding Python does not know;
-        # NotImplementedError covers a zip feature zipfile lacks, such as the member's compression method.
-        except (OSError, LookupError, NotImplementedError, zipfile.BadZipFile, ET.ParseError) as error:
-            message = f"COMSOL template has no readable dmodel.xml model tree: {path}"
-            raise ValueError(message) from error
-        verified.require_unchanged()
+    if common.serialization.cached_file_sha256(path) != template.sha256:
+        message = f"COMSOL template changed after its SHA-256 was resolved, expected {template.sha256}: {path}"
+        raise ValueError(message)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            # The template is a repository file bound by its sidecar digest, not foreign input.
+            model = ET.fromstring(archive.read("dmodel.xml"))  # noqa: S314
+    # LookupError covers both a missing dmodel.xml member (KeyError) and a declared encoding Python does not know;
+    # NotImplementedError covers a zip feature zipfile lacks, such as the member's compression method.
+    except (OSError, LookupError, NotImplementedError, zipfile.BadZipFile, ET.ParseError) as error:
+        message = f"COMSOL template has no readable dmodel.xml model tree: {path}"
+        raise ValueError(message) from error
     expressions: dict[str, list[str]] = {}
     for element in model.iter("expressions"):
         expressions.setdefault(element.get("name", ""), []).append(element.get("expr", ""))

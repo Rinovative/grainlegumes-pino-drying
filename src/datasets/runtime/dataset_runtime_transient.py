@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import os
 from collections import Counter
-from contextlib import suppress
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -59,14 +58,13 @@ from torch.utils.data import Dataset
 
 from src import common, domain
 from src.datasets.contracts import dataset_contracts_grid as grid_contract
+from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
 from src.datasets.packages import dataset_packages_trajectory as trajectory
 from src.datasets.packages import dataset_packages_transient_shards as transient_shards
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
-
-    from src.datasets.contracts import dataset_contracts_identity as identity
 
 ChainView = Literal["every_offset", "zero_offset"]
 CHAIN_VIEWS: Final[tuple[ChainView, ...]] = ("every_offset", "zero_offset")
@@ -105,9 +103,6 @@ class TransientMetadata(TypedDict):
     spatial_stride: int
     canonical_spatial_shape: tuple[int, int]
     effective_spatial_shape: tuple[int, int]
-    spatial_y_indices: tuple[int, ...]
-    spatial_x_indices: tuple[int, ...]
-    spatial_index_identity_sha256: str
 
 
 class TransientItem(TypedDict):
@@ -281,20 +276,12 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
             case_ids=case_ids,
             storage_backend="canonical_hdf5",
         )
-        selected = set(self._case_indices)
-        source_paths: list[Path | None] = []
-        source_stats: list[tuple[int, int] | None] = []
-        for case_index, case in enumerate(self.payload["cases"]):
-            if case_index not in selected:
-                source_paths.append(None)
-                source_stats.append(None)
-                continue
-            source_path = self._validate_case_source(case)
-            stat = source_path.stat()
-            source_paths.append(source_path)
-            source_stats.append((stat.st_size, stat.st_mtime_ns))
-        self._source_paths = tuple(source_paths)
-        self._source_stats = tuple(source_stats)
+        self._source_paths: dict[int, Path] = {}
+        for case_index in self._case_indices:
+            case = self.payload["cases"][case_index]
+            path = self.source_root / case["source_relative_path"]
+            identity.require_admitted_source_bytes(path, case["source_hdf5_sha256"])
+            self._source_paths[case_index] = path
 
     def _admit_index(
         self,
@@ -322,15 +309,10 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         if case_ids is None:
             self._case_indices = tuple(range(len(index_of)))
         else:
-            selected = tuple(case_ids)
-            if (
-                not selected
-                or any(not isinstance(case_id, str) or case_id not in index_of for case_id in selected)
-                or len(selected) != len(set(selected))
-            ):
-                message = "Transient case selection must hold unique package case IDs of this Dataset."
+            if not set(case_ids) <= set(index_of):
+                message = "Transient case selection must hold package case IDs of this Dataset."
                 raise ValueError(message)
-            self._case_indices = tuple(sorted(index_of[case_id] for case_id in selected))
+            self._case_indices = tuple(sorted(index_of[case_id] for case_id in case_ids))
         self._strides: dict[float, int] = {}
         self._item_references: tuple[TransientItemReference, ...] = ()
         if self.time_steps_h is None:
@@ -436,7 +418,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         """Return canonical and effective ``(Y, X)`` shapes without reading fields."""
         if self._spatial_view is not None:
             return self._spatial_view
-        path = self._validate_runtime_source(self._case_indices[0])
+        path = self._source_paths[self._case_indices[0]]
         with h5py.File(path, "r") as handle:
             fields = trajectory.require_hdf5_dataset(handle, "transient/fields")
             if fields.ndim != _TRANSIENT_FIELD_RANK:
@@ -468,17 +450,9 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         first, last = reference.positions[0], reference.positions[-1]
         return f"{case_id}__dt_{reference.time_step_h:.6f}h__offset_{reference.chain_offset:04d}__{first:05d}_{last:05d}"
 
-    def runtime_item_ids(self) -> tuple[str, ...]:
-        """Return the stable sample IDs of every item in item order."""
-        return tuple(self._sample_id(reference) for reference in self.item_references)
-
     def __len__(self) -> int:
         """Return the deterministic item count of the model-facing view."""
         return len(self.item_references)
-
-    def item_transition_counts(self) -> tuple[int, ...]:
-        """Return the model calls of every item; whole chains and short-chain windows may differ."""
-        return tuple(reference.transitions for reference in self.item_references)
 
     def item_case_indices(self) -> tuple[int, ...]:
         """Return the package case index of every item."""
@@ -497,42 +471,6 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         """Return the items of the view per model step."""
         counts = Counter(reference.time_step_h for reference in self.item_references)
         return {step: counts[step] for step in self._require_steps()}
-
-    def _validate_case_source(self, case: Mapping[str, Any]) -> Path:
-        """Resolve one safe source and validate its admitted hash; its stored clock is checked on every read."""
-        relative = case.get("source_relative_path")
-        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
-            message = f"Transient source locator is unsafe in {self.index_path}."
-            raise trajectory.TransientDataContractError(message)
-        path = (self.source_root / relative).resolve()
-        try:
-            path.relative_to(self.source_root)
-        except ValueError as error:
-            message = f"Transient source escapes storage root: {relative!r}."
-            raise trajectory.TransientDataContractError(message) from error
-        if not path.is_file() or path.is_symlink():
-            message = f"Transient source is missing or unsafe: {path}."
-            raise FileNotFoundError(message)
-        if common.serialization.file_sha256(path) != case.get("source_hdf5_sha256"):
-            message = f"Transient source changed after package publication: {path}."
-            raise trajectory.TransientDataContractError(message)
-        return path
-
-    def _validate_runtime_source(self, case_index: int) -> Path:
-        """Reject a source whose stat or hash changed after dataset admission."""
-        path = self._source_paths[case_index]
-        if path is None:
-            message = f"Transient runtime case {case_index} was not admitted by its case selection."
-            raise RuntimeError(message)
-        stat = path.stat()
-        observed_stat = (stat.st_size, stat.st_mtime_ns)
-        if observed_stat != self._source_stats[case_index]:
-            expected_hash = self.payload["cases"][case_index]["source_hdf5_sha256"]
-            if common.serialization.file_sha256(path) != expected_hash:
-                message = f"Transient source changed after dataset admission: {path}."
-                raise RuntimeError(message)
-            self._source_stats = tuple(observed_stat if index == case_index else value for index, value in enumerate(self._source_stats))
-        return path
 
     def close(self) -> None:
         """Release process-local runtime resources; the HDF5 runtime holds none between reads."""
@@ -564,13 +502,12 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
 
     def _read_stored_case(self, case_index: int) -> transient_contract.StoredTransientCase:
         """Read one admitted case from its canonical Source HDF5 in the runtime's spatial view."""
-        path = self._validate_runtime_source(case_index)
+        path = self._source_paths[case_index]
         with h5py.File(path, "r") as handle:
             return trajectory.read_stored_transient_case(
                 handle,
                 path,
-                self.payload["cases"][case_index],
-                expected_regular_horizon=self.configured_regular_horizon,
+                str(self.payload["cases"][case_index]["package_case_id"]),
                 spatial_stride=self.spatial_stride,
             )
 
@@ -602,7 +539,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
             times=stored.state_time[positions],
             schedule=stored.schedule,
             T_amb=stored.T_amb,
-            source_label=self._validate_runtime_source(reference.case_index),
+            source_label=self._source_paths[reference.case_index],
         )
 
     def _materialize_item(
@@ -678,9 +615,6 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
                 "spatial_stride": self.spatial_stride,
                 "canonical_spatial_shape": spatial_representation.source_shape,
                 "effective_spatial_shape": spatial_representation.represented_shape,
-                "spatial_y_indices": spatial_representation.y_indices,
-                "spatial_x_indices": spatial_representation.x_indices,
-                "spatial_index_identity_sha256": spatial_representation.index_identity_sha256,
             },
         }
         return item
@@ -713,11 +647,7 @@ class TransientPTShardDataset(TransientPhysicalDataset):
         )
         self._process_id: int | None = None
         self._shard_cache: dict[int, dict[str, Any]] = {}
-        self._shard_receipt = transient_shards.load_transient_shard_receipt(
-            self.dataset_id,
-            storage_root=self.source_root,
-            validation_depth="evidence",
-        )
+        self._shard_receipt = transient_shards.load_transient_shard_receipt(self.dataset_id, storage_root=self.source_root)
         if self._shard_receipt["index_digest"] != self.payload["index_digest"]:
             message = "Transient PT shard receipt does not bind the selected case index."
             raise trajectory.TransientDataContractError(message)
@@ -739,7 +669,7 @@ class TransientPTShardDataset(TransientPhysicalDataset):
             self._process_id = process_id
 
     def _load_shard(self, shard_index: int) -> dict[str, Any]:
-        """Return one fully validated shard, keeping it mapped for the life of the process."""
+        """Return one digest-verified shard, keeping it mapped for the life of the process."""
         self._ensure_process()
         cached = self._shard_cache.get(shard_index)
         if cached is not None:
@@ -752,11 +682,6 @@ class TransientPTShardDataset(TransientPhysicalDataset):
         )
         self._shard_cache[shard_index] = payload
         return payload
-
-    @property
-    def shard_count(self) -> int:
-        """Return the admitted immutable PT-shard count."""
-        return int(self._shard_receipt["shard_count"])
 
     def _shard_index(self, case_index: int) -> int:
         """Return the shard that holds one indexed case."""
@@ -864,11 +789,6 @@ class TransientPTShardDataset(TransientPhysicalDataset):
         self._process_id = None
         self._shard_cache = {}
 
-    def __del__(self) -> None:
-        """Best-effort release of process-local mmap-backed shard payloads."""
-        with suppress(AttributeError, OSError, RuntimeError):
-            self._clear_shard_cache()
-
 
 def select_transient_cases(
     dataset: TransientPhysicalDataset,
@@ -884,20 +804,11 @@ def select_transient_cases(
     Raises
     ------
     ValueError
-        If the IDs are empty, repeated, or not selected by ``dataset``.
+        If an ID is not selected by ``dataset``.
 
     """
-    if not isinstance(dataset, TransientPhysicalDataset):
-        message = "dataset must be one admitted transient physical runtime."
-        raise TypeError(message)
-    selected_ids = tuple(package_case_ids)
-    available = set(dataset.stored_case_ids)
-    if (
-        not selected_ids
-        or any(not isinstance(case_id, str) or case_id not in available for case_id in selected_ids)
-        or len(selected_ids) != len(set(selected_ids))
-    ):
-        message = "Transient case selection must contain unique package case IDs available in this runtime."
+    if not set(package_case_ids) <= set(dataset.stored_case_ids):
+        message = "Transient case selection must contain package case IDs available in this runtime."
         raise ValueError(message)
     replacement = type(dataset)(
         dataset.index_path,
@@ -906,12 +817,8 @@ def select_transient_cases(
         chain_view=dataset.chain_view,
         source_root=dataset.source_root,
         spatial_stride=dataset.spatial_stride,
-        case_ids=selected_ids,
+        case_ids=package_case_ids,
     )
-    if replacement.storage_backend != dataset.storage_backend:
-        replacement.close()
-        message = "Transient runtime reconstruction changed storage backend."
-        raise RuntimeError(message)
     replacement.manifest_binding = dataset.manifest_binding
     dataset.close()
     return replacement

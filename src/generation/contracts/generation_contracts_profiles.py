@@ -31,7 +31,6 @@ GLOBAL_EXPORT_ROLE = "global_time_series"
 FINAL_STATUS_EXPORT_ROLE = "final_status"
 STEADY_FLOW_LEARNING_VIEW = "steady_flow"
 TRANSIENT_DRYING_LEARNING_VIEW = "transient_drying"
-STATIONARITY_TOLERANCE = 1e-10
 
 STEADY_SPATIAL_INPUT_FIELDS: Final = (
     "x",
@@ -49,6 +48,7 @@ STATIONARY_FIXED_FIELDS: Final = ("T_flow_ref", "p_ref", "p_out")
 STATIONARY_FIXED_UNITS: Final = ("K", "Pa", "Pa")
 TRANSIENT_SCALAR_INPUT_FIELDS: Final = (
     "T_amb",
+    "T_init",
     "eps_bed_ref",
     "rho_bu_dry_ref",
     "k_gr",
@@ -57,11 +57,13 @@ TRANSIENT_SCALAR_INPUT_FIELDS: Final = (
     "r_surf_0",
     "r_int_surf",
     "f_surf",
+    "E_a",
     "A_osw",
     "B_osw",
     "C_osw",
 )
 TRANSIENT_SCALAR_INPUT_UNITS: Final = (
+    "K",
     "K",
     "1",
     "kg/m^3",
@@ -71,11 +73,12 @@ TRANSIENT_SCALAR_INPUT_UNITS: Final = (
     "1/s",
     "1",
     "1",
+    "J/mol",
     "1",
     "1/K",
     "1",
 )
-_TRANSIENT_SCALAR_COUNT: Final = 12
+_TRANSIENT_SCALAR_COUNT: Final = 14
 if (
     len(TRANSIENT_SCALAR_INPUT_FIELDS) != _TRANSIENT_SCALAR_COUNT
     or len(TRANSIENT_SCALAR_INPUT_FIELDS) != len(set(TRANSIENT_SCALAR_INPUT_FIELDS))

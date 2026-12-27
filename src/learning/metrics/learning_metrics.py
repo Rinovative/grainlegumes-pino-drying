@@ -678,7 +678,7 @@ def term_objective(
     terms : Sequence[domain.tasks.spec.ErrorTermSpec]
         Task-owned weighted error terms.
     train_scales : Mapping[str, float]
-        Train state scale ``max(sigma, floor)`` of every term field, the scale of the loss.
+        Physical Train state scale of every term field.
 
     Returns
     -------
@@ -733,7 +733,7 @@ def group_objective(
     terms : Sequence[domain.tasks.spec.ErrorTermSpec]
         Task-owned weighted error terms.
     train_scales : Mapping[str, float]
-        Train state scale ``max(sigma, floor)`` of every term field.
+        Physical Train state scale of every term field.
 
     Returns
     -------
@@ -798,7 +798,7 @@ class ResolvedMetric:
     groups : tuple[domain.tasks.spec.OutputGroupSpec, ...]
         Task-owned groups of a group metric or of a relative-norm summary.
     field_scales : tuple[float, ...]
-        Train state scales max(sigma, floor) aligned with ``fields`` for group metrics and normalized field errors.
+        Train state scales aligned with ``fields`` for group metrics and normalized field errors.
     reference_floors : tuple[float, ...]
         Reference-RMS floors aligned with ``fields`` for relative norms.
 
@@ -1219,7 +1219,7 @@ def build_evaluation_metrics(
     Build physical-view dataset accumulators from semantic config.
 
     Metric implementations do not receive or own normalizers. Group-aware
-    metrics receive only the Train state scales max(sigma, floor) and consume
+    metrics receive only the Train state scales and consume
     physical prediction/target views; relative norms receive the task's
     reference floors. Group membership comes from the resolved task contract
     rather than metric IDs or field-name conditionals.
@@ -1231,7 +1231,7 @@ def build_evaluation_metrics(
     device : torch.device
         Concrete device required by all accumulator updates.
     output_scales : torch.Tensor | None, optional
-        Train state-scale tensor max(sigma, floor) in TaskSpec output
+        Train state-scale tensor in TaskSpec output
         order. Required when any configured metric uses physical output groups.
     grid_spacing : Sequence[float] | None, optional
         Physical grid spacing in metres, rows then columns. Required when any

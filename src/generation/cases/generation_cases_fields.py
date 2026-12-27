@@ -2,11 +2,12 @@
 
 Responsibilities:
   - Preserve the maintained multiscale permeability and porosity construction
-  - Use independent label-derived streams for bed and moisture fields; the inlet pressure row is deterministic in its sampled values
+  - Use independent label-derived streams for bed and moisture fields and for the inlet pressure row
   - Derive the base inlet pressure from the sampled target superficial velocity by Darcy's law on the drawn mean permeability
+  - Draw the inlet shape as one cosine series, flat at both side walls: a smooth random profile, or the sawtooth of the inlet OOD unit
   - Solve the scale of the mean-centred inlet shape so that the inlet row has the drawn steepness, and record drawn and realised steepness
-  - Own the one value-level inlet admissibility (structural domain, tilt bound, plateau contribution) that the generator and the
-    intervention replay both call on the same values, and the tilt bound that sampling conditions onto
+  - Own the one value-level inlet admissibility (structural domain, tilt bound) that the generator and the intervention
+    replay both call on the same values, and the tilt bound that sampling conditions onto
   - Build a smooth bounded dry-basis initial-moisture field without clipping
 
 Design principles:
@@ -38,7 +39,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 import numpy as np
-from scipy import signal, special
+from scipy import signal
 
 from src import domain
 from src.generation.contracts import generation_contracts_porosity as porosity_service
@@ -54,12 +55,16 @@ _MAX_SPATIAL_SUPPORT_ATTEMPTS = 32
 _DENSITY_RECORD_TOLERANCE: Final = 1.0e-3
 # The inlet shape scale is bisected on the precomputed node slopes down to adjacent floats. The final row must then meet the
 # drawn steepness to C * eps * max|1 + q| / min(dx): the rounding of its O(1) relative values, amplified by the 1/dx of
-# np.gradient; C covers the few roundings per node with a margin (8000 sampled ID and plateau rows needed at most 1.4).
+# np.gradient; C covers the few roundings per node with a margin.
 _INLET_SCALE_BISECTION_STEPS: Final = 200
 _INLET_STEEPNESS_ROUNDING_FACTOR: Final = 32.0
-# A shape component whose relative variation (max - min over max|.|) lies below this floor is flat to rounding and is refused,
-# never amplified to unit slope; the authored supports reach down to 2.8e-2 (Gaussian comb) and 0.95 (plateau comb).
-_INLET_COMPONENT_VARIATION_FLOOR: Final = 1e-6
+# Cosine modes of an inlet shape: the last one keeps below 1e-8 of its amplitude at the shortest correlation length (20 mm)
+# and the weakest sawtooth smoothing (10 mm) on the 1.2 m wide bed. Every case draws all of them, whatever its length.
+_INLET_MODES: Final = 240
+# The sawtooth of the inlet OOD unit: number of ducts and Gaussian smoothing in metres, both drawn uniformly.
+_SAWTOOTH_DUCTS: Final = (2, 5)
+_SAWTOOTH_SMOOTHING: Final = (0.010, 0.030)
+_INLET_FORMS: Final = frozenset({"random", "sawtooth"})
 # The inlet tilt t = a*(2x/L_x - 1) has the relative slope 2|a|/L_x. Decision 250 (5) admits |a| <= share*g*L_x/2, so the tilt
 # keeps at most this share of the drawn steepness g and the solved shape carries the rest.
 _INLET_TILT_STEEPNESS_SHARE: Final = 0.5
@@ -529,34 +534,33 @@ def inlet_tilt_bound(steepness: float, length_x: float) -> float:
 
 def require_inlet_shape_admissible(values: Mapping[str, Any], *, length_x: float) -> None:
     """
-    Refuse inlet values outside their structural domain, a tilt beyond ``inlet_tilt_bound``, or a plateau without contribution.
+    Refuse inlet values outside their structural domain, a tilt beyond ``inlet_tilt_bound``, or a sawtooth without steepness.
 
     This is the one value-level inlet admissibility: ``_pressure_boundary`` and the intervention replay of the sampling chain
     call it on the same merged values and compare exactly, so every intervention that sampling admits passes these checks in
-    the generator. A plateau case (positive ``plateau_width``) needs a nonzero comb coefficient ``1 - cos_share`` and a nonzero
-    steepness; a natural pure cosine and a flat row stay admitted. Refusals that depend on the node row (a component flat to
-    rounding, a non-positive row, a missed steepness) cannot be replayed and stay with the generator.
+    the generator. A flat row stays admitted for the random form only, because a flat sawtooth would be a natural row. Refusals
+    that depend on the node row (a non-positive row, a missed steepness) cannot be replayed and stay with the generator.
 
     Raises
     ------
     ValueError
-        If a value is not finite or leaves its structural domain, the tilt amplitude exceeds ``inlet_tilt_bound`` of the
-        drawn steepness, or a plateau case has a zero comb coefficient or zero steepness.
+        If a value is not finite or leaves its structural domain, or the tilt amplitude exceeds ``inlet_tilt_bound`` of the
+        drawn steepness, onto which sampling maps every drawn tilt.
+    InfeasibleDrawError
+        If a sawtooth has zero steepness.
 
     """
-    half_waves, count, bump = (int(_finite(values, f"pressure_bc.{name}")) for name in ("cos_half_waves", "feature_count", "feature_bump"))
-    share, sigma, plateau_width, target, amplitude = (
-        _finite(values, f"pressure_bc.{name}") for name in ("cos_share", "feature_sigma", "plateau_width", "steepness", "linear_amp")
-    )
-    if half_waves < 1 or count < 1 or bump not in {0, 1} or not 0.0 <= share <= 1.0 or sigma <= 0.0 or plateau_width < 0.0 or target < 0.0:
+    form = values["pressure_bc.form"]
+    length, target, amplitude = (_finite(values, f"pressure_bc.{name}") for name in ("correlation_length", "steepness", "linear_amp"))
+    if form not in _INLET_FORMS or length <= 0.0 or target < 0.0:
         msg = "Inlet shape parameters leave their structural domain."
         raise ValueError(msg)
     if abs(amplitude) > inlet_tilt_bound(target, length_x):
         msg = f"Inlet tilt amplitude {amplitude} exceeds the tilt bound g*L_x/4 of the drawn steepness {target} 1/m at L_x = {length_x} m."
         raise ValueError(msg)
-    if plateau_width > 0.0 and ((1.0 - share) == 0.0 or target == 0.0):
-        msg = f"Plateau case without plateau contribution: comb coefficient 1 - cos_share = {1.0 - share} and steepness {target} 1/m must be > 0."
-        raise ValueError(msg)
+    if form == "sawtooth" and target == 0.0:
+        msg = "An inlet sawtooth needs a positive steepness; without one its row is flat."
+        raise seeding.InfeasibleDrawError(msg)
 
 
 def _row_steepness(x_axis: np.ndarray, row: np.ndarray) -> float:
@@ -564,37 +568,30 @@ def _row_steepness(x_axis: np.ndarray, row: np.ndarray) -> float:
     return float(np.max(np.abs(np.gradient(row, x_axis))) / np.mean(row))
 
 
-def _unit_slope(shape: np.ndarray, x_axis: np.ndarray, *, label: str) -> np.ndarray:
-    """Return one inlet shape component divided by its maximum absolute slope on the node row."""
-    if not np.ptp(shape) > _INLET_COMPONENT_VARIATION_FLOOR * float(np.max(np.abs(shape))):
-        msg = f"Inlet {label} is flat to rounding: its relative variation lies below {_INLET_COMPONENT_VARIATION_FLOOR}."
-        raise ValueError(msg)
-    slope = float(np.max(np.abs(np.gradient(shape, x_axis))))
-    if not math.isfinite(slope) or slope <= np.finfo(np.float64).tiny:
-        msg = f"Inlet {label} has no finite positive slope on the inlet row."
-        raise ValueError(msg)
-    return shape / slope
+def _inlet_shape(x_axis: np.ndarray, *, length_x: float, values: Mapping[str, Any], random: np.random.Generator) -> tuple[np.ndarray, dict[str, Any]]:
+    """Return one inlet shape without its mean, and the form and drawn duct numbers that reproduce it.
 
-
-def _feature_comb(x_axis: np.ndarray, *, length_x: float, count: int, offset: float, sigma: float, plateau_width: float) -> np.ndarray:
-    """Return the equally spaced comb of unit features at ``L_x * (i + offset) / count``, each mirrored at both side walls.
-
-    A feature is a Gaussian of width ``sigma`` or, for a positive ``plateau_width``, a smoothed top-hat of that total width
-    with Gaussian flanks ``sigma``. The images ``+-c + 2 k L_x`` (k = -1, 0, 1) make the comb even about x = 0 exactly and
-    about x = L_x up to terms below ``exp(-2 L_x**2 / sigma**2)``, so its slope vanishes at both walls for every centre.
+    Both forms are cosine series ``sum a_k cos(pi k x / L_x)``, so they have zero slope at both side walls and continue as
+    mirrored there. The random form takes ``a_k = z_k exp(-(pi k l / L_x)**2 / 4)`` with independent standard normal ``z_k``,
+    a Gaussian correlation ``exp(-r**2 / (2 l**2))`` of the drawn length ``l`` (``pressure_bc.correlation_length``). The
+    sawtooth is ``+-frac(m x / L_x + phase)`` over ``m`` ducts, smoothed by a Gaussian of standard deviation ``s``: its exact
+    coefficients, from the constant slope ``m`` and the unit jumps at ``x / L_x = (j - phase) / m``, times
+    ``exp(-(pi k s / L_x)**2 / 2)``.
     """
-    comb = np.zeros_like(x_axis)
-    flank_scale = math.sqrt(2.0) * sigma
-    for index in range(count):
-        centre = length_x * (index + offset) / count
-        for image in (centre, -centre, 2.0 * length_x - centre, 2.0 * length_x + centre, centre - 2.0 * length_x, -centre - 2.0 * length_x):
-            distance = x_axis - image
-            if plateau_width == 0.0:
-                comb += np.exp(-(distance**2) / (2.0 * sigma**2))
-            else:
-                half = 0.5 * plateau_width
-                comb += 0.5 * (special.erf((distance + half) / flank_scale) - special.erf((distance - half) / flank_scale))
-    return comb
+    waves = math.pi * np.arange(1, _INLET_MODES + 1)
+    record: dict[str, Any] = {"form": values["pressure_bc.form"]}
+    if record["form"] == "random":
+        amplitudes = random.standard_normal(_INLET_MODES) * np.exp(
+            -0.25 * (waves * _finite(values, "pressure_bc.correlation_length") / length_x) ** 2
+        )
+    else:
+        count, phase = int(random.integers(_SAWTOOTH_DUCTS[0], _SAWTOOTH_DUCTS[1] + 1)), float(random.random())
+        rising, smoothing = bool(random.integers(2)), float(random.uniform(*_SAWTOOTH_SMOOTHING))
+        record["ducts"] = {"count": count, "phase": phase, "rising": rising, "smoothing_m": smoothing}
+        jumps = (np.arange(1, count + 1) - phase) / count
+        amplitudes = 2.0 / waves * (np.sum(np.sin(np.outer(waves, jumps)), axis=1) - count * (1.0 - np.cos(waves)) / waves)
+        amplitudes *= (1.0 if rising else -1.0) * np.exp(-0.5 * (waves * smoothing / length_x) ** 2)
+    return np.cos(np.outer(x_axis / length_x, waves)) @ amplitudes, record
 
 
 def _solve_shape_scale(x_axis: np.ndarray, shape: np.ndarray, tilt: np.ndarray, target: float) -> tuple[float, np.ndarray]:
@@ -626,42 +623,37 @@ def _solve_shape_scale(x_axis: np.ndarray, shape: np.ndarray, tilt: np.ndarray, 
     return scale, 1.0 + scale * centred + tilt
 
 
-def _pressure_boundary(x_grid: np.ndarray, *, length_x: float, length_y: float, values: Mapping[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+def _pressure_boundary(
+    x_grid: np.ndarray, *, length_x: float, length_y: float, values: Mapping[str, Any], random: np.random.Generator
+) -> tuple[np.ndarray, dict[str, Any]]:
     """Generate the one-dimensional inlet pressure row at its drawn steepness.
 
     The base pressure is Darcy's law on the drawn mean permeability, ``p_base = v_s * mu * L_y / kappa_mean``, for the
     sampled target superficial velocity ``v_s`` (``airflow.superficial_velocity``); the row is ``p_base * (1 + q)`` with
-    ``q = lambda * (u - mean u) + t``, so its mean stays ``p_base``. The shape ``u = sign * (w * c + (1 - w) * d)`` mixes
-    the wall-flat cosine ``c = cos(pi n x / L_x)`` and the wall-mirrored feature comb ``d``, each divided by its maximum
-    slope on the node row first; ``t`` is the zero-mean linear tilt; lambda is solved so that the row's steepness equals the
-    drawn ``pressure_bc.steepness`` (``_solve_shape_scale``), and the final row is checked against it to a rounding
-    tolerance. Values outside their structural domain, a tilt amplitude beyond ``g * L_x / 4`` and a plateau case with a zero
-    comb coefficient ``1 - w`` or zero ``g`` are refused first, by ``require_inlet_shape_admissible``, the same check the
-    intervention replay runs, so lambda is positive for every positive drawn ``g`` and a plateau case keeps its comb.
-    Heterogeneity, anisotropy, the shape and the Brinkman term move the realised mean superficial velocity away from ``v_s``.
-    Neither the base pressure nor the depth is capped; a non-positive row is refused, never clipped.
+    ``q = lambda * (u - mean u) + t``, so its mean stays ``p_base``. The shape ``u`` (``_inlet_shape``) is divided by its
+    maximum slope on the node row first; ``t`` is the zero-mean linear tilt; lambda is solved so that the row's steepness
+    equals the drawn ``pressure_bc.steepness`` (``_solve_shape_scale``), and the final row is checked against it to a
+    rounding tolerance. Values outside their structural domain, a tilt amplitude beyond ``g * L_x / 4`` and a sawtooth with
+    zero ``g`` are refused first, by ``require_inlet_shape_admissible``, the same check the intervention replay runs, so
+    lambda is positive for every positive drawn ``g``. Heterogeneity, anisotropy, the shape and the Brinkman term move the
+    realised mean superficial velocity away from ``v_s``. Neither the base pressure nor the depth is capped; a non-positive
+    row is refused, never clipped.
     """
     base = _finite(values, "airflow.superficial_velocity") * domain.physics.contracts.AIR_DYNAMIC_VISCOSITY * length_y / _finite(values, "kappa_mean")
     x_axis = x_grid[0, :]
-    half_waves = int(_finite(values, "pressure_bc.cos_half_waves"))
-    count = int(_finite(values, "pressure_bc.feature_count"))
-    bump = int(_finite(values, "pressure_bc.feature_bump"))
-    share = _finite(values, "pressure_bc.cos_share")
-    sigma = _finite(values, "pressure_bc.feature_sigma")
-    plateau_width = _finite(values, "pressure_bc.plateau_width")
     target = _finite(values, "pressure_bc.steepness")
     require_inlet_shape_admissible(values, length_x=length_x)
-    cosine = _unit_slope(np.cos(math.pi * half_waves * x_axis / length_x), x_axis, label="cosine")
-    comb = _feature_comb(
-        x_axis, length_x=length_x, count=count, offset=_finite(values, "pressure_bc.feature_offset"), sigma=sigma, plateau_width=plateau_width
-    )
-    shape = (1.0 if bump == 1 else -1.0) * (share * cosine + (1.0 - share) * _unit_slope(comb, x_axis, label="feature comb"))
+    shape, shape_record = _inlet_shape(x_axis, length_x=length_x, values=values, random=random)
+    shape /= float(np.max(np.abs(np.gradient(shape, x_axis))))
     tilt = _finite(values, "pressure_bc.linear_amp") * (2.0 * x_axis / length_x - 1.0)
     scale, relative = _solve_shape_scale(x_axis, shape, tilt, target)
     inlet = base * relative
-    if not np.isfinite(inlet).all() or np.any(inlet <= 0.0):
-        msg = "Generated inlet pressure must remain finite and strictly positive without clipping."
+    if not np.isfinite(inlet).all():
+        msg = "Generated inlet pressure must remain finite."
         raise ValueError(msg)
+    if np.any(inlet <= 0.0):
+        msg = "Generated inlet pressure must remain strictly positive without clipping."
+        raise seeding.InfeasibleDrawError(msg)
     realised = _row_steepness(x_axis, inlet)
     tolerance = _INLET_STEEPNESS_ROUNDING_FACTOR * float(np.finfo(np.float64).eps) * float(np.max(np.abs(relative))) / float(np.min(np.diff(x_axis)))
     if not abs(realised - target) <= tolerance:
@@ -675,13 +667,22 @@ def _pressure_boundary(x_grid: np.ndarray, *, length_x: float, length_y: float, 
         "minimum": float(np.min(inlet)),
         "maximum": float(np.max(inlet)),
         "unit": "Pa",
-        "feature_form": "plateau" if plateau_width > 0.0 else "gaussian",
+        **shape_record,
         "steepness_drawn": target,
         "steepness_realised": realised,
         "steepness_unit": "1/m",
         "shape_scale": scale,
         "depth": 1.0 - float(np.min(inlet)) / float(np.mean(inlet)),
     }
+
+
+def inlet_profile(grid: Mapping[str, Any], values: Mapping[str, Any], *, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the inlet nodes in m and the pressure row in Pa that a case of these values and this inlet seed gets, without its bed."""
+    x_axis = np.linspace(0.0, float(grid["Lx"]), int(grid["nx"]), dtype=np.float64)
+    field, _record = _pressure_boundary(
+        x_axis[np.newaxis], length_x=float(grid["Lx"]), length_y=float(grid["Ly"]), values=values, random=np.random.default_rng(seed)
+    )
+    return x_axis, field[0]
 
 
 def _initial_moisture(
@@ -785,9 +786,9 @@ def _generate_spatial_fields_once(
 ) -> SpatialFields:
     """Generate one deterministic profile-owned spatial input set."""
     if simulation_profile == profiles.STEADY_FLOW_PROFILE:
-        required_seeds = {"bed", "packing_scatter"}
+        required_seeds = {"bed", "packing_scatter", "inlet"}
     elif simulation_profile == profiles.TRANSIENT_DRYING_PROFILE:
-        required_seeds = {"bed", "initial_moisture", "packing_scatter"}
+        required_seeds = {"bed", "initial_moisture", "packing_scatter", "inlet"}
     else:
         available = ", ".join(profiles.available_profiles())
         msg = f"Unknown simulation_profile {simulation_profile!r}. Available profiles: {available}."
@@ -838,7 +839,9 @@ def _generate_spatial_fields_once(
         values=values,
         reference=porosity_reference,
     )
-    pressure, pressure_metadata = _pressure_boundary(x_grid, length_x=length_x, length_y=length_y, values=values)
+    pressure, pressure_metadata = _pressure_boundary(
+        x_grid, length_x=length_x, length_y=length_y, values=values, random=np.random.default_rng(seeds["inlet"])
+    )
     columns = {
         "x": x_grid,
         "y": y_grid,
@@ -938,7 +941,7 @@ def _generate_spatial_fields_once(
     return SpatialFields(shape=x_grid.shape, columns=columns, metadata=metadata)
 
 
-def _complete_case_retry_seeds(seeds: Mapping[str, int], attempt: int) -> dict[str, int]:
+def complete_case_retry_seeds(seeds: Mapping[str, int], attempt: int) -> dict[str, int]:
     """Return exact initial seeds or one deterministic complete-case retry plan."""
     if attempt == 1:
         return dict(seeds)
@@ -957,14 +960,17 @@ def generate_spatial_fields(
     family_bounds: Mapping[str, Any] | None,
     porosity_coupling: Mapping[str, Any],
     active_ood_unit: str | None,
+    accepted_attempt: int | None = None,
 ) -> SpatialFields:
     """
     Generate one deterministic spatial case with bounded support regeneration.
 
     Only a realized mean-support failure caused by stochastic texture may retry.
     Every retry regenerates the complete spatial input set from one derived seed
-    plan; its accepted attempt also controls remaining case-random inputs.
-    Structural coupling or attribution failures remain immediate errors.
+    plan; the weather and the heater keep their own streams.
+    Structural coupling or attribution failures remain immediate errors; a draw
+    that no attempt gives its support is infeasible (``InfeasibleDrawError``).
+    A parameter-OOD twin names the ``accepted_attempt`` of its base case, the only one it is generated on.
     """
     if "packing_scatter" not in seeds:
         msg = "Spatial generation requires one packing_scatter semantic seed."
@@ -973,13 +979,13 @@ def generate_spatial_fields(
         values, coupling=porosity_coupling, active_ood_unit=active_ood_unit, packing_scatter_seed=int(seeds["packing_scatter"])
     )
     rejection_reasons: list[str] = []
-    for attempt in range(1, _MAX_SPATIAL_SUPPORT_ATTEMPTS + 1):
+    for attempt in range(1, _MAX_SPATIAL_SUPPORT_ATTEMPTS + 1) if accepted_attempt is None else (accepted_attempt,):
         try:
             result = _generate_spatial_fields_once(
                 simulation_profile,
                 grid,
                 values,
-                seeds=_complete_case_retry_seeds(seeds, attempt),
+                seeds=complete_case_retry_seeds(seeds, attempt),
                 family_bounds=family_bounds,
                 porosity_reference=porosity_reference,
             )
@@ -989,7 +995,7 @@ def generate_spatial_fields(
             rejection_reasons.append(str(error))
             continue
         metadata = copy.deepcopy(result.metadata)
-        accepted_seeds = _complete_case_retry_seeds(seeds, attempt)
+        accepted_seeds = complete_case_retry_seeds(seeds, attempt)
         metadata["complete_case_support_retry"] = {
             "maximum_attempts": _MAX_SPATIAL_SUPPORT_ATTEMPTS,
             "acceptance_attempt": attempt,
@@ -1005,6 +1011,6 @@ def generate_spatial_fields(
         )
     message = (
         f"No complete spatial realization retained the required material porosity-support state after "
-        f"{_MAX_SPATIAL_SUPPORT_ATTEMPTS} deterministic attempts; last_reason={rejection_reasons[-1]!r}."
+        f"{len(rejection_reasons)} deterministic attempts; last_reason={rejection_reasons[-1]!r}."
     )
-    raise PorositySupportError(message, retryable=False)
+    raise seeding.InfeasibleDrawError(message)

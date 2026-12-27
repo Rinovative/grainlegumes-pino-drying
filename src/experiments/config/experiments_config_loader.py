@@ -1,14 +1,13 @@
 """Load and strictly resolve semantic experiment configurations.
 
 Responsibilities:
-  - Parse YAML mappings under the strict experiment schema
-  - Merge an authored experiment's optional shared task base before validation
-  - Reject unknown keys, identifiers, fields, and contradictory settings
-  - Derive task-fixed channels, defaults, objective, and task-contract digest
+  - Load YAML mappings and merge an authored experiment's optional shared task base before validation
+  - Require every node of a merged or saved config to state exactly its keys, and reject unknown identifiers and
+    contradictory settings
+  - Derive task-fixed channels, defaults, metrics, objective, and task-contract digest
   - Record the running training and model digests as a fresh config's ``producer`` evidence and preserve them on saved configs
   - Construct dataloaders from an already resolved configuration, capping their workers at the CPUs available to the process
-  - Resolve a config's pinned Dataset folders and admit them read-only for a continuation by its loaders' steps before a
-    payload, against its saved split
+  - Resolve a config's pinned Dataset folders
   - Atomically save resolved YAML and derive the run layout and observer organization from the config source
 
 Design principles:
@@ -48,15 +47,14 @@ from collections.abc import Callable, Mapping, Sequence
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
 import yaml
 
 from src import common, datasets, domain, learning
 from src.learning.losses import learning_losses_factory as loss_factory
-from src.learning.metrics import learning_metrics as metric_registry
 from src.learning.models import learning_models_factory as model_factory
-from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
+from src.learning.transient.learning_transient_contracts import OUTPUT_FORMS, TransientTensorizerSpec
 from src.learning.transient.learning_transient_curriculum import RolloutCurriculum
 
 from . import experiments_config_defaults as config_defaults
@@ -90,27 +88,16 @@ CANONICAL_EXPERIMENT_SECTION_ORDER = (
     "evaluation",
 )
 _LAST_SECTIONS = ("task_contract", "evaluation")
-_ROOT_KEYS = frozenset(CANONICAL_EXPERIMENT_SECTION_ORDER)
-EXPERIMENT_ROOT_KEYS = _ROOT_KEYS
+EXPERIMENT_ROOT_KEYS = frozenset(CANONICAL_EXPERIMENT_SECTION_ORDER)
+_TRANSIENT_ROOT_KEYS = frozenset({"model_inputs", "temporal"})
 # An authored experiment may name its task's shared base; the base owns values every maintained file shares.
 AUTHORED_BASE_KEY = "base"
 AUTHORED_BASE_FILENAME = "base.yaml"
-_TASK_FIXED_KEYS = frozenset(
-    {
-        "input_fields",
-        "output_fields",
-        "in_channels",
-        "out_channels",
-        "task_contract",
-        "preprocessing",
-        "physics",
-        "paths",
-    }
-)
 # Resolution records the running training and model digests here; saved configs keep them as producer evidence.
 _PRODUCER_KEY = "producer"
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _ADAM_BETA_COUNT = 2
+_LOSS_KEYS = frozenset({"data", "physics"})
 _DATA_LOSS_KEYS = frozenset({"kind", "weight"})
 _DATA_KEYS = frozenset(
     {
@@ -125,12 +112,39 @@ _DATA_KEYS = frozenset(
         "mirror",
     }
 )
-# A transient run also selects its model steps; steady flow has no time axis.
-_TRANSIENT_DATA_KEYS = _DATA_KEYS | {"time_steps_h"}
-_REQUIRED_TRAINING_KEYS = ("units_per_update", "memory_batch", "weight_average")
+# The nodes with fixed keys, a parent before its children. The loss, the scheduler, the temporal branch and a transient training
+# section depend on a setting of theirs, so their own validators state their keys.
+_NODE_KEYS = {
+    "run": frozenset({"seed", "revision", "deterministic", "device"}),
+    "evaluation": frozenset({"objective"}),
+    "optimizer": frozenset({"kind", "lr", "weight_decay", "betas", "second_moment_floor"}),
+    "tracking": frozenset({"wandb"}),
+    "tracking.wandb": frozenset({"mode", "workflow", "monitor"}),
+    "tracking.wandb.monitor": frozenset({"enabled", "max_cases"}),
+}
+# A steady run also selects the reference it learns the flow relative to and the form of its inlet pressure. A transient one
+# selects its model steps, what the output of its network means and how its next states are bounded.
+_TASK_NODE_KEYS = {
+    "steady_flow": {
+        "data": _DATA_KEYS | {"flow_reference", "inlet_pressure"},
+        "model": frozenset({"kind", "params"}),
+        "training": frozenset({"budget_epochs", "units_per_update", "memory_batch", "weight_average"}),
+    },
+    "transient_drying": {
+        "data": _DATA_KEYS | {"time_steps_h"},
+        "model": frozenset({"kind", "params", "output", "nonnegative_water"}),
+    },
+}
+# What resolution adds to these nodes and to the root: a saved config states it, an authored one must not.
+_DERIVED_NODE_KEYS = {
+    "run": frozenset({"name", "layout"}),
+    "evaluation": frozenset({"metrics"}),
+    "tracking.wandb": frozenset({"project", "entity", "tags"}),
+}
+_DERIVED_ROOT_KEYS = frozenset({"task_contract", "paths", _PRODUCER_KEY})
 # The cosine is the standard schedule; the plateau variant exists only until the scheduler comparison.
 _SCHEDULER_KEYS_BY_KIND = {"cosine": frozenset({"kind"}), "reduce_on_plateau": frozenset({"kind", "factor", "patience"})}
-_PHYSICS_WEIGHT_NAMES = ("momentum_weight", "continuity_weight", "boundary_weight")
+_PHYSICS_WEIGHT_NAMES = tuple(f"{term}_weight" for term in loss_factory.STEADY_PHYSICS_TERMS)
 _TRANSIENT_PHYSICS_WEIGHT_NAMES = tuple(f"{term}_weight" for term in loss_factory.TRANSIENT_PHYSICS_TERMS)
 # An enabled transient physics loss states every one of these keys; the code holds no default for them.
 _TRANSIENT_PHYSICS_KEYS = frozenset({"enabled", "derivatives", "interior_crop", "time_scheme", "chi", "start_h", *_TRANSIENT_PHYSICS_WEIGHT_NAMES})
@@ -142,37 +156,6 @@ _RESOLVED_PATH_KEYS = frozenset(
         "output_root",
     }
 )
-_SECTION_KEYS = {
-    "run": frozenset({"seed", "revision", "deterministic", "device", "name", "layout"}),
-    "data": _TRANSIENT_DATA_KEYS,  # the task-owned resolution refuses time_steps_h for steady flow
-    "model": frozenset({"kind", "params", "nonnegative_water"}),  # the task-owned resolution refuses nonnegative_water for steady flow
-    "loss": frozenset({"data", "physics"}),
-    "evaluation": frozenset({"metrics", "objective"}),
-    "optimizer": frozenset({"kind", "lr", "weight_decay", "betas", "second_moment_floor"}),
-    "scheduler": frozenset({"kind", "factor", "patience"}),
-    "training": frozenset(
-        {
-            "budget_epochs",
-            "stage_schedule",
-            "stage",
-            "comparison_arm",
-            "units_per_update",
-            "memory_batch",
-            "curriculum",
-            "teacher_handoff",
-            "matched_a1_b",
-            "weight_average",
-            "start_state_noise",
-        }
-    ),
-    "tracking": frozenset({"wandb"}),
-}
-# Training keys only a transient stage reads; a steady run states its budget, k, memory batch and weight average alone.
-_TRANSIENT_TRAINING_KEYS = _SECTION_KEYS["training"].difference({"budget_epochs", *_REQUIRED_TRAINING_KEYS})
-# The training loop records an ID metric's history keys as ``id/<id>``, ``id/guardrail/one_step/<id>`` and ``id/<id>/component/<name>``,
-# the longest with a relative norm's unavailable case count; an id is bounded so that each fits the history's key bound.
-_LONGEST_METRIC_KEY_DECORATION = len("id/") + len(f"/component/{metric_registry.UNAVAILABLE_CASE_VALUES}")
-_MAX_METRIC_ID_LENGTH = learning.training.history.MAX_METRIC_KEY_LENGTH - _LONGEST_METRIC_KEY_DECORATION
 
 
 def _as_mapping(value: Any, *, path: str) -> dict[str, Any]:
@@ -216,152 +199,32 @@ def _non_negative_integer(value: object, *, path: str) -> int:
     return value
 
 
-def _reject_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], *, path: str) -> None:
-    """Reject keys outside one strict schema node."""
-    unknown = sorted(set(mapping).difference(allowed), key=str)  # YAML admits non-string keys, which plain sorting cannot order
-    if unknown:
-        msg = f"{path} contains unknown key(s): {unknown}. Allowed keys: {sorted(allowed)}."
-        raise ConfigError(msg)
-
-
 def _exact_mapping(value: Any, keys: frozenset[str], *, path: str) -> dict[str, Any]:
-    """Return a mutable copy of one schema node that states exactly ``keys``, refusing a missing or unknown key by its path."""
+    """Return a mutable copy of one schema node that states exactly ``keys``, refusing missing and unknown keys by its path."""
     mapping = _as_mapping(value, path=path)
     if set(mapping) != keys:
-        msg = f"{path} must state exactly {sorted(keys)}, got {sorted(mapping, key=str)}."
+        missing = sorted(keys.difference(mapping))
+        unknown = sorted(set(mapping).difference(keys), key=str)  # YAML admits non-string keys, which plain sorting cannot order
+        msg = f"{path} must state exactly {sorted(keys)}. Missing key(s): {missing}. Unknown key(s): {unknown}."
         raise ConfigError(msg)
     return mapping
 
 
-def _validate_input_schema(user_config: Mapping[str, Any]) -> None:  # noqa: C901, PLR0912
+def _require_exact_nodes(config: Mapping[str, Any], task_id: str, *, saved: bool) -> None:
     """
-    Reject noncanonical task-fixed overrides and unknown nested keys.
+    Require the root and every node with fixed keys to state exactly its keys; a saved config also states the derived ones.
 
-    Validation walks every user-addressable schema node before defaults are
-    merged. It admits only semantic selectors, rejects derived task contracts
-    and channel counts, and reports the exact dotted path of an unsupported key.
-    The supplied mapping is inspected without mutation.
+    An authored config is checked after its task's defaults are merged, so a key without a code default that the
+    config chain omits is missing here, and a derived key that it states is unknown.
     """
-    fixed = sorted(set(user_config).intersection(_TASK_FIXED_KEYS))
-    if fixed:
-        msg = f"Task-fixed config key(s) cannot be overridden: {fixed}. Select a registered task instead."
-        raise ConfigError(msg)
-    if _PRODUCER_KEY in user_config:
-        msg = "producer is recorded from the running code when a config is resolved; an executable request must not supply it."
-        raise ConfigError(msg)
-    _reject_unknown(user_config, _ROOT_KEYS, path="config")
-
-    for section, allowed in _SECTION_KEYS.items():
-        if section not in user_config or user_config[section] is None:
-            continue
-        section_mapping = _as_mapping(user_config[section], path=section)
-        _reject_unknown(section_mapping, allowed, path=section)
-
-    raw_run = _as_mapping(user_config.get("run"), path="run")
-    derived_run_keys = sorted({"name", "layout"}.intersection(raw_run))
-    if derived_run_keys:
-        msg = f"Derived run key(s) must not be supplied by an executable request: {derived_run_keys}."
-        raise ConfigError(msg)
-
-    model = _as_mapping(user_config.get("model"), path="model")
-    params = _as_mapping(model.get("params"), path="model.params")
-    fixed_channels = sorted({"in_channels", "out_channels"}.intersection(params))
-    if fixed_channels:
-        msg = f"model.params task-fixed channel key(s) cannot be overridden: {fixed_channels}."
-        raise ConfigError(msg)
-
-    if "loss" in user_config:
-        loss = _as_mapping(user_config["loss"], path="loss")
-        if "data" in loss:
-            data_loss = _as_mapping(loss["data"], path="loss.data")
-            _reject_unknown(data_loss, _DATA_LOSS_KEYS, path="loss.data")
-        if "physics" in loss:
-            physics = _as_mapping(loss["physics"], path="loss.physics")
-            _reject_unknown(
-                physics,
-                frozenset({*_PHYSICS_WEIGHT_NAMES, *_TRANSIENT_PHYSICS_KEYS}),
-                path="loss.physics",
-            )
-            if "derivatives" in physics:
-                derivatives = _as_mapping(physics["derivatives"], path="loss.physics.derivatives")
-                _reject_unknown(
-                    derivatives,
-                    frozenset({"kind"}),
-                    path="loss.physics.derivatives",
-                )
-            for weight_name in (*_PHYSICS_WEIGHT_NAMES, *_TRANSIENT_PHYSICS_WEIGHT_NAMES):
-                if weight_name not in physics:
-                    continue
-                weight = _as_mapping(physics[weight_name], path=f"loss.physics.{weight_name}")
-                _reject_unknown(
-                    weight,
-                    frozenset({"target", "warmup"}),
-                    path=f"loss.physics.{weight_name}",
-                )
-                if "warmup" in weight:
-                    warmup = _as_mapping(weight["warmup"], path=f"loss.physics.{weight_name}.warmup")
-                    _reject_unknown(
-                        warmup,
-                        frozenset({"kind", "budget_share"}),
-                        path=f"loss.physics.{weight_name}.warmup",
-                    )
-
-    if "tracking" in user_config:
-        tracking = _as_mapping(user_config["tracking"], path="tracking")
-        if "wandb" in tracking:
-            wandb = _as_mapping(tracking["wandb"], path="tracking.wandb")
-            _reject_unknown(
-                wandb,
-                frozenset(
-                    {
-                        "mode",
-                        "workflow",
-                        "study",
-                        "monitor",
-                    }
-                ),
-                path="tracking.wandb",
-            )
-            if "monitor" in wandb:
-                monitor = _as_mapping(
-                    wandb["monitor"],
-                    path="tracking.wandb.monitor",
-                )
-                _reject_unknown(
-                    monitor,
-                    frozenset({"enabled", "max_cases"}),
-                    path="tracking.wandb.monitor",
-                )
-
-    if "evaluation" not in user_config:
-        msg = "evaluation.objective is required for every executable request."
-        raise ConfigError(msg)
-    evaluation = _as_mapping(user_config["evaluation"], path="evaluation")
-    if "metrics" in evaluation:
-        metrics = evaluation["metrics"]
-        if isinstance(metrics, (str, bytes)) or not isinstance(metrics, Sequence):
-            msg = "evaluation.metrics must be a list of metric mappings."
-            raise ConfigError(msg)
-        for index, raw_metric in enumerate(metrics):
-            metric = _as_mapping(raw_metric, path=f"evaluation.metrics[{index}]")
-            _reject_unknown(
-                metric,
-                frozenset({"id", "kind", "space", "fields", "reduction"}),
-                path=f"evaluation.metrics[{index}]",
-            )
-    if "objective" not in evaluation:
-        msg = "evaluation.objective is required for every executable request."
-        raise ConfigError(msg)
-    objective = _as_mapping(evaluation["objective"], path="evaluation.objective")
-    _reject_unknown(
-        objective,
-        frozenset({"id"}),
-        path="evaluation.objective",
-    )
-    objective_id = objective.get("id")
-    if not isinstance(objective_id, str) or not objective_id:
-        msg = "evaluation.objective.id must be a non-empty string."
-        raise ConfigError(msg)
+    steady = task_id == "steady_flow"
+    root = EXPERIMENT_ROOT_KEYS.difference(_TRANSIENT_ROOT_KEYS if steady else ())
+    _exact_mapping(config, root | _DERIVED_ROOT_KEYS if saved else root, path="config")
+    for path, keys in (*_NODE_KEYS.items(), *_TASK_NODE_KEYS[task_id].items()):
+        node: Any = config
+        for token in path.split("."):
+            node = node[token]
+        _exact_mapping(node, keys | _DERIVED_NODE_KEYS.get(path, frozenset()) if saved else keys, path=path)
 
 
 def load_yaml(path: Path | str) -> dict[str, Any]:
@@ -524,10 +387,7 @@ def _validated_data_loss(loss: Mapping[str, Any], *, task: domain.tasks.spec.Tas
 
     Any other key is rejected, and ``kind`` must be a task-admitted state loss.
     """
-    data_loss = _as_mapping(loss["data"], path="loss.data")
-    if set(data_loss) != _DATA_LOSS_KEYS:
-        msg = f"loss.data must state exactly {sorted(_DATA_LOSS_KEYS)}, got {sorted(data_loss)}."
-        raise ConfigError(msg)
+    data_loss = _exact_mapping(loss["data"], _DATA_LOSS_KEYS, path="loss.data")
     kind = data_loss["kind"]
     if kind not in task.data_losses:
         msg = f"loss.data.kind {kind!r} is not allowed by task {task.id!r}: {list(task.data_losses)}."
@@ -544,7 +404,7 @@ def _validate_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) 
     size, and the three physics-term linear warmup schedules. Canonical numeric values are written back into ``config`` only
     after their path-qualified constraints have been checked.
     """
-    loss = _exact_mapping(config["loss"], _SECTION_KEYS["loss"], path="loss")
+    loss = _exact_mapping(config["loss"], _LOSS_KEYS, path="loss")
     data_loss = _validated_data_loss(loss, task=task)
 
     physics = _exact_mapping(loss["physics"], frozenset({"enabled", "derivatives", "interior_crop", *_PHYSICS_WEIGHT_NAMES}), path="loss.physics")
@@ -587,226 +447,51 @@ def _validate_physics_schedules(physics: dict[str, Any], weight_names: Sequence[
         physics[weight_name] = weight_config
 
 
-def _metric_fields(
-    metric: dict[str, Any],
-    *,
-    task: domain.tasks.spec.TaskSpec,
-    path: str,
-) -> tuple[str, ...]:
-    """
-    Validate and canonicalize one metric's output-field selection.
-
-    ``all`` expands in exact TaskSpec output order. Empty, duplicate, or unknown
-    fields raise ``ConfigError`` at ``path``.
-    """
-    available_fields = task.metric_names if task.id == "transient_drying" else task.output_names
-    raw_fields = metric.get("fields", "all")
-    if raw_fields == "all":
-        fields = available_fields
-        metric["fields"] = list(fields)
-        return fields
-    if isinstance(raw_fields, (str, bytes)) or not isinstance(raw_fields, Sequence):
-        msg = f"{path}.fields must be 'all' or a non-empty list of output fields."
-        raise ConfigError(msg)
-    fields = tuple(str(field) for field in raw_fields)
-    if not fields:
-        msg = f"{path}.fields must not be empty."
-        raise ConfigError(msg)
-    if len(fields) != len(set(fields)):
-        msg = f"{path}.fields contains duplicates: {list(fields)}."
-        raise ConfigError(msg)
-    unknown = [field for field in fields if field not in available_fields]
-    if unknown:
-        msg = f"{path}.fields references unknown task metric field(s): {unknown}. Available fields: {list(available_fields)}."
-        raise ConfigError(msg)
-    metric["fields"] = list(fields)
-    return fields
-
-
-def _validate_resolved_metric_keys(config: Mapping[str, Any]) -> None:
-    """
-    Require every resolved metric to use the exact six-field canonical schema.
-
-    This fail-closed pass prevents unresolved shorthand or omitted direction from
-    entering saved configs before metric/objective revalidation.
-    """
-    evaluation = _as_mapping(config.get("evaluation"), path="evaluation")
-    metrics = evaluation.get("metrics")
-    if not isinstance(metrics, list):
-        return
-    expected_keys = {"id", "kind", "space", "fields", "reduction", "direction"}
-    for index, raw_metric in enumerate(metrics):
-        path = f"evaluation.metrics[{index}]"
-        metric = _as_mapping(raw_metric, path=path)
-        if set(metric) != expected_keys:
-            msg = f"Resolved {path} must contain exactly {sorted(expected_keys)}, got {sorted(metric)}."
-            raise ConfigError(msg)
-
-
-def _validate_evaluation(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) -> None:
-    """
-    Resolve metric declarations and materialize one complete objective in place.
-
-    Each metric is bound to an exact tensor space, ordered field set, reduction,
-    direction, and unit-compatible task contract. The selected objective becomes
-    a full copy of exactly one declared metric. Partial or contradictory resolved
-    objective mappings fail closed.
-    """
-    evaluation = _as_mapping(config["evaluation"], path="evaluation")
-    raw_metrics = evaluation["metrics"]
-    if not isinstance(raw_metrics, list) or not raw_metrics:
-        msg = "evaluation.metrics must be a non-empty list."
-        raise ConfigError(msg)
-
-    metrics: list[dict[str, Any]] = []
-    metric_by_id: dict[str, dict[str, Any]] = {}
-    for index, raw_metric in enumerate(raw_metrics):
-        path = f"evaluation.metrics[{index}]"
-        metric = _as_mapping(raw_metric, path=path)
-        metric_id = metric.get("id")
-        if not isinstance(metric_id, str) or not metric_id or len(metric_id) > _MAX_METRIC_ID_LENGTH:
-            msg = f"{path}.id must be a non-empty string of at most {_MAX_METRIC_ID_LENGTH} characters, got {metric_id!r}."
-            raise ConfigError(msg)
-        if metric_id in metric_by_id:
-            msg = f"Duplicate evaluation metric id {metric_id!r} at {path}."
-            raise ConfigError(msg)
-        kind = str(metric.get("kind"))
-        space = str(metric.get("space"))
-        reduction = str(metric.get("reduction"))
-        try:
-            metric_kind = metric_registry.validate_metric_semantics(
-                kind,
-                space=space,
-                reduction=reduction,
-            )
-        except ValueError as error:
-            msg = f"{path}: {error}"
-            raise ConfigError(msg) from error
-        fields = _metric_fields(metric, task=task, path=path)
-        try:
-            metric_registry.resolve_metric_groups(task, kind=kind, fields=fields, metric_id=metric_id)
-        except ValueError as error:
-            msg = f"{path}: {error}"
-            raise ConfigError(msg) from error
-        requested_direction = metric.get("direction", metric_kind.direction)
-        if requested_direction != metric_kind.direction:
-            msg = f"{path}.direction {requested_direction!r} contradicts metric {kind!r} direction {metric_kind.direction!r}."
-            raise ConfigError(msg)
-        metric["direction"] = metric_kind.direction
-        metrics.append(metric)
-        metric_by_id[metric_id] = metric
-
-    selection = _as_mapping(evaluation["objective"], path="evaluation.objective")
-    objective_id = selection.get("id")
-    if not isinstance(objective_id, str) or not objective_id:
-        msg = "evaluation.objective.id must be a non-empty metric identifier."
-        raise ConfigError(msg)
-    if objective_id not in metric_by_id:
-        msg = f"evaluation.objective.id {objective_id!r} is not a declared metric id. Available ids: {sorted(metric_by_id)}."
-        raise ConfigError(msg)
-
-    selected = metric_by_id[objective_id]
-    objective = {
-        "id": selected["id"],
-        "kind": selected["kind"],
-        "space": selected["space"],
-        "fields": copy.deepcopy(selected["fields"]),
-        "reduction": selected["reduction"],
-        "direction": selected["direction"],
-    }
-    selection_keys = set(selection)
-    if selection_keys != {"id"} and selection != objective:
-        msg = f"Resolved evaluation.objective must exactly equal its selected metric definition. Expected {objective!r}, received {selection!r}."
-        raise ConfigError(msg)
-
-    evaluation["metrics"] = metrics
-    evaluation["objective"] = objective
-    config["evaluation"] = evaluation
+def _resolved_evaluation(selection: object, *, task: domain.tasks.spec.TaskSpec) -> dict[str, Any]:
+    """Return the task's metrics, each with its full field list, and the one that ``selection`` names by its id as the objective."""
+    metrics = [metric.as_dict(all_fields=()) for metric in task.default_metrics]  # no selection is shortened to "all"
+    objective_id = _as_mapping(selection, path="evaluation.objective").get("id")
+    for metric in metrics:
+        if metric["id"] == objective_id:
+            return {"metrics": metrics, "objective": copy.deepcopy(metric)}
+    available = sorted(str(metric["id"]) for metric in metrics)
+    msg = f"evaluation.objective.id {objective_id!r} is no metric of task {task.id!r}. Available ids: {available}."
+    raise ConfigError(msg)
 
 
 def get_resolved_objective(config: Mapping[str, Any]) -> dict[str, Any]:
     """
-    Return the complete canonical objective from a resolved experiment config.
+    Return an isolated copy of the full objective a resolved experiment config states.
 
     Parameters
     ----------
     config : Mapping[str, Any]
-        Candidate resolved config containing ``evaluation.objective`` and the
-        corresponding metric declaration.
+        Config that :func:`resolve_config` or :func:`validate_resolved_config` returned.
 
     Returns
     -------
     dict[str, Any]
-        Isolated id, kind, space, ordered fields, reduction, and direction.
-
-    Raises
-    ------
-    ConfigError
-        If the objective is partial, unsupported, or inconsistent with metrics.
+        Id, kind, space, ordered fields, reduction, and direction.
 
     """
-    evaluation = _as_mapping(config.get("evaluation"), path="evaluation")
-    objective = _as_mapping(evaluation.get("objective"), path="evaluation.objective")
-    expected_keys = {"id", "kind", "space", "fields", "reduction", "direction"}
-    if set(objective) != expected_keys:
-        msg = f"Resolved evaluation.objective must contain exactly {sorted(expected_keys)}, got {sorted(objective)}."
-        raise ConfigError(msg)
-    for key in ("id", "kind", "space", "reduction"):
-        if not isinstance(objective[key], str) or not objective[key]:
-            msg = f"Resolved evaluation.objective.{key} must be a non-empty string."
-            raise ConfigError(msg)
-    fields = objective["fields"]
-    if not isinstance(fields, list) or not fields or not all(isinstance(field, str) and field for field in fields):
-        msg = "Resolved evaluation.objective.fields must be a non-empty exact field list."
-        raise ConfigError(msg)
-    if len(fields) != len(set(fields)):
-        msg = f"Resolved evaluation.objective.fields contains duplicates: {fields!r}."
-        raise ConfigError(msg)
-    if objective["direction"] not in {"minimize", "maximize"}:
-        msg = "Resolved evaluation.objective.direction must be 'minimize' or 'maximize'."
-        raise ConfigError(msg)
-
-    metrics = evaluation.get("metrics")
-    if not isinstance(metrics, list):
-        msg = "Resolved evaluation.metrics must be a list."
-        raise ConfigError(msg)
-    selected = [metric for metric in metrics if isinstance(metric, Mapping) and metric.get("id") == objective["id"]]
-    if len(selected) != 1:
-        msg = f"Resolved objective id {objective['id']!r} must select exactly one evaluation metric."
-        raise ConfigError(msg)
-    selected_objective = {key: copy.deepcopy(selected[0].get(key)) for key in expected_keys}
-    if selected_objective != objective:
-        msg = "Resolved evaluation.objective does not exactly match its evaluation metric definition."
-        raise ConfigError(msg)
-    return copy.deepcopy(objective)
+    return copy.deepcopy(config["evaluation"]["objective"])
 
 
-def _configured_dataset_list(data: Mapping[str, Any], *, path: str, key: str, allow_empty: bool = False) -> tuple[str, ...]:
-    """Return distinct configured Dataset IDs for one task-owned selection key."""
-    value = data.get(key)
-    if not isinstance(value, list) or (not value and not allow_empty):
-        msg = f"{path}.{key} must contain one or more logical dataset ids."
+def _validate_dataset_ids(data: Mapping[str, Any]) -> None:
+    """Require one exact training Dataset ID and a list of distinct material-OOD Dataset IDs."""
+    material_ood = data["material_ood_datasets"]
+    if not isinstance(material_ood, list):
+        msg = f"data.material_ood_datasets must be a list of Dataset ids, got {material_ood!r}."
         raise ConfigError(msg)
     try:
-        dataset_ids = tuple(common.paths.validate_logical_name(dataset_id, label=f"{path}.{key}[{index}]") for index, dataset_id in enumerate(value))
+        common.paths.validate_logical_name(data["train_dataset"], label="data.train_dataset")
+        for index, dataset_id in enumerate(material_ood):
+            common.paths.validate_logical_name(dataset_id, label=f"data.material_ood_datasets[{index}]")
     except ValueError as error:
         raise ConfigError(str(error)) from error
-    if len(dataset_ids) != len(set(dataset_ids)):
-        msg = f"{path}.{key} must not contain duplicates."
+    if len(material_ood) != len(set(material_ood)):
+        msg = "data.material_ood_datasets must not contain duplicates."
         raise ConfigError(msg)
-    return dataset_ids
-
-
-def _resolve_dataset_selections(config: dict[str, Any], *, authored_data: Mapping[str, Any]) -> None:
-    """Bind exact Dataset IDs and explicit Evaluation assignments before training."""
-    data = _as_mapping(config["data"], path="data")
-    try:
-        data["train_dataset"] = common.paths.validate_logical_name(authored_data["train_dataset"], label="data.train_dataset")
-    except ValueError as error:
-        raise ConfigError(str(error)) from error
-    key = "material_ood_datasets"
-    data[key] = list(_configured_dataset_list(authored_data, path="data", key=key, allow_empty=True))
-    config["data"] = data
 
 
 def resolved_model_variant(config: Mapping[str, Any]) -> str:
@@ -844,38 +529,19 @@ def derive_wandb_organization(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def _validate_tracking(config: dict[str, Any], *, require_derived: bool) -> None:
     """Validate one central W&B mode and canonical derived organization."""
-    tracking = _as_mapping(config["tracking"], path="tracking")
-    _reject_unknown(tracking, frozenset({"wandb"}), path="tracking")
-    wandb = _as_mapping(tracking.get("wandb"), path="tracking.wandb")
-    _reject_unknown(
-        wandb,
-        frozenset(
-            {
-                "mode",
-                "workflow",
-                "project",
-                "entity",
-                "tags",
-                "monitor",
-            }
-        ),
-        path="tracking.wandb",
-    )
-
-    mode = wandb.get("mode")
-    if mode not in {"online", "offline", "disabled"}:
+    wandb = dict(config["tracking"]["wandb"])
+    if wandb["mode"] not in {"online", "offline", "disabled"}:
         msg = "tracking.wandb.mode must be 'online', 'offline', or 'disabled'."
         raise ConfigError(msg)
 
-    monitor = _as_mapping(wandb.get("monitor"), path="tracking.wandb.monitor")
-    _reject_unknown(monitor, frozenset({"enabled", "max_cases"}), path="tracking.wandb.monitor")
-    if type(monitor.get("enabled")) is not bool:
+    monitor = wandb["monitor"]
+    if type(monitor["enabled"]) is not bool:
         msg = "tracking.wandb.monitor.enabled must be boolean."
         raise ConfigError(msg)
     if monitor["enabled"] and config["task"] == "transient_drying":
         msg = "tracking.wandb.monitor.enabled must be false for task 'transient_drying': the physics monitor evaluates the steady physics only."
         raise ConfigError(msg)
-    value = monitor.get("max_cases")
+    value = monitor["max_cases"]
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         msg = "tracking.wandb.monitor.max_cases must be a positive integer."
         raise ConfigError(msg)
@@ -888,26 +554,21 @@ def _validate_tracking(config: dict[str, Any], *, require_derived: bool) -> None
             raise ConfigError(msg)
     else:
         wandb.update(expected)
-    wandb["monitor"] = monitor
-    tracking["wandb"] = wandb
-    config["tracking"] = tracking
+    config["tracking"] = {"wandb": wandb}
 
 
 def _validate_current_run_identity_schema(run: Mapping[str, Any]) -> None:
     """Validate the persisted run identity evidence."""
-    if type(run.get("seed")) is not int or run["seed"] < 0:
+    if type(run["seed"]) is not int or run["seed"] < 0:
         msg = "run.seed must be a non-negative integer."
         raise ConfigError(msg)
-    if type(run.get("deterministic")) is not bool:
+    if type(run["deterministic"]) is not bool:
         msg = "run.deterministic must be boolean."
         raise ConfigError(msg)
 
 
 def _validate_train_subset(data: Mapping[str, Any]) -> None:
     """Require ``data.train_subset``: null (every Train case) or a power of two N (the first N Train cases per ID material)."""
-    if "train_subset" not in data:
-        msg = "data.train_subset is required (null or a power of two); the task's base config owns it."
-        raise ConfigError(msg)
     subset = data["train_subset"]
     if subset is not None and (isinstance(subset, bool) or not isinstance(subset, int) or subset < 1 or subset & (subset - 1)):
         msg = f"data.train_subset must be null or a power of two >= 1 (1, 2, 4, ...), got {subset!r}."
@@ -919,53 +580,45 @@ def _validate_data_section(data: dict[str, Any], *, transient: bool) -> None:
 
     A transient section also holds ``time_steps_h``, which :func:`_validate_transient_extensions` resolves.
     """
-    batch_size = data.get("evaluation_batch_size")
+    batch_size = data["evaluation_batch_size"]
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         msg = "data.evaluation_batch_size must be a positive integer."
         raise ConfigError(msg)
-    num_workers = data.get("num_workers")
+    num_workers = data["num_workers"]
     if isinstance(num_workers, bool) or not isinstance(num_workers, int) or num_workers < 0:
         msg = "data.num_workers must be an integer >= 0."
         raise ConfigError(msg)
-    if type(data.get("pin_memory")) is not bool or type(data.get("persistent_workers")) is not bool:
+    if type(data["pin_memory"]) is not bool or type(data["persistent_workers"]) is not bool:
         msg = "data.pin_memory and data.persistent_workers must be boolean."
         raise ConfigError(msg)
     if num_workers == 0 and data["persistent_workers"]:
         msg = "data.persistent_workers requires data.num_workers > 0."
         raise ConfigError(msg)
-    try:
-        common.paths.validate_logical_name(data.get("train_dataset"), label="data.train_dataset")
-    except ValueError as error:
-        raise ConfigError(str(error)) from error
-    _configured_dataset_list(data, path="data", key="material_ood_datasets", allow_empty=True)
+    _validate_dataset_ids(data)
     _validate_train_subset(data)
-    if type(data.get("mirror")) is not bool:
-        msg = f"data.mirror must be boolean, got {data.get('mirror')!r}; the task's base config owns it."
-        raise ConfigError(msg)
-    if "spatial_stride" not in data:
-        msg = "data.spatial_stride is required; the task's base config owns it (1 trains on the full grid)."
+    if type(data["mirror"]) is not bool:
+        msg = f"data.mirror must be boolean, got {data['mirror']!r}."
         raise ConfigError(msg)
     try:
         data["spatial_stride"] = datasets.contracts.grid.validate_spatial_stride(data["spatial_stride"])
     except (TypeError, ValueError) as error:
         msg = f"data.spatial_stride: {error}"
         raise ConfigError(msg) from error
-    expected = _TRANSIENT_DATA_KEYS if transient else _DATA_KEYS
-    if set(data) != expected:
-        msg = f"Data keys must be exactly {sorted(expected)}; membership comes from the Dataset partition."
-        raise ConfigError(msg)
+    normalization = datasets.preprocessing.normalization
+    forms = {"flow_reference": list(normalization.STEADY_STATE_REFERENCES), "inlet_pressure": list(normalization.STEADY_INLET_FORMS)}
+    for key, admitted in ({} if transient else forms).items():
+        if data[key] not in admitted:
+            msg = f"data.{key} must be one of {admitted}, got {data[key]!r}."
+            raise ConfigError(msg)
 
 
 def _validate_scheduler(scheduler: Mapping[str, Any]) -> None:
     """Admit the cosine without parameters, or the plateau comparison variant with its factor and patience."""
     kind = scheduler.get("kind")
     if not isinstance(kind, str) or kind not in _SCHEDULER_KEYS_BY_KIND:
-        msg = f"Unknown scheduler kind {kind!r}. Available: {sorted(_SCHEDULER_KEYS_BY_KIND)}, or scheduler: null for a constant rate."
+        msg = f"Unknown scheduler kind {kind!r}. Available: {sorted(_SCHEDULER_KEYS_BY_KIND)}."
         raise ConfigError(msg)
-    expected = _SCHEDULER_KEYS_BY_KIND[kind]
-    if set(scheduler) != expected:
-        msg = f"scheduler kind {kind!r} takes exactly {sorted(expected)}, got {sorted(scheduler)}."
-        raise ConfigError(msg)
+    _exact_mapping(scheduler, _SCHEDULER_KEYS_BY_KIND[kind], path="scheduler")
     if kind == "reduce_on_plateau":
         factor, patience = scheduler["factor"], scheduler["patience"]
         if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0 < factor < 1:
@@ -978,44 +631,27 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
     """
     Validate all generic runtime sections after semantic resolution.
 
-    This final pass checks optimizer/scheduler identifiers, required scheduler
-    keys, positive duration, logical dataset names, optional tracking policy, and
-    the exact requested device vocabulary. It validates policy only: concrete
-    device resolution remains a top-level execution-service responsibility.
+    This final pass checks optimizer/scheduler identifiers, positive duration,
+    logical dataset names, tracking policy, and the exact requested device
+    vocabulary. It validates policy only: concrete device resolution remains a
+    top-level execution-service responsibility.
     """
-    optimizer = _as_mapping(config["optimizer"], path="optimizer")
+    optimizer = config["optimizer"]
     if optimizer["kind"] != "adamw":
         msg = f"Unknown optimizer identifier {optimizer['kind']!r}. Available optimizers: adamw."
-        raise ConfigError(msg)
-    if "lr" not in optimizer:
-        msg = "optimizer.lr is required."
         raise ConfigError(msg)
     betas = optimizer["betas"]
     if isinstance(betas, (str, bytes)) or not isinstance(betas, Sequence) or len(betas) != _ADAM_BETA_COUNT:
         msg = f"optimizer.betas must contain exactly two values, got {betas!r}."
         raise ConfigError(msg)
 
-    scheduler = config.get("scheduler")
-    if scheduler is not None:
-        _validate_scheduler(_as_mapping(scheduler, path="scheduler"))
+    _validate_scheduler(_as_mapping(config.get("scheduler"), path="scheduler"))
 
-    training = _as_mapping(config["training"], path="training")
-    missing_training = [key for key in _REQUIRED_TRAINING_KEYS if key not in training]
-    if missing_training:
-        msg = f"training must state {', '.join(f'training.{key}' for key in missing_training)}; the task's base config owns these values."
-        raise ConfigError(msg)
+    training = config["training"]
     # Steady and A0 state a budget in epochs of the full Train set; a matched B or A1 trains supervised transitions and states none.
-    continuation = config["task"] == "transient_drying" and training.get("comparison_arm") in {"b", "a1"}
-    if continuation:
-        if "budget_epochs" in training:
-            msg = "training.budget_epochs does not apply to a matched B or A1; it trains supervised transitions."
-            raise ConfigError(msg)
-    else:
-        duration = training.get("budget_epochs")
-        if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
-            msg = f"training.budget_epochs must be a positive integer, got {duration!r}."
-            raise ConfigError(msg)
-    for key in ("units_per_update", "memory_batch"):
+    for key in ("budget_epochs", "units_per_update", "memory_batch"):
+        if key not in training:
+            continue
         value = training[key]
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             msg = f"training.{key} must be a positive integer, got {value!r}."
@@ -1024,17 +660,14 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
     if decay is not None and not 0 < _real_number(decay) < 1:
         msg = f"training.weight_average must be null or a decay in (0, 1), got {decay!r}."
         raise ConfigError(msg)
-    _validate_data_section(_as_mapping(config["data"], path="data"), transient=config["task"] == "transient_drying")
+    _validate_data_section(config["data"], transient=config["task"] == "transient_drying")
 
     _validate_tracking(config, require_derived=require_derived_tracking)
 
-    run = _as_mapping(config["run"], path="run")
+    run = config["run"]
     _validate_current_run_identity_schema(run)
     try:
-        run["device"] = learning.device_policy.validate_device_policy(
-            run.get("device"),
-            path="run.device",
-        )
+        learning.device_policy.validate_device_policy(run["device"], path="run.device")
     except ValueError as error:
         raise ConfigError(str(error)) from error
     # The composed run name is a label (W&B display name, records), never one path component; the revision is part of one.
@@ -1050,7 +683,6 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
 
 # One refusal for the matched-only training flags, whichever workflow or plan received them.
 MATCHED_TRAINING_FLAGS_MESSAGE = "--rollout-length-h and --lr-scale require a transient matched_a1_b plan."
-_EXACT_DATASET_DIGEST_TOKEN = re.compile(r"[0-9a-f]{16,64}\Z")
 
 
 def layout_run_terms(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -1058,18 +690,19 @@ def layout_run_terms(config: Mapping[str, Any]) -> dict[str, Any]:
 
     The budget is the epochs of the full Train set of a steady run, an Optuna trial and
     A0; every stage of a transient seed group (A0, B and A1) carries A0's, because B and
-    A1 start from that A0 and B's budget is K x N transitions with A0's K. The schedule
-    is the scheduler kind, ``constant`` without one. A run never changes these terms, so
-    another value is another run.
+    A1 start from that A0 and B's budget is K x N transitions with A0's K. So does k: an
+    A1 with its own k names it in its own folder (:func:`common.paths.a1_layout_stage`).
+    The schedule is the scheduler kind. A run never changes these terms, so another value is
+    another run.
     """
     training = config["training"]
+    protocol = training.get("matched_a1_b") or {}
     schedule = training.get("stage_schedule")
     matched = isinstance(schedule, Mapping) and schedule.get("mode") == "matched_a1_b"
-    scheduler = config.get("scheduler")
     return {
         "budget_epochs": schedule["a0_budget_epochs"] if matched else training["budget_epochs"],
-        "units_per_update": training["units_per_update"],
-        "schedule": common.names.text_token("constant" if scheduler is None else scheduler["kind"]),
+        "units_per_update": protocol.get("a0_units_per_update", training["units_per_update"]),
+        "schedule": common.names.text_token(config["scheduler"]["kind"]),
     }
 
 
@@ -1113,6 +746,12 @@ def layout_dataset(config: Mapping[str, Any]) -> str:
     return str(data["train_dataset"]) if subset is None else f"{data['train_dataset']}__train-{subset}"
 
 
+def _a1_layout_stage(config: Mapping[str, Any]) -> str:
+    """Return the layout stage of a resolved A1, which names its k when that is not its seed group's."""
+    training = config["training"]
+    return common.paths.a1_layout_stage(training["units_per_update"], training["matched_a1_b"]["a0_units_per_update"])
+
+
 def _derive_layout(
     config: Mapping[str, Any],
     source: config_naming.ConfigSource,
@@ -1127,6 +766,8 @@ def _derive_layout(
     resolved = copy.deepcopy(dict(config))
     run = resolved["run"]
     stage = "single" if stage is None else stage
+    if stage == "a1":
+        stage = _a1_layout_stage(resolved)
     if source.family == common.paths.OPTUNA_FAMILY and trial is None:
         # The study's base config is a template; every sampled trial re-finalizes with its own leaf.
         trial = config_naming.trial_leaf(0, resolved, {})
@@ -1177,7 +818,8 @@ def finalize_run_layout(
     a0_id, branch_id : str | None, optional
         Exact A0 and branch identities. ``a0_id`` defaults to the allocation digest.
     stage : str | None, optional
-        ``single`` (default), ``a0``, ``b`` or ``a1``.
+        ``single`` (default), ``a0``, ``b`` or ``a1``; the layout of an A1 with its own k
+        names it as ``a1k-<k>``.
     pair : str | None, optional
         Pair key shared by a matched plan's B and A1 stages.
     trial : str | None, optional
@@ -1215,6 +857,9 @@ def _validate_run_layout(config: Mapping[str, Any], *, verify_identity: bool) ->
     ):
         msg = "Run layout task, dataset, seed, revision, epoch budget, units per update and schedule must match its saved configuration."
         raise ConfigError(msg)
+    if config["training"].get("comparison_arm") == "a1" and layout["stage"] not in {"single", _a1_layout_stage(config)}:
+        msg = f"Run layout stage {layout['stage']} must be {_a1_layout_stage(config)}, which names the units per update of its A1."
+        raise ConfigError(msg)
     if verify_identity:
         if layout["model_label"] != config_naming.model_label(config):
             msg = "Model label contradicts the resolved model and physics-loss settings."
@@ -1234,7 +879,7 @@ def _raise_config_error(message: str) -> NoReturn:
 
 def _validate_transient_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) -> None:
     """Validate the transient loss: the shared data-loss mapping and either exactly disabled physics or a complete physics block."""
-    loss = _exact_mapping(config["loss"], _SECTION_KEYS["loss"], path="loss")
+    loss = _exact_mapping(config["loss"], _LOSS_KEYS, path="loss")
     data = _validated_data_loss(loss, task=task)
     physics = _as_mapping(loss["physics"], path="loss.physics")
     # 0 equals False, but the loss factory tests identity, so only a boolean may select disabled or enabled physics.
@@ -1244,10 +889,7 @@ def _validate_transient_loss(config: dict[str, Any], *, task: domain.tasks.spec.
         if physics != {"enabled": False}:
             _raise_config_error("Transient physics must be exactly {enabled: false} or enabled with every physics setting.")
     else:
-        missing = sorted(_TRANSIENT_PHYSICS_KEYS.difference(physics))
-        if missing:
-            _raise_config_error(f"Enabled transient physics must state every setting; missing loss.physics keys: {missing}.")
-        _reject_unknown(physics, _TRANSIENT_PHYSICS_KEYS, path="loss.physics")
+        _exact_mapping(physics, _TRANSIENT_PHYSICS_KEYS, path="loss.physics")
         _validate_physics_schedules(physics, _TRANSIENT_PHYSICS_WEIGHT_NAMES)
         schemes = list(loss_factory.TRANSIENT_TIME_SCHEMES)
         if physics["time_scheme"] not in schemes:
@@ -1331,17 +973,22 @@ def _resolve_curriculum(value: object, *, rollout_length_h: float, steps: Sequen
     return resolved.as_dict()
 
 
-def _validate_transient_extensions(config: dict[str, Any], *, authored: Mapping[str, Any] | None = None) -> None:
-    """Resolve strict transient-only model steps, temporal, loader, and curriculum semantics.
+def _validate_next_state(model: Mapping[str, Any]) -> None:
+    """Validate the two transient model settings that say how a next state is formed."""
+    if type(model["nonnegative_water"]) is not bool:
+        _raise_config_error("model.nonnegative_water must be boolean.")
+    if model["output"] not in OUTPUT_FORMS:
+        _raise_config_error(f"model.output must be one of {list(OUTPUT_FORMS)}, got {model['output']!r}.")
+
+
+def _validate_transient_extensions(config: dict[str, Any]) -> TransientTensorizerSpec:
+    """Resolve strict transient-only model steps, temporal, loader, and curriculum semantics; return the tensorizer they select.
 
     Every configured duration (``temporal.sampling`` and ``training.curriculum``) is in hours and must be a whole
     number of model calls at every step of ``data.time_steps_h``, which is canonicalized ascending here.
     """
-    if authored is not None and "temporal" not in authored:
-        _raise_config_error("Transient config requires top-level 'temporal'.")
-    data = _as_mapping(config.get("data"), path="data")
-    steps = _resolve_time_steps(data.get("time_steps_h"))
-    config["data"] = {**data, "time_steps_h": steps}
+    steps = _resolve_time_steps(config["data"]["time_steps_h"])
+    config["data"] = {**config["data"], "time_steps_h": steps}
     try:
         temporal = _resolve_temporal_config(_as_mapping(config["temporal"], path="temporal"))
         tensorizer = TransientTensorizerSpec.from_mapping(
@@ -1376,8 +1023,7 @@ def _validate_transient_extensions(config: dict[str, Any], *, authored: Mapping[
     if arm == "a0":
         # Only A0 perturbs its start states; B feeds itself its own errors and A1 repeats the plain teacher forcing.
         training["start_state_noise"] = _non_negative_number(training["start_state_noise"], path="training.start_state_noise")
-    if type(_as_mapping(config["model"], path="model").get("nonnegative_water")) is not bool:
-        _raise_config_error("model.nonnegative_water must be boolean; the task's base config owns it.")
+    _validate_next_state(config["model"])
     schedule = resolve_transient_stage_schedule(_as_mapping(training["stage_schedule"], path="training.stage_schedule"))
     matched_protocol = schedule["mode"] == "matched_a1_b"
     if arm == "a0" and training["budget_epochs"] != schedule["a0_budget_epochs" if matched_protocol else "budget_epochs"]:
@@ -1411,7 +1057,7 @@ def _validate_transient_extensions(config: dict[str, Any], *, authored: Mapping[
         if (
             arm not in {"a0", "b", "a1"}
             or not isinstance(protocol, Mapping)
-            or set(protocol) != {"role", "receipt_source_run_name", "initialization", "lr_scale"}
+            or set(protocol) != {"role", "receipt_source_run_name", "initialization", "lr_scale", *(("a0_units_per_update",) if arm == "a1" else ())}
         ):
             _raise_config_error("matched_a1_b requires its exact stage-owned protocol mapping.")
         if protocol["role"] != arm or protocol["initialization"] != "a0_best_full_common_fresh_controller":
@@ -1427,27 +1073,7 @@ def _validate_transient_extensions(config: dict[str, Any], *, authored: Mapping[
         **({} if curriculum is None else {"curriculum": curriculum}),
         "teacher_handoff": None if handoff is None else {"source_run_name": handoff["source_run_name"]},
     }
-    config["_transient_tensorizer"] = tensorizer
-
-
-def _reject_transient_keys_for_steady(config: Mapping[str, Any]) -> None:
-    """Keep the steady configuration schema byte-for-byte semantic compatible: no transient root key and no set transient training key."""
-    unexpected = sorted({"model_inputs", "temporal"}.intersection(config))
-    if unexpected:
-        _raise_config_error(f"Steady-flow config does not admit transient root key(s): {unexpected}.")
-    if "time_steps_h" in _as_mapping(config.get("data", {}), path="data"):
-        _raise_config_error("Steady-flow config does not admit data.time_steps_h; steady flow has no time axis.")
-    model = _as_mapping(config.get("model", {}), path="model")
-    if model_factory.carries_hidden_state(model.get("kind")):
-        _raise_config_error("Steady-flow config does not admit a model.kind that carries a hidden state; steady flow has no time axis.")
-    if "nonnegative_water" in model:
-        _raise_config_error("Steady-flow config does not admit model.nonnegative_water; steady flow predicts no water.")
-    # A transient stage_schedule would name the seed group after its A0 budget (layout_run_terms) while the run trains its own.
-    # A null key states nothing, and steady configs saved with one (teacher_handoff: null) keep loading.
-    training = _as_mapping(config.get("training"), path="training")
-    unexpected = sorted(key for key in _TRANSIENT_TRAINING_KEYS.intersection(training) if training[key] is not None)
-    if unexpected:
-        _raise_config_error(f"Steady-flow config does not admit transient training key(s): {unexpected}.")
+    return tensorizer
 
 
 def apply_epoch_budget(raw: Mapping[str, Any], epochs: int | None) -> dict[str, Any]:
@@ -1540,21 +1166,42 @@ def apply_training_overrides(
     return apply_epoch_budget(requested, epochs)
 
 
-def _require_stated_paths(user_config: Mapping[str, Any], task_id: str) -> None:
-    """Reject a config chain that omits a path the task's base owns without code default; ``scheduler: null`` trains without a scheduler."""
-    missing = []
-    for path in config_defaults.REQUIRED_PATHS[task_id]:
-        if path.startswith("scheduler.") and "scheduler" in user_config and user_config["scheduler"] is None:
-            continue
-        node: Any = user_config
-        for token in path.split("."):
-            if not isinstance(node, Mapping) or token not in node:
-                missing.append(path)
-                break
-            node = node[token]
-    if missing:
-        msg = f"Config must state {', '.join(missing)}; the task's base config owns these values and the code holds no default."
-        raise ConfigError(msg)
+def _validate_model(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec, tensorizer: TransientTensorizerSpec | None, saved: bool) -> None:
+    """Validate the model's kind and parameters and bind its channels: derived for an authored config, compared for a saved one."""
+    kind, params = config["model"]["kind"], _as_mapping(config["model"]["params"], path="model.params")
+    if not isinstance(kind, str):
+        _raise_config_error(f"model.kind must be a semantic string identifier, got {kind!r}.")
+    if tensorizer is None and model_factory.carries_hidden_state(kind):
+        _raise_config_error("Steady-flow config does not admit a model.kind that carries a hidden state; steady flow has no time axis.")
+    channels = (
+        {"in_channels": task.in_channels, "out_channels": task.out_channels}
+        if tensorizer is None
+        else {"in_channels": tensorizer.in_channels, "out_channels": 4}
+    )
+    if not saved and channels.keys() & params.keys():
+        _raise_config_error(f"model.params task-fixed channel key(s) cannot be overridden: {sorted(channels.keys() & params.keys())}.")
+    try:
+        params = params if saved else {**deep_merge(model_factory.model_defaults(kind), params), **channels}
+        model_factory.validate_model_params(kind, params, require_channels=True, operator_dimensionality=task.operator_dimensionality)
+    except ValueError as error:
+        msg = f"model: {error}"
+        raise ConfigError(msg) from error
+    if any(params[key] != value for key, value in channels.items()):
+        _raise_config_error("Resolved model channels do not match the task contract.")
+    if tensorizer is not None and params.get("positional_embedding") is not None:
+        _raise_config_error("Transient models require model.params.positional_embedding: null because x/y are explicit channels.")
+    config["model"] = {**config["model"], "params": params}
+
+
+def _validate_semantics(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec, saved: bool) -> None:
+    """Validate, in place, every setting of a config whose nodes state exactly their keys; a saved one already states the derived values."""
+    tensorizer = _validate_transient_extensions(config) if task.id == "transient_drying" else None
+    _validate_model(config, task=task, tensorizer=tensorizer, saved=saved)
+    if tensorizer is None:
+        _validate_loss(config, task=task)
+    else:
+        _validate_transient_loss(config, task=task)
+    _validate_runtime_sections(config, require_derived_tracking=saved)
 
 
 def resolve_config(
@@ -1601,7 +1248,6 @@ def resolve_config(
     if not isinstance(user_config, Mapping):
         msg = "Experiment config must be a mapping."
         raise ConfigError(msg)
-    _validate_input_schema(user_config)
     task_id = user_config.get("task")
     if not isinstance(task_id, str) or not task_id:
         msg = "Missing required non-empty config task identifier."
@@ -1617,62 +1263,11 @@ def resolve_config(
             f"but config task is {task_id!r}. Move the YAML or set its task to {source.task!r}."
         )
         raise ConfigError(msg)
-    authored_data = _as_mapping(user_config.get("data"), path="data")
-    required_selection_keys = ("train_dataset",)
-    missing_dataset_ids = [key for key in required_selection_keys if key not in authored_data]
-    if missing_dataset_ids:
-        msg = f"Experiment data must explicitly select Dataset identities; missing={missing_dataset_ids}."
-        raise ConfigError(msg)
-    _require_stated_paths(user_config, task_id)
-
     effective = deep_merge(config_defaults.get_task_defaults(task_id), user_config)
-    effective["task"] = task_id
-    _resolve_dataset_selections(
-        effective,
-        authored_data=authored_data,
-    )
-    is_transient = task_id == "transient_drying"
-    if is_transient:
-        _validate_transient_extensions(effective, authored=user_config)
-    else:
-        _reject_transient_keys_for_steady(user_config)
-
-    model = _as_mapping(effective["model"], path="model")
-    kind = model.get("kind")
-    if not isinstance(kind, str):
-        msg = "model.kind is required and must be a semantic string identifier."
-        raise ConfigError(msg)
-    params = _as_mapping(model.get("params"), path="model.params")
-    try:
-        params = deep_merge(model_factory.model_defaults(kind), params)
-        model_factory.validate_model_params(
-            kind,
-            params,
-            require_channels=False,
-            operator_dimensionality=task.operator_dimensionality,
-        )
-    except ValueError as error:
-        msg = f"model: {error}"
-        raise ConfigError(msg) from error
-    if is_transient:
-        tensorizer = effective.pop("_transient_tensorizer")
-        if params["positional_embedding"] is not None:
-            msg = "Transient models require model.params.positional_embedding: null because x/y are explicit channels."
-            raise ConfigError(msg)
-        params["in_channels"] = tensorizer.in_channels
-        params["out_channels"] = 4
-    else:
-        params["in_channels"] = task.in_channels
-        params["out_channels"] = task.out_channels
-    model["params"] = params
-    effective["model"] = model
-
-    if is_transient:
-        _validate_transient_loss(effective, task=task)
-    else:
-        _validate_loss(effective, task=task)
-    _validate_evaluation(effective, task=task)
-    _validate_runtime_sections(effective, require_derived_tracking=False)
+    _require_exact_nodes(effective, task_id, saved=False)
+    objective = _exact_mapping(effective["evaluation"]["objective"], frozenset({"id"}), path="evaluation.objective")
+    effective["evaluation"] = _resolved_evaluation(objective, task=task)
+    _validate_semantics(effective, task=task, saved=False)
 
     effective["task_contract"] = task.resolved_contract()
     effective["paths"] = {
@@ -1764,24 +1359,12 @@ def validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identit
     device and never rewrites the supplied mapping.
 
     """
-    return _validate_resolved_config(config, verify_layout_identity=verify_layout_identity)
-
-
-def _validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identity: bool) -> dict[str, Any]:
-    """Validate shared saved schema/semantics and, on request, the live layout identity."""
     if not isinstance(config, Mapping):
         msg = "Resolved experiment config must be a mapping."
         raise ConfigError(msg)
     effective = copy.deepcopy(dict(config))
-    task_id = effective.get("task")
-    transient_roots = frozenset({"model_inputs", "temporal"})
-    roots = _ROOT_KEYS if task_id == "transient_drying" else _ROOT_KEYS.difference(transient_roots)
-    allowed = roots.union({"task_contract", "paths", _PRODUCER_KEY})
-    missing = sorted(allowed.difference(effective))
-    unknown = sorted(set(effective).difference(allowed))
-    if missing or unknown:
-        msg = f"Resolved config keys do not match. Missing: {missing}. Unknown: {unknown}."
-        raise ConfigError(msg)
+    task = validate_resolved_task_contract(effective)
+    _require_exact_nodes(effective, task.id, saved=True)
     producer = effective[_PRODUCER_KEY]
     if (
         not isinstance(producer, Mapping)
@@ -1790,94 +1373,25 @@ def _validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identi
     ):
         msg = "Resolved producer must record exactly training_sha256 and model_sha256 as lowercase SHA-256 digests."
         raise ConfigError(msg)
-    # A config saved before model steps in hours also holds that time's task contract, so this check precedes the contract's.
-    if task_id == "transient_drying" and "time_steps_h" not in _as_mapping(effective["data"], path="data"):
-        msg = "Saved transient config has no data.time_steps_h: it predates model steps in hours and cannot be resumed or reused; retrain the run."
+    _validate_semantics(effective, task=task, saved=True)
+    if task.id == "transient_drying" and effective["data"]["time_steps_h"] != config["data"]["time_steps_h"]:
+        msg = "Saved data.time_steps_h must be canonical: distinct float hours in ascending order."
         raise ConfigError(msg)
-
-    task = validate_resolved_task_contract(effective)
-    is_transient = task.id == "transient_drying"
-    _require_stated_paths(effective, task.id)
-    if is_transient:
-        _validate_transient_extensions(effective)
-        tensorizer = effective.pop("_transient_tensorizer")
-        if effective["data"]["time_steps_h"] != config["data"]["time_steps_h"]:
-            msg = "Saved data.time_steps_h must be canonical: distinct float hours in ascending order."
-            raise ConfigError(msg)
-    else:
-        _reject_transient_keys_for_steady(effective)
-        tensorizer = None
-    model = _as_mapping(effective["model"], path="model")
-    kind = model.get("kind")
-    if not isinstance(kind, str) or not kind:
-        msg = "Resolved model.kind must be a non-empty semantic identifier."
+    if effective["evaluation"] != _resolved_evaluation(effective["evaluation"]["objective"], task=task):
+        msg = f"Resolved evaluation must state the metrics of task {task.id!r} and one of them as its objective."
         raise ConfigError(msg)
-    params = _as_mapping(model.get("params"), path="model.params")
-    try:
-        model_factory.validate_model_params(
-            kind,
-            params,
-            require_channels=True,
-            operator_dimensionality=task.operator_dimensionality,
-        )
-    except ValueError as error:
-        msg = f"model: {error}"
-        raise ConfigError(msg) from error
-    expected_in_channels = tensorizer.in_channels if tensorizer is not None else task.in_channels
-    expected_out_channels = 4 if tensorizer is not None else task.out_channels
-    if params.get("in_channels") != expected_in_channels or params.get("out_channels") != expected_out_channels:
-        msg = "Resolved model channels do not match the task contract."
-        raise ConfigError(msg)
-    if tensorizer is not None and params.get("positional_embedding") is not None:
-        msg = "Transient models require null positional_embedding because x/y are explicit channels."
-        raise ConfigError(msg)
-    model["params"] = params
-    effective["model"] = model
-
-    if is_transient:
-        _validate_transient_loss(effective, task=task)
-    else:
-        _validate_loss(effective, task=task)
-    _validate_resolved_metric_keys(effective)
-    _validate_evaluation(effective, task=task)
-    _validate_runtime_sections(effective, require_derived_tracking=True)
-    get_resolved_objective(effective)
     _validate_run_layout(effective, verify_identity=verify_layout_identity)
     expected_run_name = config_naming.run_name(effective["run"]["layout"])
     if effective["run"]["name"] != expected_run_name:
         msg = f"Resolved run.name must equal the canonical generated leaf {expected_run_name!r}."
         raise ConfigError(msg)
-    paths = _as_mapping(effective["paths"], path="paths")
-    missing_paths = sorted(_RESOLVED_PATH_KEYS.difference(paths))
-    unknown_paths = sorted(set(paths).difference(_RESOLVED_PATH_KEYS))
-    if missing_paths or unknown_paths:
-        msg = f"Resolved paths do not match the two-domain contract. Missing: {missing_paths}. Unknown: {unknown_paths}."
-        raise ConfigError(msg)
+    paths = _exact_mapping(effective["paths"], _RESOLVED_PATH_KEYS, path="paths")
     invalid_paths = sorted(key for key, value in paths.items() if not isinstance(value, str) or not value)
     if invalid_paths:
         msg = f"Resolved paths must contain non-empty strings. Invalid key(s): {invalid_paths}."
         raise ConfigError(msg)
     effective["paths"] = paths
     return effective
-
-
-def load_and_resolve_config(yaml_path: Path | str) -> dict[str, Any]:
-    """
-    Load and strictly resolve one experiment YAML.
-
-    Parameters
-    ----------
-    yaml_path : Path or str
-        Semantic experiment YAML path.
-
-    Returns
-    -------
-    dict[str, Any]
-        Fully resolved semantic configuration.
-
-    """
-    raw = load_authored_config(yaml_path)
-    return resolve_config(raw, source=config_naming.config_source_from_path(yaml_path))
 
 
 def effective_num_workers(configured: int) -> int:
@@ -1903,93 +1417,6 @@ def dataset_storage_root(config: Mapping[str, Any]) -> str:
     if config["task"] == "transient_drying":
         return str(config["paths"]["storage_root"])
     return str(common.paths.storage_root_for_datasets_root(config["paths"]["dataset_root"]))
-
-
-def pinned_dataset_dirs(config: Mapping[str, Any]) -> tuple[Path, ...]:
-    """Return the folders of the Datasets a resolved config pins below its loaders' storage root, the training Dataset's first."""
-    dataset_root = common.paths.get_datasets_root(storage_root=dataset_storage_root(config))
-    return tuple(
-        common.paths.resolve_dataset_dir(str(config["task"]), dataset_id, dataset_root=dataset_root)
-        for dataset_id in (config["data"]["train_dataset"], *config["data"]["material_ood_datasets"])
-    )
-
-
-def admit_pinned_datasets(config: Mapping[str, Any], split_indices: Mapping[str, Any]) -> None:
-    """
-    Admit, read-only, the Datasets a resolved config pins by its loaders' steps before they open a payload.
-
-    The steps of :func:`create_dataloaders_from_config` for both tasks: its storage root, each pinned manifest and its
-    binding, the training partition, the declared evaluation assignments, the Train grid, the role leakage, and the
-    split rebuilt from them, which must equal the saved ``split_indices``. The payloads are neither opened nor rehashed,
-    so their own identities and the transient item expansion are the saved split's; ``split_indices`` names every
-    pinned Dataset, as a resume admission has checked.
-
-    Raises
-    ------
-    ValueError, TypeError
-        If a pinned Dataset contradicts its contracts or the saved split, or a manifest lacks a key or an item its schema
-        reads (a ``LookupError`` of the steps that read only the manifests, which names them).
-    OSError
-        If a Dataset cannot be read.
-
-    """
-    task = validate_resolved_task_contract(config).id
-    data_cfg = _as_mapping(config.get("data"), path="data")
-    storage_root = dataset_storage_root(config)
-    train_id, material_ood_ids = data_cfg["train_dataset"], tuple(data_cfg["material_ood_datasets"])
-    splits = datasets.preprocessing.splits
-    try:
-        bindings = {
-            dataset_id: datasets.contracts.identity.manifest_binding(
-                datasets.packages.load_package_manifest_evidence(task, dataset_id, storage_root=storage_root)
-            )
-            for dataset_id in (train_id, *material_ood_ids)
-        }
-        train = bindings[train_id]
-        fixed = datasets.contracts.partition.validate_training_partition(
-            train.case_partition,
-            dataset_id=train_id,
-            case_ids=train.case_ids,
-            material_by_case=train.materials,
-            design_kind_by_case=train.design_kinds,
-        )
-        assignments = datasets.packages.declared_evaluation_assignments(task, train_id, material_ood_ids, storage_root=storage_root)
-        datasets.contracts.identity.require_train_grid(train, [bindings[dataset_id] for dataset_id in material_ood_ids])
-        parts = {
-            role: [
-                (
-                    bindings[item["dataset_id"]],
-                    datasets.contracts.partition.evaluation_cases(cast("Mapping[str, Any]", bindings[item["dataset_id"]].case_partition), role),
-                    item,
-                )
-                for item in assignments[role]
-            ]
-            for role in splits.OOD_SPLIT_ROLES
-        }
-        splits.reject_role_leakage(
-            train, fixed, {role: [(binding, case_ids) for binding, case_ids, _ in parts[role]] for role in splits.OOD_SPLIT_ROLES}
-        )
-    except LookupError as error:
-        manifests = " or ".join(str(directory / common.paths.DATASET_MANIFEST_FILENAME) for directory in pinned_dataset_dirs(config))
-        msg = f"Dataset manifest is malformed: {manifests}: {type(error).__name__}: {error}."
-        raise ValueError(msg) from error
-    saved = splits.admit_split(split_indices)
-    saved_identities = {part.dataset_id: part.dataset for part in (saved.train, *saved.material_ood, *saved.parameter_ood)}
-
-    def split_identity(binding: datasets.contracts.identity.ManifestBinding) -> dict[str, Any]:
-        # The saved payload identity under the current manifest binding, as the payload is not opened.
-        return {**saved_identities[binding.dataset_id], **binding.split_identity()}
-
-    rebuilt = splits.build_split(
-        task=task,
-        train_dataset=split_identity(train),
-        case_partition=fixed,
-        train_subset=data_cfg["train_subset"],
-        material_by_case=train.materials,
-        ood_parts={role: [(split_identity(binding), case_ids, item) for binding, case_ids, item in parts[role]] for role in splits.OOD_SPLIT_ROLES},
-        extension=saved.extension,
-    )
-    splits.resolve_split(rebuilt, split_indices)
 
 
 def create_dataloaders_from_config(
@@ -2023,8 +1450,8 @@ def create_dataloaders_from_config(
     split_persist_callback : Callable or None, optional
         Persist resolved Experiment membership before fitting train-only scalers.
     held_out_loaders : bool, optional
-        Also build the steady ``id_test``, ``material_ood`` and ``parameter_ood`` loaders; only the explicit
-        full-data acceptance asks for them, never a training run.
+        Also build the steady ``id_test``, ``material_ood`` and ``parameter_ood`` loaders; a training run never
+        asks for them.
 
     Returns
     -------
@@ -2037,7 +1464,7 @@ def create_dataloaders_from_config(
     ConfigError
         If the task contract or required data settings are invalid.
     ValueError
-        If held-out loaders are requested for transient drying, whose acceptance does not use them.
+        If held-out loaders are requested for transient drying.
 
     Notes
     -----
@@ -2100,6 +1527,8 @@ def create_dataloaders_from_config(
         train_dataset_id=common.paths.validate_logical_name(data_cfg["train_dataset"], label="data.train_dataset"),
         material_ood_dataset_ids=tuple(data_cfg["material_ood_datasets"]),
         train_subset=data_cfg["train_subset"],
+        flow_reference=data_cfg["flow_reference"],
+        inlet_pressure=data_cfg["inlet_pressure"],
         task=task,
         model_sha256=model_sha256,
         storage_root=dataset_storage_root(config),

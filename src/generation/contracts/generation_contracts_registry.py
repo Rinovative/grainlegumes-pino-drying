@@ -7,8 +7,7 @@ Responsibilities:
 
 Design principles:
   - Every scientific value has one typed owner
-  - Unknown keys and executable expressions fail closed
-  - Unresolved values are admitted only while inspecting non-executable templates
+  - Unknown keys, unresolved values and executable expressions fail closed
 
 This module does NOT:
   - Define material-family roles or VP2 block membership
@@ -28,18 +27,17 @@ from . import generation_contracts_profiles as profile_service
 PARAMETER_KINDS: Final = (
     "fixed",
     "interval",
-    "integer",
     "categorical",
-    "simplex",
     "parameter_set",
     "derived",
 )
+# A ``phase`` interval is one full period on a linear scale: its two ends are the same state, and no value lies outside it.
 INTERVAL_TRANSFORMS: Final = ("linear", "log", "logit", "phase")
 DERIVATION_IDENTIFIERS: Final = (
-    "copy",
     "complement_of_one",
+    "identity",
     "product",
-    "mean",
+    "sum",
 )
 
 _SCIENTIFIC_METADATA_KEYS: Final = frozenset(
@@ -67,31 +65,13 @@ _KIND_KEYS: Final = MappingProxyType(
             frozenset({"kind", "unit", "lower", "upper", "transform"}),
             frozenset({"block", "ood_group", "ood", "factors"}),
         ),
-        "integer": (
-            frozenset({"kind", "unit", "lower", "upper"}),
-            frozenset({"block", "ood_group", "ood"}),
-        ),
         "categorical": (
             frozenset({"kind", "unit", "choices"}),
             frozenset({"ood_group", "ood_choices"}),
         ),
-        "simplex": (
-            frozenset({"kind", "unit", "components"}),
-            frozenset(
-                {
-                    "block",
-                    "ood_group",
-                    "ood_values",
-                    "selection",
-                    "alpha",
-                    "minimum_each",
-                    "maximum_each",
-                }
-            ),
-        ),
         "parameter_set": (
             frozenset({"kind", "components", "units", "sets"}),
-            frozenset({"ood_group", "ood_sets"}),
+            frozenset({"ood_group"}),
         ),
         "derived": (
             frozenset({"kind", "unit", "derivation", "sources"}),
@@ -132,23 +112,12 @@ def _unit(value: Any, *, label: str) -> str:
     return value
 
 
-def _finite(value: Any, *, label: str, allow_unresolved: bool) -> float | None:
-    """Return one finite real or an allowed unresolved template marker."""
-    if value is None and allow_unresolved:
-        return None
+def _finite(value: Any, *, label: str) -> float:
+    """Return one finite real value."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         message = f"{label} must be one finite real value."
         raise ValueError(message)
     return float(value)
-
-
-def _required_finite(value: Any, *, label: str) -> float:
-    """Return one finite value from a configuration position that cannot be null."""
-    result = _finite(value, label=label, allow_unresolved=False)
-    if result is None:
-        message = f"{label} must be resolved."
-        raise ValueError(message)
-    return result
 
 
 def _name_sequence(value: Any, *, label: str, minimum: int = 1) -> tuple[str, ...]:
@@ -197,19 +166,16 @@ def _validate_interval_domain(lower: float, upper: float, transform: str, *, lab
     if transform == "logit" and not 0 < lower <= upper < 1:
         message = f"{label} logit interval must lie inside (0, 1)."
         raise ValueError(message)
-    if transform == "phase" and not 0.0 <= lower <= upper <= 2.0 * math.pi:
-        message = f"{label} phase interval must lie inside [0, 2*pi]."
-        raise ValueError(message)
 
 
-def _validate_interval_ood(entry: dict[str, Any], *, label: str, allow_unresolved: bool) -> None:
+def _validate_interval_ood(entry: dict[str, Any], *, label: str) -> None:
     """Require every OOD tail to have the binding transformed separation."""
     if "ood" not in entry:
         return
+    if entry["transform"] == "phase":
+        message = f"{label} spans one full period, so no value lies outside it and it takes no ood."
+        raise ValueError(message)
     raw_intervals = entry["ood"]
-    if raw_intervals is None and allow_unresolved:
-        entry["ood"] = []
-        return
     if not isinstance(raw_intervals, list) or not raw_intervals:
         message = f"{label}.ood must be a non-empty list of disjoint intervals."
         raise TypeError(message)
@@ -228,39 +194,22 @@ def _validate_interval_ood(entry: dict[str, Any], *, label: str, allow_unresolve
             raise TypeError(message)
         normalized.append(
             {
-                "lower": _finite(
-                    ood["lower"],
-                    label=f"{label}.ood[{index}].lower",
-                    allow_unresolved=allow_unresolved,
-                ),
-                "upper": _finite(
-                    ood["upper"],
-                    label=f"{label}.ood[{index}].upper",
-                    allow_unresolved=allow_unresolved,
-                ),
+                "lower": _finite(ood["lower"], label=f"{label}.ood[{index}].lower"),
+                "upper": _finite(ood["upper"], label=f"{label}.ood[{index}].upper"),
                 "hard_boundary": hard_boundary,
             }
         )
     entry["ood"] = normalized
-    id_lower_value = entry["lower"]
-    id_upper_value = entry["upper"]
-    if id_lower_value is None or id_upper_value is None:
-        return
     transform = str(entry.get("transform", "linear"))
-    id_lower = float(id_lower_value)
-    id_upper = float(id_upper_value)
+    id_lower = float(entry["lower"])
+    id_upper = float(entry["upper"])
     id_lower_t = _transform_coordinate(id_lower, transform)
     id_upper_t = _transform_coordinate(id_upper, transform)
     id_width = id_upper_t - id_lower_t
-    if id_width <= 0:
-        message = f"{label} must have positive transformed width when OOD tails are configured."
-        raise ValueError(message)
     previous_upper: float | None = None
     for index, interval in enumerate(normalized):
         lower = interval["lower"]
         upper = interval["upper"]
-        if lower is None or upper is None:
-            continue
         _validate_interval_domain(lower, upper, transform, label=f"{label}.ood[{index}]")
         if previous_upper is not None and lower <= previous_upper:
             message = f"{label}.ood intervals must be strictly ordered and mutually disjoint."
@@ -295,7 +244,7 @@ def _validate_interval_factors(entry: dict[str, Any], *, label: str) -> None:
         item_label = f"{label}.factors[{index}]"
         factor = _mapping(item, label=item_label)
         _exact_keys(factor, required=frozenset({"lower", "upper"}), optional=frozenset(), label=item_label)
-        bounds = {edge: _required_finite(factor[edge], label=f"{item_label}.{edge}") for edge in ("lower", "upper")}
+        bounds = {edge: _finite(factor[edge], label=f"{item_label}.{edge}") for edge in ("lower", "upper")}
         if not 0.0 < bounds["lower"] < bounds["upper"]:
             message = f"{item_label} must be positive and strictly ordered."
             raise ValueError(message)
@@ -308,28 +257,14 @@ def _validate_interval_factors(entry: dict[str, Any], *, label: str) -> None:
     entry["factors"] = factors
 
 
-def _validate_nominal(value: Any, *, label: str) -> Any:
-    """Validate one finite scalar or complete finite nominal structure."""
-    if isinstance(value, Mapping):
-        if not value or not all(isinstance(key, str) and key for key in value):
-            message = f"{label} nominal mappings must have non-empty string keys."
-            raise ValueError(message)
-        return {key: _validate_nominal(item, label=f"{label}.{key}") for key, item in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        if not value:
-            message = f"{label} nominal sequences must not be empty."
-            raise ValueError(message)
-        return [_validate_nominal(item, label=f"{label}[{index}]") for index, item in enumerate(value)]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-        message = f"{label} must contain only finite numeric values."
-        raise ValueError(message)
-    return float(value)
-
-
 def _validate_scientific_metadata(entry: dict[str, Any], *, label: str) -> None:
     """Validate optional scientific metadata beside runtime semantics."""
-    if "nominal" in entry:
-        entry["nominal"] = _validate_nominal(entry["nominal"], label=f"{label}.nominal")
+    if entry["kind"] == "categorical":
+        if "nominal" in entry and entry["nominal"] not in (entry["choices"] or ()):
+            message = f"{label}.nominal must be one of its choices."
+            raise ValueError(message)
+    elif "nominal" in entry:
+        entry["nominal"] = _finite(entry["nominal"], label=f"{label}.nominal")
     if "distribution" in entry and (not isinstance(entry["distribution"], str) or not entry["distribution"]):
         message = f"{label}.distribution must be non-empty text."
         raise ValueError(message)
@@ -348,52 +283,15 @@ def _validate_scientific_metadata(entry: dict[str, Any], *, label: str) -> None:
         entry["provenance"] = _mapping(entry["provenance"], label=f"{label}.provenance")
 
 
-def _validate_weight_vectors(
-    value: Any,
-    *,
-    components: tuple[str, ...],
-    label: str,
-    allow_unresolved: bool,
-) -> list[dict[str, float]]:
-    """Validate explicit complete simplex vectors."""
-    if value is None and allow_unresolved:
-        return []
-    if not isinstance(value, list):
-        message = f"{label} must be a list of complete simplex vectors."
-        raise TypeError(message)
-    result: list[dict[str, float]] = []
-    identities: set[tuple[float, ...]] = set()
-    for index, raw in enumerate(value):
-        vector = _mapping(raw, label=f"{label}[{index}]")
-        if set(vector) != set(components):
-            message = f"{label}[{index}] must define exactly {list(components)}."
-            raise ValueError(message)
-        normalized = {name: _finite(vector[name], label=f"{label}[{index}].{name}", allow_unresolved=False) for name in components}
-        weights = {name: float(number) for name, number in normalized.items() if number is not None}
-        if any(number < 0 for number in weights.values()) or not math.isclose(sum(weights.values()), 1.0, rel_tol=0.0, abs_tol=1e-12):
-            message = f"{label}[{index}] must be non-negative and sum to one."
-            raise ValueError(message)
-        identity = tuple(weights[name] for name in components)
-        if identity in identities:
-            message = f"{label}[{index}] duplicates an earlier simplex vector."
-            raise ValueError(message)
-        identities.add(identity)
-        result.append(weights)
-    return result
-
-
 def _validate_coupled_sets(
     value: Any,
     *,
     components: tuple[str, ...],
     label: str,
-    allow_unresolved: bool,
 ) -> list[dict[str, Any]]:
-    """Validate complete uniquely identified coupled parameter sets."""
-    if value is None and allow_unresolved:
-        return []
-    if not isinstance(value, list):
-        message = f"{label} must be a list of complete identified sets."
+    """Validate a non-empty list of complete uniquely identified coupled parameter sets."""
+    if not isinstance(value, list) or not value:
+        message = f"{label} must be a non-empty list of complete identified sets."
         raise TypeError(message)
     result: list[dict[str, Any]] = []
     identities: set[str] = set()
@@ -409,12 +307,12 @@ def _validate_coupled_sets(
         if set(values) != set(components):
             message = f"{label}[{index}].values must define exactly {list(components)}."
             raise ValueError(message)
-        normalized = {name: _finite(values[name], label=f"{label}[{index}].values.{name}", allow_unresolved=False) for name in components}
-        result.append({"id": identity, "values": {name: float(number) for name, number in normalized.items() if number is not None}})
+        normalized = {name: _finite(values[name], label=f"{label}[{index}].values.{name}") for name in components}
+        result.append({"id": identity, "values": normalized})
     return result
 
 
-def _validate_entry(name: str, value: Any, *, allow_unresolved: bool) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
+def _validate_entry(name: str, value: Any) -> dict[str, Any]:
     """Validate one exact typed registry entry."""
     label = f"parameter_registry.{name}"
     entry = _mapping(value, label=label)
@@ -431,43 +329,21 @@ def _validate_entry(name: str, value: Any, *, allow_unresolved: bool) -> dict[st
     if kind != "parameter_set":
         entry["unit"] = _unit(entry["unit"], label=f"{label}.unit")
     if kind == "fixed":
-        entry["value"] = _finite(entry["value"], label=f"{label}.value", allow_unresolved=allow_unresolved)
+        entry["value"] = _finite(entry["value"], label=f"{label}.value")
     elif kind == "interval":
         transform = entry["transform"]
         if transform not in INTERVAL_TRANSFORMS:
             message = f"{label}.transform must be one of {list(INTERVAL_TRANSFORMS)}."
             raise ValueError(message)
-        entry["lower"] = _finite(entry["lower"], label=f"{label}.lower", allow_unresolved=allow_unresolved)
-        entry["upper"] = _finite(entry["upper"], label=f"{label}.upper", allow_unresolved=allow_unresolved)
-        if entry["lower"] is not None and entry["upper"] is not None:
-            _validate_interval_domain(float(entry["lower"]), float(entry["upper"]), transform, label=label)
-            _validate_interval_factors(entry, label=label)
-        _validate_interval_ood(entry, label=label, allow_unresolved=allow_unresolved)
-    elif kind == "integer":
-        for bound in ("lower", "upper"):
-            number = _finite(entry[bound], label=f"{label}.{bound}", allow_unresolved=allow_unresolved)
-            if number is not None and not number.is_integer():
-                message = f"{label}.{bound} must be an integer value."
-                raise ValueError(message)
-            entry[bound] = None if number is None else int(number)
-        if entry["lower"] is not None and entry["upper"] is not None and entry["lower"] > entry["upper"]:
-            message = f"{label}.lower must not exceed {label}.upper."
-            raise ValueError(message)
-        _validate_interval_ood(entry, label=label, allow_unresolved=allow_unresolved)
-        if "ood" in entry:
-            for index, interval in enumerate(entry["ood"]):
-                for bound in ("lower", "upper"):
-                    number = interval[bound]
-                    if number is not None and not float(number).is_integer():
-                        message = f"{label}.ood[{index}].{bound} must be an integer value."
-                        raise ValueError(message)
-                    interval[bound] = None if number is None else int(number)
+        entry["lower"] = _finite(entry["lower"], label=f"{label}.lower")
+        entry["upper"] = _finite(entry["upper"], label=f"{label}.upper")
+        _validate_interval_domain(entry["lower"], entry["upper"], transform, label=label)
+        _validate_interval_factors(entry, label=label)
+        _validate_interval_ood(entry, label=label)
     elif kind == "categorical":
         choices = entry["choices"]
-        if choices is None and allow_unresolved:
-            choices = []
-        if not isinstance(choices, list) or (not choices and not allow_unresolved):
-            message = f"{label}.choices must be a non-empty list in executable configurations."
+        if not isinstance(choices, list) or not choices:
+            message = f"{label}.choices must be a non-empty list."
             raise ValueError(message)
         if len({_choice_identity(choice) for choice in choices}) != len(choices):
             message = f"{label}.choices contains duplicates."
@@ -475,56 +351,12 @@ def _validate_entry(name: str, value: Any, *, allow_unresolved: bool) -> dict[st
         entry["choices"] = copy.deepcopy(choices)
         if "ood_choices" in entry:
             ood_choices = entry["ood_choices"]
-            if ood_choices is None and allow_unresolved:
-                ood_choices = []
             if not isinstance(ood_choices, list) or any(
                 _choice_identity(choice) in {_choice_identity(item) for item in choices} for choice in ood_choices
             ):
                 message = f"{label}.ood_choices must be a disjoint list."
                 raise ValueError(message)
             entry["ood_choices"] = copy.deepcopy(ood_choices)
-    elif kind == "simplex":
-        components = _name_sequence(entry["components"], label=f"{label}.components", minimum=2)
-        entry["components"] = list(components)
-        configured_shape = {"selection", "alpha", "minimum_each", "maximum_each"}.intersection(entry)
-        if configured_shape:
-            if configured_shape != {"selection", "alpha", "minimum_each", "maximum_each"}:
-                message = f"{label} truncated-simplex configuration is incomplete."
-                raise ValueError(message)
-            if entry["selection"] != "truncated_dirichlet":
-                message = f"{label}.selection must be 'truncated_dirichlet'."
-                raise ValueError(message)
-            alpha = entry["alpha"]
-            if not isinstance(alpha, list) or len(alpha) != len(components):
-                message = f"{label}.alpha must match the simplex components."
-                raise ValueError(message)
-            entry["alpha"] = [_required_finite(item, label=f"{label}.alpha[{index}]") for index, item in enumerate(alpha)]
-            if any(item <= 0 for item in entry["alpha"]):
-                message = f"{label}.alpha values must be positive."
-                raise ValueError(message)
-            minimum = _required_finite(
-                entry["minimum_each"],
-                label=f"{label}.minimum_each",
-            )
-            maximum = _required_finite(
-                entry["maximum_each"],
-                label=f"{label}.maximum_each",
-            )
-            entry["minimum_each"] = minimum
-            entry["maximum_each"] = maximum
-            if not 0 <= entry["minimum_each"] < entry["maximum_each"] <= 1:
-                message = f"{label} simplex component bounds are invalid."
-                raise ValueError(message)
-            if len(components) * entry["minimum_each"] > 1 or len(components) * entry["maximum_each"] < 1:
-                message = f"{label} simplex component bounds have no feasible complete vector."
-                raise ValueError(message)
-        if "ood_values" in entry:
-            entry["ood_values"] = _validate_weight_vectors(
-                entry["ood_values"],
-                components=components,
-                label=f"{label}.ood_values",
-                allow_unresolved=allow_unresolved,
-            )
     elif kind == "parameter_set":
         components = _name_sequence(entry["components"], label=f"{label}.components")
         units = _mapping(entry["units"], label=f"{label}.units")
@@ -533,39 +365,14 @@ def _validate_entry(name: str, value: Any, *, allow_unresolved: bool) -> dict[st
             raise ValueError(message)
         entry["components"] = list(components)
         entry["units"] = {name: _unit(units[name], label=f"{label}.units.{name}") for name in components}
-        primary = "sets"
-        ood_key = "ood_sets"
-        entry[primary] = _validate_coupled_sets(
-            entry[primary],
-            components=components,
-            label=f"{label}.{primary}",
-            allow_unresolved=allow_unresolved,
-        )
-        if not entry[primary] and not allow_unresolved:
-            message = f"{label}.{primary} must contain at least one complete set."
-            raise ValueError(message)
-        if ood_key in entry:
-            entry[ood_key] = _validate_coupled_sets(
-                entry[ood_key],
-                components=components,
-                label=f"{label}.{ood_key}",
-                allow_unresolved=allow_unresolved,
-            )
-            primary_ids = {item["id"] for item in entry[primary]}
-            if primary_ids.intersection(item["id"] for item in entry[ood_key]):
-                message = f"{label}.{ood_key} identities must be disjoint from ID set identities."
-                raise ValueError(message)
-            primary_values = {tuple(item["values"][name] for name in components) for item in entry[primary]}
-            if any(tuple(item["values"][name] for name in components) in primary_values for item in entry[ood_key]):
-                message = f"{label}.{ood_key} values must be disjoint from ID set values."
-                raise ValueError(message)
+        entry["sets"] = _validate_coupled_sets(entry["sets"], components=components, label=f"{label}.sets")
     else:
         derivation = entry["derivation"]
         if derivation not in DERIVATION_IDENTIFIERS:
             message = f"{label}.derivation must be one of {list(DERIVATION_IDENTIFIERS)}."
             raise ValueError(message)
         sources = _name_sequence(entry["sources"], label=f"{label}.sources")
-        expected_sources = 2 if derivation in {"product", "mean"} else 1
+        expected_sources = 2 if derivation in {"product", "sum"} else 1
         if len(sources) != expected_sources:
             message = f"{label}.sources must contain exactly {expected_sources} value(s) for {derivation!r}."
             raise ValueError(message)
@@ -583,34 +390,18 @@ def _choice_identity(value: Any) -> str:
     return f"number:{float(value):.17g}"
 
 
-def validate_parameter_registry(value: Any, *, allow_unresolved: bool = False) -> dict[str, dict[str, Any]]:
-    """
-    Validate one complete typed parameter registry.
-
-    Parameters
-    ----------
-    value : Any
-        String-keyed registry mapping.
-    allow_unresolved : bool, optional
-        Admit ``null`` values and empty coupled inventories only for a declared
-        non-executable scientific template.
-
-    """
+def validate_parameter_registry(value: Any) -> dict[str, dict[str, Any]]:
+    """Validate one complete typed parameter registry given as a string-keyed mapping."""
     registry = _mapping(value, label="parameter_registry")
     if not registry:
         message = "parameter_registry must not be empty."
         raise ValueError(message)
-    return {name: _validate_entry(name, entry, allow_unresolved=allow_unresolved) for name, entry in registry.items()}
+    return {name: _validate_entry(name, entry) for name, entry in registry.items()}
 
 
 def effective_dimension(entry: Mapping[str, Any]) -> int:
     """Return the numerical design dimension owned by one registry entry."""
-    kind = entry["kind"]
-    if kind in {"interval", "integer"}:
-        return 1
-    if kind == "simplex":
-        return len(entry["components"]) - 1
-    return 0
+    return int(entry["kind"] == "interval")
 
 
 def transformed_coordinate(value: float, entry: Mapping[str, Any]) -> float:
@@ -640,14 +431,14 @@ def resolve_derived_values(
                 message = f"Derived parameter {name!r} received a non-finite source."
                 raise ValueError(message)
             derivation = entry["derivation"]
-            if derivation == "copy":
-                result = numbers[0]
-            elif derivation == "complement_of_one":
+            if derivation == "complement_of_one":
                 result = 1.0 - numbers[0]
+            elif derivation == "identity":
+                result = numbers[0]
             elif derivation == "product":
                 result = numbers[0] * numbers[1]
-            elif derivation == "mean":
-                result = 0.5 * (numbers[0] + numbers[1])
+            elif derivation == "sum":
+                result = numbers[0] + numbers[1]
             else:
                 continue
             if not math.isfinite(result):

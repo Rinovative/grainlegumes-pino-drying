@@ -1,12 +1,11 @@
-"""Define shared blocking-integrity and advisory-diagnostic severity contracts.
+"""Define the shared advisory-diagnostic contract.
 
 Responsibilities:
-  - Classify stable validation codes as blocking or advisory
-  - Construct complete immutable advisory diagnostic records
+  - Own the stable advisory validation codes
+  - Construct complete advisory diagnostic records
   - Keep quality flags distinct from structural publication failures
 
 Design principles:
-  - Structural, identity, and persistence integrity remain fail-closed
   - Finite scientific and numerical plausibility findings remain observational
   - Diagnostic records carry explicit evidence, thresholds, and timestamps
 
@@ -23,31 +22,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-ValidationDisposition = Literal["blocking", "advisory"]
 AdvisorySeverity = Literal["info", "warning"]
 
-BLOCKING_VALIDATION_CODES: Final = frozenset(
-    {
-        "array_shape_mismatch",
-        "atomic_publication_failed",
-        "column_inventory_mismatch",
-        "conflicting_publication",
-        "corrupt_hdf5",
-        "duplicate_time_state",
-        "hash_mismatch",
-        "identity_mismatch",
-        "missing_authoritative_provenance",
-        "missing_required_export",
-        "missing_required_input",
-        "nonfinite_required_value",
-        "path_escape",
-        "schema_mismatch",
-        "symlink_escape",
-        "time_ordering_invalid",
-        "transient_early_end",
-        "unreadable_required_file",
-    }
-)
 ADVISORY_VALIDATION_CODES: Final = frozenset(
     {
         "bulk_moisture_tolerance_exceeded",
@@ -79,16 +55,6 @@ class DiagnosticRecord(TypedDict):
     source_artifacts: list[str]
     recorded_at: str
     quality_flag: bool
-
-
-def validation_disposition(code: str) -> ValidationDisposition:
-    """Return the shared disposition for one stable validation code."""
-    if code in BLOCKING_VALIDATION_CODES:
-        return "blocking"
-    if code in ADVISORY_VALIDATION_CODES:
-        return "advisory"
-    message = f"Validation code has no shared severity policy: {code!r}."
-    raise ValueError(message)
 
 
 def diagnostic_record(
@@ -136,11 +102,11 @@ def diagnostic_record(
     Raises
     ------
     ValueError
-        If the code is blocking or any required text field is empty.
+        If the code is not advisory or any required text field is empty.
 
     """
-    if validation_disposition(code) != "advisory":
-        message_text = f"Blocking validation code cannot be encoded as a diagnostic: {code!r}."
+    if code not in ADVISORY_VALIDATION_CODES:
+        message_text = f"Validation code is not an advisory diagnostic: {code!r}."
         raise ValueError(message_text)
     if severity not in {"info", "warning"}:
         message_text = f"Unsupported advisory severity: {severity!r}."

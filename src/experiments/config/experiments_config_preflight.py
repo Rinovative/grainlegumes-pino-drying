@@ -4,15 +4,15 @@ Responsibilities:
   - Identify workflow families from strict root-schema ownership
   - Resolve single-stage, matched-comparison, and Optuna configurations through their owners
   - Validate an exact run-owned resolved config without applying authored overrides
-  - Return typed task, model, physics, run-label, and source-path summaries
+  - Return typed task, run-label, and source-path summaries
   - Report the existing run leaves the requested job may write and the frozen source tree its unit last ran in
-  - Reject workflow mismatches with actionable commands and matching study suggestions
+  - Reject a config of the other workflow with the command that runs it
 
 Design principles:
   - Mixed schema ownership fails before workflow dispatch
   - Semantic admission delegates to the maintained configuration and study loaders
   - Inspection allocates no GPU, scheduler, run, or study state
-  - Source-tree discovery reads saved summaries only after the workflow is admitted, never for suggestion candidates
+  - Source-tree discovery reads saved summaries only after the workflow is admitted
   - Only leaves the job may write bind a tree: completed matched stages and unselected stages are read-only prerequisites
   - Saved-config resume checks structure only; the scientific implementation that runs it is known once the binding is
 
@@ -56,8 +56,6 @@ class ConfigPreflight:
 
     family: str
     task: str
-    model_kind: str
-    physics_enabled: bool
     run_label: str
     source_path: Path
     canonical_path: str
@@ -65,15 +63,6 @@ class ConfigPreflight:
     completed_leaves_read_only: bool = False
     unit_study_dir: Path | None = None
     bound_source_tree: str | None = None
-
-
-class WorkflowMismatchError(ValueError):
-    """Report a valid config supplied to the wrong executable workflow."""
-
-    def __init__(self, message: str, *, result: ConfigPreflight) -> None:
-        """Initialize the mismatch with its validated supplied-config result."""
-        super().__init__(message)
-        self.result = result
 
 
 def _canonical_config_path(path: Path) -> str:
@@ -173,7 +162,7 @@ def inspect_config(
                 msg = "Saved-effective resume config does not accept semantic overrides; resume the saved config unchanged."
                 raise loader.ConfigError(msg)
             raw = loader.validate_resolved_config(raw, verify_layout_identity=False)
-            stage = raw["run"]["layout"]["stage"]
+            stage = common.paths.matched_stage(raw["run"]["layout"]["stage"])
             if train_stages is not None and train_stages != (stage,):
                 msg = "Saved-effective resume selects only its exact saved stage."
                 raise loader.ConfigError(msg)
@@ -220,97 +209,16 @@ def inspect_config(
         resolved = optuna.load_optuna_study_config(source, epochs=epochs, train_dataset=train_dataset, revision=revision).base_config
         unit_run_dirs = experiments.source_binding.existing_study_run_dirs(resolved)
         unit_study_dir = experiments.source_binding.study_dir(resolved)
-    model = resolved.get("model")
-    loss = resolved.get("loss")
-    if not isinstance(model, dict) or not isinstance(loss, dict):
-        msg = "Resolved executable config must contain model and loss mappings."
-        raise loader.ConfigError(msg)
-    physics = loss.get("physics")
-    if not isinstance(physics, dict) or type(physics.get("enabled")) is not bool:
-        msg = "Resolved executable config must contain boolean loss.physics.enabled."
-        raise loader.ConfigError(msg)
-    task = resolved.get("task")
-    model_kind = model.get("kind")
-    run = resolved.get("run")
-    run_label = run.get("name") if isinstance(run, dict) else None
-    if not isinstance(task, str) or not isinstance(model_kind, str) or not isinstance(run_label, str):
-        msg = "Resolved executable config must contain string task, model.kind, and run.name values."
-        raise loader.ConfigError(msg)
     return ConfigPreflight(
         family=family,
-        task=task,
-        model_kind=model_kind,
-        physics_enabled=physics["enabled"],
-        run_label=run_label,
+        task=resolved["task"],
+        run_label=resolved["run"]["name"],
         source_path=source.resolve(),
         canonical_path=_canonical_config_path(source),
         unit_run_dirs=unit_run_dirs,
         completed_leaves_read_only=completed_leaves_read_only,
         unit_study_dir=unit_study_dir,
     )
-
-
-def matching_optuna_configs(result: ConfigPreflight) -> tuple[ConfigPreflight, ...]:
-    """Return valid task/model-family wrappers matching one normal experiment."""
-    if result.family != EXPERIMENT_FAMILY:
-        return ()
-    root = common.paths.get_project_root().expanduser().resolve() / "configs/03_learning"
-    candidates: list[ConfigPreflight] = []
-    for path in sorted(root.glob(f"{result.task}/optuna/**/*.yaml")):
-        try:
-            candidate = inspect_config(path)
-        except (OSError, KeyError, TypeError, ValueError):
-            continue
-        if (
-            candidate.family == OPTUNA_FAMILY
-            and candidate.task == result.task
-            and candidate.model_kind == result.model_kind
-            and candidate.physics_enabled is result.physics_enabled
-        ):
-            candidates.append(candidate)
-    return tuple(candidates)
-
-
-def _quoted(value: str) -> str:
-    """Single-quote one shell argument without relying on caller interpolation."""
-    return "'" + value.replace("'", "'\"'\"'") + "'"
-
-
-def mismatch_message(result: ConfigPreflight, *, requested_workflow: str) -> str:
-    """Build the actionable wrong-workflow message for a validated config."""
-    if requested_workflow == "train":
-        return "\n".join(
-            (
-                "Configuration workflow mismatch.",
-                f"Supplied config family: {result.family}",
-                "Requested workflow: train",
-                "",
-                "Use:",
-                "Replace RESOURCE_OPTIONS with matching CPU or typed-GPU flags; see ./scripts/slurm_ml.sh --help.",
-                f"./scripts/slurm_ml.sh RESOURCE_OPTIONS optuna {_quoted(result.canonical_path)}",
-            )
-        )
-    lines = [
-        "Configuration workflow mismatch.",
-        f"Supplied config family: {result.family}",
-        "Requested workflow: optuna",
-        "",
-        "This file is a normal training experiment.",
-        "",
-        "Train it with:",
-        "Replace RESOURCE_OPTIONS with matching CPU or typed-GPU flags; see ./scripts/slurm_ml.sh --help.",
-        f"./scripts/slurm_ml.sh RESOURCE_OPTIONS train {_quoted(result.canonical_path)}",
-    ]
-    matches = matching_optuna_configs(result)
-    if len(matches) == 1:
-        lines.extend(
-            (
-                "",
-                "Matching Optuna study:",
-                f"./scripts/slurm_ml.sh RESOURCE_OPTIONS optuna {_quoted(matches[0].canonical_path)}",
-            )
-        )
-    return "\n".join(lines)
 
 
 def validate_workflow(
@@ -353,10 +261,9 @@ def validate_workflow(
         train_stages=train_stages,
     )
     if result.family != _WORKFLOW_FAMILY[requested_workflow]:
-        raise WorkflowMismatchError(
-            mismatch_message(result, requested_workflow=requested_workflow),
-            result=result,
-        )
+        workflow = "optuna" if result.family == OPTUNA_FAMILY else "train"
+        msg = f"This config belongs to another workflow; run ./scripts/slurm_ml.sh RESOURCE_OPTIONS {workflow} '{result.canonical_path}'."
+        raise loader.ConfigError(msg)
     writable = result.unit_run_dirs
     if result.completed_leaves_read_only:
         writable = experiments.source_binding.unfinished_run_dirs(writable)

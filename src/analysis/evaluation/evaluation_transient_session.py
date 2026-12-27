@@ -16,11 +16,14 @@ Responsibilities:
   - Score the frames of one Dataset role evaluated at different model steps on the physical times they share, at the origins
     and horizons every step evaluates: every table, ranking, case row and matched-compute summary reduces their samples joined
     there, cumulative errors included; a record of any mode without a shared time after its origin, or without its counterpart
-    in every frame that can hold one, is an unavailable case row with its reason, and every population reduction of its mode
-    refuses while one exists
-  - Report such frames' pipeline evidence with C unavailable and B/A on the shared times, since C persists only at the native
-    step, and classify each compared record's predicted target evidence on its common times beside the persisted reference
-    side
+    in every frame that can hold one, is an unavailable case row with its reason and leaves its summary without field errors for
+    that reason, and every view of field errors, ranking and matched-compute summary that would read it refuses
+  - Take the errors and case counts of pipeline condition D from its own evidence, and score its drying time beside B's
+  - Report such frames' pipeline evidence with C and D unavailable and B/A on the shared times, since both persist only at the native
+    step, while the time to target, its status, the practical measures of both sides and the count of invalid states stay those of
+    each frame's own steps
+  - Count and score the drying outcomes of full rollouts from their complete records, each side's censored cases on its own, and show
+    them and the stored practical measures in tables and case rows, also where the compared frames share no later time
 
 Design principles:
   - Persisted scaling is reconstructed exactly and never refitted
@@ -45,6 +48,7 @@ This module does NOT:
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from numbers import Real
@@ -88,6 +92,7 @@ _SUMMARY_METRIC_COLUMNS = (
     "bulk_moisture_unavailable_count",
     "bulk_moisture_negative_water_count",
 )
+_STATE_COUNTS = ("invalid_state_count", "expected_state_count")  # of a predicted course on the reference times, summed over cases
 _ORIGIN_PLUS_TRANSITION_COUNT = 2
 # Why a record of frames scored across steps has no row values: the frames share no physical time after its origin.
 _NO_COMMON_TIME_REASON = "no_common_time_after_origin"
@@ -113,7 +118,7 @@ class TransientSessionSummary:
     mode: str
     requested_horizon: float | str
     scope: str
-    # ``None`` when any contributing value is non-finite: never reduced over the finite subset.
+    # ``None`` when any contributing value is non-finite or a record is a gap across steps: never reduced over the rest.
     metrics: _TransientMetricSummary | None
     # Physical field statistics of every case, summed over its records and states; empty with ``metrics`` ``None``.
     case_statistics: tuple[learning.metrics.metrics.CaseStatistics, ...]
@@ -137,6 +142,12 @@ class TransientSessionSummary:
     target_time_error_count: int
     target_time_error_mean: float | None
     target_time_error_mae: float | None
+    # Full rollouts with a moisture error of the wet end and the mean of its absolute values in points of wet-basis moisture.
+    wet_tail_error_count: int
+    wet_tail_error_points_mae: float | None
+    # States of the full rollouts on the reference times that are invalid or missing, and all states expected there.
+    invalid_state_count: int
+    expected_state_count: int
     target_gap_count: int
     predicted_final_target_gap_mean: float | None
     reference_final_target_gap_mean: float | None
@@ -287,61 +298,82 @@ def _required_pipeline_metric(values: Mapping[str, Any], name: str) -> float:
     return result
 
 
-def _target_values(
-    records: Sequence[Any],
-) -> tuple[np.ndarray, np.ndarray, list[float], list[float], list[float], list[float]]:
-    """Return target status, reached-time error, and time-aligned final-gap evidence."""
-    predicted: list[bool | None] = []
-    reference: list[bool | None] = []
-    time_errors: list[float] = []
-    predicted_gaps: list[float] = []
-    reference_gaps: list[float] = []
-    gap_errors: list[float] = []
-    for record in records:
-        target = _require_mapping(_record_value(record, "target"), label="record target")
-        pred_available = target.get("predicted_available") is True
-        ref_available = target.get("reference_available") is True
-        predicted.append(target.get("predicted_reached") if pred_available else None)
-        reference.append(target.get("reference_reached") if ref_available else None)
-        pred_time, ref_time = target.get("predicted_time_to_target"), target.get("reference_time_to_target")
-        if pred_available and ref_available and isinstance(pred_time, Real) and isinstance(ref_time, Real):
-            time_errors.append(float(pred_time) - float(ref_time))
+def _drying_outcomes(records: Sequence[Any]) -> dict[str, Any]:
+    """
+    Return the drying outcomes of a group from the complete target evidence of its records, named as in :class:`TransientSessionSummary`.
 
-        pred_gap = target.get("predicted_final_gap")
-        ref_gap = target.get("reference_final_gap")
-        admitted_prediction: float | None = None
-        admitted_reference: float | None = None
-        if pred_available:
-            if isinstance(pred_gap, bool) or not isinstance(pred_gap, Real) or not np.isfinite(float(pred_gap)):
-                msg = "Available predicted target evidence requires one finite final gap."
-                raise ValueError(msg)
-            admitted_prediction = float(pred_gap)
-            predicted_gaps.append(admitted_prediction)
-        if ref_available:
-            if isinstance(ref_gap, bool) or not isinstance(ref_gap, Real) or not np.isfinite(float(ref_gap)):
-                msg = "Available reference target evidence requires one finite final gap."
-                raise ValueError(msg)
-            admitted_reference = float(ref_gap)
-            reference_gaps.append(admitted_reference)
-        pred_final_time = target.get("predicted_final_time")
-        ref_final_time = target.get("reference_final_time")
-        if (
-            admitted_prediction is not None
-            and admitted_reference is not None
-            and isinstance(pred_final_time, Real)
-            and not isinstance(pred_final_time, bool)
-            and isinstance(ref_final_time, Real)
-            and not isinstance(ref_final_time, bool)
-            and float(pred_final_time) == float(ref_final_time)
-        ):
-            gap_errors.append(admitted_prediction - admitted_reference)
-    return np.asarray(predicted, dtype=object), np.asarray(reference, dtype=object), time_errors, predicted_gaps, reference_gaps, gap_errors
+    A gap across steps counts as every other record: only its field errors lack common times. A time error needs two reached targets, a
+    gap error two final gaps at one time, also of a prediction that turned non-finite after them. Only full rollouts hold a moisture
+    error of the wet end and a course, whose invalid and expected states are summed over the cases.
+    """
+    targets = [_require_mapping(_record_value(record, "target"), label="record target") for record in records]
+
+    def pairs(name: str) -> list[tuple[Any, Any]]:
+        """Return one target value of prediction and reference per record."""
+        return [(target.get(f"predicted_{name}"), target.get(f"reference_{name}")) for target in targets]
+
+    def mean(values: Sequence[float]) -> float | None:
+        """Return the mean of the values a group has, ``None`` without one."""
+        return float(np.mean(values)) if values else None
+
+    def attained(side: str) -> np.ndarray:
+        """Return whether ``side`` reached the target per record, ``None`` without target evidence."""
+        return np.asarray([target.get(f"{side}_reached") if target.get(f"{side}_available") is True else None for target in targets], dtype=object)
+
+    gaps = pairs("final_gap")
+    tails = [abs(tail) for target in targets if (tail := target.get("wet_tail_error_points")) is not None]
+    courses = [course for target in targets if (course := target.get("predicted_course")) is not None]
+    time_errors = [predicted - reference for predicted, reference in pairs("time_to_target") if None not in (predicted, reference)]
+    gap_errors = [
+        predicted - reference
+        for (predicted, reference), (end, stop) in zip(gaps, pairs("final_time"), strict=True)
+        if None not in (predicted, reference) and end == stop
+    ]
+    return {
+        "target": metrics.derive_target_censoring_diagnostics(predicted_reached=attained("predicted"), reference_reached=attained("reference")),
+        "predicted_target_negative_water_count": sum(target.get("predicted_negative_water") is True for target in targets),
+        "target_time_error_count": len(time_errors),
+        "target_time_error_mean": mean(time_errors),
+        "target_time_error_mae": mean([abs(error) for error in time_errors]),
+        "wet_tail_error_count": len(tails),
+        "wet_tail_error_points_mae": mean(tails),
+        **{name: sum(course[name] for course in courses) for name in _STATE_COUNTS},
+        "target_gap_count": len(gap_errors),
+        "predicted_final_target_gap_mean": mean([predicted for predicted, _reference in gaps if predicted is not None]),
+        "reference_final_target_gap_mean": mean([reference for _predicted, reference in gaps if reference is not None]),
+        "target_final_gap_error_mean": mean(gap_errors),
+        "target_final_gap_error_mae": mean([abs(error) for error in gap_errors]),
+    }
 
 
 def reference_completion(record: Any) -> time_ui.Completion:
     """Return a full rollout's reference completion from its persisted target evidence: reached, censored or unknown."""
     target = _require_mapping(_record_value(record, "target"), label="record target")
     return time_ui.completion_status(available=target.get("reference_available") is True, reached=target.get("reference_reached"))
+
+
+def _drying_columns(record: Any) -> dict[str, float | str | None]:
+    """
+    Return the time to target and every practical measure of one full rollout, the reference, the prediction and their difference.
+
+    The columns are ``reference_<name>``, ``predicted_<name>`` and ``error_<name>``, prediction minus reference; a value a side
+    lacks, as a target it did not reach, is ``None`` there and in the difference, and ``<side>_target_status`` names why with its
+    time ``<side>_target_status_h``. All are the stored ones of the frame's own steps up to each side's own end, also past the
+    reference and in a comparison across steps. ``predicted_outside_bounds_h`` is the first time of the prediction outside the
+    physical bounds, ``wet_tail_error_points`` the moisture error of the wet end at the last time compared with the reference.
+    """
+    target = _require_mapping(_record_value(record, "target"), label="record target")
+    measures = target.get("measures") or {}
+    sides = [{"time_to_target": target[f"{side}_time_to_target"], **(measures.get(side) or {})} for side in ("reference", "predicted")]
+    columns: dict[str, float | str | None] = {"predicted_outside_bounds_h": target["predicted_course"]["outside_bounds_time"]}
+    columns["wet_tail_error_points"] = target["wet_tail_error_points"]
+    for side in ("reference", "predicted"):
+        columns[f"{side}_target_status"], columns[f"{side}_target_status_h"] = sequence_artifact.target_status(target, side)
+    for name in ("time_to_target", *domain.drying_measures.MEASURES):
+        reference, predicted = (side.get(name) for side in sides)
+        error = None if reference is None or predicted is None else predicted - reference
+        columns |= {f"reference_{name}": reference, f"predicted_{name}": predicted, f"error_{name}": error}
+    return columns
 
 
 def _empty_plausibility() -> metrics.PlausibilityDiagnostics:
@@ -395,6 +427,7 @@ def _summary_row(summary: TransientSessionSummary) -> dict[str, Any]:
         "contributing_record_count": summary.contributing_record_count,
         "contributing_case_count": summary.contributing_case_count,
         "unavailable_case_count": summary.unavailable_case_count,
+        "unavailable_reason": summary.metric_support["unavailable_reason"],
         "elapsed_physical_time_min": summary.elapsed_physical_time_min,
         "elapsed_physical_time_median": summary.elapsed_physical_time_median,
         "elapsed_physical_time_max": summary.elapsed_physical_time_max,
@@ -405,11 +438,14 @@ def _summary_row(summary: TransientSessionSummary) -> dict[str, Any]:
         "reference_reached_count": summary.target.reference_reached_count,
         "predicted_right_censored_count": summary.target.predicted_right_censored_count,
         "reference_right_censored_count": summary.target.reference_right_censored_count,
+        "predicted_target_nonfinite_count": summary.target.predicted_nonfinite_count,
         "target_agreement_count": summary.target.agreement_count,
         "predicted_target_negative_water_count": summary.predicted_target_negative_water_count,
         "target_time_error_count": summary.target_time_error_count,
         "target_time_error_mean": summary.target_time_error_mean,
         "target_time_error_mae": summary.target_time_error_mae,
+        **{name: getattr(summary, name) for name in ("wet_tail_error_count", "wet_tail_error_points_mae", *_STATE_COUNTS)},
+        "invalid_state_share": summary.invalid_state_count / summary.expected_state_count if summary.expected_state_count else None,
         "target_gap_count": summary.target_gap_count,
         "predicted_final_target_gap_mean": summary.predicted_final_target_gap_mean,
         "reference_final_target_gap_mean": summary.reference_final_target_gap_mean,
@@ -494,12 +530,8 @@ class TransientEvaluationSession:
             admitted[name] = (data.table, _scale(data.table.metadata))
         # A panel draws every frame of the session, so validation frames and held-out ones, loaded apart, stay apart here too.
         contracts.refuse_validation_beside_held_out(roles)
-        # Every session view compares its frames, so they must come from one recorded analysis implementation; a scoped root's
-        # remedy is to delete and generate it again, since it takes no --rebuild.
-        contracts.require_common_analysis_producer(
-            {name: table.metadata.artifact_provenance for name, (table, _scale_state) in admitted.items()},
-            scoped=[name for name, (table, _scale_state) in admitted.items() if table.metadata.artifact_scope == "scoped_partial"],
-        )
+        # Every session view compares its frames, so they must come from one recorded analysis implementation.
+        contracts.require_common_analysis_producer({name: table.metadata.artifact_provenance for name, (table, _scale_state) in admitted.items()})
         self._frames = MappingProxyType(admitted)
         self._sources: Mapping[str, _SequenceSource] = MappingProxyType({name: data.source for name, data in frames.items()})
         self._case_dataframe_cache: dict[tuple[str, ...], pd.DataFrame] = {}
@@ -925,6 +957,8 @@ class TransientEvaluationSession:
         rollout leaves it available; it equals the objective when every case pairs. A frame whose
         role was evaluated at different steps scores on their common times, which the native-step C
         statistics cannot be cut to: its C is unavailable for that reason and its B/A is its objective.
+        Condition D stands beside them from its own evidence (:meth:`_classical_evidence`), also where
+        a frame has no B/A.
         """
         self._require_open()
         results: dict[str, comparison.AirflowDegradationMetrics] = {}
@@ -957,17 +991,39 @@ class TransientEvaluationSession:
                 msg = "Unavailable pipeline C requires exact non-empty reasons."
                 raise ValueError(msg)
             surrogate_error = self.selection_objective(frame_name)
-            if not math.isfinite(surrogate_error):
+            if not math.isfinite(surrogate_error) and "classical" not in pipeline:
                 continue
             results[frame_name] = comparison.build_airflow_degradation_metrics(
                 metric_id=metric_id,
-                drying_surrogate_error=surrogate_error,
+                drying_surrogate_error=surrogate_error if math.isfinite(surrogate_error) else None,
                 complete_pipeline_error=None,
                 airflow_substitution_discrepancy=None,
                 upstream_airflow_error=upstream_error,
                 unavailable_reason="; ".join(reasons),
             )
-        return results
+        return {name: replace(item, **self._classical_evidence(name, across_steps=name in across_steps)) for name, item in results.items()}
+
+    def _classical_evidence(self, frame_name: str, *, across_steps: bool) -> dict[str, Any]:
+        """
+        Return the errors and case counts of condition D and the drying-time errors of B and D, or the reason a frame has none of D.
+
+        The drying times are those of each side's own course, B's and COMSOL's from its record and D's from its own evidence, over the
+        cases C pairs, as the field errors beside them. Across steps D is unavailable like C, whose statistics are of the native step too.
+        """
+        pipeline = self._metadata(frame_name).artifact_provenance["evaluation"]["pipeline_analysis"]
+        if across_steps or "classical" not in pipeline:
+            reason = _C_ACROSS_STEPS_REASON if "classical" in pipeline else pipeline.get("classical_unavailable_reason")
+            return {"classical_unavailable_reason": reason}
+        errors: defaultdict[str, list[tuple[str, float]]] = defaultdict(list)
+        for record in self.full_autonomous_summaries(frame_name):
+            case, target = pipeline["cases"][_record_value(record, "case_id")], _record_value(record, "target")
+            courses = {"B/A": target, **{f"D/A {name}": solved["target"] or {} for name, solved in case["classical"].items()}}
+            for stage, course in courses.items():
+                times = course.get("predicted_time_to_target"), target["reference_time_to_target"]
+                if case["status"] == "paired" and None not in times:
+                    errors[stage].append((_material_family(record), abs(times[0] - times[1])))
+        means = {stage: (learning.metrics.metrics.material_case_mean(cases), len(cases)) for stage, cases in errors.items()}
+        return {"classical": pipeline["classical"], "drying_time_errors": means}
 
     def close(self) -> None:
         """Close each sequence index once and release table, source, scaling, payload, and derived-table references; computations then refuse."""
@@ -1044,8 +1100,10 @@ class TransientEvaluationSession:
         Return cached cumulative and endpoint rows for every available sequence, and for every record without common times.
 
         A gap of frames scored across steps, a record without a common time after its origin or without its counterpart in every
-        frame that can hold one, keeps its rows without values, one unavailable case each, with its origin in hours;
-        ``unavailable_reason`` names why a row has no values.
+        frame that can hold one, keeps its rows without scores, one unavailable case each, with its origin in hours;
+        ``unavailable_reason`` names why a row has none. The rows of every full rollout, a gap included, also hold its drying
+        outcomes, its time to target and its stored practical measures (:func:`_drying_columns`). A view of the field errors takes
+        :meth:`field_error_case_dataframe`, which refuses such a table.
         """
         self._require_open()
         selected = _validate_modes(modes)
@@ -1054,29 +1112,23 @@ class TransientEvaluationSession:
             return cached.copy(deep=True)
         rows: list[dict[str, Any]] = []
         for frame_name, (_frame, artifact) in self._frames.items():
-            entries: list[tuple[Any, str | None]] = [(record, None) for record in self._scored_records(frame_name)]
-            entries += [(record, record.unavailable_reason) for record in self._gaps.get(frame_name, ())]
-            for record, gap in entries:
+            for record in (*self._scored_records(frame_name), *self._gaps.get(frame_name, ())):
                 mode = _record_value(record, "mode")
                 if mode not in selected:
                     continue
                 horizon = _requested_horizon(record)
                 for scope in ("cumulative", "endpoint"):
                     summary = _summarize_group(
-                        () if gap else (record,),
+                        (record,),
                         frame=frame_name,
                         material_family=_material_family(record),
                         artifact=artifact,
                         mode=mode,
                         horizon=horizon,
                         scope=scope,
-                        unavailable_case_count=int(gap is not None),
-                        unavailable_reason=gap,
+                        unavailable_cases=(),
                     )
                     row = _summary_row(summary)
-                    row["unavailable_reason"] = summary.metric_support["unavailable_reason"]
-                    if gap:
-                        row["origin_time_min"] = row["origin_time_max"] = record.origin_time
                     row.update(self._frame_provenance(frame_name))
                     identity = _record_identity(record)
                     assignment = identity.get("evaluation_assignment")
@@ -1088,6 +1140,8 @@ class TransientEvaluationSession:
                             "origin_index": _record_value(record, "origin_index"),
                         }
                     )
+                    if mode == "autonomous_full" and horizon == "full":
+                        row.update(_drying_columns(record))
                     rows.append(row)
         result = pd.DataFrame.from_records(rows)
         self._case_dataframe_cache[selected] = result
@@ -1106,7 +1160,7 @@ class TransientEvaluationSession:
         average equally over the cases of a material and over the materials, as
         checkpoint selection does. A frame with any unavailable case returns NaN
         everywhere, so partial evidence never ranks; an unavailable relative norm is NaN.
-        A full rollout without a common time after its origin refuses, as :meth:`summaries` does.
+        A full rollout without a common time after its origin refuses, naming it.
         """
         self._require_open()
         _frame, artifact = self._frames[frame_name]
@@ -1115,6 +1169,7 @@ class TransientEvaluationSession:
             for summary in self.summaries(modes=("autonomous_full",))
             if summary.frame == frame_name and summary.requested_horizon == "full" and summary.scope == "cumulative"
         ]
+        self._refuse_gaps(("autonomous_full",))
         if not materials or any(summary.field_metrics is None for summary in materials):
             return dict.fromkeys(_NORMALIZED_COLUMNS, math.nan)
         values, _unavailable = _population_metrics([case for summary in materials for case in summary.case_statistics], artifact)
@@ -1202,9 +1257,8 @@ class TransientEvaluationSession:
         members = tuple((facts[0], facts[1], material, facts[2], facts[3]) for material in sorted({_material_family(record) for record in records}))
         return tables.RelativeNormCurve(curve, tables.RelativeNormCurveMetadata(members=members, phase_label=phase_label))
 
-    def _reduce_summaries(self, *, modes: tuple[str, ...]) -> tuple[TransientSessionSummary, ...]:
-        """Reduce exact record groups per material, mode, and horizon; refuse while a record of these modes is a gap across steps."""
-        scored = {frame_name: self._scored_records(frame_name) for frame_name in self._frames}
+    def _refuse_gaps(self, modes: Collection[str]) -> None:
+        """Refuse the field errors of these modes while one of their records is a gap across steps, naming every gap."""
         gaps = {name: [gap for gap in records if gap.mode in modes] for name, records in self._gaps.items()}
         if any(gaps.values()):
             named = "; ".join(
@@ -1219,14 +1273,21 @@ class TransientEvaluationSession:
             )
             msg = (
                 "Frames of one Dataset role evaluated at different steps hold records without a shared physical time after their "
-                f"origin or without their counterpart in every frame ({named}); no summary, ranking or matched-compute table reduces "
-                "an incomplete population. The case rows show them unavailable."
+                f"origin or without their counterpart in every frame ({named}); no view of field errors, ranking or matched-compute table reduces "
+                "an incomplete population. The summaries and case rows show them unavailable."
             )
             raise ValueError(msg)
+
+    def _reduce_summaries(self, *, modes: tuple[str, ...]) -> tuple[TransientSessionSummary, ...]:
+        """
+        Reduce exact record groups per material, mode, and horizon.
+
+        A gap across steps leaves its group without field errors, for its reason, but with the drying outcomes of all its records.
+        """
         results: list[TransientSessionSummary] = []
         compared_steps = {name: steps for names, steps in self._step_groups().items() for name in names}
         for frame_name, (table, artifact) in self._frames.items():
-            records = scored[frame_name]
+            records = [*self._scored_records(frame_name), *self._gaps.get(frame_name, ())]
             groups: dict[tuple[str, str, float | str], list[sequence_artifact.TransientSequenceRecordSummary | _ReducedRecord]] = {}
             for record in records:
                 mode = _record_value(record, "mode")
@@ -1261,14 +1322,14 @@ class TransientEvaluationSession:
                         mode=mode,
                         horizon=horizon,
                         scope=scope,
-                        unavailable_case_count=unavailable_cases,
+                        unavailable_cases=unavailable_cases,
                     )
                     for scope in ("cumulative", "endpoint")
                 )
         return tuple(results)
 
     def summaries(self, *, modes: Sequence[str] = _DEFAULT_MODES) -> tuple[TransientSessionSummary, ...]:
-        """Return cached reductions for each material, mode, and horizon group; refused while a record of these modes is a gap across steps."""
+        """Return cached reductions per material, mode, and horizon group, one with a gap across steps without field errors but with its reason."""
         self._require_open()
         selected = _validate_modes(modes)
         cached = self._summary_cache.get(selected)
@@ -1278,8 +1339,25 @@ class TransientEvaluationSession:
         self._summary_cache[selected] = resolved
         return resolved
 
+    def field_error_dataframe(self) -> pd.DataFrame:
+        """Return :meth:`dataset_dataframe` for a view of its field errors; refused while any record is a gap across steps."""
+        table = self.dataset_dataframe()
+        self._refuse_gaps(_DEFAULT_MODES)
+        return table
+
+    def field_error_case_dataframe(self) -> pd.DataFrame:
+        """Return the full rollouts of :meth:`case_dataframe` for a view of their field errors; refused while one is a gap across steps."""
+        table = self.case_dataframe(modes=("autonomous_full",))
+        self._refuse_gaps(("autonomous_full",))
+        return table
+
     def dataset_dataframe(self, *, modes: Sequence[str] = _DEFAULT_MODES) -> pd.DataFrame:
-        """Return one cached scalar dataset summary table for plotting."""
+        """
+        Return one cached scalar table of the summaries, which holds the drying outcomes of every full rollout.
+
+        ``unavailable_reason`` marks a row without field errors, as a gap across steps leaves it. A view of the field errors takes
+        :meth:`field_error_dataframe`, which refuses such a table.
+        """
         self._require_open()
         selected = _validate_modes(modes)
         cached = self._dataset_dataframe_cache.get(selected)
@@ -1376,9 +1454,10 @@ def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedR
     Reduce one record's states, or only its ``samples`` (its origin first), to the statistics every summary reads.
 
     The result holds no state array. ``samples`` select a record joined across steps: without a later state, of a record
-    without a common time after its origin, they give a gap that holds no statistics and no predicted target evidence;
-    otherwise the predicted target evidence is classified on the selected samples alone (scope ``common_times``), so the
-    predicted time to target is the first crossing interpolated between common times. The reference side stays as persisted.
+    without a common time after its origin, they give a gap that holds no statistics and no final gap. The final gap and, of a full
+    rollout, the moisture error of the wet end, which are compared with the reference, are read at the last common time and need
+    only a finite predicted state there; time to target, status, measures and the count of invalid states stay the persisted ones
+    of the record's own steps, so a comparison never cuts them off.
     """
     times = np.asarray(_record_value(record, "physical_times"), dtype=np.float64)
     prediction = np.asarray(_record_value(record, "predicted_states"), dtype=np.float32)
@@ -1387,12 +1466,16 @@ def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedR
     gap = samples is not None and samples.size < _ORIGIN_PLUS_TRANSITION_COUNT
     if samples is not None:
         times, prediction, reference = times[samples], prediction[samples], reference[samples]
-        predicted = (
-            rollout.unavailable_predicted_target_evidence(_NO_COMMON_TIME_REASON)
-            if gap
-            else _common_time_prediction(record, target, prediction, times)
-        )
-        target = {**target, "predicted_evidence_scope": "common_times", **predicted}
+        final_gap = tail = None
+        if not gap and np.isfinite(prediction[-1]).all():
+            static, limit = _static_conditioning(record, grid_shape=prediction.shape[-2:]), float(target["limit"])
+            scalars = np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64)
+            wet = rollout.wet_fraction_series(prediction[-1:], static=static, scalars=scalars, target_wet_basis=float(target["target_moisture_wb"]))
+            final_gap = float(wet[0]) - limit
+            if target["predicted_course"] is not None:
+                tail = rollout.wet_tail_error_points(reference[-1], prediction[-1], static=static, scalars=scalars, limit=limit)
+        final_time = None if final_gap is None else float(times[-1])
+        target = {**target, "predicted_final_gap": final_gap, "predicted_final_time": final_time, "wet_tail_error_points": tail}
     return _ReducedRecord(
         mode=str(_record_value(record, "mode")),
         case_id=str(_record_value(record, "case_id")),
@@ -1404,20 +1487,6 @@ def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedR
         elapsed_physical_time=float(times[-1] - times[0]),
         metric_statistics=None if gap else _state_statistics(record, prediction, reference),
         unavailable_reason=_NO_COMMON_TIME_REASON if gap else None,
-    )
-
-
-def _common_time_prediction(record: Any, target: Mapping[str, Any], prediction: np.ndarray, times: np.ndarray) -> dict[str, Any]:
-    """Return the predicted target evidence of one record's selected states at ``times``, under its persisted validity status."""
-    validity = _require_mapping(_record_value(record, "prediction_validity"), label="record prediction_validity")
-    return rollout.predicted_target_evidence(
-        prediction,
-        times,
-        static=_static_conditioning(record, grid_shape=prediction.shape[-2:]),
-        scalars=np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64),
-        target_wet_basis=float(target["target_moisture_wb"]),
-        target_fraction_limit=float(target["limit"]),
-        prediction_status=cast("validity_contract.PredictionValidityStatus", validity["status"]),
     )
 
 
@@ -1472,22 +1541,22 @@ def _unavailable_cases(
     mode: str,
     horizon: float | str,
     case_ids: set[str],
-) -> int:
+) -> set[str]:
     """
-    Count the material's cases, whatever records exist at the horizon, with an explicit unsupported rolling origin or horizon.
+    Return the material's cases, whatever records exist at the horizon, with an explicit unsupported rolling origin or horizon.
 
     Of a frame scored across steps, ``unavailable`` holds only the entries its join compares (:func:`_compared`).
     """
-    if mode != "rolling_origin":
-        return 0
     cases: set[str] = set()
+    if mode != "rolling_origin":
+        return cases
     for item in unavailable:
         mapping = _require_mapping(item, label="transient unavailable horizon")
         if mapping.get("requested_horizon") == horizon:
             case_id = mapping.get("case_id")
             if isinstance(case_id, str) and case_id in case_ids:
                 cases.add(case_id)
-    return len(cases)
+    return cases
 
 
 def _train_scales(artifact: datasets.preprocessing.normalization.TrainScaling) -> dict[str, float]:
@@ -1539,58 +1608,27 @@ def _summarize_group(
     mode: str,
     horizon: float | str,
     scope: str,
-    unavailable_case_count: int,
-    unavailable_reason: str | None = None,
+    unavailable_cases: Collection[str],
 ) -> TransientSessionSummary:
     """
     Merge the sufficient statistics of one exact material/mode/horizon/scope group of array-free records.
 
-    A group without records is unavailable, for ``unavailable_reason`` or because no record reaches its horizon.
+    The drying outcomes are those of every record (:func:`_drying_outcomes`). A gap across steps has no field errors, so its group has
+    none either, for the reason of the gap, and its case is unavailable, counted once with the ``unavailable_cases`` of the horizon; a
+    group without records has none because no record reaches its horizon.
     """
-    if not records:
-        none_support = validity_contract.support_evidence(required=0, computed=0, finite=0)
-        no_values = np.empty(0)
-        return TransientSessionSummary(
-            frame=frame,
-            material_family=material_family,
-            mode=mode,
-            requested_horizon=horizon,
-            scope=scope,
-            metrics=None,
-            case_statistics=(),
-            field_metrics=None,
-            relative_unavailable_cases=None,
-            metric_support={**none_support, "available": False, "unavailable_reason": unavailable_reason or "no_records_at_horizon"},
-            contributing_record_count=0,
-            contributing_case_count=0,
-            unavailable_case_count=unavailable_case_count,
-            elapsed_physical_time_min=math.nan,
-            elapsed_physical_time_median=math.nan,
-            elapsed_physical_time_max=math.nan,
-            origin_time_min=math.nan,
-            origin_time_max=math.nan,
-            target=metrics.derive_target_censoring_diagnostics(predicted_reached=no_values, reference_reached=no_values),
-            predicted_target_negative_water_count=0,
-            target_time_error_count=0,
-            target_time_error_mean=None,
-            target_time_error_mae=None,
-            target_gap_count=0,
-            predicted_final_target_gap_mean=None,
-            reference_final_target_gap_mean=None,
-            target_final_gap_error_mean=None,
-            target_final_gap_error_mae=None,
-            plausibility=_empty_plausibility(),
-            stability=_empty_stability(),
-        )
-    materials = {_material_family(record) for record in records}
-    if materials != {material_family}:
+    if {_material_family(record) for record in records} - {material_family}:
         msg = "Transient summary group mixes material identities."
         raise ValueError(msg)
+    reasons = [getattr(record, "unavailable_reason", None) for record in records]
+    reason = next(filter(None, reasons), None if records else "no_records_at_horizon")
+    scored = [record for record, gap in zip(records, reasons, strict=True) if gap is None]
+    missing = {record.case_id for record, gap in zip(records, reasons, strict=True) if gap is not None}
     case_states: dict[str, list[Mapping[str, object]]] = {}
     support = dict.fromkeys(("required", "computed", "finite"), 0)
     plausibility = _empty_plausibility()
     stability = _empty_stability()
-    for record in records:
+    for record in scored:
         statistics = record.metric_statistics
         if statistics is None:
             message = "Indexed transient summaries require persisted metric statistics."
@@ -1617,14 +1655,10 @@ def _summarize_group(
             stability.abnormal_growth_count + current_stability.abnormal_growth_count,
         )
     metric_support = validity_contract.support_evidence(**support)
-    predicted, reference, target_errors, predicted_gaps, reference_gaps, gap_errors = _target_values(records)
-    target = metrics.derive_target_censoring_diagnostics(predicted_reached=predicted, reference_reached=reference)
-    error_array = np.asarray(target_errors, dtype=np.float64)
-    predicted_gap_array = np.asarray(predicted_gaps, dtype=np.float64)
-    reference_gap_array = np.asarray(reference_gaps, dtype=np.float64)
-    gap_error_array = np.asarray(gap_errors, dtype=np.float64)
-    elapsed = np.asarray([record.elapsed_physical_time for record in records], dtype=np.float64)
-    origins = np.asarray([record.origin_time for record in records], dtype=np.float64)
+    if reason is not None:
+        metric_support |= {"available": False, "unavailable_reason": reason}
+    elapsed = [record.elapsed_physical_time for record in scored] or [math.nan]
+    origins = [record.origin_time for record in records] or [math.nan]
     moisture, case_statistics, field_metrics, unavailable = (
         _group_errors(case_states, material_family=material_family, artifact=artifact) if metric_support["available"] else (None, (), None, None)
     )
@@ -1639,24 +1673,15 @@ def _summarize_group(
         field_metrics=field_metrics,
         relative_unavailable_cases=unavailable,
         metric_support=metric_support,
-        contributing_record_count=len(records),
-        contributing_case_count=len({record.case_id for record in records}),
-        unavailable_case_count=unavailable_case_count,
+        contributing_record_count=len(scored),
+        contributing_case_count=len({record.case_id for record in scored}),
+        unavailable_case_count=len(missing.union(unavailable_cases)),
         elapsed_physical_time_min=float(np.min(elapsed)),
         elapsed_physical_time_median=float(np.median(elapsed)),
         elapsed_physical_time_max=float(np.max(elapsed)),
         origin_time_min=float(np.min(origins)),
         origin_time_max=float(np.max(origins)),
-        target=target,
-        predicted_target_negative_water_count=sum(record.target.get("predicted_negative_water") is True for record in records),
-        target_time_error_count=int(error_array.size),
-        target_time_error_mean=float(np.mean(error_array)) if error_array.size else None,
-        target_time_error_mae=float(np.mean(np.abs(error_array))) if error_array.size else None,
-        target_gap_count=int(gap_error_array.size),
-        predicted_final_target_gap_mean=float(np.mean(predicted_gap_array)) if predicted_gap_array.size else None,
-        reference_final_target_gap_mean=float(np.mean(reference_gap_array)) if reference_gap_array.size else None,
-        target_final_gap_error_mean=float(np.mean(gap_error_array)) if gap_error_array.size else None,
-        target_final_gap_error_mae=float(np.mean(np.abs(gap_error_array))) if gap_error_array.size else None,
         plausibility=plausibility,
         stability=stability,
+        **_drying_outcomes(records),
     )

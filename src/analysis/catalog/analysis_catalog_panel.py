@@ -2,7 +2,6 @@
 
 Responsibilities:
   - Collect the entries of the group modules in base-type order and refuse duplicate keys
-  - Look up one entry by key
   - Build the catalog panel: one tab per base type, one view per entry, through the maintained notebook panel
 
 Design principles:
@@ -49,15 +48,6 @@ def plot_entries() -> tuple[entries.CatalogPlot, ...]:
         message = f"Plot-catalog keys must be unique; duplicated: {duplicates}."
         raise ValueError(message)
     return tuple(sorted(collected, key=lambda entry: (entries.BASE_TYPES.index(entry.base_type), entry.key)))
-
-
-def plot_entry(key: str) -> entries.CatalogPlot:
-    """Return the plot entry ``key``; raise ``KeyError`` naming the known keys."""
-    for candidate in plot_entries():
-        if candidate.key == key:
-            return candidate
-    message = f"Unknown plot-catalog entry {key!r}; known entries: {[candidate.key for candidate in plot_entries()]}."
-    raise KeyError(message)
 
 
 def plot_panel() -> widgets.Widget:

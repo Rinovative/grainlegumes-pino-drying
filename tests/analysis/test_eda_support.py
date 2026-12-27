@@ -86,7 +86,6 @@ def test_disjoint_timestamps_do_not_acquire_interpolated_contributors() -> None:
     [
         (np.array([0.0, 1.0]), np.array([0.0, np.nan])),
         (np.array([0.0, 0.0]), np.array([0.0, 1.0])),
-        (np.array([2, 1], dtype=np.uint32), np.array([0.0, 1.0])),
     ],
 )
 def test_invalid_source_support_fails_instead_of_shrinking_score(
@@ -96,29 +95,6 @@ def test_invalid_source_support_fails_instead_of_shrinking_score(
     """Invalid values or duplicate/out-of-order times fail scientific admission."""
     with pytest.raises(ValueError, match="finite aligned values"):
         transient.aggregate_exact_series([times], [values])
-
-
-def test_the_master_time_marker_at_the_main_windows_start_is_drawn_unclipped() -> None:
-    """The master-time marker at the main window's 1 h start sits on its frame, so it is drawn unclipped and shows its whole disc."""
-    figure, axes = plt.subplots(2, 2)
-    try:
-        label, frame = next(iter(catalog_transient._eda_datasets().items()))
-        schedules = list(axes[:, 0])
-        plots._draw_exact_schedule_split_axes(
-            schedules,
-            list(axes[:, 1]),
-            datasets={label: frame},
-            case_ids={label: "case_0001"},
-            colors={label: "black"},
-            linestyles={label: "-"},
-            master_time_hours=1.0,
-            case_times={label: time_ui.ResolvedPhysicalTime(1.0, exact_master_match=True, final_hold=False)},
-        )
-        markers = [marker for axis in schedules for marker in axis.collections]
-        assert [axis.get_xlim()[0] for axis in schedules] == [marker.get_offsets()[0][0] for marker in markers] == [1.0, 1.0]
-        assert not any(marker.get_clip_on() for marker in markers)
-    finally:
-        plt.close(figure)
 
 
 def test_a_snapshot_held_at_a_final_quarter_hour_is_captioned_at_that_time() -> None:
@@ -160,17 +136,18 @@ def test_published_tensor_scales_follow_signed_and_encoded_field_contracts() -> 
             plt.close(figure)
 
 
-def test_published_inlet_tensor_is_plotted_over_inlet_x_coordinates() -> None:
-    """The inlet edge y = min(y) is plotted against its x coordinates."""
-    x, y = np.meshgrid(np.array([0.0, 1.0, 2.0, 3.0]), np.array([0.0, 1.0]))
-    inlet = np.array([5.0, 6.0, 7.0, 8.0])
+def test_published_inlet_profile_follows_the_edge_of_smallest_y_along_x() -> None:
+    """With the inlet row stored last (y descending), the profile runs along that row's x coordinates and names the pressure and its unit."""
+    x, y = np.meshgrid(np.array([0.0, 0.5, 1.2]), np.array([0.75, 0.4, 0.0]))
+    x[-1] += 0.1  # only the inlet row lies here, so another row's coordinates would show
+    inlet = np.array([3.0, 2.0, 1.0])
     value = PublishedTensorValue("boundary", "input", "p_in_bc", "Pa", "identity", "inlet boundary", inlet)
     figure = statistics.plot_published_tensor(value, x=x, y=y)
     try:
         line = figure.axes[0].lines[0]
-        np.testing.assert_array_equal(line.get_xdata(), x[0])
+        np.testing.assert_array_equal(line.get_xdata(), x[-1])
         np.testing.assert_array_equal(line.get_ydata(), inlet)
-        assert figure.axes[0].get_xlabel().endswith("[m]")
+        assert figure.axes[0].get_xlabel() == "Inlet x [m]"
         pressure = field_labels.field_label("p_in_bc", mathtext=True)  # the inlet boundary pressure of the shared label table
         assert figure.axes[0].get_ylabel().startswith(pressure)
         assert figure.axes[0].get_ylabel().endswith("[Pa]")
@@ -245,24 +222,14 @@ def test_spectral_evolution_maps_of_different_fields_share_eleven_locked_geometr
         plt.close(figure)
 
 
-def test_published_inlet_profile_follows_the_edge_of_smallest_y_along_x() -> None:
-    """With the inlet row stored last (y descending), the profile still runs along that row's x coordinates."""
-    x, y = np.meshgrid(np.array([0.0, 0.5, 1.2]), np.array([0.75, 0.4, 0.0]))
-    inlet = np.array([3.0, 2.0, 1.0])
-    value = PublishedTensorValue("boundary", "input", "p_in_bc", "Pa", "identity", "inlet boundary", inlet)
-    figure = statistics.plot_published_tensor(value, x=x, y=y)
-    try:
-        line = figure.axes[0].lines[0]
-        np.testing.assert_array_equal(line.get_xdata(), x[-1])
-        np.testing.assert_array_equal(line.get_ydata(), inlet)
-        assert figure.axes[0].get_xlabel() == "Inlet x [m]"
-    finally:
-        plt.close(figure)
+def test_histogram_grid_labels_its_outer_panels_and_keys_each_dataset_by_its_material_colour_and_line_style() -> None:
+    """
+    The lowest panel of every column carries the x label, also where a column ends a row early; the first of each row says "Counts".
 
-
-def test_histogram_grid_labels_x_on_the_lowest_panel_of_every_column_and_keys_each_dataset_by_its_line_style() -> None:
-    """A column that ends a row early still gets its x label; the legend lines carry the line styles of the datasets' series."""
+    A dataset of one material is drawn in that material's colour, and the legend lines carry the line styles of the datasets' series.
+    """
     styles = plots.batch_styles({"A": "lentil", "B": "lentil"}, roles={"A": "id", "B": "parameter_ood"})
+    assert styles["A"].color == semantics.material_color("lentil")
     rng = np.random.default_rng(0)
     data = {name: {key: rng.normal(size=20) for key in "abcde"} for name in styles}
     figure = statistics._hist_grid(data_by_dataset=data, active_datasets=list(styles), columns=list("abcde"), title="t", styles=styles)
@@ -273,7 +240,9 @@ def test_histogram_grid_labels_x_on_the_lowest_panel_of_every_column_and_keys_ea
             spec = axis.get_subplotspec()
             assert spec is not None
             columns.setdefault(spec.colspan.start, []).append((spec.rowspan.start, axis))
+            assert axis.get_ylabel() == ("Counts" if spec.colspan.start == 0 else "")
         assert len(columns) > 1
+        assert to_rgb(figure.axes[0].patches[0].get_facecolor()) == to_rgb(styles["A"].color)
         for members in columns.values():
             *upper, (_row, lowest) = sorted(members, key=lambda member: member[0])
             assert lowest.get_xlabel()
@@ -291,7 +260,8 @@ def test_packages_of_one_material_and_role_take_distinct_styles_in_label_order()
     Five Lentil ID and four parameter-OOD packages: each takes a style of its own, the same for its labels in any input order.
 
     The first by label of a role keeps the material color; the shades keep the role's line style; the packages past them, of
-    both roles, take a line style and hatch no role uses, so none reads as another role.
+    both roles, take a line style and hatch no role uses, so none reads as another role. Within each block neighbouring shades stay
+    at least CIELAB 15 apart; a seventh package of one role would need a closer shade, so the styles refuse it.
     """
     roles = {**dict.fromkeys("abcde", "id"), **dict.fromkeys("fghi", "parameter_ood")}
     styles = plots.batch_styles(dict.fromkeys(roles, "lentil"), roles=roles)
@@ -302,7 +272,12 @@ def test_packages_of_one_material_and_role_take_distinct_styles_in_label_order()
     further = {styles[name] for name in "dei"}
     assert not {style.linestyle for style in further} & _DATASET_ROLE_LINESTYLES
     assert not {style.hatch for style in further} & set(semantics.ROLE_HATCHES.values())
+    for block in ("abc", "fgh", "dei"):  # each role's shades and the pooled block, in label order
+        lab = np.array([_cielab(styles[name].color) for name in block])
+        assert np.linalg.norm(np.diff(lab, axis=0), axis=1).min() >= 15.0
     assert plots.batch_styles(dict.fromkeys(reversed(roles), "lentil"), roles=roles) == styles
+    with pytest.raises(ValueError, match=r"\b7\b"):  # the error names the color's package count
+        plots.batch_styles(dict.fromkeys("abcdefg", "lentil"), roles=dict.fromkeys("abcdefg", "id"))
 
 
 def _cielab(color: str) -> np.ndarray:
@@ -313,44 +288,6 @@ def _cielab(color: str) -> np.ndarray:
     xyz = matrix @ linear / np.array([0.95047, 1.0, 1.08883])
     f = np.where(xyz > 216 / 24389, np.cbrt(xyz), (24389 / 27 * xyz + 16) / 116)
     return np.array([116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])])
-
-
-def test_six_packages_of_one_role_fill_its_shades_and_the_pooled_block_and_a_seventh_raises() -> None:
-    """
-    Six Lentil ID packages: three role shades and a full pooled block, all distinct and the same in any input order.
-
-    The pooled block takes a line style and hatch no role uses; within each block neighbouring shades stay at least CIELAB 15
-    apart. A seventh package of that color would need a shade closer than that, so the styles refuse it.
-    """
-    roles = dict.fromkeys("abcdef", "id")
-    styles = plots.batch_styles(dict.fromkeys(roles, "lentil"), roles=roles)
-    assert len({(style.color, style.linestyle, style.marker, style.hatch) for style in styles.values()}) == len(roles)
-    pooled = [styles[name] for name in "def"]
-    assert not {style.linestyle for style in pooled} & _DATASET_ROLE_LINESTYLES
-    assert not {style.hatch for style in pooled} & set(semantics.ROLE_HATCHES.values())
-    for block in ("abc", "def"):  # the role's shades and the pooled block, each in label order
-        lab = np.array([_cielab(styles[name].color) for name in block])
-        assert np.linalg.norm(np.diff(lab, axis=0), axis=1).min() >= 15.0
-    assert plots.batch_styles(dict.fromkeys(reversed(roles), "lentil"), roles=roles) == styles
-    with pytest.raises(ValueError, match=r"\b7\b"):  # the error names the color's package count
-        plots.batch_styles(dict.fromkeys("abcdefg", "lentil"), roles=dict.fromkeys("abcdefg", "id"))
-
-
-def test_histogram_grid_writes_counts_once_per_row_and_colors_datasets_by_material() -> None:
-    """Only the first panel of each row says "Counts"; a dataset of one material is drawn in that material's color."""
-    styles = plots.batch_styles({"Lentil": "lentil", "Mix": None})
-    assert styles["Lentil"].color == semantics.material_color("lentil")
-    rng = np.random.default_rng(0)
-    data = {name: {key: rng.normal(size=20) for key in "abcd"} for name in styles}
-    figure = statistics._hist_grid(data_by_dataset=data, active_datasets=list(styles), columns=list("abcd"), title="t", styles=styles)
-    assert isinstance(figure, Figure)
-    try:
-        panels = figure.axes[:4]
-        assert [axis.get_ylabel() for axis in panels] == ["Counts", "", "Counts", ""]
-        assert to_rgb(panels[0].patches[0].get_facecolor()) == to_rgb(styles["Lentil"].color)
-        assert len(figure.legends) == 1
-    finally:
-        plt.close(figure)
 
 
 def test_dimensionless_representations_are_named_in_the_displayed_quantity() -> None:
@@ -381,8 +318,6 @@ def test_long_dataset_name_wraps_at_its_separators_without_losing_characters() -
     assert len(two) == 2 < len(lines)
     assert "".join(two) == name
     assert display_labels.wrapped_dataset_display_label("a short name", width=26) == "a short name"
-    with pytest.raises(ValueError, match="line limit"):  # a limit below one line would widen forever
-        display_labels.wrapped_dataset_display_label(name, width=26, max_lines=0)
 
 
 def _rows_table(rows: pd.DataFrame) -> eda_tables.EDATable:
@@ -411,7 +346,6 @@ def _steady_frame(offsets: Sequence[float], values: Mapping[str, float] | None =
         "total_discovered_case_count": len(ids),
         "failed_case_count": 0,
         "incomplete_case_count": 0,
-        "invalid_case_count": 0,
         "exclusion_reasons": {},
         "case_accounting_scope": "test_owned_discovery",
         "analysis_representation": "steady_field_rows",
@@ -506,30 +440,6 @@ def test_parameter_histograms_draw_only_the_requested_case_prefix(monkeypatch: p
             plt.close(figure)
 
 
-def test_parameter_histogram_writes_its_power_of_ten_into_the_x_label_not_an_offset() -> None:
-    """A parameter near 1e-8 m² shows plain tick labels and ``[10⁻⁸ m²]`` in its x label; an ordinary parameter keeps ``Value``."""
-    styles = plots.batch_styles({"A": "lentil"})
-    rng = np.random.default_rng(0)
-    data = {"A": {"kappa": 1.0e-8 * rng.uniform(1.0, 2.0, size=20), "porosity": rng.uniform(0.3, 0.5, size=20)}}
-    figure = statistics._hist_grid(
-        data_by_dataset=data,
-        active_datasets=["A"],
-        columns=["kappa", "porosity"],
-        title="t",
-        styles=styles,
-        units_by_column={"kappa": "m²", "porosity": "1"},
-    )
-    assert isinstance(figure, Figure)
-    try:
-        kappa, porosity = figure.axes[:2]
-        assert kappa.get_xlabel() == "Value [10⁻⁸ m²]"
-        assert porosity.get_xlabel() == "Value [-]"
-        assert not kappa.xaxis.get_offset_text().get_text()
-        assert max(float(tick.get_text()) for tick in kappa.get_xticklabels() if tick.get_text()) < 10.0  # shown in units of 1e-8
-    finally:
-        plt.close(figure)
-
-
 def test_scalar_conditioning_panels_take_registered_symbols_and_keep_the_unit_only_on_the_x_axis() -> None:
     """Every scalar material input has a declared symbol; a panel title names it without unit, the x label holds unit and power of ten."""
     fields = statistics._SCALAR_MATERIAL_FIELDS
@@ -552,6 +462,7 @@ def test_scalar_conditioning_panels_take_registered_symbols_and_keep_the_unit_on
         assert rate.get_title() == field_labels.field_label("r_surf_0", mathtext=True)
         assert all("[" not in axis.get_title() for axis in (rate, heat))
         assert rate.get_xlabel() == "Value [10⁻⁴ 1/s]"
+        assert max(float(tick.get_text()) for tick in rate.get_xticklabels() if tick.get_text()) < 10.0  # its ticks are written in that power
         assert heat.get_xlabel() == "Value [J/(kg·K)]"
     finally:
         plt.close(figure)

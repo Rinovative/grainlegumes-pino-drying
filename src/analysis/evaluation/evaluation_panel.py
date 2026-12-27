@@ -21,6 +21,7 @@ Responsibilities:
   - Offer the break-even against COMSOL from each run's timing and training evidence, naming a run without it with each
     missing piece (a continued stage's A0 apart from its own seconds), the transient training curves from a lazy history
     loader, and the pooled time views over the drying phase or in hours
+  - Offer the out-of-distribution views of both tasks (``evaluation_ood``) for every panel with a held-out frame
   - Show the tables with display headings and names, the run-level ones (configuration, work, break-even) one entry per run, a
     transient run once per evaluated Δt (``_distinct_run_steps``), named with it where the frames of a panel differ in it
 
@@ -67,7 +68,6 @@ from src import analysis
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 from src.analysis.evaluation import evaluation_transient_artifact as transient_artifact
-from src.analysis.presentation import analysis_compute as compute
 from src.analysis.presentation import analysis_error_diagnostics as error_diagnostics
 from src.learning.models import naming
 
@@ -92,12 +92,23 @@ if TYPE_CHECKING:
 
 _MINIMUM_COMPARISON_RUNS = 2
 _MINIMUM_VELOCITY_COMPONENTS = 2
-_FRAME_MATERIAL_CONTEXT_SIZE = 2
 _OUTLIER_COUNT = 5
 _CASE_COUNT_STEP = 50
 _RANKING_CRITERION: Final = (  # the one criterion of every row of the comparison summary, named once in its title
     "the selection objective of the cumulative full rollouts: case errors equal over the cases of a material and over the materials (lower is better)"
 )
+_DRYING_HEADINGS: Final = {  # the per-case drying columns of ``TransientEvaluationSession.case_dataframe`` as the table heads them
+    "time_to_target": "Drying time [h]",
+    "end_h": "Measures integrated up to [h]",
+    "heat_kwh": "Heat [kWh]",
+    "fan_kwh": "Fan [kWh]",
+    "damp_air_hours": "Exposure to air above 70 % RH, mean [h]",
+    "damp_air_hours_max": "Exposure to air above 70 % RH, longest in the bed [h]",
+    "dry_air_hours": "Exposure to air below 40 % RH [h]",
+    "moisture_gap_points": "Core minus surface moisture, points dry basis",
+}
+_INVALID_STATE_HEADINGS: Final = ("Run", "Share of invalid states [1]", "Invalid states", "Expected states", "Affected cases", "Cases")
+_TARGET_STATUS: Final = {"reached": "reached", "not_reached": "not reached within {:g} h", "nonfinite": "non-finite at {:g} h"}
 _DEFAULT_TRANSIENT_CHANNELS: Final = ("T", "phi", "w_gr")  # owner 14.11.: checked before any view chose, as in EDA
 # Owner 14.11.: tick labels sharp. One frame per time of the evaluated chain: three states over 169 frames (a 1 h step
 # over 168 h) need about 1.2 GB and stay under the memory limit; 337 (0.5 h) or 673 frames (0.25 h) are refused below.
@@ -137,6 +148,7 @@ STEADY_SINGLE_SECTION_KEYS = (
     "parameter_sensitivity",
     "sample_viewer",
     "outlier_analysis",
+    "out_of_distribution",
     "runtime",
 )
 STEADY_COMPARISON_SECTION_KEYS = (
@@ -149,6 +161,7 @@ STEADY_COMPARISON_SECTION_KEYS = (
     "parameter_sensitivity",
     "sample_viewer",
     "outlier_analysis",
+    "out_of_distribution",
     "runtime",
 )
 TRANSIENT_SINGLE_SECTION_KEYS = (
@@ -158,6 +171,7 @@ TRANSIENT_SINGLE_SECTION_KEYS = (
     "temporal_rollout",
     "sample_viewer",
     "outlier_analysis",
+    "out_of_distribution",
     "runtime",
     "matched_stages",
 )
@@ -169,6 +183,7 @@ TRANSIENT_COMPARISON_SECTION_KEYS = (
     "temporal_rollout",
     "sample_viewer",
     "outlier_analysis",
+    "out_of_distribution",
     "runtime",
     "matched_stages",
 )
@@ -183,6 +198,7 @@ EVALUATION_SECTION_TITLES = {
     "parameter_sensitivity": "Error Sensitivity",
     "sample_viewer": "Sample Viewer",
     "outlier_analysis": "Outlier & Extreme Case Analysis",
+    "out_of_distribution": "Out of Distribution",
     "temporal_rollout": "Temporal & Rollout Analysis",
     "runtime": "Measured Runtime & Accuracy",
     "matched_stages": "Controlled Training Stages",
@@ -389,7 +405,8 @@ class _SteadyScope:
     dataset, cut for every model, keyed by model label for one dataset and ``model · dataset`` for several; a pooled dataset
     is one cut per material, whose key names the material. Every cut is a ``DisplayFrames`` whose ``labels`` give each key's
     display dataset and model, and whose ``unnamed`` model labels (storage aliases) no title names. A cut is made once per
-    choice, bound to the panel's ``session`` and shared by the views, which draw through that session.
+    choice, bound to the panel's ``session`` and shared by the views, which draw through that session. ``refused_roles`` maps a
+    role the workflow refused to its reason, which a view that needs the role names.
     """
 
     def __init__(
@@ -404,6 +421,7 @@ class _SteadyScope:
         """Build the scope from the role contexts of a steady panel."""
         self.session = session
         self.unnamed = frozenset(unnamed)
+        self.refused_roles = refused_roles
         self.frames_by_role = {context.key: dict(context.datasets) for context in contexts}
         if comparison:
             self.inventory = dataset_cuts.comparison_inventory(self.frames_by_role, refused=refused_roles)
@@ -1190,6 +1208,10 @@ def _build_sections(
             )
         )
 
+    models = tuple("" if run in scope.unnamed else run for run in runs)
+    ood = analysis.evaluation.ood
+    ood_entries = ood.view_entries("steady_flow", scope.frames_by_role, ood.steady_cases, refused=scope.refused_roles, models=models)
+
     registry = {
         "overview": (overview_entries, EVALUATION_SECTION_TITLES["overview"]),
         "global_error": (global_error_entries, EVALUATION_SECTION_TITLES["global_error"]),
@@ -1198,15 +1220,14 @@ def _build_sections(
         "physical_consistency": (physical_entries, EVALUATION_SECTION_TITLES["physical_consistency"]),
         "spectral_analysis": (spectral_entries, EVALUATION_SECTION_TITLES["spectral_analysis"]),
         "parameter_sensitivity": (sensitivity_entries, EVALUATION_SECTION_TITLES["parameter_sensitivity"]),
+        "out_of_distribution": (ood_entries, EVALUATION_SECTION_TITLES["out_of_distribution"]),
         "sample_viewer": (sample_entries, EVALUATION_SECTION_TITLES["sample_viewer"]),
         "outlier_analysis": (outlier_entries, EVALUATION_SECTION_TITLES["outlier_analysis"]),
         "runtime": (
             [
                 runtime_toggle("Runtime and speed-up", plots.run_summary.plot_runtime_table, plot_name="Runtime and speed-up"),
                 run_toggle("Work per stage", plots.run_summary.plot_work_table, plot_name="Work per stage"),
-                run_toggle(
-                    "Break-even", _steady_break_even, plot_name="Break-even", models=tuple("" if run in scope.unnamed else run for run in runs)
-                ),
+                run_toggle("Break-even", _steady_break_even, plot_name="Break-even", models=models),
             ],
             EVALUATION_SECTION_TITLES["runtime"],
         ),
@@ -1266,10 +1287,9 @@ def _record_views(factory: Callable[..., Any], views: list[Any], export_state: d
 def close_panel(panel: widgets.Widget) -> None:
     """Close a replaced panel, its nested widgets and every view it rendered.
 
-    Rendered views that are no longer shown are in no ``children``, and keep their loaded records and compute-preference
-    callbacks alive until they are closed. Each is closed (``ViewPanel.close``), not only the current view of its section,
-    because a view that a re-entrant selection displaced is no longer any section's current view; closing hides it, so a
-    later preference change cannot reach a view whose session is already closed, and releases the nested viewer it owns. A
+    Rendered views that are no longer shown are in no ``children``, and keep their loaded records alive until they are
+    closed. Each is closed (``ViewPanel.close``), not only the current view of its section, because a view that a
+    re-entrant selection displaced is no longer any section's current view; closing releases the nested viewer it owns. A
     lazy panel shows only one of its two views, a section only its own view or an entry's, and the tab set and selectors
     stay registered in the notebook's width scope, which outlives the panel; every one of these views is closed and the
     registrations dropped, since any would keep the panel, its sections and the loaded records reachable. Every widget is
@@ -1351,7 +1371,13 @@ def _build_panel(
     refused_roles: Mapping[str, str] | None = None,
     unnamed_models: Collection[str] = (),
 ) -> widgets.Widget:
-    """Build one lazy panel whose views offer the datasets of every context in their own selectors; ``unnamed_models`` titles name none."""
+    """
+    Build one lazy panel whose views offer the datasets of every context in their own selectors; ``unnamed_models`` titles name none.
+
+    The models of a context must be comparable; their exact grids are compared when a view first needs them.
+    """
+    for context in contexts:
+        analysis.evaluation.dataframe.validate_comparison(context.datasets, verify_grid=False)
     registry = _build_sections(
         _SteadyScope(contexts, session=session, comparison=comparison, refused_roles=refused_roles or {}, unnamed=unnamed_models),
         comparison=comparison,
@@ -1375,57 +1401,6 @@ def _build_panel(
     return _assemble_panel(registry, section_keys, export_state=export_state, comparison=comparison, widths=widths)
 
 
-def _normalize_contexts(
-    session: EvaluationSession,
-    contexts: Sequence[EvaluationContext],
-    *,
-    comparison: bool,
-) -> tuple[EvaluationContext, ...]:
-    """Validate ordered contexts and exact live-session frame ownership."""
-    if session.closed:
-        msg = "Cannot build an evaluation panel from a closed session."
-        raise analysis.evaluation.session.EvaluationSessionClosedError(msg)
-    if isinstance(contexts, (str, bytes)) or not isinstance(contexts, Sequence) or not contexts:
-        msg = "contexts must be a non-empty ordered sequence of EvaluationContext values."
-        raise TypeError(msg)
-    canonical_frames = tuple(session.canonical_frames.values())
-    normalized = []
-    for position, context in enumerate(contexts):
-        if not isinstance(context, EvaluationContext):
-            msg = f"contexts[{position}] must be an EvaluationContext."
-            raise TypeError(msg)
-        key = context.key.strip() if isinstance(context.key, str) else ""
-        label = context.label.strip() if isinstance(context.label, str) else ""
-        if not key or not label:
-            msg = "Every evaluation context requires non-blank key and label text."
-            raise ValueError(msg)
-        datasets = dict(context.datasets)
-        if comparison and len(datasets) < _MINIMUM_COMPARISON_RUNS:
-            msg = f"Evaluation context {key!r} must contain at least two models."
-            raise ValueError(msg)
-        if not comparison and len(datasets) != 1:
-            msg = f"Evaluation context {key!r} must contain exactly one model."
-            raise ValueError(msg)
-        if any(not isinstance(name, str) or not name.strip() for name in datasets):
-            msg = f"Evaluation context {key!r} contains a blank or non-string model label."
-            raise TypeError(msg)
-        for model_label, frame in datasets.items():
-            if not any(frame is canonical for canonical in canonical_frames):
-                msg = f"Evaluation context {key!r} frame {model_label!r} is not an exact canonical frame owned by the supplied session."
-                raise ValueError(msg)
-        analysis.evaluation.dataframe.validate_comparison(datasets, verify_grid=False)
-        normalized.append(EvaluationContext(key=key, label=label, datasets=datasets))
-    keys = tuple(context.key for context in normalized)
-    labels = tuple(context.label for context in normalized)
-    if len(keys) != len(set(keys)):
-        msg = "Evaluation context keys must be unique."
-        raise ValueError(msg)
-    if len(labels) != len(set(labels)):
-        msg = "Evaluation context labels must be unique."
-        raise ValueError(msg)
-    return tuple(normalized)
-
-
 def build_single_model_panel(
     *,
     session: EvaluationSession,
@@ -1436,14 +1411,9 @@ def build_single_model_panel(
     unnamed_models: Collection[str] = (),
 ) -> widgets.Widget:
     """Build one single-model panel containing every supplied dataset; a model label in ``unnamed_models`` (an alias) no title names."""
-    normalized = _normalize_contexts(session, contexts, comparison=False)
-    model_labels = tuple(next(iter(context.datasets)) for context in normalized)
-    if len(set(model_labels)) != 1:
-        msg = "Single-model contexts must all refer to the same presentation model label."
-        raise ValueError(msg)
     return _build_panel(
         session=session,
-        contexts=normalized,
+        contexts=contexts,
         comparison=False,
         sections=sections,
         selection_state=selection_state,
@@ -1467,10 +1437,9 @@ def build_comparison_panel(
 
     A model label in ``unnamed_models`` is no explicit short label (a storage alias): the legend shows it, no title names a model then.
     """
-    normalized = _normalize_contexts(session, contexts, comparison=True)
     return _build_panel(
         session=session,
-        contexts=normalized,
+        contexts=contexts,
         comparison=True,
         sections=sections,
         selection_state=selection_state,
@@ -1503,22 +1472,13 @@ def _shared_transient_physical_times(records: Sequence[Any]) -> tuple[float, ...
 def _transient_channel_fields(
     session: TransientEvaluationSession,
 ) -> tuple[Any, ...]:
-    """Return comparable fields from exact session-owned frame provenance."""
-    return analysis.evaluation.presentation.transient_channel_resolution(tuple(session.canonical_frames.values())).fields
-
-
-def _supported_transient_fields(fields: Sequence[Any]) -> tuple[Any, ...]:
-    """Retain channels representable by the current admitted sequence arrays."""
-    supported = {
-        *analysis.evaluation.transient_artifact.STATE_ORDER,
-        "w_gr",
-    }
-    return tuple(field for field in fields if field.key in supported)
+    """Return the display fields of the session's frames."""
+    return analysis.evaluation.presentation.transient_display_fields(session.canonical_frames.values())
 
 
 def _stored_transient_fields(fields: Sequence[Any]) -> tuple[Any, ...]:
     """Retain stored channels with persisted normalized per-channel metrics."""
-    return tuple(field for field in fields if field.stored and field.key in analysis.evaluation.transient_artifact.STATE_ORDER)
+    return tuple(field for field in fields if field.stored)
 
 
 def _full_autonomous_summary(
@@ -1732,7 +1692,7 @@ def _transient_outlier_order(
     inventory order, unranked. ``ranks`` receives, at every ranking, each ranked case's (frame, case) with the field key and rank
     under which it first entered.
     """
-    frame = session.case_dataframe(modes=("autonomous_full",))
+    frame = session.field_error_case_dataframe()
     selected = frame.loc[(frame["requested_horizon"] == "full") & (frame["scope"] == "cumulative")]
 
     def order(entries: Sequence[Any]) -> tuple[Any, ...]:
@@ -2297,10 +2257,6 @@ def _make_transient_sample_viewer(
 ) -> ViewPanel:
     """Build the EDA-native selected-case Reference/Prediction/Error view of one dataset (the focus dataset), titled with its frame's run label."""
     ui = analysis.ui
-    admitted_fields = _supported_transient_fields(fields)
-    if not admitted_fields:
-        msg = "Transient sample views require representable channels."
-        raise ValueError(msg)
     entries = _transient_inventory(session, comparison=comparison, selection_state=selection_state)
     export: dict[str, Any] = {"export_state": export_state, "export_plot_name": export_plot_name, "export_title": export_title}
     status = ui.controls.StatusLine()
@@ -2315,12 +2271,12 @@ def _make_transient_sample_viewer(
         selection_state=selection_state,
         status=status,
         on_change=lambda: cast("ViewPanel", view).request(refresh),
-        order=_transient_outlier_order(session, fields=admitted_fields, ranks=ranks) if outlier else None,
+        order=_transient_outlier_order(session, fields=fields, ranks=ranks) if outlier else None,
     )
     if not focus.shown:
         msg = "Transient field views require at least one exact case in the chosen dataset."
         raise ValueError(msg)
-    channels = _Channels("Channels", admitted_fields, selection_state)
+    channels = _Channels("Channels", fields, selection_state)
     scale_lock = ui.controls.scale_lock_checkbox(value=True)
     transient = analysis.evaluation.plots.transient
     fixed_time = channels.companion("Fixed over time", transient.default_fixed_time_fields(channels.checks.options))
@@ -2403,7 +2359,7 @@ def _make_transient_sample_viewer(
         if selection_state is not None:
             _publish_transient_capabilities(
                 selection_state,
-                admitted_fields,
+                fields,
                 [item.case_id for item in entries],
                 physical_times=record.physical_times,
                 channels=selected,
@@ -2502,7 +2458,6 @@ def _make_transient_aggregate_viewer(
     fields: Sequence[Any],
     plot_kind: str,
     comparison: bool,
-    evaluation_compute_device: str | compute.AnalysisComputePreference = "cpu",
     selection_state: EvaluationSelectionState | None = None,
     export_state: dict[str, Any] | None = None,
     export_plot_name: str | None = None,
@@ -2515,7 +2470,6 @@ def _make_transient_aggregate_viewer(
         msg = "Unknown transient aggregate field-view kind."
         raise ValueError(msg)
     ui = analysis.ui
-    admitted_fields = _supported_transient_fields(fields)
     export: dict[str, Any] = {"export_state": export_state, "export_plot_name": export_plot_name, "export_title": export_title}
     choice = _SharedChoice(
         dataset_cuts.transient_inventory(session, refused=refused_roles or {}), multiple=True, pool_reason=None, selection_state=selection_state
@@ -2523,7 +2477,7 @@ def _make_transient_aggregate_viewer(
     maximum = _largest_dataset(session, choice)
     all_case_ids = [entry.case_id for entry in session.case_inventory()]
     status = ui.controls.StatusLine()
-    channels = _Channels("Channels", admitted_fields, selection_state)
+    channels = _Channels("Channels", fields, selection_state)
     # owners: the frame each shown record comes from; datasets: each series' dataset label, which a series without a case keeps
     active: dict[str, Any] = {"key": None, "series": None, "owners": {}, "frames": (), "datasets": {}}
     view: ViewPanel | None = None
@@ -2592,7 +2546,7 @@ def _make_transient_aggregate_viewer(
             coverage = f"Exact t={physical_time:g} h support · " + "; ".join(f"{label}: n(t)={len(records)}" for label, records in supported.items())
         if selection_state is not None:
             _publish_transient_capabilities(
-                selection_state, admitted_fields, all_case_ids, physical_times=clock.times_h, channels=selected, physical_time=physical_time
+                selection_state, fields, all_case_ids, physical_times=clock.times_h, channels=selected, physical_time=physical_time
             )
         plot_func: Callable[..., Figure]
         if plot_kind == "predicted_reference":
@@ -2600,14 +2554,7 @@ def _make_transient_aggregate_viewer(
             kwargs: dict[str, Any] = {"state_fields": selected, **when, "styles": session.series_styles()}
         else:
             plot_func = analysis.evaluation.plots.transient.plot_aggregate_error_maps
-            preference = evaluation_compute_device
-            requested_device = preference.requested if isinstance(preference, compute.AnalysisComputePreference) else preference
-            kwargs = {
-                "state_fields": selected,
-                **when,
-                "statistic": "mean" if plot_kind == "mean_error" else "std",
-                "compute_device": requested_device,
-            }
+            kwargs = {"state_fields": selected, **when, "statistic": "mean" if plot_kind == "mean_error" else "std"}
             kwargs |= _series_reference_scales(session, active["owners"], supported, selected, error_mode)
         kwargs["models"], kwargs["context_labels"] = _run_models(frame_runs, active["frames"]), active["datasets"]
 
@@ -2631,17 +2578,8 @@ def _make_transient_aggregate_viewer(
         _bind_snapshot_clock(session, clock, series(), at_phase=clock_mode.value == "phase")
         render_now()
 
-    def device_changed() -> None:
-        cast("ViewPanel", view).request(render)
-
-    def subscribe_device() -> None:
-        # The preference holds its listeners weakly; the activation callback the view keeps keeps this one alive with the view.
-        if isinstance(evaluation_compute_device, compute.AnalysisComputePreference):
-            evaluation_compute_device.subscribe(device_changed)
-
     def activate_now() -> None:
         current = cast("ViewPanel", view)
-        subscribe_device()
         with current.batch():
             choice.pull()
             channels.pull()
@@ -2663,7 +2601,6 @@ def _make_transient_aggregate_viewer(
     # A refresh, so the navigator reports its time again when the hours come back and its note goes with the phase.
     clock_mode.observe(lambda _change: cast("ViewPanel", view).request(refresh), names="value")
     ui.controls.set_visible(phase.widget, False)  # hours first
-    subscribe_device()
     view.request(refresh)
     return view
 
@@ -2686,7 +2623,7 @@ def _make_transient_scope_viewer(
         msg = "Unknown transient scoped view kind."
         raise ValueError(msg)
     ui = analysis.ui
-    admitted_fields = _stored_transient_fields(fields) if plot_kind == "error_time" else _supported_transient_fields(fields)
+    admitted_fields = _stored_transient_fields(fields) if plot_kind == "error_time" else tuple(fields)
     entries = _transient_inventory(session, comparison=comparison, selection_state=selection_state)
     export: dict[str, Any] = {"export_state": export_state, "export_plot_name": export_plot_name, "export_title": export_title}
     status = ui.controls.StatusLine()
@@ -2838,7 +2775,7 @@ def _transient_summary_table(session: TransientEvaluationSession, frame_runs: Ma
     last, scope; so the runs of one dataset stand together. A frame is followed by its evaluated step where ``frame_runs`` gives
     it one, as in a panel of several steps (``FrameRun.step``).
     """
-    frame = session.dataset_dataframe()
+    frame = session.field_error_dataframe()
     transient = analysis.evaluation.plots.transient
     first = {column: list(dict.fromkeys(frame[column])) for column in ("frame", "mode", "scope")}
     roles = frame["dataset_role"].astype(str).tolist() if "dataset_role" in frame else [""] * len(frame)  # one per frame
@@ -3011,7 +2948,7 @@ def _transient_outlier_table(
     else by its frame). Only a finite error ranks, as in the outlier navigator; without any the table is empty, and without any
     metric column it raises.
     """
-    frame = session.case_dataframe(modes=("autonomous_full",))
+    frame = session.field_error_case_dataframe()
     selected = frame.loc[(frame["requested_horizon"] == "full") & (frame["scope"] == "cumulative")]
     cases = {(entry.frame_name, entry.case_id): entry.case_label for entry in session.case_inventory()}
     runs = {name: run.shown for name, run in (frame_runs or {}).items()}
@@ -3045,6 +2982,51 @@ def _transient_outlier_table(
     if not rows:  # no finite error to rank: an explicitly empty table under its headings
         return pd.DataFrame(columns=["Channel", "Rank", "Material · Role", "Run", "Case", "Exact case"])
     return pd.DataFrame.from_records(rows)
+
+
+def _transient_drying_table(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None = None) -> pd.DataFrame:
+    """
+    Return drying time, final wet share and practical measures of every full rollout, one row each for COMSOL, prediction and difference.
+
+    A blank is a value its side lacks, such as the drying time of a case that never reached the target, whose end the target column
+    names, or the predicted final wet share where the prediction is not finite or the compared frames share no time. The wet share is its
+    distance to the limit where the prediction is compared with the reference; its difference pairs only equal final times. Drying time
+    and measures are the stored ones up to each side's own end in every comparison; the prediction's row names the hour it left the
+    physical bounds and its share of invalid states, which leave its values as they are. The moisture error of the wettest grain
+    stands in the row of the differences.
+    """
+    frame = session.case_dataframe(modes=("autonomous_full",))
+    selected = frame.loc[(frame["requested_horizon"] == "full") & (frame["scope"] == "cumulative")]
+    cases = {(entry.frame_name, entry.case_id): entry.case_label for entry in session.case_inventory()}
+    runs = {name: run.shown for name, run in (frame_runs or {}).items()}
+    dataset_label = analysis.presentation.display_labels.material_role_display_label
+    return pd.DataFrame.from_records(
+        {
+            "Material · Role": dataset_label(str(row["material_family"]), str(row["declared_evaluation_role"])),
+            "Run": runs.get(row["frame"], row["frame"]),
+            "Case": cases[row["frame"], row["case_id"]],
+            "Values": label,
+            "Target": "" if side == "error" else _TARGET_STATUS[row[f"{side}_target_status"]].format(row[f"{side}_target_status_h"]),
+            "Outside bounds since [h]": row["predicted_outside_bounds_h"] if side == "predicted" else None,
+            "Share of invalid states [1]": row["invalid_state_share"] if side == "predicted" else None,
+            "Final wet share minus limit [1]": row["target_final_gap_error_mean" if side == "error" else f"{side}_final_target_gap_mean"],
+            "Moisture of the wettest grain, points wet basis": row["wet_tail_error_points"] if side == "error" else None,
+            **{heading: row.get(f"{side}_{name}") for name, heading in _DRYING_HEADINGS.items()},
+        }
+        for row in selected.to_dict("records")
+        for side, label in (("reference", "COMSOL"), ("predicted", "Prediction"), ("error", "Difference"))
+    )
+
+
+def _transient_invalid_state_table(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None = None) -> pd.DataFrame:
+    """Return the invalid states of the full rollouts per run and role, summed over all cases, with their share and the affected cases."""
+    frame = session.case_dataframe(modes=("autonomous_full",))
+    selected = frame.loc[(frame["requested_horizon"] == "full") & (frame["scope"] == "cumulative")]
+    rows = selected.assign(affected=selected["invalid_state_count"] > 0, cases=1).groupby("frame", sort=False)
+    totals = rows[["invalid_state_count", "expected_state_count", "affected", "cases"]].sum()
+    totals.insert(0, "share", totals["invalid_state_count"] / totals["expected_state_count"])
+    totals.insert(0, "run", totals.index.map(_frame_role_labels(session, frame_runs)))
+    return totals.reset_index(drop=True).set_axis(list(_INVALID_STATE_HEADINGS), axis="columns")
 
 
 def _transient_temporal_capabilities(
@@ -3100,14 +3082,18 @@ def _step_runs(frame_runs: Mapping[str, FrameRun] | None, steps: Mapping[str, tu
     return {name: run if name in named else replace(run, step=labels[name]) for name, run in runs.items()}
 
 
+def _frames_by_role(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None) -> dict[str, dict[str, str]]:
+    """Return the frames of every role by the label of their run (``_frame_run_labels``): the frames of one role are distinct runs."""
+    roles: dict[str, list[str]] = {}
+    for name in session.frame_names:
+        roles.setdefault(session.dataset_role(name), []).append(name)
+    return {role: {run: name for name, run in _frame_run_labels(frame_runs, names).items()} for role, names in roles.items()}
+
+
 def _frame_role_labels(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None) -> dict[str, str]:
     """Return every frame named by its run (``FrameRun.shown``) and its role (``FNO · B · ID``), never by the frame."""
-    roles = {name: str(session.dataset_role(name)) for name in session.frame_names}
-    labels: dict[str, str] = {}
-    for role in dict.fromkeys(roles.values()):
-        runs = _frame_run_labels(frame_runs, [name for name in roles if roles[name] == role])
-        labels |= {name: f"{run} · {analysis.presentation.display_labels.evaluation_role_display_label(role)}" for name, run in runs.items()}
-    return labels
+    label = analysis.presentation.display_labels.evaluation_role_display_label
+    return {name: f"{run} · {label(role)}" for role, runs in _frames_by_role(session, frame_runs).items() for run, name in runs.items()}
 
 
 def _make_transient_runtime_viewer(
@@ -3125,7 +3111,7 @@ def _make_transient_runtime_viewer(
     The duration ratios name the chosen frame's Dataset role and run; their figure note and status line also list every other
     selected frame, by its run label and role (``_frame_role_labels``), with the number of its ratios that have paired cases, and
     the status names each ratio's measured boundaries. The airflow substitution draws every selected frame with evidence in its
-    run colour, names each one without it, and states each run's pipeline C availability in display text.
+    run colour, names each one without it, and states each run's availability of the pipelines C and D in display text.
     """
     ui = analysis.ui
     plots = analysis.evaluation.plots.transient
@@ -3160,7 +3146,7 @@ def _make_transient_runtime_viewer(
         frame_name = "" if model is None else str(model.value)
         boundary = None if measure is None else measure.value
         if kind == "tradeoff":
-            frame = session.case_dataframe(modes=("autonomous_full",))
+            frame = session.field_error_case_dataframe()
             frame = frame.loc[(frame["scope"] == "cumulative") & (frame["requested_horizon"] == "full")]
             function = plots.plot_accuracy_runtime_comparison
             args = (frame, {name: session.timing_report(name) for name in session.frame_names})
@@ -3174,14 +3160,16 @@ def _make_transient_runtime_viewer(
             roles = {str(session.dataset_role(name)) for name in session.frame_names}
             styles = session.series_styles()
             reason = plots.unavailable_reason_text
-            gaps = [f"{labels[name]}: no finite B/A drying-surrogate error, so no evidence" for name in session.frame_names if name not in evidence]
-            c_states = "; ".join(
-                f"{labels[name]}: C {'available' if item.c_available else f'unavailable ({reason(item.c_unavailable_reason)})'}"
+            unscored = [name for name in session.frame_names if name not in evidence or evidence[name].drying_surrogate_error is None]
+            gaps = [f"{labels[name]}: no finite B/A drying-surrogate error, so no bar" for name in unscored]
+            states = "; ".join(
+                f"{labels[name]}: C {'available' if item.c_available else f'unavailable ({reason(item.c_unavailable_reason)})'}, "
+                f"{plots.classical_state_text(item)}"
                 for name, item in evidence.items()
             )
             status.set(
-                "Airflow conditions A/B/C are reference, drying-surrogate and full airflow-surrogate pipelines; "
-                f"they are separate from training stages A0/B/A1. Full pipeline C: {c_states or 'no run has evidence'}."
+                "Airflow conditions A/B/C are reference, drying-surrogate and full airflow-surrogate pipelines, D the classical solver for both; "
+                f"they are separate from training stages A0/B/A1. Pipelines C and D: {states or 'no run has evidence'}."
             )
             if not evidence:  # no run to draw: the empty view names every run's gap instead of a failure
                 ui.viewers.clear_view(view, "No selected run has airflow substitution evidence. " + "; ".join(gaps), **export)
@@ -3429,7 +3417,6 @@ def _build_transient_sections(
     session: TransientEvaluationSession,
     comparison: bool,
     selection_state: EvaluationSelectionState | None,
-    evaluation_compute_device: str | compute.AnalysisComputePreference,
     training_performance: Callable[[], MatchedPerformanceTable | None] | None = None,
     training_lineage: LineageComparison | None = None,
     training_histories: Callable[[], Mapping[str, StageHistory]],
@@ -3444,7 +3431,6 @@ def _build_transient_sections(
     models = _run_models(frame_runs, session.frame_names)  # the compared runs, which every figure of all frames names
     run_labels = {frame: run.shown for frame, run in (frame_runs or {}).items()}  # the summary plots name a series' run by it
     fields = _transient_channel_fields(session)
-    supported_fields = _supported_transient_fields(fields)
     stored_fields = _stored_transient_fields(fields)
     plots = analysis.evaluation.plots.transient
     run_summary = analysis.evaluation.plots.run_summary
@@ -3464,7 +3450,7 @@ def _build_transient_sections(
 
     def global_metrics(value_axis: str) -> Figure:
         return plots.plot_channel_error(
-            session.dataset_dataframe(),
+            session.field_error_dataframe(),
             state_fields=tuple(field.key for field in stored_fields),
             styles=session.series_styles(),
             models=models,
@@ -3474,7 +3460,7 @@ def _build_transient_sections(
 
     def distributions(value_axis: str) -> Figure:
         return plots.plot_error_distributions(
-            session.case_dataframe(modes=("autonomous_full",)),
+            session.field_error_case_dataframe(),
             state_fields=tuple(field.key for field in stored_fields),
             styles=session.series_styles(),
             models=models,
@@ -3484,7 +3470,7 @@ def _build_transient_sections(
 
     def endpoint(value_axis: str) -> Figure:
         return plots.plot_endpoint_vs_cumulative(
-            session.dataset_dataframe(), styles=session.series_styles(), models=models, run_labels=run_labels, value_axis=value_axis
+            session.field_error_dataframe(), styles=session.series_styles(), models=models, run_labels=run_labels, value_axis=value_axis
         )
 
     def architecture_table() -> widgets.VBox:
@@ -3494,7 +3480,7 @@ def _build_transient_sections(
 
     outlier_table = table(
         "Worst per-channel cases over all loaded datasets (the field plots rank within their chosen dataset)",
-        partial(_transient_outlier_table, session, fields=supported_fields, frame_runs=frame_runs),
+        partial(_transient_outlier_table, session, fields=fields, frame_runs=frame_runs),
     )
 
     def scoped_view(plot_kind: str) -> Callable[..., ViewPanel]:
@@ -3506,7 +3492,7 @@ def _build_transient_sections(
         ) -> ViewPanel:
             return _make_transient_scope_viewer(
                 session=session,
-                fields=supported_fields,
+                fields=fields,
                 plot_kind=plot_kind,
                 comparison=comparison,
                 selection_state=selection_state,
@@ -3528,10 +3514,9 @@ def _build_transient_sections(
         ) -> ViewPanel:
             return _make_transient_aggregate_viewer(
                 session=session,
-                fields=supported_fields,
+                fields=fields,
                 plot_kind=plot_kind,
                 comparison=comparison,
-                evaluation_compute_device=evaluation_compute_device,
                 selection_state=selection_state,
                 export_state=export_state,
                 export_plot_name=export_plot_name,
@@ -3551,7 +3536,7 @@ def _build_transient_sections(
         ) -> ViewPanel:
             return _make_transient_sample_viewer(
                 session=session,
-                fields=supported_fields,
+                fields=fields,
                 comparison=comparison,
                 selection_state=selection_state,
                 export_state=export_state,
@@ -3635,6 +3620,11 @@ def _build_transient_sections(
         EVALUATION_SECTION_TITLES["matched_stages"],
     )
     has_full, has_horizon, has_target = _transient_temporal_capabilities(session)
+    ood, frames = analysis.evaluation.ood, _frames_by_role(session, frame_runs)
+    ood_cases = partial(ood.transient_cases, session)
+    ood_entries = ood.view_entries("transient_drying", frames, ood_cases, refused=refused_roles or {}, models=models)
+    if has_full and ood_entries:
+        registry["out_of_distribution"] = (ood_entries, EVALUATION_SECTION_TITLES["out_of_distribution"])
     temporal_entries: list[tuple[str, Callable[..., Any], str]] = []
     if has_full:
         temporal_entries.extend(
@@ -3656,7 +3646,7 @@ def _build_transient_sections(
             (
                 "Error vs rollout horizon",
                 lambda: plots.plot_horizon_error(
-                    session.dataset_dataframe(), styles=session.series_styles(), models=models, run_labels=run_labels, steps=hours
+                    session.field_error_dataframe(), styles=session.series_styles(), models=models, run_labels=run_labels, steps=hours
                 ),
                 "error_vs_rollout_horizon",
             )
@@ -3674,6 +3664,10 @@ def _build_transient_sections(
                 "final_state_drying_summary",
             )
         )
+        measures_table = table("Practical measures per case", partial(_transient_drying_table, session, frame_runs))
+        temporal_entries.append(("Practical measures per case", measures_table, "practical_measures_per_case"))
+        invalid_table = table("Invalid states per run", partial(_transient_invalid_state_table, session, frame_runs))
+        temporal_entries.append(("Invalid states per run", invalid_table, "invalid_states_per_run"))
     if temporal_entries:
         registry["temporal_rollout"] = (
             temporal_entries,
@@ -3692,7 +3686,6 @@ def build_transient_panel(
     training_histories: Callable[[], Mapping[str, StageHistory]],
     matched_stage_unavailable_reason: str | None = None,
     selection_state: EvaluationSelectionState | None = None,
-    evaluation_compute_device: str | compute.AnalysisComputePreference = "cpu",
     widths: WidthScope | None = None,
     refused_roles: Mapping[str, str] | None = None,
     frame_runs: Mapping[str, FrameRun] | None = None,
@@ -3717,7 +3710,6 @@ def build_transient_panel(
         session=session,
         comparison=comparison,
         selection_state=selection_state,
-        evaluation_compute_device=evaluation_compute_device,
         training_performance=training_performance,
         training_lineage=training_lineage,
         training_histories=training_histories,

@@ -196,7 +196,7 @@ def model_label(config: Mapping[str, Any]) -> str:
     return f"{_PHYSICS_PREFIX}{label}__{suffix}"
 
 
-_PHYSICS_TERMS = ("momentum_weight", "continuity_weight", "boundary_weight")
+_PHYSICS_TERMS = tuple(f"{term}_weight" for term in learning.losses.factory.STEADY_PHYSICS_TERMS)
 _TRANSIENT_PHYSICS_TERMS = tuple(f"{term}_weight" for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS)
 # Leaves of one matched-plan stage by token suffix; A0's budget epochs name the seed group instead.
 # Durations are in hours, so their tokens show hours (``a0rl-32`` is a 32 h window, ``bws-0p5`` a 0.5 h stride).
@@ -237,7 +237,10 @@ _TOKENS: dict[str, tuple[str, ...]] = {
     "stride": ("data.spatial_stride",),
     _MODEL_STEPS_LABEL: ("data.time_steps_h",),  # the model steps in hours, ascending: dt-0p25-1
     "sub": ("data.train_subset",),
+    "fref": ("data.flow_reference",),
+    "inlet": ("data.inlet_pressure",),
     "mir": ("data.mirror",),
+    "out": ("model.output",),
     "nnw": ("model.nonnegative_water",),
     "lr": ("optimizer.lr",),
     "wd": ("optimizer.weight_decay",),
@@ -273,6 +276,7 @@ _UNNAMED = (
     "training.comparison_arm",
     "training.teacher_handoff",
     *_PAIR_SHOWN,  # the pair key's fixed part
+    "training.a1.units_per_update",  # A1's own folder in the pair (a1k-<k>), so another value keeps B's
     "run.seed",  # the run directory carries seed-N
     "run.revision",  # the run directory carries rev-<label>
     "run.device",  # hardware

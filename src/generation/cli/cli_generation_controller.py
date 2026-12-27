@@ -4,7 +4,6 @@ Responsibilities:
   - Parse the public Generation command and admit the shared source, committed or not
   - Submit a run from the login node as its own driver job and run the controller inside that job
   - Dispatch lifecycle commands to the controller and native host boundary
-  - Run field-test commands through the host boundary, submitting node jobs only from a frozen source tree
   - Render run results with their process exit status
 
 Design principles:
@@ -36,8 +35,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _INTERRUPTED_EXIT_CODE = 130
-_FIELD_TEST_MODULE = "src.generation.cli.cli_field_test"
-_FIELD_TEST_ACTIONS = ("plan", "submit", "resume", "status", "cancel")
 
 
 def _fail(message: str, *, exit_code: int = 1) -> NoReturn:
@@ -70,14 +67,14 @@ def _parser() -> argparse.ArgumentParser:
         "--case-timeout-seconds",
         type=float,
         help=(
-            "set case runtime with a stop reserve capped at 20 percent; the node-job time must still exceed it (rounded up) by the 600 s "
-            "publication margin plus the 120 s step start wait"
+            "set case runtime with a stop reserve capped at 20 percent; the node-job time must still exceed it (rounded up) by the licence "
+            "wait, the 600 s publication margin and the 120 s step start wait"
         ),
     )
     run.add_argument(
         "--no-retry",
         action="store_true",
-        help="disable automatic license retries (the node wait and the retry within an allocation)",
+        help="do not wait for a licence seat; the first refused checkout ends the case",
     )
     run.add_argument("--dry-run", action="store_true", help="print the resolved plan and check execution readiness; start no work")
     run.add_argument(
@@ -90,6 +87,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--driver-time", default="06:00:00", help="time limit of the submitted driver job as [D-]HH:MM:SS")
     status = subcommands.add_parser("status", help="inspect a config or persisted run ID")
     status.add_argument("target")
+    status.add_argument("--json", action="store_true", help="print the complete status as JSON instead of the readable summary")
     cancel = subcommands.add_parser("cancel", help="cancel a campaign")
     cancel.add_argument("run_id")
     cancel.add_argument("--force", action="store_true")
@@ -108,10 +106,6 @@ def _parser() -> argparse.ArgumentParser:
         "--minimum-success-rate", type=float, required=True, help="new rate s with 0 < s <= 1; it can only be lowered (the current value is a no-op)"
     )
     amend.add_argument("--reason", required=True, help="why the rate is lowered after the original design was frozen")
-    field_test = subcommands.add_parser("field-test", help="plan, submit, resume, inspect, or cancel one per-parameter field test")
-    field_test.add_argument("action", choices=_FIELD_TEST_ACTIONS)
-    field_test.add_argument("test_dir", type=Path, help="STORAGE_ROOT/04_field_tests/TASK/TEST_ID")
-    field_test.add_argument("options", nargs=argparse.REMAINDER, help="options of src.generation.cli.cli_field_test, such as --dry-run")
     inputs = subcommands.add_parser("inputs", help="generate selected canonical campaign inputs")
     inputs.add_argument("config")
     inputs.add_argument("options", nargs=argparse.REMAINDER)
@@ -150,23 +144,6 @@ def _run_inputs(repository: Path, config: str, options: list[str]) -> int:
         scheduled=True,
         partition="standard",
     )
-    print(output, end="" if output.endswith("\n") else "\n")
-    return 0
-
-
-def _run_field_test(repository: Path, args: argparse.Namespace) -> int:
-    """Run one field-test command; submit and resume freeze the source and run from the frozen tree, like a campaign run."""
-    layout = host_service.HostLayout.resolve(repository)
-    directory = Path(args.test_dir).expanduser().resolve()
-    task, test_id = directory.parent.name, directory.name
-    if directory != common.paths.resolve_field_test_dir(task, test_id, storage_root=layout.storage).resolve():
-        _fail(f"Field-test directory must be STORAGE_ROOT/{common.paths.FIELD_TESTS_AREA_NAME}/TASK/TEST_ID: {directory}", exit_code=2)
-    # Node tickets name the executing tree, so only a submission that starts node jobs freezes the source.
-    executes = args.action in {"submit", "resume"} and "--dry-run" not in args.options
-    admission = host_service.admit_source(layout, freeze=executes)
-    print(_source_line(admission), file=sys.stderr)
-    host = host_service.GenerationHost(layout, admission)
-    output = host.call(args.action, task, test_id, *args.options, "--storage-root", str(layout.storage), scheduled=False, module=_FIELD_TEST_MODULE)
     print(output, end="" if output.endswith("\n") else "\n")
     return 0
 
@@ -225,10 +202,10 @@ def _run(
 ) -> int:
     """Resolve one run plan, then print it with its readiness, submit its driver job from the login node, or run it inside that job."""
     controller = controller_service.GenerationController(port)
-    plan = controller.plan(args.config, allow_incomplete=args.dry_run, scientific_arguments=_scientific_arguments(args))
+    plan = controller.plan(args.config, scientific_arguments=_scientific_arguments(args))
     if args.dry_run:
         footprint = controller_service.scheduler_footprint(
-            controller_service.plan_execution_values(plan.payload),
+            plan.payload.get("execution_values"),
             driver_time=args.driver_time,
             driver_partition=args.driver_partition,
         )
@@ -262,8 +239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(arguments)
     repository = Path.cwd()
     try:
-        if args.command in {"inputs", "field-test"}:
-            return _run_inputs(repository, args.config, args.options) if args.command == "inputs" else _run_field_test(repository, args)
+        if args.command == "inputs":
+            return _run_inputs(repository, args.config, args.options)
         driver: host_service.LauncherJob | None = None
         if args.command == "run":
             if args.max_admission_cases is not None and args.max_admission_cases < 1:
@@ -285,7 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run(port, args, arguments, driver)
         controller = controller_service.GenerationController(port)
         if args.command == "status":
-            print(controller.status(args.target))
+            print(controller.status(args.target, as_json=args.json))
             return 0
         if args.command == "cancel":
             print(controller.cancel(args.run_id, force=args.force))

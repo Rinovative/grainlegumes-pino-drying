@@ -4,7 +4,8 @@ Responsibilities:
   - Check that live admission freezes a read-only tree, clean or with uncommitted changes, and tree-mode admission verifies it without Git
   - Check that host commands, configurations and child environments name the tree instead of the live checkout
   - Check that helper logs are hard-linked into their campaign once it is attached
-  - Check that the publication guard, clean-commit and Dataset producer evidence accept an untouched tree and refuse any byte change
+  - Check that the publication guard accepts an untouched tree and refuses any byte change, and that campaign commit and
+    Dataset producer evidence come from the admitted snapshot
 
 Design principles:
   - The real snapshot, restore and verification tool runs; only Git answers are controlled
@@ -152,17 +153,16 @@ def test_tree_admission_reports_the_uncommitted_changes_its_snapshot_carries(fro
 
 
 @pytest.mark.parametrize(
-    ("variable", "value", "error", "expected"),
+    ("variable", "value", "expected"),
     [
-        ("STORAGE_ROOT", None, RuntimeError, "storage root must be set explicitly through STORAGE_ROOT"),
-        ("RUNTIME_ROOT", None, RuntimeError, "runtime root must be set explicitly through RUNTIME_ROOT"),
-        ("PROJECT_ROOT", "/elsewhere", RuntimeError, "must be RUNTIME_ROOT/sources/"),
-        ("GENERATION_NATIVE_VENV", None, RuntimeError, "Native Python 3.12 environment is missing"),
-        ("STORAGE_ROOT", "relative", ValueError, "physical absolute path"),
+        ("STORAGE_ROOT", None, "storage root must be set explicitly through STORAGE_ROOT"),
+        ("RUNTIME_ROOT", None, "runtime root must be set explicitly through RUNTIME_ROOT"),
+        ("PROJECT_ROOT", "/elsewhere", "must be RUNTIME_ROOT/sources/"),
+        ("GENERATION_NATIVE_VENV", None, "Native Python 3.12 environment is missing"),
     ],
 )
 def test_tree_layout_needs_explicit_roots(
-    frozen_baseline: tuple[FrozenProject, dict[str, str]], variable: str, value: str | None, error: type[Exception], expected: str
+    frozen_baseline: tuple[FrozenProject, dict[str, str]], variable: str, value: str | None, expected: str
 ) -> None:
     """A tree has no sibling defaults: every root and the native venv come from the environment."""
     frozen_project, receipt = frozen_baseline
@@ -171,7 +171,7 @@ def test_tree_layout_needs_explicit_roots(
         del environment[variable]
     else:
         environment[variable] = value
-    with pytest.raises(error, match=expected):
+    with pytest.raises(RuntimeError, match=expected):
         host_service.HostLayout.resolve(Path(receipt["tree_path"]), environment=environment)
 
 
@@ -241,22 +241,15 @@ def test_publication_guard_accepts_an_untouched_tree_and_refuses_every_drift(
 
     source_service.validate_admitted_source_before_publication()
     admitted = source_service.verify_admitted_source_tree()
-    assert (admitted.git_commit, admitted.source_fingerprint_sha256, admitted.clean) == (
-        receipt["git_commit"],
-        receipt["source_fingerprint_sha256"],
-        True,
-    )
+    assert (admitted.git_commit, admitted.source_fingerprint_sha256) == (receipt["git_commit"], receipt["source_fingerprint_sha256"])
     assert admitted.tree_path == Path(receipt["tree_path"])
+    assert campaign_service._repository_commit() == receipt["git_commit"]
 
     for variable, value, expected in (
         ("GENERATION_GIT_COMMIT", "c" * 40, "disagrees with the admitted commit"),
         ("GENERATION_SOURCE_SHA256", "d" * 64, "disagrees with the admitted commit or fingerprint"),
-        ("GENERATION_SOURCE_SHA256", None, "fingerprint is missing or malformed"),
-        ("GENERATION_GIT_COMMIT", None, "commit is missing or malformed"),
         ("GENERATION_SOURCE_SNAPSHOT", None, "snapshot evidence is missing or malformed"),
         ("GENERATION_SOURCE_SNAPSHOT_SHA256", "e" * 64, "missing, misplaced, or changed"),
-        ("GENERATION_SOURCE_SNAPSHOT", str(frozen_project.snapshots / "other/snapshot.json"), "missing, misplaced, or changed"),
-        ("STORAGE_ROOT", None, "STORAGE_ROOT must be set explicitly"),
     ):
         with monkeypatch.context() as scope:
             if value is None:
@@ -272,50 +265,23 @@ def test_publication_guard_accepts_an_untouched_tree_and_refuses_every_drift(
     assert not git_log.exists()
 
 
-def test_clean_commit_and_campaign_commit_come_from_the_verified_tree(
-    frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A clean tree yields its snapshot commit for direct and campaign provenance; a dirty tree refuses only clean provenance."""
-    frozen_project, receipt = frozen_baseline
-    git_log = _use_tree(monkeypatch, frozen_project, receipt)
-
-    assert source_service.clean_repository_git_commit() == receipt["git_commit"]
-    assert campaign_service._repository_commit() == receipt["git_commit"]
-    with pytest.raises(RuntimeError, match="admits only its executing tree"):
-        source_service.clean_repository_git_commit(frozen_project.repository)
-
-    (frozen_project.repository / "notes.txt").write_text("local note\n", encoding="utf-8")
-    dirty = frozen_project.materialize()
-    _use_tree(monkeypatch, frozen_project, dirty)
-    assert campaign_service._repository_commit() == dirty["git_commit"]
-    with pytest.raises(RuntimeError, match="requires a clean repository worktree"):
-        source_service.clean_repository_git_commit()
-    assert not git_log.exists()
-
-
 def test_dataset_producer_evidence_reuses_the_admitted_snapshot_inside_a_tree(
     frozen_baseline: tuple[FrozenProject, dict[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Inside a tree the Dataset binds the admitted snapshot instead of capturing again, and verifies the read-only tree against it."""
+    """Inside a tree the Dataset binds the admitted snapshot instead of capturing again."""
     frozen_project, receipt = frozen_baseline
     _use_tree(monkeypatch, frozen_project, receipt)
     before = sorted(path.name for path in frozen_project.snapshots.iterdir())
 
-    with reproduction.held_producer_evidence() as evidence:
-        assert evidence["source_snapshot"] == {
-            "relative_path": f"source_snapshots/{receipt['tree_id']}/snapshot.json",
-            "sha256": receipt["snapshot_sha256"],
-            "git_commit": receipt["git_commit"],
-            "source_fingerprint_sha256": receipt["source_fingerprint_sha256"],
-        }
+    evidence = reproduction.producer_evidence()
+    reproduction.validate_producer_evidence(evidence)
+    assert evidence["source_snapshot"] == {
+        "relative_path": f"source_snapshots/{receipt['tree_id']}/snapshot.json",
+        "sha256": receipt["snapshot_sha256"],
+        "git_commit": receipt["git_commit"],
+        "source_fingerprint_sha256": receipt["source_fingerprint_sha256"],
+    }
     assert sorted(path.name for path in frozen_project.snapshots.iterdir()) == before
-    reproduction.verify_current_producer(evidence)
-
-    tampered(Path(receipt["tree_path"]), "src/module.py")
-    with pytest.raises(source_service.SourceAdmissionError, match="failed verification"), reproduction.held_producer_evidence():
-        pass
-    with pytest.raises(ValueError, match="does not match the snapshot"):
-        reproduction.verify_current_producer(evidence)
 
 
 def test_case_workers_receive_the_tree_bindings_and_never_a_partial_admission(

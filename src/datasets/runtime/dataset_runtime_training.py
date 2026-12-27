@@ -9,7 +9,7 @@ Responsibilities:
   - Serve every role in the configured endpoint-preserving grid view and refuse an OOD source on another grid view or
     coordinate grid
   - Seed workers and construct the unit-sampled train loader and the validation loader; the ID-test, material-OOD
-    and parameter-OOD loaders (none for an empty part) only on the explicit full-data acceptance request
+    and parameter-OOD loaders (none for an empty part) only on explicit request
 
 Design principles:
   - Membership comes from Dataset manifests; run seeds never repartition data
@@ -129,6 +129,8 @@ def create_dataloaders(
     train_dataset_id: str,
     material_ood_dataset_ids: Sequence[str],
     train_subset: int | None,
+    flow_reference: str,
+    inlet_pressure: str,
     task: TaskSpec,
     model_sha256: str,
     storage_root: Path | str | None = None,
@@ -159,6 +161,10 @@ def create_dataloaders(
         Published Datasets whose declared OOD cases join the training Dataset's in the material-OOD part.
     train_subset : int | None
         ``data.train_subset``: ``None`` trains on every Train case, N on the first N per ID material; scalers fit on it.
+    flow_reference : str
+        ``data.flow_reference``: the per-case reference the scaling divides the flow by, bound by its identity.
+    inlet_pressure : str
+        ``data.inlet_pressure``: the inlet form of the network's input, bound the same way; the loaders keep the Dataset's field.
     task : TaskSpec
         Authoritative task contract.
     model_sha256 : str
@@ -195,8 +201,8 @@ def create_dataloaders(
     startup_callback : Callable or None, optional
         Receives the startup phase events both tasks report.
     held_out_loaders : bool, optional
-        Also build the ``id_test``, ``material_ood`` and ``parameter_ood`` loaders; only the explicit full-data
-        acceptance asks, never training or tuning. Their membership is in the split either way.
+        Also build the ``id_test``, ``material_ood`` and ``parameter_ood`` loaders; training and tuning never ask.
+        Their membership is in the split either way.
     mirror : bool, optional
         ``data.mirror``: the unit sampler marks half of the drawn Train cases for a left-right reflection, which the
         training loop applies; evaluation loaders and the scaling fit never see it.
@@ -280,7 +286,8 @@ def create_dataloaders(
         split_persist_callback(split_info)
 
     train_set = Subset(full_train, list(split_contract.train.index_values))
-    scaling_identity = scaling.scaling_identity(split_contract, normalization.preprocessing_spec(task.id, spatial_view=spatial_view))
+    preprocessing = normalization.preprocessing_spec(task.id, spatial_view=spatial_view, flow_reference=flow_reference, inlet_pressure=inlet_pressure)
+    scaling_identity = scaling.scaling_identity(split_contract, preprocessing)
 
     def fit() -> dict[str, Any]:
         return normalization.fit_steady_scaling(
@@ -298,7 +305,7 @@ def create_dataloaders(
         restored=scaling_artifact,
         startup_callback=startup_callback,
     )
-    train_scaling = normalization.admit_scaling_state(artifact["state"], identity=scaling_identity)
+    train_scaling = normalization.TrainScaling.from_state_dict(artifact["state"])
 
     loader_started = time.perf_counter()
     worker_init = _make_worker_init_fn(worker_seed) if num_workers > 0 else None

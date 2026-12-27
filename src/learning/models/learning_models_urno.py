@@ -25,32 +25,31 @@ from neuralop.models import UNO
 from torch import nn
 
 from . import learning_models_rno_cell as rno_cell
+from . import learning_models_spectral as spectral
 
 _SEQUENCE_INPUT_RANK = 5
 _SPATIAL_AXES = [-2, -1]
 
 
-def _recurrent_block(layer: FNOBlocks, *, n_modes: Sequence[int], channel_mlp_skip: str) -> RNOBlock:
-    """Return a recurrent block with the width, modes and skips of one feed-forward UNO layer."""
-    block = RNOBlock(n_modes, layer.out_channels, return_sequences=True, channel_mlp_skip=channel_mlp_skip)
+def _recurrent_block(layer: FNOBlocks, *, n_modes: Sequence[int], norm: str | None) -> RNOBlock:
+    """Return a recurrent block with the width, modes, skips, channel MLP and normalization of one feed-forward UNO layer."""
+    options: dict[str, Any] = {"channel_mlp_skip": layer.channel_mlp_skip, "channel_mlp_expansion": layer.channel_mlp_expansion}
+    options |= {"norm": norm, "conv_module": spectral.ResizingSpectralConv}
+    block = RNOBlock(n_modes, layer.out_channels, return_sequences=True, **options)
     if layer.in_channels != layer.out_channels:
         # A decoder layer also reads its horizontal skip, which the library cell does not foresee: only its input gates widen.
-        block.cell.input_gates = nn.ModuleList(
-            FNOBlocks(layer.in_channels, layer.out_channels, n_modes, channel_mlp_skip=channel_mlp_skip) for _ in block.cell.input_gates
-        )
+        block.cell.input_gates = nn.ModuleList(FNOBlocks(layer.in_channels, layer.out_channels, n_modes, **options) for _ in block.cell.input_gates)
     return block
 
 
 class URNO(nn.Module):
     """U-shaped neural operator whose layers on the coarsest grid are recurrent."""
 
-    def __init__(self, network: UNO, *, recurrent_layers: Sequence[int]) -> None:
-        """Take over ``network`` and replace its ``recurrent_layers`` with tanh-candidate RNO blocks."""
+    def __init__(self, network: UNO, *, recurrent_layers: Sequence[int], norm: str | None = None) -> None:
+        """Take over ``network``, whose layers have the block normalization ``norm``, and replace its ``recurrent_layers`` with RNO blocks."""
         super().__init__()
         for index in recurrent_layers:
-            network.fno_blocks[index] = _recurrent_block(
-                cast("FNOBlocks", network.fno_blocks[index]), n_modes=network.uno_n_modes[index], channel_mlp_skip=network.channel_mlp_skip[0]
-            )
+            network.fno_blocks[index] = _recurrent_block(cast("FNOBlocks", network.fno_blocks[index]), n_modes=network.uno_n_modes[index], norm=norm)
         rno_cell.use_tanh_candidate_cells(network, n_layers=len(recurrent_layers))
         self.network = network
         self.recurrent_layers = tuple(recurrent_layers)

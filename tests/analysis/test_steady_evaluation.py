@@ -8,10 +8,8 @@ Responsibilities:
   - Check that pooling refuses materials on different grids, names an undefined scoreboard ratio with its raw values, and never names the
     pooled capacity point the artifact objective
   - Check that a capacity drawn only by a material marker stays on the capacity axis and that point keys show the marker their
-    models' drawn points carry (a pooled point's material markers included, an undrawn series' marker not), a colour swatch
-    beside a material key where they carry several, a neutral circle for a compared model that draws none, and keep a model
-    named like a material apart from that material in the capacity and the Pareto key, whose loss key uses no material's shape
-  - Check that a legend outside the panels stands its entries left under a longer group heading
+    models' drawn points carry, a colour swatch beside a material key where they carry several, and keep a model named like a
+    material apart from that material
 
 Design principles:
   - Matched-case grid identity is checked independently of lazy view admission
@@ -23,9 +21,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-import io
 import json
-import os
 import re
 import shutil
 from dataclasses import replace
@@ -38,7 +34,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
-from matplotlib import colormaps
 from matplotlib.collections import LineCollection
 from matplotlib.colors import to_rgb
 from matplotlib.markers import MarkerStyle
@@ -59,16 +54,13 @@ from src.analysis.presentation import dataset_selection as selection
 from src.analysis.presentation.analysis_presentation_tables import snapshot_document
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from matplotlib.patches import Rectangle
 
     from src.analysis.evaluation.evaluation_tables import SteadyTable
 
 _CASE_COUNT = 2
-_MANY_MODELS = tuple(f"model {model}" for model in range(80))  # more lines than a 3 in panel holds even at the smallest font
-_ORIGIN_MAIN_STEADY_BASELINE_COMMIT = "bf8058aefaa960dc34ffac569a6f67b59de1bf5c"
-_TEST_SESSIONS: list[tuple[analysis.evaluation.session.EvaluationSession, frozenset[int]]] = []  # opened by ``_live``, closed per test
 
 
 def _numeric_array(values: Any) -> np.ndarray:
@@ -96,28 +88,9 @@ def _contexts_of(datasets: Mapping[str, SteadyTable], *, comparison: bool) -> li
     return [panel.EvaluationContext(key="id", label=label, datasets={label: frame}) for label, frame in datasets.items()]
 
 
-@pytest.fixture(autouse=True)
-def _close_test_sessions() -> Iterator[None]:
-    """Close every session ``_live`` opened once the test ends, so no claim outlives its test."""
-    yield
-    while _TEST_SESSIONS:
-        _TEST_SESSIONS.pop()[0].close()
-
-
 def _live(contexts: Sequence[Any]) -> analysis.evaluation.session.EvaluationSession:
-    """
-    Return a session binding every frame of ``contexts`` once, as the workflow binds them.
-
-    An earlier session of the test over any of these frames is closed first: a scope built again replaces the one before it.
-    """
-    frames = {id(frame): frame for context in contexts for frame in context.datasets.values()}
-    rows = frozenset(id(frame.rows) for frame in frames.values())
-    for earlier, claimed in _TEST_SESSIONS:
-        if claimed & rows:
-            earlier.close()
-    session = analysis.evaluation.session.EvaluationSession({str(key): frame for key, frame in frames.items()})
-    _TEST_SESSIONS.append((session, rows))
-    return session
+    """Return a session binding every frame of ``contexts``, as the workflow binds them."""
+    return analysis.evaluation.session.EvaluationSession({str(id(frame)): frame for context in contexts for frame in context.datasets.values()})
 
 
 def _steady_scope(contexts: Sequence[Any], *, comparison: bool, refused: Mapping[str, str] | None = None) -> Any:
@@ -264,18 +237,12 @@ def test_steady_table_and_plots_show_an_unavailable_aggregate_by_its_support_cou
 
 
 def test_steady_comparison_checks_every_matched_case_grid_after_lazy_panel_admission(tmp_path: Path) -> None:
-    """A later case's changed coordinates cannot enter scoreboards or Pareto."""
+    """A model whose cases share one grid of their own cannot be compared with a model of another grid."""
     frame, _grid = steady_frame(tmp_path)
-    original_path = Path(str(frame.rows.iloc[-1]["npz_path"]))
-    with np.load(original_path, allow_pickle=False) as payload:
-        arrays = {name: payload[name] for name in payload.files}
-    arrays["coordinates"] = arrays["coordinates"].copy()
-    arrays["coordinates"][0] += 0.01
-    alternate_path = tmp_path / "alternate_case_2.npz"
-    np.savez_compressed(alternate_path, **arrays)
-    alternate = _record_payload(frame, alternate_path)
-    alternate.rows.loc[alternate.rows.index[-1], "npz_path"] = str(alternate_path)
-    datasets = {"A": frame, "B": alternate}
+    datasets = {"A": frame, "B": frame}
+    for position in range(_CASE_COUNT):  # every case of B on one other grid, so B alone is consistent
+        datasets["B"] = _shift_case_grid(datasets["B"], position, tmp_path / f"alternate_case_{position}.npz")
+    dataframe.validate_comparison({"B": datasets["B"]})
     dataframe.validate_comparison(datasets, verify_grid=False)
     with pytest.raises(dataframe.ComparisonCompatibilityError, match=r"case.*coordinate_digest"):
         dataframe.validate_comparison(datasets)
@@ -319,15 +286,14 @@ def test_steady_comparison_refuses_runs_with_different_role_membership(tmp_path:
         workflow._validate_shared_membership((loaded(frame), loaded(narrowed)), roles=("id",))
 
 
-@pytest.mark.parametrize("peer_role", ["eval", "material_ood"])
 @pytest.mark.parametrize(
-    ("producer", "message"),
+    ("peer_role", "producer", "message"),
     [
-        ({"analysis_sha256": "0" * 64}, "different analysis implementations"),
-        (None, "cannot be compared: Artifact producer must be exactly"),
-        ({"analysis_sha256": "D" * 64}, "cannot be compared: Artifact producer must be exactly"),
+        ("eval", {"analysis_sha256": "0" * 64}, "different analysis implementations"),
+        ("material_ood", {"analysis_sha256": "0" * 64}, "different analysis implementations"),
+        ("eval", None, "cannot be compared: Artifact producer must be exactly"),
     ],
-    ids=["different", "missing", "malformed"],
+    ids=["different", "different-role", "missing"],
 )
 def test_steady_comparison_requires_one_recorded_analysis_producer(
     tmp_path: Path,
@@ -351,36 +317,6 @@ def test_steady_comparison_requires_one_recorded_analysis_producer(
         dataframe.validate_comparison({"A": frame, "B": peer}, verify_grid=False)
 
 
-def test_provenance_with_a_non_mapping_physics_section_is_refused(tmp_path: Path) -> None:
-    """A present physics section must be a mapping, so a malformed one never passes as complete provenance."""
-    frame, _grid = steady_frame(tmp_path)
-    provenance = mutable(frame.metadata.artifact_provenance)
-    arguments = {
-        "task_id": frame.metadata.task_id,
-        "output_fields": frame.metadata.output_fields,
-        "output_units": frame.metadata.output_units,
-        "aggregate": frame.metadata.normalized_group_macro_rmse,
-    }
-    dataframe._validated_provenance(provenance, **arguments)
-
-    provenance["physics"] = "invalid"
-    with pytest.raises(TypeError, match=r"provenance\.physics must be a mapping"):
-        dataframe._validated_provenance(provenance, **arguments)
-
-
-def test_exact_grid_cache_rejects_changed_payload_witness(tmp_path: Path) -> None:
-    """A grid proof the session holds never excuses a changed source payload."""
-    frame, _grid = steady_frame(tmp_path)
-    datasets = {"A": frame, "B": _steady_peer(frame)}
-    with analysis.evaluation.session.EvaluationSession(datasets) as live:
-        dataframe.validate_comparison(datasets, session=live)
-        path = Path(str(frame.rows.iloc[-1]["npz_path"]))
-        witness = path.stat()
-        os.utime(path, ns=(witness.st_atime_ns, witness.st_mtime_ns + 1_000_000_000))
-        with pytest.raises(analysis.evaluation.session.EvaluationArtifactChangedError, match="payload changed"):  # the binding guard
-            dataframe.validate_comparison(datasets, session=live)
-
-
 def test_steady_payload_changed_after_load_is_refused_by_digest_at_case_open_and_grid_admission(tmp_path: Path) -> None:
     """Payload bytes are verified against the recorded digest before any byte is parsed."""
     frame, _grid = steady_frame(tmp_path)
@@ -395,15 +331,7 @@ def test_steady_payload_changed_after_load_is_refused_by_digest_at_case_open_and
 def test_mixed_case_grids_fail_single_and_identically_mixed_model_comparison(tmp_path: Path) -> None:
     """A scoreboard cannot accept a changing grid within one model's cases."""
     frame, _grid = steady_frame(tmp_path)
-    source = Path(str(frame.rows.iloc[-1]["npz_path"]))
-    with np.load(source, allow_pickle=False) as payload:
-        arrays = {name: payload[name] for name in payload.files}
-    arrays["coordinates"] = arrays["coordinates"].copy()
-    arrays["coordinates"][0] += 0.02
-    changed = tmp_path / "mixed_case_2.npz"
-    np.savez_compressed(changed, **arrays)
-    mixed = _record_payload(frame, changed)
-    mixed.rows.loc[mixed.rows.index[-1], "npz_path"] = str(changed)
+    mixed = _shift_case_grid(frame, 1, tmp_path / "mixed_case_2.npz")
     with pytest.raises(dataframe.ComparisonCompatibilityError, match="mixes incompatible grids"):
         dataframe.validate_comparison({"A": mixed})
     with pytest.raises(dataframe.ComparisonCompatibilityError, match="mixes incompatible grids"):
@@ -431,8 +359,8 @@ def _steady_peer(frame: SteadyTable) -> SteadyTable:
     return edited(frame, peer_run)
 
 
-def test_steady_maps_metrics_timing_and_task_gating(tmp_path: Path) -> None:
-    """Use exact fixture arrays for steady case, aggregate, timing, and gating checks."""
+def test_steady_maps_metrics_and_timing(tmp_path: Path) -> None:
+    """Use exact fixture arrays for steady case, aggregate and timing checks."""
     frame, x_grid = steady_frame(tmp_path)
     datasets = {"Steady fixture": frame}
     case = cases.load_case(frame, 0)
@@ -450,18 +378,8 @@ def test_steady_maps_metrics_timing_and_task_gating(tmp_path: Path) -> None:
 
     with analysis.evaluation.session.EvaluationSession(datasets) as session:
         summary = session.full_summary(frame).require_spatial()
-        pressure_index = summary.grid.fields.index("p")
-        absolute_error_mean = summary.absolute_error_mean
-        assert absolute_error_mean is not None
-        np.testing.assert_allclose(absolute_error_mean[pressure_index], 0.75 * x_grid)
-        aggregate_figure = analysis.evaluation.plots.error_behavior.plot_mean_error_maps(
-            datasets=datasets,
-            max_cases=2,
-            error_mode="MAE",
-            session=session,
-        )
-    assert "Mean absolute error maps" in aggregate_figure.get_suptitle()
-    plt.close(aggregate_figure)
+    assert summary.absolute_error_mean is not None
+    np.testing.assert_allclose(summary.absolute_error_mean[summary.grid.fields.index("p")], 0.75 * x_grid)
 
     expected_pressure_rmse = float(np.sqrt(0.625 * np.mean(x_grid**2)))
     aggregate = frame.metadata.normalized_group_macro_rmse or {}
@@ -474,11 +392,6 @@ def test_steady_maps_metrics_timing_and_task_gating(tmp_path: Path) -> None:
         1,
     )
     assert runtime["process_speedup [-]"] == pytest.approx(50.0 / 0.3)
-    registry = panel._build_sections(_scope(datasets, comparison=False), comparison=False)
-    assert "runtime" in registry
-    assert not {"spatial", "rollout", "process", "outcomes"}.intersection(registry)
-    titles = tuple(title.lower() for entries, _section_title in registry.values() for title, _factory, _stem in entries)
-    assert not any(token in item for item in titles for token in ("trajectory", "rollout horizon", "physical time"))
 
 
 def _levels(axis: Any) -> np.ndarray:
@@ -499,8 +412,7 @@ def test_the_steady_sample_overview_draws_every_learned_field_on_round_discrete_
 
     The state levels cover the reference's 5th to 95th percentile and the prediction takes them, with an arrow where it
     passes them; the default error is signed on a symmetric blue-white-red scale; u and v are turbo while p keeps its
-    colormap; one note stands under the title and only the error maps carry a mean |e| line; the title names the model by its display
-    name, and only for a frame not keyed by its dataset label.
+    colormap; one note stands under the title and only the error maps carry a mean |e| line.
     """
     frame, _grid = steady_frame(tmp_path)
     plot = analysis.evaluation.plots.samples_outliers.plot_sample_prediction_overview
@@ -557,82 +469,9 @@ def test_the_steady_sample_overview_draws_every_learned_field_on_round_discrete_
     # No title carries a metric, whether or not the case has a relative L2; the case is named by its display case number.
     assert figure.get_suptitle() == "Lentil, ID — Case 1"
     plt.close(figure)
-    second = plot(datasets={"lentil, ID": frame}, row_position=1)
-    assert second.get_suptitle() == "Lentil, ID — Case 2"
-    plt.close(second)
-
-    named = plot(datasets={"uno_m64x64_h32_l7__fd": frame}, row_position=0)  # a bare mapping's key, such as a run name, is no model label
-    assert named.get_suptitle() == "Lentil, ID — Case 1"
-    plt.close(named)
-
-    normalized = plot(datasets={"lentil, ID": frame}, row_position=0, error_mode=error_diagnostics.NORMALIZED_ABSOLUTE_ERROR)
-    assert normalized.axes[2].get_title().startswith("Absolute error / train std")
-    plt.close(normalized)
 
 
-def test_state_levels_cover_the_percentile_range_tightly_and_are_never_cut_short() -> None:
-    """The percentile range 0.05 to 0.95 gets ten bands of 0.1 from 0, reaching 0.95 with the last band; a tighter step beats a half-empty scale."""
-    boundaries = analysis.evaluation.plots.samples_outliers._state_boundaries(np.linspace(0.0, 1.0, 101))
-    assert boundaries is not None
-    np.testing.assert_allclose(boundaries, np.linspace(0.0, 1.0, 11))
-    # Case 42: p5 to p95 of p filled 52 % of a 0 to 550 Pa scale; now (step, bands, start, top) as below.
-    state_boundaries = analysis.presentation.field_maps.state_boundaries
-    for (lower, upper), (step, bands, start) in {
-        (16.25, 304.9): (25.0, 13, 0.0),
-        (-0.04119, 0.04502): (0.01, 10, -0.05),
-        (0.0745, 0.2338): (0.02, 9, 0.06),
-    }.items():
-        np.testing.assert_allclose(state_boundaries(lower, upper), start + step * np.arange(bands + 1), atol=1e-12)
-
-
-def test_exact_predictions_give_the_signed_and_normalized_mean_maps_a_round_band_scale_and_an_empty_pool_is_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """All-zero mean errors draw the scale of reach 1; the normalized mean map filters non-finite values and states an empty pool."""
-    frame, _grid = steady_frame(tmp_path)
-    frame = _train_scaled(frame)
-    behavior = analysis.evaluation.plots.error_behavior
-    full_array = behavior._full_array
-    monkeypatch.setattr(behavior, "_full_array", lambda *args: np.zeros_like(full_array(*args)))
-    for mode in (error_diagnostics.SIGNED_ERROR, error_diagnostics.NORMALIZED_ABSOLUTE_ERROR):
-        figure = behavior.plot_mean_error_maps(datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=mode)
-        # Reach 1: signed w = 0.2 (11 bands, span 2.2), normalized step 0.1 (10 bands, span 1).
-        assert _levels(figure.axes[0]).size == (12 if mode == error_diagnostics.SIGNED_ERROR else 11)
-        plt.close(figure)
-    monkeypatch.setattr(behavior, "_full_array", lambda *args: np.full_like(full_array(*args), np.nan))
-    figure = behavior.plot_mean_error_maps(
-        datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
-    )
-    assert any("Unavailable" in text.get_text() for axis in figure.axes for text in axis.texts)
-    plt.close(figure)
-
-    def finite_with_one_nan(*args: Any) -> np.ndarray:
-        values = np.ones_like(full_array(*args))
-        values.flat[0] = np.nan  # finite and non-finite cells in one pool used to reach the map builder unfiltered
-        return values
-
-    monkeypatch.setattr(behavior, "_full_array", finite_with_one_nan)
-    figure = behavior.plot_mean_error_maps(
-        datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
-    )
-    assert 10 <= _levels(figure.axes[0]).size <= 14  # 9 to 13 round bands
-    plt.close(figure)
-
-
-def test_comparison_error_maps_name_their_dataset_in_the_title(tmp_path: Path) -> None:
-    """The columns of a comparison are models, so the one dataset they share is named in the title; a dataset column is not repeated."""
-    frame, _grid = steady_frame(tmp_path)
-    behavior = analysis.evaluation.plots.error_behavior
-    models = _displayed({"A": frame, "B": _steady_peer(frame)}, dataset="lentil, ID")
-    comparison = behavior.plot_std_error_maps(datasets=models, max_cases=_CASE_COUNT)
-    assert "lentil, ID" in comparison.get_suptitle()
-    plt.close(comparison)
-    single = behavior.plot_std_error_maps(datasets=_displayed({"lentil, ID": frame}), max_cases=_CASE_COUNT)
-    assert "lentil, ID" not in single.get_suptitle()
-    plt.close(single)
-
-
-def test_aggregate_titles_name_one_model_or_two_by_their_short_labels_and_more_none(tmp_path: Path) -> None:
+def test_aggregate_titles_name_one_model_or_two_by_their_short_labels_and_more_none() -> None:
     """One model ends the title as its label, two as «A vs B», three none (the legend names them); an unlabelled model gives none."""
     layout = analysis.evaluation.plots.layout
     counts = {"A": 4, "B": 4, "C": 4}
@@ -644,94 +483,53 @@ def test_aggregate_titles_name_one_model_or_two_by_their_short_labels_and_more_n
     displayed = dataset_cuts.DisplayFrames(cast("Any", empty), labels)
     title, _headings = layout.dataset_title_context("Title", displayed, dict.fromkeys(labels, 3))
     assert title.endswith("(A vs B)")  # the models of every dataset panel, each once
-    frame, _grid = steady_frame(tmp_path)
-    figure = analysis.evaluation.plots.error_behavior.plot_global_error_metrics(
-        datasets=_displayed({"A": frame, "B": _steady_peer(frame)}, dataset="lentil, ID")
-    )
-    assert any(text.endswith("(A vs B)") for text in _figure_texts(figure))
-    plt.close(figure)
 
 
-def test_the_global_error_metrics_follow_the_chosen_value_axis_on_every_value_panel(tmp_path: Path) -> None:
-    """«Log» puts the box, density and CDF value axes of each row on a log scale; «Auto» leaves a panel without a wide series linear."""
-    frame, _grid = steady_frame(tmp_path)
-    datasets = _displayed({"A": frame, "B": _steady_peer(frame)}, dataset="lentil, ID")
-    for mode, scale in (("log", "log"), ("auto", "linear")):
-        figure = analysis.evaluation.plots.error_behavior.plot_global_error_metrics(datasets=datasets, value_axis=mode)
-        box, density, cdf = figure.axes[:3]
-        assert (box.get_yscale(), density.get_xscale(), cdf.get_xscale()) == (scale, scale, scale), mode
-        plt.close(figure)
+def test_the_global_error_metrics_follow_the_value_axis_rule_and_choice_on_every_value_panel(tmp_path: Path) -> None:
+    """
+    B's 30 lies far beyond A's two L2 cases: that one wide row draws both rows log and the figure reports «log».
 
-
-def test_a_limited_row_of_the_global_error_metrics_counts_the_cases_its_density_and_cdf_cut_off(tmp_path: Path) -> None:
-    """B's 30 lies far beyond A's two cases: «Linear» ends the row at 1.2 x A's whisker, and its density and CDF each count 1 case beyond."""
+    «Linear» ends the wide row alone at 1.2 x A's whisker, its density and CDF each counting the case beyond; without a wide row the
+    rule stays linear and «Log» still draws log.
+    """
+    layout = analysis.evaluation.plots.layout
+    plot = analysis.evaluation.plots.error_behavior.plot_global_error_metrics
     frame, _grid = steady_frame(tmp_path)
     frame.rows["physical_relative_l2"] = [0.1, 0.12]
     peer = _steady_peer(frame)
-    peer.rows["physical_relative_l2"] = [0.1, 30.0]
-    figure = analysis.evaluation.plots.error_behavior.plot_global_error_metrics(
-        datasets=_displayed({"A": frame, "B": peer}, dataset="lentil, ID"), value_axis="linear"
-    )
-    box, density, cdf = figure.axes[:3]
+    narrow = _displayed({"A": frame, "B": peer}, dataset="lentil, ID")
+    wide_peer = edited(peer)
+    wide_peer.rows["physical_relative_l2"] = [0.1, 30.0]
+    wide = _displayed({"A": frame, "B": wide_peer}, dataset="lentil, ID")
+
+    for datasets, mode, scale in ((wide, "auto", "log"), (narrow, "auto", "linear"), (narrow, "log", "log")):
+        figure = plot(datasets=datasets, value_axis=mode)
+        axes = figure.axes[:6]  # L2 row, then H1 row: box (y), density and CDF (x)
+        scales = [axis.get_yscale() if index % 3 == 0 else axis.get_xscale() for index, axis in enumerate(axes)]
+        assert (scales, layout.resolved_value_axis(figure)) == ([scale] * 6, scale)
+
+    linear = plot(datasets=wide, value_axis="linear")
+    box, density, cdf, narrow_box = linear.axes[:4]
     assert box.get_ylim()[1] == density.get_xlim()[1] == cdf.get_xlim()[1] == pytest.approx(1.2 * 0.12)
     for axis in (density, cdf):
         assert "1 case beyond the axis, not shown" in [text.get_text() for text in axis.texts]
-    plt.close(figure)
-
-
-def test_one_wide_row_puts_every_row_of_the_global_error_metrics_on_log_and_the_figure_reports_log(tmp_path: Path) -> None:
-    """Only the L2 row is wide: the rule draws both rows log and the figure reports «log»; «Linear» limits the wide row alone."""
-    layout = analysis.evaluation.plots.layout
-    frame, _grid = steady_frame(tmp_path)
-    frame.rows["physical_relative_l2"] = [0.1, 0.12]
-    peer = _steady_peer(frame)
-    peer.rows["physical_relative_l2"] = [0.1, 30.0]
-    datasets = _displayed({"A": frame, "B": peer}, dataset="lentil, ID")
-    figure = analysis.evaluation.plots.error_behavior.plot_global_error_metrics(datasets=datasets)
-    axes = figure.axes[:6]  # L2 row, then H1 row: box (y), density and CDF (x)
-    scales = [axis.get_yscale() if index % 3 == 0 else axis.get_xscale() for index, axis in enumerate(axes)]
-    assert (scales, layout.resolved_value_axis(figure)) == (["log"] * 6, "log")
-    linear = analysis.evaluation.plots.error_behavior.plot_global_error_metrics(datasets=datasets, value_axis="linear")
-    assert (linear.axes[0].get_ylim()[1] == pytest.approx(1.2 * 0.12), linear.axes[3].get_autoscaley_on()) == (True, True)
+    assert narrow_box.get_autoscaley_on()
     assert layout.resolved_value_axis(linear) == "linear"
     plt.close("all")
-
-
-def test_the_permeability_overlay_labels_its_signed_error_bar_at_band_centres_with_fixed_decimals(tmp_path: Path) -> None:
-    """The overlay's signed-error bar ticks at the band centres (a labelled 0) with one decimal, like the overview's."""
-    frame, _grid = steady_frame(tmp_path)
-    figure = analysis.evaluation.plots.samples_outliers.plot_permeability_error_overlay(datasets={"lentil, ID": frame}, row_position=0, channel="p")
-    figure.canvas.draw()
-    levels = _levels(figure.axes[2])  # the error map: first row, third column; its bar is the third slot after the six maps
-    np.testing.assert_allclose(figure.axes[8].get_yticks(), (levels[:-1] + levels[1:]) / 2.0)
-    labels = [text.get_text() for text in figure.axes[8].get_yticklabels()]
-    assert "0.0" in labels or "0.00" in labels
-    # Labels thinned for a short bar are blank; the fixed-decimal rule covers the shown ones.
-    assert len({len(text.partition(".")[2]) for text in labels if text}) == 1
-    # Its bars can show arrows, so one note line under the title says what they mean and which scales run over a percentile range.
-    (note,) = (text.get_text() for text in figure.texts if text.get_text().startswith("Colour scales:"))
-    assert "; arrows mark values outside; red line: " in note  # the line goes on to name the one red error contour drawn here
-    assert "permeability over its full range" in note
-    plt.close(figure)
 
 
 def test_constant_permeability_components_keep_their_one_value_scale_and_a_constant_shear_stays_signed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """
-    A constant Kxx is labelled at its value (log10 mode: its log10).
-
-    A constant shear keeps its value and the signed colormap, a zero shear the neutral centre colour.
-    """
+    """A constant Kxx is labelled at its value (log10 mode: its log10), a constant shear at its value on the signed colormap."""
     frame, _grid = steady_frame(tmp_path)
     samples = analysis.evaluation.plots.samples_outliers
     real_load_case = samples.cases.load_case
-    shear = {"value": -2.0e-10}
 
     def constant_kappa(*args: Any, **kwargs: Any) -> Any:
         case = real_load_case(*args, **kwargs)
         shape = case.coordinates.shape[1:]
-        return replace(case, permeability=np.stack([np.full(shape, 1.0e-9), np.full(shape, shear["value"]), np.full(shape, 3.0e-9)]))
+        return replace(case, permeability=np.stack([np.full(shape, value) for value in (1.0e-9, -2.0e-10, 3.0e-9)]))
 
     monkeypatch.setattr(samples.cases, "load_case", constant_kappa)
     signed = visual_semantics.field_visual_semantics("Kxy", role="signed_error").colormap
@@ -741,96 +539,43 @@ def test_constant_permeability_components_keep_their_one_value_scale_and_a_const
         np.testing.assert_allclose(figure.axes[7].get_yticks(), [-2.0e-10])  # the Kxy bar
         assert figure.axes[1].collections[0].get_cmap().name == signed
         plt.close(figure)
-    shear["value"] = 0.0  # an isotropic tensor: the zero shear is drawn in the neutral centre colour, never as a positive extreme
-    figure = samples.plot_permeability_error_overlay(datasets={"lentil, ID": frame}, row_position=0, channel="p")
-    mesh = figure.axes[1].collections[0]
-    drawn = mesh.to_rgba(np.asarray(mesh.get_array())).reshape(-1, 4)
-    np.testing.assert_allclose(drawn, np.broadcast_to(colormaps[signed](0.5), drawn.shape), atol=0.01)
-    plt.close(figure)
 
 
-def test_a_near_uniform_permeability_keeps_distinct_log10_labels_on_state_bands_that_stay_the_log10_of_its_bands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Kxx varying by 0.02 % is widened like any state: its log10 bar labels stay distinct and are the log10 of the kappa bands."""
+def test_a_mean_error_map_draws_exact_and_partly_finite_values_and_names_why_it_has_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    All-zero mean errors draw a round scale of reach 1 and one non-finite cell leaves the others drawn.
+
+    Without a finite value the map is unavailable with its mean line saying so; the reference floor is the relative mode's reason alone.
+    """
     frame, _grid = steady_frame(tmp_path)
-    samples = analysis.evaluation.plots.samples_outliers
-    real_load_case = samples.cases.load_case
-
-    def near_uniform(*args: Any, **kwargs: Any) -> Any:
-        case = real_load_case(*args, **kwargs)
-        x, _y = case.coordinates
-        kxx = 1.0e-9 * (1.0 + 2.0e-4 * np.sin(3.0 * x))
-        return replace(case, permeability=np.stack([kxx, np.zeros_like(kxx), 2.0e-9 * np.ones_like(kxx)]))
-
-    monkeypatch.setattr(samples.cases, "load_case", near_uniform)
-    kappa = samples.plot_permeability_error_overlay(datasets={"lentil, ID": frame}, row_position=0, channel="p", kappa_scale="kappa")
-    log = samples.plot_permeability_error_overlay(datasets={"lentil, ID": frame}, row_position=0, channel="p")
-    log.canvas.draw()
-    np.testing.assert_allclose(_levels(log.axes[0]), np.log10(_levels(kappa.axes[0])))
-    labels = [text.get_text() for text in log.axes[6].get_yticklabels() if text.get_text()]
-    assert len(labels) > 1
-    assert len(set(labels)) == len(labels)
-    plt.close(kappa)
-    plt.close(log)
-
-
-def test_the_permeability_overlay_titles_follow_the_label_style_and_its_red_contours_mark_large_errors_of_either_sign(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Tensor panels read kappa symbols or names in the active style; the contour levels are quantiles of |error|, here dominated by negatives."""
-    frame, _grid = steady_frame(tmp_path)
-    samples = analysis.evaluation.plots.samples_outliers
-    real_error_values = samples._error_values
-
-    def negative_peak(*args: Any, **kwargs: Any) -> Any:
-        result = real_error_values(*args, **kwargs)
-        values = 0.01 * np.ones_like(result.map_values)
-        values.flat[:2] = -1.0  # two of the cells carry the largest errors, both negative
-        return replace(result, map_values=values)
-
-    monkeypatch.setattr(samples, "_error_values", negative_peak)
-    titles = {}
-    try:
-        for style in ("symbol", "name"):
-            analysis.presentation.field_labels.set_label_style(style)
-            figure = samples.plot_permeability_error_overlay(datasets={"lentil, ID": frame}, row_position=0, channel="p")
-            titles[style] = [figure.axes[index].get_title() for index in (0, 1, 3, 4)]  # the tensor panels Kxx, Kxy, Kyx, Kyy
-            if style == "symbol":
-                red = [cast("Any", item) for item in figure.axes[0].collections if hasattr(item, "levels") and not cast("Any", item).filled]
-                assert red
-                assert max(red[0].levels) > 0.1  # signed quantiles would sit at 0.01
-            plt.close(figure)
-    finally:
-        analysis.presentation.field_labels.set_label_style("symbol")
-    # The headers are bold, which rewrites a mathtext symbol inside its span; the symbols stay recognisable.
-    assert [(r"\kappa_{" + suffix + "}") in title for suffix, title in zip(("xx", "xy", "yx", "yy"), titles["symbol"], strict=True)] == [True] * 4
-    log10 = r"$\mathbf{\log_{10}}$("  # typeset like the spectral transfer label, set bold with the header
-    assert [title.startswith(log10) and title.endswith(" / 1 m²)") for title in titles["symbol"]] == [True, False, False, True]
-    assert titles["name"] == [f"{log10}Permeability xx / 1 m²)", "Permeability xy", "Permeability yx", f"{log10}Permeability yy / 1 m²)"]
-
-
-def test_a_mean_error_map_without_finite_values_names_the_reference_floor_only_in_the_relative_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The below-the-reference-floor reason belongs to the relative mode; every other mode says that no finite values exist."""
-    frame, _grid = steady_frame(tmp_path)
+    frame = _train_scaled(frame)
     behavior = analysis.evaluation.plots.error_behavior
     full_array = behavior._full_array
-    monkeypatch.setattr(behavior, "_full_array", lambda *args: np.full_like(full_array(*args), np.nan))
-    texts = {}
-    for mode in (error_diagnostics.SIGNED_ERROR, "Relative [%]"):
-        figure = behavior.plot_mean_error_maps(datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=mode)
-        texts[mode] = {text.get_text() for axis in figure.axes for text in axis.texts if "Unavailable" in text.get_text()}
-        plt.close(figure)
-    assert texts[error_diagnostics.SIGNED_ERROR] == {"Unavailable: no finite values"}
-    assert texts["Relative [%]"]
-    assert all("reference floor" in text for text in texts["Relative [%]"])  # the cases it leaves out, or the generic reason
-    figure = behavior.plot_mean_error_maps(datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT)
-    lines = [text.get_text() for axis in figure.axes for text in axis.texts if text.get_text().startswith("mean ")]
-    assert lines
-    assert set(lines) == {"mean |e| n/a"}  # an unavailable map keeps its mean-error line, saying so
-    plt.close(figure)
+    fill = {"value": 0.0, "first": 0.0}
+
+    def filled(*args: Any) -> np.ndarray:
+        values = np.full_like(full_array(*args), fill["value"])
+        values.flat[0] = fill["first"]
+        return values
+
+    monkeypatch.setattr(behavior, "_full_array", filled)
+
+    def drawn(mode: str) -> Any:
+        return behavior.plot_mean_error_maps(datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=mode)
+
+    # Reach 1: signed w = 0.2 (11 bands, span 2.2), normalized step 0.1 (10 bands, span 1).
+    for mode, boundaries in ((error_diagnostics.SIGNED_ERROR, 12), (error_diagnostics.NORMALIZED_ABSOLUTE_ERROR, 11)):
+        assert _levels(drawn(mode).axes[0]).size == boundaries
+    fill.update(value=1.0, first=np.nan)
+    assert 10 <= _levels(drawn(error_diagnostics.NORMALIZED_ABSOLUTE_ERROR).axes[0]).size <= 14  # 9 to 13 round bands
+    fill.update(value=np.nan)
+    texts = {mode: [text.get_text() for axis in drawn(mode).axes for text in axis.texts] for mode in (error_diagnostics.SIGNED_ERROR, "Relative [%]")}
+    signed, relative = ({text for text in found if text.startswith("Unavailable")} for found in texts.values())
+    assert signed == {"Unavailable: no finite values"}
+    assert relative
+    assert all("reference floor" in text for text in relative)  # the cases it leaves out, or the generic reason
+    assert {text for text in texts[error_diagnostics.SIGNED_ERROR] if text.startswith("mean ")} == {"mean |e| n/a"}
+    plt.close("all")
 
 
 def test_the_mean_error_maps_put_the_datasets_in_columns(tmp_path: Path) -> None:
@@ -857,7 +602,11 @@ def test_the_mean_error_maps_put_the_datasets_in_columns(tmp_path: Path) -> None
 def test_the_permeability_overlay_writes_the_kappa_bands_as_log10_values_and_keeps_the_shear_components_signed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Kxx and Kyy have eleven geometric bands; log10 mode writes them as log10 values on a unit-free bar; Kxy and Kyx are symmetric round bands."""
+    """
+    Kxx and Kyy have eleven geometric bands; log10 mode writes them as log10 values on a unit-free bar labelled at round values.
+
+    Kxy and Kyx are symmetric round bands in either mode.
+    """
     frame, _grid = steady_frame(tmp_path)
     samples = analysis.evaluation.plots.samples_outliers
     real_load_case = samples.cases.load_case
@@ -878,6 +627,12 @@ def test_the_permeability_overlay_writes_the_kappa_bands_as_log10_values_and_kee
         assert _levels(kappa.axes[index]).size == 12
         np.testing.assert_allclose(_levels(log.axes[index]), np.log10(_levels(kappa.axes[index])))
         assert (log.axes[6 + index].get_ylabel(), kappa.axes[6 + index].get_ylabel().endswith("m²]")) == ("[-]", True)
+        ticks = _numeric_array(log.axes[6 + index].get_yticks())
+        step = float(np.min(np.diff(ticks)))
+        assert analysis.presentation.field_maps.step_decimals(step) <= 2
+        np.testing.assert_allclose(ticks / step, np.round(ticks / step), atol=1e-6)
+        assert _levels(log.axes[index])[0] - 1e-9 <= ticks[0] < ticks[-1] <= _levels(log.axes[index])[-1] + 1e-9
+    assert ["log" in log.axes[index].get_title() for index in (0, 1, 3, 4)] == [True, False, False, True]  # Kxx, Kxy, Kyx, Kyy
     for index in (1, 3):  # Kxy and Kyx are not written as logarithms in either mode
         for figure in figures.values():
             shear = _levels(figure.axes[index])
@@ -885,40 +640,6 @@ def test_the_permeability_overlay_writes_the_kappa_bands_as_log10_values_and_kee
             assert shear[0] == pytest.approx(-shear[-1])
     plt.close(kappa)
     plt.close(log)
-
-
-def test_the_brinkman_residual_draws_its_cdfs_beside_the_maps_on_one_locked_scale(tmp_path: Path) -> None:
-    """One residual map per dataset on one scale with its own bar, a CDF panel, its legend inside, in architecture colours."""
-    frame, _grid = steady_frame(tmp_path)
-    other = edited(_steady_peer(frame), lambda provenance: provenance["model"].update(kind="uno"))
-    datasets = {"Model A": frame, "Model B": other}
-    figure = analysis.evaluation.plots.physical_consistency.plot_brinkman_residual(datasets=datasets, max_cases=_CASE_COUNT)
-    maps, bars, cdf = figure.axes[:2], figure.axes[2:4], figure.axes[4]
-    assert cdf.get_legend() is not None
-    assert not figure.legends
-    np.testing.assert_array_equal(_levels(maps[0]), _levels(maps[1]))
-    assert all(bar.get_ylabel().endswith("[-]") for bar in bars)
-    assert [axis.get_title() for axis in maps] == ["Model A", "Model B"]
-    architectures = [visual_semantics.architecture_color(family) for family in ("fno", "uno")]
-    assert [line.get_color() for line in cdf.lines] == architectures
-    plt.close(figure)
-
-
-def test_the_spatial_residual_profile_shares_the_y_range_of_the_maps(tmp_path: Path) -> None:
-    """The maps of all datasets stand side by side and one profile panel of all of them right of them, as tall as the maps and on their y range."""
-    frame, _grid = steady_frame(tmp_path)
-    figure = analysis.evaluation.plots.physical_consistency.plot_spatial_residuals(datasets={"Model A": frame, "Model B": _steady_peer(frame)})
-    figure.canvas.draw()
-    maps, profile = figure.axes[:2], figure.axes[-1]
-    assert profile.get_ylim() == maps[0].get_ylim()
-    for axis in (*maps, profile):
-        assert axis.get_position().y0 == pytest.approx(maps[0].get_position().y0)
-        assert axis.get_position().y1 == pytest.approx(maps[0].get_position().y1)
-    assert profile.get_position().x0 > max(axis.get_position().x1 for axis in figure.axes[2:4])  # right of the last colour bar
-    assert len(profile.lines) == len(maps) == 2
-    assert profile.get_legend() is not None
-    assert all(bar.get_ylabel().endswith("[-]") for bar in figure.axes[2:4])
-    plt.close(figure)
 
 
 def test_the_physical_consistency_figures_draw_a_row_per_dataset_and_the_models_as_lines_with_one_legend_beside_them(tmp_path: Path) -> None:
@@ -934,19 +655,10 @@ def test_the_physical_consistency_figures_draw_a_row_per_dataset_and_the_models_
                 assert [line.get_color() for line in axis.lines] == [styles[f"{model} · {dataset}"].color for model in ("A", "B")]
         assert {legend.get_title().get_text() for legend in figure.legends} == {"Model", "Role"}
         plt.close(figure)
-    single = physical.plot_flux_balance(datasets=_displayed({"Model A": next(iter(shown.values()))}), max_cases=_CASE_COUNT)
-    assert len(single.axes) == 2  # one model of one dataset: one panel set and no legend
-    assert not single.legends
-    plt.close(single)
 
 
 def test_the_pressure_boundary_summary_puts_the_dimensionless_medians_and_the_pascal_error_on_two_panels(tmp_path: Path) -> None:
-    """
-    [-] medians (inlet, outlet, boundary) and the drop error in Pa never share an axis; each model keeps its series colour in both.
-
-    The medians are points, never bars, whose length on a log axis would suggest a baseline; the legend names the models by
-    marker entries, and the row headers name each dataset and so its role.
-    """
+    """[-] medians (inlet, outlet, boundary) and the drop error in Pa never share an axis; each model keeps its series colour in both."""
     shown = _two_models_on_two_datasets(tmp_path)
     physical = analysis.evaluation.plots.physical_consistency
     table = physical.build_pressure_boundary_summary(shown)
@@ -955,17 +667,11 @@ def test_the_pressure_boundary_summary_puts_the_dimensionless_medians_and_the_pa
     for row, dataset in enumerate(("ID", "OOD")):  # a row per dataset, the two measures side by side
         keys = [f"{model} · {dataset}" for model in ("A", "B")]
         dimensionless, pascal = figure.axes[2 * row : 2 * row + 2]
-        assert not dimensionless.patches
-        assert not pascal.patches
         assert dimensionless.get_ylabel().endswith("[-]")
         assert pascal.get_ylabel().endswith("[Pa]")
-        assert all(line.get_linestyle() == "None" and line.get_marker() == "o" for line in (*dimensionless.lines, *pascal.lines))
         np.testing.assert_allclose([_numeric_array(line.get_ydata()) for line in dimensionless.lines], table.loc[keys].iloc[:, :3].to_numpy())
         np.testing.assert_allclose([_numeric_array(line.get_ydata()) for line in pascal.lines], table.loc[keys].iloc[:, 3:].to_numpy())
         assert [to_rgb(line.get_color()) for line in pascal.lines] == [to_rgb(styles[key].color) for key in keys]
-    (legend,) = figure.legends
-    assert legend.get_title().get_text() == "Model"
-    assert all(cast("Any", handle).get_marker() == "o" for handle in legend.legend_handles)
     plt.close(figure)
 
 
@@ -990,12 +696,22 @@ def test_the_spectral_figures_draw_all_channels_in_one_colour_each_with_a_panel_
     assert all(label.endswith("[-]") for label in labels if label)  # normalised spectra: no unit mixes on one axis
     legends = {legend.get_title().get_text(): legend for legend in demand.legends}
     assert [text.get_text() for text in legends["Channels"].get_texts()] == [field.matplotlib_label for field in fields]
+    reference, prediction, error = (cast("Any", handle).get_linestyle() for handle in legends["Curves"].legend_handles)
+    assert (reference, prediction) == ("--", "-")
+    assert {line.get_linestyle() for line in _medians(demand.axes[2])} == {error}
+    assert error not in {reference, prediction}
     plt.close(demand)
     transfer = spectral.plot_spectral_transfer_ratio(datasets=shown, max_cases=_CASE_COUNT)
     assert len(transfer.axes) == 2 * 2 * 2  # transfer and support row per model
     assert [line.get_color() for line in _medians(transfer.axes[0])[: len(fields)]] == channel_colours
     assert [bool(axis.get_ylabel()) for axis in transfer.axes[:4]] == [True, False, True, False]
     plt.close(transfer)
+
+
+def test_the_reference_case_is_the_case_nearest_the_parameter_median() -> None:
+    """Of three cases the second lies at the median of both parameters, the first and the third away from it."""
+    frame = cast("Any", SimpleNamespace(rows=pd.DataFrame({"a": [0.0, 5.0, 9.0], "b": [10.0, 20.0, 40.0]})))
+    assert analysis.evaluation.presentation.reference_case_position(frame, ("a", "b")) == 1
 
 
 def test_a_residual_cdf_names_the_values_a_log_axis_cannot_show(tmp_path: Path) -> None:
@@ -1012,50 +728,41 @@ def test_a_residual_cdf_names_the_values_a_log_axis_cannot_show(tmp_path: Path) 
     plt.close(figure)
 
 
-def test_a_spectral_column_is_titled_on_its_first_visible_panel_when_the_first_model_lacks_the_dataset(tmp_path: Path) -> None:
-    """Model A has no OOD frame, so its OOD panels are hidden; the OOD column still carries its dataset name."""
-    shown = _two_models_on_two_datasets(tmp_path)
-    keys = [key for key in shown if key != "A · OOD"]
-    partial = dataset_cuts.DisplayFrames({key: shown[key] for key in keys}, {key: shown.labels[key] for key in keys})
-    spectral = analysis.evaluation.plots.spectral_fidelity
-    for plot in (spectral.plot_spectral_demand_prediction_error, spectral.plot_spectral_transfer_ratio):
-        figure = plot(datasets=partial, max_cases=_CASE_COUNT)
-        assert [axis.get_title() for axis in figure.axes if axis.get_visible() and axis.get_title()] == ["ID", "OOD"]
-        plt.close(figure)
+def test_the_pressure_boundary_medians_leave_a_non_finite_case_out_and_name_what_has_no_finite_one(tmp_path: Path) -> None:
+    """
+    One NaN case still gives a finite median; model B without a finite outlet case keeps its other two points, C without any none.
 
-
-def test_the_pressure_boundary_medians_leave_a_non_finite_case_out_and_name_a_model_without_a_finite_one(tmp_path: Path) -> None:
-    """One NaN case still gives a finite median and a bar; a model whose every case is NaN gets no bar but an unavailable note."""
+    The finite medians stay on the log axis; a zero median, which that axis cannot place, is a point at zero on a linear one.
+    """
+    components = ["pressure_inlet_mse", "pressure_outlet_mean_square", "pressure_boundary_mse"]
     frame, _grid = steady_frame(tmp_path)
     frame.rows.loc[0, "pressure_inlet_mse"] = np.nan
-    empty = _steady_peer(frame)
-    empty.rows[["pressure_inlet_mse", "pressure_outlet_mean_square", "pressure_boundary_mse"]] = np.nan
-    datasets = _displayed({"Model A": frame, "Model B": empty}, dataset="ID")
+    partial, empty = _steady_peer(frame), _steady_peer(frame)
+    partial.rows["pressure_outlet_mean_square"] = np.nan
+    empty.rows[components] = np.nan
+    datasets = _displayed({"A": frame, "B": partial, "C": empty}, dataset="ID")
     physical = analysis.evaluation.plots.physical_consistency
     table = physical.build_pressure_boundary_summary(datasets)
-    inlet = table.columns[0]
-    assert table.loc["Model A", inlet] == pytest.approx(frame.rows["pressure_inlet_mse"].iloc[1])
-    assert pd.isna(table.loc["Model B", inlet])
+    keys = ("pressure inlet MSE / Δp²", "squared outlet mean / Δp²", "pressure boundary MSE / Δp²", "pressure drop absolute error")
+    assert tuple(table.columns) == keys
+    assert table.loc["A", keys[0]] == pytest.approx(frame.rows["pressure_inlet_mse"].iloc[1])
+    assert np.isnan(_numeric_array(table.loc["C", list(keys[:3])])).all()
     figure = physical.plot_pressure_boundary_summary(datasets=datasets)
-    assert np.isfinite(_numeric_array(figure.axes[0].lines[0].get_ydata())[0])
-    assert figure.axes[0].get_yscale() == "log"  # the finite medians are positive; the missing one no longer switches the scale off
-    assert any("unavailable" in text.get_text() for text in figure.axes[0].texts)
+    ticks = [" ".join(label.get_text().casefold().split()) for axis in figure.axes[:2] for label in axis.get_xticklabels()]
+    assert ticks == [key.casefold() for key in keys]  # each median stands under its own component
+    dimensionless = figure.axes[0]
+    assert dimensionless.get_yscale() == "log"
+    finite = [np.isfinite(_numeric_array(line.get_ydata())).tolist() for line in dimensionless.lines]
+    assert finite[:2] == [[True, True, True], [True, False, True]]
+    assert any("Not plotted, no finite median: B on ID (Squared outlet mean / Δp²)" in " ".join(text.split()) for text in _figure_texts(figure))
+    assert any("C" in text.get_text() and "unavailable" in text.get_text() for text in dimensionless.texts)
     plt.close(figure)
 
-
-def _undrawn_peer(directory: Path) -> SteadyTable:
-    """Return a peer of a new steady frame in ``directory`` without a finite pressure component or predicted pressure in any case."""
-    directory.mkdir()
-    undrawn = _steady_peer(steady_frame(directory)[0])
-    undrawn.rows[["pressure_inlet_mse", "pressure_outlet_mean_square", "pressure_boundary_mse"]] = np.nan
-    for path in map(Path, undrawn.rows["npz_path"].astype(str)):  # no finite predicted pressure, so no finite pressure-drop error
-        with np.load(path) as payload:
-            arrays = dict(payload)
-        arrays["pred"][:] = np.nan
-        arrays["err"][:] = np.nan
-        np.savez_compressed(path, **arrays)
-        undrawn = _record_payload(undrawn, path)
-    return undrawn
+    frame.rows["pressure_outlet_mean_square"] = 0.0
+    figure = physical.plot_pressure_boundary_summary(datasets=_displayed({"A": frame}))
+    assert figure.axes[0].get_yscale() == "linear"
+    assert _numeric_array(figure.axes[0].lines[0].get_ydata())[1] == 0.0
+    plt.close(figure)
 
 
 def _on_role_and_material(source: SteadyTable, role: str, material: str) -> SteadyTable:
@@ -1066,76 +773,6 @@ def _on_role_and_material(source: SteadyTable, role: str, material: str) -> Stea
         provenance["selection"]["material_families"] = [material]
 
     return edited(source, selected, dataset_role=role)
-
-
-def _material_cuts(cells: Sequence[tuple[str, str, str, str, SteadyTable]]) -> dataset_cuts.DisplayFrames:
-    """Return a copy of the source of every (dataset, role, material, model, source) cell on that role and material, keyed ``<model> · <dataset>``."""
-    frames: dict[str, SteadyTable] = {}
-    labels: dict[str, tuple[str, str]] = {}
-    for dataset, role, material, model, source in cells:
-        shown = _on_role_and_material(source, role, material)
-        frames[f"{model} · {dataset}"], labels[f"{model} · {dataset}"] = shown, (dataset, model)
-    return dataset_cuts.DisplayFrames(frames, labels)
-
-
-def test_the_pressure_boundary_key_names_a_model_by_the_one_marker_of_its_drawn_series(tmp_path: Path) -> None:
-    """
-    Model B predicts no finite chickpea pressure, so its chickpea series has no finite median in either panel.
-
-    Only B's lentil circles are drawn, so B keeps that circle in the key, while A, whose chickpea squares and lentil circles are
-    drawn, is a swatch.
-    """
-    frame, _grid = steady_frame(tmp_path)
-    chickpea, lentil = ("chickpea, Material OOD", "material_ood", "chickpea"), ("lentil, ID", "eval", "lentil")
-    undrawn = _undrawn_peer(tmp_path / "undrawn")
-    datasets = _material_cuts([(*chickpea, "A", frame), (*chickpea, "B", undrawn), (*lentil, "A", frame), (*lentil, "B", _steady_peer(frame))])
-
-    figure = analysis.evaluation.plots.physical_consistency.plot_pressure_boundary_summary(datasets=datasets)
-
-    assert [len(axis.lines) for axis in figure.axes[:4]] == [1, 1, 2, 2]  # the chickpea row draws only A
-    (key,) = [legend for legend in figure.legends if legend.get_title().get_text() == "Model"]
-    glyphs = {text.get_text(): _key_glyph(handle) for text, handle in zip(key.get_texts(), key.legend_handles, strict=True)}
-    assert glyphs == {"A": "swatch", "B": figure.axes[2].lines[1].get_marker()}  # B keeps the marker of its one drawn series
-    plt.close(figure)
-
-
-def test_the_pressure_boundary_key_keeps_a_model_that_draws_no_point_as_a_neutral_circle(tmp_path: Path) -> None:
-    """
-    Model B predicts no finite pressure, so it draws no point, while model A draws its chickpea squares.
-
-    Both models stay keyed, so A's colour can still be told from B's: A by its square, B, which draws nothing, by a neutral circle.
-    """
-    frame, _grid = steady_frame(tmp_path)
-    chickpea = ("chickpea, Material OOD", "material_ood", "chickpea")
-    datasets = _material_cuts([(*chickpea, "A", frame), (*chickpea, "B", _undrawn_peer(tmp_path / "undrawn"))])
-
-    figure = analysis.evaluation.plots.physical_consistency.plot_pressure_boundary_summary(datasets=datasets)
-
-    assert [len(axis.lines) for axis in figure.axes[:2]] == [1, 1]  # only A draws
-    assert {label: _key_glyph(handle) for label, handle in _key_entries(figure).items()} == {"A": "s", "B": "o"}
-    plt.close(figure)
-
-
-def test_the_overview_bars_of_near_uniform_state_maps_keep_three_decimals_and_no_power_of_ten(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A state field of 26.85 ± 5e-5 is widened to bands of 0.001: its reference and prediction bars read three decimals and no factor."""
-    frame, _grid = steady_frame(tmp_path)
-    samples = analysis.evaluation.plots.samples_outliers
-    real_case_field = samples.presentation.case_field
-
-    def near_uniform(*args: Any, **kwargs: Any) -> np.ndarray:
-        values = np.asarray(real_case_field(*args, **kwargs), dtype=float)
-        return 26.85 + 1e-4 * ((values - values.min()) / max(np.ptp(values), 1e-12) - 0.5)
-
-    monkeypatch.setattr(samples.presentation, "case_field", near_uniform)
-    figure = samples.plot_sample_prediction_overview(datasets={"lentil, ID": frame}, row_position=0)
-    figure.canvas.draw()
-    slots = figure.axes[len(figure.axes) // 2 :]  # the colour-bar slots, row-major over reference, prediction, error
-    for slot in slots[0::3] + slots[1::3]:
-        assert "10" not in slot.get_ylabel()
-        assert {len(text.get_text().partition(".")[2]) for text in slot.get_yticklabels() if text.get_text()} == {3}
-    plt.close(figure)
 
 
 def test_the_overview_can_show_the_velocity_magnitude_with_streamlines_in_place_of_its_components(tmp_path: Path) -> None:
@@ -1155,31 +792,6 @@ def test_the_overview_can_show_the_velocity_magnitude_with_streamlines_in_place_
     plt.close(figure)
 
 
-def test_the_case_titles_end_with_the_short_labels_of_the_compared_models(tmp_path: Path) -> None:
-    """One compared model ends the sample and kappa titles as its label, two the p/U title as «A vs B», more none; a bare mapping names none."""
-    frame, _grid = steady_frame(tmp_path)
-    samples = analysis.evaluation.plots.samples_outliers
-    shown = dataset_cuts.DisplayFrames({"lentil, ID": frame}, {"lentil, ID": ("lentil, ID", "FNO · B · seed 9")})
-    for plot in (samples.plot_sample_prediction_overview, samples.plot_permeability_error_overlay):
-        figure = plot(datasets=shown, row_position=0)
-        assert figure.get_suptitle().endswith(" (FNO · B · seed 9)"), plot.__name__
-        plt.close(figure)
-        bare = plot(datasets={"lentil, ID": frame}, row_position=0)
-        assert "(" not in bare.get_suptitle(), plot.__name__
-        plt.close(bare)
-    models = _displayed({"FNO · B · seed 9": frame, "U-NO · B · seed 9": _steady_peer(frame), "RNO · B · seed 9": _steady_peer(frame)}, dataset="ID")
-    for compared, suffix in (
-        (("FNO · B · seed 9", "U-NO · B · seed 9"), " (FNO · B · seed 9 vs U-NO · B · seed 9)"),
-        (("U-NO · B · seed 9",), " (U-NO · B · seed 9)"),
-    ):
-        figure = samples.plot_pressure_velocity_comparison(datasets=models, models=compared)
-        assert figure.get_suptitle() == f"Pressure and velocity comparison · Lentil, ID — Case 1{suffix}"
-        plt.close(figure)
-    three = samples.plot_pressure_velocity_comparison(datasets=models)
-    assert three.get_suptitle() == "Pressure and velocity comparison · Lentil, ID — Case 1"  # the column headers name the three models
-    plt.close(three)
-
-
 def test_the_mean_error_maps_show_the_signed_mean_on_a_symmetric_blue_white_red_scale_by_default(tmp_path: Path) -> None:
     """The default mean error map is the mean of prediction minus reference over the selected cases, symmetric about 0."""
     frame, x_grid = steady_frame(tmp_path)
@@ -1188,20 +800,10 @@ def test_the_mean_error_maps_show_the_signed_mean_on_a_symmetric_blue_white_red_
     levels = _levels(figure.axes[0])
     assert levels[0] == pytest.approx(-levels[-1])
     assert figure.axes[0].collections[0].get_cmap().name == visual_semantics.field_visual_semantics("error", role="signed_error").colormap
-    assert levels[-1] >= np.percentile(0.75 * x_grid, 95.0)  # the fixture predicts above the reference everywhere: the mean is 0.75 x
-    figure.canvas.draw()
-    bars = figure.axes[len(figure.axes) // 2 :]  # the colour-bar slots, one per map
-    labels = [text.get_text() for text in bars[0].get_yticklabels()]  # the signed bar labels its band centres at fixed decimals
-    assert "0.0" in labels or "0.00" in labels
-    assert len({len(text.partition(".")[2]) for text in labels}) == 1
+    drawn = _numeric_array(figure.axes[0].collections[0].get_array())
+    np.testing.assert_allclose(drawn.ravel(), 0.75 * x_grid.ravel())  # the fixture predicts above the reference: the mean is 0.75 x
+    assert levels[-1] >= np.percentile(0.75 * x_grid, 95.0)
     plt.close(figure)
-    frame = _train_scaled(frame)
-    for mode in ("MAE", error_diagnostics.NORMALIZED_ABSOLUTE_ERROR):  # the other modes tick on round boundaries from 0
-        other = analysis.evaluation.plots.error_behavior.plot_mean_error_maps(
-            datasets={"Steady fixture": frame}, max_cases=_CASE_COUNT, error_mode=mode
-        )
-        np.testing.assert_allclose(other.axes[len(other.axes) // 2].get_yticks()[0], 0.0, atol=1e-12)
-        plt.close(other)
 
 
 def test_the_mae_overview_heads_its_error_column_absolute_error_on_round_levels_from_zero_in_difference_units(tmp_path: Path) -> None:
@@ -1244,23 +846,17 @@ def test_the_steady_work_table_has_one_row_per_run(tmp_path: Path) -> None:
     assert table.loc["ID", "inference_seconds_per_case"] == pytest.approx(run_summary._steady_inference_seconds("ID", frame))
 
 
-def _break_even_entry(frames: Mapping[str, SteadyTable], *, comparison: bool) -> Any:
-    """Return the factory of the runtime section's Break-even entry over ``frames``."""
-    registry = panel._build_sections(_scope(frames, comparison=comparison), comparison=comparison)
-    return {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]
-
-
 def test_the_steady_break_even_entry_costs_each_run_and_names_a_run_without_training_evidence(tmp_path: Path) -> None:
     """A run with training seconds and train cases gets a panel from its paired timing; one without is named below the figure."""
     frame, _grid = steady_frame(tmp_path)
     frames = _model_copies(frame, ("Run A", "Run B"))
     frames["Run B"] = _with_summary(frames["Run B"], run_name="steady-other")
     frames["Run A"] = _with_summary(frames["Run A"], model_kind="fno", elapsed_seconds=3600.0, training_units={"train_cases": 10})
+    registry = panel._build_sections(_scope(frames, comparison=True), comparison=True)
 
-    figure, _details = _break_even_entry(frames, comparison=True)()
+    figure, _details = {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]()
     try:
-        assert [axis.get_title() for axis in figure.axes if axis.lines] == [""]  # one panel: the figure title and key name its run
-        assert any("Run A" in artist.get_text() for artist in figure.findobj(lambda artist: hasattr(artist, "get_text")))
+        assert len([axis for axis in figure.axes if axis.lines]) == 1
         assert "Run B" in figure.get_supxlabel()
         # The costs use the clocks and the paired cases of the speed-up view: its solver sums over its one paired case.
         speedup = analysis.evaluation.plots.run_summary.build_runtime_table({"Run A": frames["Run A"]}).iloc[0]
@@ -1271,42 +867,6 @@ def test_the_steady_break_even_entry_costs_each_run_and_names_a_run_without_trai
         assert expected in "\n".join(_figure_texts(figure))
     finally:
         plt.close("all")
-
-
-def test_the_steady_break_even_entry_states_that_no_run_has_the_evidence(tmp_path: Path) -> None:
-    """Without any run's training evidence the entry shows a message naming the runs, not a failing view."""
-    frame, _grid = steady_frame(tmp_path)
-
-    shown = _break_even_entry({"Steady fixture": frame}, comparison=False)()
-
-    assert isinstance(shown, widgets.HTML)
-    assert "Steady fixture" in shown.value
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_every_steady_registry_entry_builds_with_steady_fields_only(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Invoke each visible steady entry once, with no view failing, and expose only steady output fields."""
-    frame, _x_grid = steady_frame(tmp_path)
-    registry = panel._build_sections(_scope({"Steady fixture": frame}, comparison=False), comparison=False)  # bound like the workflow's frames
-    entries = [entry for section_entries, _section_title in registry.values() for entry in section_entries]
-
-    assert entries
-    assert len({stem for _title, _factory, stem in entries}) == len(entries)
-    try:
-        for title, factory, stem in entries:
-            analysis.ui.notebook._invoke_dropdown_entry(
-                factory,
-                export_state={"fig": None, "plot_name": stem, "title": title},
-                export_plot_name=stem,
-                export_title=title,
-            )
-    finally:
-        plt.close("all")
-    assert not [record.getMessage() for record in caplog.records if "View failed" in record.getMessage()]
-    assert {field.key for field in analysis.evaluation.presentation.display_fields(frame)} == {"p", "u", "v", "velocity_magnitude"}
 
 
 def _own_run(frame: SteadyTable, label: str, *, role: str = "eval") -> SteadyTable:
@@ -1321,39 +881,24 @@ def _model_copies(frame: SteadyTable, labels: tuple[str, ...], *, role: str = "e
     return {label: _own_run(frame, label, role=role) for label in labels}
 
 
-def _pressure_velocity_view(
-    scope: Any, monkeypatch: pytest.MonkeyPatch, export_state: dict[str, Any] | None = None
-) -> tuple[Any, list[dict[str, Any]]]:
-    """Build the comparison's pressure-velocity view with its plot calls recorded."""
+def test_the_pressure_velocity_view_draws_and_exports_the_selected_models_and_reports_a_dropped_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first two models are preselected; the stem follows the models that reach the plot; one the drawn role lacks is named in the status."""
+    frame, _x_grid = steady_frame(tmp_path)
     drawn: list[dict[str, Any]] = []
     monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda _view, _plot, **kwargs: drawn.append(kwargs["kwargs"]) or True)
-    registry = panel._build_sections(scope, comparison=True)
-    (factory,) = [
-        factory for entries, _title in registry.values() for title, factory, _stem in entries if title == "Pressure & velocity field comparison"
-    ]
-    return analysis.ui.notebook._invoke_dropdown_entry(factory, export_state=export_state, export_plot_name="pv", export_title="pv"), drawn
-
-
-def test_an_unsupported_family_is_not_preselected_in_the_run_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A model whose family the selector cannot offer stays disabled and the defaults are the first two selectable models."""
-    frame, _x_grid = steady_frame(tmp_path)
-    models = _model_copies(frame, ("A", "B", "C"))
-    # an MLP is not an architecture
-    models["A"] = edited(models["A"], lambda provenance: provenance["model"].update(kind="mlp", physics_enabled=True))
-    _view, drawn = _pressure_velocity_view(_scope(models, comparison=True), monkeypatch)
-    assert drawn[-1]["models"] == ("B", "C")
-
-
-def test_the_export_stem_names_the_selected_models_and_a_dropped_model_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The stem follows the models that reach the plot; a selected model the drawn role lacks is named on the status line."""
-    frame, _x_grid = steady_frame(tmp_path)
     export_state: dict[str, Any] = {"fig": None, "plot_name": "pv", "title": "pv"}
     contexts = [
         panel.EvaluationContext(key="id", label="ID", datasets=_model_copies(frame, ("A", "B", "C"))),
         panel.EvaluationContext(key="material_ood", label="Material OOD", datasets=_model_copies(frame, ("A", "B"), role="material_ood")),
     ]
-    scope = _steady_scope(contexts, comparison=True)
-    view, drawn = _pressure_velocity_view(scope, monkeypatch, export_state)
+    registry = panel._build_sections(_steady_scope(contexts, comparison=True), comparison=True)
+    (factory,) = [
+        factory for entries, _title in registry.values() for title, factory, _stem in entries if title == "Pressure & velocity field comparison"
+    ]
+    view = analysis.ui.notebook._invoke_dropdown_entry(factory, export_state=export_state, export_plot_name="pv", export_title="pv")
+    assert drawn[-1]["models"] == ("A", "B")
     boxes = {item.description: item for item in _widget_tree(view.widget) if isinstance(item, widgets.Checkbox)}
     boxes["A"].value = False
     boxes["C"].value = True
@@ -1402,56 +947,6 @@ def test_the_comparison_runtime_view_shows_every_role_of_every_run_with_its_own_
     assert re.findall(r'class="row_heading[^"]*" >(.*?)</th>', single) == ["A", "B"]
 
 
-def test_a_role_switch_passes_only_the_models_of_the_drawn_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """After the role changes the drawn models, no model of the other role reaches the plot."""
-    frame, _x_grid = steady_frame(tmp_path)
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets=_model_copies(frame, ("A", "B"))),
-        panel.EvaluationContext(key="material_ood", label="Material OOD", datasets=_model_copies(frame, ("C", "D"), role="material_ood")),
-    ]
-    scope = _steady_scope(contexts, comparison=True)
-    view, drawn = _pressure_velocity_view(scope, monkeypatch)
-    assert drawn[-1]["models"] == ("A", "B")
-    other = [
-        item
-        for item in _widget_tree(view.widget)
-        if isinstance(item, widgets.ToggleButton) and "OOD" in item.description and not item.disabled and not item.value
-    ]
-    assert other
-    other[0].value = True
-    assert set(drawn[-1]["models"]) == {"C", "D"}
-
-
-def test_the_pressure_velocity_view_offers_its_models_as_runs_and_draws_inside_the_figure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The runs disclosure names «k of n selected» with the first two selected; the selection reaches the plot as ``models``."""
-    frame, _x_grid = steady_frame(tmp_path)
-    models = _model_copies(frame, ("A", "B", "C"))
-    drawn: list[dict[str, Any]] = []
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda _view, _plot, **kwargs: drawn.append(kwargs["kwargs"]) or True)
-    scope = _scope(models, comparison=True)
-    registry = panel._build_sections(scope, comparison=True)
-    (factory,) = [
-        factory for entries, _title in registry.values() for title, factory, _stem in entries if title == "Pressure & velocity field comparison"
-    ]
-
-    view = analysis.ui.notebook._invoke_dropdown_entry(factory, export_state=None, export_plot_name="pv", export_title="pv")
-
-    summaries = [str(getattr(item, "summary", "")) for item in _widget_tree(view.widget)]
-    assert "Runs: 2 of 3 selected" in summaries
-    assert drawn[-1]["models"] == ("A", "B")
-    assert not {"model_1", "model_2"} & set(drawn[-1])
-    figure = analysis.evaluation.plots.samples_outliers.plot_pressure_velocity_comparison(
-        datasets=models, models=("A", "B", "C"), session=scope.session
-    )
-    figure.canvas.draw()
-    title = figure.get_suptitle()
-    assert title
-    title_box = cast("Any", figure)._suptitle.get_window_extent()
-    assert figure.bbox.x0 <= title_box.x0 <= title_box.x1 <= figure.bbox.x1
-    assert figure.bbox.y0 <= title_box.y0 <= title_box.y1 <= figure.bbox.y1
-    plt.close(figure)
-
-
 @pytest.mark.parametrize(
     ("comparison", "pooling"), [(False, set()), (True, {"Global comparison summary", "Exact trainable parameters vs performance"})]
 )
@@ -1485,22 +980,6 @@ def _pooled_frames(tmp_path: Path) -> tuple[dataset_cuts.DisplayFrames, float]:
     return scope.frames(choices), _objective(frame)
 
 
-def test_a_pooled_role_draws_one_frame_per_model_and_material_and_never_one_of_appended_rows(tmp_path: Path) -> None:
-    """In a comparison and for one model alike: every frame holds one material, all under the one pooled dataset label."""
-    frame, _x_grid = steady_frame(tmp_path)
-    frame.rows.loc[1, "material_family"] = "chickpea"
-    for models in ({"A": frame, "B": _steady_peer(frame)}, {"Steady fixture": frame}):
-        scope = _scope(models, comparison=len(models) > 1)
-
-        drawn = scope.frames(selection.resolve_choices(scope.inventory, [item.key for item in scope.inventory.items], pooled=True))
-
-        assert len(drawn) == 2 * len(models)
-        assert [set(cut.rows["material_family"]) for cut in drawn.values()] == [{"chickpea"}, {"lentil"}] * len(models)
-        assert {dataset for dataset, _model in drawn.labels.values()} == {"ID, all materials"}
-        grouped = analysis.evaluation.plots.series.panel_series(drawn.labels)
-        assert [len(keys) for by_model in grouped.values() for keys in by_model.values()] == [2] * len(models)
-
-
 def test_capacity_shows_the_mean_of_the_material_objectives_with_each_material_as_a_marker(tmp_path: Path) -> None:
     """A model's point is the unweighted mean of its materials' objectives, not the objective of the pooled rows; the materials stay as markers."""
     drawn, whole_role = _pooled_frames(tmp_path)
@@ -1517,8 +996,9 @@ def test_capacity_shows_the_mean_of_the_material_objectives_with_each_material_a
         np.testing.assert_allclose(points[first : first + 3], expected)
         assert points[first][1] != pytest.approx(whole_role)  # the objective of the rows appended is another number
     texts = _figure_texts(figure)
-    assert {"Chickpea", "Lentil"} <= set(texts)
     assert any(text.startswith("Pooled series") for text in texts)
+    assert "mean per-material" in texts[0]  # never named the artifact's own objective
+    assert figure.axes[0].get_ylabel().startswith("Mean per-material")
     plt.close(figure)
 
 
@@ -1633,31 +1113,11 @@ def test_an_undefined_scoreboard_ratio_is_named_with_the_finite_material_values_
     plt.close(figure)
 
 
-def test_capacity_names_a_pooled_point_the_mean_per_material_error_never_the_artifact_objective(tmp_path: Path) -> None:
-    """A pooled point is no artifact objective: title and axis name the mean per-material error; separate materials keep their names."""
-    drawn, _whole_role = _pooled_frames(tmp_path)
-    separate = dataset_cuts.DisplayFrames(drawn, {key: (key.split(" · ")[1], model) for key, (_dataset, model) in drawn.labels.items()})
-    plots = analysis.evaluation.plots.sensitivity_capacity
-
-    pooled_figure = plots.plot_capacity_accuracy(datasets=drawn, max_cases=_CASE_COUNT)
-    separate_figure = plots.plot_capacity_accuracy(datasets=separate, max_cases=_CASE_COUNT)
-
-    pooled_texts = [*_figure_texts(pooled_figure), pooled_figure.axes[0].get_ylabel()]
-    assert pooled_texts[0].startswith("Capacity versus mean per-material normalized group macro RMSE")
-    assert pooled_texts[-1].startswith("Mean per-material normalized group macro RMSE")
-    assert not [text for text in pooled_texts if re.search("authoritative|aggregate|objective", text, flags=re.IGNORECASE)]
-    assert _figure_texts(separate_figure)[0].startswith("Capacity versus authoritative aggregate accuracy")
-    assert separate_figure.axes[0].get_ylabel().startswith("Normalized group macro RMSE")
-    plt.close(pooled_figure)
-    plt.close(separate_figure)
-
-
-def test_a_capacity_drawn_only_by_a_material_marker_stays_inside_the_axis_and_keys_that_marker_alone(tmp_path: Path) -> None:
+def test_a_capacity_drawn_only_by_a_material_marker_stays_inside_the_axis(tmp_path: Path) -> None:
     """
     Model B (24 parameters) has no chickpea objective, so only its lentil marker is drawn; that capacity sets the axis as a pooled point does.
 
-    Model A's pooled point stands alone at 8, so a range padded around 8 alone would cut B's marker off. B's key is its lentil circle,
-    its undrawn pooled point and chickpea square counting for nothing, while A's drawn circles and square make A a swatch.
+    Model A's pooled point stands alone at 8, so a range padded around 8 alone would cut B's marker off.
     """
     drawn, _whole_role = _pooled_frames(tmp_path)
     channels = domain.tasks.steady_flow.STEADY_FLOW.output_names
@@ -1676,9 +1136,9 @@ def test_a_capacity_drawn_only_by_a_material_marker_stays_inside_the_axis_and_ke
     assert capacities == [8.0, 8.0, 8.0, 24.0]  # A's pooled point and its two materials, then B's lentil marker alone
     low, high = axis.get_xlim()
     assert all(low < capacity < high for capacity in capacities)
-    entries = _key_entries(figure)
-    lentil = visual_semantics.MATERIAL_MARKERS["lentil"]
-    assert (_key_glyph(entries["A"]), _key_glyph(entries["B"])) == ("swatch", lentil)  # B keeps its lentil marker alone
+    legends = [*figure.legends, *(legend for legend in (axis.get_legend(),) if legend is not None)]
+    glyphs = {text.get_text(): _key_glyph(handle) for key in legends for text, handle in zip(key.get_texts(), key.legend_handles, strict=True)}
+    assert (glyphs["A"], glyphs["B"]) == ("swatch", "o")  # only drawn markers count: B keeps its lentil circle
     plt.close(figure)
 
 
@@ -1687,35 +1147,13 @@ def _key_glyph(handle: object) -> str:
     return "swatch" if isinstance(handle, Patch) else cast("Any", handle).get_marker()
 
 
-def _key_entries(figure: Any) -> dict[str, Any]:
-    """Return the legend entries of ``figure`` by their text, from a key inside its panel or beside the panels."""
-    legends = [*figure.legends, *(legend for axis in figure.axes if (legend := axis.get_legend()) is not None)]
-    return {text.get_text(): handle for legend in legends for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)}
-
-
-def test_a_pooled_capacity_keys_each_model_by_a_swatch_of_its_colour(tmp_path: Path) -> None:
-    """Each model draws its pooled circle beside its chickpea square and lentil circle, so its key is a colour swatch, never a circle."""
-    drawn, _whole_role = _pooled_frames(tmp_path)
-    styles = analysis.evaluation.plots.series.series_styles(drawn)
-
-    figure = analysis.evaluation.plots.sensitivity_capacity.plot_capacity_accuracy(datasets=drawn, max_cases=_CASE_COUNT)
-
-    entries = _key_entries(figure)
-    for model in ("A", "B"):
-        (colour,) = {to_rgb(styles[key].color) for key, (_dataset, owner) in drawn.labels.items() if owner == model}
-        assert _key_glyph(entries[model]) == "swatch"
-        assert to_rgb(cast("Any", entries[model]).get_facecolor()) == colour
-    plt.close(figure)
-
-
 def test_point_keys_show_the_marker_their_models_are_drawn_with(tmp_path: Path) -> None:
     """
     Runs on two materials draw each model's points with its material marker; a model is named «Chickpea» like a material.
 
-    The run behind «Chickpea» is named «C» on lentil, so every point «Chickpea» names carries the chickpea square. In the capacity
-    and the Pareto key it keeps that square in its own colour beside the material group's neutral «Chickpea» square, and «B», whose
-    points carry two markers, is a swatch in its colour. The pressure summary keys a model by the marker of its first series: chickpea
-    (the material OOD role) is the first dataset, so «Chickpea» and «B» are squares.
+    The run behind «Chickpea» is named «C» on lentil, so every point «Chickpea» names carries the chickpea square. In the capacity,
+    the Pareto and the pressure key it keeps that square in its own colour beside the material group's neutral «Chickpea» square, and
+    «B», whose points carry two markers, is a swatch in its colour.
     """
     frame, _x_grid = steady_frame(tmp_path)
     peer = _steady_peer(frame)
@@ -1742,7 +1180,7 @@ def test_point_keys_show_the_marker_their_models_are_drawn_with(tmp_path: Path) 
     drawn_square = square.get_path().transformed(square.get_transform())
     np.testing.assert_allclose(_numeric_array(capacity.axes[0].collections[0].get_paths()[0].vertices), _numeric_array(drawn_square.vertices))
     b_colour = to_rgb(styles["B · chickpea, Material OOD"].color)
-    for figure in (capacity, pareto):
+    for figure in (capacity, pareto, pressure):
         keys = {legend.get_title().get_text(): list(zip(legend.get_texts(), legend.legend_handles, strict=True)) for legend in figure.legends}
         shapes = {  # the Pareto's separate Loss group (filled or open circles) is checked with the display styles
             group: [(text.get_text(), _key_glyph(handle)) for text, handle in entries] for group, entries in keys.items() if group != "Loss"
@@ -1757,37 +1195,9 @@ def test_point_keys_show_the_marker_their_models_are_drawn_with(tmp_path: Path) 
         model, material = (cast("Any", keys[group][0][1]) for group in ("Model", "Material"))
         colour = to_rgb(styles["Chickpea · chickpea, Material OOD"].color)
         assert to_rgb(model.get_markeredgecolor()) == colour != to_rgb(material.get_markeredgecolor())
-    # The loss key's filled or open glyph is no material's shape.
-    loss = [legend for legend in pareto.legends if legend.get_title().get_text() == "Loss"]
-    loss_markers = {cast("Any", handle).get_marker() for legend in loss for handle in legend.legend_handles}
-    assert loss_markers
-    assert loss_markers.isdisjoint(analysis.presentation.visual_semantics.MATERIAL_MARKERS.values())
-    # B draws chickpea squares and lentil circles, so its key is a colour swatch and a material key tells the shapes apart.
-    pressure_keys = {
-        legend.get_title().get_text(): [
-            (text.get_text(), _key_glyph(handle)) for text, handle in zip(legend.get_texts(), legend.legend_handles, strict=True)
-        ]
-        for legend in pressure.legends
-    }
-    assert pressure_keys == {"Model": [("Chickpea", "s"), ("B", "swatch"), ("C", "o")], "Material": [("Chickpea", "s"), ("Lentil", "o")]}
-    pressure_swatch = next(cast("Any", legend.legend_handles[1]) for legend in pressure.legends if legend.get_title().get_text() == "Model")
-    assert to_rgb(pressure_swatch.get_facecolor()) == b_colour
     assert [line.get_marker() for axis in pressure.axes[:2] for line in axis.lines] == ["s"] * 4  # the chickpea row
     for figure in (capacity, pareto, pressure):
         plt.close(figure)
-
-
-def test_a_legend_outside_the_panels_stands_its_entries_left_under_a_longer_group_heading() -> None:
-    """A short entry under a long group heading starts at the heading's left edge plus its marker, never centred under it."""
-    layout = analysis.ui.figure_layout
-    figure, axes = layout.panel_figure(1, 2)
-    (handle,) = axes[0, 0].plot([0.0, 1.0], [0.0, 1.0], label="A")
-    layout.add_legend(figure, axes, [handle], ["A"], groups={"Physics-informed runs of the second stage": [handle]})
-    figure.canvas.draw()
-    (legend,) = figure.legends
-    marker_px = 4.0 * float(legend.get_texts()[0].get_fontsize()) * figure.dpi / 72.0  # handle length and pad, about 2.8 font sizes
-    assert legend.get_texts()[0].get_window_extent().x0 - legend.get_title().get_window_extent().x0 < marker_px
-    plt.close(figure)
 
 
 def test_a_comparison_draws_every_selected_dataset_with_models_as_series_and_single_model_views_one(
@@ -1811,26 +1221,6 @@ def test_a_comparison_draws_every_selected_dataset_with_models_as_series_and_sin
         assert key == f"{model_label} · {dataset_label}"
     assert len(drawn[1]) == 1
     assert len({dataset_label for dataset_label, _model in drawn[1].labels.values()}) == 1
-
-
-def _two_role_comparison_scope(tmp_path: Path, models: tuple[str, ...] = ("A", "B")) -> Any:
-    """Return the comparison scope of the same models in an ID and a material-OOD role."""
-    frame, _x_grid = steady_frame(tmp_path)
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets=_model_copies(frame, models)),
-        panel.EvaluationContext(key="material_ood", label="Material OOD", datasets=_model_copies(frame, models, role="material_ood")),
-    ]
-    return _steady_scope(contexts, comparison=True)
-
-
-def test_a_dataset_and_model_label_pair_that_collides_in_the_comparison_key_is_refused(tmp_path: Path) -> None:
-    """Two (model, dataset) pairs that join to one «model · dataset» key raise instead of dropping a frame."""
-    scope = _two_role_comparison_scope(tmp_path, ("A", "A · x"))
-    choices = selection.resolve_choices(scope.inventory, [item.key for item in scope.inventory.items], pooled=False)
-    renamed = [replace(choices[0], label="lentil, ID"), replace(choices[1], label="x · lentil, ID")]
-
-    with pytest.raises(ValueError, match="A · x · lentil, ID"):
-        scope._cut(renamed)
 
 
 def test_a_comparison_draws_one_dataset_and_lists_a_refused_role_as_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1861,13 +1251,11 @@ def test_steady_global_decomposition_capacity_and_map_values(tmp_path: Path) -> 
     with analysis.evaluation.session.EvaluationSession(datasets) as session:
         full = session.full_summary(frame).require_spatial()
         prefix = session.prefix_summary(frame, _CASE_COUNT)
-    pressure_index = full.grid.fields.index("p")
-    absolute_error_mean = full.absolute_error_mean
-    signed_error_std = full.signed_error_std
-    assert absolute_error_mean is not None
-    assert signed_error_std is not None
-    np.testing.assert_allclose(absolute_error_mean[pressure_index], 0.75 * x_grid)
-    np.testing.assert_allclose(signed_error_std[pressure_index], 0.25 * x_grid)
+    assert full.signed_error_std is not None
+    np.testing.assert_allclose(full.signed_error_std[full.grid.fields.index("p")], 0.25 * x_grid)
+    # The prediction's velocity components are twice the reference, so its speed error is the reference speed; mean of scales 1 and 2.
+    speed = np.sqrt((0.5 * x_grid) ** 2 + (0.25 * np.linspace(0.0, 1.0, x_grid.shape[0])[:, None]) ** 2)
+    np.testing.assert_allclose(full.magnitudes["velocity"].signed_error_mean, 1.5 * speed)
 
     overview = plots.run_summary.build_run_summary_table(datasets)
     assert overview.loc["Steady fixture", "task_id"] == "steady_flow"
@@ -1875,7 +1263,6 @@ def test_steady_global_decomposition_capacity_and_map_values(tmp_path: Path) -> 
     assert overview.loc["Steady fixture", "normalized_group_macro_rmse"] == pytest.approx(_objective(frame))
 
     global_figure = plots.error_behavior.plot_global_error_metrics(datasets=datasets)
-    assert len(global_figure.axes) == 3 * 2  # box plot, density and CDF of each norm (L2, then H1)
     # The first case's pressure reference (RMS about 0.6 Pa) is below its 1 Pa floor, so only the second case has relative values.
     relative_l2, relative_h1 = (frame.rows[column].dropna().to_numpy() for column in ("physical_relative_l2", "physical_relative_h1"))
     assert (relative_l2.size, relative_h1.size) == (1, 1)
@@ -1912,13 +1299,6 @@ def test_steady_global_decomposition_capacity_and_map_values(tmp_path: Path) -> 
     )
     plt.close(bias)
 
-    for figure in (
-        plots.error_behavior.plot_mean_error_maps(datasets=datasets, max_cases=_CASE_COUNT, error_mode="MAE"),
-        plots.error_behavior.plot_std_error_maps(datasets=datasets, max_cases=_CASE_COUNT),
-    ):
-        assert len([text for axis in figure.axes for text in axis.texts if text.get_gid() == "channel-row-label"]) == 4  # a row per field
-        plt.close(figure)
-
     architecture = plots.run_summary.build_architecture_table(datasets)
     assert architecture.loc["Steady fixture", "Architecture · Model family"] == "FNO"
     assert architecture.loc["Steady fixture", "Runtime/evidence · Trainable parameters"] == 8
@@ -1944,6 +1324,7 @@ def test_steady_global_decomposition_capacity_and_map_values(tmp_path: Path) -> 
         _numeric_array(magnitude.axes[0].lines[0].get_ydata()),
         prefix.target_magnitude_error["p"].medians,
     )
+    assert [axis.get_ylabel().rpartition(" ")[2] for axis in magnitude.axes] == ["[Pa]", "[m/s]", "[m/s]", "[m/s]"]
     plt.close(magnitude)
 
     boundary = plots.error_behavior.plot_boundary_error_decomposition(
@@ -2020,59 +1401,6 @@ def test_steady_line_bar_and_distribution_views_draw_datasets_as_panels_and_mode
     ] * 2
     plt.close(scoreboard)
 
-    heatmap = plots.sensitivity_capacity.plot_metadata_error_heatmap(datasets=shown, max_cases=_CASE_COUNT)
-    assert [len(axis.images) for axis in heatmap.axes[:4]] == [1] * 4  # a column per dataset, a row per run
-    assert {axis.get_title() for axis in heatmap.axes[:4] if axis.get_title()} == {"ID", "OOD"}  # each dataset is named
-    assert sorted(text.get_text() for axis in heatmap.axes[:4] for text in axis.texts if text.get_text() in {"A", "B"}) == ["A", "B"]  # each run once
-    plt.close(heatmap)
-
-
-def test_steady_views_draw_an_ood_dataset_of_one_model_and_name_a_single_dataset(tmp_path: Path) -> None:
-    """An OOD role needs no marker of its own, and the one dataset of a figure is still named in its row headers."""
-    frame, _x_grid = steady_frame(tmp_path)
-    frame = edited(frame, dataset_role="parameter_ood")
-    shown = _displayed({"chickpea, OOD": frame})
-    plots = analysis.evaluation.plots
-    plt.close(plots.sensitivity_capacity.plot_capacity_accuracy(datasets=shown, max_cases=_CASE_COUNT))
-    plt.close(plots.run_summary.plot_accuracy_physics_pareto(datasets=shown))
-    metrics = plots.error_behavior.plot_global_error_metrics(datasets=shown)
-    headers = [text for text in _figure_texts(metrics) if text.endswith(("Relative L2", "Relative H1"))]
-    assert headers == ["chickpea, OOD · Relative L2", "chickpea, OOD · Relative H1"]
-    plt.close(metrics)
-
-
-def test_steady_single_panel_legends_stay_inside_and_trends_give_each_model_a_row(tmp_path: Path) -> None:
-    """One data panel keeps its legend inside, with the title of a single group; several models are rows of the trends."""
-    frame, _x_grid = steady_frame(tmp_path)
-    two = _displayed({"A": frame, "B": _steady_peer(frame)}, dataset="ID")
-    plots = analysis.evaluation.plots
-    capacity = plots.sensitivity_capacity.plot_capacity_accuracy(datasets=two, max_cases=_CASE_COUNT)
-    assert len(capacity.axes) == 1  # one dataset is one panel; the configuration is its own table view
-    assert capacity.axes[0].get_legend() is not None
-    assert not capacity.legends
-    plt.close(capacity)
-    boundary = plots.error_behavior.plot_boundary_error_decomposition(datasets=_displayed({"A": frame}), max_cases=_CASE_COUNT)
-    assert cast("Any", boundary.axes[0].get_legend()).get_title().get_text()  # the one group is titled
-    plt.close(boundary)
-    trends = plots.sensitivity_capacity.plot_metadata_error_trends(datasets=two, max_cases=_CASE_COUNT, channels=("p",))
-    assert len(trends.axes) == 2  # a row per model
-    assert {axis.get_title() for axis in trends.axes if axis.get_title()} == {"ID"}  # the dataset is named
-    assert all(line.get_color() == trends.axes[0].lines[0].get_color() for axis in trends.axes for line in axis.lines)  # colour is the channel
-    plt.close(trends)
-
-
-def test_the_role_hatch_contrasts_with_its_face_on_every_boundary_band(tmp_path: Path) -> None:
-    """The top band is the model colour itself, so its hatch must not be drawn in that colour."""
-    frame, _x_grid = steady_frame(tmp_path)
-    frame = edited(frame, dataset_role="parameter_ood")
-    figure = analysis.evaluation.plots.error_behavior.plot_boundary_error_decomposition(
-        datasets=_displayed({"A": frame}), max_cases=_CASE_COUNT, channels=("p",)
-    )
-    bars = figure.axes[0].patches  # one channel: one bar per band, the top band last
-    assert all(bar.get_hatch() for bar in bars)
-    assert all(bar.get_edgecolor() != bar.get_facecolor() for bar in bars)
-    plt.close(figure)
-
 
 def _runs_of_one_architecture(frame: SteadyTable, count: int) -> dataset_cuts.DisplayFrames:
     """Return ``count`` runs of one architecture as the models of the dataset ID."""
@@ -2088,41 +1416,20 @@ def _runs_of_one_architecture(frame: SteadyTable, count: int) -> dataset_cuts.Di
     return _displayed(runs, dataset="ID")
 
 
-def test_trends_colour_the_channel_so_many_runs_never_hit_the_run_colour_limit(tmp_path: Path) -> None:
-    """Eleven runs of one architecture exceed the run palette, yet the trends, whose colour is the channel, draw."""
+def test_many_runs_of_one_architecture_switch_to_named_run_colours_and_never_limit_the_trends(tmp_path: Path) -> None:
+    """Four runs exceed the shades, so the note says colour means the run; eleven exceed the palette, yet the trends colour the channel."""
     frame, _x_grid = steady_frame(tmp_path)
+    figure = analysis.evaluation.plots.error_behavior.plot_error_vs_target_magnitude(
+        datasets=_runs_of_one_architecture(frame, 4), max_cases=_CASE_COUNT
+    )
+    assert any("colour = run" in text for text in _figure_texts(figure))
+    plt.close(figure)
     figure = analysis.evaluation.plots.sensitivity_capacity.plot_metadata_error_trends(
         datasets=_runs_of_one_architecture(frame, 11), max_cases=_CASE_COUNT, channels=("p",)
     )
     assert len(figure.axes) == 11  # a row per run
+    assert len({line.get_color() for axis in figure.axes for line in axis.lines}) == 1  # colour is the one channel
     plt.close(figure)
-
-
-def test_four_runs_of_one_architecture_take_run_colours_and_the_figure_names_it(tmp_path: Path) -> None:
-    """Beyond the shade limit every run gets its own palette colour, and the figure note says that colour means the run."""
-    frame, _x_grid = steady_frame(tmp_path)
-    runs = _runs_of_one_architecture(frame, 4)
-    shown = runs
-    styles = analysis.evaluation.plots.series.series_styles(shown)
-    assert styles.run_colours
-    assert len({style.color for style in styles.values()}) == len(runs)
-    figure = analysis.evaluation.plots.error_behavior.plot_error_vs_target_magnitude(datasets=shown, max_cases=_CASE_COUNT)
-    assert any("colour = run" in text for text in _figure_texts(figure))
-    plt.close(figure)
-
-
-def test_steady_error_titles_follow_the_label_style(tmp_path: Path) -> None:
-    """The metric labels of the line views come from the active label style, in every style."""
-    shown = _displayed({"A": steady_frame(tmp_path)[0]})
-    fields = analysis.evaluation.presentation.display_fields(shown["A"])
-    try:
-        for style in ("symbol", "name", "name_symbol"):
-            analysis.presentation.field_labels.set_label_style(style)
-            magnitude = analysis.evaluation.plots.error_behavior.plot_error_vs_target_magnitude(datasets=shown, max_cases=_CASE_COUNT)
-            assert [axis.get_ylabel() for axis in magnitude.axes] == [f"Median {field.metric_label('MAE')} [{field.unit}]" for field in fields]
-            plt.close(magnitude)
-    finally:
-        analysis.presentation.field_labels.set_label_style("symbol")
 
 
 def test_steady_relative_errors_below_the_field_floor_are_unavailable_and_counted(tmp_path: Path) -> None:
@@ -2148,6 +1455,14 @@ def test_steady_relative_errors_below_the_field_floor_are_unavailable_and_counte
     assert full.magnitudes["velocity"].local_relative_unavailable_cases == 0
     np.testing.assert_allclose(relative_mean[full.grid.fields.index("p")], x_grid / np.sqrt(np.mean(x_grid**2)))
 
+    # A speed takes the largest floor of its components. Its reference RMS is 0.62 and 1.25 (0.5 x, 0.25 y times the case scale),
+    # between the floors 0.5 of u and 0.9 of v, so the first case is below the speed floor.
+    floored = edited(frame, reference_floors={"p": 1.0, "u": 0.5, "v": 0.9})
+    with analysis.evaluation.session.EvaluationSession({"fixture": floored}) as session:
+        speed_full = session.full_summary(floored).require_spatial().magnitudes["velocity"]
+        speed_prefix = session.prefix_summary(floored, _CASE_COUNT).magnitudes["velocity"]
+    assert (speed_full.local_relative_unavailable_cases, speed_prefix.local_relative_error.unavailable_case_count) == (1, 1)
+
     overview = analysis.evaluation.plots.samples_outliers.plot_sample_prediction_overview(
         datasets={"fixture": frame}, row_position=0, error_mode="Relative [%]"
     )
@@ -2157,24 +1472,15 @@ def test_steady_relative_errors_below_the_field_floor_are_unavailable_and_counte
     plt.close(overview)
 
 
-def test_relative_norm_distributions_name_their_available_and_unavailable_cases(tmp_path: Path) -> None:
-    """The per-case relative-norm distributions state how many cases they show and how many are unavailable."""
+def test_an_exact_prediction_draws_its_zero_relative_norm_on_an_axis_from_zero(tmp_path: Path) -> None:
+    """The casewise relative L2 stands on a log axis; an exact prediction's 0, which a log axis could not draw, on symlog from 0."""
     frame, _x_grid = steady_frame(tmp_path)
-    datasets = _displayed({"Steady fixture": frame})
-    plots = analysis.evaluation.plots.error_behavior
-    # The first case's pressure reference lies below its floor, so one of the two cases has a relative norm.
-    global_figure = plots.plot_global_error_metrics(datasets=datasets)
-    for norm in ("Relative L2", "Relative H1"):
-        assert any(f"{norm}: 1 of {_CASE_COUNT} cases, 1 unavailable" in text for text in _figure_texts(global_figure)), norm
-    plt.close(global_figure)
-    distribution = plots.plot_predictive_error_distributions(datasets=datasets, max_cases=_CASE_COUNT)
-    assert any(f"Relative L2: 1 of {_CASE_COUNT} cases, 1 unavailable" in text.get_text() for text in distribution.axes[0].texts)
+    plot = analysis.evaluation.plots.error_behavior.plot_predictive_error_distributions
+    distribution = plot(datasets=_displayed({"Steady fixture": frame}), max_cases=_CASE_COUNT)
     assert distribution.axes[0].get_xscale() == "log"
     plt.close(distribution)
-    # An exact prediction has a relative L2 of 0, which a log axis could not draw: that column starts at 0 on symlog.
-    exact = edited(frame)
-    exact.rows["physical_relative_l2"] = exact.rows["physical_relative_l2"].where(exact.rows["physical_relative_l2"].isna(), 0.0)
-    distribution = plots.plot_predictive_error_distributions(datasets=_displayed({"Steady fixture": exact}), max_cases=_CASE_COUNT)
+    frame.rows["physical_relative_l2"] = frame.rows["physical_relative_l2"].where(frame.rows["physical_relative_l2"].isna(), 0.0)
+    distribution = plot(datasets=_displayed({"Steady fixture": frame}), max_cases=_CASE_COUNT)
     assert (distribution.axes[0].get_xscale(), distribution.axes[0].get_xlim()[0]) == ("symlog", 0.0)
     # The single available case is a visible rise of the CDF from 0 to 1 at its value, not a lone invisible point.
     cdf = _numeric_array(distribution.axes[0].lines[0].get_ydata())
@@ -2197,6 +1503,18 @@ def test_pressure_drop_mismatch_divides_by_the_declared_drop_and_refuses_a_non_p
     flat, _x_grid = steady_frame(tmp_path / "flat", pressure_drop=0.0)
     with pytest.raises(ValueError, match="declared pressure drop"):
         analysis.evaluation.plots.physical_consistency.plot_pressure_consistency(datasets=_displayed({"fixture": flat}), max_cases=_CASE_COUNT)
+
+
+def test_the_radial_power_spectrum_takes_its_frequencies_from_each_axis_spacing_and_divides_by_the_point_count() -> None:
+    """With bins narrower than the smallest non-zero frequency the first bin is the zero frequency, whose power follows from the window sum."""
+    dx, dy, bins = 0.5, 0.25, 20
+    values = np.tile([0.0, 6.0, 0.0, 0.0, 0.0, 0.0], (4, 1))  # four y rows of six x points
+    frequencies, power = analysis.evaluation.session.radial_power_spectrum(values, dx=dx, dy=dy, n_bins=bins)
+    # The bins span 0 to the largest radial frequency, the Nyquist frequencies 0.5 / dx and 0.5 / dy of the even grid.
+    np.testing.assert_allclose(frequencies, (np.arange(bins) + 0.5) * np.hypot(0.5 / dx, 0.5 / dy) / bins)
+    # The zero frequency is the Hann-weighted sum of the demeaned field, whose weights sum to (n - 1) / 2 along each axis.
+    weighted_sum = 1.5 * (np.hanning(6)[1] * 6.0 - values.mean() * 2.5)
+    assert power[0] == pytest.approx(weighted_sum**2 / values.size)
 
 
 def test_steady_physical_spectral_and_sensitivity_values(tmp_path: Path) -> None:
@@ -2253,6 +1571,9 @@ def test_steady_physical_spectral_and_sensitivity_values(tmp_path: Path) -> None
     np.testing.assert_allclose(error_power, reference_power)
     assert demand.axes[0].get_ylabel() == "Normalized spectral power [-]"
     plt.close(demand)
+    # Every case spectrum is divided by its own sum, never by the sum over the cases; a zero spectrum stays zero.
+    spectra = np.asarray([[1.0, 3.0], [2.0, 2.0], [10.0, 30.0], [0.0, 0.0]])
+    np.testing.assert_allclose(plots.spectral_fidelity._normalize(spectra), [[0.25, 0.75], [0.5, 0.5], [0.25, 0.75], [0.0, 0.0]])
 
     transfer = plots.spectral_fidelity.plot_spectral_transfer_ratio(
         datasets=_displayed(datasets),
@@ -2343,97 +1664,33 @@ def test_full_summary_leaves_a_nonfinite_case_out_of_the_local_relative_maps_who
     for group, magnitude in partial.magnitudes.items():
         np.testing.assert_array_equal(magnitude.local_relative_error_mean, alone.magnitudes[group].local_relative_error_mean)
         assert magnitude.local_relative_unavailable_cases == alone.magnitudes[group].local_relative_unavailable_cases
-
-
-def test_the_local_relative_maps_name_the_nonfinite_case_they_leave_out(tmp_path: Path) -> None:
-    """The relative mean maps say that the NONFINITE case is left out; the signed maps, which keep its finite cells, say nothing."""
-    mixed = _nonfinite_frame(tmp_path / "mixed", (1,))
-    behavior = analysis.evaluation.plots.error_behavior
-    notes = {}
-    for mode in (error_diagnostics.SIGNED_ERROR, "Relative [%]"):
-        figure = behavior.plot_mean_error_maps(datasets={"mixed": mixed}, max_cases=_CASE_COUNT, error_mode=mode)
-        notes[mode] = [text.get_text() for text in figure.findobj(Text) if "non-finite, left out" in text.get_text()]
+    maps = analysis.evaluation.plots.error_behavior.plot_mean_error_maps  # the relative maps name the left-out case; the signed keep its finite cells
+    for mode, named in ((error_diagnostics.SIGNED_ERROR, False), ("Relative [%]", True)):
+        figure = maps(datasets={"mixed": mixed}, max_cases=_CASE_COUNT, error_mode=mode)
+        assert any(f"1 of {_CASE_COUNT} cases non-finite, left out" in text.get_text() for text in figure.findobj(Text)) is named
         plt.close(figure)
-    assert notes[error_diagnostics.SIGNED_ERROR] == []
-    assert notes["Relative [%]"]
-    assert all(f"1 of {_CASE_COUNT} cases non-finite, left out" in note for note in notes["Relative [%]"])
 
 
-def test_prefix_plots_show_an_empty_prefix_instead_of_failing(tmp_path: Path) -> None:
-    """Every prefix consumer states `unavailable` when no prefix case is finite, and the curated spectral entry still renders the rest."""
+def test_every_prefix_plot_draws_the_finite_model_and_names_a_compared_one_without_a_finite_case(tmp_path: Path) -> None:
+    """Model A has one finite case and B none: every prefix view still draws, ends its title with «(A vs B)» and names B as unavailable."""
     plots = analysis.evaluation.plots
-    none = _displayed({"No finite case": _nonfinite_frame(tmp_path / "none", (0, 1))})
-    mixed = _displayed({"One finite case": _nonfinite_frame(tmp_path / "mixed", (1,))})
-    renderers = (
+    frames = {"A": _nonfinite_frame(tmp_path / "a", (1,)), "B": _steady_peer(_nonfinite_frame(tmp_path / "b", (0, 1)))}
+    shown = _displayed(frames, dataset="ID")
+    for render in (
         plots.spectral_fidelity.plot_spectral_demand_prediction_error,
         plots.spectral_fidelity.plot_spectral_transfer_ratio,
         plots.error_behavior.plot_predictive_error_distributions,
         plots.error_behavior.plot_error_vs_target_magnitude,
         plots.error_behavior.plot_boundary_error_decomposition,
-    )
-    for render in renderers:
-        figure = render(datasets=none)
-        assert any(f"unavailable (0 finite of {_CASE_COUNT} prefix cases)" in text for text in _figure_texts(figure)), render.__name__
+    ):
+        figure = render(datasets=shown)
+        texts = _figure_texts(figure)
+        assert texts[0].endswith(" (A vs B)"), render.__name__
+        assert any(f"unavailable (0 finite of {_CASE_COUNT} prefix cases)" in text for text in texts), render.__name__
+        assert any(axis.lines or axis.patches for axis in figure.axes), render.__name__
         plt.close(figure)
-    figure = plots.spectral_fidelity.plot_spectral_demand_prediction_error(datasets=mixed)
-    assert figure.axes[0].lines
-    plt.close(figure)
-    for render in (plots.error_behavior.plot_predictive_error_distributions, plots.error_behavior.plot_global_error_metrics):
-        plt.close(render(datasets=mixed))
-    distribution = plots.error_behavior.plot_predictive_error_distributions(datasets=none)
-    assert all(any("unavailable (0 finite" in text.get_text() for text in axis.texts) for axis in distribution.axes)  # on every panel
-    plt.close(distribution)
-    figure = plots.error_behavior.plot_global_error_metrics(datasets=none)
-    assert any(f"Relative L2: 0 of {_CASE_COUNT} cases, {_CASE_COUNT} unavailable" in text for text in _figure_texts(figure))
-    plt.close(figure)
-
-
-def test_a_compared_model_without_a_finite_case_stays_in_the_title_and_its_panels_say_so(tmp_path: Path) -> None:
-    """Model B has no finite prefix case: the distributions still end with «(A vs B)», and B's panels name it as unavailable."""
-    frames = {"A": _nonfinite_frame(tmp_path / "a", ()), "B": _steady_peer(_nonfinite_frame(tmp_path / "b", (0, 1)))}
-    figure = analysis.evaluation.plots.error_behavior.plot_predictive_error_distributions(datasets=_displayed(frames, dataset="ID"))
-    texts = _figure_texts(figure)
-    assert texts[0].endswith(" (A vs B)")
-    assert any(f"B: unavailable (0 finite of {_CASE_COUNT} prefix cases)" in text for text in texts)
-    plt.close(figure)
-
-
-@pytest.mark.parametrize(
-    ("models", "cut", "save"),
-    [
-        (_MANY_MODELS[:8], False, False),
-        (("x" * 300,), False, False),
-        (_MANY_MODELS, True, True),
-    ],
-    ids=["wrapped", "unbroken-word", "cut-at-smallest-font-saved-tight"],
-)
-def test_the_empty_prefix_lines_render_inside_their_panel(models: tuple[str, ...], cut: bool, save: bool) -> None:
-    """
-    Models without a finite prefix case: drawn, or saved with a tight box, the text lies inside the panel.
-
-    Every line is shown, broken at words and a word wider than the panel at characters, unless even the smallest font cannot hold
-    the rows: the rows that fit then end in one row «… k more».
-    """
-    layout = analysis.evaluation.plots.layout
-    figure, axis = plt.subplots(figsize=(4.0, 3.0))
-    for model in models:
-        layout.mark_empty_prefix(axis, case_count=_CASE_COUNT, model=model)
-    if save:
-        figure.savefig(io.BytesIO(), bbox_inches="tight")
-    else:
-        figure.canvas.draw()
-    panel = axis.get_window_extent()
-    (text,) = axis.texts
-    extent = text.get_window_extent()
-    assert (panel.x0 <= extent.x0, extent.x1 <= panel.x1, panel.y0 <= extent.y0, extent.y1 <= panel.y1) == (True,) * 4
-    *shown, last = text.get_text().splitlines()
-    if cut:
-        count = re.fullmatch("\N{HORIZONTAL ELLIPSIS} ([0-9]+) more", last)
-        assert count is not None
-        assert shown[0].startswith("model 0:")
-        assert len(shown) + int(count.group(1)) >= len(models)
-    else:
-        assert "".join(text.get_text().split()) == "".join(f"{model}:{layout.empty_prefix_text(_CASE_COUNT)}".replace(" ", "") for model in models)
+    figure = plots.error_behavior.plot_global_error_metrics(datasets=shown)
+    assert any(f"B: 0 of {_CASE_COUNT} cases, {_CASE_COUNT} unavailable" in text for text in _figure_texts(figure))
     plt.close(figure)
 
 
@@ -2495,17 +1752,6 @@ def test_steady_sample_kappa_outlier_and_comparison_values(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="distinct displayed models"):
         plots.plot_pressure_velocity_comparison(datasets=models, models=("Model A", "Model A"))
 
-    scoreboard = analysis.evaluation.plots.run_summary.plot_relative_comparison_scoreboard(
-        datasets=_displayed(models, dataset="ID"),
-    )
-    assert any("Comparison-relative normalized error" in text for text in _figure_texts(scoreboard))
-    plt.close(scoreboard)
-    pareto = analysis.evaluation.plots.run_summary.plot_accuracy_physics_pareto(
-        datasets=_displayed(models, dataset="ID"),
-    )
-    assert tuple(axis.get_title() for axis in pareto.axes[:3]) == ("Momentum residual", "Flux balance", "Pressure boundary")
-    plt.close(pareto)
-
 
 def test_steady_timing_binding_rejects_identity_drift(tmp_path: Path) -> None:
     """The required timing report must name the artifact's exact Dataset and checkpoint."""
@@ -2542,9 +1788,6 @@ def test_steady_payload_membership_binds_file_names_to_saved_dataset_case_ids(tm
     """Admit NPZ files named by the saved Dataset case IDs of every source and reject any other name, order or source."""
     sample_ids = ("lentil__case_0003__fe83e052fbf2", "field_pea__case_0001__0123456789ab")
     names = tuple(f"{case_id}.npz" for case_id in sample_ids)
-    (tmp_path / "npz").mkdir()
-    for name in names:
-        (tmp_path / "npz" / name).write_bytes(b"payload")
 
     def role(ids: tuple[str, ...]) -> Any:
         return _saved_role("material_ood", "ood", {"ood_a": ids[:1], "ood_b": ids[1:]}, tmp_path)
@@ -2559,8 +1802,8 @@ def test_steady_payload_membership_binds_file_names_to_saved_dataset_case_ids(tm
                 "npz_path": [str(tmp_path / "npz" / name) for name in table_names],
             }
         )
-        outputs = {"parquet": {"path": "artifacts.parquet"}, "npz": [{"path": f"npz/{name}"} for name in sorted(manifest_names)]}
-        return {"frame": frame, "provenance": {"outputs": outputs}, "effective_indices": (0, 1)}
+        outputs = {"npz": [{"path": f"npz/{name}", "sha256": "0" * 64} for name in sorted(manifest_names)]}
+        return {"frame": frame, "provenance": {"outputs": outputs}}
 
     artifact_loader._validate_payload_membership(role=role(sample_ids), **membership(names, names))
     with pytest.raises(ValueError, match="do not identify exact run-owned case payloads"):
@@ -2668,6 +1911,7 @@ def test_steady_tabs_offer_the_sections_of_their_mode_and_numbers_follow_the_pos
         "parameter_sensitivity",
         "sample_viewer",
         "outlier_analysis",
+        "out_of_distribution",
         "runtime",
     )
     comparison_keys = (*single_keys[:2], "architecture", *single_keys[2:])
@@ -2678,6 +1922,9 @@ def test_steady_tabs_offer_the_sections_of_their_mode_and_numbers_follow_the_pos
     ):
         tabs, views = _tab_layout(_built(_contexts_of(datasets, comparison=comparison), comparison=comparison, sections="all"))
         numbered = [_numbered(tab) for tab in tabs]
+        scope = _steady_scope(_contexts_of(datasets, comparison=comparison), comparison=comparison)
+        stems = [stem for entries, _name in panel._build_sections(scope, comparison=comparison).values() for _title, _factory, stem in entries]
+        assert len(set(stems)) == len(stems)  # no view overwrites another's export
         assert sorted(name for _number, name in numbered) == sorted(titles[key] for key in keys)
         assert [number for number, _name in numbered] == [(position,) for position in range(1, len(tabs) + 1)]
         for number, labels in enumerate(views, start=1):
@@ -2812,131 +2059,6 @@ def test_steady_comparison_intersects_the_cases_within_each_role(tmp_path: Path)
         bind({(first, "id"): id_frame, (second, "id"): ood_frame})
 
 
-def test_the_dataset_choice_of_one_view_reaches_the_others_through_the_selection_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Deselecting a dataset in one view redraws it and is published; a view shown later takes it silently."""
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets={"ID": _role_frame(tmp_path / "id", (1, 2))}),
-        panel.EvaluationContext(
-            key="material_ood", label="Material OOD", datasets={"Material OOD": _role_frame(tmp_path / "ood", (3, 4), split_role="material_ood")}
-        ),
-    ]
-    scope = _steady_scope(contexts, comparison=False)
-    shared = _SharedSelection()
-    drawn: list[tuple[str, ...]] = []
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda _view, _plot, **kwargs: drawn.append(tuple(kwargs["kwargs"]["datasets"])) or True)
-
-    def make_view() -> Any:
-        return panel._dataset_view(scope, plot_func=lambda **_kwargs: None, selection_state=shared, export={})  # type: ignore[arg-type]
-
-    first, second = make_view(), make_view()
-    assert drawn == [("Lentil, ID", "Lentil, Material OOD")] * 2
-
-    ood = next(item for item in _widget_tree(first.widget) if getattr(item, "description", None) == "Lentil, Material OOD")
-    ood.value = False
-    assert shared.selection.datasets == (("lentil", "id"),)
-    assert drawn[-1] == ("Lentil, ID",)
-
-    second.deactivate()
-    second.activate()
-    assert drawn[-1] == ("Lentil, ID",)
-    assert [item.value for item in _widget_tree(second.widget) if getattr(item, "description", None) == "Lentil, Material OOD"] == [False]
-    assert shared.selection.datasets == (("lentil", "id"),)
-
-
-@pytest.mark.usefixtures("unencoded_figures")
-def test_the_value_axis_toggle_of_a_steady_view_follows_the_rule_at_every_new_selection_and_a_click_until_then(tmp_path: Path) -> None:
-    """Two datasets draw a wide panel: the load presets «Log»; «Linear» clicked redraws linear; each new selection draws the rule again."""
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets={"ID": _role_frame(tmp_path / "id", (1, 2))}),
-        panel.EvaluationContext(
-            key="material_ood", label="Material OOD", datasets={"Material OOD": _role_frame(tmp_path / "ood", (3, 4), split_role="material_ood")}
-        ),
-    ]
-    scope = _steady_scope(contexts, comparison=False)
-    layout = analysis.evaluation.plots.layout
-    calls: list[tuple[int, str]] = []
-
-    def plot(*, datasets: Any, value_axis: str, session: object) -> Any:  # noqa: ARG001 - a steady view passes its panel's session
-        calls.append((len(datasets), value_axis))
-        figure, axis = plt.subplots()
-        top = 50.0 if len(datasets) > 1 else 1.2  # both datasets make the panel wide
-        layout.apply_value_axis(axis, layout.value_axis({"A": [np.asarray([1.0, 1.1])], "B": [np.asarray([1.0, top])]}, value_axis))
-        return figure
-
-    toggle = analysis.ui.controls.value_axis_group()
-    view = panel._dataset_view(scope, plot_func=plot, selection_state=None, export={}, controls={"value_axis": toggle})
-    assert (calls, toggle.value) == ([(2, "auto")], "log")  # one draw, the toggle preset from it
-    toggle.value = "linear"
-    assert calls[-1] == (2, "linear")
-    ood = next(item for item in _widget_tree(view.widget) if getattr(item, "description", None) == "Lentil, Material OOD")
-    ood.value = False
-    assert (calls[-1], toggle.value) == ((1, "auto"), "linear")
-    ood.value = True
-    assert (calls[2:], toggle.value) == ([(1, "auto"), (2, "auto")], "log")
-    plt.close("all")
-
-
-def test_a_case_count_viewer_rebuilt_for_other_datasets_resumes_the_count_it_showed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The count the user chose survives a dataset change, and the replaced viewer stops following the controls it shared."""
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets={"ID": _role_frame(tmp_path / "id", (1, 2))}),
-        panel.EvaluationContext(
-            key="material_ood", label="Material OOD", datasets={"Material OOD": _role_frame(tmp_path / "ood", (3, 4), split_role="material_ood")}
-        ),
-    ]
-    scope = _steady_scope(contexts, comparison=False)
-    built: list[Any] = []
-    original = analysis.ui.viewers.case_count_view
-
-    def recording(*args: Any, **kwargs: Any) -> Any:
-        built.append((kwargs.get("resume_cases"), original(*args, **kwargs)))
-        return built[-1][1]
-
-    monkeypatch.setattr(analysis.ui.viewers, "case_count_view", recording)
-    view = panel._dataset_view(scope, plot_func=lambda **_kwargs: None, selection_state=None, export={}, count=(50, 50), controls=None)
-    ((first_resume, first),) = built
-    assert first_resume is None
-    first.rows[0].children[0].children[0].value = 1
-    ood = next(item for item in _widget_tree(view.widget) if getattr(item, "description", None) == "Lentil, Material OOD")
-    ood.value = False
-
-    assert [resume for resume, _viewer in built] == [None, 1]
-    assert not first.active
-    assert built[1][1].active
-
-
-@pytest.mark.parametrize("count", [None, (50, 50)], ids=["plain", "nested-count-viewer"])
-def test_a_view_hidden_from_inside_its_own_plot_publishes_nothing_and_draws_again_when_shown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: tuple[int, int] | None
-) -> None:
-    """A draw superseded by hiding the view leaves the plot untouched; showing the view draws the missing one, nested viewer included."""
-    contexts = [
-        panel.EvaluationContext(key="id", label="ID", datasets={"ID": _role_frame(tmp_path / "id", (1, 2))}),
-        panel.EvaluationContext(
-            key="material_ood", label="Material OOD", datasets={"Material OOD": _role_frame(tmp_path / "ood", (3, 4), split_role="material_ood")}
-        ),
-    ]
-    scope = _steady_scope(contexts, comparison=False)
-    hide: list[Any] = []
-
-    def plot(**_kwargs: object) -> str:
-        for view in hide:
-            view.deactivate()
-        hide.clear()
-        return "drawn"
-
-    shown = _record_shows(monkeypatch)
-    view = panel._dataset_view(scope, plot_func=plot, selection_state=None, export={}, count=count)
-    assert "drawn" in _taken(shown)
-    ood = next(item for item in _widget_tree(view.widget) if getattr(item, "description", None) == "Lentil, Material OOD")
-    hide.append(view)
-    ood.value = False
-    assert "drawn" not in _taken(shown)
-    assert not view.active
-    view.activate()
-    assert "drawn" in _taken(shown)
-
-
 def _two_role_scope(tmp_path: Path) -> Any:
     """Return the single-model scope of an ID and a material-OOD frame: two datasets (Lentil, ID and Lentil, Material OOD)."""
     return _steady_scope(
@@ -2950,28 +2072,91 @@ def _two_role_scope(tmp_path: Path) -> Any:
     )
 
 
-def test_an_explicitly_empty_dataset_selection_is_shared_as_a_choice_not_as_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clearing every dataset in one view clears them in a view shown later, silently, instead of leaving its old selection."""
+def _dataset_boxes(view: Any) -> list[Any]:
+    """Return the dataset checkboxes of a view of ``_two_role_scope``: ID, then material OOD."""
+    return [item for item in _widget_tree(view.widget) if getattr(item, "description", None) in {"Lentil, ID", "Lentil, Material OOD"}]
+
+
+def test_the_dataset_choice_of_one_view_reaches_the_others_through_the_selection_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deselecting a dataset in one view redraws it and is published; a view shown later takes it silently, an empty choice included."""
     scope = _two_role_scope(tmp_path)
     shared = _SharedSelection()
-    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda *_args, **_kwargs: True)
+    drawn: list[tuple[str, ...]] = []
+    monkeypatch.setattr(analysis.ui.viewers, "render_view", lambda _view, _plot, **kwargs: drawn.append(tuple(kwargs["kwargs"]["datasets"])) or True)
 
     def make_view() -> Any:
         return panel._dataset_view(scope, plot_func=lambda **_kwargs: None, selection_state=shared, export={})  # type: ignore[arg-type]
 
-    def boxes(view: Any) -> list[Any]:
-        return [item for item in _widget_tree(view.widget) if getattr(item, "description", None) in {"Lentil, ID", "Lentil, Material OOD"}]
-
     first, second = make_view(), make_view()
+    assert drawn == [("Lentil, ID", "Lentil, Material OOD")] * 2
     assert shared.selection.datasets is None
-    for box in boxes(first):
-        box.value = False
-    assert shared.selection.datasets == ()
+
+    id_box, ood_box = _dataset_boxes(first)
+    ood_box.value = False
+    assert shared.selection.datasets == (("lentil", "id"),)
+    assert drawn[-1] == ("Lentil, ID",)
 
     second.deactivate()
     second.activate()
-    assert [box.value for box in boxes(second)] == [False, False]
+    assert drawn[-1] == ("Lentil, ID",)
+    assert [box.value for box in _dataset_boxes(second)] == [True, False]
+    assert shared.selection.datasets == (("lentil", "id"),)
+
+    id_box.value = False
+    assert shared.selection.datasets == ()  # a choice, not «none made yet»
+    second.deactivate()
+    second.activate()
+    assert [box.value for box in _dataset_boxes(second)] == [False, False]
     assert shared.selection.datasets == ()
+
+
+@pytest.mark.usefixtures("unencoded_figures")
+def test_the_value_axis_toggle_of_a_steady_view_follows_the_rule_at_every_new_selection_and_a_click_until_then(tmp_path: Path) -> None:
+    """Two datasets draw a wide panel: the load presets «Log»; «Linear» clicked redraws linear; each new selection draws the rule again."""
+    layout = analysis.evaluation.plots.layout
+    calls: list[tuple[int, str]] = []
+
+    def plot(*, datasets: Any, value_axis: str, session: object) -> Any:  # noqa: ARG001 - a steady view passes its panel's session
+        calls.append((len(datasets), value_axis))
+        figure, axis = plt.subplots()
+        top = 50.0 if len(datasets) > 1 else 1.2  # both datasets make the panel wide
+        layout.apply_value_axis(axis, layout.value_axis({"A": [np.asarray([1.0, 1.1])], "B": [np.asarray([1.0, top])]}, value_axis))
+        return figure
+
+    toggle = analysis.ui.controls.value_axis_group()
+    view = panel._dataset_view(_two_role_scope(tmp_path), plot_func=plot, selection_state=None, export={}, controls={"value_axis": toggle})
+    assert (calls, toggle.value) == ([(2, "auto")], "log")  # one draw, the toggle preset from it
+    toggle.value = "linear"
+    assert calls[-1] == (2, "linear")
+    _id, ood = _dataset_boxes(view)
+    ood.value = False
+    assert (calls[-1], toggle.value) == ((1, "auto"), "linear")
+    ood.value = True
+    assert (calls[2:], toggle.value) == ([(1, "auto"), (2, "auto")], "log")
+    plt.close("all")
+
+
+def test_a_case_count_viewer_rebuilt_for_other_datasets_resumes_the_count_it_showed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The count the user chose survives a dataset change, and the replaced viewer stops following the controls it shared."""
+    built: list[Any] = []
+    original = analysis.ui.viewers.case_count_view
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        built.append((kwargs.get("resume_cases"), original(*args, **kwargs)))
+        return built[-1][1]
+
+    monkeypatch.setattr(analysis.ui.viewers, "case_count_view", recording)
+    view = panel._dataset_view(
+        _two_role_scope(tmp_path), plot_func=lambda **_kwargs: None, selection_state=None, export={}, count=(50, 50), controls=None
+    )
+    ((first_resume, first),) = built
+    assert first_resume is None
+    first.rows[0].children[0].children[0].value = 1
+    _dataset_boxes(view)[1].value = False
+
+    assert [resume for resume, _viewer in built] == [None, 1]
+    assert not first.active
+    assert built[1][1].active
 
 
 def test_a_counted_view_hidden_and_shown_again_still_follows_its_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

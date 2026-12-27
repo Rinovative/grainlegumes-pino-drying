@@ -123,28 +123,16 @@ def test_parameter_grids_count_only_the_cases_that_give_a_finite_visible_value()
     assert drawn["A"].metadata.available_case_count == 20  # a drawn subset keeps the admission accounting of its table
 
 
-def test_a_one_signed_retained_velocity_is_a_state_scale_and_a_signed_one_stays_diverging() -> None:
-    """A retained velocity component of one sign is a state; with both signs it keeps the diverging scale of its direction."""
-    one_signed = transient_plots.spatial_field_scale("v", "m/s", "physical", np.array([[0.1, 0.4], [0.2, 0.3]]), velocity_state=True)
-    signed = transient_plots.spatial_field_scale("v", "m/s", "physical", np.array([[-0.1, 0.4], [0.2, 0.3]]), velocity_state=True)
-    assert one_signed.semantic is not field_maps.FieldMapSemantic.LINEAR_SIGNED
-    assert signed.semantic is field_maps.FieldMapSemantic.LINEAR_SIGNED
-    assert signed.colormap.name != one_signed.colormap.name
-
-
-def test_velocity_noise_at_round_off_gives_a_one_signed_map_no_second_sign() -> None:
-    """Cells of -1e-13 beside a peak of 0.3 are solver round-off: the map stays one-signed, while a genuine reversal keeps both signs."""
-    noisy = np.array([[-1e-13, 0.3], [0.2, 0.1]])
-    reversal = np.array([[-0.05, 0.3], [0.2, 0.1]])
-    assert (
-        transient_plots.spatial_field_scale("v", "m/s", "physical", transient_plots._without_roundoff(noisy), velocity_state=True).semantic
-        is not field_maps.FieldMapSemantic.LINEAR_SIGNED
-    )
-    kept = transient_plots._without_roundoff(reversal)
-    np.testing.assert_array_equal(kept, reversal)
-    assert (
-        transient_plots.spatial_field_scale("v", "m/s", "physical", kept, velocity_state=True).semantic is field_maps.FieldMapSemantic.LINEAR_SIGNED
-    )
+def test_a_one_signed_retained_velocity_is_a_state_scale_and_a_genuine_reversal_stays_diverging() -> None:
+    """A velocity component of one sign is a state, a cell of -1e-13 beside a peak of 0.3 (solver round-off) included; a reversal keeps both signs."""
+    scales = [
+        transient_plots.spatial_field_scale(
+            "v", "m/s", "physical", transient_plots._without_roundoff(np.array([[lowest, 0.3], [0.2, 0.1]])), velocity_state=True
+        )
+        for lowest in (0.05, -1e-13, -0.05)
+    ]
+    assert [scale.semantic is field_maps.FieldMapSemantic.LINEAR_SIGNED for scale in scales] == [False, False, True]
+    assert scales[2].colormap.name != scales[0].colormap.name
 
 
 def test_a_round_off_velocity_cell_keeps_its_stored_value_in_the_map_while_the_scale_stays_one_signed(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -11,7 +11,6 @@ Provides:
 - selection: shared canonical Dataset A/B and Case A/B session state
 - sources: manifest-driven input-batch grouping and lazy admission
 - tables: typed metadata records and table aliases of generation-input diagnostic tables
-- template_comparison: paired comparison of two campaigns on the same designs
 - workspace: typed plain-summary and separate-panel notebook preparation
 """
 
@@ -29,7 +28,6 @@ if TYPE_CHECKING:
     from . import generation_input_selection as selection
     from . import generation_input_sources as sources
     from . import generation_input_tables as tables
-    from . import generation_input_template_comparison as template_comparison
     from . import generation_input_workspace as workspace
     from . import plots
 
@@ -43,7 +41,6 @@ _MODULES = {
     "selection": "generation_input_selection",
     "sources": "generation_input_sources",
     "tables": "generation_input_tables",
-    "template_comparison": "generation_input_template_comparison",
     "workspace": "generation_input_workspace",
 }
 __all__ = [
@@ -56,7 +53,6 @@ __all__ = [
     "selection",
     "sources",
     "tables",
-    "template_comparison",
     "workspace",
 ]
 

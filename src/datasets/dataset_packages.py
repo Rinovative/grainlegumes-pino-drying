@@ -2,15 +2,17 @@
 
 Responsibilities:
   - Preserve the persisted package-builder callable identity
-  - Delegate package build, admission, inspection, and reconstruction operations
-  - Parse the supported run (Dataset plan), inspect, and rebuild commands
+  - Delegate package build and inspection operations
+  - Parse the supported run (Dataset plan) and inspect commands
   - Submit a Dataset plan run from the live checkout as its own driver job, and run it as the driver inside the source tree
+  - Count the pairs of a parameter-OOD twin and its base case that a Dataset holds per material, unit and tail, and say what its
+    Source's evidence shows of the missing ones
   - Summarize a finished driver run in words and report an expected failure as one plain line instead of a traceback
 
 Design principles:
   - The facade remains thin while its qualified public identity stays stable
   - Package construction and runtime validation each have one responsible owner
-  - Inspection presents readable evidence; full deterministic JSON remains available
+  - Inspection prints what the manifest records in words, or the complete report as JSON
   - The driver summary reads the validated Dataset manifest, so it states the published evidence rather than the producer's counters
 
 This module does NOT:
@@ -25,13 +27,14 @@ import json
 import shlex
 import sys
 import time
-from collections.abc import Mapping
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-_DATASETS_ANCESTOR = 2  # manifest.parents[2] is the 02_datasets area: <dataset>, <task>, 02_datasets
 _LOGIN_INTERPRETER = "../runtime/venvs/native/bin/python"  # project layout: the command runs from the repo/ checkout
 _SCHEMA_EXPORTS = frozenset({"DATASET_PACKAGE_SCHEMA_KIND"})
+# What a Dataset shows of one twin slot of its Source, ranked: the slot takes the highest state among its candidates.
+_PAIR_STATES = ("not decided", "not in this Dataset", "no test point left", "valid")
 
 
 def __getattr__(name: str) -> object:
@@ -47,6 +50,8 @@ def __getattr__(name: str) -> object:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     DATASET_PACKAGE_SCHEMA_KIND: str
 
 
@@ -67,7 +72,7 @@ def inspect_dataset_package(
     *,
     storage_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Inspect one package through its validated manifest and runtime object."""
+    """Report the Sources, plans, code snapshot and environment one Dataset came from."""
     from .packages import dataset_packages_reproduction as reproduction  # noqa: PLC0415
 
     return reproduction.inspect_dataset_reproduction(task, dataset_id, storage_root=storage_root)
@@ -95,6 +100,30 @@ def _source_outcome_lines(outcomes: list[Mapping[str, Any]]) -> list[str]:
     return result
 
 
+def _twin_pair_lines(outcomes: Sequence[Mapping[str, Any]], cases: Sequence[Mapping[str, Any]], *, missing_only: bool = False) -> list[str]:
+    """Count the pairs a Dataset holds, a twin with its base case, of the twin slots of its Sources per material, unit and tail.
+
+    ``cases`` are the Dataset's own cases with their ``source`` identity and ``design`` evidence. What is known of a missing
+    pair comes from the candidates of the Source: no test point is left only for a slot recorded as exhausted.
+    """
+    designs = {(case["source"]["source_name"], case["source"]["material_family"], case["source"]["case_id"]): case["design"] for case in cases}
+    groups: dict[tuple[str, str, str], dict[tuple[str, int], int]] = {}
+    for outcome in outcomes:
+        for item in (candidate for candidate in outcome["candidates"] if "ood_unit" in candidate):
+            owner, slot = (outcome["source_name"], item["material_family"]), (outcome["source_name"], item["target_slot"])
+            base = designs.get((*owner, item["case_id"]), {}).get("twin", {}).get("base_case_id")
+            state = 3 if (*owner, base) in designs else 2 if item["exhausted"] else 1 if item["selected"] else 0
+            slots = groups.setdefault((item["material_family"], item["ood_unit"], item["ood_tail"]), {})
+            slots[slot] = max(slots.get(slot, 0), state)
+    lines = []
+    for (material, unit, tail), slots in groups.items():
+        counts = Counter(_PAIR_STATES[state] for state in slots.values())
+        missing = ", ".join(f"{counts[state]} {state}" for state in reversed(_PAIR_STATES[:-1]) if counts[state])
+        if missing or not missing_only:
+            lines.append(f"  {material} {unit} ({tail}): {counts['valid']} of {len(slots)}" + (f", missing: {missing}" if missing else ""))
+    return ["Valid twin pairs per material, unit and tail:", *lines] if lines else []
+
+
 def _payload_counts(record: Mapping[str, Any]) -> str:
     """Name the payload counts the manifest of the record's Dataset view states, in its declared order."""
     from .packages import dataset_packages_manifest as package_manifest  # noqa: PLC0415
@@ -104,207 +133,47 @@ def _payload_counts(record: Mapping[str, Any]) -> str:
 
 
 def format_dataset_inspection(report: Mapping[str, Any]) -> str:
-    """Present existing inspection evidence and exact reconstruction steps for a researcher."""
+    """Present in words what one Dataset came from: its contents, plan, Sources, producing code and environment."""
     from .contracts import dataset_contracts_partition as partition_contract  # noqa: PLC0415
 
-    def availability(value: object) -> str:
-        return "available" if value is True else "unavailable" if value is False else "unknown"
-
-    def evidence(value: object) -> str:
-        return "unavailable in inspection evidence" if value is None else str(value)
-
-    def channels(values: object) -> str:
-        if not isinstance(values, list):
-            return evidence(values)
-        return ", ".join(f"{item['name']} ({item['unit']})" for item in values)
-
-    def parameter_summary(values: object) -> str:
-        if not isinstance(values, Mapping):
-            return evidence(values)
-        categories = ", ".join(f"{name}: {_category_count(value)}" for name, value in values.items())
-        return f"{len(values)} parameter categories ({categories or 'none recorded'}); full values are in --json"
-
-    def _category_count(value: object) -> str:
-        if value is None:
-            return "unavailable"
-        if isinstance(value, (Mapping, list, tuple)):
-            return str(len(value))
-        return "recorded"
-
-    def named_counts(values: object) -> str:
-        if not isinstance(values, Mapping):
-            return evidence(values)
-        return ", ".join(
-            f"{name}=({named_counts(count)})" if isinstance(count, Mapping) else f"{name}={count}" for name, count in values.items()
-        ) or ("none recorded")
-
-    producer = report["producer"]
-    recovery = producer["source_recovery"]
-    missing_inventory = recovery.get("missing_or_changed_untracked")
-    missing_files = ", ".join(missing_inventory) or "none listed" if isinstance(missing_inventory, list) else "unknown (inventory not checked)"
-    selection = report.get("selection") or {}
-    selection_summary = f"{selection.get('kind', 'unknown')}; counts {named_counts(selection.get('target_counts'))}"
-    manifest_path = Path(str(report["manifest"]))
-    ancestors = manifest_path.parents  # <storage>/02_datasets/<task>/<dataset>/dataset_manifest.json
-    in_datasets_area = (
-        manifest_path.name == "dataset_manifest.json" and len(ancestors) > _DATASETS_ANCESTOR and ancestors[_DATASETS_ANCESTOR].name == "02_datasets"
-    )
-    storage_root = ancestors[_DATASETS_ANCESTOR].parent if in_datasets_area else None
-    json_command = (
-        f"python -m src.datasets.dataset_packages inspect {shlex.quote(str(report['dataset_view']))} {shlex.quote(str(report['dataset_id']))}"
-    )
-    if storage_root is not None:
-        json_command += f" --storage-root {shlex.quote(str(storage_root))}"
-    json_command += " --json"
-    channel_contract = report["channel_contract"]
-    if "input" in channel_contract or "inputs" in channel_contract:
-        input_fields = channel_contract.get("inputs", channel_contract.get("input"))
-        output_fields = channel_contract.get("outputs", channel_contract.get("target"))
-        channel_lines = [f"Inputs: {channels(input_fields)}", f"Outputs: {channels(output_fields)}"]
-        if "tensor_layout" in channel_contract:
-            channel_lines.append(f"Tensor layout: {', '.join(channel_contract['tensor_layout'])}")
-    else:
-        channel_lines = [
-            f"State: {channels(channel_contract['state'])}",
-            f"Static: {channels(channel_contract['static'])}",
-            f"Boundary: {channels(channel_contract['boundary'])}",
-            f"Scalars: {channels(channel_contract['scalars'])}",
-            f"Next state: {channels(channel_contract['next_state'])}",
-            (
-                f"Time: {channels(channel_contract['time']['fields'])}; "
-                f"storage {channel_contract['storage']}; dtype {channel_contract['tensor_dtype']}"
-            ),
-        ]
+    selection, fixed, invocation = report["selection"], report["case_partition"], report["plan_invocation"]
+    targets = selection.get("target_counts", {})
+    counts = [f"{material} ({', '.join(f'{kind} {count}' for kind, count in kinds.items())})" for material, kinds in targets.items()]
+    cases = report["source_case_identities"]
     lines = [
         f"Dataset: {report['dataset_id']} ({report['dataset_view']})",
         f"Contents: {report['source_case_count']} Source cases; {_payload_counts(report)}",
-        f"Selection: {selection_summary}",
-        f"Grid shape: {report['grid']['shape']}; axes SHA-256 {report['grid']['axes_sha256']}",
-        *channel_lines,
-        "",
-        "Sources, in Dataset order:",
+        f"Selection: {'; '.join([selection['kind'], *counts])}",
+        f"Grid shape: {report['grid']['shape']}",
     ]
-    fixed = report.get("case_partition")
     if fixed is None:
-        lines.insert(lines.index("Sources, in Dataset order:"), "Fixed roles: unavailable; this low-level selection is not a training Dataset plan.")
+        lines.append("Fixed roles: none; this selection does not come from a Dataset plan")
     else:
-        position = lines.index("Sources, in Dataset order:")
-        lines[position:position] = [
+        lines += [
             "Fixed roles (from the design kinds): " + ", ".join(f"{role}={len(fixed[role])}" for role in partition_contract.CASE_ROLES),
             f"Material roles: {', '.join(f'{material}={role}' for material, role in fixed['material_roles'].items())}",
         ]
-    position = lines.index("Sources, in Dataset order:")
-    lines[position:position] = _source_outcome_lines(report["source_outcomes"])
-    invocation = report.get("plan_invocation")
+    lines += [*_source_outcome_lines(report["source_outcomes"]), *_twin_pair_lines(report["source_outcomes"], cases)]
     if invocation:
         # The recorded vector is the driver's; the plan runs from the login node, which freezes the source and submits a new driver.
         command = shlex.join([_LOGIN_INTERPRETER, *invocation[1:]])
-        lines.insert(
-            lines.index("Sources, in Dataset order:"),
-            f"Re-run Dataset plan (login node, from repo/; it submits its own driver job): {command}",
-        )
-    for number, case in enumerate(report["cases"], 1):
-        source = case["source"]
-        solver = case.get("solver_environment") or {}
-        solver_fields = (
-            ("python_version", "Python"),
-            ("loaded_modules", "modules"),
-            ("executable_path", "executable"),
-            ("hostname", "host"),
-            ("allocated_node", "allocated node"),
-            ("scheduler_job_id", "scheduler job"),
-            ("requested_cores", "requested cores"),
-        )
-        solver_summary = (
-            "; ".join(f"{label} {solver[key]}" for key, label in solver_fields if solver.get(key) is not None) or "unavailable in inspection evidence"
-        )
-        lines.extend(
-            [
-                f"  {number}. {case['package_case_id']} | {source['material_family']} | {source['source_name']}",
-                (
-                    f"     Generation root/candidate seeds: {evidence(case['seeds'].get('root_seed'))} / "
-                    f"{evidence(case['seeds'].get('candidate_seed'))}; "
-                    f"position {evidence(case['seeds'].get('candidate_position'))}"
-                ),
-                f"     Parameters: {parameter_summary(case['effective_parameters'])}",
-                (
-                    f"     HDF5: {availability(case['hdf5'].get('available'))}; "
-                    f"{case['hdf5'].get('path', 'path unavailable in inspection evidence')}; "
-                    f"hash verified {evidence(case['hdf5'].get('hash_verified_in_this_inspection'))}"
-                ),
-                f"     Solver environment: {solver_summary}",
-            ]
-        )
-    for name, campaign in report["campaigns"].items():
-        model = campaign["template"]
-        code_snapshot = campaign.get("generation_source_snapshot") or {}
-        invocation = campaign.get("generation_invocation") or {}
-        recorded_command = invocation.get("recorded_execution_command")
-        lines.extend(
-            [
-                "",
-                f"Source configuration: {name}; plan {availability(campaign.get('plan_available'))}",
-                f"  Generation values: {parameter_summary(campaign.get('effective_generation_values'))}",
-                f"  COMSOL model: {model.get('current_path', 'unavailable in inspection evidence')}",
-                (
-                    f"  Model SHA-256 {model.get('sha256', 'unavailable in inspection evidence')}; "
-                    f"bytes {availability(model.get('current_bytes_available'))}; "
-                    f"recorded-hash match {evidence(model.get('current_bytes_match_recorded_hash'))}"
-                ),
-                (
-                    "  Generation code snapshot: "
-                    f"{code_snapshot.get('path', 'unavailable in inspection evidence')}; "
-                    f"SHA-256 {code_snapshot.get('sha256', 'unavailable in inspection evidence')}"
-                ),
-                (f"  Recorded Generation command: {recorded_command if recorded_command is not None else 'not recorded'}"),
-                f"  Scientific Generation command: {invocation.get('scientific_command', 'unavailable in inspection evidence')}",
-                f"  Generation execution boundary: {invocation.get('execution_boundary', 'unavailable in inspection evidence')}",
-                (f"  Execution choices not recorded: {', '.join(invocation.get('execution_choices_not_recorded', [])) or 'none listed'}"),
-            ]
-        )
-    packages = producer["environment"].get("packages", {})
-    package_versions = ", ".join(f"{name} {version}" for name, version in packages.items()) or "unknown"
-    fingerprint = report["relevant_compatibility"].get("recorded_implementation_sha256", "unavailable in inspection evidence")
-    lines.extend(
-        [
-            "",
-            (f"Producing code snapshot: {producer['source_snapshot']['relative_path']}; SHA-256 {producer['source_snapshot']['sha256']}"),
-            (
-                f"  Snapshot {availability(recovery.get('available'))}; "
-                f"manifest verified {recovery.get('manifest_verified', 'not checked')}; "
-                f"tracked diff verified {recovery.get('tracked_diff_verified', 'not checked')}"
-            ),
-            (
-                f"  Base Git commit {availability(recovery.get('base_commit_available'))}; "
-                f"full modes recoverable {recovery.get('full_modes_recoverable', 'unknown')}"
-            ),
-            f"  Missing or changed retained files: {missing_files}",
-            (
-                f"Producing environment: Python {producer['environment'].get('python', 'unknown')}; "
-                f"platform {producer['environment'].get('platform', 'unknown')}; "
-                f"packages {package_versions}"
-            ),
-            (f"Implementation fingerprint: {fingerprint}"),
-            (
-                "Current interpreter admission: "
-                f"{report['relevant_compatibility'].get('current_interpreter_admission', 'unavailable in inspection evidence')}"
-            ),
-            "  Matching fingerprints are admission evidence; they do not prove scientific equivalence.",
-            "",
-            "Recorded recovery and rebuild commands (verbatim):",
-            f"  Restore producing source: {recovery.get('restore_command', 'unavailable in inspection evidence')}",
-            f"  {report['dependency_preparation']}",
-            f"  {report['regeneration']['path_mapping']}",
-            f"  Restore for rebuild: {report['regeneration']['restore_command']}",
-            f"  Rebuild Dataset: {report['regeneration']['dataset_rebuild_command']}",
-            "",
-            "Limits: inspection does not rehash the Dataset payload or HDF5 Sources.",
-            "  Fresh verification output depends on the original Source root; it is not a portable Source archive.",
-            f"  {report['regeneration']['environment_boundary']}",
-            f"  Source re-simulation: {report['regeneration']['source_regeneration']}",
-            f"Complete evidence: {json_command}",
-        ]
-    )
+        lines.append(f"Re-run Dataset plan (login node, from repo/; it submits its own driver job): {command}")
+    lines += ["", "Source cases, in Dataset order:"]
+    lines += [
+        f"  {number}. {case['package_case_id']} | {case['source']['source_name']} | {case['design']['design_kind']} "
+        f"position {case['design']['candidate_position']}, seed {case['design']['candidate_seed']}"
+        for number, case in enumerate(cases, 1)
+    ]
+    snapshot, environment = report["producer_evidence"]["source_snapshot"], report["producer_evidence"]["environment"]
+    lines += [
+        "",
+        *(f"Source plan of {name}: {plan['state']}, {plan['path']}" for name, plan in report["source_plans"].items()),
+        f"Code snapshot: {report['code_snapshot']['state']}, {report['code_snapshot']['path']} (base commit {snapshot['git_commit']})",
+        f"Environment: Python {environment['python']}, {environment['platform']}, "
+        + ", ".join(f"{name} {version}" for name, version in environment["packages"].items()),
+        f"Conversion code digest: {report['builder_identity']['implementation_sha256']}",
+        "The plans and the snapshot manifest were hashed; the payload and the Source HDF5 files were not. --json prints the complete report.",
+    ]
     return "\n".join(lines)
 
 
@@ -359,14 +228,15 @@ def format_run_summary(result: Mapping[str, Any], *, seconds: float) -> str:
         f"Split: {split}",
         "Failures:" + ("" if failures else " none"),
         *failures,
+        *_twin_pair_lines(manifest["source_outcomes"], manifest["source_case_identities"], missing_only=True),
         f"Duration: {duration}",
     ]
     return "\n".join(lines)
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Build the Dataset package build, inspection, and reconstruction CLI."""
-    parser = argparse.ArgumentParser(description="Build, inspect, or reconstruct immutable dataset packages")
+    """Build the Dataset package build and inspection CLI."""
+    parser = argparse.ArgumentParser(description="Build or inspect immutable dataset packages")
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="run/reuse one normal Dataset plan through Generation, fixed split and PT")
@@ -398,12 +268,7 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("task", help="Dataset task directory below 02_datasets (steady_flow or transient_drying)")
     inspect.add_argument("dataset_id")
     inspect.add_argument("--storage-root", type=Path)
-    inspect.add_argument("--json", action="store_true", help="emit the complete inspection evidence as JSON")
-
-    rebuild = commands.add_parser("rebuild", help="rebuild an exact selected Dataset into empty independent storage")
-    rebuild.add_argument("manifest", type=Path)
-    rebuild.add_argument("--storage-root", type=Path, required=True, help="retained original Source and snapshot dependencies")
-    rebuild.add_argument("--output-directory", type=Path, required=True, help="new verification output outside source and dependency storage")
+    inspect.add_argument("--json", action="store_true", help="print the complete report as JSON")
     return parser
 
 
@@ -471,28 +336,13 @@ def _run_plan(parser: argparse.ArgumentParser, arguments: argparse.Namespace) ->
 
 
 def main() -> int:
-    """Execute one Dataset plan run, inspection, or reconstruction command."""
+    """Execute one Dataset plan run or inspection command."""
     parser = _build_parser()
     arguments = parser.parse_args()
     if arguments.command == "run":
         return _run_plan(parser, arguments)
-    if arguments.command == "inspect":
-        result = inspect_dataset_package(
-            arguments.task,
-            arguments.dataset_id,
-            storage_root=arguments.storage_root,
-        )
-    elif arguments.command == "rebuild":
-        from .packages import dataset_packages_reproduction as reproduction  # noqa: PLC0415
-
-        result = reproduction.rebuild_dataset(arguments.manifest, storage_root=arguments.storage_root, output_directory=arguments.output_directory)
-    else:
-        message = f"Unsupported dataset package command: {arguments.command!r}."
-        raise RuntimeError(message)
-    if arguments.command == "inspect" and not arguments.json:
-        print(format_dataset_inspection(result))
-    else:
-        print(json.dumps(result, default=str, sort_keys=True, indent=2))
+    report = inspect_dataset_package(arguments.task, arguments.dataset_id, storage_root=arguments.storage_root)
+    print(json.dumps(report, sort_keys=True, indent=2) if arguments.json else format_dataset_inspection(report))
     return 0
 
 

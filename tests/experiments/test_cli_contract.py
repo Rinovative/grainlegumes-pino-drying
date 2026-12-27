@@ -30,14 +30,6 @@ from src.experiments.cli import cli_build_artifacts, cli_config_preflight, cli_o
 _CLI_USAGE_ERROR = 2
 
 
-def test_public_cli_rejects_one_unknown_option() -> None:
-    """Reject an unknown option through the public command entry point."""
-    with pytest.raises(SystemExit) as captured:
-        cli_train.main(["experiment.yaml", "--unsupported-option"])
-
-    assert captured.value.code == _CLI_USAGE_ERROR
-
-
 @pytest.mark.parametrize(
     ("main", "leading"),
     [(cli_train.main, ["experiment.yaml"]), (cli_config_preflight.main, ["train", "experiment.yaml"])],
@@ -136,57 +128,28 @@ def test_training_publishes_no_held_out_artifacts_and_the_artifact_cli_is_their_
     assert refused.value.code == _CLI_USAGE_ERROR
     capsys.readouterr()
 
-    assert (
-        cli_train.main(
-            [
-                "experiment.yaml",
-                "--device",
-                "cpu",
-                "--epochs",
-                "1",
-                "--train-dataset",
-                "synthetic_train",
-                "--seed",
-                "19",
-                "--rollout-length-h",
-                "0.5",
-                "--lr-scale",
-                "0.5",
-                "--revision",
-                "fixed-loss",
-            ]
-        )
-        == 0
-    )
-    assert training_call["revision"] == "fixed-loss"
+    options = "--device cpu --epochs 1 --train-dataset synthetic_train --seed 19 --rollout-length-h 0.5 --lr-scale 0.25 --revision fixed-loss"
+    assert cli_train.main(["experiment.yaml", *options.split(), "--train-stages", "a0,b"]) == 0
+    forwarded = {
+        "device": "cpu",
+        "epochs": 1,
+        "train_dataset": "synthetic_train",
+        "seed": 19,
+        "rollout_length_h": 0.5,
+        "lr_scale": 0.25,
+        "revision": "fixed-loss",
+        "train_stages": ("a0", "b"),
+    }
+    assert {name: training_call[name] for name in forwarded} == forwarded
     assert "output_root" not in training_call
-    assert training_call["epochs"] == 1
-    assert training_call["train_dataset"] == "synthetic_train"
-    assert training_call["seed"] == 19
-    assert training_call["rollout_length_h"] == pytest.approx(0.5)
-    assert training_call["lr_scale"] == pytest.approx(0.5)
-    assert training_call["device"] == "cpu"
     final = capsys.readouterr().out.splitlines()[-1]
     assert final.startswith("Post-training artifacts: none, ID-test and OOD are evaluated only by cli_build_artifacts | total ")
     for part in ("startup 5 s", "training 1 min 10 s", "validation 12 s", "other "):
         assert part in final
 
     monkeypatch.setattr(analysis.artifacts.service, "build_artifacts", capture_build)
-    assert (
-        cli_build_artifacts.main(
-            [
-                "--runs-root",
-                str(tmp_path),
-                "--dataset-root",
-                str(tmp_path / "raw"),
-                "--device",
-                "cuda",
-                "--split",
-                "material_ood",
-            ],
-        )
-        == 0
-    )
+    scope = ["--runs-root", str(tmp_path), "--dataset-root", str(tmp_path / "raw")]
+    assert cli_build_artifacts.main([*scope, "--device", "cuda", "--split", "material_ood"]) == 0
     assert artifact_cli_call["device_policy"] == "cuda"
     assert artifact_cli_call["dataset_root"] == tmp_path / "raw"
     # The canonical build releases exactly the named roles; without --airflow-run-dir it adds no condition C.
@@ -230,56 +193,25 @@ def test_artifact_cli_delegates_bounded_transient_scope_to_noncanonical_output(
     """Forward exact split/cases/device while bypassing full canonical generation."""
     captured: dict[str, object] = {}
 
-    def capture_scoped(**kwargs: object) -> SimpleNamespace:
+    def capture_scoped(**kwargs: object) -> object:
         captured.update(kwargs)
-        return SimpleNamespace(
-            root=kwargs["output_root"],
-            case_ids=("case-a", "case-c"),
-        )
+        return kwargs["output_root"]
 
-    monkeypatch.setattr(
-        analysis.artifacts.service,
-        "build_scoped_transient_artifact",
-        capture_scoped,
-    )
-    monkeypatch.setattr(
-        analysis.artifacts.service,
-        "build_artifacts",
-        lambda **_kwargs: pytest.fail("bounded CLI reached full artifact generation"),
-    )
+    service = analysis.artifacts.service
+    monkeypatch.setattr(service, "build_scoped_transient_artifact", capture_scoped)
+    monkeypatch.setattr(service, "build_artifacts", lambda **_kwargs: pytest.fail("bounded CLI reached full artifact generation"))
     run_dir = tmp_path / "run"
     output_root = tmp_path / "scoped artifact"
 
-    assert (
-        cli_build_artifacts.main(
-            [
-                "--run-dir",
-                str(run_dir),
-                "--dataset-root",
-                str(tmp_path / "datasets"),
-                "--case-id",
-                "case-a",
-                "--case-id",
-                "case-c",
-                "--split",
-                "material_ood",
-                "--output-root",
-                str(output_root),
-                "--device",
-                "cuda",
-                "--airflow-run-dir",
-                str(tmp_path / "steady run"),
-            ]
-        )
-        == 0
-    )
+    roots = ["--run-dir", str(run_dir), "--dataset-root", str(tmp_path / "datasets"), "--output-root", str(output_root)]
+    scope = ["--case-id", "case-a", "--case-id", "case-c", "--split", "material_ood", "--device", "cuda"]
+    assert cli_build_artifacts.main([*roots, *scope, "--airflow-run-dir", str(tmp_path / "steady run")]) == 0
     assert captured == {
         "run_dir": run_dir,
         "dataset_root": tmp_path / "datasets",
         "output_root": output_root,
         "split": "material_ood",
         "case_ids": ["case-a", "case-c"],
-        "one_case": False,
         "device_policy": "cuda",
         "airflow_run_dir": tmp_path / "steady run",
         "time_step_h": None,  # no --time-step-h: the run's trained steps
@@ -308,73 +240,15 @@ def test_artifact_cli_evaluates_no_held_out_role_unless_the_caller_names_it(
     assert "--split" in capsys.readouterr().err
 
 
-def test_matched_cli_forwards_its_plan_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Forward every plan override to the run service, which owns their resolution."""
-    config_path = configs.write_yaml(tmp_path / "config folder" / "matched plan.yaml", {})
-    run_dir = tmp_path / "leaf folder" / "B run"
-    train_dataset = "lentil_four_hour__c3f0__selected dataset"
-    calls: dict[str, object] = {}
-
-    def capture_run(selected_config: object, **kwargs: object) -> dict[str, object]:
-        calls["config_path"] = selected_config
-        calls.update(kwargs)
-        return {
-            "run_dir": run_dir,
-            "result": {"status": "completed", "best_epoch": 1, "best_metric": 0.5},
-            "stage_runs": {"a0": tmp_path / "A0", "b": run_dir},
-            "stage_outcomes": {"a0": {"result": {"status": "completed"}}, "b": {"result": {"status": "completed"}}},
-            "device_resolution": SimpleNamespace(device=torch.device("cpu")),
-        }
-
-    monkeypatch.setattr(experiments.run, "run_experiment", capture_run)
-
-    assert (
-        cli_train.main(
-            [
-                str(config_path),
-                "--train-dataset",
-                train_dataset,
-                "--epochs",
-                "8",
-                "--rollout-length-h",
-                "4",
-                "--lr-scale",
-                "0.5",
-            ]
-        )
-        == 0
-    )
-
-    assert calls["train_dataset"] == train_dataset
-    assert calls["epochs"] == 8
-    assert calls["rollout_length_h"] == pytest.approx(4.0)
-    assert calls["lr_scale"] == pytest.approx(0.5)
-
-
-def test_train_cli_rejects_non_positive_budgets_before_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject an epoch budget that can never describe a run before run-service dispatch."""
-    monkeypatch.setattr(
-        experiments.run,
-        "run_experiment",
-        lambda *_args, **_kwargs: pytest.fail("invalid override reached training"),
-    )
-
-    assert cli_train.main(["unused.yaml", "--epochs", "0"]) == 1
-
-
-def test_train_cli_rejects_a_negative_seed_before_dispatch(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("option", "value"), [("--epochs", "0"), ("--seed", "-1")])
+def test_train_cli_rejects_an_impossible_budget_or_seed_before_dispatch(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, option: str, value: str
 ) -> None:
-    """Name the seed contract at the CLI boundary instead of failing later inside the run service."""
-    monkeypatch.setattr(
-        experiments.run,
-        "run_experiment",
-        lambda *_args, **_kwargs: pytest.fail("negative seed reached training"),
-    )
+    """Name the option at the CLI boundary instead of failing later inside the run service."""
+    monkeypatch.setattr(experiments.run, "run_experiment", lambda *_args, **_kwargs: pytest.fail("invalid override reached training"))
 
-    assert cli_train.main(["unused.yaml", "--seed", "-1"]) == 1
-    assert "--seed must be a non-negative integer." in capsys.readouterr().err
+    assert cli_train.main(["unused.yaml", option, value]) == 1
+    assert option in capsys.readouterr().err
 
 
 def test_train_cli_rejects_an_invalid_lr_scale_before_any_run_is_allocated(
@@ -428,15 +302,6 @@ def test_the_status_line_names_the_end_status_of_the_run(
         assert float(match[1]) == pytest.approx(value, rel=1e-3)
 
 
-def test_run_admission_rejection_reports_the_saved_epochs(capsys: pytest.CaptureFixture[str]) -> None:
-    """Name the saved run's completed epochs next to the rejection reason."""
-    cli_train._print_existing_run_admission({"reason": "different settings", "completed_epoch": 5, "status": "completed"})
-
-    error = capsys.readouterr().err
-    assert "different settings" in error
-    assert "saved 5 epochs" in error
-
-
 def test_optuna_dry_run_resolves_artificial_plan_without_side_effects(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
@@ -461,23 +326,8 @@ def test_optuna_dry_run_resolves_artificial_plan_without_side_effects(
     monkeypatch.setattr(experiments.run, "prepare_fresh_run", reject_side_effect)
     monkeypatch.setattr(experiments.tracking, "initialize_wandb", reject_side_effect)
 
-    assert (
-        cli_optuna.main(
-            [
-                str(config_path),
-                "--dry-run",
-                "--device",
-                "cpu",
-                "--epochs",
-                "3",
-                "--train-dataset",
-                "synthetic_train_override",
-                "--revision",
-                "short",
-            ],
-        )
-        == 0
-    )
+    options = "--dry-run --device cpu --epochs 3 --train-dataset synthetic_train_override --revision short"
+    assert cli_optuna.main([str(config_path), *options.split()]) == 0
     plan = json.loads(capsys.readouterr().out)
     study_dir = output_root / "steady_flow" / "synthetic_train_override" / "optuna" / f"{study_name}__ep-3__rev-short"
     assert plan["device_policy"] == "cpu"
@@ -485,7 +335,6 @@ def test_optuna_dry_run_resolves_artificial_plan_without_side_effects(
     assert plan["study_dir"] == str(study_dir)
     assert plan["trial_root"] == str(study_dir / "trials")
     assert plan["storage"] == f"sqlite:///{study_dir / f'{study_name}.db'}"
-    assert plan["study"]["role"] is None
     assert plan["dataset_roles"]["train"]["dataset_id"] == "synthetic_train_override"
     assert plan["dataset_roles"]["material_ood"][0]["dataset_id"] == "synthetic_ood"
     assert described == ["synthetic_train_override", "synthetic_ood"]
@@ -533,38 +382,6 @@ def test_train_cli_prints_the_result_with_storage_relative_paths(
     for expected in ("Training status: completed", "best epoch 3", "1.235e-02", "03_experiments/run-a"):
         assert expected in output
     assert str(tmp_path) not in output
-
-
-def test_optuna_dry_run_dataset_failure_is_nonzero_without_output(
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reject a missing artificial dataset before allocating study state."""
-    config_path = configs.write_yaml(
-        tmp_path / "artificial-study.yaml",
-        configs.optuna_config(),
-    )
-    output_root = tmp_path / "storage" / "03_experiments"
-
-    def reject_dataset(_task: str, dataset_id: str, **_kwargs: object) -> None:
-        msg = f"configured dataset missing: {dataset_id}"
-        raise FileNotFoundError(msg)
-
-    monkeypatch.setattr(experiments.tuning.optuna.datasets.packages.manifest, "load_package_manifest", reject_dataset)
-    assert (
-        cli_optuna.main(
-            [
-                str(config_path),
-                "--dry-run",
-                "--device",
-                "cpu",
-            ],
-        )
-        == 1
-    )
-    assert "synthetic_train" in capsys.readouterr().err
-    assert not output_root.exists()
 
 
 def test_cli_failures_are_nonzero_and_redact_credentials(

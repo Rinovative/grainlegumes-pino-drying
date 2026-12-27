@@ -1,9 +1,7 @@
-"""Group canonical input-generated batches into scientific datasets.
+"""Present canonical input-generated batches as scientific datasets.
 
 Responsibilities:
-  - Discover manifest-admitted input batches without exposing completed raw
-  - Group sources by canonical batch identity and deduplicate exact cases
-  - Fail closed when one case-input identity binds conflicting case.json bytes or COMSOL input identities
+  - Discover manifest-admitted input batches without exposing completed raw, one dataset per batch of one campaign
   - Admit selected cases lazily, cache empirical dataset diagnostics, and keep the storage root the discovery read
   - Rate campaign candidates per material, declared sampling role (else domain profile) and origin, listed by material in
     the display order of the campaign's frozen plan (ID materials, then held-out test-only ones, each by display label) and
@@ -12,8 +10,8 @@ Responsibilities:
     design and outside every Sobol design size; label a point-list input batch and its means the same way
 
 Design principles:
-  - Dataset identity is independent of storage location
-  - Dataset means always use every unique discovered case in the dataset
+  - A dataset is identified by its task and batch storage name, so two campaigns of one scientific configuration stay apart
+  - Dataset means always use every discovered case in the dataset
   - Visible labels remain concise while selector values retain canonical keys
 
 This module does NOT:
@@ -22,7 +20,7 @@ This module does NOT:
 
 Notes:
   Discovery products:
-    - GenerationInputDatasetCatalog groups admitted input publications and loads case diagnostics lazily for selected views.
+    - GenerationInputDatasetCatalog holds the admitted input batches and loads case diagnostics lazily for selected views.
     - CampaignOutcomeCatalog is a separate candidate-lifecycle view joined to admitted input metadata; its rows do not change canonical input-dataset
       membership.
 
@@ -30,7 +28,6 @@ Notes:
 
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -44,7 +41,6 @@ from src import common
 from src.analysis.presentation import analysis_dataset_selection as dataset_selection
 from src.analysis.presentation import analysis_display_labels as display_labels
 from src.generation.cases import generation_cases_admission as admission
-from src.generation.cases import generation_cases_case as case_service
 from src.generation.cases.generation_cases_sampling import SOBOL_DESIGN_RECIPES
 from src.generation.contracts import generation_contracts_profiles as profiles
 from src.generation.contracts import generation_contracts_vocabulary as vocabulary
@@ -82,22 +78,20 @@ _RATE_KEYS: Final = ("material_family", "sampling_regime", "origin")
 
 @dataclass(frozen=True, slots=True)
 class GenerationInputDataset:
-    """Describe one canonical generation batch and its unique input cases."""
+    """Describe one admitted input batch of one campaign and its cases in case order."""
 
+    source: admission.InputSource
     profile_id: str
-    batch_id: str
     batch_storage_name: str
-    batch_identity: str
     material_family: str
     sampling_regime: str
     campaign_purpose: str
-    publications: tuple[admission.InputSource, ...]
     cases: tuple[admission.InputCaseReference, ...]
 
 
 def dataset_key(dataset: GenerationInputDataset) -> DatasetKey:
-    """Return the immutable profile-qualified canonical dataset key."""
-    return dataset.profile_id, dataset.batch_identity
+    """Return the immutable profile-qualified storage name of one dataset; campaigns of one configuration share a batch identity, never this."""
+    return dataset.profile_id, dataset.batch_storage_name
 
 
 def case_key(
@@ -105,7 +99,7 @@ def case_key(
     reference: admission.InputCaseReference,
 ) -> CaseKey:
     """Return one dataset-qualified immutable case-input key."""
-    return dataset.profile_id, dataset.batch_identity, reference.case_input_id
+    return (*dataset_key(dataset), reference.case_input_id)
 
 
 def case_display_label(reference: admission.InputCaseReference) -> str:
@@ -113,161 +107,17 @@ def case_display_label(reference: admission.InputCaseReference) -> str:
     return str(reference.case_index)
 
 
-def _metadata_fingerprint(
-    value: object,
-) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
-    """Return deterministic parameter-presentation metadata evidence."""
-    if value is None:
-        return ()
-    if not isinstance(value, Mapping):
-        msg = "Parameter metadata must be mapping-shaped."
-        raise TypeError(msg)
-    result = []
-    for name, entry in sorted(
-        value.items(),
-        key=lambda item: str(item[0]),
-    ):
-        if not isinstance(entry, Mapping):
-            msg = "Parameter metadata entries must be mapping-shaped."
-            raise TypeError(msg)
-        result.append(
-            (
-                str(name),
-                tuple(sorted((str(key), str(item)) for key, item in entry.items())),
-            )
-        )
-    return tuple(result)
-
-
-def _persisted_case_fingerprint(
-    reference: admission.InputCaseReference,
-) -> tuple[str, tuple[tuple[str, int, str], ...]]:
-    """Fingerprint one duplicate case by its payload bytes and canonical COMSOL input identities, never by stored-container bytes."""
-    # Each duplicate is hashed against its own recorded store integrity, so a corrupt copy can never be discarded unread;
-    # the kept copy is fully admitted when it is read.
-    if case_service.measure_input_store(reference.case_directory) != reference.store_identity:
-        msg = f"Duplicate input-generated case disagrees with its recorded storage integrity: {reference.case_directory}"
-        raise ValueError(msg)
-    payload_path = reference.case_directory / "case.json"
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-    declared = payload.get("input_files")
-    if not isinstance(declared, dict):
-        msg = "Duplicate input-generated case lacks declared input-file identities."
-        raise TypeError(msg)
-    files = []
-    for filename, identity in sorted(declared.items()):
-        if not isinstance(filename, str) or not isinstance(identity, dict) or set(identity) != {"sha256", "size_bytes"}:
-            msg = "Duplicate input-generated file identity is malformed."
-            raise TypeError(msg)
-        files.append((filename, identity["size_bytes"], identity["sha256"]))
-    return common.serialization.file_sha256(payload_path), tuple(files)
-
-
-def _assert_duplicate_equivalent(
-    first: admission.InputCaseReference,
-    second: admission.InputCaseReference,
-) -> None:
-    """Reject one repeated case-input identity with conflicting evidence."""
-    first_metadata = (
-        first.profile_id,
-        first.batch_id,
-        first.batch_storage_name,
-        first.batch_identity,
-        first.material_family,
-        first.sampling_regime,
-        first.campaign_purpose,
-        first.case_id,
-        first.case_index,
-        first.case_input_id,
-        first.simulation_case_id,
-        _metadata_fingerprint(first.parameter_metadata),
-    )
-    second_metadata = (
-        second.profile_id,
-        second.batch_id,
-        second.batch_storage_name,
-        second.batch_identity,
-        second.material_family,
-        second.sampling_regime,
-        second.campaign_purpose,
-        second.case_id,
-        second.case_index,
-        second.case_input_id,
-        second.simulation_case_id,
-        _metadata_fingerprint(second.parameter_metadata),
-    )
-    if first_metadata != second_metadata or _persisted_case_fingerprint(first) != _persisted_case_fingerprint(second):
-        msg = f"Conflicting input-generated sources bind the same case-input identity {first.case_input_id!r}."
-        raise ValueError(msg)
-
-
-def _build_dataset(
-    publications: tuple[admission.InputSource, ...],
-) -> GenerationInputDataset:
-    """Merge exact input-generated sources into one canonical dataset."""
-    first = publications[0]
-    contract = (
-        first.profile_id,
-        first.batch_id,
-        first.batch_storage_name,
-        first.batch_identity,
-        first.material_family,
-        first.sampling_regime,
-        first.campaign_purpose,
-    )
-    if any(
-        (
-            source.profile_id,
-            source.batch_id,
-            source.batch_storage_name,
-            source.batch_identity,
-            source.material_family,
-            source.sampling_regime,
-            source.campaign_purpose,
-        )
-        != contract
-        for source in publications[1:]
-    ):
-        msg = "Input-generated sources grouped as one dataset disagree on canonical batch metadata."
-        raise ValueError(msg)
-    unique: dict[str, admission.InputCaseReference] = {}
-    indices: dict[int, str] = {}
-    for source in publications:
-        for reference in source.cases:
-            previous = unique.get(reference.case_input_id)
-            if previous is not None:
-                _assert_duplicate_equivalent(previous, reference)
-                continue
-            previous_identity = indices.get(reference.case_index)
-            if previous_identity is not None and previous_identity != reference.case_input_id:
-                msg = "One canonical dataset case index binds conflicting case-input identities."
-                raise ValueError(msg)
-            indices[reference.case_index] = reference.case_input_id
-            unique[reference.case_input_id] = reference
-    cases = tuple(
-        sorted(
-            unique.values(),
-            key=lambda reference: (
-                reference.case_index,
-                reference.case_input_id,
-            ),
-        )
-    )
-    if not cases:
-        msg = "A generation-input dataset has no input-generated cases."
-        raise ValueError(msg)
-    # A point list's support batches (``test``, ``parameter_ood``) are bookkeeping, not Sobol regimes: its datasets carry one label.
-    regime = contract[5] if first.design_recipe in SOBOL_DESIGN_RECIPES else display_labels.POINT_LIST_REGIME
+def _build_dataset(source: admission.InputSource) -> GenerationInputDataset:
+    """Return the dataset of one discovered source."""
     return GenerationInputDataset(
-        profile_id=contract[0],
-        batch_id=contract[1],
-        batch_storage_name=contract[2],
-        batch_identity=contract[3],
-        material_family=contract[4],
-        sampling_regime=regime,
-        campaign_purpose=contract[6],
-        publications=publications,
-        cases=cases,
+        source=source,
+        profile_id=source.profile_id,
+        batch_storage_name=source.batch_storage_name,
+        material_family=source.material_family,
+        # A point list's support batches (``test``, ``parameter_ood``) are bookkeeping, not Sobol regimes: its datasets carry one label.
+        sampling_regime=source.sampling_regime if source.design_recipe in SOBOL_DESIGN_RECIPES else display_labels.POINT_LIST_REGIME,
+        campaign_purpose=source.campaign_purpose,
+        cases=source.cases,
     )
 
 
@@ -284,10 +134,10 @@ class GenerationInputDatasetCatalog:
         storage_root: Path | None = None,
     ) -> None:
         """
-        Group one manifest-first input discovery into scientific datasets.
+        Take every input batch of one manifest-first discovery as one dataset.
 
         Completed-raw sources are deliberately excluded. Dataset membership is
-        never truncated because every empirical mean must use all unique cases.
+        never truncated because every empirical mean must use all its cases.
         ``storage_root`` is the root the discovery read, from which views write
         input locations; a catalog built from discovery evidence alone has none.
         """
@@ -301,25 +151,9 @@ class GenerationInputDatasetCatalog:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 msg = f"{name} must be a positive integer."
                 raise ValueError(msg)
-        input_sources = tuple(source for source in discovery.sources if source.source_kind == "input_generated" and source.cases)
-        identities = tuple(source.source_id for source in input_sources)
-        if len(identities) != len(set(identities)):
-            msg = "Input-batch discovery contains duplicate source IDs."
-            raise ValueError(msg)
-        grouped: OrderedDict[
-            DatasetKey,
-            list[admission.InputSource],
-        ] = OrderedDict()
-        for source in input_sources:
-            key = (source.profile_id, source.batch_identity)
-            grouped.setdefault(key, []).append(source)
         self.outcomes = outcomes or CampaignOutcomeCatalog(())
         self.storage_root = storage_root
-        self._datasets = tuple(_build_dataset(tuple(publications)) for publications in grouped.values())
-        keys = tuple(dataset_key(dataset) for dataset in self._datasets)
-        if len(keys) != len(set(keys)):
-            msg = "Generation-input datasets have duplicate canonical identities."
-            raise ValueError(msg)
+        self._datasets = tuple(_build_dataset(source) for source in discovery.sources if source.source_kind == "input_generated" and source.cases)
         empty_issues = tuple(
             admission.InputDiscoveryIssue(
                 source.source_id,
@@ -367,7 +201,7 @@ class GenerationInputDatasetCatalog:
                 material_family=dataset.material_family,
                 sampling_regime=dataset.sampling_regime,
                 campaign_purpose=dataset.campaign_purpose,
-                batch_identity=dataset.batch_identity,
+                source_identity=dataset.source.source_id.removeprefix("input-"),
             )
             for dataset in datasets
         )
@@ -471,18 +305,13 @@ def discover_generation_input_datasets(
     max_cached_datasets: int = DEFAULT_MAX_CACHED_DATASETS,
 ) -> GenerationInputDatasetCatalog:
     """
-    Discover every valid input batch once and group canonical datasets.
+    Discover every valid input batch once, each as one dataset.
 
     Discovery is performed when the notebook cell executes. It never refreshes,
     generates inputs, or admits completed-raw publications.
     """
     root = common.paths.get_storage_root(storage_root=storage_root).expanduser().resolve()
-    discovery = admission.discover_input_batches(
-        root,
-        max_sources=None,
-        max_cases_per_source=None,
-        validation_depth="evidence",
-    )
+    discovery = admission.discover_input_batches(root, validation_depth="evidence")
     return GenerationInputDatasetCatalog(
         discovery,
         max_cached_cases=max_cached_cases,
@@ -602,11 +431,8 @@ def campaign_outcome_table(rows: Iterable[Mapping[str, Any]]) -> tables.Campaign
 
 def dataset_campaign(dataset: GenerationInputDataset) -> tuple[str, str]:
     """Return the (task, Source name) of the campaign that owns ``dataset``, decoded from its validated batch locator."""
-    parts = common.paths.campaign_batch_parts(dataset.batch_storage_name)
-    if parts is None:
-        msg = f"Generation-input dataset has no campaign batch locator: {dataset.batch_storage_name!r}."
-        raise ValueError(msg)
-    return parts[0], parts[1]
+    task, source_name, _material, _regime = common.paths.campaign_batch_parts(dataset.batch_storage_name)
+    return task, source_name
 
 
 def _rate_group(row: Mapping[str, Any]) -> tuple[str, str, str]:

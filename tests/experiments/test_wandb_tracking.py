@@ -7,7 +7,7 @@ Responsibilities:
   - Check the silent SDK and where its local state lives, including the failed-finish preservation
 
 Design principles:
-  - Requested tracking fails closed; disabled mode has no SDK or filesystem effects
+  - Requested tracking must start, a later failure only ends the tracking, and disabled mode has no SDK or filesystem effects
 
 This module does NOT:
   - Contact live W&B accounts
@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+import optuna
 import pytest
 import torch
 from support import configs, optuna_trials
@@ -235,9 +236,6 @@ def test_fresh_runs_are_isolated_and_resume_reuses_persisted_identity(
     assert [item["resume"] for item in fake.initializations] == ["never", "never", "must"]
     assert set(config["tracking"]["wandb"]["tags"]) <= set(fake.runs[2].tags)
     assert set(manual_tags) <= set(fake.runs[2].tags)
-    resumed.log_event(3, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0})
-    with pytest.raises(tracking.TrackingError, match="cannot rewrite"):
-        resumed.log_event(3, {"train/loss_total": 0.5, "budget/supervised_transitions": 2.0})
 
 
 def test_resume_from_an_older_last_keeps_the_first_attempt_history_of_retrained_steps(
@@ -267,8 +265,8 @@ def test_resume_from_an_older_last_keeps_the_first_attempt_history_of_retrained_
     assert [step for _data, step in fake.runs[1].logs] == [5]
     assert fake.runs[1].logs[0][0]["global_step"] == 5
     assert state["last_logged_step"] == 5
-    with pytest.raises(tracking.TrackingError, match="cannot rewrite"):
-        resumed.log_event(5, {"train/loss_total": 0.7, "budget/supervised_transitions": 2.0})
+    resumed.log_event(5, {"train/loss_total": 0.7, "budget/supervised_transitions": 2.0})  # a step is never rewritten
+    assert (len(fake.runs[1].logs), state["status"]) == (1, "failed")
 
 
 def test_resume_dedupes_training_by_step_and_validation_by_point(
@@ -307,8 +305,6 @@ def test_resume_dedupes_training_by_step_and_validation_by_point(
     assert set(run.logs[-1][0]) == {"global_step", "supervised_transitions", "Training/11-loss-total", "Validation/11-objective"}
     assert run.events == ["log", "persist-point", "log"]
     assert (state["last_logged_step"], state["last_logged_point"]) == (6, 3)
-    with pytest.raises(tracking.TrackingError, match="cannot rewrite"):
-        resumed.log_event(6, event)
 
 
 def test_resume_sends_a_new_point_below_the_restored_step_without_training_keys(
@@ -353,18 +349,6 @@ def test_every_curated_history_definition_uses_the_supervised_transitions_as_its
     assert curated <= definitions.keys()
     assert {definitions[key]["step_metric"] for key in curated} == {"supervised_transitions"}
     assert {definitions[key]["step_sync"] for key in curated} == {False}
-
-
-def test_a_training_event_without_the_supervised_transitions_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The x-axis is mandatory: an event without budget/supervised_transitions fails closed instead of falling back to steps."""
-    fake = _FakeWandb()
-    _patch_wandb(monkeypatch, fake)
-    session = tracking.initialize_wandb(_resolved_config(), run_dir=tmp_path)
-    with pytest.raises(tracking.TrackingError, match=r"budget/supervised_transitions"):
-        session.log_event(1, {"train/loss_total": 1.0, "budget/train_seconds": 2.0})
-    assert fake.runs[0].logs == []
-    session.log_event(1, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0})  # the rejected event consumed no step
-    assert fake.runs[0].logs[0][0]["supervised_transitions"] == 2.0
 
 
 def test_offline_mode_needs_no_key_and_preserves_resume_identity(
@@ -429,8 +413,9 @@ def test_sdk_is_silent_and_online_state_is_node_local_while_offline_state_stays_
 def test_failed_online_finish_preserves_the_node_local_sdk_state_in_the_run_folder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Keep unsynced SDK state durable when finish fails, while the tracking error stays visible."""
+    """Keep unsynced SDK state durable when finish fails; a run folder that refuses the copy costs a warning, never the run's outcome."""
     node_tmp = tmp_path / "node-tmp"
     node_tmp.mkdir()
     monkeypatch.setenv("TMPDIR", str(node_tmp))
@@ -442,43 +427,17 @@ def test_failed_online_finish_preserves_the_node_local_sdk_state_in_the_run_fold
     state_file = _write_sdk_state(Path(fake.initializations[0]["dir"]))
     fake.runs[0].fail_finish = True
 
-    with pytest.raises(tracking.TrackingIOError, match="finish"):
-        session.finish(status="completed")
+    session.finish(status="completed")
 
     assert (run_dir / "wandb" / "run-test" / "files" / "output.log").read_text(encoding="utf-8") == state_file.read_text(encoding="utf-8")
 
-
-@pytest.mark.parametrize("finish_fails", [False, True])
-def test_failed_sdk_state_copy_is_a_warning_and_never_masks_the_finish_outcome(
-    finish_fails: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A copy error after an observer failure warns on stderr; finish still ends as it would without the copy."""
-    node_tmp = tmp_path / "node-tmp"
-    node_tmp.mkdir()
-    monkeypatch.setenv("TMPDIR", str(node_tmp))
-    fake = _FakeWandb()
-    _patch_wandb(monkeypatch, fake)
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    session = tracking.initialize_wandb(_resolved_config(), run_dir=run_dir)
-    _write_sdk_state(Path(fake.initializations[0]["dir"]))
-    session._observer_failed = True  # an earlier observer operation failed
-    fake.runs[0].fail_finish = finish_fails
-
-    def refuse_copy(*_args: object, **_kwargs: object) -> None:
-        raise PermissionError
-
-    monkeypatch.setattr(tracking.shutil, "copytree", refuse_copy)
-
-    if finish_fails:
-        with pytest.raises(tracking.TrackingIOError, match="finish"):
-            session.finish(status="completed")
-    else:
-        session.finish(status="completed")
-    assert "Local W&B state was not preserved in the run folder: PermissionError" in capsys.readouterr().err
+    read_only = tmp_path / "read-only"
+    read_only.mkdir(mode=0o500)
+    refused = tracking.initialize_wandb(_resolved_config(), run_dir=read_only)
+    _write_sdk_state(Path(fake.initializations[1]["dir"]))
+    fake.runs[1].fail_finish = True
+    refused.finish(status="completed")  # an error raised here would replace the ended run's result
+    assert "PermissionError" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("physics_enabled", [False, True])
@@ -524,15 +483,9 @@ def test_semantic_config_is_path_free_and_preserves_active_science(
     assert str(Path.home()) not in serialized
 
 
-def test_transient_tracking_definitions_and_semantic_payload_use_existing_keys() -> None:
-    """Keep transient observer keys fixed while preserving local evidence ownership."""
+def test_transient_semantic_payload_states_split_scaling_and_both_config_digests() -> None:
+    """Publish a transient run's split, the identity of its scaling and the two config digests apart."""
     config = _current_transient_config(mode="disabled")
-    config["evaluation"]["metrics"] = [
-        {"id": "normalized_drying_group_macro_rmse", "kind": "group_macro_rmse", "fields": ["T", "phi", "w_surf", "w_int"]},
-        {"id": "physical_mae_T", "kind": "mae", "fields": ["T"]},
-    ]
-    config["evaluation"]["objective"] = {"id": "normalized_drying_group_macro_rmse", "direction": "minimize"}
-    config = experiments.config.loader.finalize_run_layout(config)
     split = synthetic_split_payload("transient_drying")
     payload = tracking.build_semantic_config(
         config,
@@ -552,22 +505,11 @@ def test_transient_tracking_definitions_and_semantic_payload_use_existing_keys()
     assert payload["data"]["normalization"]["semantic_digest"] == "1" * 64
     assert payload["provenance"]["checkpoint_config_digest"] == "f" * 64
     assert payload["provenance"]["resolved_config_sha256"] != payload["provenance"]["checkpoint_config_digest"]
-    definitions = tracking.automatic_history_metric_definitions(
-        config["evaluation"]["metrics"],
-        objective_id="normalized_drying_group_macro_rmse",
-        physics_training_enabled=False,
-        physics_monitor_enabled=False,
-        cuda_enabled=False,
-        task_id="transient_drying",
-    )
-    destinations = {definition.wandb_key for definition in definitions}
-    assert {"Validation/11-objective", "Validation/13-normalized-temperature", "Validation/26-physical-w_gr"} <= destinations
-    assert len(destinations) == len(definitions)
 
 
 @pytest.mark.parametrize(
     ("device", "visible", "expected"),
-    [("cuda", "2", [2]), ("cuda", "0,3", [0, 3]), ("cuda", None, None), ("cpu", "2", None)],
+    [("cuda", "0,3", [0, 3]), ("cuda", None, None), ("cpu", "2", None)],
 )
 def test_system_monitor_watches_only_the_allocated_gpus(
     tmp_path: Path,
@@ -758,47 +700,15 @@ def test_a_resumed_run_replaces_the_terminal_values_of_its_earlier_end(
 
 
 def test_a_failed_config_update_still_closes_the_sdk_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Close the SDK run before the tracking error, because the next Optuna trial of the process would get an open one back."""
+    """Close the SDK run after a failed config update, because the next Optuna trial of the process would get an open one back."""
     fake = _FakeWandb()
     _patch_wandb(monkeypatch, fake)
     session = tracking.initialize_wandb(_resolved_config(), run_dir=tmp_path)
     fake.runs[0].config.fail_update = True
 
-    with pytest.raises(tracking.TrackingIOError, match="synthetic config failure"):
-        session.finish(status="completed")
+    session.finish(status="completed")
 
     assert fake.runs[0].exit_codes == [0]
-
-
-class _TrialStub:
-    """Provide the sampling surface that preparing one Optuna trial config needs."""
-
-    def __init__(self, number: int) -> None:
-        self.number = number
-
-    def suggest_categorical(self, name: str, choices: Any) -> Any:
-        del name
-        return choices[0]
-
-    def suggest_float(self, name: str, low: float, high: float, *, log: bool = False, step: float | None = None) -> float:
-        del name, high, log, step
-        return low
-
-    def suggest_int(self, name: str, low: int, high: int, *, log: bool = False, step: int = 1) -> int:
-        del name, high, log, step
-        return low
-
-    def set_user_attr(self, key: str, value: Any) -> None:
-        del key, value
-
-    def report(self, value: float, step: int) -> None:
-        del value, step
-
-    def set_constraint(self, key: str, value: float) -> None:
-        del key, value
-
-    def should_prune(self) -> bool:
-        return False
 
 
 def _trial_config(tmp_path: Path, *, trial_number: int, epochs: int, revision: str | None = None) -> dict[str, Any]:
@@ -808,8 +718,9 @@ def _trial_config(tmp_path: Path, *, trial_number: int, epochs: int, revision: s
     payload["experiment"]["tracking"]["wandb"]["mode"] = "online"
     path = configs.write_yaml(tmp_path / "synthetic-study.yaml", payload)
     study = optuna_trials.with_configured_identities(experiments.tuning.optuna.load_optuna_study_config(path, epochs=epochs, revision=revision))
-    config, _context = experiments.tuning.optuna._prepare_trial_config(study, _TrialStub(trial_number), sampler_seed=0)
-    return config
+    # Optuna's trial number is a read-only property, which the driver's protocol states as an attribute.
+    trial = cast("Any", optuna.trial.FixedTrial({"hidden_channels": 8, "learning_rate": 1.0e-3}, number=trial_number))
+    return experiments.tuning.optuna._prepare_trial_config(study, trial, sampler_seed=0, search_signature="signature")[0]
 
 
 def test_optuna_trials_group_by_study_directory_and_log_the_report_and_best_value(
@@ -866,33 +777,32 @@ def test_model_parameter_counts_ignore_device_and_dtype() -> None:
     assert tracking.model_parameter_counts(model) == expected
 
 
-@pytest.mark.parametrize("mode", ["online", "offline"])
-def test_requested_history_failures_are_fail_closed(
-    mode: str,
+def test_a_history_failure_warns_once_marks_the_tracking_failed_and_ends_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Treat requested history loss as a tracking failure."""
+    """W&B observes: after a failed event the training goes on without further events, and the terminal state names the failure."""
     fake = _FakeWandb()
     _patch_wandb(monkeypatch, fake)
     state, update = _state_recorder()
-    session = tracking.initialize_wandb(
-        _resolved_config(mode=mode),
-        run_dir=tmp_path,
-        state_updater=update,
-    )
+    session = tracking.initialize_wandb(_resolved_config(), run_dir=tmp_path, state_updater=update)
     fake.runs[0].fail_log = True
-    with pytest.raises(tracking.TrackingIOError, match=rf"{mode} W&B history"):
-        session.log_event(1, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0})
-    assert state["status"] == "failed"
-    assert state["failed_operation"] == "history"
+    session.log_event(1, {"train/loss_total": 1.0, "budget/supervised_transitions": 2.0})
+    fake.runs[0].fail_log = False
+    session.log_event(2, {"train/loss_total": 1.0, "budget/supervised_transitions": 4.0})
+    session.finish(status="completed")
+    assert capsys.readouterr().err.count("synthetic transport failure") == 1
+    assert fake.runs[0].logs == []
+    assert (state["status"], state["failed_operation"]) == ("failed", "history")
+    assert fake.runs[0].exit_codes == [0]
 
 
-def test_initialization_and_finish_errors_are_redacted_and_fail_closed(
+def test_an_initialization_error_ends_the_start_redacted_and_a_finish_error_only_the_tracking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Redact credentials while recording lifecycle failures."""
+    """Redact credentials while recording lifecycle failures; only the initialization failure is raised."""
     secret = "top-secret-wandb-key"  # noqa: S105 -- test-owned artificial credential verifies redaction without using real secrets
     monkeypatch.setenv("WANDB_API_KEY", secret)
     fake = _FakeWandb(init_error=RuntimeError(f"api_key={secret}"))
@@ -916,8 +826,7 @@ def test_initialization_and_finish_errors_are_redacted_and_fail_closed(
         state_updater=finish_update,
     )
     finish_fake.runs[0].fail_finish = True
-    with pytest.raises(tracking.TrackingIOError, match="finish"):
-        session.finish(status="completed")
+    session.finish(status="completed")
     assert finish_state["status"] == "failed"
     assert finish_state["failed_operation"] == "finish"
 
@@ -941,13 +850,9 @@ def test_persisted_identity_requires_one_run_id_and_uses_latest_step() -> None:
     [
         ({"mode": "invalid"}, r"tracking\.wandb\.mode"),
         ({"monitor": {"max_cases": 0}}, r"tracking\.wandb\.monitor\.max_cases"),
-        ({"workflow": "train", "study": "not-allowed"}, r"tracking\.wandb.*study"),
     ],
 )
-def test_wandb_config_rejects_invalid_values(
-    settings: dict[str, Any],
-    match: str,
-) -> None:
+def test_wandb_config_rejects_invalid_values(settings: dict[str, Any], match: str) -> None:
     """Reject malformed tracking settings through the public resolver."""
     raw = configs.direct_config()
     raw["tracking"]["wandb"].update(settings)

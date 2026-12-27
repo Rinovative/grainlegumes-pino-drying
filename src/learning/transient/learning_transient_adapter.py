@@ -316,8 +316,10 @@ class TransientTrainingAdapter:
         length = batch.rollout_length
         unbounded, clamped_cells = rollout.physical_prediction, None
         if self.tensorizer.nonnegative_water:
-            # The bound counters see each state before the water bound, so they still count what the network predicted.
-            unbounded = torch.cat((batch.state.unsqueeze(1), rollout.physical_prediction[:, :-1]), dim=1) + rollout.decoded_delta
+            # The bound counters see each state before the water bound, so they still count what the network predicted. The tensorizer
+            # forms it from the raw output again: the increment of a predicted state is rounded and does not give a small negative one back.
+            current = torch.cat((batch.state.unsqueeze(1), rollout.physical_prediction[:, :-1]), dim=1)
+            unbounded, _ = self.tensorizer.unbounded_next_state(current, rollout.scaled_delta)
             clamped = (unbounded < 0.0) & unbounded.isfinite()
             clamped_cells = {name: int(clamped[:, :, _STATE_FIELDS.index(name)].sum().item()) for name in ("w_surf", "w_int")}
         # Completeness is the autonomous trajectory's alone; the one-step view is a diagnostic. The standardized view of a
@@ -338,9 +340,6 @@ class TransientTrainingAdapter:
 
     def record_optimizer_work(self, work: training_adapter.OptimizerWork) -> None:
         """Forward only reported completed optimizer work to the controller."""
-        if not isinstance(work, training_adapter.OptimizerWork):
-            msg = "work must be an OptimizerWork."
-            raise TypeError(msg)
         self.spec.controller.record_completed_work(
             microbatches=work.microbatches,
             processed_target_transitions=work.processed_target_transitions,
@@ -358,20 +357,7 @@ class TransientTrainingAdapter:
 
     def record_within_budget_evaluation(self, metric: float, *, epoch_index: int) -> None:
         """Record one eligible finite selection metric."""
-        if not isinstance(metric, (int, float)) or not math.isfinite(float(metric)):
-            msg = "Within-budget evaluation metric must be finite."
-            raise ValueError(msg)
-        self.spec.controller.record_within_budget_evaluation(float(metric), epoch_index=epoch_index)
-
-    def validate_terminal_state(self, *, best_metric: float | None, best_epoch: int | None) -> None:
-        """Require the selected checkpoint to be the best validation within the completed stage budget."""
-        controller = self.spec.controller
-        if controller.best_within_budget_metric is None or controller.best_within_budget_epoch is None:
-            msg = "Transient training has no selected metric at or before its budget boundary."
-            raise RuntimeError(msg)
-        if best_metric != controller.best_within_budget_metric or best_epoch != controller.best_within_budget_epoch + 1:
-            msg = "Selected transient checkpoint disagrees with stage-budget evidence."
-            raise RuntimeError(msg)
+        self.spec.controller.record_within_budget_evaluation(metric, epoch_index=epoch_index)
 
     def telemetry_state(self) -> dict[str, float | int | bool | None]:
         """Return compact stage, stage-budget and, in Stage B, curriculum telemetry."""
@@ -412,30 +398,15 @@ class TransientTrainingAdapter:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore exact matching adapter continuation state; a state with other entries than this stage saves is refused."""
-        if not isinstance(state, dict) or set(state) != set(self.state_dict()) or state["spec_digest"] != self.spec.digest:
+        """Restore exact adapter continuation state; a state of another specification or with other entries than this stage saves is refused."""
+        if set(state) != set(self.state_dict()) or state["spec_digest"] != self.spec.digest:
             msg = "Saved transient adapter state conflicts with the configured semantic specification."
             raise ValueError(msg)
-        if not isinstance(state["controller"], Mapping) or not isinstance(state.get("curriculum", {}), Mapping):
-            message = "Saved transient adapter controller and curriculum state must be mappings."
-            raise TypeError(message)
-        origin_values = (state["last_origin_min"], state["last_origin_max"])
-        if any(value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0) for value in origin_values):
-            msg = "Saved transient origin evidence must be null or non-negative integers."
-            raise ValueError(msg)
-        if (origin_values[0] is None) != (origin_values[1] is None) or (origin_values[0] is not None and origin_values[0] > origin_values[1]):
-            msg = "Saved transient origin evidence is inconsistent."
-            raise ValueError(msg)
-        controller_clone = _clone_controller(self.spec.controller)
-        controller_clone.load_state_dict(state["controller"])
+        self.spec.controller.load_state_dict(state["controller"])
         if self.start_noise is not None:
             self.start_noise.generator.set_state(state["start_state_noise"])
-        if self.curriculum_state is not None and self.spec.curriculum is not None:
-            curriculum_clone = RolloutCurriculumState.create(self.spec.curriculum, seed=_seed(self.spec))
-            curriculum_clone.load_state_dict(self.curriculum_state.state_dict())
-            curriculum_clone.load_state_dict(state["curriculum"])
-            self.curriculum_state.load_state_dict(curriculum_clone.state_dict())
-        self.spec.controller.load_state_dict(controller_clone.state_dict())
+        if self.curriculum_state is not None:
+            self.curriculum_state.load_state_dict(state["curriculum"])
         self._last_origin_min = state["last_origin_min"]
         self._last_origin_max = state["last_origin_max"]
 
@@ -446,15 +417,6 @@ def _seed(spec: TransientTrainingSpec) -> int:
         msg = "A transient curriculum needs its seed."
         raise ValueError(msg)
     return spec.curriculum_seed
-
-
-def _clone_controller(controller: MatchedComputeController) -> MatchedComputeController:
-    """Return one independently mutable controller with matching current state."""
-    payload = dict(controller.state_dict())
-    handoff = payload["teacher_handoff"]
-    if handoff is not None:
-        payload["teacher_handoff"] = TeacherHandoffIdentity.from_mapping(handoff)
-    return MatchedComputeController(**payload)
 
 
 def _move_to_device(value: Any, device: torch.device) -> Any:
@@ -760,9 +722,6 @@ def build_transient_training_adapter(
     if (training.get("start_state_noise", 0.0) > 0.0) != (start_noise is not None):
         msg = "Exactly a stage with a positive training.start_state_noise is built with its fitted noise."
         raise ValueError(msg)
-    if (arm == "A1") != (matched_receipt_sha256 is not None):
-        msg = "Exactly A1 is built with an admitted exact B time receipt."
-        raise ValueError(msg)
     controller = MatchedComputeController(
         arm=arm,
         stage=stage,
@@ -779,5 +738,6 @@ def build_transient_training_adapter(
         time_steps_h=tuple(data["time_steps_h"]),
         trajectory_window_h=trajectory_window_h,
     )
-    tensorizer = TransientTensorizer(tensorizer_spec, scaling.to(device), nonnegative_water=bool(config["model"]["nonnegative_water"]))
+    model = config["model"]
+    tensorizer = TransientTensorizer(tensorizer_spec, scaling.to(device), nonnegative_water=model["nonnegative_water"], output=model["output"])
     return TransientTrainingAdapter(tensorizer=tensorizer, spec=spec, start_noise=start_noise)

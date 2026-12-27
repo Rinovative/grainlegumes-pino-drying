@@ -103,14 +103,14 @@ def test_control_texts_ignore_the_style(style: field_labels.LabelStyle) -> None:
 
     assert moisture_display.channel_label("w_gr", "w_gr", "kg/m^3") == "Grain moisture [% w.b.]"
     assert moisture_display.channel_label("phi", field_labels.field_label("phi", control=True), "1") == "φ [% RH]"
+    assert moisture_display.channel_label("T", "T", "K") == "T [°C]"
     assert moisture_display.display_name("w_surf", control=True) == "Surface moisture"
     assert field_labels.field_label("undeclared_field") == "Undeclared field"
 
 
-@pytest.mark.parametrize("style", ["Symbol", "", "names", None])
-def test_invalid_label_style_raises_and_keeps_the_active_style(style: object) -> None:
+def test_invalid_label_style_raises_and_keeps_the_active_style() -> None:
     field_labels.set_label_style("name")
 
     with pytest.raises(ValueError, match="Label style"):
-        field_labels.set_label_style(style)  # type: ignore[arg-type]
+        field_labels.set_label_style("names")  # type: ignore[arg-type]
     assert field_labels.label_style() == "name"

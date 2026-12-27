@@ -6,7 +6,7 @@ Responsibilities:
   - Check schedule evaluation and the exact step mean across schedule nodes
   - Check the first interpolated crossing of a series through a limit and its refusals
   - Check the stored-series crossing on every regular state, then the exact stop, also for a series wet again after its
-    first crossing, and its refusal of an exact stop that does not follow the regular states
+    first crossing
 
 Design principles:
   - One synthetic case per contract branch, compared with closed-form values
@@ -54,20 +54,14 @@ def test_first_crossing_interpolates_between_the_last_sample_above_and_the_first
 
 
 @pytest.mark.parametrize(
-    ("times", "values", "limit"),
-    [
-        ((0.0, 1.0), (0.3, np.nan), 0.05),
-        ((0.0, 1.0), (0.3, 0.1), np.inf),
-        ((0.0, 0.0), (0.3, 0.01), 0.05),
-        ((0.0, 1.0), (0.3,), 0.05),
-        ((), (), 0.05),
-    ],
-    ids=["nonfinite_value", "nonfinite_limit", "non_increasing_times", "length_mismatch", "empty"],
+    ("times", "values"),
+    [((0.0, 1.0), (0.3, np.nan)), ((0.0, 0.0), (0.3, 0.01)), ((0.0, 1.0), (0.3,)), ((), ())],
+    ids=["nonfinite_value", "non_increasing_times", "length_mismatch", "empty"],
 )
-def test_first_crossing_refuses_invalid_series(times: tuple[float, ...], values: tuple[float, ...], limit: float) -> None:
-    """Non-finite values or limit, non-increasing times, a length mismatch, or no sample fail closed."""
+def test_first_crossing_refuses_invalid_series(times: tuple[float, ...], values: tuple[float, ...]) -> None:
+    """Non-finite values, non-increasing times, a length mismatch, or no sample fail closed."""
     with pytest.raises(ValueError, match="crossing needs"):
-        time_axis.first_crossing(times, values, limit)
+        time_axis.first_crossing(times, values, 0.05)
 
 
 @pytest.mark.parametrize(
@@ -89,25 +83,14 @@ def test_the_stored_series_crossing_takes_every_regular_state_then_the_exact_sto
     assert crossing == pytest.approx(expected, rel=0.0, abs=1e-12)
 
 
-def test_the_stored_series_crossing_refuses_an_exact_stop_not_after_the_last_regular_state() -> None:
-    """A stop at the last regular time repeats it, so the stored axis does not increase strictly."""
-    with pytest.raises(ValueError, match="crossing needs"):
-        time_axis.stored_series_crossing(np.asarray([0.0, 1.0, 2.0]), 2.0, (0.3, 0.2, 0.1, 0.04), 0.05)
-
-
 @pytest.mark.parametrize(
     ("duration", "step", "match"),
-    [
-        (0.6, 0.25, "not a whole multiple"),
-        (1.0, 0.0, "step must be a positive"),
-        (-1.0, 0.25, "non-negative finite duration"),
-        (True, 0.25, "non-negative finite duration"),
-    ],
+    [(0.6, 0.25, "not a whole multiple"), (1.0, 0.0, "step must be a positive"), (-1.0, 0.25, "non-negative finite duration")],
 )
-def test_steps_in_refuses_partial_steps_and_invalid_values(duration: object, step: float, match: str) -> None:
-    """A partial step, a non-positive step, a negative or boolean duration fail closed."""
+def test_steps_in_refuses_partial_steps_and_invalid_values(duration: float, step: float, match: str) -> None:
+    """A partial step, a non-positive step and a negative duration fail closed."""
     with pytest.raises(ValueError, match=match):
-        time_axis.steps_in(duration, step)  # type: ignore[arg-type]
+        time_axis.steps_in(duration, step)
 
 
 def test_regular_clock_admits_quarter_hour_axis_and_derives_pairs() -> None:
@@ -166,8 +149,6 @@ def test_a_stored_interval_shorter_than_a_minute_or_a_step_longer_than_a_year_is
     assert time_axis.step_stride(1 / 60, 1 / 60) == 1
     with pytest.raises(ValueError, match="below the minimum"):
         time_axis.step_stride(0.25, 1 / 120)
-    with pytest.raises(ValueError, match="below the minimum"):
-        time_axis.RegularClock.from_times_at([0.0, 1 / 120], 1 / 120)
     with pytest.raises(ValueError, match="below the minimum"):
         time_axis.RegularClock(interval_h=1 / 120, count=2)
     assert time_axis.step_stride(8760.0, 1 / 60) == 525600

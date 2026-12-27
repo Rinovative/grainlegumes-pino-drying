@@ -20,7 +20,6 @@ This module does NOT:
 """
 
 import logging
-import os
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -82,74 +81,35 @@ def _export_stem(export_state: dict[str, Any]) -> str:
     return _sanitize_export_basename("__".join(context) or "plot")
 
 
-def _next_export_path(directory: Path, *, stem: str, timestamp: str, suffix: str) -> Path:
-    """Return one timestamped path with ``suffix`` without overwriting an existing export."""
-    candidate = directory / f"{stem}_{timestamp}{suffix}"
-    index = 1
-    while candidate.exists() or candidate.is_symlink():
-        candidate = directory / f"{stem}_{timestamp}_{index}{suffix}"
-        index += 1
-    return candidate
-
-
 def _export_destination() -> Path:
-    """Return the repository's ``notebooks`` folder or raise why exporting there is refused."""
+    """Return the repository's ``notebooks`` folder; a frozen source tree takes no export."""
     if common.paths.source_tree_id() is not None:
         message = "Export is unavailable in a frozen source tree."
         raise RuntimeError(message)
-    folder = common.paths.get_project_root() / "notebooks"
-    if folder.is_symlink() or not folder.is_dir():
-        message = f"The notebooks folder {folder} is missing or not a real directory."
-        raise RuntimeError(message)
-    return folder
-
-
-def _show_export_failure(status: ui_controls.StatusLine, error: BaseException) -> None:
-    """Report a failed export on the status line."""
-    _LOGGER.exception("Export failed: %s", error, exc_info=error)
-    status.set(f"[Export] Failed — {type(error).__name__}: {error}", "error")
+    return common.paths.get_project_root() / "notebooks"
 
 
 def write_export(status: ui_controls.StatusLine, *, stem: str, suffix: str, write: Callable[[IO[bytes]], None]) -> None:
     """
     Write one export file into the notebooks folder and report the outcome in ``status``.
 
-    The file is named ``<sanitized stem>_<UTC timestamp><suffix>`` and created exclusively, so no
-    existing file is overwritten and no symlink is followed. ``write`` receives the opened
-    binary file. A refused destination, a failing writer or a name replaced during the write
-    is shown in the status instead of a saved path.
+    The file is named ``<sanitized stem>_<UTC timestamp><suffix>`` and created exclusively, so no existing file is
+    overwritten. ``write`` receives the opened binary file; when it fails, the file goes again. Any failure is shown in the
+    status instead of a saved path.
     """
-    try:
-        directory = _export_destination()
-    except RuntimeError as error:
-        status.set(f"[Export] {error}", "warning")
-        return
     timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    path = _next_export_path(directory, stem=_sanitize_export_basename(stem), timestamp=timestamp, suffix=suffix)
     try:
-        output = path.open("xb")
-    except FileExistsError:
-        status.set("[Export] The output filename became occupied. Export again to choose a free filename.", "warning")
+        path = _export_destination() / f"{_sanitize_export_basename(stem)}_{timestamp}{suffix}"
+        with path.open("xb") as output:
+            try:
+                write(output)
+            except Exception:
+                path.unlink()
+                raise
+    except Exception as error:
+        _LOGGER.exception("Export failed.")
+        status.set(f"[Export] Failed — {type(error).__name__}: {error}", "error")
         return
-    except Exception as error:  # noqa: BLE001 -- UI boundary shows the failure in place
-        _show_export_failure(status, error)
-        return
-    with output:
-        try:
-            write(output)
-        except Exception as error:  # noqa: BLE001 -- UI boundary shows the failure in place
-            path.unlink(missing_ok=True)
-            _show_export_failure(status, error)
-            return
-        # The bytes went to the reserved open file; report success only while the name still points to it.
-        reserved = os.fstat(output.fileno())
-        try:
-            current = path.lstat()
-        except FileNotFoundError:
-            current = None
-        if current is None or (current.st_dev, current.st_ino) != (reserved.st_dev, reserved.st_ino):
-            status.set(f"[Export] {path.name} was replaced during the export; nothing was saved there. Export again.", "warning")
-            return
     status.set(f"[Export] Saved: {path}")
 
 

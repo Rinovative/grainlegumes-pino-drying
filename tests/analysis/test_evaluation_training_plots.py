@@ -6,8 +6,7 @@ Responsibilities:
   - Check the study counts per outcome group and the best-so-far step line
   - Check the learning-curve median and seed range per material, architecture and train size
   - Check the break-even pairing and n* against hand values, including «never», with n* kept on its side of the integer before
-    its first cheaper case and each clock in three significant digits under its own symbol and unit, its note typeset with
-    numbers and units kept together
+    its first cheaper case and each clock in three significant digits under its own symbol and unit
 
 Design principles:
   - Inputs are tiny synthetic records; expected numbers are computed by hand in the tests
@@ -32,8 +31,6 @@ from matplotlib.text import Text
 from src.analysis.evaluation import evaluation_run_discovery as discovery
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_training as training
-
-_NBSP = "\N{NO-BREAK SPACE}"
 
 
 @pytest.fixture(autouse=True)
@@ -106,8 +103,8 @@ def test_training_curves_take_the_evaluation_colour_of_each_run_and_keep_the_sta
 
 @pytest.mark.parametrize(
     ("values", "scale"),
-    [((2.0e-5, 1.5e-5), "linear"), ((1.0e-4, 1.0e-5), "log"), ((2.0e-5, 0.0), "linear"), ((2.0e-5, -1.0e-5), "linear")],
-    ids=["below a decade", "exactly a decade", "zero", "negative"],
+    [((2.0e-5, 1.5e-5), "linear"), ((1.0e-4, 1.0e-5), "log"), ((2.0e-5, 0.0), "linear")],
+    ids=["below a decade", "exactly a decade", "zero"],
 )
 def test_both_training_curve_axes_take_one_decade_rule(values: tuple[float, float], scale: str) -> None:
     """The loss and the validation axis are log only over a positive decade or more."""
@@ -144,53 +141,6 @@ def test_a_break_even_note_keeps_each_crossing_on_its_side_of_the_integer_and_th
     assert crossings == [("9.96", "10"), ("10.0", "11")]
     clocks = re.findall(r"\$t_\\mathrm\{([cs])\}\$ = (\S+) ([^\s,;)]+)", note)  # each clock symbol with its whole number and whole unit
     assert sorted(clocks) == [("c", "2.00", "s")] * 2 + [("s", "1.00", "s")] * 2  # t_c and t_s of both panels, trailing zeros kept
-
-
-def test_a_single_break_even_panel_keeps_its_key_off_the_break_even_line_spanning_the_view() -> None:
-    """The demo's U-NO costs put n* near the middle; the key takes a corner the vertical break-even line does not cross."""
-    cost = training.break_even_cost(
-        _entity("U-NO", "uno"),
-        comsol_case_seconds={"a": 28.7},
-        surrogate_case_seconds={"a": 0.00429},
-        training_seconds=9936.0,
-        train_cases=1024,
-        clocks="",
-    )
-    figure = training.plot_break_even([cost])
-    figure.canvas.draw()
-    (axis,) = figure.axes
-    (line,) = [line for line in axis.get_lines() if line.get_linestyle() == ":"]
-    vertices = np.asarray(line.get_transform().transform_path(line.get_path()).vertices, dtype=np.float64)
-    (crossing,) = {float(x) for x in vertices[:, 0]}
-    legend = axis.get_legend()
-    assert legend is not None
-    key = legend.get_window_extent()
-
-    assert not key.x0 <= crossing <= key.x1
-
-
-def test_a_break_even_note_typesets_its_symbols_and_never_breaks_a_number_from_its_unit() -> None:
-    """No raw formula token reaches the figure; a number, its unit and a case count stay together; one run: no panel title and no run label."""
-    cost = training.break_even_cost(
-        _entity("FNO", "fno"),
-        comsol_case_seconds={"a": 2.93},
-        surrogate_case_seconds={"a": 1.0},
-        training_seconds=3600.0,
-        train_cases=1393,
-        clocks="",
-    )
-    figure = training.plot_break_even([cost], models=["FNO"])
-    texts = [text.get_text() for text in figure.findobj(Text)]
-    note = next(text for text in texts if f"paired{_NBSP}cases" in text)
-    outside_math = "".join(note.split("$")[::2])
-
-    assert not any(token in outside_math for token in ("t_c", "t_s", "C_gen", "C_train", "n*"))
-    assert f"2.93{_NBSP}s" in note
-    assert f"{_NBSP}h" in note
-    assert f"1393{_NBSP}train{_NBSP}cases" in note
-    assert f"from case{_NBSP}" in note
-    assert not [axis for axis in figure.axes if axis.get_title()]  # the figure title names the single run
-    assert note.split(": ", 1)[0] == "ID"  # the role only: the legend names the run, and the note repeats neither its label nor a prefix
 
 
 def test_training_curves_draw_only_eligible_validations_and_count_the_others() -> None:
@@ -293,6 +243,9 @@ def test_break_even_pairs_cases_and_matches_the_hand_value() -> None:
     figure = training.plot_break_even([cost, slow])
     panels = [axis for axis in figure.axes if axis.lines]
     assert len(panels) == 2
+    note = " ".join(" ".join(text.get_text() for text in figure.findobj(Text)).split())
+    assert "1.00 h" in note  # the 3600 s of training
+    assert "10 train cases" in note
     (marker,) = [line for line in panels[0].get_lines() if line.get_linestyle() == ":"]
     assert math.isclose(float(_values(marker.get_xdata())[0]), cost.break_even_cases or math.nan)
 

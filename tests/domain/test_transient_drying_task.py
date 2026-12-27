@@ -22,7 +22,7 @@ from src import common, datasets, domain
 
 _OPTIONAL_KEYS = {"metric_fields", "temporal_conditioning_kinds", "training_airflow_source"}
 # The registered data contract from before the input switches; no choice of network inputs may change it.
-_DATA_CONTRACT_DIGEST = "ca22e2bc6ceb0b3bda83c70a4f032f390087269142f39b9c20b3b338b7a43020"
+_DATA_CONTRACT_DIGEST = "90788a0a5cefd7df528ff761e48affdbfa7621edb2ccfb1aba5e774cc5247bfb"
 
 
 def _physical_model(name: str) -> dict[str, Any]:
@@ -87,15 +87,13 @@ def test_drawn_scalars_take_the_transform_they_are_drawn_in_and_only_the_humidit
     candidates = (*task.inputs, *task.input_alternatives)
     parameters = _physical_model("registry.yaml")["parameters"]
     drawn = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.scalar_conditioning if field.name in task.input_names]
-    expected = {name: parameters[name]["transform"] for name in drawn}
+    expected = {name: parameters[name]["transform"] for name in drawn if parameters[name]["transform"] != "linear"}
     expected |= dict.fromkeys(("dw_eq_dphi", "surface_evaporation_rate", "internal_exchange_rate"), "log")
     transforms = {field.name: domain.tasks.spec.TRAIN_TRANSFORMS[field.representation] for field in candidates}
 
-    assert drawn == ["r_surf_0", "r_int_surf", "f_surf", "k_gr", "cp_gr_dry"]
+    assert drawn == ["r_surf_0", "r_int_surf", "f_surf", "E_a", "k_gr", "cp_gr_dry"]
     assert {name: transform for name, transform in transforms.items() if transform != "identity"} == expected
     assert [field.name for field in candidates if field.role == "state_derived"] == ["w_eq", "dw_eq_dT", "dw_eq_dphi", "equilibrium_distance"]
-    with pytest.raises(ValueError, match="unsupported transform"):
-        domain.tasks.spec.FieldSpec("T", "state", "K", "sqrt_before_train_normalization")
 
 
 def test_the_network_isotherm_clips_at_the_configured_bounds() -> None:

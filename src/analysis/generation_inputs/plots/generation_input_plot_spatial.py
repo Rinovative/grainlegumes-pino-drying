@@ -106,7 +106,7 @@ def _identities(
     colors = layout.case_colors(mean_a, mean_b)
     means = (
         ((mean_a, f"Dataset mean, n = {mean_a.case_count}", layout.DATASET_MEAN_COLOR),)
-        if mean_a.batch_identity == mean_b.batch_identity
+        if mean_a.batch_storage_name == mean_b.batch_storage_name
         else ((mean_a, f"Mean A, n = {mean_a.case_count}", colors[0]), (mean_b, f"Mean B, n = {mean_b.case_count}", colors[1]))
     )
     return _Identities((layout.case_caption(first, mean_a, "A"), layout.case_caption(second, mean_b, "B")), colors, means)

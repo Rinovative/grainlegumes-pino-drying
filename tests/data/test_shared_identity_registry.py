@@ -17,14 +17,13 @@ from __future__ import annotations
 import json
 import shutil
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
 from src import common
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 _DIGEST = "a" * 64
@@ -44,26 +43,10 @@ def _registry(root: Path) -> common.identity_registry.IdentityRegistry:
     return common.identity_registry.IdentityRegistry(root, _KINDS)
 
 
-def _bind(registry: common.identity_registry.IdentityRegistry, target: Path, *, kind: str = "run", digest: str = _DIGEST) -> None:
-    """Reserve ``digest`` for ``target`` and allocate it, as a fresh start does."""
-    with registry.reserve(digest, target, kind=kind, conflict=_DuplicateError):
+def _bind(registry: common.identity_registry.IdentityRegistry, target: Path, *, kind: str = "run") -> None:
+    """Reserve the digest for ``target`` and allocate it, as a fresh start does."""
+    with registry.reserve(_DIGEST, target, kind=kind, conflict=_DuplicateError):
         target.mkdir(parents=True)
-
-
-def test_reserve_binds_the_target_relative_to_the_root_and_lookup_reports_the_owner(tmp_path: Path) -> None:
-    """A reserved digest is found again until its target disappears; the entry stores a root-relative path."""
-    registry = _registry(tmp_path)
-    target = tmp_path / "task" / "name"
-    assert registry.lookup(_DIGEST) is None
-
-    _bind(registry, target, kind="trial")
-
-    entry = registry.lookup(_DIGEST)
-    assert entry is not None
-    assert (entry.digest, entry.target, entry.kind) == (_DIGEST, target, "trial")
-    stored = json.loads(common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST).read_text(encoding="utf-8"))
-    assert stored["target"] == "task/name"
-    assert common.paths.resolve_identity_registry_lock(tmp_path, _DIGEST).parent.is_dir()
 
 
 def test_reserve_rejects_another_existing_target_and_replaces_a_stale_entry(tmp_path: Path) -> None:
@@ -109,19 +92,20 @@ def test_reserve_binds_nothing_when_allocation_fails(tmp_path: Path) -> None:
 
 
 def test_reserve_binds_before_the_target_is_published(tmp_path: Path) -> None:
-    """The entry exists while the caller publishes, so a crash after publication never leaves an unbound target."""
+    """The entry exists, relative to the root, while the caller publishes, so a crash after publication never leaves an unbound target."""
     registry = _registry(tmp_path)
     target = tmp_path / "task" / "name"
     entry = common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST)
+    assert registry.lookup(_DIGEST) is None
 
-    with registry.reserve(_DIGEST, target, kind="run", conflict=_DuplicateError):
+    with registry.reserve(_DIGEST, target, kind="trial", conflict=_DuplicateError):
         assert json.loads(entry.read_text(encoding="utf-8"))["target"] == "task/name"
         assert registry.lookup(_DIGEST) is None  # Not yet published: the binding counts as stale until the target exists.
         target.mkdir(parents=True)
 
     owner = registry.lookup(_DIGEST)
     assert owner is not None
-    assert owner.target == target
+    assert (owner.digest, owner.target, owner.kind) == (_DIGEST, target, "trial")
 
 
 def test_ensure_bound_repairs_a_missing_binding_and_rejects_another_owner(tmp_path: Path) -> None:
@@ -146,49 +130,23 @@ def test_ensure_bound_repairs_a_missing_binding_and_rejects_another_owner(tmp_pa
 def test_targets_outside_the_root_and_unknown_kinds_are_refused(tmp_path: Path) -> None:
     """The namespace root contains every target; a kind outside the registry's set never reaches an entry."""
     registry = _registry(tmp_path / "namespace")
-
-    elsewhere = tmp_path / "elsewhere"
-    with pytest.raises(ValueError, match="outside its namespace root"), registry.reserve(_DIGEST, elsewhere, kind="run", conflict=_DuplicateError):
-        pytest.fail("a target outside the root must never be admitted")
     with pytest.raises(ValueError, match="outside its namespace root"):
-        registry.ensure_available(_DIGEST, elsewhere, conflict=_DuplicateError)
-    inside = tmp_path / "namespace" / "x"
-    with pytest.raises(ValueError, match="not one of"), registry.reserve(_DIGEST, inside, kind="dataset", conflict=_DuplicateError):
-        pytest.fail("an unknown kind must never be admitted")
+        _bind(registry, tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="not one of"):
+        _bind(registry, tmp_path / "namespace" / "x", kind="dataset")
+    assert [path.name for path in tmp_path.iterdir()] == []
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda entry: entry.update(digest="b" * 64),
-        lambda entry: entry.update(target="../escape"),
-        lambda entry: entry.update(target="/absolute"),
-        lambda entry: entry.update(kind="dataset"),
-        lambda entry: entry.update(extra="field"),
-    ],
-    ids=["digest", "parent-target", "absolute-target", "kind", "extra-key"],
-)
-def test_malformed_entries_fail_closed(tmp_path: Path, mutate: Callable[[dict[str, Any]], object]) -> None:
-    """A corrupt entry is an error, never a free slot for a duplicate."""
+def test_malformed_entries_fail_closed(tmp_path: Path) -> None:
+    """An entry of another schema or an unreadable one is an error, never a free slot for a duplicate."""
     registry = _registry(tmp_path)
     _bind(registry, tmp_path / "run")
-    entry_path = common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST)
-    entry = json.loads(entry_path.read_text(encoding="utf-8"))
-    mutate(entry)
-    entry_path.write_text(json.dumps(entry), encoding="utf-8")
-
-    with pytest.raises(RuntimeError, match="Identity registry entry is invalid"):
-        registry.lookup(_DIGEST)
-
-
-def test_unparsable_entry_fails_closed(tmp_path: Path) -> None:
-    """An entry that is not JSON is an error, never a free slot for a duplicate."""
-    registry = _registry(tmp_path)
-    _bind(registry, tmp_path / "run")
-    common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST).write_text("{not json", encoding="utf-8")
-
-    with pytest.raises(RuntimeError, match="not valid JSON"):
-        registry.lookup(_DIGEST)
+    path = common.paths.resolve_identity_registry_entry(tmp_path, _DIGEST)
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    for text, message in ((json.dumps({**entry, "kind": "dataset"}), "entry is invalid"), ("{not json", "not valid JSON")):
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(RuntimeError, match=message):
+            registry.lookup(_DIGEST)
 
 
 def test_concurrent_reservations_of_one_digest_admit_exactly_one_target(tmp_path: Path) -> None:

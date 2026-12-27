@@ -64,18 +64,6 @@ def lookup(config: Mapping[str, Any]) -> common.identity_registry.RegistryEntry 
     return _registry(config).lookup(config_loader.allocation_digest(config))
 
 
-def ensure_available(config: Mapping[str, Any], run_dir: Path | str) -> None:
-    """Fail fast before any allocation when another existing directory owns this identity.
-
-    Raises
-    ------
-    IdenticalExperimentError
-        If the identity is bound to an existing directory other than ``run_dir``.
-
-    """
-    _registry(config).ensure_available(config_loader.allocation_digest(config), run_dir, conflict=_conflict)
-
-
 def ensure_bound(config: Mapping[str, Any], run_dir: Path | str) -> None:
     """Bind an existing run that continues, if its binding is missing or stale.
 

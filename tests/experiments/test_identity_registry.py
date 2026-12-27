@@ -75,18 +75,6 @@ def test_allocation_digest_ignores_labels_but_binds_budget_k_and_science(
     assert (loader.allocation_digest(_resolved(changed, tmp_path)) == baseline) is same_experiment
 
 
-def test_transient_allocation_digest_binds_the_a0_budget_and_the_a0_of_each_continuation(tmp_path: Path) -> None:
-    """A0's epoch budget is identity; B and A1 belong to the A0 they start from."""
-    plan = configs.resolve_plan(configs.transient_matched_config(), output_root=tmp_path)
-    longer_a0 = copy.deepcopy(dict(plan.a0))
-    longer_a0["training"]["budget_epochs"] = int(plan.a0["training"]["budget_epochs"]) + 1
-    other_a0_b = copy.deepcopy(dict(plan.b))
-    other_a0_b["run"]["layout"]["a0_id"] = "f" * 16
-
-    assert loader.allocation_digest(longer_a0) != loader.allocation_digest(plan.a0)
-    assert loader.allocation_digest(other_a0_b) != loader.allocation_digest(plan.b)
-
-
 def test_resume_admission_refuses_another_a0_epoch_budget(tmp_path: Path) -> None:
     """A saved A0 refuses another epoch budget before any run state is touched: its schedule and validation points run over it."""
     plan = configs.resolve_plan(configs.transient_matched_config(), output_root=tmp_path)
@@ -155,19 +143,6 @@ def test_identical_experiment_is_rejected_under_another_family_or_revision(tmp_p
 
     assert rejected.value.existing_run_dir == first
     assert _tree(output_root) == before
-
-
-def test_train_cli_reports_an_identical_experiment_as_a_rejected_admission(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The command fails with a clear admission message instead of a training traceback."""
-    raw = configs.direct_config()
-    experiments.run.prepare_fresh_run(configs.resolve(raw))
-    request = _write_request(tmp_path, raw, family="copy")
-
-    assert cli_train.main([str(request)]) == 1
-
-    stderr = capsys.readouterr().err
-    assert "Run admission rejected: The identical experiment already exists at" in stderr
-    assert "Traceback" not in stderr
 
 
 def test_train_cli_rejects_a_config_combined_with_resume(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

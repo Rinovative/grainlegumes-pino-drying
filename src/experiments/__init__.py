@@ -1,5 +1,5 @@
 """
-Experiment configuration, execution, tracking, tuning, and validation services.
+Experiment configuration, execution, tracking, and tuning services.
 
 Provides:
 - config: strict defaults and YAML configuration resolution
@@ -11,7 +11,6 @@ Provides:
 - source_binding: the frozen source tree in which an experiment unit last ran
 - tracking: W&B observer lifecycle and metric publication
 - tuning: search-space and Optuna-study services
-- validation: explicit production data-pipeline validation
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import config, tuning, validation
+    from . import config, tuning
     from . import experiments_console as console
     from . import experiments_notebook_support as notebook_support
     from . import experiments_run as run
@@ -40,7 +39,6 @@ _MODULES = {
     "source_binding": "experiments_run_source_binding",
     "tracking": "experiments_tracking",
     "tuning": "tuning",
-    "validation": "validation",
 }
 __all__ = [
     "config",
@@ -52,7 +50,6 @@ __all__ = [
     "source_binding",
     "tracking",
     "tuning",
-    "validation",
 ]
 
 

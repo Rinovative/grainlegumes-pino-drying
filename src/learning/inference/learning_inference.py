@@ -67,10 +67,6 @@ if TYPE_CHECKING:
 
 SplitRole = Literal["train", "validation", "id_test", "material_ood", "parameter_ood"]
 _MODEL_CHANGED_REMEDY = "evaluate it with the model code it was trained with or train a new run with --revision <label>"
-# The fields of ``steady_run_identity``; an artifact that records a steady run records exactly these.
-STEADY_RUN_IDENTITY_FIELDS = frozenset(
-    {"name", "effective_config_digest", "best_checkpoint_sha256", "normalizer_sha256", "model_sha256", "train_dataset_id", "train_dataset_digest"}
-)
 
 
 @dataclass(frozen=True)

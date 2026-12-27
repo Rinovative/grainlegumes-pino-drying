@@ -2,9 +2,11 @@
 
 Responsibilities:
   - Check that membership follows Generation's design order whatever order the catalog lists the rows in
-  - Check that design order admits exactly one Source and names exact selection for several
-  - Check that a design-order request admits only source cases of its declared Source, whoever reads it
+  - Check that design order admits exactly one Source, names exact selection for several and takes no named cases
+  - Check that every selection path refuses a Source of another design recipe before it reads one of its cases
+  - Check that a selection takes each physical input and simulation once
   - Check that each design kind is pooled on its own and the roles follow the design kinds of the ordered membership alone
+  - Check that twins are taken only with the complete test and twin designs, less the slots without a further test point
   - Check that a transient Dataset is read from its PT shards only, while the source HDF5 reader stays an explicit opt-in
 
 Design principles:
@@ -25,8 +27,10 @@ import pytest
 
 from src import datasets
 from src.datasets.contracts import dataset_contracts_partition as partition
+from src.datasets.packages import dataset_packages_planning as planning
 from src.datasets.packages import dataset_packages_selection as selection
 from src.datasets.runtime.dataset_runtime_transient import TransientPhysicalDataset
+from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -36,8 +40,17 @@ _FAILED_POSITION = 2
 _REPLACEMENT_POSITION = 6
 
 
-def _row(position: int, *, origin: str, outcome: str = "successful", campaign: str = "source_a", kind: str = "train") -> dict[str, Any]:
-    """Return one catalog row of the fake Source with the exact reference keys."""
+def _row(
+    position: int,
+    *,
+    origin: str,
+    outcome: str = "successful",
+    campaign: str = "source_a",
+    kind: str = "train",
+    size: int = 5,
+    exhausted: bool = False,
+) -> dict[str, Any]:
+    """Return one catalog row of the fake Source, a case of a design with ``size`` points, with the exact reference keys."""
     return {
         "campaign_name": campaign,
         "campaign_digest": "a" * 64,
@@ -50,6 +63,9 @@ def _row(position: int, *, origin: str, outcome: str = "successful", campaign: s
         "origin": origin,
         "candidate_position": position,
         "outcome": outcome,
+        "original_design_size": size,
+        "counted": outcome == "successful",
+        "twin": {"exhausted": exhausted} if kind == "parameter_ood" else {},
     }
 
 
@@ -91,28 +107,56 @@ def test_design_order_admits_exactly_one_source(monkeypatch: pytest.MonkeyPatch)
         selection.select_ordered_cases("steady_flow", ["source_a", "source_b"], {"lentil": {"train": 5}})
     declared = {"kind": "design_order", "source_names": ["source_a", "source_b"], "target_counts": {"lentil": {"train": 5}}}
     with pytest.raises(ValueError, match=r"exactly one Source.*exact selection"):
-        selection.materialize_selection_request({"source_task": "steady_flow", "selection": declared, "source_cases": []})
+        selection.materialize_selection_request(_request(declared, []))
+    # The cases of a design-order request come from its Source alone; naming them is the exact selection.
+    with pytest.raises(ValueError, match="takes its cases from its Source"):
+        planning.prepare_dataset_selection(_request({**declared, "source_names": ["source_a"]}, [_row(1, origin="primary")]))
 
 
-def test_design_order_request_admits_only_cases_of_its_declared_source() -> None:
-    """Admission compares the campaigns the cases reference with the declared Source, also for a revised Source label."""
+def test_every_selection_path_refuses_a_source_of_another_design_recipe_before_reading_its_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordered selection, picks and admitted references name the Source and its recipe; a Source of the current recipe reaches its cases."""
 
-    def request(source: str, campaigns: Sequence[str]) -> dict[str, Any]:
-        rows = [_row(position, origin="primary", campaign=campaign) for position, campaign in enumerate(campaigns, start=1)]
-        return {
-            "schema_kind": selection.SELECTION_SCHEMA_KIND,
-            "source_task": "steady_flow",
-            "dataset_name": "ordered",
-            "dataset_view": "steady_flow",
-            "selection": {"kind": "design_order", "source_names": [source], "target_counts": {"lentil": {"train": len(rows)}}},
-            "source_cases": [{key: row[key] for key in selection.SOURCE_REFERENCE_ORDER} for row in rows],
-        }
+    def read(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the cases of the Source were read")
 
-    for source, campaigns in (("source_a", ["source_a"] * 2), ("source_a__rev-fix", ["source_a"] * 2)):
-        assert selection.validate_selection_request(request(source, campaigns))["selection"]["source_names"] == [source]
-    for source, campaigns in (("source_a", ["source_a", "source_b"]), ("source_a", ["source_b"] * 2), ("source_a__rev-fix", ["source_b"] * 2)):
-        with pytest.raises(ValueError, match="other than the declared Source"):
-            selection.validate_selection_request(request(source, campaigns))
+    monkeypatch.setattr(selection.catalog, "list_campaign_cases", read)
+    monkeypatch.setattr(selection.catalog, "resolve_raw_case_references", read)
+    pick = {"source_name": "source_a", "material_family": "lentil", "case_id": "case_0001"}
+    paths = (
+        lambda: selection.select_ordered_cases("steady_flow", ["source_a"], {"lentil": {"train": 1}}),
+        lambda: selection.select_exact_cases("steady_flow", [pick]),
+        lambda: planning.prepare_dataset_selection(_request({"kind": "exact"}, [_row(1, origin="primary")])),
+    )
+    for recipe, refusal, message in (
+        ("authored_point_list", ValueError, r"admit only Sobol Sources.*'source_a'.*'authored_point_list'"),
+        (DESIGN_RECIPE, pytest.fail.Exception, "cases of the Source were read"),
+    ):
+        listed = {"source_name": "source_a", "campaign_name": "source_a", "campaign_digest": "a" * 64, "design_recipe": recipe}
+        monkeypatch.setattr(selection.catalog, "list_campaigns", lambda *_args, _listed=listed, **_kwargs: (_listed,))
+        for select in paths:
+            with pytest.raises(refusal, match=message):
+                select()
+
+
+def _request(method: dict[str, Any], rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Return one steady Dataset request with ``method`` that names the cases of ``rows``."""
+    return {
+        "schema_kind": selection.SELECTION_SCHEMA_KIND,
+        "source_task": "steady_flow",
+        "dataset_name": "requested",
+        "dataset_view": "steady_flow",
+        "selection": method,
+        "source_cases": [{key: row[key] for key in selection.SOURCE_REFERENCE_ORDER} for row in rows],
+    }
+
+
+@pytest.mark.parametrize("repeated", ["case_input_id", "simulation_case_id"])
+def test_a_selection_takes_each_physical_case_once(repeated: str) -> None:
+    """A second reference to the same physical input or simulation is refused, also under another Source and case ID."""
+    first, second = _row(1, origin="primary"), _row(2, origin="primary", campaign="source_b")
+    assert len(selection.materialize_selection_request(_request({"kind": "exact"}, [first, second]))["source_cases"]) == 2
+    with pytest.raises(ValueError, match="repeats one physical case input or simulation"):
+        selection.materialize_selection_request(_request({"kind": "exact"}, [first, {**second, repeated: first[repeated]}]))
 
 
 def test_each_design_kind_is_pooled_alone_and_roles_follow_the_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -133,6 +177,25 @@ def test_each_design_kind_is_pooled_alone_and_roles_follow_the_kinds(monkeypatch
     first = roles(rows)
     assert (first["train"], first["id_test"]) == (["case_0001", "case_0003", "case_0004", "case_0005"], ["case_0006", "case_0007"])
     assert roles(rows[::-1]) == first
+
+
+@pytest.mark.parametrize("part", [{"test": 1, "parameter_ood": 1}, {"test": 2, "parameter_ood": 1}, {"parameter_ood": 2}])
+def test_twins_are_taken_only_with_the_complete_designs_of_their_source(monkeypatch: pytest.MonkeyPatch, part: dict[str, int]) -> None:
+    """A part of the test or the twin design could take a twin without its base case, so it is refused; the whole lacks the exhausted slot alone."""
+    rows = [
+        *(_row(position, origin="primary", kind="test", size=2) for position in (1, 2)),
+        _row(3, origin="primary", kind="parameter_ood", size=2),
+        _row(4, origin="primary", kind="parameter_ood", size=2, outcome="failed", exhausted=True),
+    ]
+    monkeypatch.setattr(selection.catalog, "list_campaign_cases", lambda *_args, **_kwargs: tuple(rows))
+
+    def cases(counts: dict[str, int]) -> list[str]:
+        return [pick["case_id"] for pick in selection.select_ordered_cases("steady_flow", ["source_a"], {"lentil": counts})]
+
+    assert cases({"test": 2, "parameter_ood": 2}) == ["case_0001", "case_0002", "case_0003"]
+    assert cases({"test": 1}) == ["case_0001"]
+    with pytest.raises(ValueError, match=r"twins of 'lentil'.*complete"):
+        cases(part)
 
 
 def test_transient_dataset_reads_pt_shards_only(transient_package: dict[str, Any]) -> None:

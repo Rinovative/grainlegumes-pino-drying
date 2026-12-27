@@ -145,11 +145,6 @@ class GeneratedOutputEDABatch:
         return sum(row["outcome"] == "pending" for row in self.candidate_rows)
 
     @property
-    def invalid_case_count(self) -> int:
-        """Return invalid rows; catalog validation raises before this view exists."""
-        return 0
-
-    @property
     def discovered_case_count(self) -> int:
         """Return all primary and replacement candidates."""
         return len(self.candidate_rows)

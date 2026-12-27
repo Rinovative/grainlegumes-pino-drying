@@ -1,7 +1,7 @@
 """Provide controlled read-only Git responses for source-admission fixtures.
 
 Responsibilities:
-  - Install a fake Git executable and report source-byte, mode, untracked-file, and HEAD changes
+  - Install a fake Git executable and report source-byte, mode, and untracked-file changes
   - Serve the tracked file list and a tar of the installation-time bytes so snapshots and source trees can be materialized
   - Install a Git stub that fails and records every call, proving a code path never reaches Git
 
@@ -19,7 +19,6 @@ import json
 import os
 import sys
 import tarfile
-from dataclasses import dataclass
 from pathlib import Path
 
 FAKE_GIT_HEAD = "b" * 40
@@ -38,20 +37,7 @@ def _inventory(repository: Path) -> dict[str, str]:
     return files
 
 
-@dataclass
-class FakeGit:
-    """Control only the commit identity; source drift is observed from real bytes."""
-
-    state_path: Path
-
-    def change_head(self, head: str) -> None:
-        """Simulate a different admitted commit without writing Git history."""
-        state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        state["head"] = head
-        self.state_path.write_text(json.dumps(state), encoding="utf-8")
-
-
-def install_fake_git(repository: Path, binary: Path) -> FakeGit:
+def install_fake_git(repository: Path, binary: Path) -> None:
     """Install a fail-closed fake for the exact read queries used by workers."""
     binary.mkdir(parents=True, exist_ok=True)
     (repository / ".git").mkdir(exist_ok=True)
@@ -69,7 +55,6 @@ def install_fake_git(repository: Path, binary: Path) -> FakeGit:
         encoding="utf-8",
     )
     executable.chmod(0o755)
-    return FakeGit(state_path)
 
 
 def install_failing_git(binary: Path) -> Path:

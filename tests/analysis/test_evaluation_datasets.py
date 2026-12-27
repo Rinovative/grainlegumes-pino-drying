@@ -5,16 +5,13 @@ Responsibilities:
     material whose pooled value is the equal-weight mean of the materials' objectives
   - Check role and material admission: unavailable materials, refused roles, and case-matched comparison cuts
   - Check that transient inventories take the declared case role and resolve choices to frames and cases
-  - Check that a session binds frames and cuts once, admits a cut only as an exact ordered subset of its source, refuses rows
-    another live session owns and a modified replacement pair, guards their identity on every rebinding and draw, and releases
-    them and its scratch on every failure, so a fresh session binds them again
-  - Check that a cut's record shares its source's provenance and summary, is detached from the plain documents its source was
-    admitted from, and refuses in-place changes
+  - Check that a session builds each cut and summary once, refuses a changed payload when it is next opened, a table it does
+    not bind and every use once closed
+  - Check that a cut records its own membership and aggregate and keeps the provenance of its source
 
 Design principles:
   - The expected objective is computed by hand from per-case errors, so a row-weighted pooled value fails
   - Frames are small synthetic steady tables built from the real case statistics and metric columns
-  - A negative case changes a fresh pair, so no fixture or earlier admission evidence sees the change
 
 This module does NOT:
   - Load artifacts from disk or draw any view
@@ -22,22 +19,18 @@ This module does NOT:
 
 from __future__ import annotations
 
-import itertools
 import json
 import math
-import mmap
-import os
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
-from support.steady_evaluation import edited, mutable, steady_frame
+from support.steady_evaluation import steady_frame
 
 from src import analysis, domain, learning
 from src.analysis.evaluation import evaluation_dataframe as dataframe
@@ -49,10 +42,9 @@ from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as se
 from src.analysis.presentation import dataset_selection as selection
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
-    from typing import BinaryIO
+    from collections.abc import Sequence
 
-    from src.analysis.evaluation.evaluation_tables import SteadyEvaluationMetadata, SteadyTable
+    from src.analysis.evaluation.evaluation_tables import SteadyTable
 
 _TASK = domain.tasks.steady_flow.STEADY_FLOW
 _SCALES = dict.fromkeys(_TASK.output_names, 1.0)
@@ -126,13 +118,6 @@ def _objective(frame: SteadyTable) -> float:
     return (frame.metadata.normalized_group_macro_rmse or {})["value"]
 
 
-def _changed(document: Mapping[str, Any] | None, edit: Callable[[dict[str, Any]], object]) -> Mapping[str, Any]:
-    """Return a snapshot of ``document`` after ``edit`` changed a plain copy of it."""
-    plain = mutable(document)
-    edit(plain)
-    return _tables.snapshot_document(plain)
-
-
 def test_steady_inventory_reads_the_role_from_the_split_and_the_materials_from_the_rows() -> None:
     frames = {"id": _frame([("a", "lentil", 1.0), ("b", "chickpea", 1.0)]), "ood": _frame([("c", "lentil", 1.0)], split_role="parameter_ood")}
 
@@ -151,6 +136,9 @@ def test_steady_inventory_reads_the_role_from_the_split_and_the_materials_from_t
     )
     with pytest.raises(ValueError, match="explicit split role"):
         datasets.steady_inventory({"bare": bare})
+    cuts = selection.resolve_choices(inventory, [("lentil", "id")], pooled=False)
+    with pytest.raises(ValueError, match="one frame per role"):
+        datasets.steady_frames({"first": frames["id"], "second": frames["id"]}, cuts)
 
 
 def test_steady_cuts_union_to_the_rows_keep_run_attributes_and_leave_the_source_untouched() -> None:
@@ -236,21 +224,10 @@ def test_comparison_cut_keeps_the_shared_cases_per_material_and_recomputes_each_
     for key, cut in cuts.items():
         assert list(cut.rows["simulation_case_id"]) == (["c1"] if "Chickpea" in key else ["l2"])
         assert _objective(cut) == pytest.approx(_PRESSURE_WEIGHT * (5.0 if "Chickpea" in key else 3.0))
+    lentil = selection.resolve_choices(inventory, [("lentil", "id")], pooled=False)[0]  # a single dataset: a frame per model, keyed by it alone
+    assert dict(datasets.comparison_frames(frames_by_model, lentil).labels) == {run: (lentil.label, run) for run in frames_by_model}
     with pytest.raises(ValueError, match="at least one model"):
         datasets.comparison_frames({}, pooled[0])
-
-
-def test_cuts_name_their_dataset_panel_and_model_series() -> None:
-    run_a = _frame([("l1", "lentil", 1.0), ("c1", "chickpea", 5.0)])
-    run_b = _frame([("l1", "lentil", 3.0), ("c1", "chickpea", 7.0)])
-    inventory = datasets.comparison_inventory({"id": {"run a": run_a, "run b": run_b}}, refused={})
-    choice = selection.resolve_choices(inventory, [("lentil", "id")], pooled=False)[0]
-
-    compared = datasets.comparison_frames({"run a": run_a, "run b": run_b}, choice)
-    single = datasets.steady_frames({"id": run_a}, [choice], model="run a")
-
-    assert dict(compared.labels) == {"run a": (choice.label, "run a"), "run b": (choice.label, "run b")}
-    assert dict(single.labels) == {choice.label: (choice.label, "run a")}
 
 
 def test_cuts_carry_their_effective_membership_to_the_comparison_admission_and_keep_the_source_provenance() -> None:
@@ -278,11 +255,6 @@ def _two_material_frame(tmp_path: Path) -> SteadyTable:
     frame, _grid = steady_frame(tmp_path)
     frame.rows.loc[1, "material_family"] = "chickpea"
     return frame
-
-
-def _whole_cut(frame: SteadyTable, *, session: evaluation_session.EvaluationSession | None = None) -> SteadyTable:
-    """Return the cut holding every row of ``frame``: the membership of its source, as a session must still bind it apart."""
-    return datasets._cut(frame, [True] * len(frame.rows), session=session)
 
 
 def _separate_choices(frame: SteadyTable) -> tuple[selection.DatasetChoice, ...]:
@@ -330,278 +302,21 @@ def test_a_comparison_refuses_validation_beside_a_held_out_role() -> None:
     dataframe.validate_comparison({"run a": validation, "run b": validation}, verify_grid=False)
 
 
-def test_a_direct_call_binds_cuts_only_beside_their_source(tmp_path: Path) -> None:
-    """Without its source a cut is refused; beside it, several cuts of one run-role bind once each next to the one canonical frame."""
-    frame = _two_material_frame(tmp_path)
-    cuts = datasets.steady_frames({"id": frame}, _separate_choices(frame))  # cut without a session, so unbound
-
-    with pytest.raises(ValueError, match="source"), evaluation_session.scoped_session(cuts):
-        pass
-    with evaluation_session.EvaluationSession({"id": frame, **cuts}) as live:  # the failed ephemeral owner released every row
-        assert [live.full_summary(cut).sample_count for cut in cuts.values()] == [1, 1]
-        assert len(live.canonical_frames) == 1
-        with pytest.raises(ValueError, match="binds once"):
-            live.bind_frame(_tables.AnalysisTable(cuts["Lentil, ID"].rows.copy(), cuts["Lentil, ID"].metadata))
-
-
-def test_both_entry_points_bind_a_cut_only_as_an_exact_ordered_subset_of_its_bound_source_with_its_derived_record(tmp_path: Path) -> None:
-    """bind_cut and bind_frame refuse a changed record that keeps the membership columns, and a cut whose source is not bound."""
-    frame = _two_material_frame(tmp_path)
-
-    def lentil_cut() -> SteadyTable:
-        return datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
-
-    def provenance(edit: Callable[[dict[str, Any]], object]) -> Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata]:
-        return lambda record: replace(record, artifact_provenance=_changed(record.artifact_provenance, edit))
-
-    tampers: tuple[Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata], ...] = (
-        provenance(lambda document: document["run"].update(name="steady-other")),
-        provenance(lambda document: document.update(producer={"analysis_sha256": "0" * 64})),
-        lambda record: replace(
-            record,
-            source_artifact_provenance=_changed(record.source_artifact_provenance, lambda document: document["run"].update(name="steady-other")),
-        ),
-        provenance(lambda document: document["selection"].update(effective_case_count=7)),
-        lambda record: replace(record, reference_floors=MappingProxyType({**(record.reference_floors or {}), "p": 1.0e9})),
-        lambda record: replace(record, output_groups=cast("Any", list(record.output_groups or ()))),
-        lambda record: replace(record, train_scales=MappingProxyType({field: 2.0 * scale for field, scale in (record.train_scales or {}).items()})),
-        lambda record: replace(
-            record, normalized_group_macro_rmse=_changed(record.normalized_group_macro_rmse, lambda document: document.update(value=7.0))
-        ),
-        lambda record: replace(record, dataset_role="material_ood"),
-        provenance(lambda document: document["evaluation"]["prediction_validity"].update(case_count=7)),
-        provenance(lambda document: document["selection"].update(material_families=["chickpea", "lentil"])),
-        provenance(lambda document: document["selection"].update(effective_ordered_source_indices_sha256="0" * 64)),
-    )
-    tampered = []  # each a fresh unbound cut with one changed record field
-    for tamper in tampers:
-        cut = lentil_cut()
-        tampered.append(_tables.AnalysisTable(cut.rows, tamper(cut.metadata)))
-    stray_row, single = lentil_cut(), lentil_cut()
-    stray_row.rows["split_local_index"] = 7
-    both = _whole_cut(frame)
-    repeated = _tables.AnalysisTable(single.rows.iloc[[0, 0]].copy(), single.metadata)
-    reordered = _tables.AnalysisTable(both.rows.iloc[::-1].copy(), both.metadata)
-
-    with pytest.raises(ValueError, match="source"):
-        evaluation_session.EvaluationSession({"lentil": single})
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        entry_points = (lambda cut: live.bind_cut(frame, cut), live.bind_frame)
-        for cut, bind in itertools.product((*tampered, stray_row, repeated, reordered), entry_points):
-            with pytest.raises(ValueError, match="source"):
-                bind(cut)
-            with pytest.raises(ValueError, match="not bound"):  # a refused pair holds no binding
-                live.grid_proof(cut)
-        live.bind_frame(single)
-        assert datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"] is single  # a redraw returns the bound cut
-
-
-def test_a_cut_of_a_bound_cut_binds_apart_from_an_equal_rows_cut_of_the_canonical_frame(tmp_path: Path) -> None:
-    """The recorded source is part of a cut's identity, so the nested cut neither displaces nor invalidates the direct one."""
-    frame = _two_material_frame(tmp_path)
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        direct = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
-        nested = datasets.steady_frames({"id": _whole_cut(frame, session=live)}, _lentil(frame), session=live)["Lentil, ID"]
-
-        assert nested is not direct
-        assert [live.full_summary(cut).sample_count for cut in (direct, nested)] == [1, 1]
-
-
-def test_a_cut_binds_although_its_run_summary_records_a_non_finite_metric(tmp_path: Path) -> None:
-    """A persisted run summary may hold NaN; the cut admission compares such records instead of failing to encode them."""
-    frame = edited(_two_material_frame(tmp_path), completed_run_summary=_tables.snapshot_document({"metrics": {"val_rel_l2_p": math.nan}}))
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        cut = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
-
-        assert live.full_summary(cut).sample_count == 1
-
-
-def test_rebinding_a_held_canonical_frame_returns_its_key_and_refuses_an_invalid_binding(tmp_path: Path) -> None:
+def test_a_changed_payload_is_refused_when_it_is_next_opened_while_a_cached_summary_stays(tmp_path: Path) -> None:
+    """A session keeps what it built from the loaded bytes, opens no other bytes, and serves neither a foreign table nor anything once closed."""
     frame, _grid = steady_frame(tmp_path)
     with evaluation_session.EvaluationSession({"id": frame}) as live:
-        key = live.bind_frame(frame)
-        assert live.canonical_frames[(key.run_name, key.split_role)] is frame
+        summary = live.full_summary(frame)
         path = Path(str(frame.rows.iloc[0]["npz_path"]))
-        witness = path.stat()
-        os.utime(path, ns=(witness.st_atime_ns, witness.st_mtime_ns + 1_000_000_000))
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError):  # the draw invalidates the binding
-            live.full_summary(frame)
+        path.write_bytes(path.read_bytes() + b"changed")
 
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError, match="new load-only session"):
-            live.bind_frame(frame)
-
-
-def test_a_bound_cut_whose_rows_change_after_binding_is_refused_on_the_next_draw_and_invalidated(tmp_path: Path) -> None:
-    """Rows changed in place fail the next draw; a replacement pair with a changed record is refused, and the record refuses in-place changes."""
-    frame = _two_material_frame(tmp_path)
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        cut = datasets.steady_frames({"id": frame}, _lentil(frame), session=live)["Lentil, ID"]
-        aggregate = cut.metadata.normalized_group_macro_rmse or {}
-        with pytest.raises(TypeError, match="read-only snapshot"):
-            cast("dict[str, Any]", aggregate)["value"] = 0.0
-        changed = _tables.AnalysisTable(
-            cut.rows, replace(cut.metadata, normalized_group_macro_rmse=_tables.snapshot_document({**aggregate, "value": 0.0}))
-        )
-        with pytest.raises(ValueError, match="source"):
-            live.bind_frame(changed)
-        cut.rows.loc[cut.rows.index[0], "physical_relative_l2"] = 0.0
-
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError, match="cut changed"):
-            datasets.steady_frames({"id": frame}, _lentil(frame), session=live)
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError):  # its binding is invalidated, not left in use
-            live.full_summary(cut)
-
-
-def test_rebinding_a_cut_whose_payload_changed_after_a_cached_summary_is_refused(tmp_path: Path) -> None:
-    """A rebinding revalidates the bound cut, so fresh payload witnesses never cover a summary cached under the old ones."""
-    frame = _two_material_frame(tmp_path)
-    cut = datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
-    with evaluation_session.EvaluationSession({"id": frame, "lentil": cut}) as live:
-        live.full_summary(cut)
-        path = Path(str(cut.rows.iloc[0]["npz_path"]))
-        witness = path.stat()
-        os.utime(path, ns=(witness.st_atime_ns, witness.st_mtime_ns + 1_000_000_000))
-
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError, match="payload changed"):
-            live.bind_frame(cut)
-        with pytest.raises(evaluation_session.EvaluationArtifactChangedError):
-            live.full_summary(cut)
-
-
-def test_a_replacement_pair_with_changed_reduction_metadata_reaches_neither_cached_nor_fresh_summaries(tmp_path: Path) -> None:
-    """Reference floors and the canonical output-group tuple are identity; an equal list in place of the tuple is a change too."""
-    changes: dict[str, Callable[[SteadyEvaluationMetadata], SteadyEvaluationMetadata]] = {
-        "floor": lambda record: replace(record, reference_floors=MappingProxyType({**(record.reference_floors or {}), "p": 1.0e9})),
-        "groups-as-list": lambda record: replace(record, output_groups=cast("Any", list(record.output_groups or ()))),
-    }
-    for (name, change), cached in itertools.product(changes.items(), (True, False)):
-        root = tmp_path / f"{name}-{cached}"
-        root.mkdir()
-        frame, _grid = steady_frame(root)
-        changed = _tables.AnalysisTable(frame.rows, change(frame.metadata))
-        assert evaluation_session._artifact_key(changed).frame_digest != evaluation_session._artifact_key(frame).frame_digest
-        with evaluation_session.EvaluationSession({"id": frame}) as live:
-            if cached:
-                live.full_summary(frame)
-
-            with pytest.raises(ValueError, match="not bound"):
-                live.full_summary(changed)
-            with pytest.raises(ValueError, match="already bound"):
-                live.bind_frame(changed)
-
-
-def _hole_punch_probe() -> tuple[bool, bool]:
-    """Return whether MADV_REMOVE is accepted and whether it visibly frees blocks, on the default temporary directory (the scratch's).
-
-    The session returns a charge exactly when the punch is accepted; a file system may accept it without reporting freed blocks.
-    """
-    size = 256 * mmap.PAGESIZE
-    with tempfile.TemporaryFile() as handle:
-        handle.truncate(size)
-        with mmap.mmap(handle.fileno(), size) as mapping:
-            mapping[:] = b"\1" * size
-            mapping.flush()
-            blocks_before = os.fstat(handle.fileno()).st_blocks
-            try:
-                mapping.madvise(mmap.MADV_REMOVE)
-            except (AttributeError, OSError):
-                return False, False
-        return True, blocks_before > 0 and os.fstat(handle.fileno()).st_blocks == 0
-
-
-def test_a_failed_full_summary_frees_its_scratch_blocks_under_a_kept_traceback_or_keeps_the_charge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The projection keeps its length; its blocks are punched out before the charge returns, which stays reserved if they cannot be.
-
-    An interrupt leaves the scratch by the same rule as a failure.
-    """
-    frame, _grid = steady_frame(tmp_path)
-    read_case = evaluation_session.EvaluationSession._read_case
-    written: list[tuple[BinaryIO, os.stat_result]] = []
-    raised: list[BaseException] = []
-
-    def lose_later_cases(session: evaluation_session.EvaluationSession, source: SteadyTable, position: int) -> object:
-        if position:  # the first case's errors are in the projection by now
-            written.extend((path.open("rb"), path.stat()) for path in Path(session._temporary.name).iterdir())
-            raise raised[0]
-        return read_case(session, source, position)
-
-    monkeypatch.setattr(evaluation_session.EvaluationSession, "_read_case", lose_later_cases)
-    accepted, frees = _hole_punch_probe()  # a file system that refuses the punch keeps every charge
-    for punched, error in ((accepted, KeyboardInterrupt()), (False, RuntimeError("payload lost"))):
-        raised[:] = [error]
-        if not punched:
-            monkeypatch.setattr(evaluation_session.mmap, "MADV_REMOVE", -1)  # an advice the kernel refuses
-        with evaluation_session.EvaluationSession({"id": frame}) as live:
-            with pytest.raises(type(error)) as kept:  # kept, so its traceback still maps the projection
-                live.full_summary(frame)
-            [(handle, before)] = written
-            after = os.fstat(handle.fileno())
-
-            assert after.st_size == before.st_size
-            assert live.counters["spill_bytes_current"] == (0 if punched else before.st_size)
-            if punched and frees:
-                assert (before.st_blocks > 0, after.st_blocks) == (True, 0)
-            assert not any(Path(live._temporary.name).iterdir())
-            handle.close()
-            written.clear()
-            del kept
-
-
-def test_a_missing_hole_punch_keeps_the_result_and_the_charge_which_a_later_budget_refusal_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without the punch API a build still returns and removes its file; its charge stays, and only then a budget refusal names it."""
-    frame, _grid = steady_frame(tmp_path)
-    with evaluation_session.EvaluationSession({"id": frame}, max_spill_bytes=8) as tight, pytest.raises(MemoryError) as plain:
-        tight.full_summary(frame)
-    assert "hole punch" not in str(plain.value)
-    monkeypatch.delattr(evaluation_session.mmap, "MADV_REMOVE")
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        assert live.full_summary(frame).sample_count == len(frame.rows)
-        assert live.counters["spill_bytes_current"] > 0
-        assert not any(Path(live._temporary.name).iterdir())
-        live.max_spill_bytes = live.counters["spill_bytes_current"]
-
-        with pytest.raises(MemoryError, match="hole punch"):
-            live.full_summary(frame, max_cases=1)
-
-
-def test_a_live_owner_refuses_a_second_session_and_a_failed_or_closed_owner_releases_the_rows(tmp_path: Path) -> None:
-    """Rows bound to a live session refuse another; a session whose second table fails to bind, or that closed, frees them for a fresh one."""
-    frame, _grid = steady_frame(tmp_path)
-
-    with pytest.raises(ValueError, match="already bound"):
-        evaluation_session.EvaluationSession({"first": frame, "same run and cases": _tables.AnalysisTable(frame.rows.copy(), frame.metadata)})
-    with evaluation_session.EvaluationSession({"id": frame}) as owner:
-        with pytest.raises(ValueError, match="another live session"):
-            evaluation_session.EvaluationSession({"id": frame})
-        assert owner.counters["artifact_invalidations"] == 0  # the refusal leaves the owner's binding in use
-        assert owner.full_summary(frame).sample_count == len(frame.rows)
-    with evaluation_session.EvaluationSession({"id": frame}) as fresh:
-        assert len(fresh.canonical_frames) == 1
-
-
-def test_an_interrupted_binding_detaches_every_frame_it_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An interrupt while a session binds closes it like any failure, in the constructor and in ``from_loaded_runs``."""
-    frame, _grid = steady_frame(tmp_path)
-    bind_frame = evaluation_session.EvaluationSession.bind_frame
-
-    def bind_then_interrupt(session: evaluation_session.EvaluationSession, *_args: object) -> None:
-        bind_frame(session, frame)
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(evaluation_session.EvaluationSession, "bind", bind_then_interrupt)
-    monkeypatch.setattr(evaluation_session.EvaluationSession, "_bind_loaded_runs", staticmethod(bind_then_interrupt))
-    for build in (
-        lambda: evaluation_session.EvaluationSession({"id": frame}),
-        lambda: evaluation_session.EvaluationSession.from_loaded_runs([SimpleNamespace()]),  # type: ignore[list-item]
-    ):
-        with pytest.raises(KeyboardInterrupt):
-            build()
-        with evaluation_session.EvaluationSession() as fresh:  # the interrupted owner released the rows
-            fresh.bind_frame(frame)
+        assert live.full_summary(frame) is summary
+        with pytest.raises(ValueError, match="payload digest changed"):
+            live.load_case(frame, 0)
+        with pytest.raises(ValueError, match="not bound"):
+            live.full_summary(_tables.AnalysisTable(frame.rows, frame.metadata))
+    with pytest.raises(evaluation_session.EvaluationSessionClosedError):
+        live.full_summary(frame)
 
 
 def test_a_cut_records_the_aggregate_and_the_prediction_validity_of_its_own_rows(tmp_path: Path) -> None:
@@ -613,114 +328,25 @@ def test_a_cut_records_the_aggregate_and_the_prediction_validity_of_its_own_rows
     assert provenance["aggregate"] == cut.metadata.normalized_group_macro_rmse != frame.metadata.normalized_group_macro_rmse
     assert provenance["evaluation"] == {"prediction_validity": validity_contract.table_role_prediction_validity(cut.rows)}
     assert provenance["evaluation"]["prediction_validity"]["case_count"] == len(cut.rows) == 1
+    assert cut.metadata.completed_run_summary == frame.metadata.completed_run_summary  # the run stays the source's
 
 
-def test_a_cut_is_detached_from_the_plain_documents_its_source_was_admitted_from() -> None:
-    """A source admitted from plain documents holds snapshots of them: a later change of the plain copy reaches neither it nor its cut."""
-    frame = _frame([("a", "lentil", 1.0), ("b", "chickpea", 3.0)])
-    plain = mutable(frame.metadata.artifact_provenance)
-    plain["selection"]["nested"] = {"note": ["kept"]}
-    source = _tables.AnalysisTable(frame.rows, replace(frame.metadata, artifact_provenance=_tables.snapshot_document(plain)))
-    choices = selection.resolve_choices(datasets.steady_inventory({"id": source}), [("lentil", "id")], pooled=False)
-
-    cut = datasets.steady_frames({"id": source}, choices)["Lentil, ID"]
-    provenance, source_provenance = cut.metadata.artifact_provenance or {}, cut.metadata.source_artifact_provenance or {}
-    for nested in (
-        provenance["evaluator"]["output_groups"],
-        provenance["selection"]["nested"]["note"],
-        source_provenance["evaluator"]["output_groups"],
-    ):
-        with pytest.raises(TypeError, match="read-only snapshot"):
-            nested.clear()
-    with pytest.raises(TypeError):
-        cast("dict[str, float]", cut.metadata.train_scales)["p"] = 2.0
-
-    plain["selection"]["nested"]["note"].append("source only")
-    assert provenance["selection"]["nested"]["note"] == ["kept"]
-    assert source_provenance["selection"]["nested"]["note"] == ["kept"]
-
-
-def test_a_cut_rebuilt_from_plain_containers_binds_while_a_tuple_in_place_of_a_list_is_refused(tmp_path: Path) -> None:
-    """A cut whose provenance is rebuilt from plain copies binds, its record holding them as a snapshot; a tuple in place of a list is refused."""
-    frame = _two_material_frame(tmp_path)
-    plain, tupled = (datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"] for _ in range(2))  # unbound cuts
-    plain = _tables.AnalysisTable(plain.rows, replace(plain.metadata, artifact_provenance=mutable(plain.metadata.artifact_provenance)))
-    tupled = _tables.AnalysisTable(
-        tupled.rows,
-        replace(
-            tupled.metadata,
-            artifact_provenance=_changed(
-                tupled.metadata.artifact_provenance,
-                lambda document: document["selection"].update(material_families=tuple(document["selection"]["material_families"])),
-            ),
-        ),
-    )
-
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        assert live.bind_cut(frame, plain) is plain
-        with pytest.raises(ValueError, match="source"):
-            live.bind_cut(frame, tupled)
-
-
-def test_a_cut_shares_its_sources_provenance_and_summary_and_neither_record_changes_in_place(tmp_path: Path) -> None:
-    """A cut's record holds the source's provenance and run summary themselves; no nested value of either record changes in place."""
-    frame = _two_material_frame(tmp_path)
-    cut = datasets.steady_frames({"id": frame}, _lentil(frame))["Lentil, ID"]
-
-    assert cut.metadata.source_artifact_provenance is frame.metadata.artifact_provenance
-    assert cut.metadata.completed_run_summary is frame.metadata.completed_run_summary
-    for record in (frame.metadata, cut.metadata):
-        provenance, aggregate = record.artifact_provenance or {}, record.normalized_group_macro_rmse or {}
-        with pytest.raises(TypeError, match="read-only snapshot"):
-            provenance["run"]["name"] = "changed"
-        with pytest.raises(TypeError, match="read-only snapshot"):
-            aggregate["group_statistics"].clear()
-    assert (frame.metadata.artifact_provenance or {})["run"]["name"] == "steady-fixture"
-
-
-def test_display_labels_live_per_call_and_leave_the_bound_frame_untouched(tmp_path: Path) -> None:
+def test_a_live_session_builds_each_cut_once_names_it_per_call_and_redraws_reuse_its_summary(tmp_path: Path) -> None:
     frame = _two_material_frame(tmp_path)
     lentil = _lentil(frame)
     with evaluation_session.EvaluationSession({"id": frame}) as live:
         first = datasets.steady_frames({"id": frame}, lentil, model="run a", session=live)
-        record = first["Lentil, ID"].metadata
+        summary = live.full_summary(first["Lentil, ID"])
+        assert summary.sample_count == 1
 
-        again = datasets.steady_frames({"id": frame}, lentil, model="run b", session=live)
-        unnamed = datasets.steady_frames({"id": frame}, lentil, session=live)
+        second = datasets.steady_frames({"id": frame}, lentil, model="run b", session=live)
 
-        assert again["Lentil, ID"] is first["Lentil, ID"] is unnamed["Lentil, ID"]
-        assert [r.labels["Lentil, ID"] for r in (first, again, unnamed)] == [("Lentil, ID", m) for m in ("run a", "run b", "")]
-        assert first["Lentil, ID"].metadata is record
-
-
-def test_a_live_session_binds_each_cut_once_and_redraws_hit_its_caches(tmp_path: Path) -> None:
-    frame = _two_material_frame(tmp_path)
-    lentil = _lentil(frame)
-    with evaluation_session.EvaluationSession({"id": frame}) as live:
-        first = datasets.steady_frames({"id": frame}, lentil, session=live)["Lentil, ID"]
-        assert live.full_summary(first).sample_count == 1
-        hits = live.counters["aggregate_hits"]
-
-        second = datasets.steady_frames({"id": frame}, lentil, session=live)["Lentil, ID"]
-
-        assert second is first
-        assert live.full_summary(second).sample_count == 1
-        assert live.counters["aggregate_hits"] == hits + 1
-        every_material = _whole_cut(frame, session=live)  # same membership as its source, no collision
+        assert second["Lentil, ID"] is first["Lentil, ID"]
+        assert live.full_summary(second["Lentil, ID"]) is summary
+        assert [drawn.labels["Lentil, ID"] for drawn in (first, second)] == [("Lentil, ID", "run a"), ("Lentil, ID", "run b")]
+        every_material = live.cut(frame, [True] * len(frame.rows))  # same membership as its source, still a cut of its own
         assert every_material is not frame
         assert live.full_summary(every_material).sample_count == len(frame.rows)
-        assert any(held is frame for held in live.canonical_frames.values())
-        # every normal exit returned its scratch charge, unless the file system refused the hole punch
-        accepted, _frees = _hole_punch_probe()
-        assert (live.counters["spill_bytes_current"] == 0) if accepted else (live.counters["spill_bytes_current"] > 0)
-
-
-def test_steady_frames_reject_two_frames_of_one_role() -> None:
-    frame = _frame([("a", "lentil", 1.0)])
-    choices = selection.resolve_choices(datasets.steady_inventory({"id": frame}), [("lentil", "id")], pooled=False)
-
-    with pytest.raises(ValueError, match="one frame per role"):
-        datasets.steady_frames({"first": frame, "second": _frame([("b", "lentil", 2.0)])}, choices)
 
 
 def _entry(frame_name: str, case_id: str, material: str, artifact_role: str, assigned: str | None) -> transient_session.TransientCaseInventoryEntry:

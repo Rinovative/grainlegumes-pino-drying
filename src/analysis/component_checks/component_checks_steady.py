@@ -8,7 +8,9 @@ Responsibilities:
   - Compare finite-difference and spectral derivatives of the same reference fields
   - Measure each backend against exact derivatives of manufactured non-periodic fields
   - Measure term sensitivity to controlled smooth, noisy, scaling, and offset errors
-  - Join the momentum floor and its sensitivity per crop candidate
+  - Relate the reference floor of a loss term to its response to a controlled error, one definition for both tasks
+  - Divide a loss, error or difference by a scale that can be zero, one rule for the ratios every check reduces
+  - Compare two forms of the outlet pressure term by their floor and their response to an error without a mean
   - Inventory the physics-loss settings of the maintained steady configurations
   - Condense per-case tables into case-statistic overviews
 
@@ -33,6 +35,8 @@ Notes:
   zero derivatives, viscous minus drag from an evaluation with zero pressure,
   and their difference to the full residual must equal -grad(p) to roundoff.
   Pointwise variants: div(u) L_y / U and div(eps u) L_y / (mean(eps) U).
+  Floor share: F / |L - F| with F the term on the reference and L on the same fields with the error, per case and
+  perturbation before any statistic. Above one the term cannot see the error.
   Boundary bands use the cell distance to the nearest grid edge.
 
 """
@@ -41,7 +45,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import numpy as np
 import pandas as pd
@@ -63,12 +67,15 @@ PerturbationKind = Literal["smooth", "noise", "velocity_scale", "pressure_offset
 _STEADY_TASK_ID: Final = "steady_flow"
 DEFAULT_CROPS: Final = (0, 1, 2, 4, 8)
 CROP_CANDIDATES: Final = (0, 1, 2)
+# The interior crops among which the crop of both physics losses is chosen.
+LOSS_CROPS: Final = (0, 1, 2, 3, 4)
 BAND_EDGES: Final = (0, 1, 2, 3, 5, 9, 17)
 BAND_LABELS: Final = ("0", "1", "2", "3-4", "5-8", "9-16", ">=17")
 EDGES: Final = ("inlet", "outlet", "wall_x_min", "wall_x_max")
 SMOOTH_MAX_MODE: Final = 4
 DEFAULT_SEED: Final = 20261027
-_INTERIOR_BAND = BAND_LABELS[-1]
+# The loss terms are mean squares scaled to order one: a change below (1e-6)^2 is rounding, not a response.
+RESPONSE_MIN: Final = 1e-12
 # Allowed roundoff, in dtype epsilons, between the domain residual and its linear parts.
 _DECOMPOSITION_TOLERANCE_FACTOR = 64.0
 _RESIDUAL_COLUMNS = (
@@ -221,7 +228,7 @@ DEFAULT_PERTURBATIONS: Final = (
 )
 # The crop prior compares crops by their momentum response to this error.
 CROP_PERTURBATION: Final = DEFAULT_PERTURBATIONS[1]
-CROP_SETTINGS: Final = tuple((backend.label, crop) for backend in DERIVATIVE_BACKENDS for crop in CROP_CANDIDATES)
+CROP_SETTINGS: Final = tuple((backend.label, crop) for backend in DERIVATIVE_BACKENDS for crop in LOSS_CROPS)
 
 
 def _unit(coordinate: Tensor) -> Tensor:
@@ -456,14 +463,14 @@ def summarize_reference_residuals(
             )
             for crop in crops:
                 reduced = residual_rows(fields, crop)
-                for index, case in enumerate(reference.case_labels):
+                for index, case in enumerate(reference.case_ids):
                     row: dict[str, object] = {"case": case, "backend": backend.label, "dtype": str(dtype).removeprefix("torch."), "crop": crop}
                     row.update({name: float(reduced[name][index]) for name in _RESIDUAL_COLUMNS})
                     rows.append(row)
     return pd.DataFrame(rows)
 
 
-def summarize_momentum_terms(fields: SteadyResidualFields, *, case_labels: Sequence[str], crop: int) -> pd.DataFrame:
+def summarize_momentum_terms(fields: SteadyResidualFields, *, case_ids: Sequence[str], crop: int) -> pd.DataFrame:
     """
     Tabulate the RMS of every momentum term over one interior crop.
 
@@ -471,8 +478,8 @@ def summarize_momentum_terms(fields: SteadyResidualFields, *, case_labels: Seque
     ----------
     fields : SteadyResidualFields
         Full-grid evaluation of one backend.
-    case_labels : Sequence[str]
-        Labels in case order.
+    case_ids : Sequence[str]
+        Package case IDs in case order.
     crop : int
         Interior crop of the reduction.
 
@@ -494,7 +501,7 @@ def summarize_momentum_terms(fields: SteadyResidualFields, *, case_labels: Seque
     return pd.DataFrame(
         [
             {"case": case, "backend": fields.backend, "crop": crop, **{name: float(values[index]) for name, values in reduced.items()}}
-            for index, case in enumerate(case_labels)
+            for index, case in enumerate(case_ids)
         ]
     )
 
@@ -520,7 +527,7 @@ def _band_rms(magnitude_squared: np.ndarray, bands: np.ndarray) -> list[float]:
     ]
 
 
-def residual_band_profile(fields: SteadyResidualFields, *, case_labels: Sequence[str]) -> pd.DataFrame:
+def residual_band_profile(fields: SteadyResidualFields, *, case_ids: Sequence[str]) -> pd.DataFrame:
     """
     Tabulate the momentum residual RMS per case and boundary band.
 
@@ -533,7 +540,7 @@ def residual_band_profile(fields: SteadyResidualFields, *, case_labels: Sequence
     bands = band_index(tuple(fields.residual.shape[-2:]))
     residual = fields.residual.square().sum(dim=1).to(torch.float64).cpu().numpy()
     rows: list[dict[str, object]] = []
-    for index, case in enumerate(case_labels):
+    for index, case in enumerate(case_ids):
         rms = _band_rms(residual[index], bands)
         rows.extend(
             {"case": case, "backend": fields.backend, "band": label, "residual_rms": rms[position]} for position, label in enumerate(BAND_LABELS)
@@ -611,9 +618,9 @@ def compare_derivatives(
     pandas.DataFrame
         Rows with ``case``, ``field``, ``direction``, ``backend``, ``band``, and
         ``relative_difference``: the band RMS of the derivative difference
-        divided by the RMS of the baseline derivative in the interior band;
-        NaN when that RMS is zero or the grid has no interior band. Bands
-        without points are omitted.
+        :func:`relative_to` the RMS of the baseline derivative in the interior
+        band; NaN when the grid has no interior band. Bands without points
+        are omitted.
 
     """
     inputs, outputs = reference.tensors(dtype)
@@ -637,13 +644,13 @@ def compare_derivatives(
         other = derivatives(label)
         for (name, direction), base_values in base.items():
             difference = np.square(other[name, direction] - base_values)
-            for index, case in enumerate(reference.case_labels):
+            for index, case in enumerate(reference.case_ids):
                 scale = math.sqrt(float(np.square(base_values[index][interior]).mean())) if bool(interior.any()) else math.nan
                 for position, band in enumerate(BAND_LABELS):
                     if not bool((bands == position).any()):
                         continue
                     band_rms = math.sqrt(float(difference[index][bands == position].mean()))
-                    relative = band_rms / scale if scale > 0 else math.nan
+                    relative = float(relative_to(band_rms, scale))
                     rows.append(
                         {"case": case, "field": name, "direction": direction, "backend": label, "band": band, "relative_difference": relative}
                     )
@@ -738,32 +745,46 @@ def manufactured_overview(errors: pd.DataFrame) -> pd.DataFrame:
     return table
 
 
-def crop_overview(residuals: pd.DataFrame, sensitivity: pd.DataFrame) -> pd.DataFrame:
+def relative_to(difference: Any, scale: Any) -> np.ndarray:
     """
-    Join the reference momentum floor and the momentum sensitivity per backend and crop.
+    Return a loss, error or difference over its scale, elementwise: the one rule for ratios that enter a maximum, median or pivot.
+
+    Zero over zero is zero, as nothing is lost of nothing, and anything else over zero is infinite. A NaN would instead spread into a
+    maximum or drop out of a median or pivot, and hide what another channel or case loses. Only :func:`floor_share` differs: its
+    denominator is the response it looks for, so a term without one sees nothing.
+    """
+    difference, scale = np.asarray(difference, dtype=np.float64), np.asarray(scale, dtype=np.float64)
+    return np.divide(difference, scale, out=np.where((difference == 0.0) | (scale != 0.0), 0.0, np.inf), where=scale != 0.0)
+
+
+def floor_share(floor: np.ndarray, value: np.ndarray) -> np.ndarray:
+    """
+    Return ``F / |L - F|``, the floor of a loss term on the reference over its response to a controlled error.
 
     Parameters
     ----------
-    residuals : pandas.DataFrame
-        Output of :func:`summarize_reference_residuals`.
-    sensitivity : pandas.DataFrame
-        Output of :func:`evaluate_sensitivity`, e.g. with :data:`CROP_SETTINGS`.
+    floor, value : numpy.ndarray
+        The term on the reference and on the same fields with the error, one entry per case and perturbation.
 
     Returns
     -------
-    pandas.DataFrame
-        Index ``(backend, crop)`` over the crops of both tables: the median and
-        maximum float32 momentum floor over cases (the training and sensitivity
-        precision) and the median and minimum momentum ratio of
-        :data:`CROP_PERTURBATION` over cases and seeds.
+    numpy.ndarray
+        Infinity where the response stays within :data:`RESPONSE_MIN`: the term does not see the error, also beside a zero floor.
 
     """
-    floors = residuals[residuals["dtype"] == "float32"].groupby(["backend", "crop"])["momentum"].agg(["median", "max"])
-    floors.columns = ["momentum_floor_median", "momentum_floor_max"]
-    selected = sensitivity[sensitivity["perturbation"] == CROP_PERTURBATION.label]
-    ratios = selected.groupby(["backend", "crop"])["momentum_ratio"].agg(["median", "min"])
-    ratios.columns = ["smooth_1pct_ratio_median", "smooth_1pct_ratio_min"]
-    return floors.join(ratios, how="inner")
+    response = np.abs(value - floor)
+    return np.divide(floor, response, out=np.full_like(response, np.inf), where=response > RESPONSE_MIN)
+
+
+def crop_shares(sensitivity: pd.DataFrame) -> pd.DataFrame:
+    """
+    Return the momentum :func:`floor_share` under :data:`CROP_PERTURBATION` per case and ``(backend, crop)``.
+
+    ``sensitivity`` is the output of :func:`evaluate_sensitivity`, e.g. with :data:`CROP_SETTINGS`; a case's entry is the median over the seeds.
+    """
+    rows = sensitivity[sensitivity["perturbation"] == CROP_PERTURBATION.label]
+    rows = rows.assign(share=floor_share(rows["momentum_reference"].to_numpy(), rows["momentum"].to_numpy()))
+    return rows.pivot_table(index="case", columns=["backend", "crop"], values="share", aggfunc="median")
 
 
 def smooth_shape(x: Tensor, y: Tensor, *, generator: np.random.Generator, max_mode: int = SMOOTH_MAX_MODE) -> Tensor:
@@ -864,13 +885,6 @@ def perturb_outputs(
     return inputs, perturbed
 
 
-def _ratio(value: float, floor: float) -> float:
-    """Return ``value / floor``; ``inf`` for a new nonzero term and NaN when both are zero."""
-    if floor > 0:
-        return value / floor
-    return math.inf if value > 0 else math.nan
-
-
 def evaluate_sensitivity(
     reference: SteadyReference,
     *,
@@ -903,8 +917,9 @@ def evaluate_sensitivity(
         One row per case, setting, perturbation, and seed with the loss terms
         ``momentum``, ``flux_balance``, and ``boundary`` of the perturbed
         fields, the reference values (``*_reference``), and their ratios
-        (``*_ratio``): ``inf`` when a zero reference term becomes nonzero and
-        NaN when both are zero, i.e. the perturbation leaves the term unchanged.
+        (``*_ratio``), one plus the change :func:`relative_to` the reference:
+        1 when the perturbation leaves the term unchanged, also at zero, and
+        ``inf`` when a zero reference term becomes nonzero.
 
     """
     terms = ("momentum", "flux_balance", "boundary")
@@ -934,7 +949,7 @@ def evaluate_sensitivity(
                     if setting[0] != label:
                         continue
                     reduced = residual_rows(fields, setting[1])
-                    for index, case in enumerate(reference.case_labels):
+                    for index, case in enumerate(reference.case_ids):
                         row: dict[str, object] = {
                             "case": case,
                             "backend": label,
@@ -949,7 +964,7 @@ def evaluate_sensitivity(
                             floor = float(floors[setting][term][index])
                             row[term] = value
                             row[f"{term}_reference"] = floor
-                            row[f"{term}_ratio"] = _ratio(value, floor)
+                            row[f"{term}_ratio"] = 1.0 + float(relative_to(value - floor, floor))
                         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -974,7 +989,7 @@ def flow_regime(reference: SteadyReference, *, dtype: torch.dtype = torch.float6
     brinkman_length = torch.sqrt(geometric / values["eps_bed"].mean(dim=(-2, -1)))
     return pd.DataFrame(
         {
-            "case": list(reference.case_labels),
+            "case": list(reference.case_ids),
             "inlet_pressure_pa": scales.pressure.cpu().numpy(),
             "pressure_gradient_pa_per_m": scales.pressure_gradient.cpu().numpy(),
             "darcy_velocity_m_per_s": scales.velocity.cpu().numpy(),
@@ -983,6 +998,40 @@ def flow_regime(reference: SteadyReference, *, dtype: torch.dtype = torch.float6
             "brinkman_length_over_dx": (brinkman_length / spacing_x).cpu().numpy(),
         }
     )
+
+
+def wall_velocity_shares(velocity_x: np.ndarray, velocity_y: np.ndarray) -> tuple[float, float]:
+    """
+    Return the mean ``|v|`` along and ``|u|`` through both side walls over the mean ``|v|`` of the field ``[..., y, x]``.
+
+    They name the wall treatment of a Source: along near zero under the former resolved no-slip wall and near one under slip;
+    through zero for a wall that lets no air pass. The mean is positive, as every published case has an inlet pressure that drives air.
+    """
+    mean = np.abs(velocity_y).mean()
+    return float(np.abs(velocity_y[..., [0, -1]]).mean() / mean), float(np.abs(velocity_x[..., [0, -1]]).mean() / mean)
+
+
+def outlet_forms(reference: SteadyReference) -> pd.DataFrame:
+    """
+    Compare the outlet term of the steady loss with its point-by-point form: the floor and the response to an error without a mean.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Index ``case``, columns ``(quantity, form)`` for the forms ``squared mean``, that of the loss, and ``point by point``, the mean of the
+        squares: ``floor``, the term on the reference, and ``response``, its change by one cosine period across the bed, whose mean over
+        the nodes is zero and whose amplitude is 1 % of the inlet pressure, both over the squared inlet pressure; and ``share``, their
+        :func:`floor_share`.
+
+    """
+    inputs, outputs = reference.tensors(torch.float64)
+    outlet = outputs[:, reference.output_fields.index("p"), -1] / input_scales(inputs, reference.input_fields).pressure[:, None]
+    error = 0.01 * torch.cos(2.0 * math.pi * (torch.arange(outlet.shape[-1], dtype=torch.float64) + 0.5) / outlet.shape[-1])
+    table: dict[tuple[str, str], np.ndarray] = {}
+    for form, reduced in (("squared mean", lambda p: p.mean(dim=-1).square()), ("point by point", lambda p: p.square().mean(dim=-1))):
+        floor, value = (reduced(pressure).numpy() for pressure in (outlet, outlet + error))
+        table |= {("floor", form): floor, ("response", form): np.abs(value - floor), ("share", form): floor_share(floor, value)}
+    return pd.DataFrame(table, index=pd.Index(reference.case_ids, name="case")).rename_axis(["quantity", "form"], axis=1)
 
 
 def residual_magnitude(fields: SteadyResidualFields) -> np.ndarray:
@@ -1103,16 +1152,16 @@ def evaluate_backends(
 def momentum_term_table(
     fields: Mapping[str, SteadyResidualFields],
     *,
-    case_labels: Sequence[str],
+    case_ids: Sequence[str],
     crops: Sequence[int] = (0, 2),
 ) -> pd.DataFrame:
     """Return :func:`summarize_momentum_terms` rows for every backend and crop."""
     return pd.concat(
-        [summarize_momentum_terms(item, case_labels=case_labels, crop=crop) for item in fields.values() for crop in crops],
+        [summarize_momentum_terms(item, case_ids=case_ids, crop=crop) for item in fields.values() for crop in crops],
         ignore_index=True,
     )
 
 
-def residual_band_table(fields: Mapping[str, SteadyResidualFields], *, case_labels: Sequence[str]) -> pd.DataFrame:
+def residual_band_table(fields: Mapping[str, SteadyResidualFields], *, case_ids: Sequence[str]) -> pd.DataFrame:
     """Return :func:`residual_band_profile` rows for every backend."""
-    return pd.concat([residual_band_profile(item, case_labels=case_labels) for item in fields.values()], ignore_index=True)
+    return pd.concat([residual_band_profile(item, case_ids=case_ids) for item in fields.values()], ignore_index=True)

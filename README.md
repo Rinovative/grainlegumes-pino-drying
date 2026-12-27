@@ -33,7 +33,7 @@ The project uses two learning tasks on one shared physical model:
    The operator maps permeability κ, porosity ε and inlet pressure to pressure and velocity, `(κ, ε, p_bc) → (p, u, v)`. Supervised and physics-informed (PINO) variants carry the VP1 methodology into the new data pipeline.
 
 2. **Transient drying**  
-   The operator predicts the increment of the four state fields over one output interval. FNO, U-NO, RNO and U-RNO share one input contract, whose channels the config selects.
+   The operator predicts the increment of the four state fields over one model step (optionally the next state itself). FNO, U-NO, RNO and U-RNO share one input contract, whose channels the config selects.
 
 Transient training compares A0 (teacher forcing), B (autonomous, self-fed rollouts) and A1 (matched teacher forcing), both B and A1 continuing from one A0 checkpoint ([matched comparison](docs/05_training.md#matched-comparison-a0--b-a1)).
 
@@ -193,11 +193,10 @@ The checkout lives in `repo/`. The sibling `storage/` holds physical Sources, Da
 │   ├── generation_node.sh        # Node-side Generation entry for Slurm jobs
 │   ├── generation_prerequisites.sh  # Shared prerequisite diagnostics for Generation scripts
 │   ├── slurm_ml.sh               # Slurm wrapper for train, optuna, artifacts, probe
-│   ├── slurm_ml_worker.sh        # Job-side ML worker: verifies tree and image, runs the operation
+│   ├── slurm_ml_worker.sh        # Job-side ML worker: verifies the tree, runs the operation
 │   ├── apptainer_exec.sh         # Run a command inside the ML container
 │   ├── source_fingerprint.py     # Source snapshots and restore
-│   ├── check_notebooks.py        # Notebook structure and cleared-state check
-│   └── check_package_install.py  # Editable and wheel installation check
+│   └── check_notebooks.py        # Notebook structure and cleared-state check
 ├── simulation/
 │   ├── steady_flow/              # COMSOL airflow template and digest
 │   └── transient_drying/         # COMSOL drying template and digest

@@ -1,0 +1,48 @@
+# Role: row 11 of the transient_drying screening S3 (design.csv). Edit: never; the design needs every row as it is.
+
+model:
+  kind: uno
+  nonnegative_water: true
+  params:
+    modes_x: 64
+    modes_y: 40
+    hidden_channels: 32
+    n_layers: 7
+    mode_ratio: 0.4951318201313778
+    uno_scalings: [[1.0, 1.0], [0.5, 0.5], [0.5, 0.5], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]
+    domain_padding: 0.0
+
+optimizer:
+  lr: 3.0e-4
+  weight_decay: 1.0e-5
+
+data:
+  time_steps_h: [1, 2, 4]
+
+model_inputs:
+  pressure: false
+
+training:
+  units_per_update: 32
+  a0:
+    memory_batch: 16
+    sampling:
+      mode: one_step_transition
+    start_state_noise: 0.17
+  b:
+    memory_batch: 2
+    sampling:
+      mode: rollout_window
+      window_stride_h: 32
+      window_offset_h: 0
+    curriculum:
+      lengths_h: [4, 8, 16, 32]
+      milestone_fractions: [0.0, 0.25, 0.5, 0.75]
+  a1:
+    memory_batch: 16
+
+run:
+  seed: 19
+
+task: transient_drying
+base: ../../base.yaml

@@ -688,12 +688,9 @@ def add_field_map_colorbar(
     in it (the decimals the value needs, at most those of three significant digits), a narrow geometric and a linear bar their
     labels, except where ``bar_exponent`` names the two exceptions: a wide log bar keeps its decades and a linear bar whose steps
     would need more than three decimals there keeps its own power. Without ``exponent`` a constant bar keeps Matplotlib's label. A
-    categorical scale raises ``ValueError``, and so does a linear or narrow geometric scale whose ticks, written as the bar writes
-    them, would repeat a label (locked boundaries off the grid of their format).
+    linear or narrow geometric scale whose ticks, written as the bar writes them, would repeat a label (locked boundaries off the
+    grid of their format) raises ``ValueError``.
     """
-    if scale.semantic is field_maps.FieldMapSemantic.CATEGORICAL:
-        message = "A categorical field map has no slot colour bar."
-        raise ValueError(message)
     colorbar = add_slot_colorbar(figure, image, slot, label=label, extend=scale.extend if extend is None else extend)
     boundaries = np.asarray(scale.boundaries, dtype=np.float64)
     if scale.semantic is field_maps.FieldMapSemantic.CONSTANT:

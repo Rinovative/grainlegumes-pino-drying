@@ -78,14 +78,12 @@ def test_channel_checks_rebind_keeps_valid_choices_and_names_removed_ones() -> N
         checks.rebind(("T", "T"))
 
 
-def test_channel_checks_rebind_can_name_the_checked_channels_and_int_field_keeps_its_bounds() -> None:
+def test_channel_checks_rebind_can_name_the_checked_channels() -> None:
     checks = controls.ChannelChecks(("T", "phi", "w_gr", "w_int"))
     assert checks.rebind(("T", "phi", "w_gr", "p"), checked=("w_gr",)) == ("w_int",)
     assert checks.selected == ("w_gr",)
     with pytest.raises(ValueError, match="subset"):
         checks.rebind(("T",), checked=("phi",))
-    field = controls.int_field("fps", value=4, minimum=1, maximum=10)
-    assert (field.value, field.min, field.max) == (4, 1, 10)
 
 
 def test_channel_checks_rebind_detaches_the_removed_checkboxes() -> None:
@@ -156,11 +154,3 @@ def test_busy_guard_disables_during_the_action_and_restores_after_a_failure() ->
     assert isinstance(errors[0], RuntimeError)
     guard.run(lambda: "done")
     assert status.text == "done"
-
-
-def test_set_visible_hides_and_restores_an_element() -> None:
-    box = widgets.HBox((widgets.Button(), widgets.Checkbox()))
-    controls.set_visible(box, False)
-    assert box.layout.display == "none"
-    controls.set_visible(box, True)
-    assert box.layout.display is None

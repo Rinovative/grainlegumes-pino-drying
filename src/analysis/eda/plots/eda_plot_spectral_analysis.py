@@ -23,7 +23,6 @@ This module does NOT:
 from __future__ import annotations
 
 import math
-import re
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import matplotlib.ticker as mticker
@@ -62,7 +61,6 @@ SpectralEvolutionOrientation = Literal["cross_stream_along_flow", "flow_across_c
 _POWER_FRACTION_FLOOR = 1e-12
 _CROSS_STREAM_ALONG_FLOW: Final[SpectralEvolutionOrientation] = "cross_stream_along_flow"
 _FLOW_ACROSS_CROSS_STREAM: Final[SpectralEvolutionOrientation] = "flow_across_cross_stream"
-_CASE_ID_PATTERN = re.compile(r"case_([0-9]{4,})")
 _SUPPORTED_REPRESENTATIONS = frozenset(
     {
         "absolute_physical_state",
@@ -85,77 +83,15 @@ _CUMULATIVE_FOCUS = 0.5  # cumulative axes whose every drawn value lies above th
 _CUMULATIVE_STEP = 0.05  # the round step of a focused cumulative axis' lower limit
 
 
-def available_case_numbers(frame: pd.DataFrame) -> tuple[int, ...]:
-    """Return authoritative dataset-local case numbers in DataFrame order."""
-    if frame.empty:
-        msg = "EDA case navigation requires a non-empty frame."
-        raise ValueError(msg)
-    numbers: list[int] = []
-    for sample_id in frame.index:
-        match = _CASE_ID_PATTERN.fullmatch(sample_id) if isinstance(sample_id, str) else None
-        if match is None:
-            msg = f"EDA case navigation requires canonical case IDs, got {sample_id!r}."
-            raise ValueError(msg)
-        numbers.append(int(match.group(1)))
-    if len(numbers) != len(set(numbers)):
-        msg = "EDA case navigation requires unique numeric case IDs."
-        raise ValueError(msg)
-    return tuple(numbers)
-
-
-def _case_row(frame: tables.EDATable, case_number: int) -> pd.Series:
-    """Resolve one exact dataset-local case number without positional clamping."""
-    if isinstance(case_number, bool) or not isinstance(case_number, int):
-        msg = "case_number must be an integer."
-        raise TypeError(msg)
-    numbers = available_case_numbers(frame.rows)
-    for sample_id, number in zip(frame.rows.index, numbers, strict=True):
-        if number == case_number:
-            row = frame.rows.loc[sample_id]
-            if not hasattr(row, "index"):
-                msg = f"Case ID {sample_id!r} did not resolve to one row."
-                raise RuntimeError(msg)
-            return row
-    msg = f"Requested case {case_number} is unavailable in this dataset. Choose a shared case number."
-    raise ValueError(msg)
-
-
-def _is_transient(frame: tables.EDATable) -> bool:
-    """Return whether one admitted frame uses nested transient storage."""
-    return capabilities.is_transient_frame(frame)
-
-
-def _final_valid_state_index(row: pd.Series) -> int:
-    """Resolve the final valid stored transient state without time interpolation."""
-    time = row.get("time")
-    if not isinstance(time, dict):
-        msg = "Transient EDA spectra require nested time evidence."
-        raise TypeError(msg)
-    mask = np.asarray(time.get("valid_state_mask"))
-    physical_time = np.asarray(time.get("regular_state_hours"), dtype=float)
-    if mask.dtype != np.dtype(bool) or mask.ndim != 1 or mask.shape != physical_time.shape or not np.isfinite(physical_time).all():
-        msg = "Transient EDA spectra require aligned finite stored time and valid-state evidence."
-        raise ValueError(msg)
-    indices = np.flatnonzero(mask)
-    if not indices.size:
-        msg = "Transient EDA spectra require at least one valid stored state."
-        raise ValueError(msg)
-    return int(indices[-1])
-
-
 def _field_values(
     frame: tables.EDATable,
     row: pd.Series,
     field: str,
 ) -> np.ndarray:
-    """Return one direct or final-valid-state 2D field on its display scale, so spectra share the row label's unit."""
-    state_index = _final_valid_state_index(row) if _is_transient(frame) and field in row["state_trajectories"] else None
-    values = capabilities.field_values(
-        frame,
-        row,
-        field,
-        transient_state_index=state_index,
-    )
+    """Return one direct 2D field, or a state field at its last stored state, on its display scale, so spectra share the row label's unit."""
+    values = capabilities.field_values(frame, row, field)
+    if capabilities.is_dynamic_field(frame, field):
+        values = values[-1]
     if values.ndim != _MIN_GRID_SIZE:
         msg = f"Spectral channel {field!r} does not resolve to one stored 2D field."
         raise ValueError(msg)
@@ -204,8 +140,8 @@ def _case_count(selected_datasets: dict[str, tables.EDATable], resolution: capab
 
 
 def _stored_state_scope_text(datasets: dict[str, tables.EDATable]) -> str:
-    """Disclose final-valid-state extraction for nested transient spectral views."""
-    return " — final valid stored state" if any(_is_transient(frame) for frame in datasets.values()) else ""
+    """Name the state a transient spectral view reads."""
+    return " — last stored state" if any(capabilities.is_transient_frame(frame) for frame in datasets.values()) else ""
 
 
 def _validate_datasets(
@@ -571,11 +507,15 @@ def _set_log_frequency_axis(axis: Axes) -> None:
 def _direction_energy(
     frame: tables.EDATable, field: str, direction: str, *, max_cases: int, case_number: int | None
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    """Return one direction's frequencies, its power ``[case, frequency]`` (the ``max_cases`` prefix or one ``case_number``) and coordinate unit."""
+    """
+    Return one direction's frequencies, its power ``[case, frequency]`` (the ``max_cases`` prefix or one ``case_number``) and coordinate unit.
+
+    A ``case_number`` is the one-based position of the case in its table, as the dataset views number their cases.
+    """
     if case_number is None:
         radial_k, radial, x_k, x_energy, y_k, y_energy, _count, unit = _case_spectra(frame, field, max_cases=max_cases)
     else:
-        radial_k, radial, x_k, x_energy, y_k, y_energy, unit = _row_spectra(frame, _case_row(frame, case_number), field)
+        radial_k, radial, x_k, x_energy, y_k, y_energy, unit = _row_spectra(frame, frame.rows.iloc[case_number - 1], field)
     k_values, energy = {"isotropic": (radial_k, radial), "x": (x_k, x_energy), "y": (y_k, y_energy)}[direction]
     return k_values, np.atleast_2d(energy), unit
 
@@ -1022,7 +962,7 @@ def plot_vertical_spectral_case(
         scope=f"Case {case_number}",
         evolution_map=lambda label, field: _spectral_evolution_case_map(
             selected_datasets[label],
-            _case_row(selected_datasets[label], case_number),
+            selected_datasets[label].rows.iloc[case_number - 1],
             field,
             orientation=orientation,
         ),

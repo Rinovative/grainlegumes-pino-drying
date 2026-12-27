@@ -23,9 +23,9 @@ Responsibilities:
   - Plot per-field relative norms over physical time or the drying phase, one curve per dataset choice and frame, with their
     supported case counts in a strip under each norm and an x where a non-finite prediction voids a field
   - Present target, matched-compute (one panel per mode and horizon), pipeline-degradation (one panel per selected run in
-    its colour on one shared value scale, C's reason in words, each distinct note line once, runs without evidence named), and
-    timing evidence; duration ratios as a point at the median of the paired per-case ratios with their 10th to 90th
-    percentile as whisker, the ratio of summed durations in the note
+    its colour on one shared value scale, C's and D's reason in words, the drying time of B and D under their bars, each distinct
+    note line once, runs without evidence named), and timing evidence; duration ratios as a point at the median of the paired
+    per-case ratios with their 10th to 90th percentile as whisker, the ratio of summed durations in the note
   - Name the values an error-vs-magnitude trend leaves out (non-finite, or water with no wet-basis value) and the negative water it
     keeps, one line per run in the legend's order, wrapped to the panel width
 
@@ -64,7 +64,6 @@ Design principles:
   - The material marker tells a run's materials apart where colour and hatch do not (bars, box medians, horizon and
     relative-norm lines, target, matched-budget and runtime points); grouped views list a run's series together in the dataset
     selector's order (role group, then material)
-  - Device and compute-route evidence goes to the kernel log, never onto a figure
   - A spread (standard-deviation map, 10th-90th band) needs two cases: with fewer it is masked or not drawn, never shown as zero;
     series whose references alone (whatever their predictions mask) in a window rest on the same cases at every stored time,
     each finite or not alike, and agree exactly share one neutral reference curve there
@@ -75,7 +74,7 @@ Design principles:
   - A trajectory's reference curve is the reference's own mean, so a second run never changes it, and its difference is the mean
     of each case's own difference; a state with a raw non-finite value has no spatial mean, in the trajectory (marked) and the
     parity (counted) alike, while a map masks its cells alone
-  - A final time that stands in for an unreached target time is a lower bound and is marked as one, never drawn like an observed time
+  - A last time that stands in for an unreached target time is a lower bound and is marked as one, never drawn like an observed time
 
 This module does NOT:
   - Load artifacts, run inference, refit scaling, or calculate speedup formulas
@@ -84,7 +83,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -110,7 +108,6 @@ from src.analysis.evaluation import evaluation_transient_session as transient_se
 from src.analysis.evaluation import evaluation_transient_timing as timing
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_layout as plot_layout
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
-from src.analysis.presentation import analysis_compute as compute
 from src.analysis.presentation import analysis_dataset_selection as dataset_selection
 from src.analysis.presentation import analysis_display_grid as display_grid
 from src.analysis.presentation import analysis_display_labels as display_labels
@@ -131,7 +128,6 @@ if TYPE_CHECKING:
 
     from src.analysis.evaluation import evaluation_tables
 
-_LOGGER = logging.getLogger(__name__)
 _STATE_ARRAY_RANK = 4
 _STATE_MAP_COLUMNS = 3  # reference, prediction, error
 _SPATIAL_MAP_ERROR_COLUMN = 2
@@ -147,8 +143,6 @@ _MINIMUM_TRAJECTORY_TIMES = 2
 _TARGET_MAGNITUDE_BIN_COUNT = 12
 _TARGET_MAGNITUDE_POINT_LIMIT = 50_000
 _GRAIN_MOISTURE_FIELD = "w_gr"
-_MAX_ERROR_BATCH_INPUT_BYTES = 64 * 1024 * 1024
-_ERROR_PAIR_MASK_BYTES = 17
 _MIN_BAND_CASES = 2
 _SEVERAL_RUNS = 2  # from this many runs a legend groups its entries by run
 _LOG_PAD = 1.25  # factor of a log parity axis beyond its smallest and largest value
@@ -168,10 +162,16 @@ _WHISKER_KEY_PT = 10.0  # height of a whisker key's stroke
 _FLAT_WHISKER_PT = 6.0  # height of the stroke a zero-width whisker shows, taller than its curve is wide, so it shows across it
 _WHISKER_ROOM_PT = 5.0  # a time window's frame beyond its first and last time: half a reference whisker (1.6 pt) plus a clear gap
 _CONDITION_COLUMNS = 4  # panels per row of the matched-budget facets, one per mode and horizon
-_STAGE_LABELS: Final = {"B/A": "B vs A\ndrying surrogate", "C/A": "C vs A\ncomplete pipeline", "C/B": "C vs B\nairflow substitution"}
+_STAGE_LABELS: Final = {
+    "B/A": "B vs A\ndrying surrogate",
+    "C/A": "C vs A\ncomplete pipeline",
+    "C/B": "C vs B\nairflow substitution",
+    "D/A fast": "D vs A\nclassical, fast",
+    "D/A accurate": "D vs A\nclassical, accurate",
+}
 _PIPELINE_CONDITIONS = (
     "Pipeline conditions, not training stages: A COMSOL airflow and drying, B drying surrogate on COMSOL airflow, "
-    "C drying surrogate on predicted airflow"
+    "C drying surrogate on predicted airflow, D classical solver for airflow and drying (fast and accurate setting)"
 )
 _STAGE_BAR_WIDTH = 0.4
 _NEUTRAL_COLOUR = "0.55"
@@ -1796,13 +1796,11 @@ def plot_relative_norms_over_time(
     return figure
 
 
-def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snapshot reduction
+def _aggregate_snapshot_evidence(
     records: Sequence[Any],
     *,
     state_field: str,
     physical_times: Sequence[float],
-    compute_device: str = "cpu",
-    device_evidence: dict[str, str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Pool exact-time case evidence without stacking complete trajectories.
@@ -1832,35 +1830,6 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
     y_values: np.ndarray | None = None
     reference_means: list[float] = []
     prediction_means: list[float] = []
-    cuda_reference: list[np.ndarray] = []
-    cuda_prediction: list[np.ndarray] = []
-    cuda_masks: list[np.ndarray] = []
-    selected_device: compute.AnalysisDevice | None = None
-    batch_cases = 1
-    routes: set[str] = set()
-
-    def flush_cuda_batch() -> None:
-        nonlocal error_sum, absolute_error_sum, error_square_sum, counts, selected_device
-        if not cuda_reference or selected_device is None:
-            return
-        if error_sum is None or absolute_error_sum is None or error_square_sum is None or counts is None:
-            msg = "Aggregate transient snapshot accumulators were not initialized."
-            raise RuntimeError(msg)
-        reduced = compute.reduce_error_batch(
-            np.stack(cuda_reference),
-            np.stack(cuda_prediction),
-            np.stack(cuda_masks),
-            device=selected_device,
-        )
-        error_sum += reduced.signed_sum
-        absolute_error_sum += reduced.absolute_sum
-        error_square_sum += reduced.squared_sum
-        counts += reduced.support_count
-        routes.add(reduced.device.label)
-        selected_device = reduced.device
-        cuda_reference.clear()
-        cuda_prediction.clear()
-        cuda_masks.clear()
 
     for record, record_time in zip(admitted, physical_times, strict=True):
         if _value(record, "mode") != "autonomous_full" or _value(record, "requested_horizon") != "full":
@@ -1890,8 +1859,6 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
             error_square_sum = np.zeros(mask.shape, dtype=np.float64)
             counts = np.zeros(mask.shape, dtype=np.int64)
             divergent = np.zeros(mask.shape, dtype=bool)
-            batch_cases = max(1, _MAX_ERROR_BATCH_INPUT_BYTES // (mask.size * _ERROR_PAIR_MASK_BYTES))
-            selected_device = compute.resolve_analysis_device(compute_device)
         elif y_values is None or not np.array_equal(current_x, x_values) or not np.array_equal(current_y, y_values):
             msg = "Aggregate transient spatial maps require one exact shared coordinate grid."
             raise ValueError(msg)
@@ -1916,20 +1883,11 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
         on_scale = on_scale & pair
         valid_error = np.fmax(valid_error, np.where(pair, np.abs(prediction_snapshot - reference_snapshot), np.nan))
         largest = np.fmax(largest, np.fmax(reference_snapshot, prediction_snapshot))
-        if selected_device is not None and selected_device.backend == "cuda":
-            cuda_reference.append(reference_snapshot)
-            cuda_prediction.append(prediction_snapshot)
-            cuda_masks.append(finite)
-            if len(cuda_reference) >= batch_cases:
-                flush_cuda_batch()
-        else:
-            error = prediction_snapshot - reference_snapshot
-            error_sum[finite] += error[finite]
-            absolute_error_sum[finite] += np.abs(error[finite])
-            error_square_sum[finite] += np.square(error[finite], dtype=np.float64)
-            counts[finite] += 1
-            if selected_device is not None:
-                routes.add(selected_device.label)
+        error = prediction_snapshot[finite] - reference_snapshot[finite]
+        error_sum[finite] += error
+        absolute_error_sum[finite] += np.abs(error)
+        error_square_sum[finite] += np.square(error, dtype=np.float64)
+        counts[finite] += 1
     if (
         x_values is None
         or y_values is None
@@ -1941,9 +1899,6 @@ def _aggregate_snapshot_evidence(  # noqa: PLR0915 -- one bounded physical snaps
     ):
         msg = "Aggregate transient snapshot evidence was not initialized."
         raise RuntimeError(msg)
-    flush_cuda_batch()
-    if device_evidence is not None:
-        device_evidence["route"] = "; ".join(sorted(routes))
     if not all(np.isfinite(values[counts > 0]).all() for values in (error_sum, absolute_error_sum, error_square_sum)):
         msg = "Aggregate transient error statistics are non-finite on required support."
         raise ValueError(msg)
@@ -2080,7 +2035,6 @@ def plot_aggregate_error_maps(
     statistic: str,
     physical_time: float | None = None,
     phase: float | None = None,
-    compute_device: str = "cpu",
     error_mode: str = error_diagnostics.DEFAULT_ERROR_MODE,
     reference_scales: Mapping[str, Mapping[str, error_diagnostics.ReferenceScale | str]] | None = None,
     models: Sequence[str] = (),
@@ -2093,7 +2047,7 @@ def plot_aggregate_error_maps(
     one is given; a footer band under the maps names the resolved hours and cohorts). Every column header ends with its case
     count n(t) (n(τ) at a phase), also 0, and a context without a case keeps its empty column, also where no context has one;
     a ``run · dataset`` header breaks after the run (``_count_headers``, with the dataset labels ``context_labels``).
-    The grid of the given records lays the maps out. The title counts nothing. The compute route goes to the log, not onto the figure.
+    The grid of the given records lays the maps out. The title counts nothing.
     The mean map follows ``error_mode``: the signed mean of prediction minus reference (default, blue-white-red), the mean absolute
     error, or the mean absolute error over the train sigma, which needs ``reference_scales`` (context, then field) and is refused
     unless every shown context has the same one, and for water, which is shown in wet-basis percentage points. The standard
@@ -2114,19 +2068,12 @@ def plot_aggregate_error_maps(
     normalized = statistic == "mean" and error_mode == error_diagnostics.NORMALIZED_ABSOLUTE_ERROR
     divisors = _aggregate_divisors(series, fields, reference_scales) if normalized else {}
     cells: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-    routes: set[str] = set()
     for column, (context, current_records) in enumerate(series.items()):
         for row, field in enumerate(fields):
             if current_records:
-                device_evidence: dict[str, str] = {}
                 x_values, y_values, absolute, signed_mean, std_error, on_scale, companions, *_ = _aggregate_snapshot_evidence(
-                    current_records,
-                    state_field=field,
-                    physical_times=selected_times[context],
-                    compute_device=compute_device,
-                    device_evidence=device_evidence,
+                    current_records, state_field=field, physical_times=selected_times[context]
                 )
-                routes.update(device_evidence.values())
                 displayed = std_error if statistic == "std" else signed_mean if signed else absolute / divisors.get(field, 1.0)
                 cells[row, column] = (x_values, y_values, displayed, on_scale, companions)
     extents = {_map_extent(record) for current_records in admitted.values() for record in current_records}  # also where none is pooled
@@ -2134,7 +2081,6 @@ def plot_aggregate_error_maps(
         msg = "The maps of one figure share one physical extent, but the given contexts have different grids."
         raise ValueError(msg)
     extent = next(iter(extents))
-    _LOGGER.info("Aggregate error maps at %s computed on %s", time_text, "; ".join(sorted(routes)) or "no route")
     below = _FOOTER_LINE_IN * (phase_note.count("\n") + 1) if phase_note else 0.0  # the phase note's lines never reach the maps
     headers = _count_headers(admitted, series, phase=phase is not None, context_labels=context_labels)
     domain = (extent[1] - extent[0], extent[3] - extent[2])
@@ -2834,12 +2780,13 @@ def plot_target_time(
     ``run_labels`` (by frame, else the frame) where several runs are drawn. The style is resolved per model and material, so a
     single run's points take their material colours and several runs' their run shades. A reached pair is a filled marker at its
     two times to target, in hours like every time axis. A censored pair (both sides available, one or both without reaching the
-    target) is an open marker at the bounds it has: a side that did not reach the target stands at its final time, a lower bound
-    marked by a grey arrow toward later times on that side's axis (right for the reference, up for the prediction), so neither a
-    bound nor two equal bounds read as observed times; a censored pair without a final time is only counted. A pair whose
-    predicted target evidence rests on a state with negative water carries a keyed ring. Both axes share padded limits, and a
-    panel without any reached pair says so. The note keeps every frame's reached, censored and unavailable counts, also of a
-    frame without a drawn pair, and the count of its pairs with negative predicted water where there is one.
+    target) is an open marker at the bounds it has: a side that did not reach the target stands at its last time, for a prediction
+    that of its own course, which goes on after the reference, a lower bound marked by a grey arrow toward later times on that
+    side's axis (right for the reference, up for the prediction), so neither a bound nor two equal bounds read as observed times; a
+    censored pair without a last time is only counted. A pair whose predicted target evidence rests on a state with negative water
+    carries a keyed ring. Both axes share padded limits, and a panel without any reached pair says so. The note keeps, also of a
+    frame without a drawn pair, the reached pairs, the censored cases of each side, counted on its own also beside a side without
+    evidence, the pairs that lack the evidence of a side and, where there are any, those with negative predicted water.
     """
     groups = {str(label): tuple(selected) for label, selected in (records if isinstance(records, Mapping) else {"": records}).items()}
     runs = {label: (run_labels or {}).get(label, label) for label in groups}
@@ -2851,7 +2798,8 @@ def plot_target_time(
     notices = []
     datasets: dict[str, str] = {}  # each series' dataset label, which its name ends with
     for label, selected in groups.items():
-        reached = censored = unavailable = negative = 0
+        reached = unavailable = negative = 0
+        censored = {"reference": 0, "predicted": 0}  # the cases of each side that missed the target, whatever the other side shows
         for record in sorted(selected, key=lambda held: _material_label(_record_material(held))):  # the views' material order
             material = _record_material(record)
             dataset = _dataset_label({(material, str(_value(record, "identity").get("dataset_role")))})
@@ -2862,28 +2810,28 @@ def plot_target_time(
             if not isinstance(target, Mapping):
                 msg = "Transient target plot requires mapping evidence."
                 raise TypeError(msg)
-            if target.get("reference_available") is not True or target.get("predicted_available") is not True:
+            available = [target.get(f"{side}_available") is True for side in censored]
+            times = [target.get(f"{side}_time_to_target") for side in censored]
+            for side, own, time in zip(censored, available, times, strict=True):
+                censored[side] += own and not isinstance(time, Real)
+            if not all(available):
                 unavailable += 1
                 continue
-            sides = ("reference", "predicted")
-            times = [target.get(f"{side}_time_to_target") for side in sides]
             pair_reached = all(isinstance(time, Real) for time in times)
             reached += pair_reached
-            censored += not pair_reached
             marked = target.get("predicted_negative_water") is True
             negative += marked
-            reference_value, predicted_value = (
-                time if isinstance(time, Real) else target.get(f"{side}_final_time") for time, side in zip(times, sides, strict=True)
-            )
+            reference_value, predicted_value = (artifact.measures_end_h(target, side) for side in censored)
             if isinstance(reference_value, Real) and isinstance(predicted_value, Real):
                 pair = (float(reference_value), float(predicted_value))
                 points.setdefault((name, material, not pair_reached), []).append(pair)
                 ringed += [pair] if marked else []
-                for (side, _direction), time in zip(_BOUND_ARROWS, times, strict=True):  # reference, then prediction, as ``sides``
+                for (side, _direction), time in zip(_BOUND_ARROWS, times, strict=True):  # reference, then prediction, as ``censored``
                     if not isinstance(time, Real):
                         bounded[side].append(pair)
         role = display_labels.evaluation_role_display_label(str(_value(selected[0], "identity").get("dataset_role"))) if selected else label
-        counts = f"paired reached {reached}, censored {censored}, unavailable {unavailable}" + (f", negative water {negative}" if negative else "")
+        counts = f"paired reached {reached}, reference censored {censored['reference']}, prediction censored {censored['predicted']}, "
+        counts += f"unavailable {unavailable}" + (f", negative water {negative}" if negative else "")
         notices.append(f"{f'{runs[label]} · ' if several else ''}{role}: {counts}")
     styles = _record_styles(by_material, styles)
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(6.5, 6.0))
@@ -2899,7 +2847,7 @@ def plot_target_time(
             marker=_material_marker(material),
             facecolors="none" if is_censored else style.color,
             edgecolors=style.color,
-            label=name + (" · censored, final time as bound" if is_censored else ""),
+            label=name + (" · censored, last time as bound" if is_censored else ""),
         )
     for (side, (towards_x, towards_y)), glyph in zip(_BOUND_ARROWS, (r"$\rightarrow$", r"$\uparrow$"), strict=True):
         if pairs := bounded[side]:
@@ -2908,7 +2856,7 @@ def plot_target_time(
             axis.quiver(
                 x_values, y_values, np.full(len(pairs), towards_x), np.full(len(pairs), towards_y), color=_NEUTRAL_COLOUR, zorder=0.9, **arrows
             )
-            label = f"{side.capitalize()} not reached: final time, a lower bound"  # the arrow's legend key, under the open marker
+            label = f"{side.capitalize()} not reached: last time, a lower bound"  # the arrow's legend key, under the open marker
             axis.plot([], [], color=_NEUTRAL_COLOUR, marker=glyph, markersize=10, linestyle="none", label=label)
     if ringed:
         x_values, y_values = (display_time.values(pair[side] for pair in ringed) for side in (0, 1))
@@ -3033,6 +2981,15 @@ def unavailable_reason_text(reason: str | None) -> str:
     return "; ".join(display_labels.token_display_label(part) if _REASON_TOKEN.fullmatch(part) else part for part in parts) or "no reason recorded"
 
 
+def classical_state_text(item: comparison.AirflowDegradationMetrics) -> str:
+    """Return per solver setting of condition D how many cases it is compared on, solved outside that comparison and failed on, or why it has none."""
+    states = (
+        f"D {name} ({row['case_count']} cases compared, {row['outside_case_count']} solved outside the comparison, {row['failed_case_count']} failed)"
+        for name, row in item.classical.items()
+    )
+    return ", ".join(states) or f"D unavailable ({unavailable_reason_text(item.classical_unavailable_reason)})"
+
+
 def plot_pipeline_degradation(
     evidence: Sequence[comparison.AirflowDegradationMetrics],
     *,
@@ -3043,17 +3000,17 @@ def plot_pipeline_degradation(
     unavailable: Sequence[str] = (),
 ) -> Figure:
     """
-    Plot the errors of B against A, C against A and C against B as narrow bars, one panel per evidence, titled by ``labels``.
+    Plot the errors of B, C and D against A and of C against B as narrow bars, one panel per evidence, titled by ``labels``.
 
-    A, B and C are the pipeline conditions, not the training stages: the note defines them, names the scope (the complete
+    A to D are the pipeline conditions, not the training stages: the note defines them, names the scope (the complete
     autonomous rollouts of the ``role`` cases, cumulative, reduced as checkpoint selection does) and each evidence's upstream
-    airflow error, that an available C reduces all three over the paired cases, and an unavailable C with its reason as display
-    text, each distinct line once (without names where every
+    airflow error, that an available C reduces its errors over the paired cases, an unavailable C with its reason as display
+    text, and the cases of D (:func:`classical_state_text`), each distinct line once (without names where every
     panel shares it). A panel's bars take its series style of ``styles``, colour and role hatch (plain grey without), so the
-    stages are named only by their tick labels; only a stage with a value is a bar, so an unavailable stage has neither bar nor
-    key. All panels share one value scale, so their heights compare. ``unavailable`` names each selected run without evidence
-    and why, so every compared run stays named. The y axis names the metric by its shared display label; the title ends with
-    ``models``.
+    stages are named only by their tick labels, which beside D also give the drying-time error of B and D with its cases; only a
+    stage with a value is a bar, so an unavailable stage has neither bar nor key. All panels share one value scale, so their
+    heights compare. ``unavailable`` names each selected run without evidence and why, so every compared run stays named. The y
+    axis names the metric by its shared display label; the title ends with ``models``.
     """
     values = tuple(evidence)
     if not values:
@@ -3062,16 +3019,19 @@ def plot_pipeline_degradation(
     if (labels and len(labels) != len(values)) or (styles and len(styles) != len(values)):
         msg = "Pipeline degradation labels and styles need one entry per evidence."
         raise ValueError(msg)
-    figure, axes = figure_layout.panel_figure(len(values), 1, panel_in=(5.0, 3.2), sharey="all")  # one value scale: heights compare
+    width = 5.0 + 1.7 * max(len(item.classical) for item in values)  # each solver setting of condition D adds a bar with its label
+    figure, axes = figure_layout.panel_figure(len(values), 1, panel_in=(width, 3.2), sharey="all")  # one value scale: heights compare
     cases = "" if role is None else f" of the {display_labels.evaluation_role_display_label(role)} cases"
     notes = [_PIPELINE_CONDITIONS, f"Complete autonomous rollouts{cases}, cumulative"]
-    lines: tuple[dict[str, list[str]], ...] = ({}, {})  # each distinct upstream error, then C reason, with the panels it holds for
+    lines: tuple[dict[str, list[str]], ...] = ({}, {}, {})  # each distinct upstream error, then C state, then D state, with its panels
     for number, (axis, item) in enumerate(zip(axes[:, 0], values, strict=True), start=1):
         heights = {"B/A": item.drying_surrogate_error, "C/A": item.complete_pipeline_error, "C/B": item.airflow_substitution_discrepancy}
+        heights |= {f"D/A {name}": entry["error"] for name, entry in item.classical.items()}
         drawn = [stage for stage, height in heights.items() if height is not None]
+        times = {stage: f"\ndrying time off by\n{layout.significant(hours)} h (n = {n})" for stage, (hours, n) in item.drying_time_errors.items()}
         look = {"color": styles[number - 1].color, "hatch": styles[number - 1].hatch} if styles else {"color": _NEUTRAL_COLOUR}
         axis.bar(range(len(drawn)), [heights[stage] for stage in drawn], width=_STAGE_BAR_WIDTH, edgecolor="0.2", **look)
-        axis.set_xticks(range(len(drawn)), [_STAGE_LABELS[stage] for stage in drawn])
+        axis.set_xticks(range(len(drawn)), [_STAGE_LABELS[stage] + times.get(stage, "") for stage in drawn])
         axis.set_xlim(-0.75, len(drawn) - 0.25)  # a narrow bar with room beside it, however few stages have a value
         axis.set_ylabel(f"{display_labels.evaluation_protocol_display_label(item.metric_id)} [{field_labels.display_unit('1')}]")
         if labels:
@@ -3083,6 +3043,9 @@ def plot_pipeline_degradation(
             lines[1].setdefault("B/A, C/A and C/B over paired cases (complete B and C rollouts)", []).append(name)
         else:
             lines[1].setdefault(f"C unavailable: {unavailable_reason_text(item.c_unavailable_reason)}", []).append(name)
+        lines[2].setdefault(classical_state_text(item), []).append(name)
+        if times:
+            lines[2].setdefault("drying time: mean absolute error against A over the n paired cases in which both reach the target", []).append(name)
     # Each distinct line stands once: without names where every panel shares it, else after the panels it holds for.
     notes.extend(
         line[:1].upper() + line[1:] if len(names) == len(values) else f"{', '.join(names)}: {line}"

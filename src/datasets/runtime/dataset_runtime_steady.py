@@ -9,7 +9,7 @@ Responsibilities:
 
 Design principles:
   - TaskSpec remains the sole learned-channel contract
-  - Payload fingerprints are verified before runtime access
+  - The package manifest binds the payload bytes; the stated fingerprint is their identity in splits
   - Selection identity binds source fingerprint, selector, and ordered sample IDs; it never depends on the stride
   - The shared grid contract resolves the stride the same way as for the transient task
 
@@ -64,25 +64,14 @@ class SteadyFlowDataset(Dataset[SteadyFlowItem]):
     """Load and verify one steady tensor payload in authoritative task order."""
 
     def __init__(self, data_path: Path | str, *, task: TaskSpec, spatial_stride: int = 1) -> None:
-        """Load one exact payload, verify its complete content fingerprint and resolve the strided grid view."""
-        path = Path(data_path)
-        if not path.is_file() or path.is_symlink():
-            message = f"Steady training dataset is missing or unsafe: {path}."
-            raise FileNotFoundError(message)
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        if not isinstance(payload, dict):
-            message = f"Steady training dataset must contain one dictionary payload: {path}."
-            raise TypeError(message)
-        self.path = path
+        """Load and validate one payload, whose bytes the package manifest binds, and resolve the strided grid view."""
+        self.path = Path(data_path)
+        payload = torch.load(self.path, map_location="cpu", weights_only=False)
         self.task = task
         self.input_fields = list(task.input_names)
         self.output_fields = list(task.output_names)
         self.data = payload
-        self.identity = identity.validate_training_dataset_payload(
-            payload,
-            task=task,
-            verify_content=True,
-        )
+        self.identity = identity.validate_training_dataset_payload(payload, task=task)
         self.inputs = payload["inputs"]
         self.outputs = payload["outputs"]
         self._spatial_representation = grid_contract.resolve_spatial_representation(
@@ -105,15 +94,11 @@ class SteadyFlowDataset(Dataset[SteadyFlowItem]):
 
     def __getitem__(self, index: int) -> SteadyFlowItem:
         """Return one task-ordered pair in the strided grid view and a defensive metadata copy."""
-        raw_meta = self.data["source_metadata"][index]
-        if not isinstance(raw_meta, Mapping):
-            message = f"Steady source_metadata[{index}] must be a mapping: {self.path}."
-            raise TypeError(message)
         stride = self._spatial_representation.spatial_stride
         return {
             "x": self.inputs[index][:, ::stride, ::stride],
             "y": self.outputs[index][:, ::stride, ::stride],
-            "meta": cast("SteadyFlowMetadata", deepcopy(dict(raw_meta))),
+            "meta": cast("SteadyFlowMetadata", deepcopy(self.data["source_metadata"][index])),
         }
 
 

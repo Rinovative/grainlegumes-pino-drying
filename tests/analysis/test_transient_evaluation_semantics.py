@@ -1,9 +1,10 @@
 """Protect transient Evaluation metrics, timing, lineage, and pipeline semantics.
 
 Responsibilities:
-  - Check per-case horizon norms, per-case grain-water metrics, target mass fractions, timing formulas, and matched lineage
+  - Check per-case horizon norms, per-case grain-water metrics, target mass fractions, the moisture error of the wet end, the count of
+    invalid states, the censored cases of each side, timing formulas, and matched lineage
   - Check the evaluated-step contract: chains, origins and horizons in hours, common-time comparison, step labels,
-    step-bound identity and resume, old-format refusal, round-trippable step commands and per-rollout timing evidence
+    step-bound identity and resume, round-trippable step commands and per-rollout timing evidence
   - Check that the Source cross-check compares the whole stored case, not only the evaluated chain
 
 Design principles:
@@ -25,7 +26,6 @@ import numpy as np
 import pytest
 
 from src import common, datasets, domain, learning
-from src.analysis.artifacts import analysis_artifact_contracts as contracts
 from src.analysis.artifacts import analysis_artifact_plan as artifact_plan
 from src.analysis.artifacts import analysis_artifact_service as service
 from src.analysis.artifacts import analysis_artifact_transient as artifact_generator
@@ -86,6 +86,14 @@ def test_horizon_norms_sum_case_energies_and_keep_temporarily_unavailable_states
     assert reduction.case_relative_norm(per_state[1, humidity], norm="l2", floor=floors["phi"]) is None
     assert horizon.by_field["phi"] == pytest.approx(math.sqrt(2.0 * 0.01 / 0.25))
     assert horizon.unavailable["phi"] == 0
+
+
+def test_grid_spacing_is_the_row_step_then_the_column_step_of_the_coordinate_fields() -> None:
+    """The y coordinate runs down the rows in steps of 0.01 m, the x coordinate along the columns in steps of 0.02 m."""
+    static = np.zeros((len(transient_artifact.STATIC_ORDER), 3, 4))
+    static[transient_artifact.STATIC_ORDER.index("y")] = (0.01 * np.arange(3))[:, None]
+    static[transient_artifact.STATIC_ORDER.index("x")] = (0.02 * np.arange(4))[None, :]
+    assert transient_metrics.grid_spacing(static) == pytest.approx((0.01, 0.02))
 
 
 def test_granular_water_and_bulk_moisture_of_one_case_merge_exactly_across_partitions() -> None:
@@ -160,7 +168,6 @@ def _target_evidence(water: list[float], *, one_cell: dict[int, float] | None = 
     static[transient_artifact.STATIC_ORDER.index("rho_bu_dry")] = 10.0
     scalars = np.zeros(len(transient_artifact.SCALAR_ORDER), dtype=np.float64)
     scalars[transient_artifact.SCALAR_ORDER.index("f_surf")] = 0.25
-    status: Any = "VALID" if all(map(math.isfinite, water)) else "NONFINITE"
     return rollout.predicted_target_evidence(
         states,
         np.arange(len(water), dtype=np.float64),
@@ -168,7 +175,6 @@ def _target_evidence(water: list[float], *, one_cell: dict[int, float] | None = 
         scalars=scalars,
         target_wet_basis=0.25,
         target_fraction_limit=0.5,
-        prediction_status=status,
     )
 
 
@@ -180,6 +186,7 @@ def _target_evidence(water: list[float], *, one_cell: dict[int, float] | None = 
         pytest.param([10.0, -40.0, 10.0], {}, 0.5, True, id="crossing-into-a-state-without-positive-mass"),
         pytest.param([10.0, 0.0, 0.0], {2: -1.0}, 0.5, False, id="negative-only-after-the-crossing"),
         pytest.param([10.0, 10.0, 10.0], {2: -1.0}, None, True, id="never-reached"),
+        pytest.param([10.0, -1.0, math.nan], {}, 0.5, True, id="lost-after-the-crossing"),
     ],
 )
 def test_a_cell_of_negative_water_lies_below_the_target_and_marks_the_evidence_that_rests_on_it(
@@ -192,40 +199,86 @@ def test_a_cell_of_negative_water_lies_below_the_target_and_marks_the_evidence_t
     assert evidence["predicted_negative_water"] is marked
 
 
-def test_a_non_finite_prediction_has_no_target_evidence() -> None:
-    """A non-finite state stays unavailable with its one reason and carries no negative-water mark."""
+def test_a_prediction_lost_before_any_crossing_has_no_target_evidence() -> None:
+    """Non-finite before it reaches the target, it stays unavailable with its one reason, whatever follows, and carries no negative-water mark."""
     evidence = _target_evidence([10.0, math.nan, 0.0], one_cell={0: -1.0})
     assert evidence["predicted_available"] is False
     assert evidence["predicted_unavailable_reason"] == "prediction_contains_nonfinite_model_output"
     assert evidence["predicted_negative_water"] is False
 
 
-def test_target_fraction_uses_canonical_masked_trapezoidal_mass_weighting() -> None:
-    """Weight the canonical wet dry-solid fraction as a structured-grid integral."""
-    states = np.zeros((1, len(transient_artifact.STATE_ORDER), 3, 3), dtype=np.float64)
-    moisture_indices = tuple(transient_artifact.STATE_ORDER.index(field) for field in ("w_surf", "w_int"))
-    for index in moisture_indices:
-        states[0, index, 1, 1] = 1.0
-    static = np.zeros((len(transient_artifact.STATIC_ORDER), 3, 3), dtype=np.float64)
-    static[transient_artifact.STATIC_ORDER.index("rho_bu_dry")] = 1.0
-    scalars = np.zeros(len(transient_artifact.SCALAR_ORDER), dtype=np.float64)
-    scalars[transient_artifact.SCALAR_ORDER.index("f_surf")] = 0.5
-    fraction = rollout.wet_fraction_series(
-        states,
-        static=static,
-        scalars=scalars,
-        target_wet_basis=0.25,
-    )
-    assert fraction.tolist() == pytest.approx([0.25])
+@pytest.mark.parametrize(
+    ("water", "invalid"),
+    [
+        pytest.param([-1.0, 10.0, 10.0], 0, id="the-given-start-is-no-prediction"),
+        pytest.param([10.0, -1.0, 10.0, math.nan, math.nan], 3, id="in-the-middle-and-ends-early"),
+    ],
+)
+def test_the_course_counts_the_states_outside_the_bounds_the_non_finite_one_and_the_missing_ones_after_it(water: list[float], invalid: int) -> None:
+    """Every state after the start is expected; negative water leaves the bounds, and a rollout that ends early lacks the states after its last."""
+    course = _target_evidence(water)["predicted_course"]
+    assert (course["invalid_state_count"], course["expected_state_count"]) == (invalid, len(water) - 1)
 
 
-def test_target_plausibility_and_stability_do_not_require_monotonic_moisture() -> None:
-    """Keep censoring and stability diagnostics free of false moisture monotonicity."""
+def _wet_end_bed(moisture_wb: dict[tuple[int, int], float]) -> np.ndarray:
+    """Return one 3x3 state of 10 % moisture (wet basis) with other values in some cells, over the dry density of ``_wet_end_static``."""
+    moisture = np.full((3, 3), 0.10)
+    for cell, value in moisture_wb.items():
+        moisture[cell] = value
+    water = _wet_end_static()[transient_artifact.STATIC_ORDER.index("rho_bu_dry")] * moisture / (1.0 - moisture)
+    return np.stack((np.full((3, 3), 300.0), np.full((3, 3), 0.5), water, water))
+
+
+def _wet_end_static() -> np.ndarray:
+    """Return static fields of a 3x3 bed of 100 kg/m³ dry density with 10 kg/m³ in its centre."""
+    static = np.zeros((len(transient_artifact.STATIC_ORDER), 3, 3))
+    static[transient_artifact.STATIC_ORDER.index("rho_bu_dry")] = 100.0
+    static[transient_artifact.STATIC_ORDER.index("rho_bu_dry"), 1, 1] = 10.0
+    return static
+
+
+@pytest.mark.parametrize(
+    ("predicted", "error"),
+    [
+        pytest.param({(1, 1): 0.40, (0, 0): 0.17}, -3.0, id="the-corner-too-dry"),
+        pytest.param({(1, 1): 0.05, (0, 1): 0.30}, 10.0, id="another-cell-is-the-wet-end"),
+        pytest.param({(1, 1): 0.90, (0, 0): 0.20}, 0.0, id="a-light-cell-above-the-quantile"),
+        pytest.param({(1, 1): math.nan}, None, id="not-finite"),
+    ],
+)
+def test_the_moisture_error_of_the_wettest_grain_is_that_of_the_95_percent_quantile_over_dry_mass(
+    predicted: dict[tuple[int, int], float], error: float | None
+) -> None:
+    """
+    In sixteenths of the area a corner weighs 1, an edge cell 2 and the centre 4, so of 1240 of dry mass they hold 100, 200 and 40.
+
+    The reference is wettest in the centre (40 %), then in one corner (20 %). Above the corner lie 40 of dry mass, less than the 62 of 5 %,
+    above the next cell 140: the quantile is 20 %, although the centre alone is a quarter of the area. The dry-mass share above a target
+    agrees: it is within 5 % at 20 % moisture and not just below.
+    """
+    static, scalars = _wet_end_static(), np.zeros(len(transient_artifact.SCALAR_ORDER))
+    scalars[transient_artifact.SCALAR_ORDER.index("f_surf")] = 0.25
+    reference = _wet_end_bed({(1, 1): 0.40, (0, 0): 0.20})
+    result = rollout.wet_tail_error_points(reference, _wet_end_bed(predicted), static=static, scalars=scalars, limit=0.05)
+    assert result == (None if error is None else pytest.approx(error))
+    above = [
+        rollout.wet_fraction_series(reference[None], static=static, scalars=scalars, target_wet_basis=target)[0] for target in (0.200001, 0.199999)
+    ]
+    assert above == pytest.approx([40.0 / 1240.0, 140.0 / 1240.0])
+
+
+def test_each_side_counts_its_censored_cases_whatever_the_other_side_shows() -> None:
+    """A reference wet to its last hour counts as censored beside a non-finite prediction too, a pair for agreement needs both sides."""
     targets = transient_metrics.derive_target_censoring_diagnostics(
-        predicted_reached=np.asarray([True, False, None], dtype=object),
-        reference_reached=np.asarray([True, True, None], dtype=object),
+        predicted_reached=np.asarray([None, True, False], dtype=object), reference_reached=np.asarray([False, False, True], dtype=object)
     )
-    assert (targets.available_count, targets.agreement_count, targets.predicted_right_censored_count) == (2, 1, 1)
+    assert (targets.available_count, targets.agreement_count) == (2, 0)
+    assert (targets.reference_right_censored_count, targets.reference_reached_count) == (2, 1)
+    assert (targets.predicted_right_censored_count, targets.predicted_reached_count, targets.predicted_nonfinite_count) == (1, 1, 1)
+
+
+def test_plausibility_and_stability_do_not_require_monotonic_moisture() -> None:
+    """Moisture that rises again is no violation; a non-finite state makes its increments non-finite, never abnormal growth."""
     states = np.asarray([[[[300.0]], [[0.5]], [[2.0]], [[4.0]]], [[[305.0]], [[1.2]], [[3.0]], [[3.0]]]], dtype=np.float64)
     plausibility = transient_metrics.derive_plausibility_diagnostics(states, temperature_range=(290.0, 310.0))
     assert plausibility.relative_humidity_bound_violations == 1
@@ -269,7 +322,6 @@ def _case(case_id: str, *, omit: str | None = None) -> timing.TransientTimingCas
 def test_timing_reports_all_formulas_ratio_of_sums_and_unavailability() -> None:
     """Derive every speedup from warmed paired components and ratio of sums."""
     report = timing.build_transient_timing_report((_case("a"), _case("b", omit="comsol_process_seconds")))
-    assert report.component_composed is True
     assert report.speedups["drying_only_solver_speedup"].ratio_of_sums == pytest.approx(10.0)
     assert report.speedups["full_pipeline_solver_speedup"].ratio_of_sums == pytest.approx(200.0 / 15.0)
     assert report.speedups["hybrid_component_speedup"].ratio_of_sums == pytest.approx(200.0 / 30.0)
@@ -278,12 +330,6 @@ def test_timing_reports_all_formulas_ratio_of_sums_and_unavailability() -> None:
     assert process.cases[1].unavailable_reason == "persisted process timing unavailable"
     assert report.speedups["generation_compute_end_to_end_speedup"].ratio_of_sums == pytest.approx(20.0)
     assert timing.component_case_medians(report, "drying_no_prepared_rollout_wall_seconds") == {"a": 12.0, "b": 12.0}
-    for summary in report.speedups.values():
-        assert summary.reference_components
-        assert summary.surrogate_components
-        assert summary.reference_boundary
-        assert summary.surrogate_boundary
-        assert summary.comparison_scope
     assert process.reference_components == ("comsol_process_seconds",)
     assert process.surrogate_components == ("surrogate_pipeline_end_to_end_seconds",)
 
@@ -304,7 +350,7 @@ def test_timing_aggregate_pairs_warmed_medians_before_ratio_of_sums() -> None:
 
 
 def test_timing_adapter_preserves_measured_boundaries_and_unavailable_pipeline() -> None:
-    """Admit independent clocks without promoting a prepared rollout to a pipeline."""
+    """Admit independent clocks without promoting a prepared rollout to a pipeline; a rollout that stopped early has no drying clock."""
     benchmark = rollout.TransientRolloutBenchmark(
         case_id="case",
         warmup_passes=1,
@@ -317,11 +363,10 @@ def test_timing_adapter_preserves_measured_boundaries_and_unavailable_pipeline()
         warmed_model_seconds=(1.0, 2.0),
         warmed_prepared_rollout_wall_seconds=(3.0, 4.0),
     )
-    adapted = artifact_generator._timing_case(
-        case_id="case",
-        benchmark=benchmark,
-        expected_model_calls=2,
-        generation_timing={
+    evidence: dict[str, Any] = {
+        "case_id": "case",
+        "benchmark": benchmark,
+        "generation_timing": {
             "stationary_airflow_solver_seconds": 15.0,
             "transient_drying_solver_seconds": 300.0,
             "scientific_solver_seconds": 315.0,
@@ -331,18 +376,22 @@ def test_timing_adapter_preserves_measured_boundaries_and_unavailable_pipeline()
             "solver_requested_cores": 8,
             "component_timing_availability": {"generation_compute_end_to_end_seconds": "queue_wait_not_measured"},
         },
-        pt_identity="a" * 64,
-        runtime_metadata={
+        "pt_identity": "a" * 64,
+        "runtime_metadata": {
             "resolved_device": "cpu",
             "processor": "test-cpu",
             "cuda_device_name": None,
             "python_version": "test",
             "pytorch_version": "test",
         },
-    )
+    }
+    adapted = artifact_generator._timing_case(expected_model_calls=2, **evidence)
+    assert adapted.pt_payload_identity == "a" * 64
+    assert adapted.unavailable_reasons["airflow_no_model_seconds"] == "compatible_airflow_model_not_selected"
     assert adapted.repetitions["drying_no_prepared_rollout_wall_seconds"] == (3.0, 4.0)
     assert adapted.cold_timings["drying_no_prepared_rollout_wall_seconds"] == 10.0
     assert adapted.repetitions["drying_no_rollout_model_seconds"] == (1.0, 2.0)
+    assert adapted.cold_timings["drying_no_rollout_model_seconds"] == 9.0
     assert adapted.repetitions["comsol_transient_drying_seconds"] == (300.0,)
     assert adapted.repetitions["comsol_scientific_solver_seconds"] == (315.0,)
     assert adapted.repetitions["comsol_stationary_airflow_seconds"] == (15.0,)
@@ -357,6 +406,11 @@ def test_timing_adapter_preserves_measured_boundaries_and_unavailable_pipeline()
     assert generation.cases[0].reference_seconds is None
     assert generation.cases[0].unavailable_reason is not None
     assert "queue_wait_not_measured" in generation.cases[0].unavailable_reason
+
+    stopped = artifact_generator._timing_case(expected_model_calls=3, **evidence)
+    for clock in ("drying_no_rollout_model_seconds", "drying_no_prepared_rollout_wall_seconds"):
+        assert clock not in stopped.repetitions
+        assert stopped.unavailable_reasons[clock] == "diagnostic_rollout_stopped_after_nonfinite_prediction"
 
 
 def test_prepared_rollout_wall_clock_excludes_case_and_request_preparation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,6 +429,8 @@ def test_prepared_rollout_wall_clock_excludes_case_and_request_preparation(monke
         stored_positions=np.arange(3),
         last_regular_time_h=2.0,
         exact_stop_time_h=None,
+        horizon_times=np.arange(3, dtype=np.float64),
+        horizon_boundary=np.zeros((2, 1)),
         physical_times=np.arange(3, dtype=np.float64),
         reference_states=np.zeros((3, 4, 1, 1)),
         static_conditioning=np.zeros((1, 1, 1)),
@@ -442,45 +498,28 @@ def _arm(
     )
 
 
+def _matched_pair(*, b_actual: int, b_planned: int, a1_actual: int) -> tuple[comparison.TrainingArmEvidence, ...]:
+    """Return A0 and the B and A1 arms of one receipt, B with its own committed transitions and A1 planned at them."""
+    b = _arm("B", "rollout", actual=b_actual, planned=b_planned)
+    a1 = _arm("A1", "teacher_forced_matched_supervised_transitions", actual=a1_actual, planned=b_actual)
+    return _arm("A0", "stage_a"), *(replace(arm, clock_kind="supervised_transitions") for arm in (b, a1))
+
+
 def test_matched_a1_b_lineage_uses_common_origin_and_receipt_backed_time() -> None:
     """Admit committed B/A1 supervised transitions while retaining a distinct A1 identity."""
-    shared = {"parent_experiment_sha256": "p" * 64}
-    a0 = _arm("A0", "stage_a")
-    b = replace(
-        _arm("B", "rollout", actual=21, planned=20),
-        **shared,
-        clock_kind="supervised_transitions",
-        receipt_sha256="r" * 64,
-        a0_handoff_sha256="h" * 64,
-    )
-    a1 = replace(
-        _arm("A1", "teacher_forced_matched_supervised_transitions", actual=22, planned=21),
-        **shared,
-        clock_kind="supervised_transitions",
-        receipt_sha256="r" * 64,
-        a0_handoff_sha256="h" * 64,
-    )
+    a0, b, a1 = _matched_pair(b_actual=21, b_planned=20, a1_actual=22)
     admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=a1)
     assert admitted.a1 == a1
     assert admitted.primary_comparison == "B_vs_A1"
-    with pytest.raises(ValueError, match="branch parent identity"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, parent_experiment_sha256="different"))
+    assert comparison.matched_lineage_mismatch(a0=a0, b=b, a1=a1) is None
+    assert "branch parent identity" in str(comparison.matched_lineage_mismatch(a0=a0, b=b, a1=replace(a1, parent_experiment_sha256="different")))
+    assert "immutable lineage" in str(comparison.matched_lineage_mismatch(a0=a0, b=b, a1=replace(a1, parent_id="other")))
     with pytest.raises(ValueError, match="immutable B receipt"):
         comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, receipt_sha256="x" * 64))
     with pytest.raises(ValueError, match="receipt-backed committed"):
         comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, planned_post_handoff_compute=20, safe_boundary_overrun=2))
-    with pytest.raises(ValueError, match="immutable lineage"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, parent_id="other"))
     with pytest.raises(ValueError, match="completed or diverged"):
         comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=replace(b, budget_complete=False), a1=a1)
-
-
-def _matched_pair(*, b_actual: int, b_planned: int, a1_actual: int) -> tuple[comparison.TrainingArmEvidence, ...]:
-    """Return A0 and the B and A1 arms of one receipt, B with its own committed transitions and A1 planned at them."""
-    shared = {"parent_experiment_sha256": "p" * 64, "clock_kind": "supervised_transitions", "receipt_sha256": "r" * 64, "a0_handoff_sha256": "h" * 64}
-    b = replace(_arm("B", "rollout", actual=b_actual, planned=b_planned), **shared)
-    a1 = replace(_arm("A1", "teacher_forced_matched_supervised_transitions", actual=a1_actual, planned=b_actual), **shared)
-    return _arm("A0", "stage_a"), b, a1
 
 
 def test_a_diverged_b_is_admitted_with_its_signed_shortfall_and_reported_by_its_status() -> None:
@@ -564,32 +603,25 @@ def test_pipeline_degradation_retains_truthful_absence() -> None:
     assert missing.complete_pipeline_error is None
 
 
-def test_serialized_timing_admission_recomputes_aggregates_and_rejects_coercion() -> None:
-    """Recompute timing aggregates from raw repetitions and reject typed-field drift."""
+def test_the_persisted_timing_cases_give_the_report_back() -> None:
+    """The cases alone are stored; the speed-ups are derived from them when they are read."""
     report = timing.build_transient_timing_report((_case("a"),))
-    serialized = json.loads(json.dumps(asdict(report)))
-    admitted = timing.admit_transient_timing_report(serialized)
-    assert admitted.speedups["drying_only_solver_speedup"].ratio_of_sums == pytest.approx(10.0)
+    assert timing.admit_transient_timing_report(json.loads(json.dumps({"cases": [asdict(case) for case in report.cases]}))) == report
 
-    tampered = json.loads(json.dumps(serialized))
-    tampered["speedups"]["drying_only_solver_speedup"]["ratio_of_sums"] = 11.0
-    with pytest.raises(ValueError, match="aggregates"):
-        timing.admit_transient_timing_report(tampered)
 
-    mislabeled = json.loads(json.dumps(serialized))
-    mislabeled["speedups"]["drying_only_solver_speedup"]["surrogate_boundary"] = "complete pipeline wall time"
-    with pytest.raises(ValueError, match="aggregates"):
-        timing.admit_transient_timing_report(mislabeled)
-
-    coerced = json.loads(json.dumps(serialized))
-    coerced["cases"][0]["warmup_passes"] = "1"
-    with pytest.raises(TypeError, match="scalar fields"):
-        timing.admit_transient_timing_report(coerced)
-
-    stale = json.loads(json.dumps(serialized))
-    stale["cases"][0]["dataset_backend"] = "pt_shards"
-    with pytest.raises(ValueError, match="fields are invalid"):
-        timing.admit_transient_timing_report(stale)
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ({"repetitions": {"drying_seconds": (1.0,)}}, "declared components"),
+        ({"unavailable_reasons": {"comsol_process_seconds": "not recorded"}}, "both available and unavailable"),
+        ({"repetitions": {"comsol_process_seconds": (0.0,)}}, "finite, positive"),
+    ],
+    ids=["unknown-component", "available-and-unavailable", "zero-duration"],
+)
+def test_a_timing_case_needs_declared_components_and_positive_durations(change: dict[str, Any], refusal: str) -> None:
+    """The writer and the reader refuse the same impossible timing evidence."""
+    with pytest.raises(ValueError, match=refusal):
+        timing.build_transient_timing_report((replace(_case("a"), **change),))
 
 
 _QUARTER_H = 0.25
@@ -607,7 +639,7 @@ def _quarter_hour_case(last_regular_time_h: float = 5.5) -> datasets.contracts.t
         state_time=np.arange(count, dtype=np.float64) * _QUARTER_H,
         stored_interval_h=_QUARTER_H,
         static=np.ones((7, 2, 2), dtype=np.float32),
-        scalars=np.full(8, 0.5, dtype=np.float32),
+        scalars=np.full(9, 0.5, dtype=np.float32),
         T_amb=290.0,
         schedule=schedule,
         exact_stop_time=None,
@@ -696,8 +728,8 @@ def test_untrained_step_is_labelled_and_a_trained_step_is_never_untrained() -> N
     assert [step.time_step_h for step in artifact_plan.default_evaluation_steps(_TRAINED)] == [_QUARTER_H, 1.0]
 
 
-def test_step_bound_identity_destination_resume_and_old_format(tmp_path: Path) -> None:
-    """Two steps of one run give two protocol identities and targets; a stage never resumes at another step; old artifacts are refused."""
+def test_step_bound_identity_destination_and_resume(tmp_path: Path) -> None:
+    """Two steps of one run give two protocol identities and targets, and a stage never resumes at another step."""
     steps = [artifact_plan.EvaluationStep(step, "trained_step") for step in (_QUARTER_H, 1.0)]
     identities = {transient_artifact.evaluation_protocol_identity({"metrics": []}, evaluation_step=step.as_dict()) for step in steps}
     assert len(identities) == 2
@@ -707,17 +739,8 @@ def test_step_bound_identity_destination_resume_and_old_format(tmp_path: Path) -
     stage = tmp_path / "stage"
     stager = transient_artifact.TransientSequenceArtifactStager
     stager(stage, dataset_name="data", dataset_role="id", resume_identity={"evaluation_step": steps[0].as_dict()})
-    with pytest.raises(transient_artifact.TransientSequenceArtifactError, match="incompatible"):
+    with pytest.raises(transient_artifact.TransientSequenceArtifactError, match="another evaluation_step"):
         stager(stage, dataset_name="data", dataset_role="id", resume_identity={"evaluation_step": steps[1].as_dict()})
-    role = SimpleNamespace(
-        evaluation_step=steps[1], split="eval", dataset_role="id", root=lambda path: common.paths.resolve_id_analysis_dir(path) / "dt-1h"
-    )
-    loader.refuse_step_less_artifact(cast("Any", role), run_dir=run_dir)
-    legacy = common.paths.resolve_id_analysis_dir(run_dir)
-    legacy.mkdir(parents=True)
-    contracts.artifact_provenance_path(legacy).write_text("{}", encoding="utf-8")
-    with pytest.raises(loader.IncompatibleEvaluationArtifactsError, match="--time-step-h 1"):
-        loader.refuse_step_less_artifact(cast("Any", role), run_dir=run_dir)
     # The command names the step round-trippably, so it builds the same step folder.
     assert loader.artifact_command(run_dir=run_dir, roles=("id",), time_step_h=0.2500004).endswith(" --time-step-h 0.2500004")
 

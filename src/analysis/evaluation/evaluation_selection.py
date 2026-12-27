@@ -21,11 +21,8 @@ This module does NOT:
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, replace
-from itertools import pairwise
-from numbers import Real
 from typing import TYPE_CHECKING, Literal
 
 from src.analysis.evaluation import evaluation_run_discovery as run_discovery
@@ -49,13 +46,6 @@ SelectionObserver = Callable[
 
 _SCOPE_VALUES = frozenset({"aggregate", "single"})
 _ARTIFACT_ROLES = frozenset({"id", "material_ood", "parameter_ood", "validation", "all"})
-_TRANSIENT_PROTOCOLS = frozenset(
-    {
-        "teacher_forced_one_step",
-        "autonomous_full",
-        "rolling_origin",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,34 +58,6 @@ class EvaluationViewCapabilities:
     physical_times: tuple[float, ...] = ()
     protocols: tuple[EvaluationProtocol, ...] = ()
     horizons: tuple[float | str, ...] = ()
-
-    def __post_init__(self) -> None:
-        """Validate one task-owned capability inventory."""
-        if self.task not in {"steady_flow", "transient_drying"}:
-            message = f"Unsupported Evaluation task {self.task!r}."
-            raise ValueError(message)
-        if not self.channels or len(self.channels) != len(set(self.channels)):
-            message = "Evaluation channels must be unique and non-empty."
-            raise ValueError(message)
-        if len(self.case_ids) != len(set(self.case_ids)):
-            message = "Evaluation case identities must be unique."
-            raise ValueError(message)
-        if any(isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)) for value in self.physical_times):
-            message = "Physical-time capabilities must contain finite real coordinates."
-            raise TypeError(message)
-        times = tuple(float(value) for value in self.physical_times)
-        if times and any(right <= left for left, right in pairwise(times)):
-            message = "Physical-time capabilities must be strictly increasing."
-            raise ValueError(message)
-        if len(self.protocols) != len(set(self.protocols)) or set(self.protocols).difference(_TRANSIENT_PROTOCOLS):
-            message = "Evaluation protocols contain duplicates or unknown values."
-            raise ValueError(message)
-        if len(self.horizons) != len(set(self.horizons)):
-            message = "Rollout horizons must be unique."
-            raise ValueError(message)
-        if self.task == "steady_flow" and (self.physical_times or self.protocols or self.horizons):
-            message = "Steady Evaluation cannot expose transient time or horizon controls."
-            raise ValueError(message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,9 +278,6 @@ class EvaluationSelectionState:
         capabilities: EvaluationViewCapabilities,
     ) -> None:
         """Bind exact artifact coordinates while preserving valid shared choices."""
-        if not isinstance(capabilities, EvaluationViewCapabilities):
-            message = "Evaluation capabilities require EvaluationViewCapabilities."
-            raise TypeError(message)
         if capabilities.task != self._selection.task:
             message = "Artifact capabilities contradict the selected persisted task."
             raise ValueError(message)

@@ -3,14 +3,14 @@
 Responsibilities:
   - Declare artifact, provenance, residual, and derivative contract constants
   - Own the steady-Brinkman residual diagnostic provenance contract
+  - Derive the steady provenance sections an admitted run fixes, once for the writer and the reader
   - Name the per-case physical statistic and metric columns and derive the per-case metrics from the statistics
   - Finalize the material-case selection objective and per-field metrics of one artifact role from its case statistics
   - Read the output Train scales from the run's common scaling and validate saved scale mappings
   - Build ordered membership digests, completion paths, and payload manifests
-  - Hash each file identity at most once per process
   - Recognize Optuna trial leaves from the validated layout recorded in a saved run config and refuse them with one wording
   - Build and validate the runtime provenance key set both tasks persist
-  - Read the condition-C airflow run identity a provenance document records, for stage reuse and rebuild guidance
+  - Read the condition-C airflow run identity a provenance document records, for the reuse of a target or stage
   - Own the per-case NPZ file name, which is the Dataset package case ID
   - Declare the per-task analysis projection and the producer evidence every artifact of both tasks records
   - Own the freshness guard for requested artifacts and stages, and for every comparison the producer check and the refusal
@@ -35,25 +35,26 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
-from src import common, domain, experiments, learning
+from src import common, datasets, domain, experiments, learning
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
 from src.domain.tasks.domain_task_spec import OutputGroupSpec
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
+    from collections.abc import Iterable
 
     import pandas as pd
 
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
     from src.domain.tasks.domain_task_spec import TaskSpec
+
+    from .analysis_artifact_plan import ArtifactRolePlan
 
 
 ARTIFACT_PROVENANCE_FILENAME = "artifact_provenance.json"
@@ -62,8 +63,7 @@ INFERENCE_PRECISION = "float32"
 _RUNTIME_REQUIRED_KEYS = frozenset(
     {"requested_policy", "resolved_device", "device_type", "pytorch_version", "precision", "inference_batch_size", "source_tree_id"}
 )
-# airflow_run_dir: where a transient build read its condition-C steady run, a locator for rebuild commands only.
-_RUNTIME_OPTIONAL_KEYS = frozenset({"cuda_index", "cuda_device_name", "cuda_build_version", "airflow_run_dir"})
+_RUNTIME_OPTIONAL_KEYS = frozenset({"cuda_index", "cuda_device_name", "cuda_build_version"})
 NORMALIZED_OBJECTIVE_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 EVAL_PAD = 2
 # Per-case group-weighted relative norms; NaN marks a reference below its floor, never an invalid prediction alone.
@@ -89,8 +89,11 @@ ARTIFACT_IDENTITY_CONTRACT_DIGEST = hashlib.sha256(
 ).hexdigest()
 _PACKAGE_CASE_ID = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*__case_[0-9]{4,}__[0-9a-f]{12}")
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
-_SHA256_HEX_LENGTH: Final = 64
-_REBUILD_REMEDY: Final = "rerun only this exact target with --rebuild"
+# Held-out roles are read together and must come from one analysis code, so stale ones are rebuilt together.
+REBUILD_REMEDY: Final = (
+    "rebuild it, together with every other held-out role of the run from other analysis code, in one call "
+    "'artifacts --run-dir RUN --split ROLE [--split ROLE ...] --rebuild', with the --time-step-h and --airflow-run-dir it needs"
+)
 _ANALYSIS_FILES: Final = (
     "analysis/artifacts/analysis_artifact_contracts.py",
     "analysis/artifacts/analysis_artifact_plan.py",
@@ -129,9 +132,10 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
     ),
     "transient_drying": common.code_identity.CodeProjection(
         name="analysis_transient_drying",
-        directories=("learning/metrics",),
+        directories=("analysis/classical_solvers", "learning/metrics"),
         files=(
             *_ANALYSIS_FILES,
+            "analysis/artifacts/analysis_artifact_classical.py",
             "analysis/artifacts/analysis_artifact_transient.py",
             "analysis/evaluation/evaluation_transient_artifact.py",
             "analysis/evaluation/evaluation_transient_metrics.py",
@@ -139,14 +143,17 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "analysis/evaluation/evaluation_transient_timing.py",
             "analysis/evaluation/evaluation_transient_validity.py",
             "datasets/packages/dataset_packages_generated_batch.py",
+            "domain/domain_drying_measures.py",
+            "domain/domain_moist_air.py",
             "domain/domain_moisture.py",
             "domain/domain_time_axis.py",
+            "domain/physics/domain_physics_transient_drying.py",
             "experiments/experiments_matched_budget.py",
             "learning/inference/learning_inference.py",
             "learning/inference/learning_inference_airflow.py",
             "learning/inference/learning_inference_transient.py",
         ),
-        # Condition C runs a steady model, so steady prediction code is a member here, never cross-task code.
+        # Condition C runs a steady model, so steady prediction code is a member here, never cross-task code; D runs the classical solvers.
         excluded_markers=("_pino",),
         exemptions={
             **_ANALYSIS_EXEMPTIONS,
@@ -319,40 +326,13 @@ def artifact_identity_digest(provenance: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
-def resolve_case_payload_path(
-    artifact_root: Path | str,
-    stored_path: object,
-    *,
-    expected_filename: str,
-) -> Path:
-    """
-    Resolve one exact bundle-relative NPZ reference.
-
-    Rows must store exactly ``npz/<expected_filename>``. Absolute paths, parent
-    traversal, and symbolic-link substitutions below the artifact root are
-    rejected.
-    """
-    if not isinstance(stored_path, str) or not stored_path:
-        msg = "Artifact Parquet npz_path must be a non-empty string."
-        raise TypeError(msg)
-    if not isinstance(expected_filename, str) or not expected_filename.endswith(".npz") or Path(expected_filename).name != expected_filename:
-        msg = f"Expected NPZ filename is invalid: {expected_filename!r}."
+def resolve_case_payload_path(artifact_root: Path | str, stored_path: str) -> Path:
+    """Resolve the bundle-relative ``npz/<package case ID>.npz`` reference of one table row; any other path is refused."""
+    expected = Path("npz") / case_payload_filename(Path(stored_path).stem)
+    if stored_path != expected.as_posix():
+        msg = f"Artifact relative NPZ path must be exactly {expected.as_posix()!r}, got {stored_path!r}."
         raise ValueError(msg)
-    raw = Path(stored_path)
-    expected_relative = Path("npz") / expected_filename
-    if raw != expected_relative or raw.is_absolute() or ".." in raw.parts:
-        msg = f"Artifact relative NPZ path must be exactly {expected_relative.as_posix()!r}, got {stored_path!r}."
-        raise ValueError(msg)
-
-    root = Path(artifact_root).expanduser().resolve()
-    candidate = root / expected_relative
-    if not candidate.is_relative_to(root) or candidate.parent.is_symlink() or candidate.is_symlink():
-        msg = f"Artifact NPZ path uses an unsafe symbolic-link substitution: {candidate}"
-        raise ValueError(msg)
-    if not candidate.is_file() or candidate.resolve() != candidate:
-        msg = f"Artifact NPZ payload is missing or escapes its current root: {candidate}"
-        raise FileNotFoundError(msg)
-    return candidate
+    return Path(artifact_root).expanduser().resolve() / expected
 
 
 def case_payload_filename(case_id: str) -> str:
@@ -418,7 +398,7 @@ def validate_runtime_provenance(value: object) -> int:
     if missing or unexpected:
         msg = f"Artifact runtime provenance schema mismatch: missing={missing}, unexpected={unexpected}."
         raise ValueError(msg)
-    texts = ("requested_policy", "resolved_device", "device_type", "pytorch_version", "cuda_device_name", "cuda_build_version", "airflow_run_dir")
+    texts = ("requested_policy", "resolved_device", "device_type", "pytorch_version", "cuda_device_name", "cuda_build_version")
     if any(key in value and (not isinstance(value[key], str) or not value[key]) for key in texts) or value["precision"] != INFERENCE_PRECISION:
         msg = f"Artifact runtime provenance needs non-empty device texts and precision {INFERENCE_PRECISION!r}."
         raise ValueError(msg)
@@ -454,16 +434,11 @@ def validate_analysis_producer(value: object) -> dict[str, str]:
     return {"analysis_sha256": digest}
 
 
-def require_current_analysis(provenance: object, *, task_id: str, unit: str, remedy: str = _REBUILD_REMEDY) -> None:
-    """
-    Refuse to reuse or continue an artifact or stage whose recorded analysis implementation is not the running one.
-
-    ``remedy`` names the action that resolves the refusal: a full build is rerun with ``--rebuild``, a bounded one (which takes no
-    ``--rebuild``) names its own.
-    """
+def require_current_analysis(provenance: object, *, task_id: str, unit: str) -> None:
+    """Refuse to reuse or build beside an artifact or stage whose recorded analysis implementation is not the running one."""
     producer = provenance.get("producer") if isinstance(provenance, Mapping) else None
     recorded = producer.get("analysis_sha256") if isinstance(producer, Mapping) else None
-    common.code_identity.require_current_implementation(ANALYSIS_PROJECTIONS[task_id], recorded, unit=unit, remedy=remedy)
+    common.code_identity.require_current_implementation(ANALYSIS_PROJECTIONS[task_id], recorded, unit=unit, remedy=f"{REBUILD_REMEDY}.")
 
 
 def refuse_validation_beside_held_out(roles: Iterable[object]) -> None:
@@ -475,13 +450,8 @@ def refuse_validation_beside_held_out(roles: Iterable[object]) -> None:
         raise ValueError(msg)
 
 
-def require_common_analysis_producer(provenances: Mapping[str, object], *, scoped: Collection[str] = ()) -> None:
-    """
-    Refuse a comparison of artifacts whose recorded analysis implementations differ, or are missing or malformed.
-
-    A mismatch names each artifact's remedy: a canonical one is rebuilt with ``--rebuild``; a ``scoped`` one (a bounded root, which
-    takes no ``--rebuild``) is deleted and generated again.
-    """
+def require_common_analysis_producer(provenances: Mapping[str, object]) -> None:
+    """Refuse a comparison of artifacts whose recorded analysis implementations differ, or are missing or malformed."""
     digests: dict[str, str] = {}
     for label, provenance in provenances.items():
         try:
@@ -491,12 +461,7 @@ def require_common_analysis_producer(provenances: Mapping[str, object], *, scope
             raise ValueError(msg) from error
     if len(set(digests.values())) > 1:
         recorded = ", ".join(f"{label}={digest[:12]}" for label, digest in digests.items())
-        remedies: list[str] = []
-        if canonical := [label for label in digests if label not in scoped]:
-            remedies.append(f"rebuild {', '.join(canonical)} using --rebuild")
-        if bounded := [label for label in digests if label in scoped]:
-            remedies.append(f"delete the scoped artifacts {', '.join(bounded)} and generate them again")
-        msg = f"Artifacts were produced by different analysis implementations ({recorded}); give them one analysis code: {'; '.join(remedies)}."
+        msg = f"Artifacts were produced by different analysis implementations ({recorded}); {REBUILD_REMEDY}."
         raise ValueError(msg)
 
 
@@ -672,7 +637,7 @@ def output_scales(
     Returns
     -------
     dict[str, float]
-        Output field to ``max(sigma, floor)`` of the physical state, the scale of the selection and this objective.
+        Output field to the scale of its physical state, the Train deviation or 1 when that is 0; selection and this objective divide by it.
 
     Raises
     ------
@@ -766,7 +731,7 @@ def aggregate_normalized_group_macro_rmse(
     output_groups : Iterable[Any]
         Ordered task-owned output groups covering the complete output contract.
     train_scales : collections.abc.Mapping[str, Any]
-        Exact positive per-field Train state scales ``max(sigma, floor)``.
+        Exact positive per-field Train state scales.
     reference_floors : collections.abc.Mapping[str, Any]
         Positive per-field reference-RMS floors of the relative norms.
 
@@ -929,6 +894,88 @@ def steady_physics_provenance(task: TaskSpec) -> dict[str, Any]:
     }
 
 
+def steady_role_provenance(admitted: Mapping[str, Any], role: ArtifactRolePlan) -> dict[str, Any]:
+    """
+    Return every provenance section one admitted run fixes for one of its steady roles.
+
+    The writer persists these sections beside its producer, runtime and results; the reader requires their identity to equal
+    the recorded one. Paths, times and byte sizes are left out, so a relocated run keeps its artifacts.
+
+    Parameters
+    ----------
+    admitted : collections.abc.Mapping[str, Any]
+        Completed-run evidence of a steady run.
+    role : ArtifactRolePlan
+        Saved role of that run with all its sources in split order.
+
+    Returns
+    -------
+    dict[str, Any]
+        Run, model, Dataset, selection, normalizer, evaluator, physics and generation sections with the split role and artifact kind.
+
+    """
+    config, summary = admitted["config"], admitted["summary"]
+    task = experiments.config.loader.validate_resolved_task_contract(config)
+    scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(admitted["normalizer_state"])
+    model = {
+        "kind": config["model"]["kind"],
+        "architecture": dict(config["model"]["params"]),
+        "physics_enabled": config["loss"]["physics"].get("enabled") is True,
+    }
+    if (parameter_counts := summary.get("model_parameter_counts")) is not None:
+        model["parameter_counts"] = {name: int(parameter_counts[name]) for name in ("total", "trainable")}
+    case_count = len(role.source_indices)
+    membership_digest = ordered_indices_sha256(role.source_indices)
+    return {
+        "artifact_kind": STEADY_ARTIFACT_KIND,
+        "run": {
+            "name": admitted["scientific_run_name"],
+            "task": task.id,
+            "task_contract_digest": task.contract_digest,
+            "effective_config_digest": admitted["effective_config_digest"],
+            "best_checkpoint_sha256": admitted["selected_checkpoint_sha256"],
+            "best_checkpoint_epoch": admitted["selected_checkpoint_epoch"],
+            "normalizer_sha256": admitted["normalizer_sha256"],
+            "selected_checkpoint_role": admitted["selected_checkpoint_role"],
+        },
+        "model": model,
+        "split_role": role.split,
+        "dataset": role.dataset_provenance(),
+        "selection": {
+            "index_key": f"{role.split_role}_indices",
+            "full_selected_case_count": case_count,
+            "effective_case_count": case_count,
+            "generation_limit": None,
+            "full_ordered_source_indices_sha256": membership_digest,
+            "effective_ordered_source_indices_sha256": membership_digest,
+        },
+        "normalizer": {
+            "sha256": admitted["normalizer_sha256"],
+            "identity": "saved_run_normalizer.pt",
+            "fit_split": task.preprocessing.fit_split,
+            "normalization": task.preprocessing.normalization,
+            "output_scales": output_scales(scaling, output_fields=task.output_names),
+        },
+        "evaluator": {
+            "metrics": config["evaluation"]["metrics"],
+            "objective": experiments.config.loader.get_resolved_objective(config),
+            "input_fields": list(task.input_names),
+            "input_units": {field.name: field.unit for field in task.inputs},
+            "output_fields": list(task.output_names),
+            "output_units": {field.name: field.unit for field in task.outputs},
+            "output_groups": output_group_payload(task.output_groups),
+            "physics_kind": task.physics.kind,
+            "metric_evidence": metric_evidence_provenance(task),
+        },
+        "physics": steady_physics_provenance(task),
+        "generation": {
+            "effective_case_limit": None,
+            "inference_batch_size": int(config["data"]["evaluation_batch_size"]),
+            "compression": "numpy savez_compressed",
+        },
+    }
+
+
 def ordered_indices_sha256(indices: Iterable[int]) -> str:
     """
     Return the canonical digest for an ordered integer membership.
@@ -962,79 +1009,35 @@ def artifact_provenance_path(save_root: str | Path) -> Path:
 
 def manifest_npz_digests(outputs: Any) -> dict[str, str]:
     """Return the recorded SHA-256 digest of each NPZ payload, keyed by artifact-relative path."""
-    if not isinstance(outputs, Mapping) or set(outputs) != {"parquet", "npz"} or not isinstance(outputs["npz"], list):
-        msg = "Artifact output manifest has an unsupported schema."
-        raise ValueError(msg)
-    digests: dict[str, str] = {}
-    for entry in outputs["npz"]:
-        path, digest = (entry.get("path"), entry.get("sha256")) if isinstance(entry, Mapping) and set(entry) == {"path", "sha256"} else (None, None)
-        if (
-            not isinstance(path, str)
-            or not isinstance(digest, str)
-            or len(digest) != _SHA256_HEX_LENGTH
-            or any(character not in "0123456789abcdef" for character in digest)
-            or path in digests
-        ):
-            msg = "Artifact output manifest NPZ entry is unsafe."
-            raise ValueError(msg)
-        digests[path] = digest
-    return digests
+    return {entry["path"]: entry["sha256"] for entry in outputs["npz"]}
 
 
 def require_output_structure(save_root: str | Path, outputs: Any) -> None:
     """Bind the on-disk payload set to the recorded manifest; NPZ digests are verified when a case opens."""
     root = Path(save_root)
-    recorded_npz = manifest_npz_digests(outputs)
-    msg = "Artifact output manifest does not match the payload files."
-    npz_directory = root / "npz"
-    try:
-        parquet_files = sorted(root.glob("*.parquet"))
-        if (
-            len(parquet_files) != 1
-            or parquet_files[0].is_symlink()
-            or not parquet_files[0].is_file()
-            or npz_directory.is_symlink()
-            or not npz_directory.is_dir()
-        ):
-            raise ValueError(msg)
-        on_disk_npz = sorted(path.relative_to(root).as_posix() for path in npz_directory.glob("*.npz"))
-        parquet_entry = {"path": parquet_files[0].relative_to(root).as_posix(), "sha256": common.serialization.cached_file_sha256(parquet_files[0])}
-        if (
-            outputs["parquet"] != parquet_entry
-            or on_disk_npz != sorted(recorded_npz)
-            or any(not (root / relative).is_file() or (root / relative).is_symlink() for relative in on_disk_npz)
-        ):
-            raise ValueError(msg)
-    except OSError as error:
-        raise ValueError(msg) from error
+    parquet = root / common.paths.ANALYSIS_ARTIFACTS_FILENAME
+    on_disk_npz = sorted(path.relative_to(root).as_posix() for path in (root / "npz").glob("*.npz"))
+    if (
+        not parquet.is_file()
+        or outputs["parquet"] != {"path": parquet.name, "sha256": common.serialization.cached_file_sha256(parquet)}
+        or on_disk_npz != sorted(manifest_npz_digests(outputs))
+    ):
+        msg = "Artifact output manifest does not match the payload files."
+        raise ValueError(msg)
 
 
-@contextmanager
-def open_verified_case_payload(artifact_root: str | Path, provenance: Mapping[str, Any], path: Path) -> Iterator[BinaryIO]:
-    """Yield a case payload handle whose complete-file digest equals the one recorded in the artifact provenance; parse only from this handle."""
-    root = Path(artifact_root).resolve()
-    unreadable = f"Steady case payload has no recorded digest or is unreadable: {path}"
+def verified_case_payload(artifact_root: str | Path, provenance: Mapping[str, Any], path: Path) -> Path:
+    """Return the path of one case payload whose complete-file digest equals the one recorded in the artifact provenance."""
     try:
-        recorded = manifest_npz_digests(provenance["outputs"]).get(path.resolve().relative_to(root).as_posix())
+        recorded = manifest_npz_digests(provenance["outputs"]).get(path.resolve().relative_to(Path(artifact_root).resolve()).as_posix())
+        digest = common.serialization.cached_file_sha256(path)
     except (KeyError, OSError, ValueError) as error:
-        msg = f"{unreadable}: {error}"
+        msg = f"Steady case payload has no recorded digest or is unreadable: {path}: {error}"
         raise ValueError(msg) from error
-    changed = ValueError(f"Steady case payload digest changed: {path}")
-    if recorded is None:
-        raise changed
-    with ExitStack() as stack:
-        try:
-            verified = stack.enter_context(common.serialization.open_verified_file(path, recorded, changed))
-        except OSError as error:
-            msg = f"{unreadable}: {error}"
-            raise ValueError(msg) from error
-        yield verified.stream
-        # The caller has read everything it uses; an in-place rewrite meanwhile would have fed it unverified bytes.
-        try:
-            verified.require_unchanged()
-        except OSError as error:
-            msg = f"Steady case payload changed while it was read: {path}"
-            raise ValueError(msg) from error
+    if digest != recorded:
+        msg = f"Steady case payload digest changed: {path}"
+        raise ValueError(msg)
+    return path
 
 
 def artifact_output_manifest(save_root: str | Path) -> dict[str, Any]:

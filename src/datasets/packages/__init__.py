@@ -5,7 +5,7 @@ Provides:
 - builder: provenance-bound Dataset package construction and publication
 - generated_batch: physical source-case view conversion
 - manifest: package-manifest publication and admission
-- reproduction: producing source capture and researcher-facing reconstruction evidence
+- reproduction: producing source and environment evidence, its inspection, and the recorded fixed values
 - planning: deterministic exact source-case admission
 - trajectory: transient source admission and compact trajectory indexes
 - transient_shards: Dataset-bound derived PT shards, written inside the Dataset publication, and their admission
@@ -17,7 +17,7 @@ Provides:
 - load_package_manifest: load one canonical package manifest
 - load_package_manifest_evidence: admit manifest metadata without payload rehashing
 - declared_evaluation_assignments: project declared Dataset OOD membership
-- inspect_dataset_package: inspect one package and runtime sample
+- inspect_dataset_package: report the Sources, plans, code snapshot and environment one Dataset came from
 """
 
 from __future__ import annotations

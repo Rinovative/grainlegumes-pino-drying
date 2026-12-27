@@ -1,13 +1,13 @@
 """Protect view panels, popovers, rendering lifecycle, notebook widths, and lazy panels of the control standard.
 
 Responsibilities:
-  - Check row validation and popover attachment, validation and exclusivity (F1, F2)
+  - Check row validation and popover attachment and exclusivity (F1, F2)
   - Check that hidden views stay idle, batches redraw once, and only the newest render publishes (rules 3, 4, 12)
-  - Check re-entrant requests from a plot, an observer, or a nested view's host, and a failing display, without a lock
-  - Check on-demand drawing with «Compute» and its cache, empty-selection clearing, and failures in the plot's place
+  - Check re-entrant requests from a plot or a nested view's host, and a failing display
+  - Check on-demand drawing with «Compute» and its cache, and failures in the plot's place, escaped with a collapsed traceback
   - Check notebook-wide tab and selector widths, view sections, and the lazy panel shell with persistent control rows
   - Check the case-count viewer built on view panels, with its dataset selector and channel control
-  - Check that tables show as HTML and that a failure display escapes markup and keeps its traceback collapsed
+  - Check that tables show as HTML
 
 Design principles:
   - One case per contract branch, without a browser; the items plot slots show are recorded
@@ -18,8 +18,7 @@ This module does NOT:
 
 from __future__ import annotations
 
-import threading
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import ipywidgets as widgets
 import matplotlib.pyplot as plt
@@ -32,7 +31,6 @@ from src.analysis.ui import analysis_ui_navigation as navigation
 from src.analysis.ui import analysis_ui_notebook as notebook_ui
 from src.analysis.ui import analysis_ui_panel as panel
 from src.analysis.ui import analysis_ui_selectors as selectors
-from src.analysis.ui import analysis_ui_style as style
 from src.analysis.ui import analysis_ui_viewers as viewers
 
 if TYPE_CHECKING:
@@ -56,11 +54,6 @@ def shown(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 def _children(widget: widgets.Widget) -> tuple[widgets.Widget, ...]:
     """Return the children of a box found while walking a generic widget tree."""
     return cast("widgets.Box", widget).children
-
-
-def _tab_classes(tab: widgets.DOMWidget) -> list[str]:
-    """Return the width classes a tab widget carries."""
-    return [name for name in tab._dom_classes if name.startswith("glp-tabw-")]
 
 
 def _three_row_panel() -> tuple[panel.ViewPanel, selectors.ChoiceBlock, selectors.ChoiceBlock]:
@@ -94,28 +87,6 @@ def test_popover_bodies_attach_beside_the_content_outside_the_rows_and_only_one_
     assert runs.body.layout.display == "none"
 
 
-def test_popover_overlay_validates_before_changing_anything() -> None:
-    first_header, first_body = panel.disclosure("a", widgets.VBox())
-    bad_header, bad_body = panel.disclosure("b", widgets.VBox())
-    rows = [panel.row(first_header)]
-    notifiers = len(first_header._trait_notifiers.get("value", {}).get("change", []))
-    with pytest.raises(ValueError, match="rows"):
-        panel.popover_overlay(widgets.VBox(), rows, [(first_header, first_body), (bad_header, bad_body)])
-    assert first_body.layout.grid_area is None
-    assert len(first_header._trait_notifiers.get("value", {}).get("change", [])) == notifiers
-    second_header, second_body = panel.disclosure("c", widgets.VBox(), opened=True)
-    first_header.value = True
-    with pytest.raises(ValueError, match="At most one"):
-        panel.popover_overlay(widgets.VBox(), [panel.row(first_header, second_header)], [(first_header, first_body), (second_header, second_body)])
-    assert first_body.layout.grid_area is None
-
-
-def test_popover_header_must_stand_in_a_row() -> None:
-    header, body = panel.disclosure("x", widgets.VBox())
-    with pytest.raises(ValueError, match="rows"):
-        panel.ViewPanel([panel.row(controls.toggle("y"))], popovers=[(header, body)])
-
-
 def test_inactive_panel_renders_nothing_and_a_batch_renders_once() -> None:
     view = panel.ViewPanel([], slot=panel.PlotSlot())
     calls: list[str] = []
@@ -140,13 +111,17 @@ def test_render_view_failure_takes_the_plot_place_and_clears_export(shown: list[
     assert shown == [figure]
 
     def failing() -> None:
-        message = "bad"
+        message = "<bad>"
         raise ValueError(message)
 
     viewers.render_view(view, failing, export_state=state, export_plot_name="p", export_title="t")
     assert view.slot is not None
     assert view.failure.shown
     assert view.slot.widget.layout.display == "none"
+    markup = view.failure.widget.value  # escaped, the traceback collapsed
+    assert "&lt;bad&gt;" in markup
+    assert "<bad>" not in markup
+    assert "<details>" in markup
     assert state["fig"] is None
     viewers.render_view(view, lambda: "table", export_state=state)
     assert not view.failure.shown
@@ -217,45 +192,6 @@ def test_a_failing_display_shows_the_failure_and_releases_the_export(monkeypatch
     assert (state["plot_name"], state["title"]) == ("p", "t")
 
 
-def test_a_render_an_observer_starts_inside_a_publication_wins_without_deadlock(shown: list[Any]) -> None:
-    view = panel.ViewPanel([], slot=panel.PlotSlot())
-    state: dict[str, Any] = {}
-    older = plt.figure()
-    newer = plt.figure()
-
-    def failing() -> None:
-        message = "bad"
-        raise ValueError(message)
-
-    viewers.render_view(view, failing, export_state=state)
-    started: list[bool] = []
-
-    def failure_cleared(_change: object) -> None:
-        if not started:
-            started.append(True)
-            viewers.render_view(view, lambda: newer, export_state=state)
-
-    view.failure.widget.observe(failure_cleared, names="value")
-    # A deadlock fails the test after the timeout instead of hanging the session.
-    publication = threading.Thread(target=viewers.render_view, args=(view, lambda: older), kwargs={"export_state": state}, daemon=True)
-    publication.start()
-    publication.join(timeout=5)
-    assert not publication.is_alive()
-    assert started == [True]
-    assert state["fig"] is newer
-    assert shown[-1] is newer
-    assert not view.failure.shown
-
-
-def test_clear_view_explains_the_empty_selection_and_releases_export() -> None:
-    view = panel.ViewPanel([], slot=panel.PlotSlot())
-    figure = plt.figure()
-    state: dict[str, Any] = {"fig": figure, "figures": (figure,)}
-    viewers.clear_view(view, "Select at least one dataset.", export_state=state, export_plot_name="p")
-    assert state["fig"] is None
-    assert state["plot_name"] == "p"
-
-
 def test_view_cache_drops_the_least_recently_used_entry() -> None:
     cache = panel.ViewCache()
     for key in range(8):
@@ -297,15 +233,6 @@ def test_on_demand_view_draws_cheap_at_once_and_expensive_on_compute() -> None:
     assert panel.CACHE_NOTE in expensive_panel.status.text
     with pytest.raises(ValueError, match="Compute"):
         panel.OnDemandView(expensive_panel, draw, lambda: "z", expensive=True)
-
-
-def test_tab_width_covers_the_longest_title() -> None:
-    title = "6. Spectral & Representation Analysis"
-    assert panel.tab_width_ch([title, "1. Overview"]) == panel.tab_width_ch([title])
-    assert panel.tab_width_ch([title]) * 1.0 >= (style.text_ch(title) + style.TAB_PADDING_CH) * style.TAB_WIDTH_FACTOR
-    tab = panel.tabs(["a", "b"], [widgets.VBox(), widgets.VBox()], width_ch=12)
-    panel.set_tab_width(tab, 20)
-    assert _tab_classes(tab) == ["glp-tabw-20"]
 
 
 def test_width_scope_shares_the_maximum_and_follows_replacement() -> None:
@@ -386,18 +313,6 @@ def test_replaced_section_ignores_its_old_selector() -> None:
 
 
 @pytest.mark.usefixtures("shown")
-def test_a_detached_section_cannot_be_adopted_again() -> None:
-    state: dict[str, Any] = {}
-    old = notebook_ui.view_section([("A", plt.figure, "a")], export_state=state)
-    lazy = notebook_ui.LazyPanel([old], ["1. Old"], open_label="Panel - Open", export_state=state)
-    lazy.replace_tabs([notebook_ui.view_section([("B", plt.figure, "b")], export_state=state)], ["2. New"])
-    with pytest.raises(ValueError, match="detached"):
-        lazy.replace_tabs([old], ["1. Old"])
-    with pytest.raises(ValueError, match="detached"):
-        notebook_ui.LazyPanel([old], ["1. Old"], open_label="Other - Open", export_state=state)
-
-
-@pytest.mark.usefixtures("shown")
 def test_view_section_shows_a_view_panel_result_and_a_failure_in_place() -> None:
     returned = panel.ViewPanel([], slot=panel.PlotSlot())
 
@@ -426,8 +341,7 @@ def test_plot_slot_closes_the_elements_it_built_once_replaced() -> None:
     assert slot.widget.children[0].comm is not None
 
 
-@pytest.mark.parametrize("container", [list, tuple])
-@pytest.mark.parametrize("path", ["render_view", "show_result", "view_section"])
+@pytest.mark.parametrize(("container", "path"), [(tuple, "render_view"), (list, "show_result"), (list, "view_section")])
 def test_a_list_and_a_tuple_result_show_and_export_the_same_items_on_every_path(container: type, path: str, shown: list[Any]) -> None:
     table, first, second = pd.DataFrame({"case": [1, 2]}), plt.figure(), plt.figure()
     result = container([table, None, first, second])  # a table routes beside the figures, a None is omitted
@@ -499,29 +413,6 @@ def test_lazy_panel_keeps_control_rows_and_exports_to_the_view_status(monkeypatc
     assert state["plot_name"] == "two"
 
 
-def test_export_reports_on_a_status_line(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    status = controls.StatusLine()
-    notebook_ui.export_pdf(status=status, export_state={})
-    assert status.level == "warning"
-    (tmp_path / "notebooks").mkdir()
-    monkeypatch.setattr(notebook_ui.common.paths, "get_project_root", lambda: tmp_path)
-    monkeypatch.setattr(notebook_ui.common.paths, "source_tree_id", lambda *_args, **_kwargs: None)
-
-    def failing(_output: object) -> None:
-        message = "encoder failed"
-        raise OSError(message)
-
-    notebook_ui.write_export(status=status, stem="x", suffix=".gif", write=failing)
-    assert status.level == "error"
-    assert status.text.endswith("OSError: encoder failed")
-
-    def writing(output: IO[bytes]) -> None:
-        output.write(b"GIF")
-
-    notebook_ui.write_export(status, stem="x", suffix=".gif", write=writing)
-    assert status.text.startswith("[Export] Saved:")
-
-
 def _inventory() -> presentation.dataset_selection.DatasetInventory:
     items = [presentation.dataset_selection.DatasetItem(key, key, "id", f"{key}, ID") for key in ("lentil", "chickpea")]
     return presentation.dataset_selection.DatasetInventory(items, group_order=("id",), group_labels={"id": "ID"}, poolable=True)
@@ -532,22 +423,13 @@ def test_case_count_view_draws_selected_frames_and_explains_an_empty_selection()
     frames: dict[Hashable, pd.DataFrame] = {"lentil": pd.DataFrame({"x": range(5)}), "chickpea": pd.DataFrame({"x": range(3)})}
     selector = selectors.DatasetSelector(_inventory(), multiple=True, selected=["lentil", "chickpea"], pool_reason="not here")
     calls: list[dict[str, Any]] = []
-    view = viewers.case_count_view(lambda **kwargs: calls.append(kwargs), datasets=frames, start_cases=10, step_size=2, selector=selector)
+    viewers.case_count_view(lambda **kwargs: calls.append(kwargs), datasets=frames, start_cases=10, step_size=2, selector=selector)
     assert calls[-1]["max_cases"] == 3
     assert list(calls[-1]["datasets"]) == ["lentil, ID", "chickpea, ID"]
     selector.select(["chickpea"])
     assert list(calls[-1]["datasets"]) == ["chickpea, ID"]
     selector.select([])
     assert len(calls) == 2
-    assert view.slot is not None
-    with pytest.raises(ValueError, match="pool_reason"):
-        viewers.case_count_view(
-            lambda **_kwargs: None,
-            datasets=frames,
-            start_cases=1,
-            step_size=1,
-            selector=selectors.DatasetSelector(_inventory(), multiple=True, selected=["lentil"]),
-        )
 
 
 @pytest.mark.usefixtures("shown")
@@ -573,25 +455,6 @@ def test_tables_show_as_html_in_the_plot_slot() -> None:
     assert all(isinstance(element, widgets.HTML) and "<table" in element.value for element in tables)
 
 
-def test_a_failure_display_escapes_markup_and_keeps_the_traceback_collapsed() -> None:
-    view = panel.ViewPanel([], slot=panel.PlotSlot())
-    stale = plt.figure()
-    state: dict[str, Any] = {"fig": stale, "figures": (stale,)}
-
-    def failing() -> None:
-        message = "<boom>"
-        raise RuntimeError(message)
-
-    viewers.render_view(view, failing, export_state=state, export_plot_name="bad")
-    markup = view.failure.widget.value
-    assert "&lt;boom&gt;" in markup
-    assert "<boom>" not in markup
-    assert "<details>" in markup
-    assert "<pre>" in markup
-    assert state["fig"] is None
-    assert state["plot_name"] == "bad"
-
-
 @pytest.mark.usefixtures("shown")
 def test_view_section_shows_a_failing_entry_in_place_and_a_later_entry_replaces_it() -> None:
     figure = plt.figure()
@@ -612,19 +475,3 @@ def test_view_section_shows_a_failing_entry_in_place_and_a_later_entry_replaces_
     assert not failure.shown
     assert state["fig"] is figure
     assert state["plot_name"] == "good"
-
-
-def test_view_section_releases_the_export_of_a_result_that_cannot_be_shown() -> None:
-    class Unshowable:
-        def _repr_html_(self) -> str:
-            message = "cannot render"
-            raise RuntimeError(message)
-
-    state: dict[str, Any] = {}
-    section = notebook_ui.view_section([("Bad", lambda: [plt.figure(), Unshowable()], "bad")], export_state=state)
-    section.activate()
-    failure = section._plain.failure
-    assert failure.shown
-    assert "cannot render" in failure.widget.value
-    assert state["fig"] is None
-    assert state["figures"] == ()

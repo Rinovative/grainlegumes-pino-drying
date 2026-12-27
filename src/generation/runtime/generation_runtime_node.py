@@ -4,7 +4,7 @@ Responsibilities:
   - Define and validate the node ticket, receipt, node, and exit-record contracts
   - Publish tickets and the cancel marker for dispatchers, accepting an exact replay after a dispatcher crash
   - Start ticket steps with srun --exact inside the node allocation and refill free cores when a step ends
-  - Enforce strict ticket order, group barriers, core accounting, and the remaining-time gate
+  - Enforce strict ticket order, core accounting, and the remaining-time gate
   - Stop launching on a cancel marker or termination signal, forward TERM to running steps, and always leave an exit record
 
 Design principles:
@@ -44,11 +44,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from types import FrameType
 
-TICKET_SCHEMA: Final = "generation_node_ticket"
+TICKET_SCHEMA: Final = "generation_node_ticket_v2"
 STARTED_RECEIPT_SCHEMA: Final = "generation_node_started_receipt"
 FINISHED_RECEIPT_SCHEMA: Final = "generation_node_finished_receipt"
-NODE_RECORD_SCHEMA: Final = "generation_node"
-NODE_EXIT_SCHEMA: Final = "generation_node_exit"
+NODE_RECORD_SCHEMA: Final = "generation_node_v2"
+NODE_EXIT_SCHEMA: Final = "generation_node_exit_v2"
 STEP_KIND: Final = "step"
 STOP_KIND: Final = "stop"
 TICKETS_DIRECTORY: Final = "tickets"
@@ -76,7 +76,6 @@ _STEP_KEYS: Final = frozenset(
         "schema",
         "seq",
         "kind",
-        "group",
         "cores",
         "memory",
         "time_limit",
@@ -101,8 +100,7 @@ _SIGNAL_SLICE_SECONDS: Final = 1.0
 _KILL_WAIT_SECONDS: Final = 30.0
 _SQUEUE_TIMEOUT_SECONDS: Final = 30
 _STEP_ID_PATTERN: Final = re.compile(r"[0-9]+\.[0-9]+")
-_FOREIGN_JOB_FIELDS: Final = 3
-_NO_STEP_FIELDS: Final[tuple[object, ...]] = (0, 0, "", "", 0, "", (), {})
+_NO_STEP_FIELDS: Final[tuple[object, ...]] = (0, "", "", 0, "", (), {})
 
 
 class StepProcess(Protocol):
@@ -180,7 +178,6 @@ class NodeTicket:
 
     seq: int
     kind: str
-    group: int = 0
     cores: int = 0
     memory: str = ""
     time_limit: str = ""
@@ -197,7 +194,6 @@ class NodeTicket:
             raise ValueError(message)
         if self.kind == STOP_KIND:
             if (
-                self.group,
                 self.cores,
                 self.memory,
                 self.time_limit,
@@ -212,7 +208,6 @@ class NodeTicket:
         if self.kind != STEP_KIND:
             message = f"Ticket kind must be {STEP_KIND!r} or {STOP_KIND!r}, got {self.kind!r}."
             raise ValueError(message)
-        _require_int(self.group, label="Ticket group", minimum=0)
         _require_int(self.cores, label="Ticket cores", minimum=1)
         _require_int(self.required_seconds, label="Ticket required_seconds", minimum=0)
         require_slurm_memory(self.memory, label="Ticket memory")
@@ -231,7 +226,6 @@ class NodeTicket:
         payload: dict[str, Any] = {"schema": TICKET_SCHEMA, "seq": self.seq, "kind": self.kind}
         if self.kind == STEP_KIND:
             payload.update(
-                group=self.group,
                 cores=self.cores,
                 memory=self.memory,
                 time_limit=self.time_limit,
@@ -264,7 +258,6 @@ class NodeTicket:
         ticket = cls(
             seq=payload["seq"],
             kind=payload["kind"],
-            group=payload.get("group", 0),
             cores=payload.get("cores", 0),
             memory=payload.get("memory", ""),
             time_limit=payload.get("time_limit", ""),
@@ -320,13 +313,6 @@ def _publish_once(destination: Path, payload: Mapping[str, Any]) -> None:
         os.link(staging, destination)
     finally:
         staging.unlink(missing_ok=True)
-
-
-def write_node_ticket(node_directory: Path | str, ticket: NodeTicket) -> Path:
-    """Publish one ticket for the worker; an existing ticket of that sequence is never replaced."""
-    destination = ticket_path(node_directory, ticket.seq)
-    _publish_once(destination, ticket.to_payload())
-    return destination
 
 
 def ensure_node_ticket(node_directory: Path | str, ticket: NodeTicket) -> Path:
@@ -496,23 +482,6 @@ def _squeue_remaining_seconds(job_id: str) -> float | None:
     return parse_remaining_seconds(lines[0]) if len(lines) == 1 else None
 
 
-def _foreign_jobs(host: str, job_id: str) -> list[dict[str, Any]] | None:
-    """Return the other jobs on this node, or None when the queue cannot be read (unknown is not empty)."""
-    output = _run_squeue(["-h", "-w", host, "-o", "%u|%i|%C"])
-    if output is None:
-        return None
-    jobs: list[dict[str, Any]] = []
-    for line in output.splitlines():
-        if not line.strip():
-            continue
-        parts = line.strip().split("|")
-        if len(parts) != _FOREIGN_JOB_FIELDS or not parts[2].isdigit():
-            return None
-        if parts[1] != job_id:
-            jobs.append({"user": parts[0], "job_id": parts[1], "cpus": int(parts[2])})
-    return jobs
-
-
 def read_cpu_model(cpuinfo: Path = Path("/proc/cpuinfo")) -> str | None:
     """Return the first ``model name`` of /proc/cpuinfo, or None when it is not available."""
     try:
@@ -600,7 +569,6 @@ class _NodeWorker:
         self.running: list[_RunningStep] = []
         self.tickets: dict[int, NodeTicket] = {}
         self.next_seq = 1
-        self.last_group: int | None = None
         self.started_count = 0
         self.finished_count = 0
         self.reason: str | None = None
@@ -629,7 +597,6 @@ class _NodeWorker:
                 "cpu_model": read_cpu_model(),
                 "cores": self.cores,
                 "started_at": _utc_now(),
-                "foreign_jobs_at_start": _foreign_jobs(self.host, self.job_id),
                 "seat_name": os.environ.get("SLURM_JOB_NAME"),
             },
         )
@@ -647,7 +614,6 @@ class _NodeWorker:
                     "detail": self.detail,
                     "started": self.started_count,
                     "finished": self.finished_count,
-                    "foreign_jobs_at_end": _foreign_jobs(self.host, self.job_id),
                 },
             )
         except Exception:  # noqa: BLE001 -- the exit record is best effort evidence
@@ -843,11 +809,6 @@ class _NodeWorker:
             if not self.running:
                 self._set_reason("stop_ticket", f"stop ticket {ticket.seq:06d}")
             return False
-        if self.last_group is not None and ticket.group < self.last_group:
-            message = f"Ticket {ticket.seq:06d} lowers the group from {self.last_group} to {ticket.group}."
-            raise _InvalidTicketError(message)
-        if any(step.ticket.group != ticket.group for step in self.running):
-            return False
         if sum(step.ticket.cores for step in self.running) + ticket.cores > self.cores or not self._time_gate(ticket):
             return False
         self._launch(ticket)
@@ -867,7 +828,6 @@ class _NodeWorker:
             },
         )
         self.next_seq = ticket.seq + 1
-        self.last_group = ticket.group
         self.started_count += 1
         try:
             process = self.launch_step(ticket)

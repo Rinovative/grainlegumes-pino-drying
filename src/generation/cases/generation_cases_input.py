@@ -3,6 +3,8 @@
 Responsibilities:
   - Initialize shared batch metadata without duplicating runtime ownership
   - Atomically publish bounded deterministic cases into canonical raw storage
+  - Reserve and decide a parameter-OOD twin whose inputs are refused, so that its slot goes on; its batch's manifest does not
+    hold it, and the admission of the batch leaves out exactly such twins, while any other case without inputs is an error
   - Validate configured persisted cases before runtime materialization
   - Plan campaign selections without mutating persistent storage
 
@@ -17,30 +19,29 @@ This module does NOT:
 
 Notes:
   Publication recovery:
-    - When cases need generation, bundles and metadata are staged under one transaction. Before canonical raw paths change, `transaction.json` binds
-      the batch and generation identities, staged-manifest digest, and new case IDs.
-    - Recovery validates the journal and staged metadata, promotes case directories and references, admits the staged batch, writes the canonical
-      manifest last, then removes transaction state.
+    - When cases need generation, bundles and metadata are staged in one transaction directory per input generation. The staged manifest is
+      written last, before canonical raw paths change: with it the transaction is complete, without it only abandoned staging.
+    - Recovery of a complete transaction promotes the remaining case directories, admits the staged batch, writes the canonical manifest last and
+      removes the transaction. With that manifest already published, it only removes the transaction.
 
 """
 
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import shlex
 import shutil
 import tempfile
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 from src import common
 from src.generation.contracts import generation_contracts_source as source_service
@@ -50,6 +51,11 @@ from . import generation_cases_case as case_service
 from . import generation_cases_config as config_service
 
 INPUT_GENERATION_ACTIONS: Final = ("dry_run", "execute")
+# The failed decision that a parameter-OOD twin gets when its inputs are refused, and its reason.
+REFUSED_TWIN_REASON: Final = "twin_inputs_refused"
+_REFUSED_TWIN_DECISION: Final = {"outcome": "failed", "stage": "inputs", "reason_code": REFUSED_TWIN_REASON}
+# The parts of a case payload that its reservation keeps; a twin whose inputs were refused has none of them.
+_SAMPLE_EVIDENCE: Final = ("sampled_values", "sampled_units", "ood", "spatial_diagnostics", "schedule_diagnostics", "input_files")
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,12 +64,12 @@ class CampaignInputGenerationRequest:
 
     campaign_config: Path | str
     storage_root: Path | str
+    git_commit: str
     action: str = "dry_run"
     only_batch: str | None = None
     only_regime: str | None = None
     case_start: int | None = None
     case_count: int | None = None
-    git_commit: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,40 +201,14 @@ def admit_persisted_input_case(
 
     """
     case_id = config.case_id(case_index)
-    generation_id = common.paths.validate_logical_name(
-        input_generation_id,
-        label="input_generation_id",
-    )
-    metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name,
-        generation_id,
-        storage_root=storage_root,
-    )
-    raw_directory = common.paths.resolve_generation_input_generation_cases_directory(
-        config.batch_storage_name,
-        generation_id,
-        storage_root=storage_root,
-    )
+    metadata_directory = common.paths.resolve_generation_batch_metadata_directory(config.batch_storage_name, storage_root=storage_root)
     reference = admission_service.admit_input_case_evidence(
         metadata_directory,
         case_index,
-        raw_directory=raw_directory,
-        expected_input_generation_id=generation_id,
+        expected_input_generation_id=input_generation_id,
         validation_depth=validation_depth,
     )
-    expected = {
-        "source_id": generation_id,
-        "profile_id": config.profile.id,
-        "batch_id": config.batch_id,
-        "batch_storage_name": config.batch_storage_name,
-        "batch_identity": config.batch_identity,
-        "material_family": config.material_family,
-        "sampling_regime": config.sampling_regime,
-        "campaign_purpose": config.scientific_values["campaign_purpose"],
-        "case_id": case_id,
-        "case_index": case_index,
-    }
-    if any(getattr(reference, key) != value for key, value in expected.items()):
+    if (reference.batch_id, reference.batch_identity, reference.case_id) != (config.batch_id, config.batch_identity, case_id):
         message = f"Persisted input generation disagrees with the active scientific configuration: {metadata_directory}"
         raise RuntimeError(message)
     return reference
@@ -258,21 +238,14 @@ def select_case_indices(
     return selected
 
 
-def _case_record(directory: Path) -> dict[str, Any]:
+def _case_record(directory: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Build manifest identity and hash evidence for one generated case."""
-    case_json = directory / "case.json"
-    serialized = case_json.read_bytes()
-    payload = json.loads(serialized)
-    if not isinstance(payload, dict):
-        message = f"Generated case payload must be a JSON object: {case_json}"
-        raise TypeError(message)
-    case_service.validate_case_payload_schema(payload)
     return {
         "case_index": payload["case_index"],
         "case_id": payload["case_id"],
         "case_input_id": payload["case_input_id"],
         "simulation_case_id": payload["simulation_case_id"],
-        "case_json_sha256": hashlib.sha256(serialized).hexdigest(),
+        "case_json_sha256": common.serialization.file_sha256(directory / "case.json"),
         "seed_evidence_sha256": common.serialization.canonical_json_sha256(payload["seed_evidence"]),
         "input_files": payload["input_files"],
         "input_store": case_service.measure_input_store(directory).as_dict(),
@@ -315,116 +288,80 @@ def _immutable_json(path: Path, payload: Mapping[str, Any], *, label: str) -> Pa
 def _initialize_input_generation_metadata(
     config: config_service.GenerationConfig,
     resolved_config: Mapping[str, Any],
-    input_generation_id: str,
     *,
     storage_root: Path | str | None = None,
 ) -> Path:
-    """Initialize immutable metadata for one exact input generation."""
-    directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name,
-        input_generation_id,
-        storage_root=storage_root,
-    )
+    """Initialize immutable metadata for one exact input generation; that of a replacement is immutable once its manifest exists."""
+    directory = common.paths.resolve_generation_batch_metadata_directory(config.batch_storage_name, storage_root=storage_root)
     directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "resolved_generation_config.json"
+    if resolved_config.get("replacement_design") and not (directory / "input_generation_manifest.json").exists():
+        # A feed that was stopped before its reservation may have planned another replacement under this ordinal, if a failure was
+        # declared since. A reserved replacement is rebuilt exactly, so that its configuration only gets the same bytes again.
+        return common.serialization.atomic_write_json(path, resolved_config)
     return _immutable_json(
-        directory / "resolved_generation_config.json",
+        path,
         resolved_config,
         label="resolved scientific input-generation configuration",
     )
 
 
-def _differs_from_source(manifest: Mapping[str, Any], base: Mapping[str, Any]) -> bool:
-    """Compare a manifest with the requested source evidence; the commit is provenance and never conflicts."""
-    return any(manifest.get(key) != value for key, value in base.items() if key != "git_commit")
-
-
-def _load_existing(
-    metadata_directory: Path,
-    raw_directory: Path,
-    *,
-    base: Mapping[str, Any],
-    resolved_config: Mapping[str, Any],
-    validation_depth: Literal["evidence", "full"] = "full",
-) -> tuple[dict[int, Mapping[str, Any]], admission_service.InputSource]:
-    """Admit existing canonical evidence and require the same source request."""
-    try:
-        source = admission_service.admit_input_batch_source(
-            metadata_directory,
-            raw_directory=raw_directory,
-            expected_input_generation_id=str(base["input_generation_id"]),
-            validation_depth=validation_depth,
-        )
-        manifest = source.manifest_payload()
-    except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-        message = f"Canonical input-generation evidence is incomplete or invalid: {metadata_directory}: {error}"
-        raise FileExistsError(message) from error
-    if not source.resolved_config_matches(resolved_config) or _differs_from_source(manifest, base):
-        message = "Canonical input batch belongs to different source evidence."
-        raise FileExistsError(message)
-    records = {int(record["case_index"]): record for record in manifest["cases"]}
-    return records, source
-
-
-def _admit_selected_input_references(
+def _admit_published_inputs(
     config: config_service.GenerationConfig,
-    input_generation_id: str,
     *,
-    input_source_git_commit: str,
     storage_root: Path | str | None,
     validation_depth: Literal["evidence", "full"],
-) -> dict[int, admission_service.InputCaseReference]:
-    """Admit one persisted selected source against active scientific evidence."""
-    base, resolved, _metadata, _raw = _configured_input_locations(config, storage_root=storage_root)
-    metadata = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name, input_generation_id, storage_root=storage_root
-    )
-    raw = common.paths.resolve_generation_input_generation_cases_directory(config.batch_storage_name, input_generation_id, storage_root=storage_root)
+) -> admission_service.InputSource:
+    """
+    Admit the published inputs of one batch, which must be those of its active configuration and producing code.
+
+    Without its manifest, which is published last, the inputs of the batch are still to be produced (``FileNotFoundError``);
+    a published manifest that is invalid or belongs to other inputs is refused (``FileExistsError``).
+    """
+    metadata_directory = common.paths.resolve_generation_batch_metadata_directory(config.batch_storage_name, storage_root=storage_root)
+    manifest = metadata_directory / "input_generation_manifest.json"
+    if not (manifest.exists() or manifest.is_symlink()):
+        message = f"The inputs of batch {config.batch_name!r} have not been published."
+        raise FileNotFoundError(message)
     try:
-        source = admission_service.admit_input_batch_source(
-            metadata, raw_directory=raw, expected_input_generation_id=input_generation_id, validation_depth=validation_depth
+        return admission_service.admit_input_batch_source(
+            metadata_directory,
+            expected_input_generation_id=configured_input_generation_id(config),
+            validation_depth=validation_depth,
         )
-    except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
-        message = f"Selected input source is incomplete or invalid: {metadata}: {error}"
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        message = f"Canonical input-generation evidence is incomplete or invalid: {metadata_directory}: {error}"
         raise FileExistsError(message) from error
-    manifest = source.manifest_payload()
-    if manifest.get("git_commit") != source_service.validate_git_commit(input_source_git_commit):
-        message = "Selected input source disagrees with its persisted source commit."
-        raise RuntimeError(message)
-    if (
-        not source.resolved_config_matches(resolved)
-        or any(manifest.get(field) != base[field] for field in admission_service.INPUT_GENERATION_IDENTITY_FIELDS)
-        or tuple(reference.case_index for reference in source.cases) != tuple(config.case_indices)
-    ):
-        message = "Selected input source disagrees with active scientific configuration or ordered membership."
-        raise RuntimeError(message)
-    return {reference.case_index: reference for reference in source.cases}
-
-
-def _configured_input_locations(
-    config: config_service.GenerationConfig,
-    *,
-    storage_root: Path | str | None,
-) -> tuple[dict[str, Any], dict[str, Any], Path, Path]:
-    """Resolve exact maintained input evidence locations for one batch."""
-    resolved_config = _resolved_config(config)
-    base = _manifest_base(config, resolved_config)
-    input_generation_id = str(base["input_generation_id"])
-    metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name,
-        input_generation_id,
-        storage_root=storage_root,
-    )
-    raw_directory = common.paths.resolve_generation_input_generation_cases_directory(
-        config.batch_storage_name,
-        input_generation_id,
-        storage_root=storage_root,
-    )
-    return base, resolved_config, metadata_directory, raw_directory
 
 
 def _published_case_directory(raw_directory: Path, case_id: str) -> Path:
     """Keep inputs inside their material-local candidate directory."""
     return common.paths.resolve_generation_case_inputs_directory(raw_directory / case_id)
+
+
+def _is_refused_twin(raw_directory: Path, case_id: str) -> bool:
+    """Return whether a case that its input manifest does not hold is a twin that is decided exactly as refused, the only one without inputs."""
+    case_directory = raw_directory / case_id
+    decision_path = common.paths.resolve_generation_case_decision_path(case_directory)
+    if not decision_path.is_file():
+        return False
+    reservation_path = common.paths.resolve_generation_case_reservation_path(case_directory)
+    reservation, decision = (json.loads(path.read_text(encoding="utf-8")) for path in (reservation_path, decision_path))
+    refused = reservation["sampling_regime"] == "parameter_ood" and _REFUSED_TWIN_DECISION.items() <= decision.items()
+    return refused and reservation["case_id"] == decision["case_id"] == case_id
+
+
+def _configured_references(
+    config: config_service.GenerationConfig, source: admission_service.InputSource, *, storage_root: Path | str | None
+) -> dict[int, admission_service.InputCaseReference]:
+    """Index the admitted references of one batch by configured case, without the twins whose inputs were refused."""
+    raw_directory = common.paths.resolve_generation_cases_directory(config.batch_storage_name, storage_root=storage_root)
+    references = {reference.case_index: reference for reference in source.cases}
+    missing = tuple(index for index in config.case_indices if index not in references and not _is_refused_twin(raw_directory, config.case_id(index)))
+    if missing:
+        message = f"Canonical raw input batch {config.batch_name!r} is missing configured cases: {missing}."
+        raise FileNotFoundError(message)
+    return {index: references[index] for index in config.case_indices if index in references}
 
 
 def _write_input_reference(
@@ -458,18 +395,7 @@ def admit_configured_input_case(
     """Fully admit one configured raw case without rebuilding its batch."""
     commit_context = nullcontext() if git_commit is None else _generation_git_commit(source_service.validate_git_commit(git_commit))
     with commit_context:
-        config.case_id(case_index)
-        base, _resolved, metadata, raw = _configured_input_locations(
-            config,
-            storage_root=storage_root,
-        )
-        return admission_service.admit_input_case_evidence(
-            metadata,
-            case_index,
-            raw_directory=raw,
-            expected_input_generation_id=str(base["input_generation_id"]),
-            validation_depth="full",
-        )
+        return admit_persisted_input_case(config, case_index, configured_input_generation_id(config), storage_root=storage_root)
 
 
 def admit_configured_input_references(
@@ -481,42 +407,27 @@ def admit_configured_input_references(
     input_generation_id: str | None = None,
     input_source_git_commit: str | None = None,
 ) -> dict[int, admission_service.InputCaseReference]:
-    """Admit one configured batch once and index its exact case references."""
+    """Admit one configured batch once and index its exact case references.
+
+    ``input_generation_id`` and ``input_source_git_commit`` name the inputs a run was started with; others are refused.
+    Without published inputs the call raises ``FileNotFoundError``, with invalid or other ones ``FileExistsError``.
+    """
     commit_context = nullcontext() if git_commit is None else _generation_git_commit(source_service.validate_git_commit(git_commit))
     with commit_context:
-        if (input_generation_id is None) != (input_source_git_commit is None):
-            message = "Selected input generation and source commit must be supplied together."
-            raise ValueError(message)
-        if input_generation_id is not None and input_source_git_commit is not None:
-            return _admit_selected_input_references(
-                config,
-                input_generation_id,
-                input_source_git_commit=input_source_git_commit,
-                storage_root=storage_root,
-                validation_depth=validation_depth,
-            )
-        base, resolved, metadata, raw = _configured_input_locations(config, storage_root=storage_root)
-        if not any(path.exists() or path.is_symlink() for path in (metadata, raw)):
-            message = "Configured raw input source has not been published."
-            raise FileNotFoundError(message)
-        records, source = _load_existing(metadata, raw, base=base, resolved_config=resolved, validation_depth=validation_depth)
-    expected = set(config.case_indices)
-    if not expected.issubset(records):
-        missing = tuple(sorted(expected.difference(records)))
-        message = f"Canonical raw input manifest is missing configured cases: {missing}."
-        raise FileNotFoundError(message)
-    references = {reference.case_index: reference for reference in source.cases if reference.case_index in expected}
-    if set(references) != expected:
-        message = "Canonical raw input references do not cover configured membership exactly."
+        source = _admit_published_inputs(config, storage_root=storage_root, validation_depth=validation_depth)
+    published, selected = (source.source_id, source.manifest_payload()["git_commit"]), (input_generation_id, input_source_git_commit)
+    if input_generation_id is not None and published != selected:
+        message = f"Published inputs {published} of batch {config.batch_name!r} are not the selected {selected}."
         raise RuntimeError(message)
-    return references
+    return _configured_references(config, source, storage_root=storage_root)
 
 
 def _estimate_case_bytes(config: config_service.GenerationConfig, case_index: int) -> int:
-    """Estimate one missing case from an exact temporary canonical generation."""
+    """Estimate one missing case from an exact temporary canonical generation; refused inputs have no size."""
     with tempfile.TemporaryDirectory(prefix="generation-input-plan-") as temporary:
         directory = Path(temporary) / config.case_id(case_index)
-        case_service.generate_case_input_bundle(config, case_index, directory)
+        with suppress(case_service.TwinInputsRefusedError):
+            case_service.generate_case_input_bundle(config, case_index, directory)
         return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
 
 
@@ -529,36 +440,19 @@ def plan_input_cases(
 ) -> InputGenerationPlan:
     """Plan reusable and missing raw cases without mutating persistent storage."""
     requested = select_case_indices(config, case_count, case_start)
-    resolved_config = _resolved_config(config)
-    base = _manifest_base(config, resolved_config)
-    input_generation_id = str(base["input_generation_id"])
-    metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name, input_generation_id, storage_root=storage_root
-    )
-    raw_directory = common.paths.resolve_generation_input_generation_cases_directory(
-        config.batch_storage_name, input_generation_id, storage_root=storage_root
-    )
-    manifest_exists = (metadata_directory / "input_generation_manifest.json").is_file()
-    raw_exists = raw_directory.is_dir()
-    records: dict[int, Mapping[str, Any]] = {}
-    if manifest_exists and not raw_exists:
-        message = "Canonical campaign input manifest lacks its material-local case namespace."
-        raise FileExistsError(message)
-    if manifest_exists:
-        records, _source = _load_existing(
-            metadata_directory,
-            raw_directory,
-            base=base,
-            resolved_config=resolved_config,
-        )
+    metadata_directory = common.paths.resolve_generation_batch_metadata_directory(config.batch_storage_name, storage_root=storage_root)
+    raw_directory = common.paths.resolve_generation_cases_directory(config.batch_storage_name, storage_root=storage_root)
+    published: set[int] = set()
+    if (metadata_directory / "input_generation_manifest.json").is_file():
+        published = {case.case_index for case in _admit_published_inputs(config, storage_root=storage_root, validation_depth="full").cases}
     elif (metadata_directory / "resolved_generation_config.json").exists():
         _immutable_json(
             metadata_directory / "resolved_generation_config.json",
-            resolved_config,
+            _resolved_config(config),
             label="resolved scientific generation configuration",
         )
-    reusable = tuple(index for index in requested if index in records)
-    missing = tuple(index for index in requested if index not in records)
+    reusable = tuple(index for index in requested if index in published)
+    missing = tuple(index for index in requested if index not in published and not _is_refused_twin(raw_directory, config.case_id(index)))
     reusable_bytes = sum(
         sum(path.stat().st_size for path in _published_case_directory(raw_directory, config.case_id(index)).rglob("*") if path.is_file())
         for index in reusable
@@ -579,125 +473,41 @@ def plan_input_cases(
     )
 
 
-def _write_staged_metadata(
-    directory: Path,
-    *,
-    resolved_config: Mapping[str, Any],
-    manifest: Mapping[str, Any],
-) -> None:
-    """Write one complete metadata candidate for fail-closed admission."""
-    common.serialization.atomic_write_json(directory / "resolved_generation_config.json", resolved_config)
-    common.serialization.atomic_write_json(directory / "input_generation_manifest.json", manifest)
-
-
-def _require_case_publication_target(
-    target: Path,
-    *,
-    declared: bool,
-) -> None:
-    """Require one manifest-declared target to exist, or a new target to be absent."""
-    if declared and not target.is_dir():
-        message = f"Input manifest declares a missing canonical case: {target}"
-        raise FileExistsError(message)
-    if not declared and target.exists():
-        message = f"Unmanifested canonical input case blocks publication: {target}"
-        raise FileExistsError(message)
+def _promote_staged_cases(staged_raw: Path, raw_directory: Path, case_ids: Iterable[str]) -> None:
+    """Move every case that is still staged into its canonical directory, which must not exist yet."""
+    source_service.validate_admitted_source_before_publication()
+    raw_directory.mkdir(parents=True, exist_ok=True)
+    for case_id in case_ids:
+        staged = staged_raw / case_id
+        if not staged.is_dir():
+            continue
+        target = _published_case_directory(raw_directory, case_id)
+        if target.exists():
+            message = f"Input transaction has conflicting staged and final cases: {case_id}"
+            raise RuntimeError(message)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged.replace(target)
 
 
 def _recover_input_transaction(
     transaction: Path,
     *,
+    staged_metadata: Path,
+    staged_raw: Path,
     metadata_directory: Path,
     raw_directory: Path,
-    batch_id: str,
-    batch_storage_name: str,
-    base: Mapping[str, Any],
-    resolved_config: Mapping[str, Any],
-) -> None:
-    """Complete a journaled case publication interrupted before manifest commit."""
-    journal_path = transaction / "transaction.json"
-    if not journal_path.is_file():
-        # The journal is written before any final path changes, so this is only
-        # abandoned pre-publication staging.
-        shutil.rmtree(transaction)
-        return
-    journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    staged_metadata = transaction / "meta" / batch_storage_name / "input_generations" / str(base["input_generation_id"])
-    staged_raw = transaction / "raw" / batch_storage_name / "input_generations" / str(base["input_generation_id"])
-    manifest_path = staged_metadata / "input_generation_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    new_case_ids = journal.get("new_case_ids") if isinstance(journal, dict) else None
-    if (
-        not isinstance(journal, dict)
-        or set(journal)
-        != {
-            "schema_kind",
-            "batch_id",
-            "batch_storage_name",
-            "input_generation_id",
-            "manifest_sha256",
-            "new_case_ids",
-        }
-        or journal.get("schema_kind") != "generation_input_transaction"
-        or journal.get("batch_id") != batch_id
-        or journal.get("batch_storage_name") != batch_storage_name
-        or journal.get("input_generation_id") != base["input_generation_id"]
-        or journal.get("manifest_sha256") != common.serialization.file_sha256(manifest_path)
-        or not isinstance(new_case_ids, list)
-        or any(not isinstance(case_id, str) for case_id in new_case_ids)
-        or not isinstance(manifest, dict)
-        or _differs_from_source(manifest, base)
-        or json.loads((staged_metadata / "resolved_generation_config.json").read_text(encoding="utf-8")) != resolved_config
-    ):
-        message = f"Input-generation transaction evidence is invalid: {transaction}"
-        raise RuntimeError(message)
-    source_service.validate_admitted_source_before_publication()
-    raw_directory.mkdir(parents=True, exist_ok=True)
-    for case_id in new_case_ids:
-        target = _published_case_directory(raw_directory, case_id)
-        staged = staged_raw / case_id
-        if target.exists() and staged.exists():
-            message = f"Input transaction has conflicting staged and final cases: {case_id}"
-            raise RuntimeError(message)
-        if not target.exists():
-            if not staged.is_dir():
-                message = f"Input transaction lost unpublished case evidence: {case_id}"
-                raise RuntimeError(message)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staged.replace(target)
-    admission_service.admit_input_batch_source(
-        staged_metadata,
-        raw_directory=raw_directory,
-        expected_input_generation_id=str(base["input_generation_id"]),
-    )
-    common.serialization.atomic_write_json(
-        metadata_directory / "input_generation_manifest.json",
-        manifest,
-    )
-    shutil.rmtree(transaction, ignore_errors=True)
-
-
-def _write_input_transaction_journal(
-    transaction: Path,
-    *,
-    batch_id: str,
-    batch_storage_name: str,
     input_generation_id: str,
-    manifest_path: Path,
-    new_case_ids: tuple[str, ...],
 ) -> None:
-    """Commit recovery evidence before any canonical raw path changes."""
-    common.serialization.atomic_write_json(
-        transaction / "transaction.json",
-        {
-            "schema_kind": "generation_input_transaction",
-            "batch_id": batch_id,
-            "batch_storage_name": batch_storage_name,
-            "input_generation_id": input_generation_id,
-            "manifest_sha256": common.serialization.file_sha256(manifest_path),
-            "new_case_ids": list(new_case_ids),
-        },
-    )
+    """Complete a case publication interrupted before its manifest, and remove what an abandoned or a finished one left."""
+    staged_path = staged_metadata / "input_generation_manifest.json"
+    published_path = metadata_directory / "input_generation_manifest.json"
+    # The earlier manifest of a batch that grows is another one than the staged one and finishes nothing.
+    if staged_path.is_file() and not (published_path.is_file() and published_path.read_bytes() == staged_path.read_bytes()):
+        manifest = json.loads(staged_path.read_text(encoding="utf-8"))
+        _promote_staged_cases(staged_raw, raw_directory, [record["case_id"] for record in manifest["cases"]])
+        admission_service.admit_input_batch_source(staged_metadata, expected_input_generation_id=input_generation_id)
+        common.serialization.atomic_write_json(published_path, manifest)
+    shutil.rmtree(transaction)
 
 
 def _emit_case_progress(
@@ -747,48 +557,36 @@ def generate_input_cases(
     progress: Callable[[Mapping[str, Any]], None] | None = None,
     existing_validation_depth: Literal["evidence", "full"] = "full",
 ) -> GeneratedInputBatch:
-    """Generate or exactly reuse bounded cases in one canonical raw batch."""
+    """Generate or exactly reuse bounded cases in one canonical raw batch.
+
+    A parameter-OOD twin whose inputs are refused is reserved and decided as failed instead, so that its slot goes on to the
+    next test point; the manifest of the batch does not hold it.
+    """
     requested = select_case_indices(config, case_count, case_start)
     resolved_config = _resolved_config(config)
     base = _manifest_base(config, resolved_config)
     input_generation_id = str(base["input_generation_id"])
-    metadata_directory = common.paths.resolve_generation_input_generation_metadata_directory(
-        config.batch_storage_name, input_generation_id, storage_root=storage_root
-    )
-    raw_directory = common.paths.resolve_generation_input_generation_cases_directory(
-        config.batch_storage_name, input_generation_id, storage_root=storage_root
-    )
+    metadata_directory = common.paths.resolve_generation_batch_metadata_directory(config.batch_storage_name, storage_root=storage_root)
+    raw_directory = common.paths.resolve_generation_cases_directory(config.batch_storage_name, storage_root=storage_root)
     lock_path = common.paths.resolve_generation_input_lock_path(config.batch_storage_name, storage_root=storage_root)
     transaction = common.paths.resolve_generation_input_transaction_directory(
         config.batch_storage_name, input_generation_id, storage_root=storage_root
     )
-    campaign_parts = common.paths.campaign_batch_parts(config.batch_storage_name)
-    if campaign_parts is None:
-        message = f"Input generation requires a campaign batch locator, got {config.batch_storage_name!r}."
-        raise ValueError(message)
-    task, campaign_name, material, regime = campaign_parts
+    staged_raw = transaction / "raw" / config.batch_storage_name / "input_generations" / input_generation_id
+    staged_metadata = transaction / "meta" / config.batch_storage_name / "input_generations" / input_generation_id
+    task, campaign_name, material, regime = common.paths.campaign_batch_parts(config.batch_storage_name)
     with common.locking.exclusive_file_lock(lock_path, blocking=True):
-        _initialize_input_generation_metadata(
-            config,
-            resolved_config,
-            input_generation_id,
-            storage_root=storage_root,
-        )
+        _initialize_input_generation_metadata(config, resolved_config, storage_root=storage_root)
         if transaction.exists():
             _recover_input_transaction(
                 transaction,
+                staged_metadata=staged_metadata,
+                staged_raw=staged_raw,
                 metadata_directory=metadata_directory,
                 raw_directory=raw_directory,
-                batch_id=config.batch_id,
-                batch_storage_name=config.batch_storage_name,
-                base=base,
-                resolved_config=resolved_config,
+                input_generation_id=input_generation_id,
             )
         manifest_exists = (metadata_directory / "input_generation_manifest.json").is_file()
-        raw_exists = raw_directory.is_dir()
-        if manifest_exists and not raw_exists:
-            message = "Canonical campaign input manifest lacks its material-local case namespace."
-            raise FileExistsError(message)
         records: dict[int, Mapping[str, Any]] = {}
         if manifest_exists:
             _emit_case_progress(
@@ -799,16 +597,11 @@ def generate_input_cases(
                 generated_cases=0,
                 reused_cases=0,
             )
-            records, source = _load_existing(
-                metadata_directory,
-                raw_directory,
-                base=base,
-                resolved_config=resolved_config,
-                validation_depth=existing_validation_depth,
-            )
-            base = {**base, "git_commit": source.manifest_payload()["git_commit"]}
-        generated_indices = [index for index in requested if index not in records]
-        reused_count = len(requested) - len(generated_indices)
+            published = _admit_published_inputs(config, storage_root=storage_root, validation_depth=existing_validation_depth).manifest_payload()
+            records = {record["case_index"]: record for record in published["cases"]}
+            base = {**base, "git_commit": published["git_commit"]}
+        generated_indices = [index for index in requested if index not in records and not _is_refused_twin(raw_directory, config.case_id(index))]
+        reused_count = sum(index in records for index in requested)
         _emit_case_progress(
             progress,
             operation="canonical_input_generation",
@@ -817,32 +610,31 @@ def generate_input_cases(
             generated_cases=0,
             reused_cases=reused_count,
         )
-        if generated_indices:
+        targets = [_published_case_directory(raw_directory, config.case_id(index)) for index in generated_indices]
+        if blocking := [str(target) for target in targets if target.exists()]:
+            message = f"Unmanifested canonical input cases block publication: {blocking}"
+            raise FileExistsError(message)
+        if generated_indices or not manifest_exists:  # a batch of refused twins alone still gets its manifest, without a case
             transaction.parent.mkdir(parents=True, exist_ok=True)
             transaction.mkdir()
-            staged_raw = transaction / "raw" / config.batch_storage_name / "input_generations" / input_generation_id
-            staged_metadata = transaction / "meta" / config.batch_storage_name / "input_generations" / input_generation_id
             try:
                 for generated_count, case_index in enumerate(
                     generated_indices,
                     start=1,
                 ):
                     case_id = config.case_id(case_index)
-                    target_case = _published_case_directory(raw_directory, case_id)
-                    _require_case_publication_target(
-                        target_case,
-                        declared=False,
-                    )
                     staged_case = staged_raw / case_id
-                    case_service.generate_case_input_bundle(
-                        config,
-                        case_index,
-                        staged_case,
-                    )
+                    case_payload: dict[str, Any] = {}
+                    refusal: str | None = None
+                    try:
+                        case_service.generate_case_input_bundle(config, case_index, staged_case)
+                        case_payload = json.loads((staged_case / "case.json").read_text(encoding="utf-8"))
+                    except case_service.TwinInputsRefusedError as error:
+                        refusal = str(error)
                     from src.generation import generation_campaign_lifecycle as lifecycle  # noqa: PLC0415 -- campaign input publication boundary
 
-                    case_payload = json.loads((staged_case / "case.json").read_text(encoding="utf-8"))
-                    seed_evidence = case_payload["seed_evidence"]
+                    subseeds = case_service.case_subseeds(config, case_index)
+                    derived_seeds: dict[str, Any] = {"batch": config.seed_base, "case": config.case_seed(case_index), **subseeds}
                     canonical_design = _canonical_replacement_design(config, regime, case_index)
                     replacement = canonical_design is not None
                     replacement_design = canonical_design if canonical_design is not None else {}
@@ -854,22 +646,32 @@ def generate_input_cases(
                         design_key=str(replacement_design["candidate_id"]) if replacement else lifecycle.primary_design_key(regime, case_index),
                         candidate_position=case_index,
                         target_slot=int(replacement_design["target_slot"]) if replacement else case_index,
-                        sample={
-                            "sampled_values": case_payload["sampled_values"],
-                            "sampled_units": case_payload["sampled_units"],
-                            "ood": case_payload["ood"],
-                            "spatial_diagnostics": case_payload["spatial_diagnostics"],
-                            "schedule_diagnostics": case_payload.get("schedule_diagnostics"),
-                            "input_files": case_payload["input_files"],
-                        },
-                        derived_seeds={"batch": seed_evidence["batch_seed"], "case": seed_evidence["case_seed"], **seed_evidence["subseeds"]},
+                        sample={name: case_payload.get(name) for name in _SAMPLE_EVIDENCE},
+                        derived_seeds=derived_seeds,
                         batch_id=str(replacement_design["parent_batch_id"]) if replacement else config.batch_id,
                         design_evidence=canonical_design,
                         expected_case_id=case_id,
                         storage_root=storage_root,
                     )
-                    records[case_index] = _case_record(staged_case)
-                    _write_input_reference(staged_case, config.batch_storage_name, input_generation_id, records[case_index])
+                    if refusal is None:
+                        records[case_index] = _case_record(staged_case, case_payload)
+                        _write_input_reference(staged_case, config.batch_storage_name, input_generation_id, records[case_index])
+                    else:
+                        lifecycle.decide_candidate(
+                            task,
+                            campaign_name,
+                            material,
+                            case_id,
+                            **_REFUSED_TWIN_DECISION,
+                            failure_class="validation",
+                            detail=refusal,
+                            case_input_id=None,
+                            simulation_case_id=None,
+                            case_hdf5_relative=None,
+                            case_hdf5_sha256=None,
+                            evidence={"assignment": config.case_assignment(case_index)},
+                            storage_root=storage_root,
+                        )
                     _emit_case_progress(
                         progress,
                         operation="canonical_input_generation",
@@ -878,38 +680,15 @@ def generate_input_cases(
                         generated_cases=generated_count,
                         reused_cases=reused_count,
                     )
+                generated_indices = [index for index in generated_indices if index in records]
                 manifest = _complete_manifest(base, records)
-                _write_staged_metadata(
-                    staged_metadata,
-                    resolved_config=resolved_config,
-                    manifest=manifest,
-                )
-                _write_input_transaction_journal(
-                    transaction,
-                    batch_id=config.batch_id,
-                    batch_storage_name=config.batch_storage_name,
-                    input_generation_id=input_generation_id,
-                    manifest_path=staged_metadata / "input_generation_manifest.json",
-                    new_case_ids=tuple(config.case_id(index) for index in generated_indices),
-                )
-                source_service.validate_admitted_source_before_publication()
-                raw_directory.mkdir(parents=True, exist_ok=True)
-                for case_index in generated_indices:
-                    target_case = _published_case_directory(raw_directory, config.case_id(case_index))
-                    target_case.parent.mkdir(parents=True, exist_ok=True)
-                    (staged_raw / config.case_id(case_index)).replace(target_case)
-                admission_service.admit_input_batch_source(
-                    staged_metadata,
-                    raw_directory=raw_directory,
-                    expected_input_generation_id=input_generation_id,
-                    validation_depth="evidence",
-                )
-                common.serialization.atomic_write_json(
-                    metadata_directory / "input_generation_manifest.json",
-                    manifest,
-                )
+                common.serialization.atomic_write_json(staged_metadata / "resolved_generation_config.json", resolved_config)
+                # Written last: from here on an interrupted publication is completed, not generated again.
+                common.serialization.atomic_write_json(staged_metadata / "input_generation_manifest.json", manifest)
+                _promote_staged_cases(staged_raw, raw_directory, [config.case_id(index) for index in generated_indices])
+                common.serialization.atomic_write_json(metadata_directory / "input_generation_manifest.json", manifest)
             except BaseException:
-                if not (transaction / "transaction.json").is_file():
+                if not (staged_metadata / "input_generation_manifest.json").is_file():
                     shutil.rmtree(transaction)
                 raise
             else:
@@ -968,21 +747,6 @@ def _resolve_campaign_request(
             )
         )
     return campaign, tuple(selections)
-
-
-def _resolve_request_git_commit(
-    request: CampaignInputGenerationRequest,
-) -> tuple[str | None, str, str | None]:
-    """Resolve explicit launcher evidence or clean interactive source identity."""
-    if request.git_commit is not None:
-        return source_service.validate_git_commit(request.git_commit), "provided", None
-    try:
-        return source_service.clean_repository_git_commit(), "clean_repository", None
-    except RuntimeError as error:
-        if request.action == "dry_run":
-            return None, "blocked", str(error)
-        message = "Input generation cannot execute without truthful source identity."
-        raise RuntimeError(message) from error
 
 
 def _equivalent_cli_command(
@@ -1166,40 +930,16 @@ def admit_campaign_inputs_with_references(
     references: dict[str, dict[int, admission_service.InputCaseReference]] = {}
     with _generation_git_commit(commit):
         for batch in campaign.batches:
-            base, resolved, metadata, raw = _configured_input_locations(batch, storage_root=storage)
-            try:
-                records, source = _load_existing(
-                    metadata,
-                    raw,
-                    base=base,
-                    resolved_config=resolved,
-                    validation_depth=validation_depth,
-                )
-                record_indices = set(records)
-            except FileExistsError as error:
-                if metadata.exists() or raw.exists():
-                    raise
-                message = f"Prepared canonical input batch {batch.batch_name!r} is unavailable."
-                raise FileNotFoundError(message) from error
-            expected_indices = set(batch.case_indices)
-            missing = tuple(case_index for case_index in batch.case_indices if case_index not in record_indices)
-            if missing:
-                message = f"Prepared canonical input batch {batch.batch_name!r} is missing configured cases: {missing}."
-                raise FileNotFoundError(message)
-            batch_references = {reference.case_index: reference for reference in source.cases if reference.case_index in expected_indices}
-            if set(batch_references) != expected_indices:
-                message = f"Prepared canonical input batch {batch.batch_name!r} has incomplete admitted references."
-                raise RuntimeError(message)
-            references[batch.batch_name] = batch_references
-            source_manifest = source.manifest_payload()
+            source = _admit_published_inputs(batch, storage_root=storage, validation_depth=validation_depth)
+            references[batch.batch_name] = _configured_references(batch, source, storage_root=storage)
             batches.append(
                 {
                     "batch_id": batch.batch_id,
                     "batch_storage_name": batch.batch_storage_name,
                     "input_generation_id": source.source_id,
-                    "source_git_commit": source_manifest["git_commit"],
+                    "source_git_commit": source.manifest_payload()["git_commit"],
                     "case_indices": list(batch.case_indices),
-                    "admitted_case_count": len(batch.case_indices),
+                    "admitted_case_count": len(references[batch.batch_name]),
                 }
             )
     evidence = {
@@ -1223,7 +963,7 @@ def run_campaign_input_generation(
         message = f"Unsupported input-generation action {request.action!r}; expected one of {INPUT_GENERATION_ACTIONS}."
         raise ValueError(message)
     campaign, selections = _resolve_campaign_request(request)
-    git_commit, source_identity_status, source_identity_blocker = _resolve_request_git_commit(request)
+    git_commit = source_service.validate_git_commit(request.git_commit)
     storage_root = Path(request.storage_root).expanduser()
     response: dict[str, Any] = {
         "action": request.action,
@@ -1236,46 +976,10 @@ def run_campaign_input_generation(
         "input_only": True,
         "execution_status": "not_executed",
         "dry_run": request.action == "dry_run",
-        "source_identity_status": source_identity_status,
         "git_commit": git_commit,
         "selected_batch_count": len(selections),
         "requested_case_count": sum(len(indices) for _batch, indices in selections),
     }
-    if source_identity_blocker is not None:
-        response.update(
-            {
-                "source_identity_blocker": source_identity_blocker,
-                "estimated_storage_bytes": None,
-                "generated_case_count": 0,
-                "reused_case_count": 0,
-                "batches": [
-                    {
-                        "batch_name": batch.batch_name,
-                        "batch_id": batch.batch_id,
-                        "batch_storage_name": batch.batch_storage_name,
-                        "batch_identity": batch.batch_identity,
-                        "simulation_profile": batch.profile.id,
-                        "campaign_purpose": str(batch.scientific_values["campaign_purpose"]),
-                        "requested_case_indices": list(indices),
-                        "requested_case_range": [indices[0], indices[-1]],
-                        "raw_batch_root": str(
-                            common.paths.resolve_generation_cases_directory(
-                                batch.batch_storage_name,
-                                storage_root=storage_root,
-                            )
-                        ),
-                    }
-                    for batch, indices in selections
-                ],
-                "equivalent_cli_command": None,
-            }
-        )
-        if len(selections) == 1:
-            response.update(response["batches"][0])
-        return response
-    if git_commit is None:
-        message = "Resolved input-generation source identity is unexpectedly absent."
-        raise RuntimeError(message)
     batch_results: list[dict[str, Any]] = []
     with _generation_git_commit(git_commit):
         for batch, requested in selections:

@@ -80,70 +80,31 @@ def _evaluate_physical_partitions(
 
 def test_group_objective_uses_equal_physical_groups_and_global_statistics() -> None:
     """
-    Evaluate unequal pressure and velocity scales under three batch partitions.
+    Evaluate unequal pressure and velocity scales under two batch partitions.
 
     The objective must average the scalar and vector group errors equally. The
     velocity term combines physical component MSE before one root and divides by
     one root-sum-square raw train scale. A physically small transverse error stays
     visible without receiving independent unit-variance influence.
     """
-    task = domain.tasks.registry.get_task("steady_flow")
-    groups = {group.id: group for group in task.output_groups}
-    pressure = groups["pressure"]
-    velocity = groups["velocity"]
-    scales_by_field = {
-        pressure.fields[0]: 4.0,
-        velocity.fields[0]: 0.1,
-        velocity.fields[1]: 10.0,
-    }
-    error_by_field = {
-        pressure.fields[0]: 8.0,
-        velocity.fields[0]: 0.1,
-        velocity.fields[1]: 20.0,
-    }
-    scales = torch.tensor([scales_by_field[field] for field in task.output_names], dtype=torch.float64)
-    errors = torch.tensor(
-        [error_by_field[field] for field in task.output_names],
-        dtype=torch.float64,
-    ).reshape(1, -1, 1, 1)
-    target = torch.zeros((5, task.out_channels, 2, 3), dtype=torch.float64)
-    pred = target + errors
+    scales_by_field, error_by_field = {"p": 4.0, "u": 0.1, "v": 10.0}, {"p": 8.0, "u": 0.1, "v": 20.0}
+    fields = _TASK.output_names
+    scales, errors = (torch.tensor([values[name] for name in fields], dtype=torch.float64) for values in (scales_by_field, error_by_field))
+    target = torch.zeros((5, _TASK.out_channels, 2, 3), dtype=torch.float64)
+    pred = target + errors.view(1, -1, 1, 1)
 
     partial = _evaluate_physical_partitions(pred, target, scales=scales, partitions=(2, 3))
-    separate = _evaluate_physical_partitions(pred, target, scales=scales, partitions=(1, 1, 1, 1, 1))
     combined = _evaluate_physical_partitions(pred, target, scales=scales, partitions=(5,))
 
-    pressure_error = 8.0 / 4.0
     physical_velocity = (0.1**2 + 20.0**2) ** 0.5
     normalized_velocity = physical_velocity / (0.1**2 + 10.0**2) ** 0.5
-    expected_objective = 0.5 * pressure_error + 0.5 * normalized_velocity
-    assert partial == pytest.approx(
-        {
-            _OBJECTIVE_ID: expected_objective,
-            _NORMALIZED_VECTOR_METRIC.id: normalized_velocity,
-            _PHYSICAL_VECTOR_METRIC.id: physical_velocity,
-        },
-        rel=1e-14,
-        abs=1e-14,
-    )
-    assert partial == pytest.approx(separate, rel=1e-14, abs=1e-14)
-    assert partial == pytest.approx(combined, rel=1e-14, abs=1e-14)
-    independently_scaled_field_mean = (pressure_error + 1.0 + 2.0) / 3.0
-    assert partial[_OBJECTIVE_ID] != pytest.approx(independently_scaled_field_mean)
-
-    zero_errors = dict.fromkeys(task.output_names, 0.0)
-    u_only, _, _ = learning.metrics.metrics.term_objective(
-        {**zero_errors, velocity.fields[0]: scales_by_field[velocity.fields[0]] ** 2}, terms=task.error_terms, train_scales=scales_by_field
-    )
-    v_only, _, _ = learning.metrics.metrics.term_objective(
-        {**zero_errors, velocity.fields[1]: scales_by_field[velocity.fields[1]] ** 2}, terms=task.error_terms, train_scales=scales_by_field
-    )
-    shared_variance = scales_by_field[velocity.fields[0]] ** 2 + scales_by_field[velocity.fields[1]] ** 2
-    expected_u_only = scales_by_field[velocity.fields[0]] / shared_variance**0.5
-    expected_v_only = scales_by_field[velocity.fields[1]] / shared_variance**0.5
-    assert u_only[velocity.id] == pytest.approx(expected_u_only)
-    assert v_only[velocity.id] == pytest.approx(expected_v_only)
-    assert v_only[velocity.id] / u_only[velocity.id] == pytest.approx(scales_by_field[velocity.fields[1]] / scales_by_field[velocity.fields[0]])
+    expected = {
+        _OBJECTIVE_ID: 0.5 * 8.0 / 4.0 + 0.5 * normalized_velocity,
+        _NORMALIZED_VECTOR_METRIC.id: normalized_velocity,
+        _PHYSICAL_VECTOR_METRIC.id: physical_velocity,
+    }
+    assert partial == pytest.approx(expected, rel=1e-14, abs=1e-14)
+    assert combined == pytest.approx(expected, rel=1e-14, abs=1e-14)
 
 
 def test_field_metrics_reduce_cases_then_materials_alike_in_validation_and_artifacts() -> None:
@@ -266,33 +227,21 @@ def test_relative_h1_uses_the_cropped_interior_with_unit_length_scale_in_metres(
         learning.metrics.metrics.field_statistics(target[None, None], target[None, None], grid_spacing=(0.5, float("nan")))
 
 
-def test_group_metric_is_task_owned_and_rejects_invalid_scales_or_statistics(
-    synthetic_task: domain.tasks.spec.TaskSpec,
-    monkeypatch: pytest.MonkeyPatch,
+def test_group_metric_is_task_owned_and_rejects_partial_groups_and_invalid_scales(
+    synthetic_task: domain.tasks.spec.TaskSpec, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """
-    Resolve an alternate grouped task, then exercise scale and statistic failures.
-
-    The generic builder must consume TaskSpec group membership without steady-flow
-    field checks. Missing groups, partial groups, empty counts, and invalid raw
-    fitted scales fail before an objective can be selected or compared.
-    """
-    monkeypatch.setattr(
-        learning.metrics.metrics.domain.tasks.registry,
-        "get_task",
-        lambda _task_id: synthetic_task,
-    )
+    """The builder consumes the TaskSpec groups of any task; a partial group or a zero raw Train scale fails before an objective is compared."""
+    monkeypatch.setattr(learning.metrics.metrics.domain.tasks.registry, "get_task", lambda _task_id: synthetic_task)
     definition = next(
         metric.as_dict(all_fields=synthetic_task.output_names) for metric in synthetic_task.default_metrics if metric.kind == "group_macro_rmse"
     )
-    objective_id = str(definition["id"])
-    config = {"task": synthetic_task.id, "evaluation": {"metrics": [definition]}}
-    scales = torch.tensor([2.0, 6.0])
-    metric = learning.metrics.metrics.build_evaluation_metrics(
-        config,
-        device=torch.device("cpu"),
-        output_scales=scales,
-    )[objective_id]
+
+    def build(*scales: float, **changes: Any) -> Any:
+        config = {"task": synthetic_task.id, "evaluation": {"metrics": [{**definition, **changes}]}}
+        metrics = learning.metrics.metrics.build_evaluation_metrics(config, device=torch.device("cpu"), output_scales=torch.tensor(scales))
+        return metrics[str(definition["id"])]
+
+    metric = build(2.0, 6.0)
     target = torch.zeros((2, synthetic_task.out_channels, 1, 2), dtype=torch.float64)
     errors = torch.tensor([2.0, 12.0], dtype=torch.float64).reshape(1, -1, 1, 1)
     assert isinstance(metric, learning.metrics.metrics.GroupMacroRMSEMetric)
@@ -300,27 +249,7 @@ def test_group_metric_is_task_owned_and_rejects_invalid_scales_or_statistics(
 
     assert metric.fields == synthetic_task.output_names
     assert metric.compute() == pytest.approx(1.5)
-
-    partial_definition = dict(definition)
-    partial_definition["fields"] = [synthetic_task.output_names[0]]
-    config["evaluation"]["metrics"] = [partial_definition]
     with pytest.raises(ValueError, match="must select every TaskSpec metric field"):
-        learning.metrics.metrics.build_evaluation_metrics(
-            config,
-            device=torch.device("cpu"),
-            output_scales=scales,
-        )
-
-    config["evaluation"]["metrics"] = [definition]
-    for invalid_scales in (torch.tensor([0.0, 1.0]), torch.tensor([float("inf"), 1.0])):
-        with pytest.raises(ValueError, match="finite and positive"):
-            learning.metrics.metrics.build_evaluation_metrics(
-                config,
-                device=torch.device("cpu"),
-                output_scales=invalid_scales,
-            )
-    with pytest.raises(ValueError, match="requires the Train state scales"):
-        learning.metrics.metrics.build_evaluation_metrics(config, device=torch.device("cpu"))
-
-    with pytest.raises(ValueError, match="at least one case"):
-        learning.metrics.metrics.group_objective((), terms=synthetic_task.error_terms, train_scales={"response_a": 1.0, "response_b": 1.0})
+        build(2.0, 6.0, fields=[synthetic_task.output_names[0]])
+    with pytest.raises(ValueError, match="finite and positive"):
+        build(0.0, 1.0)

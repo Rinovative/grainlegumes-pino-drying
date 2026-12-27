@@ -1,0 +1,19 @@
+# Role: centre run of the steady_flow screening S3, rows 33 to 36 of design.csv, which differ only in --seed. Edit: never; the design needs every row as it is.
+
+model:
+  kind: uno
+  params:
+    modes_x: 80
+    modes_y: 80
+    hidden_channels: 24
+    n_layers: 7
+    mode_ratio: 0.4951318201313778
+    uno_scalings: [[1.0, 1.0], [0.5, 0.5], [0.5, 0.5], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]
+    domain_padding: 0.025
+    channel_mlp_expansion: 0.75
+
+optimizer:
+  lr: 5.5e-4
+
+task: steady_flow
+base: ../../base.yaml

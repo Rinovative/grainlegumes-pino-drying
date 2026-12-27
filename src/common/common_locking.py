@@ -138,33 +138,6 @@ def _open_lock_file(path: Path) -> int:
     return descriptor
 
 
-def file_lock_is_active(path: Path | str) -> bool:
-    """Return whether an existing regular lock file is currently held by a writer, without creating it."""
-    _require_ofd_locks()
-    lock_path = Path(path).expanduser().absolute()
-    try:
-        marker_mode = lock_path.lstat().st_mode
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(marker_mode):
-        msg = f"Lock path is not a regular file: {lock_path}"
-        raise OSError(msg)
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lock_path, flags)
-    except FileNotFoundError:
-        return False
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            msg = f"Lock path is not a regular file: {lock_path}"
-            raise OSError(msg)
-        # Every writer lease is exclusive; a shared probe reports only a writer and also works on a read-only marker.
-        probe = fcntl.fcntl(descriptor, fcntl.F_OFD_GETLK, _whole_file_lock(fcntl.F_RDLCK))
-        return struct.unpack(_FLOCK_LAYOUT, probe)[0] != fcntl.F_UNLCK
-    finally:
-        os.close(descriptor)
-
-
 @contextmanager
 def _hold_file_lock(
     path: Path | str,

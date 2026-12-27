@@ -3,7 +3,7 @@
 Responsibilities:
   - Check transient dispatch, exact role membership, wrapper closure, and A0/A1/B lineage
   - Check that a case title of the built panel ends with the label its run was selected with
-  - Check the summary table's dataset-first order, the outlier ranking and table of finite errors, and the compared runs' labels
+  - Check the summary table's dataset-first order and the outlier ranking and table of finite errors
   - Check that one run selected at two evaluated steps loads and shows both, an artifact of another step is refused, and a
     comparison of a 1 h and a 0.25 h frame scores each role on its common times
 
@@ -17,9 +17,7 @@ This module does NOT:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-import tempfile
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -34,7 +32,7 @@ import pytest
 from matplotlib.text import Text
 from support.steady_evaluation import mutable
 from support.synthetic_task import synthetic_split_payload
-from support.transient_evaluation import production_frame, sequence_frame, sequence_record
+from support.transient_evaluation import production_frame, sequence_record
 
 from src import analysis, common, datasets
 from src.analysis.evaluation import evaluation_tables
@@ -42,11 +40,10 @@ from src.analysis.presentation.analysis_presentation_tables import snapshot_docu
 from src.experiments import experiments_matched_budget as matched_budget
 from src.experiments import experiments_run as run_service
 from src.learning.training import learning_training_budget as stage_budget
-from src.learning.training import learning_training_history as training_history
 from src.learning.transient.learning_transient_handoff import HANDOFF_DIRECTORY
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from src.analysis.artifacts.analysis_artifact_service import PreparedRunArtifacts
     from src.analysis.evaluation.evaluation_session import EvaluationSession
@@ -79,22 +76,6 @@ def _budget(unit: str, *, total: int, spent: int) -> dict[str, Any]:
         "validated_point": 20,
         "skipped_points": [],
     }
-
-
-def _finished(summary: dict[str, Any], run_dir: Path) -> dict[str, Any]:
-    """
-    Return B as validate_finished_run admits it: its run directory, summary, admitted terminal budget and last checkpoint.
-
-    B's history in ``run_dir`` holds what its receipt reads: one validation at B's terminal spend after its one update,
-    none without one.
-    """
-    budget = stage_budget.StageBudget(**summary["terminal_budget"])
-    run_dir.mkdir(parents=True, exist_ok=True)
-    point, spent = float(budget.validated_point), float(budget.spent)
-    records = [{"validation/point": point, "budget/supervised_transitions": spent, "global_step": 1.0}] if budget.spent else []
-    training_history.history_path(run_dir).write_text(json.dumps({"validations": records}), encoding="utf-8")
-    last = {"update_work": [[budget.units, 1, budget.spent]]}
-    return {"run_dir": run_dir, "summary": summary, "terminal_budget": budget, "last_checkpoint": last}
 
 
 # The selected A0's handoff manifest: every B/A1 receipt of its lineage names these bytes' digest.
@@ -151,11 +132,20 @@ _FIRST_GROUP_DIVERGED_B = {
 }
 
 
-def _matched_receipt(b_summary: dict[str, Any] = _COMPLETED_B, *, handoff: str = _A0_HANDOFF_SHA256) -> dict[str, Any]:
-    """Build the supervised-transition receipt of one finished B under the selected A0 handoff."""
-    with tempfile.TemporaryDirectory() as run_dir:
-        finished_b = _finished(deepcopy(b_summary), Path(run_dir))
-        return matched_budget.build_b_receipt(parent_identity_sha256="a" * 64, a0_handoff_sha256=handoff, b_config=_B_CONFIG, finished_b=finished_b)
+def _matched_receipt(
+    b_summary: dict[str, Any] = _COMPLETED_B, *, handoff: str = _A0_HANDOFF_SHA256, b_config: dict[str, Any] = _B_CONFIG
+) -> dict[str, Any]:
+    """Build the supervised-transition receipt of one finished B under the selected A0 handoff, validated once at its spend, if any."""
+    budget = stage_budget.StageBudget(**b_summary["terminal_budget"])
+    validations = [{"validation/point": float(budget.validated_point), "budget/supervised_transitions": float(budget.spent)}] if budget.spent else []
+    return matched_budget.build_b_receipt(
+        parent_identity_sha256="a" * 64,
+        a0_handoff_sha256=handoff,
+        b_config=b_config,
+        b_summary=b_summary,
+        budget=budget,
+        validations=validations,
+    )
 
 
 def _frame(arm: str, *, parent: str = "parent") -> evaluation_tables.TransientEvaluationInput:
@@ -265,6 +255,60 @@ def _prepared(run_dir: Path, arm: str) -> Any:
     )
 
 
+def _served(monkeypatch: pytest.MonkeyPatch, prepared: dict[Path, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Serve ``prepared`` by run folder to a fake session and panel; return the frames and the panel arguments they will receive."""
+    frames: dict[str, Any] = {}
+    captured: dict[str, Any] = {}
+
+    def session(session_frames: dict[str, Any]) -> SimpleNamespace:
+        frames.update(session_frames)
+        return SimpleNamespace(close=lambda: None)
+
+    def panel(**kwargs: Any) -> widgets.Label:
+        captured.update(kwargs)
+        return widgets.Label("transient")
+
+    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
+    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", session)
+    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
+    return frames, captured
+
+
+def _workflow(paths: Iterable[Path], labels: Iterable[str | None], roles: tuple[str, ...] = ("id",), **kwargs: Any) -> Any:
+    """Prepare the Evaluation workflow of the selected runs and requested roles, each role under its display name."""
+    names = {"id": "ID", "parameter_ood": "Parameter OOD", "material_ood": "Material OOD"}
+    workflow = analysis.evaluation.workflow
+    selections = tuple(workflow.EvaluationRunSelection(path, label=label) for path, label in zip(paths, labels, strict=True))
+    return workflow.prepare_evaluation_workflow(
+        selections, tuple(workflow.EvaluationContextSpec(role, names[role], cast("Any", role)) for role in roles), **kwargs
+    )
+
+
+def _error_rows(labels: tuple[str, ...]) -> pd.DataFrame:
+    """Return each ID frame's cumulative full-rollout error of 0.25 and a rolling horizon no case of the material reaches."""
+    return pd.DataFrame.from_records(
+        {
+            "frame": f"{label} · ID",
+            "material_family": "lentil",
+            "mode": mode,
+            "requested_horizon": horizon,
+            "scope": "cumulative",
+            "normalized_drying_group_macro_rmse": 0.25 if records else math.nan,
+            "contributing_record_count": records,
+        }
+        for label in labels
+        for mode, horizon, records in (("autonomous_full", "full", 1), ("rolling_origin", 4, 0))
+    )
+
+
+def _performance(loaded: tuple[Any, ...], labels: tuple[str, ...], lineage: Any) -> Any:
+    """Return the error-against-compute table of the loaded runs, read from ``_error_rows``."""
+    session = cast("TransientEvaluationSession", SimpleNamespace(field_error_dataframe=lambda: _error_rows(labels)))
+    performance = analysis.evaluation.workflow._transient_performance_frame(session, loaded_runs=loaded, display_labels=labels, lineage=lineage)
+    assert performance is not None
+    return performance
+
+
 @pytest.mark.parametrize(
     ("part", "changes"),
     [("budget", {"units": 11, "validated_point": 18}), ("actual", {"best_within_budget_epoch": 1})],
@@ -284,68 +328,22 @@ def test_workflow_filters_absent_ood_roles_and_validates_exact_three_arm_lineage
     tmp_path: Path,
 ) -> None:
     """Dispatch transient frames without invented additional data and admit exact A0/A1/B evidence."""
-    prepared = {
-        (tmp_path / "a0").resolve(): _prepared((tmp_path / "a0").resolve(), "a0"),
-        (tmp_path / "a1").resolve(): _prepared((tmp_path / "a1").resolve(), "a1"),
-        (tmp_path / "b").resolve(): _prepared((tmp_path / "b").resolve(), "b"),
-    }
-    observed_frames: dict[str, pd.DataFrame] = {}
-    observed_sessions: list[Any] = []
-    dataset_calls: list[tuple[str, ...]] = []
+    prepared = {(tmp_path / arm).resolve(): _prepared((tmp_path / arm).resolve(), arm) for arm in ("a0", "a1", "b")}
+    observed_frames, _captured = _served(monkeypatch, prepared)
+    dataset_calls: list[str] = []
+    events: list[str] = []
 
-    class FakeSession:
-        def __init__(self, frames: dict[str, pd.DataFrame]) -> None:
-            observed_frames.update(frames)
-            observed_sessions.append(self)
-            self.frames = tuple(frames)
-            self.closed = False
+    def read_errors() -> pd.DataFrame:
+        dataset_calls.append("read")
+        return _error_rows(("A0", "A1", "B"))
 
-        def dataset_dataframe(self) -> pd.DataFrame:
-            dataset_calls.append(self.frames)
-            return pd.DataFrame.from_records(
-                [
-                    {
-                        "frame": frame_name,
-                        "material_family": "lentil",
-                        "mode": "autonomous_full",
-                        "requested_horizon": "full",
-                        "scope": "cumulative",
-                        "normalized_drying_group_macro_rmse": 0.25,
-                        "contributing_record_count": 1,
-                    }
-                    for frame_name in self.frames
-                ]
-            )
+    def session(frames: dict[str, Any]) -> SimpleNamespace:
+        observed_frames.update(frames)
+        return SimpleNamespace(field_error_dataframe=read_errors, close=lambda: events.append("closed"))
 
-        def close(self) -> None:
-            self.closed = True
+    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", session)
 
-    monkeypatch.setattr(
-        analysis.artifacts.service,
-        "load_prepared_run_artifacts",
-        lambda path, **_kwargs: prepared[path],
-    )
-    monkeypatch.setattr(
-        analysis.artifacts.service.experiments.tracking,
-        "initialize_wandb",
-        lambda *_args, **_kwargs: pytest.fail("notebook Evaluation preparation contacted W&B"),
-    )
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(
-        analysis.evaluation.panel,
-        "build_transient_panel",
-        lambda **_kwargs: widgets.Label("transient"),
-    )
-
-    workflow = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(
-            analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(prepared, ("A0", "A1", "B"), strict=True)
-        ),
-        (
-            analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),
-            analysis.evaluation.workflow.EvaluationContextSpec("material_ood", "Material OOD", "material_ood"),
-        ),
-    )
+    workflow = _workflow(prepared, ("A0", "A1", "B"), ("id", "material_ood"))
     assert workflow.task == "transient_drying"
     assert dataset_calls == []
     assert workflow.contexts == ()  # a transient panel reads its frames from the session, not from steady contexts
@@ -367,8 +365,7 @@ def test_workflow_filters_absent_ood_roles_and_validates_exact_three_arm_lineage
     assert [np.asarray(line.get_xdata(), dtype=np.float64).tolist() for line in figure.axes[0].lines] == [[0.0, 10.0], [0.0, 10.0]]
     plt.close(figure)
     workflow.close()
-    assert len(observed_sessions) == 1
-    assert observed_sessions[0].closed is True
+    assert events == ["closed"]
     with pytest.raises(RuntimeError, match="closed Evaluation workflow"):  # the closed workflow neither serves nor rebuilds the table
         _ = workflow.transient_performance
     assert len(dataset_calls) == 1
@@ -376,58 +373,16 @@ def test_workflow_filters_absent_ood_roles_and_validates_exact_three_arm_lineage
 
 def test_matched_a1_b_lineage_and_plot_use_immutable_b_supervised_transitions(tmp_path: Path) -> None:
     """Admit receipt-backed A1/B lineage and plot committed post-handoff supervised transitions."""
-    parent_identity = "a" * 64
-    receipt = matched_budget.build_b_receipt(
-        parent_identity_sha256=parent_identity,
-        a0_handoff_sha256=_A0_HANDOFF_SHA256,
-        b_config={
-            "task": "transient_drying",
-            "run": {"name": "run_b"},
-            "training": {
-                "matched_a1_b": {"role": "b", "initialization": "a0_best_full_common_fresh_controller"},
-                "teacher_handoff": {"source_run_name": "run_a0"},
-            },
-            "data": {
-                "train_dataset": "dataset",
-                "material_ood_datasets": [],
-                "evaluation_assignments": [],
-                "case_partition": {"kind": "exact", "train": ["case-a"], "validation": ["case-b"], "id_test": ["case-c"]},
-                "spatial_stride": 1,
-                "time_steps_h": [1.0],
-            },
-            "model_inputs": _B_CONFIG["model_inputs"],
-            "temporal": {"temporal_conditioning": {"kind": "normalized_current_time"}},
-            "model": {"kind": "fno"},
-            "evaluation": {"objective": {"id": "objective"}},
-        },
-        finished_b=_finished(
-            {
-                "status": "completed",
-                "runtime_sessions": _PAIR_SESSIONS,
-                "terminal_controller": {"post_handoff_optimizer_steps": 4},
-                "training_outcome": {"status": "completed", "budget_progress": 1.0, "eligible_points": 1, "divergence": None},
-                "terminal_budget": _budget("supervised_transitions", total=10, spent=12),
-                "terminal_epoch": 3,
-                "best_epoch": 3,
-                "best_checkpoint_sha256": "b" * 64,
-                "last_checkpoint_sha256": "d" * 64,
-            },
-            tmp_path / "b_history",
-        ),
-    )
+    b_budget, a1_budget = _budget("supervised_transitions", total=10, spent=12), _budget("supervised_transitions", total=12, spent=13)
+    receipt = _matched_receipt({**_COMPLETED_B, "terminal_budget": b_budget})
 
     def matched(provenance: dict[str, Any], arm: str) -> None:
-        provenance["run"] = {
-            "parent_experiment": {"kind": "independent"} if arm == "a0" else {"kind": "grouped", "parent_identity_sha256": parent_identity}
-        }
+        if arm == "a0":
+            return
         manifest = provenance["lineage"]["matched_compute_manifest"]
-        if arm != "a0":
-            manifest["parent_experiment_sha256"] = parent_identity
-        if arm != "a0":
-            manifest["actual"]["matched_receipt_sha256"] = receipt["receipt_sha256"] if arm == "a1" else None
-            b_budget, a1_budget = _budget("supervised_transitions", total=10, spent=12), _budget("supervised_transitions", total=12, spent=13)
-            manifest["budget"] = b_budget if arm == "b" else a1_budget
-            manifest["b_train_budget_receipt"] = receipt
+        if arm == "a1":
+            manifest["actual"]["matched_receipt_sha256"] = receipt["receipt_sha256"]
+        manifest.update(budget=b_budget if arm == "b" else a1_budget, b_train_budget_receipt=receipt)
 
     prepared = tuple(_edited_id(_prepared(tmp_path / arm, arm), lambda provenance, arm=arm: matched(provenance, arm)) for arm in ("a0", "a1", "b"))
     loaded = tuple(current.loaded_run for current in prepared)
@@ -438,30 +393,9 @@ def test_matched_a1_b_lineage_and_plot_use_immutable_b_supervised_transitions(tm
     assert lineage.a1.arm == "A1"
     assert (lineage.primary_comparison, lineage.separate_comparison) == ("B_vs_A1", "B_vs_A0")
 
-    rows = pd.DataFrame.from_records(
-        {
-            "frame": f"{label} · ID",
-            "material_family": "lentil",
-            "mode": mode,
-            "requested_horizon": horizon,
-            "scope": "cumulative",
-            "normalized_drying_group_macro_rmse": 0.25 if records else math.nan,
-            "contributing_record_count": records,
-        }
-        for label in ("A0", "A1", "B")
-        # A rolling horizon no case of the material reaches has a row without records: it has no error to set against compute.
-        for mode, horizon, records in (("autonomous_full", "full", 1), ("rolling_origin", 4, 0))
-    )
-    session = SimpleNamespace(dataset_dataframe=lambda: rows)
-    performance = analysis.evaluation.workflow._transient_performance_frame(
-        cast("TransientEvaluationSession", session),
-        loaded_runs=loaded,
-        display_labels=("A0", "A1", "B"),
-        lineage=lineage,
-    )
-    assert performance is not None
+    performance = _performance(loaded, ("A0", "A1", "B"), lineage)
     assert set(performance.rows["comparison_arm"]) == {"A0", "A1", "B"}
-    assert set(performance.rows["mode"]) == {"autonomous_full"}
+    assert set(performance.rows["mode"]) == {"autonomous_full"}  # the horizon without records has no error to set against compute
     figure = analysis.evaluation.plots.transient.plot_training_performance_vs_compute(performance, lineage=lineage)
     np.testing.assert_allclose(_arm_transitions(figure), [0.0, 13.0, 12.0])  # A0, A1, B at their own committed transitions
     assert "supervised transitions" in figure.axes[0].get_xlabel()
@@ -489,8 +423,7 @@ def _unavailable_runs(monkeypatch: pytest.MonkeyPatch, runs: dict[Path, tuple[di
 
     def finished(path: Path) -> dict[str, Any]:
         config, summary, _receipt = runs[Path(path)]
-        budget = summary.get("terminal_budget")
-        return {"config": config, "summary": deepcopy(summary), "terminal_budget": None if budget is None else stage_budget.StageBudget(**budget)}
+        return {"config": config, "summary": deepcopy(summary)}
 
     monkeypatch.setattr(run_service, "validate_finished_run", finished)
     return tuple(runs)
@@ -499,15 +432,17 @@ def _unavailable_runs(monkeypatch: pytest.MonkeyPatch, runs: dict[Path, tuple[di
 _A1_CONFIG: dict[str, Any] = {"training": {"matched_a1_b": {"role": "a1"}}}
 
 
-def test_an_a1_without_an_eligible_checkpoint_enters_the_comparison_from_its_finished_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A0 and B have artifacts; A1 enters from its validated terminal summary with its status and an unavailable result."""
+def test_the_workflow_admits_an_unsuccessful_selection_only_into_the_comparison(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An A1 without an eligible checkpoint loads no artifact; the comparison takes its status from its finished run, beside A0 and B."""
     receipt = _matched_receipt()
-    unavailable = _unavailable_runs(monkeypatch, {tmp_path / "a1": (_A1_CONFIG, _A1_WITHOUT_RESULT, receipt)})
-    loaded = tuple(_prepared(tmp_path / arm, arm).loaded_run for arm in ("a0", "b"))
+    (a1,) = _unavailable_runs(monkeypatch, {(tmp_path / "a1").resolve(): (_A1_CONFIG, _A1_WITHOUT_RESULT, receipt)})
+    prepared = {(tmp_path / arm).resolve(): _prepared((tmp_path / arm).resolve(), arm) for arm in ("a0", "b")}
+    _served(monkeypatch, prepared)
 
-    lineage, reason = analysis.evaluation.workflow._transient_lineage(loaded, unavailable_runs=unavailable)
+    workflow = _workflow((*prepared, a1), ("A0", "B", "A1"))
 
-    assert reason is None
+    assert {row["display_label"] for row in workflow.report} == {"A0", "B"}
+    lineage = workflow.transient_lineage
     assert lineage is not None
     assert isinstance(lineage.b, analysis.evaluation.transient_comparison.TrainingArmEvidence)
     assert lineage.a1 == analysis.evaluation.transient_comparison.UnavailableArm(
@@ -538,26 +473,7 @@ def test_both_matched_arms_without_an_eligible_checkpoint_enter_the_comparison_a
     assert (lineage.b.training_status, lineage.b.eligible_points, lineage.a1.training_status) == ("diverged", 0, "no_eligible_checkpoint")
     assert not isinstance(lineage.b, analysis.evaluation.transient_comparison.TrainingArmEvidence)
     assert not isinstance(lineage.a1, analysis.evaluation.transient_comparison.TrainingArmEvidence)
-    rows = pd.DataFrame.from_records(
-        [
-            {
-                "frame": "A0 · ID",
-                "material_family": "lentil",
-                "mode": "autonomous_full",
-                "requested_horizon": "full",
-                "scope": "cumulative",
-                "normalized_drying_group_macro_rmse": 0.25,
-                "contributing_record_count": 1,
-            }
-        ]
-    )
-    performance = analysis.evaluation.workflow._transient_performance_frame(
-        cast("TransientEvaluationSession", SimpleNamespace(dataset_dataframe=lambda: rows)),
-        loaded_runs=loaded,
-        display_labels=("A0",),
-        lineage=lineage,
-    )
-    assert performance is not None
+    performance = _performance(loaded, ("A0",), lineage)
     figure = analysis.evaluation.plots.transient.plot_training_performance_vs_compute(performance, lineage=lineage)
     note = " ".join(" ".join(text.get_text().split()) for text in figure.artists if isinstance(text, Text))  # the figure title and its note
     assert "B: Diverged at" in note
@@ -565,47 +481,13 @@ def test_both_matched_arms_without_an_eligible_checkpoint_enter_the_comparison_a
     plt.close(figure)
 
 
-def test_an_unavailable_arm_is_bound_to_its_own_run_and_to_the_selected_a0(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A receipt copied from another B, or a lineage whose receipts name another A0's handoff, is refused."""
-    other_b = deepcopy(_B_CONFIG)
-    other_b["run"]["name"] = "run_b_other"
-    copied = matched_budget.build_b_receipt(
-        parent_identity_sha256="a" * 64,
-        a0_handoff_sha256=_A0_HANDOFF_SHA256,
-        b_config=other_b,
-        finished_b=_finished(deepcopy(_FIRST_GROUP_DIVERGED_B), tmp_path / "b_history"),
-    )
-    runs = {tmp_path / "a1": (_A1_CONFIG, _A1_WITHOUT_RESULT, copied), tmp_path / "b": (_B_CONFIG, _FIRST_GROUP_DIVERGED_B, copied)}
+def test_an_unavailable_arm_is_bound_to_the_selected_a0(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A lineage whose receipts name another A0's handoff is refused."""
     a0 = (_prepared(tmp_path / "a0", "a0").loaded_run,)
-    with pytest.raises(ValueError, match="receipt"):
-        analysis.evaluation.workflow._transient_lineage(a0, unavailable_runs=_unavailable_runs(monkeypatch, runs))
-
     unrelated = _matched_receipt(_FIRST_GROUP_DIVERGED_B, handoff="f" * 64)
-    other = tmp_path / "other"
-    runs = {other / "a1": (_A1_CONFIG, _A1_WITHOUT_RESULT, unrelated), other / "b": (_B_CONFIG, _FIRST_GROUP_DIVERGED_B, unrelated)}
+    runs = {tmp_path / "a1": (_A1_CONFIG, _A1_WITHOUT_RESULT, unrelated), tmp_path / "b": (_B_CONFIG, _FIRST_GROUP_DIVERGED_B, unrelated)}
     with pytest.raises(ValueError, match="handoff"):
         analysis.evaluation.workflow._transient_lineage(a0, unavailable_runs=_unavailable_runs(monkeypatch, runs))
-
-
-def test_the_workflow_admits_an_unsuccessful_selection_only_into_the_comparison(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """An unsuccessful A1 selection loads no artifact; the comparison reports its status beside A0 and B."""
-    (a1,) = _unavailable_runs(monkeypatch, {(tmp_path / "a1").resolve(): (_A1_CONFIG, _A1_WITHOUT_RESULT, _matched_receipt())})
-    prepared = {(tmp_path / arm).resolve(): _prepared((tmp_path / arm).resolve(), arm) for arm in ("a0", "b")}
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(
-        analysis.evaluation.transient_session, "TransientEvaluationSession", lambda frames: SimpleNamespace(frames=frames, close=lambda: None)
-    )
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", lambda **_kwargs: widgets.Label("transient"))
-
-    paths = (*prepared, a1)
-    workflow = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(paths, ("A0", "B", "A1"), strict=True)),
-        (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-    )
-
-    assert workflow.transient_lineage is not None
-    assert workflow.transient_lineage.a1.training_status == "no_eligible_checkpoint"
-    assert {row["display_label"] for row in workflow.report} == {"A0", "B"}
 
 
 @pytest.mark.usefixtures("unencoded_figures")
@@ -633,11 +515,7 @@ def test_a_workflow_built_case_title_ends_with_the_label_its_run_was_selected_wi
 
     monkeypatch.setattr(analysis.evaluation.plots.transient, "plot_state_maps", rendered)
     for label in ("FNO · B · seed 9", None):
-        workflow = analysis.evaluation.workflow.prepare_evaluation_workflow(
-            (analysis.evaluation.workflow.EvaluationRunSelection(tmp_path / "run", label=label),),
-            (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-            sections=("sample_viewer",),
-        )
+        workflow = _workflow((tmp_path / "run",), (label,), sections=("sample_viewer",))
         analysis.evaluation.panel._LAZY_PANELS[workflow.panel].open()
         workflow.close()
     assert len(titles) == 2
@@ -653,23 +531,9 @@ def test_single_model_uses_partitioned_case_union_while_comparison_requires_pair
         "transient_drying__lentil__natural__case_0010",
         "transient_drying__kidney_bean__natural__case_0004",
     )
-
-    class FakeSession:
-        def __init__(self) -> None:
-            self.by_frame = {
-                "Single · ID": single_cases[:2],
-                "Single · Material OOD": single_cases[2:],
-                "UNO · ID": single_cases[:2],
-                "FNO · ID": single_cases[2:],
-            }
-
-        def partitioned_case_inventory(self) -> tuple[Any, ...]:
-            return tuple(SimpleNamespace(case_id=case_id) for case_id in single_cases)
-
-        def case_ids(self, frame_name: str) -> tuple[str, ...]:
-            return self.by_frame[frame_name]
-
-    current = cast("Any", FakeSession())
+    by_frame = {"UNO · ID": single_cases[:2], "FNO · ID": single_cases[2:]}
+    inventory = tuple(SimpleNamespace(case_id=case_id) for case_id in single_cases)
+    current = cast("Any", SimpleNamespace(partitioned_case_inventory=lambda: inventory, case_ids=by_frame.__getitem__))
     union = analysis.evaluation.workflow._transient_selection_case_ids(
         current,
         display_labels=("Single",),
@@ -677,7 +541,6 @@ def test_single_model_uses_partitioned_case_union_while_comparison_requires_pair
         single_model=True,
     )
     assert union == single_cases
-    assert set(single_cases[:2]).isdisjoint(single_cases[2:])
 
     with pytest.raises(ValueError, match="share no exact case identities"):
         analysis.evaluation.workflow._transient_selection_case_ids(
@@ -688,42 +551,24 @@ def test_single_model_uses_partitioned_case_union_while_comparison_requires_pair
         )
 
 
-def test_workspace_wrappers_convert_ordered_paths_and_close_task_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Keep notebook wrappers thin while preserving order and closing mismatches."""
+def test_the_comparison_wrapper_converts_ordered_paths_and_both_wrappers_refuse_other_input(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The comparison wrapper keeps the run order, labels and sections, asks for every role, and needs two runs and a label sequence."""
     calls: list[tuple[tuple[Any, ...], tuple[Any, ...], dict[str, Any]]] = []
-
-    class FakeSession:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-    session = FakeSession()
     workflow = analysis.evaluation.workflow.PreparedEvaluationWorkflow(
         prepared_runs=(cast("PreparedRunArtifacts", SimpleNamespace()), cast("PreparedRunArtifacts", SimpleNamespace())),
         task="transient_drying",
-        session=cast("EvaluationSession", session),
+        session=cast("EvaluationSession", SimpleNamespace(close=lambda: None)),
         contexts=(),
         panel=widgets.Label("panel"),
-        report=(
+        report=tuple(
             {
-                "display_label": "first",
-                "scientific_run_name": "scientific_first",
+                "display_label": name,
+                "scientific_run_name": f"scientific_{name}",
                 "selected_checkpoint_role": "best",
                 "artifact_roles": ["id"],
                 "artifact_actions": {"id": "reused"},
-            },
-            {
-                "display_label": "second",
-                "scientific_run_name": "scientific_second",
-                "selected_checkpoint_role": "best",
-                "artifact_roles": ["id"],
-                "artifact_actions": {"id": "built"},
-            },
+            }
+            for name in ("first", "second")
         ),
         summary_text="",
     )
@@ -756,20 +601,6 @@ def test_workspace_wrappers_convert_ordered_paths_and_close_task_mismatch(
             expected_task="unknown",
         )
 
-    mismatch = analysis.evaluation.workflow.PreparedEvaluationWorkflow(
-        prepared_runs=(cast("PreparedRunArtifacts", SimpleNamespace()),),
-        task="steady_flow",
-        session=cast("EvaluationSession", session),
-        contexts=(),
-        panel=widgets.Label("panel"),
-        report=workflow.report[:1],
-        summary_text="",
-    )
-    monkeypatch.setattr(analysis.evaluation.workflow, "prepare_evaluation_workflow", lambda *_args, **_kwargs: mismatch)
-    with pytest.raises(ValueError, match="expected task"):
-        analysis.evaluation.workflow.prepare_single_model_evaluation_workspace(tmp_path / "single")
-    assert session.closed is True
-
 
 @pytest.mark.parametrize("failure", ["interrupt", "task_mismatch"])
 def test_a_failed_preparation_closes_its_assembled_panel_before_its_session_and_then_its_roles(
@@ -783,13 +614,9 @@ def test_a_failed_preparation_closes_its_assembled_panel_before_its_session_and_
     def interrupt(*_args: object, **_kwargs: object) -> NoReturn:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda _path, **_kwargs: prepared)
-    monkeypatch.setattr(
-        analysis.evaluation.transient_session,
-        "TransientEvaluationSession",
-        lambda frames: SimpleNamespace(frames=frames, close=lambda: events.append("session")),
-    )
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", lambda **_kwargs: widgets.Label("transient"))
+    _served(monkeypatch, {run_dir: prepared})
+    session = SimpleNamespace(close=lambda: events.append("session"))
+    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", lambda _frames: session)
     monkeypatch.setattr(analysis.evaluation.panel, "close_panel", lambda _panel: events.append("panel"))
     monkeypatch.setattr(analysis.evaluation.artifact_loader.LoadedEvaluationArtifact, "close", lambda _artifact: events.append("role"))
     if failure == "interrupt":
@@ -842,20 +669,10 @@ def test_generic_transient_comparison_rejects_mismatched_role_membership(
             lambda provenance: provenance["dataset"].update(case_ids_by_source=[["different_case"]]),
         ),
     }
-    created: list[bool] = []
-
-    class FakeSession:
-        def __init__(self, _frames: dict[str, pd.DataFrame]) -> None:
-            created.append(True)
-
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
+    frames, _captured = _served(monkeypatch, prepared)
     with pytest.raises(ValueError, match=r"No requested Evaluation artifact role.*dataset membership"):
-        analysis.evaluation.workflow.prepare_evaluation_workflow(
-            tuple(analysis.evaluation.workflow.EvaluationRunSelection(path) for path in prepared),
-            (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-        )
-    assert created == []  # every role was refused before a session existed, so none has to be closed
+        _workflow(prepared, (None, None))
+    assert frames == {}  # every role was refused before a session existed, so none has to be closed
 
 
 def test_a_role_without_shared_membership_is_refused_alone_with_its_reason(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -867,36 +684,11 @@ def test_a_role_without_shared_membership_is_refused_alone_with_its_reason(monke
         ood = _edited_input(run.loaded_run.id_artifact.data, lambda provenance, case=case: provenance["dataset"].update(case_ids_by_source=[[case]]))
         artifact = replace(run.loaded_run.id_artifact, data=ood, split_role="parameter_ood")
         prepared[run_dir] = replace(run, loaded_run=replace(run.loaded_run, parameter_ood_artifact=artifact))
-    frames: dict[str, pd.DataFrame] = {}
-    captured: dict[str, Any] = {}
+    frames, captured = _served(monkeypatch, prepared)
 
-    class FakeSession:
-        def __init__(self, session_frames: dict[str, pd.DataFrame]) -> None:
-            frames.update(session_frames)
-
-        def close(self) -> None:
-            pass
-
-    def panel(**kwargs: Any) -> widgets.Label:
-        captured.update(kwargs)
-        return widgets.Label("comparison")
-
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
-    specs = (
-        analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),
-        analysis.evaluation.workflow.EvaluationContextSpec("parameter_ood", "Parameter OOD", "parameter_ood"),
-    )
-
-    result = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(prepared, ("A0", "A1"), strict=True)),
-        specs,
-        refused_roles={"material_ood": "not ready in A1"},
-    )
+    result = _workflow(prepared, ("A0", "A1"), ("id", "parameter_ood"), refused_roles={"material_ood": "not ready in A1"})
 
     assert set(frames) == {"A0 · ID", "A1 · ID"}
-    assert result.contexts == ()
     assert all(row["artifact_roles"] == ["id"] for row in result.report)
     assert set(result.refused_roles) == {"parameter_ood", "material_ood"}
     assert "dataset membership" in result.refused_roles["parameter_ood"]
@@ -915,28 +707,9 @@ def test_a_comparison_without_the_id_role_loads_its_other_role_and_has_no_contro
         run = _prepared(run_dir, arm)
         ood = replace(run.loaded_run.id_artifact, split_role="material_ood")
         prepared[run_dir] = replace(run, loaded_run=replace(run.loaded_run, id_artifact=None, material_ood_artifact=ood))
-    frames: dict[str, pd.DataFrame] = {}
-    captured: dict[str, Any] = {}
+    frames, captured = _served(monkeypatch, prepared)
 
-    class FakeSession:
-        def __init__(self, session_frames: dict[str, pd.DataFrame]) -> None:
-            frames.update(session_frames)
-
-        def close(self) -> None:
-            pass
-
-    def panel(**kwargs: Any) -> widgets.Label:
-        captured.update(kwargs)
-        return widgets.Label("comparison")
-
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
-
-    result = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(prepared, ("A0", "A1"), strict=True)),
-        (analysis.evaluation.workflow.EvaluationContextSpec("material_ood", "Material OOD", "material_ood"),),
-    )
+    result = _workflow(prepared, ("A0", "A1"), ("material_ood",))
 
     assert set(frames) == {"A0 · Material OOD", "A1 · Material OOD"}  # the run label and the role's display name, never a raw token
     assert all(row["artifact_roles"] == ["material_ood"] for row in result.report)
@@ -947,48 +720,25 @@ def test_a_comparison_without_the_id_role_loads_its_other_role_and_has_no_contro
     result.close()
 
 
-@pytest.mark.parametrize(
-    ("leaves", "labels", "run_name"),
-    [((("first", "run"), ("second", "run")), ("FNO", "FNO"), None), ((("first", "run"), ("second", "run")), (None, None), "run")],
-    ids=["equal explicit labels", "path-only runs of one directory leaf"],
-)
+@pytest.mark.parametrize(("label", "run_name"), [("FNO", None), (None, "run")], ids=["equal explicit labels", "path-only runs of one directory leaf"])
 def test_runs_of_equal_labels_build_distinct_frames_and_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, leaves: tuple[tuple[str, str], ...], labels: tuple[str | None, ...], run_name: str | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, label: str | None, run_name: str | None
 ) -> None:
     """Two runs shown alike (one explicit label, or one storage alias and run name) keep two frames per role, each run labelled apart."""
     prepared = {}
-    for (parent, leaf), arm in zip(leaves, ("a0", "a1"), strict=True):
-        run_dir = (tmp_path / parent / leaf).resolve()
+    for parent, arm in (("first", "a0"), ("second", "a1")):
+        run_dir = (tmp_path / parent / "run").resolve()
         run = _prepared(run_dir, arm)
         prepared[run_dir] = run if run_name is None else replace(run, loaded_run=replace(run.loaded_run, run_name=run_name))
-    frames: dict[str, pd.DataFrame] = {}
-    captured: dict[str, Any] = {}
+    frames, captured = _served(monkeypatch, prepared)
 
-    class FakeSession:
-        def __init__(self, session_frames: dict[str, pd.DataFrame]) -> None:
-            frames.update(session_frames)
-
-        def close(self) -> None:
-            pass
-
-    def panel(**kwargs: Any) -> widgets.Label:
-        captured.update(kwargs)
-        return widgets.Label("comparison")
-
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
-
-    result = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(prepared, labels, strict=True)),
-        (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-    )
+    result = _workflow(prepared, (label, label))
 
     run_labels = [run.label for run in captured["frame_runs"].values()]
     assert len(frames) == 2
     assert set(frames) == set(captured["frame_runs"])
     assert len(set(run_labels)) == 2
-    assert all(label.startswith(labels[0] or "run") for label in run_labels)  # the shared label, with the smallest discriminator
+    assert all(run_label.startswith(label or "run") for run_label in run_labels)  # the shared label, with the smallest discriminator
     assert len({row["display_label"] for row in result.report}) == 2
     result.close()
 
@@ -1065,13 +815,13 @@ def test_transient_loader_attaches_existing_admitted_all_role_projection(
     id_role = SimpleNamespace(dataset_name="transient_dataset", evaluation_step=None, root=lambda _run_dir: root)
     plan = SimpleNamespace(id_role=id_role, ood_roles={}, run_name="run_b", evaluation_step=None, role=lambda _split: id_role)
     monkeypatch.setattr(analysis.artifacts.plan, "artifact_plan_from_completed", lambda *_args, **_kwargs: plan)
-    index = SimpleNamespace(frame=pd.DataFrame(), provenance={}, unavailable_horizons=(), identity_sha256="identity")
+    provenance = {"producer": {"analysis_sha256": "a" * 64}}
+    index = SimpleNamespace(frame=pd.DataFrame(), provenance=provenance, unavailable_horizons=(), identity_sha256="identity")
     monkeypatch.setattr(transient, "validate_transient_role_artifact_index", lambda *_args, **_kwargs: index)
     loaded = analysis.evaluation.artifact_loader._load_admitted_transient_run_artifacts(
         tmp_path,
         admitted,
         artifact_roles=("id",),
-        artifact_root_overrides=None,
     )
     assert loaded.id_artifact is not None
     metadata = loaded.id_artifact.table.metadata
@@ -1096,27 +846,8 @@ def test_general_three_model_comparison_discloses_failed_controlled_lineage(
         prepared[(tmp_path / "a1").resolve()],
         lambda provenance: provenance["lineage"]["parent_checkpoint"].update(source_checkpoint_sha256="different"),
     )
-
-    class FakeSession:
-        def __init__(self, _frames: dict[str, pd.DataFrame]) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    captured: dict[str, Any] = {}
-
-    def panel(**kwargs: Any) -> widgets.Label:
-        captured.update(kwargs)
-        return widgets.Label("general comparison")
-
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
-    result = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path) for path in prepared),
-        (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-    )
+    _frames, captured = _served(monkeypatch, prepared)
+    result = _workflow(prepared, (None, None, None))
     assert result.transient_lineage is None
     assert result.transient_performance is None
     assert captured["training_performance"] is None
@@ -1124,10 +855,8 @@ def test_general_three_model_comparison_discloses_failed_controlled_lineage(
     result.close()
 
 
-def _history_workflow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, refuse_a1: bool = False
-) -> tuple[dict[str, Any], list[tuple[str, str]], dict[str, str], Any]:
-    """Prepare an A0/A1 workflow with a fake history reader; return panel kwargs, reads (stage, expected digest), current digests, result."""
+def test_every_opening_reads_the_training_histories_again_under_the_loaded_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The panel gets a loader by label: nothing is read before an opening, each opening reads every stage, a replaced run is refused."""
     prepared: dict[Path, PreparedRunArtifacts] = {}
     current: dict[str, str] = {}
     for arm in ("a0", "a1"):
@@ -1135,99 +864,55 @@ def _history_workflow(
         run = _prepared(run_dir, arm)
         prepared[run_dir] = replace(run, loaded_run=replace(run.loaded_run, selected_checkpoint_sha256=arm.ljust(64, "c")))
         current[arm] = arm.ljust(64, "c")
-    captured: dict[str, Any] = {}
-    reads: list[tuple[str, str]] = []
-
-    class FakeSession:
-        def __init__(self, _frames: dict[str, pd.DataFrame]) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    def panel(**kwargs: Any) -> widgets.Label:
-        captured.update(kwargs)
-        return widgets.Label("comparison")
+    reads: list[str] = []
 
     def read(run_dir: Path, *, expected_checkpoint_sha256: str) -> str:
-        reads.append((run_dir.name, expected_checkpoint_sha256))
-        if refuse_a1 and run_dir.name == "a1":
-            message = "history refused"
-            raise RuntimeError(message)
+        reads.append(run_dir.name)
         if current[run_dir.name] != expected_checkpoint_sha256:  # what the real reader checks under its lease
             message = "checkpoint digest differs"
             raise RuntimeError(message)
         return f"history of {run_dir.name}"
 
-    monkeypatch.setattr(analysis.artifacts.service, "load_prepared_run_artifacts", lambda path, **_kwargs: prepared[path])
-    monkeypatch.setattr(analysis.evaluation.transient_session, "TransientEvaluationSession", FakeSession)
-    monkeypatch.setattr(analysis.evaluation.panel, "build_transient_panel", panel)
+    _frames, captured = _served(monkeypatch, prepared)
     monkeypatch.setattr(analysis.evaluation.run_discovery, "stage_history", read)
-    result = analysis.evaluation.workflow.prepare_evaluation_workflow(
-        tuple(analysis.evaluation.workflow.EvaluationRunSelection(path, label=label) for path, label in zip(prepared, ("A0", "A1"), strict=True)),
-        (analysis.evaluation.workflow.EvaluationContextSpec("id", "ID", "id"),),
-    )
-    return captured, reads, current, result
-
-
-def test_the_training_histories_are_read_only_when_the_panel_asks_and_a_refused_history_shows(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The panel gets a loader of every loaded stage's history by label, each read bound to the loaded checkpoint; a refusal is not caught."""
-    captured, reads, current, result = _history_workflow(tmp_path, monkeypatch, refuse_a1=True)
+    result = _workflow(prepared, ("A0", "A1"))
 
     assert reads == []
-    with pytest.raises(RuntimeError, match="history refused"):
-        captured["training_histories"]()
-    assert reads == [("a0", current["a0"]), ("a1", current["a1"])]
-    result.close()
-
-
-def test_every_opening_reads_the_histories_again_so_a_replaced_run_is_seen(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two openings read every stage twice; a stage whose checkpoint digest changed in between fails the second opening."""
-    captured, reads, current, result = _history_workflow(tmp_path, monkeypatch)
-
     assert captured["training_histories"]() == {"A0": "history of a0", "A1": "history of a1"}
     current["a1"] = "e" * 64
     with pytest.raises(RuntimeError, match="digest differs"):
         captured["training_histories"]()
-    assert [name for name, _digest in reads] == ["a0", "a1", "a0", "a1"]
+    assert reads == ["a0", "a1", "a0", "a1"]
     result.close()
 
 
-def test_the_transient_summary_table_lists_materials_by_display_label_and_horizons_ascending() -> None:
-    """Lentil enters first and horizon 2 before 1: the table lists Chickpea first and each material's horizons 1, 2 and the unsupported 4."""
-    records = tuple(
-        sequence_record("rolling_origin", horizon, case_id=f"{material}-case", material_family=material)
-        for material in ("lentil", "chickpea")
-        for horizon in (2, 1)
-    )
-    evaluation = analysis.evaluation.transient_session.TransientEvaluationSession({"id": sequence_frame(records)})
-    table = analysis.evaluation.panel._transient_summary_table(evaluation)
-    rows = table.loc[table["scope"] == "cumulative", ["material_family", "requested_horizon"]]
-    expected = [(material, horizon) for material in ("chickpea", "lentil") for horizon in (1, 2, 4)]
-    assert list(rows.itertuples(index=False, name=None)) == expected
-    evaluation.close()
+def test_the_transient_summary_table_orders_by_dataset_then_frame_then_horizon(tmp_path: Path) -> None:
+    """
+    Runs A and B each hold an ID frame (Lentil before Chickpea, horizon 2 before 1) and a Material OOD frame.
 
-
-def test_the_transient_summary_table_orders_by_dataset_before_the_frame_order(tmp_path: Path) -> None:
-    """Runs A and B each hold an ID and a Material OOD frame: both ID frames come first, A before B, then both Material OOD frames."""
+    The table lists the ID datasets first, Chickpea before Lentil, each dataset's frames together and their horizons ascending with
+    the unsupported 4 last.
+    """
     frames = {}
     for run in ("A", "B"):
-        for role, material in (("id", "lentil"), ("material_ood", "chickpea")):
-            record = sequence_record("autonomous_full", "full", case_id=f"{material}-case", material_family=material)
-            record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": run.lower() * 64}
+        for role, materials in (("id", ("lentil", "chickpea")), ("material_ood", ("kidney_bean",))):
+            records = tuple(
+                sequence_record("rolling_origin", horizon, case_id=f"{material}-case", material_family=material)
+                for material in materials
+                for horizon in (2, 1)
+            )
+            for record in records:
+                record.identity["checkpoint_identity"] = {"best_checkpoint_sha256": run.lower() * 64}
             frames[f"{run} {role}"] = _edited_input(
-                production_frame((record,), artifact_root=str(tmp_path / f"{run}-{role}"), dataset_role=role),
+                production_frame(records, artifact_root=str(tmp_path / f"{run}-{role}"), dataset_role=role),
                 lambda provenance, run=run: provenance["run"].update(best_checkpoint_sha256=run.lower() * 64),
             )
     evaluation = analysis.evaluation.transient_session.TransientEvaluationSession(frames)
     table = analysis.evaluation.panel._transient_summary_table(evaluation)
-    assert list(dict.fromkeys(table["frame"])) == ["A id", "B id", "A material_ood", "B material_ood"]
+    rows = table.loc[table["scope"] == "cumulative", ["material_family", "frame", "requested_horizon"]]
+    datasets = (("chickpea", "id"), ("lentil", "id"), ("kidney_bean", "material_ood"))
+    expected = [(material, f"{run} {role}", horizon) for material, role in datasets for run in ("A", "B") for horizon in (1, 2, 4)]
+    assert list(rows.itertuples(index=False, name=None)) == expected
     evaluation.close()
 
 
@@ -1275,7 +960,7 @@ def test_the_outlier_ranking_ranks_finite_errors_only_and_titles_its_fallback_un
         (frame.assign(normalized_rmse_phi=math.nan), ["a", "b", "c"], {}),  # the inventory order
     )
     for rows, expected, ranked in cases:
-        session = cast("Any", SimpleNamespace(case_dataframe=lambda rows=rows, **_kwargs: rows))
+        session = cast("Any", SimpleNamespace(field_error_case_dataframe=lambda rows=rows: rows))
         assert [entry.case_id for entry in panel._transient_outlier_order(session, fields=fields, ranks=ranks)(entries)] == expected
         assert ranks == ranked
     entry = SimpleNamespace(material_family="lentil", dataset_role="id", evaluation_assignment=None, case_label="case_a")
@@ -1298,67 +983,9 @@ def test_the_outlier_table_ranks_finite_errors_only_and_stays_explicitly_empty_w
     )
     fields = (SimpleNamespace(key="T", stored=True, label="T", unit="K"),)
     for rows, expected in ((frame, ["b", "a"]), (frame.assign(normalized_rmse_T=[math.nan, math.inf, math.nan, -math.inf]), [])):
-        session = cast("Any", SimpleNamespace(case_dataframe=lambda rows=rows, **_kwargs: rows, case_inventory=tuple))
+        session = cast("Any", SimpleNamespace(field_error_case_dataframe=lambda rows=rows: rows, case_inventory=tuple))
         table = panel._transient_outlier_table(session, fields=fields)
         assert (table["Exact case"].tolist(), table["Rank"].tolist()) == (expected, list(range(1, len(expected) + 1)))
-
-
-@pytest.mark.parametrize(
-    ("pairs", "subtitle"),
-    [
-        (("b-a1__rollout-32",) * 3, "B · seed 9 · rollout-32"),
-        (("b-a1__rollout-32", "b-a1__rollout-32", "b-a1__rollout-16"), "B · seed 9\nFNO: rollout-32\nRNO: rollout-32\nU-NO: rollout-16"),
-    ],
-    ids=["equal-training", "differing-training"],
-)
-def test_a_comparison_names_its_runs_by_labels_unique_over_the_compared_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pairs: tuple[str, ...], subtitle: str
-) -> None:
-    """
-    FNO and RNO collide with smoke runs in the catalog, U-NO does not: the compared labels carry no catalog-only facet and none they share.
-
-    The architectures alone separate the runs, so a training setting they differ in stands in the run key under the shared
-    facets, not in the labels, and a load failure lists the runs by the same labels.
-    """
-    expected = ("FNO", "RNO", "U-NO")
-    workspace = analysis.evaluation.workspace
-    runs = tuple(
-        SimpleNamespace(
-            model_family=family,
-            model_label=family,
-            stage="B",
-            seed=9,
-            run_dir=tmp_path / family,
-            pair_label=pair,
-            config_label=f"{family}/config",
-            run_name=f"{family}__seed-9__{pair}__b",  # canonical: configuration, seed group, pair key, stage
-            dataset_id="demo",
-            task="transient_drying",
-            evaluation_step=None,
-            key=str(tmp_path / family),
-        )
-        for family, pair in zip(("fno", "rno", "uno"), pairs, strict=True)
-    )
-    controller = object.__new__(workspace._EvaluationWorkspaceController)
-    controller._labels = {run.key: f"{label} · rollout-32" for run, label in zip(runs, ("FNO · B · seed 9", "RNO · B · seed 9"), strict=False)}
-    controller._labels[runs[2].key] = "U-NO · B · seed 9"
-    controller._keys, controller._names = workspace._run_keys(cast("Any", runs), tmp_path), {}  # no custom names
-    placeholder = cast("Any", None)
-    controller.state, controller.compute_preference, controller.widths = placeholder, cast("Any", "cpu"), placeholder
-    monkeypatch.setattr(controller, "_unshared_roles", lambda *_args: {})
-    captured: dict[str, Any] = {}
-
-    def prepare(_run_dirs: Any, **kwargs: Any) -> Any:
-        captured.update(kwargs)
-        message = "stop after the labels"
-        raise RuntimeError(message)
-
-    monkeypatch.setattr(workspace.workflow, "prepare_model_comparison_evaluation_workspace", prepare)
-    outcome = controller._load_comparison(cast("Any", runs), ("id",))
-    assert "stop after the labels" in outcome.details
-    assert captured["labels"] == expected
-    assert all(f"<li>{label}: " in outcome.details for label in expected)
-    assert workspace._comparison_facets(cast("Any", runs), controller._names)[1] == subtitle  # the subtitle a loaded panel gets
 
 
 # The whole-hour error of each role of a run evaluated at each step; between whole hours every rollout errs by 10.

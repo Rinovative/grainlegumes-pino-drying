@@ -1,8 +1,7 @@
 """Protect exact comparison grids and display-only endpoint sampling.
 
 Responsibilities:
-  - Reject mismatched coordinates and source indices; check aligned endpoint-preserving display
-    sampling
+  - Reject mismatched coordinates; check aligned endpoint-preserving display sampling
 
 Design principles:
   - Comparison admission uses physical grid identity rather than array shape
@@ -47,20 +46,6 @@ def test_display_stride_preserves_endpoints_and_aligned_fields() -> None:
     sampled_mask = grids.display_sample(masked, indices)
     assert np.ma.isMaskedArray(sampled_mask)
     np.testing.assert_array_equal(np.ma.getmaskarray(sampled_mask), np.ma.getmaskarray(masked)[indices[0][:, None], indices[1]])
-
-
-def test_same_coordinate_values_with_different_index_map_fail() -> None:
-    """Artifact source-index semantics remain part of comparison admission."""
-    first = grids.spatial_grid_identity(_coordinates(), coordinate_units=("m", "m"), field_order=("p",))
-    alternate = grids.spatial_grid_identity(
-        _coordinates(),
-        coordinate_units=("m", "m"),
-        field_order=("p",),
-        source_shape=(5, 11),
-        axis_indices=(tuple(range(5)), (0, 2, 4, 6, 8, 10)),
-    )
-    with pytest.raises(ValueError, match="source_shape"):
-        grids.require_common_grid(first, alternate)
 
 
 def test_transient_model_comparison_checks_every_case_grid_identity() -> None:

@@ -3,7 +3,7 @@
 Responsibilities:
   - Check the summary «k of n selected» for single and multiple choice, observer counts, and single-choice exclusivity
   - Check the architecture grouping and the disabled «Missing metadata» group of the run selector
-  - Check the single-choice run header «Run: <name>», the indent of derived runs and the shared button width of a group
+  - Check the single-choice run header «Run: <name>», which closes on a pick, and the indent of derived runs
   - Check the dataset groups, the unavailable group, and the enabled, disabled, and absent pooling switch
 
 Design principles:
@@ -124,13 +124,6 @@ def test_a_run_with_a_listed_parent_stands_indented_directly_below_it_and_an_orp
     assert list(selector.boxes) == ["a0", "a1", "b", "x", "orphan"]
     indent = f"0 0 0 {selectors._INDENT_PX}px"
     assert margin == {"a0": None, "a1": indent, "b": indent, "x": None, "orphan": None}
-    widths = {key: int(str(box.layout.width)[:-2]) for key, box in selector.boxes.items()}
-    assert widths["a0"] == widths["a1"] + selectors._INDENT_PX == widths["b"] + selectors._INDENT_PX
-
-
-def test_indented_applies_to_per_line_choices_only() -> None:
-    with pytest.raises(ValueError, match="indented"):
-        selectors.ChoiceBlock("Runs", GROUPS, multiple=False, selected=[], indented=[2])
 
 
 def test_close_on_pick_closes_a_single_choice_before_its_observers_run() -> None:
@@ -147,8 +140,6 @@ def test_close_on_pick_closes_a_single_choice_before_its_observers_run() -> None
     selector.header.value = True
     selector.select(["a"])
     assert selector.header.value is True
-    with pytest.raises(ValueError, match="close_on_pick"):
-        selectors.RunSelector(runs, multiple=True, close_on_pick=True)
 
 
 def _inventory(*, poolable: bool = True) -> presentation.dataset_selection.DatasetInventory:

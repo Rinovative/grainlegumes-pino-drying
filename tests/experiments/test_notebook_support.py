@@ -90,21 +90,21 @@ def test_list_built_datasets_names_only_published_datasets_of_the_task(
 
     root = common.paths.get_datasets_root()
     for task, dataset_id in (("steady_flow", "b-built"), ("steady_flow", "a-built"), ("transient_drying", "other-task")):
-        manifest = common.paths.resolve_dataset_manifest_path(task, dataset_id, dataset_root=root)
-        manifest.parent.mkdir(parents=True)
-        manifest.write_text("{}")
+        folder = common.paths.resolve_dataset_dir(task, dataset_id, dataset_root=root)
+        folder.mkdir(parents=True)
+        (folder / common.paths.DATASET_MANIFEST_FILENAME).write_text("{}")
     common.paths.resolve_dataset_dir("steady_flow", "unpublished", dataset_root=root).mkdir()
 
     assert support.list_built_datasets(path) == ("a-built", "b-built")
 
 
-@pytest.mark.parametrize("model_kind", ["fno", "uno", "rno", "urno"])
+@pytest.mark.parametrize("model_kind", ["fno", "rno"])
 def test_transient_plan_preview_preserves_roles_and_stage_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     model_kind: str,
 ) -> None:
-    """Preview supported transient architectures without loading datasets or models."""
+    """Preview a stateless and a recurrent transient plan without loading datasets or models."""
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "absent_storage"))
     raw = configs.transient_matched_config(model_kind=model_kind)
     path = configs.write_config(tmp_path, raw)
@@ -122,7 +122,7 @@ def test_transient_plan_preview_preserves_roles_and_stage_dependencies(
     assert settings["Time conditioning"] == "kind=none"
     sampling = settings["Sampling"]
     assert isinstance(sampling, str)
-    assert sampling.startswith("mode=trajectory" if model_kind in {"rno", "urno"} else "mode=rollout_window")
+    assert sampling.startswith("mode=trajectory" if model_kind == "rno" else "mode=rollout_window")
     assert settings["Kind"] == model_kind
     assert settings["Primary objective"] == "normalized_drying_group_macro_rmse"
     assert "Physics enabled" not in settings

@@ -1,13 +1,14 @@
 """Coordinate Generation node-job Slurm commands.
 
 Responsibilities:
-  - Name the frozen source tree a node job runs from, submit the node job, and lease the tree with a visible result
+  - Name the frozen source tree a node job runs from and submit the node job
   - Build the fail-closed submission of one node job per node-job slot and the node types it may run on
   - Derive the time limit and required node time of one case step ticket
   - Read the user's queued or running node jobs of the node-job slots and parse job-step accounting rows for dispatchers
+  - Repeat a read-only scheduler query while Slurm does not answer, for a bounded time
 
 Design principles:
-  - Node jobs are submitted only from a frozen source tree, and a lease failure never loses a submitted job
+  - Node jobs are submitted only from a frozen source tree
   - A node job holds one generic worker; its submission identity is its slot's job name and a unique submission token
   - Scheduler queries fail loudly: an unreadable or malformed answer is never an empty answer
   - Production dispatch buffering is owned by the campaign feeder
@@ -27,6 +28,8 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -35,7 +38,6 @@ from src import common
 from src.generation.cases import generation_cases_config as config_service
 
 from . import generation_runtime_batch as runtime_service
-from . import generation_runtime_host as host_service
 from . import generation_runtime_node as node_service
 
 if TYPE_CHECKING:
@@ -53,46 +55,16 @@ _NODE_SEATS: Final = tuple(range(1, config_service.MAXIMUM_NODE_JOBS + 1))
 _SUBMISSION_TOKEN = re.compile(r"[a-z0-9]{8,32}")
 _PARTITION_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-_SINFO_TIMEOUT_SECONDS: Final = 60
+_QUERY_TIMEOUT_SECONDS: Final = 120
+_QUERY_RETRY_SECONDS: Final = 600.0  # a restarted or overloaded Slurm controller answers again within minutes
+_QUERY_RETRY_POLL_SECONDS: Final = 30.0
 _SINFO_FIELDS: Final = 2
-_SQUEUE_TIMEOUT_SECONDS: Final = 60
 _SEAT_JOB_FIELDS: Final = 4
 STEP_ACCOUNTING_FORMAT: Final = "JobIDRaw,JobName,State,ExitCode,Submit,Start,End,Elapsed,NodeList,AllocCPUS,Partition,MaxRSS"
 # Row keys of the fields that follow JobIDRaw and JobName in STEP_ACCOUNTING_FORMAT.
 _STEP_ACCOUNTING_KEYS: Final = ("state", "exit_code", "submit", "start", "end", "elapsed", "node", "cpus", "partition", "max_rss")
 _JOB_NUMBER = re.compile(r"[0-9]+")
 _STEP_JOB_ID = re.compile(r"(?P<allocation>[0-9]+)\.(?P<step>[0-9]+)")
-# Options the node job submission sets itself; scheduler_options may add nothing that overrides, duplicates or abbreviates them.
-_NODE_OWNED_OPTIONS: Final = frozenset(
-    {
-        "--parsable",
-        "--nodes",
-        "--ntasks",
-        "--cpus-per-task",
-        "--mem",
-        "--mem-per-cpu",
-        "--time",
-        "--time-min",  # a shorter start limit would undercut the validated wall time
-        "--partition",
-        "--exclude",
-        "--nodelist",
-        "--job-name",
-        "--dependency",
-        "--comment",
-        "--requeue",
-        "--no-requeue",
-        "--chdir",
-        "--export",
-        "--output",
-        "--error",
-        "--open-mode",
-        "--signal",
-        "--wrap",
-        "--exclusive",
-        "--gres",
-        "--array",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,25 +119,6 @@ def require_campaign_task(
     )
 
 
-def _batch_publication_markers_complete(
-    config: config_contract.GenerationConfig,
-    *,
-    storage_root: Path | str | None,
-) -> bool:
-    """Return whether every configured case has an atomic completion marker."""
-    return all(
-        (
-            runtime_service.processed_case_directory(
-                config,
-                case_index,
-                storage_root=storage_root,
-            )
-            / "_SUCCESS"
-        ).is_file()
-        for case_index in config.case_indices
-    )
-
-
 def run_campaign_case(
     campaign: config_contract.CampaignConfig,
     task: CampaignTask,
@@ -176,7 +129,7 @@ def run_campaign_case(
     work_root: Path | str | None = None,
     input_references: Mapping[int, admission_service.InputCaseReference] | None = None,
 ) -> runtime_service.CaseRunOutcome:
-    """Materialize, solve, publish, and optionally finalize one campaign case."""
+    """Materialize, solve, and publish one campaign case."""
     expected = require_campaign_task(
         campaign,
         batch_name=task.batch_name,
@@ -186,7 +139,7 @@ def run_campaign_case(
         message = "Campaign task identity changed after scheduler selection."
         raise ValueError(message)
     config = campaign.batch(task.batch_name)
-    outcome = runtime_service.run_case(
+    return runtime_service.run_case(
         config,
         task.case_index,
         cores_per_case=cores_per_case,
@@ -197,9 +150,6 @@ def run_campaign_case(
         blocking_lock=False,
         input_reference=None if input_references is None else input_references[task.case_index],
     )
-    if _batch_publication_markers_complete(config, storage_root=storage_root):
-        runtime_service.finalize_batch(config, storage_root=storage_root, input_references=input_references)
-    return outcome
 
 
 def executing_tree_id() -> str:
@@ -211,29 +161,9 @@ def executing_tree_id() -> str:
     return tree_id
 
 
-def lease_executing_tree(job_id: str) -> bool:
-    """
-    Lease the executing tree for one submitted job, so tree pruning keeps it while the job is queued or running.
-
-    A failing lease prints one warning and returns False: the job is already submitted, so its ID must still be
-    recorded, and the caller decides whether the unprotected job may run on.
-
-    Returns
-    -------
-    bool
-        Whether the lease was recorded.
-
-    """
-    return host_service.lease_submitted_job(
-        common.paths.get_source_trees_root(), common.paths.get_project_root() / "scripts/source_fingerprint.py", executing_tree_id(), job_id
-    )
-
-
 def submit_node_job(command: Sequence[str], *, git_commit: str, environment: Mapping[str, str]) -> str:
     """
     Submit one typed node-job sbatch command from the executing source tree and return its parsable root job ID.
-
-    The tree is not leased here: the dispatcher records the job first and then leases its tree with a visible result.
 
     Raises
     ------
@@ -263,9 +193,9 @@ def case_step_limits(timeout_seconds: float) -> tuple[str, int]:
     """
     Return the Slurm time limit and the required node time of one case step.
 
-    A case step may use its runtime timeout plus the publication margin; the node worker starts it only when that
-    time and the step launch wait are still left in the node job, the rule the configuration loader applies to the
-    node-job wall time (``case_start_node_seconds``).
+    ``timeout_seconds`` is the solver timeout plus the case's licence wait. A case step may use it plus the publication
+    margin; the node worker starts it only when that time and the step launch wait are still left in the node job, the
+    rule the configuration loader applies to the node-job wall time (``case_start_node_seconds``).
 
     Returns
     -------
@@ -364,18 +294,6 @@ def _node_worker_environment(*, storage: Path, comsol_module: str, python_execut
     ]
 
 
-def _validated_scheduler_options(options: Sequence[str]) -> list[str]:
-    """Return extra sbatch options after rejecting every option the node job submission owns, abbreviated or not."""
-    checked: list[str] = []
-    for option in options:
-        name = option.partition("=")[0] if isinstance(option, str) else ""
-        if not name.startswith("--") or "\n" in option or "\0" in option or config_service.is_owned_scheduler_option(name, _NODE_OWNED_OPTIONS):
-            message = f"Node job scheduler option is not an allowed long option: {option!r}."
-            raise ValueError(message)
-        checked.append(option)
-    return checked
-
-
 def node_job_log_templates(runtime_root: Path) -> tuple[Path, Path]:
     """Return the sbatch ``--output`` and ``--error`` templates of a node job, below ``RUNTIME_ROOT/logs/generation/``."""
     return runtime_root / "logs" / "generation" / "node-%j.out", runtime_root / "logs" / "generation" / "node-%j.err"
@@ -395,7 +313,6 @@ def build_node_job_submission_command(
     comsol_module: str,
     python_executable: str,
     comsol_executable: str,
-    scheduler_options: Sequence[str] = (),
 ) -> list[str]:
     """
     Build the sbatch command of one node job that runs the generic node worker in one node-job slot.
@@ -421,8 +338,6 @@ def build_node_job_submission_command(
         Node names the job must avoid (see ``standard_node_exclusions``); no ``--exclude`` is emitted when empty.
     comsol_module, python_executable, comsol_executable : str
         Site bindings the case steps load; the per-ticket ``GENERATION_ATTEMPT_INDEX`` is not part of the node job.
-    scheduler_options : Sequence[str], optional
-        Extra long options that none of the node job's own options may override.
 
     Returns
     -------
@@ -451,7 +366,6 @@ def build_node_job_submission_command(
     if any(not isinstance(name, str) or _NODE_NAME.fullmatch(name) is None for name in excluded):
         message = f"Node job exclusions must be node names, got {excluded!r}."
         raise ValueError(message)
-    options = _validated_scheduler_options(scheduler_options)
     directory = Path(node_directory)
     if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
         message = f"Node directory must be an existing absolute directory: {directory}."
@@ -492,27 +406,46 @@ def build_node_job_submission_command(
         # A rerun must never truncate a log that is hard-linked into its campaign.
         "--open-mode=append",
         f"--signal=B:TERM@{_TERMINATION_SIGNAL_LEAD_SECONDS}",
-        *options,
         f"--wrap={wrapped}",
     ]
 
 
-def _run_sinfo(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """Run one sinfo query without a shell."""
-    return subprocess.run(  # noqa: S603 -- fixed executable and controlled argument vector; no shell interpolation
-        list(arguments),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=_SINFO_TIMEOUT_SECONDS,
-    )
+def run_scheduler_query(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """
+    Run one read-only Slurm query and repeat a failed one; the last repeat starts within ``_QUERY_RETRY_SECONDS``.
+
+    One unanswered query ended a campaign driver whose node jobs went on (2026-12-26). The last failed result is returned,
+    so the caller still refuses to read a missing answer as an empty one.
+
+    Raises
+    ------
+    OSError
+        If the command cannot be started; this is not repeated.
+
+    """
+    deadline = time.monotonic() + _QUERY_RETRY_SECONDS
+    while True:
+        try:
+            result = subprocess.run(  # noqa: S603 -- fixed executable and controlled argument vector; no shell interpolation
+                list(command),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_QUERY_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(command, 1, stdout="", stderr=f"no answer within {_QUERY_TIMEOUT_SECONDS} s")
+        if result.returncode == 0 or time.monotonic() + _QUERY_RETRY_POLL_SECONDS > deadline:
+            return result
+        print(f"{command[0]} failed and is repeated: {result.stderr.strip() or f'exit status {result.returncode}'}", file=sys.stderr, flush=True)
+        time.sleep(_QUERY_RETRY_POLL_SECONDS)
 
 
 def standard_node_exclusions(
     partition: str,
     cores_per_node: int,
     *,
-    sinfo: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_sinfo,
+    sinfo: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = run_scheduler_query,
 ) -> list[str]:
     """
     Return the nodes of ``partition`` that a node job must exclude because they have fewer CPUs than it requests.
@@ -548,7 +481,7 @@ def standard_node_exclusions(
         raise ValueError(message)
     try:
         result = sinfo(["sinfo", "-h", "-p", partition, "-N", "-o", "%N|%c"])
-    except (OSError, subprocess.SubprocessError) as error:
+    except OSError as error:
         message = f"sinfo could not be run for partition {partition}: {error}"
         raise RuntimeError(message) from error
     if result.returncode != 0:
@@ -572,17 +505,6 @@ def standard_node_exclusions(
         message = f"Partition {partition} has no node with at least {cores} CPUs."
         raise RuntimeError(message)
     return sorted(name for name, cpus in cpus_by_node.items() if cpus < cores)
-
-
-def _run_squeue(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """Run one squeue query without a shell."""
-    return subprocess.run(  # noqa: S603 -- fixed executable and controlled argument vector; no shell interpolation
-        list(arguments),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=_SQUEUE_TIMEOUT_SECONDS,
-    )
 
 
 def query_seat_jobs(seats: Sequence[int]) -> dict[str, tuple[int, str, str]]:
@@ -624,8 +546,8 @@ def query_seat_jobs(seats: Sequence[int]) -> dict[str, tuple[int, str, str]]:
         "--format=%i|%j|%T|%k",
     ]
     try:
-        result = _run_squeue(command)
-    except (OSError, subprocess.SubprocessError) as error:
+        result = run_scheduler_query(command)
+    except OSError as error:
         message = f"Could not query the node jobs of seats {wanted}: {error}"
         raise RuntimeError(message) from error
     if result.returncode != 0:

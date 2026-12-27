@@ -49,7 +49,7 @@ class DatasetLabelMetadata:
     material_family: str
     sampling_regime: str
     campaign_purpose: str
-    batch_identity: str
+    source_identity: str  # hexadecimal identity of the batch in its campaign, the suffix of an equal label
 
 
 def profile_display_label(profile_id: str) -> str:
@@ -129,7 +129,7 @@ def dataset_display_labels(
         positions = tuple(index for index, label in enumerate(bases) if label == base)
         if len(positions) < _COLLISION_MINIMUM_SIZE:
             continue
-        identities = tuple(datasets[index].batch_identity for index in positions)
+        identities = tuple(datasets[index].source_identity for index in positions)
         maximum_width = max(len(identity) for identity in identities)
         for width in range(_COLLISION_IDENTITY_MINIMUM_WIDTH, maximum_width + 1):
             prefixes = tuple(identity[:width] for identity in identities)
@@ -138,7 +138,7 @@ def dataset_display_labels(
                     resolved[index] = f"{base} · {prefix}"
                 break
         else:
-            message = f"Colliding dataset label has no unique batch identity: {base!r}."
+            message = f"Colliding dataset label has no unique source identity: {base!r}."
             raise ValueError(message)
     return tuple(resolved)
 

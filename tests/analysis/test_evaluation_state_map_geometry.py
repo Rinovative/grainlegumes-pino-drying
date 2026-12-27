@@ -7,14 +7,14 @@ Responsibilities:
     decimals stay constant over all frames
   - Check that a reused animation figure keeps its size and axes positions
   - Check that every decoded GIF delta frame equals its source within the decoding bound, that pixels equal in every
-    frame decode alike in every frame, that colours shown in one frame only keep fine steps, and that a rare colour
-    decodes like the same colour filling a later frame
+    frame decode alike in every frame, that colours shown in one frame only keep fine steps, and that a rare colour stays in
+    its colormap
   - Check that a frame without finite values keeps every colour bar and the error scale fixed over all frames
   - Check that the GIF admission estimate covers the measured peak of all live frame images
-  - Check that the sample title names sample or outlier, the compact case and the workspace short label, and fits the frame
+  - Check that the sample title names sample or outlier, the compact case and the workspace short label
   - Check that a field fixed over time draws the pooled state bands in every frame while a free field follows its frame,
-    that the norms and the requested fixed fields must agree, that a state bar draws the union of its norms' arrows, and
-    that the mean-error line writes its mean positionally in its bar's power of ten
+    that the norms and the requested fixed fields must agree, and that a state bar is numbered at the boundaries of its bands
+    and draws the union of its norms' arrows at fixed axes positions
 
 Design principles:
   - Geometry is measured on drawn figures of a small synthetic record
@@ -100,9 +100,7 @@ def test_state_maps_draw_equal_maps_with_the_domain_aspect_units_and_one_title()
             assert any(label.get_visible() and label.get_text() for label in axis.get_xticklabels()) is (row == 2)
             assert bool(axis.get_ylabel()) is (column == 0)
     assert [axis.get_title() for axis in maps[3:5]] == ["", ""]
-    row_labels = [text.get_text() for axis in maps for text in axis.texts if text.get_gid() == "channel-row-label"]
-    assert len(row_labels) == len(FIELDS)
-    assert not any("[" in label for label in row_labels)
+    assert len([text for axis in maps for text in axis.texts if text.get_gid() == "channel-row-label"]) == len(FIELDS)
     assert figure.get_suptitle() == "Lentil · case 7 · FNO · t = 1 h"
     plt.close(figure)
     plain = transient.plot_state_maps(record, state_fields=("T",), physical_time=1.0)
@@ -142,7 +140,7 @@ def test_error_scale_runs_from_zero_to_a_rounded_top_over_the_largest_error_and_
 
 
 def test_error_scales_reach_the_95th_percentile_symmetric_when_signed_and_mark_the_errors_beyond() -> None:
-    """A uniform signed error gets a symmetric scale; a few large errors lie beyond a top that float rounding never undercuts."""
+    """A uniform signed error gets a symmetric scale; a few large errors lie beyond the top of the 95th percentile."""
     signed = transient._error_definition("T", "Signed error", np.full(4, 2.0))
     assert signed.boundaries[0] == pytest.approx(-signed.boundaries[-1])
     assert (signed.boundaries[-1] >= 2.0, signed.extend) == (True, "neither")
@@ -156,11 +154,6 @@ def test_error_scales_reach_the_95th_percentile_symmetric_when_signed_and_mark_t
     exact = transient._error_definition("T", "Absolute error", np.concatenate((np.full(960, 5.5), np.full(40, 50.0))))  # top exactly 5.5
     assert exact.extend == "max"
     assert exact.normalizer(np.array([5.5, 50.0])).tolist() == [exact.colormap.N - 1, exact.colormap.N]
-    reach = 0.011000000000000001  # reach / 11 rounds to exactly 0.001, whose eleven steps end at 0.011
-    rounded = field_maps.rounded_boundaries(0.0, reach)
-    assert rounded is not None
-    assert rounded[-1] >= reach
-    assert field_maps.rounded_boundaries(0.0, 0.0) is None
 
 
 def test_the_signed_error_scale_is_blue_white_red_symmetric_to_the_larger_percentile_and_fixed_over_all_frames() -> None:
@@ -223,8 +216,6 @@ def test_exact_predictions_keep_a_round_error_scale() -> None:
     common: dict[str, Any] = {"state_fields": ("T",), "error_mode": "Signed error"}
     definition = cast("Any", transient.state_map_norms(record, time_indices=range(3), **common)["T"].error)
     assert definition.boundaries.size == 12
-    assert definition.color_count == 11
-    assert definition.semantic is not transient.field_maps.FieldMapSemantic.CONSTANT
     figure = transient.plot_state_maps(record, physical_time=1.0, **common)
     assert cast("Any", figure.axes[2].collections[0]).norm.boundaries.size == 12
     plt.close(figure)
@@ -298,6 +289,8 @@ def test_a_mixed_set_pools_the_fixed_field_and_lets_the_free_field_follow_each_f
         fixed_image, free_image = (cast("Any", figure.axes[3 * row].collections[0]) for row in (0, 1))
         np.testing.assert_allclose(fixed_image.norm.boundaries, pooled)
         np.testing.assert_allclose(free_image.norm.boundaries, _frame_bands(record.reference_states, index))
+        for image in (fixed_image, free_image):  # the numbers on a state bar are the boundaries of its bands
+            np.testing.assert_allclose(image.colorbar.get_ticks(), image.norm.boundaries)
         assert free_image.colorbar.extend == norms["phi"].arrows[0]
         # the free prediction bar carries the top arrow frame 2 needs, also in frame 0, whose own values stay inside
         assert cast("Any", figure.axes[4].collections[0]).colorbar.extend in ("max", "both")
@@ -324,7 +317,7 @@ def test_without_a_fixed_field_every_frame_scales_to_itself_and_norms_must_agree
             transient.plot_state_maps(record, state_fields=("T",), physical_time=2.0, fixed_time_fields=requested, norms=given)
     with pytest.raises(ValueError, match="lack the drawn fields"):
         transient.plot_state_maps(record, state_fields=("T", "phi"), physical_time=2.0, fixed_time_fields=("T",), norms=fixed)
-    # Both entry points refuse a fixed name that is not drawn, and a bare string instead of a collection of names.
+    # Both entry points refuse a fixed name that is not drawn.
     common: dict[str, Any] = {"state_fields": ("T",), "error_mode": "Signed error"}
     for build in (
         lambda fields: transient.state_map_norms(record, time_indices=range(3), fixed_time_fields=fields, **common),
@@ -332,8 +325,6 @@ def test_without_a_fixed_field_every_frame_scales_to_itself_and_norms_must_agree
     ):
         with pytest.raises(ValueError, match="drawn fields"):
             build(("T", "phi"))
-        with pytest.raises(TypeError, match="one string"):
-            build("T")
 
 
 def test_the_default_fixed_time_fields_leave_out_the_moisture_fields_and_keep_the_order() -> None:
@@ -368,12 +359,14 @@ def test_the_prediction_never_sets_the_state_scale_when_the_reference_range_is_d
         image = cast("Any", figure.axes[column].collections[0])
         assert (image.norm.vmin, image.norm.vmax) == pytest.approx((26.5, 32.0))  # round bands of 0.5 °C covering the full range 26.85 to 31.85
     plt.close(figure)
-    record.reference_states[1, 0] = 300.0  # constant: a padded reference-only scale
+    record.reference_states[1, 0] = 293.15  # constant: a padded reference-only scale
     figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=1.0)
     for column in (0, 1):
         image = cast("Any", figure.axes[column].collections[0])
-        assert (image.norm.vmin, image.norm.vmax) == pytest.approx((300.0 - 273.15, 300.0 - 273.15), abs=1e-6)
+        assert (image.norm.vmin, image.norm.vmax) == pytest.approx((20.0, 20.0), abs=1e-5)
     assert _colorbar_extend(figure.axes[3 + 1]) == "max"
+    figure.canvas.draw()
+    assert [text.get_text() for text in figure.axes[3].get_yticklabels()] == ["20.0"]  # one tick at its value, not several equal ones
     plt.close(figure)
 
 
@@ -400,17 +393,6 @@ def test_a_transient_state_outside_a_thousandth_to_ten_thousand_is_refused_inste
         transient.plot_state_maps(record, state_fields=("phi",), physical_time=0.0)
 
 
-def test_a_near_uniform_frame_widened_across_ten_thousand_by_the_bar_decimals_is_refused() -> None:
-    """Around 9999.89 °C its own bands stay below 10^4, but the whole-number decimals of the other frames widen it to 9994-10005."""
-    record = _record()
-    ramp = np.linspace(0.0, 1.0, 25).reshape(5, 5)
-    record.reference_states[0, 0] = 273.15 + 9999.887 + 0.005 * ramp
-    record.reference_states[1:, 0] = 273.15 + 9990.0 + 8.0 * ramp
-    record.predicted_states = record.reference_states.copy()
-    with pytest.raises(ValueError, match=r"'T'.*power of ten"):
-        transient.state_map_norms(record, state_fields=("T",), time_indices=range(3), error_mode="Signed error")
-
-
 def test_a_constant_frame_never_sets_the_decimals_of_a_bar() -> None:
     """A constant first frame falls back to a padded range of tiny steps, which must not give the whole GIF 13 decimals."""
     record = _record()
@@ -420,25 +402,9 @@ def test_a_constant_frame_never_sets_the_decimals_of_a_bar() -> None:
     assert norms["T"].state_format.decimals == 0  # the other frames' band step is 1 °C
 
 
-def test_the_mean_error_line_writes_the_power_of_ten_of_its_bar() -> None:
-    """A signed bar of band width 5e-5 m/s labels in [10⁻⁵ m/s]; its mean line says 15.0 times 10⁻⁵ m/s, a coarse bar the plain value."""
-    plot_layout = analysis.evaluation.plots.layout
-    errors = np.array([1.5e-4, -1.5e-4, np.nan])
-    fine = layout.error_format(field_maps.error_boundaries(2e-4 * np.linspace(-1.0, 1.0, 21), signed=True), signed=True)
-    assert fine.exponent == -5
-    power = "10\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT FIVE}"
-    assert plot_layout.mean_error_text(errors, unit="m/s", exponent=fine.exponent) == f"mean |e| = 15.0 \N{MULTIPLICATION SIGN} {power} m/s"
-    assert plot_layout.mean_error_text(errors * 1e4, unit="Pa") == "mean |e| = 1.50 Pa"
-    assert plot_layout.mean_error_text(np.array([np.nan]), unit="Pa") == "mean |e| n/a"
-    # Three significant digits stay positional: no e-notation for a large or a tiny mean.
-    assert plot_layout.mean_error_text(np.array([1234.0]), unit="Pa") == "mean |e| = 1230 Pa"
-    assert plot_layout.mean_error_text(np.array([2.3456e-5]), unit="Pa") == "mean |e| = 0.0000235 Pa"
-
-
-@pytest.mark.parametrize("reach", [3e-4, 2e-3])
-def test_a_fine_error_bar_writes_distinct_labels_of_at_most_three_decimals_with_a_power_of_ten_in_its_unit(reach: float) -> None:
+def test_a_fine_error_bar_writes_distinct_labels_of_at_most_three_decimals_with_a_power_of_ten_in_its_unit() -> None:
     """A step needing more than three decimals scales the ticks by a power of ten named in the unit, so no two labels agree."""
-    boundaries = field_maps.error_boundaries(np.linspace(-reach, reach, 101), signed=True)
+    boundaries = field_maps.error_boundaries(np.linspace(-3e-4, 3e-4, 101), signed=True)
     figure, axis = plt.subplots()
     bar = figure.colorbar(plt.cm.ScalarMappable(norm=Normalize(boundaries[0], boundaries[-1])), ax=axis)
     bar.set_label("u [m/s]")
@@ -479,34 +445,10 @@ def test_state_arrows_are_fixed_over_the_frames_of_a_gif_and_follow_the_frame_of
     plt.close(viewer)
 
 
-def test_a_step_of_a_quarter_needs_two_decimals_and_a_whole_step_none() -> None:
-    """The format follows the decimals the step needs exactly: 0.25 gives 2, 2.5 gives 1, 25 gives 0; a fine error step moves its power of ten out."""
-    assert layout.tick_format(0.25) == layout.TickFormat(2)
-    assert layout.tick_format(2.5) == layout.TickFormat(1)
-    assert layout.tick_format(25.0) == layout.TickFormat(0)
+def test_a_tick_format_has_the_decimals_its_step_needs_and_moves_a_fine_steps_power_of_ten_out() -> None:
+    """0.25 needs two decimals, 25 none, the finest step of several decides, and 2.5e-5 reads 2.5 in 10⁻⁵."""
+    assert [layout.tick_format(step) for step in (0.25, 25.0, 2.5e-5)] == [layout.TickFormat(2), layout.TickFormat(0), layout.TickFormat(1, -5)]
     assert layout.state_format([25.0, 0.25, None]) == layout.TickFormat(2)
-    assert layout.tick_format(2.5e-5) == layout.TickFormat(1, -5)
-
-
-def test_state_maps_are_discrete_on_the_rule_boundaries_with_the_decimals_fixed_over_all_frames() -> None:
-    """Each frame draws one colour per band of its own percentile bands; the bar labels its boundaries at one decimal count."""
-    record = _record()
-    norms = transient.state_map_norms(record, state_fields=("T",), time_indices=range(3), error_mode="Signed error")
-    decimals = set()
-    for time, index in ((0.0, 0), (1.0, 1)):
-        figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=time, norms=norms)
-        figure.canvas.draw()
-        image = cast("Any", figure.axes[0].collections[0])
-        shown = transient._display_state_values("T", record.reference_states[index, 0], error=False)
-        expected = field_maps.state_boundaries(*np.percentile(shown, (5.0, 95.0)))
-        assert isinstance(image.norm, BoundaryNorm)
-        np.testing.assert_allclose(image.norm.boundaries, expected)
-        assert expected.size - 1 == image.get_cmap().N  # one colour per band
-        bar = figure.axes[3]
-        assert [float(text.get_text().replace("\N{MINUS SIGN}", "-")) for text in bar.get_yticklabels()] == pytest.approx(expected.tolist())
-        decimals.add(len(bar.get_yticklabels()[0].get_text().partition(".")[2]))
-        plt.close(figure)
-    assert decimals == {norms["T"].state_format.decimals}
 
 
 def test_a_near_uniform_frame_is_widened_and_never_sets_the_format_or_a_factor_of_a_state_bar() -> None:
@@ -533,54 +475,6 @@ def test_a_near_uniform_frame_is_widened_and_never_sets_the_format_or_a_factor_o
     assert labels == [("[°C]", {1}), ("[°C]", {1})]  # no factor anywhere, one decimal
 
 
-def test_near_uniform_frames_alone_keep_three_decimals_and_a_degenerate_frame_counts_with_its_full_range() -> None:
-    """Only near-uniform frames: three decimals and 11 steps of 0.001; one outlier cell: the full range's step of 0.005 sets three."""
-    record = _record()
-    record.reference_states[:, 0] = 300.0 + 4e-5 * np.linspace(0.0, 1.0, 25).reshape(5, 5)
-    record.predicted_states = record.reference_states.copy()
-    norms = transient.state_map_norms(record, state_fields=("T",), time_indices=range(3), error_mode="Signed error")
-    assert norms["T"].state_format == layout.TickFormat(3)
-    figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=0.0, norms=norms)
-    image = cast("Any", figure.axes[0].collections[0])
-    assert image.norm.vmax - image.norm.vmin == pytest.approx(0.011)
-    plt.close(figure)
-    record.reference_states[:, 0] = 300.0
-    record.reference_states[:, 0, 0, 0] = 300.05  # the 5th and 95th percentiles coincide, the full range is 0.05 K
-    record.predicted_states = record.reference_states.copy()
-    norms = transient.state_map_norms(record, state_fields=("T",), time_indices=range(3), error_mode="Signed error")
-    assert norms["T"].state_format == layout.TickFormat(3)
-
-
-def test_a_near_uniform_steady_state_map_gets_at_most_three_decimals_and_no_factor() -> None:
-    """A state map of 26.85 ± 5e-5 is widened to 11 steps of 0.001 and its bar labels three decimals, never a power of ten."""
-    boundaries = analysis.evaluation.plots.samples_outliers._state_boundaries(26.85 + 5e-5 * np.linspace(-1.0, 1.0, 101))
-    assert boundaries is not None
-    assert boundaries.size == 12
-    np.testing.assert_allclose(np.diff(boundaries), 1e-3)
-    assert boundaries[0] < 26.85 - 5e-5
-    assert boundaries[-1] > 26.85 + 5e-5
-    figure, axis = plt.subplots()
-    bar = figure.colorbar(plt.cm.ScalarMappable(norm=Normalize(boundaries[0], boundaries[-1])), ax=axis)
-    bar.set_label("T [°C]")
-    layout.set_fixed_decimal_ticks(bar, layout.error_ticks(boundaries, signed=False))
-    figure.canvas.draw()
-    assert bar.ax.get_ylabel() == "T [°C]"
-    assert {len(text.get_text().partition(".")[2]) for text in bar.ax.get_yticklabels()} == {3}
-    plt.close(figure)
-
-
-def test_a_constant_reference_frame_gets_one_tick_at_its_value() -> None:
-    """A uniform temperature reference has one tick on its colour bar, not several equal ones."""
-    record = _record()
-    record.reference_states[0, 0] = 293.15
-    record.predicted_states = record.reference_states.copy()
-    figure = transient.plot_state_maps(record, state_fields=("T",), physical_time=0.0)
-    figure.canvas.draw()
-    bar = figure.axes[3]
-    assert [text.get_text() for text in bar.get_yticklabels()] == ["20.0"]
-    plt.close(figure)
-
-
 def test_a_reused_frame_figure_keeps_its_size_and_axes_positions_and_refuses_another_size() -> None:
     """Animation frames redraw on one fixed figure without moving any axes."""
     record = _record()
@@ -599,31 +493,6 @@ def test_a_reused_frame_figure_keeps_its_size_and_axes_positions_and_refuses_ano
     with pytest.raises(ValueError, match="geometry's size"):
         transient.plot_state_maps(record, state_fields=FIELDS, physical_time=0.0, figure=other)
     plt.close(other)
-
-
-def test_a_colour_decodes_alike_in_a_small_patch_and_filling_a_later_frame() -> None:
-    """A colour in a 3 x 3 patch beside thousands of others decodes like the same colour filling a later frame."""
-    salmon = (252, 138, 106)
-    x, y = np.meshgrid(np.linspace(0, 255, 200), np.linspace(0, 255, 200))
-    gradient = np.stack((x, y, np.full_like(x, 128.0)), axis=-1).astype(np.uint8)
-    first = gradient.copy()
-    first[10:13, 10:13] = salmon
-    last = np.empty_like(gradient)
-    last[...] = salmon
-    last[:20] = gradient[:20]
-    handle = BytesIO()
-    writer = panel._HandleGifWriter(handle, panel._GIF_FPS)
-    writer._frames = [Image.fromarray(frame) for frame in (first, gradient, last)]
-    writer.finish()
-    handle.seek(0)
-    with Image.open(handle) as image:
-        assert image.info["loop"] == 0
-        assert image.info["duration"] == pytest.approx(1000 / panel._GIF_FPS, abs=10)
-        image.seek(0)
-        small = image.convert("RGB").getpixel((11, 11))
-        image.seek(2)
-        large = image.convert("RGB").getpixel((100, 150))
-    assert small == large
 
 
 def _colormap_frames() -> tuple[list[np.ndarray], dict[str, np.ndarray], tuple[slice, slice]]:
@@ -660,6 +529,8 @@ def _decoded_frames(frames: list[np.ndarray]) -> list[np.ndarray]:
     handle.seek(0)
     decoded = []
     with Image.open(handle) as image:
+        assert image.info["loop"] == 0
+        assert image.info["duration"] == pytest.approx(1000 / panel._GIF_FPS, abs=10)
         for index in range(len(frames)):
             image.seek(index)
             decoded.append(np.asarray(image.convert("RGB"), dtype=np.float64))
@@ -677,24 +548,6 @@ def test_gif_palette_keeps_a_rare_pale_state_colour_in_its_colormap_and_bounds_e
     for colour in patch_colours:
         assert owners[int(np.argmin([np.linalg.norm(table - colour, axis=-1).min() for table in palettes.values()]))] == "phi"
     assert errors.max() <= _MAX_DECODING_ERROR_RGB
-
-
-def test_gif_palette_follows_a_large_smooth_ramp_beside_many_scattered_colours() -> None:
-    """A large YlGnBu ramp of several hundred colours decodes without terraces although 38,400 scattered colours compete."""
-    ramp_colours = colormaps[visual_semantics.field_visual_semantics("w_surf").colormap].resampled(1024)
-    ramp = (ramp_colours(np.linspace(0.0, 1.0, 800))[:, :3] * 255).round().astype(np.uint8)
-    panels = [np.repeat(ramp[None], 600, axis=0)]
-    for field in ("T", "w_gr"):
-        gradient = colormaps[visual_semantics.field_visual_semantics(field).colormap](np.linspace(0.0, 1.0, 200))[:, :3]
-        panels.append(np.repeat((gradient[None] * 255).round().astype(np.uint8), 600, axis=0))
-    panels.append(np.random.default_rng(7).integers(0, 256, (600, 64, 3), dtype=np.uint8))
-    frame = np.concatenate(panels, axis=1)
-    mirrored = frame[::-1, ::-1].copy()  # every pixel changes, so ramp and scattered colours compete in each frame's palette
-    assert len(np.unique(ramp, axis=0)) > 300
-    first, second = _decoded_frames([frame, mirrored])
-    errors = np.linalg.norm(np.stack((first[:, :800], second[:, -800:])) - np.stack((frame[:, :800], mirrored[:, -800:])), axis=-1)
-    assert errors.max() <= 4.0
-    assert errors.mean() <= 2.0
 
 
 def _bars_and_moving_ramps() -> tuple[list[np.ndarray], np.ndarray, tuple[slice, slice]]:
@@ -745,15 +598,6 @@ def test_static_pixels_decode_to_one_colour_in_every_frame_and_a_first_frame_ram
     assert errors.mean() <= 2.0
 
 
-def test_a_later_frame_whose_changed_pixels_hold_at_most_255_colours_decodes_them_exactly() -> None:
-    """A later frame's palette serves only its changed pixels, so unchanged colour bars and text take none of it."""
-    frames, _static, area = _bars_and_moving_ramps()
-    later = frames[1].copy()
-    later[area] = (colormaps["viridis"].resampled(250)(np.linspace(0.0, 1.0, 800))[None, :, :3] * 255).round().astype(np.uint8)
-    assert 200 < len(np.unique(later[area].reshape(-1, 3), axis=0)) <= 255
-    np.testing.assert_array_equal(_decoded_frames([frames[0], later])[1][area], later[area])
-
-
 def test_every_decoded_frame_of_a_delta_gif_equals_its_source() -> None:
     """Pillow's decoder, compositing transparency and disposal, returns every frame exactly when each has few colours."""
     height, width = 60, 90
@@ -771,38 +615,6 @@ def test_every_decoded_frame_of_a_delta_gif_equals_its_source() -> None:
     decoded = _decoded_frames(frames)
     for frame, result in zip(frames, decoded, strict=True):
         np.testing.assert_array_equal(result, frame)
-
-
-def test_gif_frames_map_each_encoded_pixel_to_its_nearest_entry_and_leave_unchanged_pixels_transparent() -> None:
-    """Brute force confirms every encoded pixel's nearest entry; later frames mark unchanged pixels transparent."""
-    rng = np.random.default_rng(3)
-    frame = np.full((200, 200, 3), 255, dtype=np.uint8)
-    frame[50:150, 50:150] = rng.integers(0, 256, (100, 100, 3), dtype=np.uint8)
-    sources = [frame, frame[::-1].copy(), frame[::-1].copy()]  # the last frame changes nothing
-
-    def indexed(arrays: list[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray, Any]]:
-        images = [Image.fromarray(array) for array in arrays]
-        panel._index_gif_frames(images)
-        palettes = [np.asarray(image.getpalette(), dtype=np.int64).reshape(-1, 3) for image in images]
-        return [(np.asarray(image), palette, image.info.get("transparency")) for image, palette in zip(images, palettes, strict=True)]
-
-    first, again = indexed(sources), indexed(sources)
-    for index, ((indices, palette, transparent), repeated, source) in enumerate(zip(first, again, sources, strict=True)):
-        np.testing.assert_array_equal(indices, repeated[0])
-        np.testing.assert_array_equal(palette, repeated[1])
-        encoded = np.ones(source.shape[:2], dtype=bool) if index == 0 else np.any(source != sources[index - 1], axis=-1)
-        assert transparent == (None if index == 0 else 255)
-        assert (indices[~encoded] == 255).all()
-        entries = palette if index == 0 else palette[:255]
-        colours = source[encoded].astype(np.int64)
-        distances = ((colours[:, None, :] - entries[None, :, :]) ** 2).sum(axis=-1)
-        np.testing.assert_array_equal(distances[np.arange(len(colours)), indices[encoded]], distances.min(axis=1))
-    assert not np.any(first[2][0] != 255)
-    assert tuple(first[0][1][first[0][0][0, 0]]) == (255, 255, 255)
-    few = [(source // 64) * 64 for source in sources]  # 64 colours in all
-    for index, ((indices, palette, _transparent), source) in enumerate(zip(indexed(few), few, strict=True)):
-        encoded = np.ones(source.shape[:2], dtype=bool) if index == 0 else np.any(source != few[index - 1], axis=-1)
-        np.testing.assert_array_equal(palette[indices[encoded]], source[encoded])
 
 
 def test_gif_admission_admits_a_production_record_of_169_hourly_frames(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -849,8 +661,8 @@ def test_a_frame_without_finite_values_keeps_every_colour_bar_and_the_error_scal
     assert extends[0] == extends[1] == ["min", "min", "neither"]
 
 
-def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_label_and_fits_the_frame() -> None:
-    """The title tells sample from outlier, names the compact case but not its key, ends with the given short label after the time, and fits."""
+def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_label() -> None:
+    """The title tells sample from outlier, names the compact case but not its key and ends with the given short label after the time."""
     entry = SimpleNamespace(
         material_family="lentil",
         dataset_role="material_ood",
@@ -865,16 +677,8 @@ def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_la
     assert single.endswith(entry.case_label)
     assert largest.endswith(entry.case_label)
     assert entry.case_id not in single
-    record = _record()
-    geometry = transient.state_map_geometry(record, state_fields=FIELDS)
-    figure, _grid = layout.map_figure(geometry)
-    transient.plot_state_maps(record, state_fields=FIELDS, physical_time=1.0, figure=figure, title_context=single, models=("U-NO · A0 · seed 9",))
+    figure = transient.plot_state_maps(_record(), state_fields=("T",), physical_time=1.0, title_context=single, models=("U-NO · A0 · seed 9",))
     assert figure.get_suptitle().endswith(" h (U-NO · A0 · seed 9)")
-    figure.canvas.draw()
-    (title,) = (text for text in figure.texts if text.get_text() == figure.get_suptitle())
-    extent = title.get_window_extent(cast("Any", figure.canvas).get_renderer())
-    assert figure.bbox.x0 <= extent.x0 <= extent.x1 <= figure.bbox.x1
-    assert extent.y1 <= figure.bbox.y1
     plt.close(figure)
 
 

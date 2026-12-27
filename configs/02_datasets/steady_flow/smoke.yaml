@@ -1,21 +1,12 @@
-# Role: Dataset plan of the acceptance smoke: the first points of the fixed designs; run after every infrastructure change. Edit: never; the acceptance binds this file by hash.
+# Role: Dataset plan of the acceptance smoke: the first points of the reduced plan's designs, never a production case; run after every infrastructure change. Edit: never; the acceptance binds this file by hash.
 schema_kind: dataset_plan
 task: steady_flow
 materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design.
   lentil: {role: id, train: 1, validation: 1, test: 1, parameter_ood: 1}
   chickpea: {role: id, train: 1, validation: 1, test: 1, parameter_ood: 1}
   kidney_bean: {role: ood, test: 2}
-parameter_ood_units:  # The list of the production plan, so that point 0 is the same case in both plans.
-  - kappa_cv
-  - bed.structure.coarse_len_rel
-  - bed.structure.fine_len_x_rel
-  - bed.structure.fine_len_y_rel
-  - bed.structure.coarse_weight
-  - bed.perturbations.amplitude
-  - permeability.anisotropy.ratio_excess
-  - pressure_bc.plateau_width
 generation:
-  seed_base: 9300  # Generation root of the steady task; every design seed derives from it, the material and the design kind.
+  seed_base: 9360  # Root of the reduced and smoke plans, apart from the production root 9300, so no production case is seen early; every design seed derives from it, the material and the design kind.
   minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml

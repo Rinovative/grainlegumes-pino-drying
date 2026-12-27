@@ -7,7 +7,7 @@ Responsibilities:
   - Evaluate a piecewise-linear schedule and its exact mean over intervals
   - Find the first linearly interpolated crossing of a sampled series through a limit, the one time-to-target rule
   - Build a stored series' axis (every regular state, then the exact stop when one is stored) and find its first
-    crossing there, the one reached rule of Generation status, the Dataset completion record and the field-test gate
+    crossing there, the one reached rule of Generation status and the Dataset completion record
 
 Design principles:
   - Physical time in hours is the only time coordinate; step counts are derived, never configured

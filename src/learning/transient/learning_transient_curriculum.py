@@ -6,9 +6,9 @@ Responsibilities:
   - Persist private random sampling state at update-group boundaries
   - Bind A0, B, and A1 comparison arms to immutable teacher-handoff and B-receipt evidence
   - Account completed optimizer work: steps, microbatches, transitions, peak memory and validation time
-  - Admit a completed stage's terminal controller and curriculum values against its final history record
 
 Design principles:
+  - The specification digest binds a stage's semantics, so restored state holds values only
   - Curriculum progress is the stage budget fraction committed before an update group, in B its supervised transitions
   - Horizons are configured and reported in hours; draws, caps and origins are model calls on one chain at its step
   - One conversion turns horizons into whole calls of a step, at least one each, for validation and draws alike
@@ -26,38 +26,23 @@ import hashlib
 import itertools
 import json
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, ClassVar, Final, Literal, overload
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 import torch
 
 from src import domain
 from src.learning.models import learning_models_factory as model_factory
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
 TrainingStage = Literal["stage_a_teacher_forcing", "stage_b_self_fed"]
 ComparisonArm = Literal["A0", "B", "A1"]
 DEFAULT_ROLLOUT_LENGTHS_H: Final = (2.0, 4.0, 8.0, 16.0, 32.0)
 DEFAULT_MILESTONE_FRACTIONS: Final = (0.0, 0.2, 0.4, 0.6, 0.8)
-# Immutable controller semantics shared by checkpoint admission and the stage digest.
+# Immutable controller semantics, bound by the stage digest; the other fields are the stage's completed work and selection.
 _CONTROLLER_IDENTITY_FIELDS: Final = ("arm", "stage", "config_digest", "teacher_handoff", "matched_receipt_sha256")
-_SHA256_LENGTH: Final = 64
-# Every other terminal controller and curriculum value is kept in each completed-epoch history record under its adapter
-# telemetry name, which is the value's own name unless renamed here.
-_TERMINAL_VALUES_NOT_IN_HISTORY: Final = frozenset({"arm", "stage", "matched_receipt_sha256"})
-_TERMINAL_HISTORY_RENAMES: Final = {
-    "active_stage": "curriculum_active_stage",
-    "max_horizon_h": "curriculum_max_horizon_h",
-    "draw_index": "curriculum_draw_index",
-}
-
-
-def _sha256(value: Any, *, label: str) -> str:
-    """Require one lowercase SHA-256 digest."""
-    if not isinstance(value, str) or len(value) != _SHA256_LENGTH or any(character not in "0123456789abcdef" for character in value):
-        msg = f"{label} must be a lowercase 64-character SHA-256 digest."
-        raise ValueError(msg)
-    return value
 
 
 def _positive_int(value: Any, *, label: str) -> int:
@@ -76,22 +61,8 @@ def _nonnegative_int(value: Any, *, label: str) -> int:
     return value
 
 
-@overload
-def _finite_nonnegative(value: Any, *, label: str, allow_none: Literal[False] = False) -> float: ...
-
-
-@overload
-def _finite_nonnegative(value: Any, *, label: str, allow_none: Literal[True]) -> float | None: ...
-
-
-@overload
-def _finite_nonnegative(value: Any, *, label: str, allow_none: bool) -> float | None: ...
-
-
-def _finite_nonnegative(value: Any, *, label: str, allow_none: bool = False) -> float | None:
-    """Require one finite nonnegative float or an admitted null."""
-    if value is None and allow_none:
-        return None
+def _finite_nonnegative(value: Any, *, label: str) -> float:
+    """Require one finite nonnegative float."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0.0:
         msg = f"{label} must be a finite non-negative number."
         raise ValueError(msg)
@@ -104,30 +75,9 @@ def _canonical_digest(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _validate_controller_state(state: Mapping[str, Any]) -> None:
-    """Apply the controller's arm, stage, receipt and work-counter rules that need no handoff or digest identity."""
-    if state["arm"] not in {"A0", "B", "A1"} or state["stage"] not in {"stage_a_teacher_forcing", "stage_b_self_fed"}:
-        msg = "Transient comparison arm or stage is unsupported."
-        raise ValueError(msg)
-    if state["stage"] == "stage_b_self_fed" and state["arm"] != "B":
-        msg = "Self-fed Stage B requires arm B."
-        raise ValueError(msg)
-    if state["stage"] == "stage_a_teacher_forcing" and state["arm"] == "B":
-        msg = "Arm B requires self-fed Stage B."
-        raise ValueError(msg)
-    _finite_nonnegative(state["validation_seconds"], label="validation_seconds")
-    for label in ("post_handoff_optimizer_steps", "processed_target_transitions", "forward_transitions"):
-        _nonnegative_int(state[label], label=label)
-    if state["arm"] == "A1":
-        _sha256(state["matched_receipt_sha256"], label="matched_receipt_sha256")
-    elif state["matched_receipt_sha256"] is not None:
-        msg = "Only A1 trains for a B receipt's supervised transitions."
-        raise ValueError(msg)
-
-
 @dataclass(frozen=True, slots=True)
 class TeacherHandoffIdentity:
-    """Bind matched continuation arms to immutable teacher provenance."""
+    """Bind matched continuation arms to immutable teacher provenance, taken from their validated handoff manifest."""
 
     source_run_name: str
     source_checkpoint_sha256: str
@@ -135,48 +85,6 @@ class TeacherHandoffIdentity:
     task_contract_sha256: str
     tensorizer_sha256: str
     model_kind: str
-
-    def __post_init__(self) -> None:
-        """Reject incomplete handoff identity fields."""
-        for label in ("source_run_name", "model_kind"):
-            value = getattr(self, label)
-            if not isinstance(value, str) or not value:
-                msg = f"{label} must be a non-empty string."
-                raise ValueError(msg)
-        for label in ("source_checkpoint_sha256", "source_scaling_sha256", "task_contract_sha256", "tensorizer_sha256"):
-            _sha256(getattr(self, label), label=label)
-
-    @property
-    def digest(self) -> str:
-        """Return the immutable teacher identity digest."""
-        return _canonical_digest(self.as_dict())
-
-    def as_dict(self) -> dict[str, str | int]:
-        """Return strict serializable handoff evidence."""
-        return {
-            "source_run_name": self.source_run_name,
-            "source_checkpoint_sha256": self.source_checkpoint_sha256,
-            "source_scaling_sha256": self.source_scaling_sha256,
-            "task_contract_sha256": self.task_contract_sha256,
-            "tensorizer_sha256": self.tensorizer_sha256,
-            "model_kind": self.model_kind,
-        }
-
-    @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> TeacherHandoffIdentity:
-        """Admit exact serialized handoff evidence."""
-        expected = {
-            "source_run_name",
-            "source_checkpoint_sha256",
-            "source_scaling_sha256",
-            "task_contract_sha256",
-            "tensorizer_sha256",
-            "model_kind",
-        }
-        if not isinstance(value, Mapping) or set(value) != expected:
-            msg = "Teacher handoff evidence does not match the current strict schema."
-            raise ValueError(msg)
-        return cls(**{key: value[key] for key in expected})
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,11 +154,6 @@ class RolloutCurriculum:
         """Return strict serializable curriculum semantics."""
         return {"lengths_h": list(self.lengths_h), "milestone_fractions": list(self.milestone_fractions)}
 
-    @property
-    def digest(self) -> str:
-        """Return the immutable curriculum semantic digest."""
-        return _canonical_digest(self.as_dict())
-
 
 @dataclass(slots=True)
 class RolloutCurriculumState:
@@ -262,7 +165,6 @@ class RolloutCurriculumState:
     active_stage: int = 0
     max_horizon_h: float = DEFAULT_ROLLOUT_LENGTHS_H[0]
     progress: float = 0.0
-    completed_milestones: tuple[int, ...] = ()
 
     @classmethod
     def create(cls, curriculum: RolloutCurriculum, *, seed: int) -> RolloutCurriculumState:
@@ -299,9 +201,6 @@ class RolloutCurriculumState:
         self.progress = float(progress)
         self.active_stage = self.curriculum.active_stage(progress)
         self.max_horizon_h = self.curriculum.lengths_h[self.active_stage]
-        self.completed_milestones = tuple(
-            index for index, milestone in enumerate(self.curriculum.milestone_fractions) if progress + 1.0e-12 >= milestone
-        )
         return tuple(draws)
 
     def _sample_origin(self, *, available_length: int, horizon: int) -> int:
@@ -321,56 +220,22 @@ class RolloutCurriculumState:
         return int(torch.randint(low, high + 1, (1,), generator=self.generator).item())
 
     def state_dict(self) -> dict[str, Any]:
-        """Return exact CPU generator and curriculum continuation state."""
+        """Return exact CPU generator and curriculum continuation state; the stage digest binds the curriculum itself."""
         return {
-            "curriculum": self.curriculum.as_dict(),
-            "curriculum_digest": self.curriculum.digest,
             "generator_state": self.generator.get_state().tolist(),
             "draw_index": self.draw_index,
             "active_stage": self.active_stage,
             "max_horizon_h": self.max_horizon_h,
             "progress": self.progress,
-            "completed_milestones": list(self.completed_milestones),
         }
 
     def load_state_dict(self, value: Mapping[str, Any]) -> None:
-        """Restore only matching strict curriculum state."""
-        required = {
-            "curriculum",
-            "curriculum_digest",
-            "generator_state",
-            "draw_index",
-            "active_stage",
-            "max_horizon_h",
-            "progress",
-            "completed_milestones",
-        }
-        if (
-            not isinstance(value, Mapping)
-            or set(value) != required
-            or value["curriculum"] != self.curriculum.as_dict()
-            or value["curriculum_digest"] != self.curriculum.digest
-        ):
-            msg = "Saved curriculum state does not match the configured curriculum."
-            raise ValueError(msg)
-        state = torch.tensor(value["generator_state"], dtype=torch.uint8)
-        self.generator.set_state(state)
-        self.draw_index = _nonnegative_int(value["draw_index"], label="draw_index")
-        self.active_stage = _nonnegative_int(value["active_stage"], label="active_stage")
-        max_horizon_h = value["max_horizon_h"]
-        if max_horizon_h not in self.curriculum.lengths_h:
-            msg = "max_horizon_h must be one of the curriculum lengths_h."
-            raise ValueError(msg)
-        self.max_horizon_h = float(max_horizon_h)
-        self.progress = float(_finite_nonnegative(value["progress"], label="progress"))
-        if self.progress > 1.0:
-            msg = "progress must not exceed one."
-            raise ValueError(msg)
-        milestones = value["completed_milestones"]
-        if not isinstance(milestones, list) or any(not isinstance(index, int) for index in milestones):
-            msg = "completed_milestones must be an integer list."
-            raise ValueError(msg)
-        self.completed_milestones = tuple(milestones)
+        """Restore a state of this curriculum."""
+        self.generator.set_state(torch.tensor(value["generator_state"], dtype=torch.uint8))
+        self.draw_index = value["draw_index"]
+        self.active_stage = value["active_stage"]
+        self.max_horizon_h = value["max_horizon_h"]
+        self.progress = value["progress"]
 
 
 @dataclass(slots=True)
@@ -392,16 +257,16 @@ class MatchedComputeController:
     matched_receipt_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        """Validate immutable arm, identity and work-counter semantics."""
-        _validate_controller_state({name: getattr(self, name) for name in self.__dataclass_fields__})
-        _sha256(self.config_digest, label="config_digest")
-        if self.arm == "A0" and self.teacher_handoff is not None:
-            msg = "A0 must remain unmatched and cannot consume a teacher handoff."
+        """Require the stage, teacher handoff and B receipt that the comparison arm trains with."""
+        if (self.arm == "B") != (self.stage == "stage_b_self_fed"):
+            msg = "Exactly arm B trains self-fed Stage B."
             raise ValueError(msg)
-        if self.arm in {"B", "A1"} and not isinstance(self.teacher_handoff, TeacherHandoffIdentity):
-            msg = "B and A1 arms require immutable teacher-handoff identity."
+        if (self.arm == "A0") != (self.teacher_handoff is None):
+            msg = "Exactly B and A1 continue from a teacher handoff."
             raise ValueError(msg)
-        _nonnegative_int(self.microbatches, label="microbatches")
+        if (self.arm == "A1") != (self.matched_receipt_sha256 is not None):
+            msg = "Exactly A1 trains for a B receipt's supervised transitions."
+            raise ValueError(msg)
 
     def record_completed_work(
         self,
@@ -412,54 +277,32 @@ class MatchedComputeController:
         peak_cuda_memory_bytes: int | None = None,
     ) -> None:
         """Account one completed optimizer group's logical transition evidence; its time is on the stage budget's clock."""
-        _nonnegative_int(microbatches, label="microbatches")
-        _nonnegative_int(processed_target_transitions, label="processed_target_transitions")
-        _nonnegative_int(forward_transitions, label="forward_transitions")
         self.post_handoff_optimizer_steps += 1
         self.microbatches += microbatches
         self.processed_target_transitions += processed_target_transitions
         self.forward_transitions += forward_transitions
         if peak_cuda_memory_bytes is not None:
-            self.peak_cuda_memory_bytes = max(
-                self.peak_cuda_memory_bytes or 0, _nonnegative_int(peak_cuda_memory_bytes, label="peak_cuda_memory_bytes")
-            )
+            self.peak_cuda_memory_bytes = max(self.peak_cuda_memory_bytes or 0, peak_cuda_memory_bytes)
 
     def record_validation_work(self, seconds: float) -> None:
         """Accumulate completed validation wall time outside the optimisation clock."""
-        self.validation_seconds += _finite_nonnegative(seconds, label="validation_seconds")
+        self.validation_seconds += seconds
 
     def record_within_budget_evaluation(self, metric: float, *, epoch_index: int) -> None:
-        """Record one finite selection metric; the loop validates only within the stage budget."""
-        if not math.isfinite(metric):
-            return
-        epoch = _nonnegative_int(epoch_index, label="epoch_index")
+        """Record one eligible selection metric; the loop validates only within the stage budget."""
         if self.best_within_budget_metric is None or metric < self.best_within_budget_metric:
-            self.best_within_budget_metric = float(metric)
-            self.best_within_budget_epoch = epoch
+            self.best_within_budget_metric = metric
+            self.best_within_budget_epoch = epoch_index
 
     def state_dict(self) -> dict[str, Any]:
-        """Return strict checkpointable controller evidence."""
-        values = {name: getattr(self, name) for name in self.__dataclass_fields__}
-        values["teacher_handoff"] = None if self.teacher_handoff is None else self.teacher_handoff.as_dict()
-        return values
+        """Return the checkpointable controller evidence, its identity fields included."""
+        return asdict(self)
 
     def load_state_dict(self, value: Mapping[str, Any]) -> None:
-        """Restore only matching immutable controller semantics."""
-        if not isinstance(value, Mapping):
-            msg = "Saved transient budget state must be a mapping."
-            raise TypeError(msg)
-        if set(value) != set(self.state_dict()):
-            msg = "Saved transient budget state does not match the strict schema."
-            raise ValueError(msg)
-        candidate = dict(value)
-        handoff = candidate["teacher_handoff"]
-        candidate["teacher_handoff"] = None if handoff is None else TeacherHandoffIdentity.from_mapping(handoff)
-        restored = MatchedComputeController(**candidate)
-        if any(getattr(restored, name) != getattr(self, name) for name in _CONTROLLER_IDENTITY_FIELDS):
-            msg = "Saved transient budget state conflicts with configured semantic identity."
-            raise ValueError(msg)
+        """Restore the completed work and selection; the stage digest already matched the identity fields."""
         for name in self.__dataclass_fields__:
-            setattr(self, name, getattr(restored, name))
+            if name not in _CONTROLLER_IDENTITY_FIELDS:
+                setattr(self, name, value[name])
 
 
 @dataclass(frozen=True, slots=True)
@@ -522,12 +365,6 @@ class TransientTrainingSpec:
         if self.stage != self.controller.stage:
             msg = "Training specification stage must match its compute controller."
             raise ValueError(msg)
-        if self.stage == "stage_a_teacher_forcing" and self.controller.arm not in {"A0", "A1"}:
-            msg = "Stage A supports only the A0 or A1 arms."
-            raise ValueError(msg)
-        if self.stage == "stage_b_self_fed" and self.controller.arm != "B":
-            msg = "Stage B requires the B comparison arm."
-            raise ValueError(msg)
 
     def window_calls(self, step_h: float) -> int | None:
         """
@@ -549,6 +386,7 @@ class TransientTrainingSpec:
     @property
     def digest(self) -> str:
         """Return immutable task-stage semantic identity excluding mutable work."""
+        controller = self.controller.state_dict()
         return _canonical_digest(
             {
                 "stage": self.stage,
@@ -557,48 +395,6 @@ class TransientTrainingSpec:
                 "curriculum_seed": self.curriculum_seed,
                 "time_steps_h": list(self.time_steps_h),
                 "trajectory_window_h": self.trajectory_window_h,
-                "controller_identity": {
-                    key: getattr(self.controller, key)
-                    if key != "teacher_handoff"
-                    else (None if self.controller.teacher_handoff is None else self.controller.teacher_handoff.as_dict())
-                    for key in _CONTROLLER_IDENTITY_FIELDS
-                },
+                "controller_identity": {key: controller[key] for key in _CONTROLLER_IDENTITY_FIELDS},
             }
         )
-
-
-def validate_terminal_evidence(
-    controller: Mapping[str, Any],
-    curriculum: Mapping[str, Any],
-    *,
-    final_record: Mapping[str, float],
-) -> None:
-    """
-    Admit the terminal controller and curriculum values that a completed stage records.
-
-    Parameters
-    ----------
-    controller : Mapping[str, Any]
-        Terminal controller values without the handoff and digest identity, which the stage checkpoint binds.
-    curriculum : Mapping[str, Any]
-        Terminal ``active_stage``, ``max_horizon_h`` and ``draw_index`` of a Stage B; empty for Stage A, which has no curriculum.
-    final_record : Mapping[str, float]
-        Last admitted completed-epoch history record; empty when the history holds none.
-
-    Raises
-    ------
-    ValueError
-        If a value breaks the controller's state rules or disagrees with the final record.
-
-    Notes
-    -----
-    The adapter telemetry records only non-null values, so a recorded value absent from the
-    final record must be null. The stage budget's completion is the checkpoint's own evidence.
-
-    """
-    _validate_controller_state(controller)
-    for key, value in {**controller, **curriculum}.items():
-        name = _TERMINAL_HISTORY_RENAMES.get(key, key)
-        if key not in _TERMINAL_VALUES_NOT_IN_HISTORY and final_record.get(f"transient/{name}") != value:
-            msg = f"Terminal {key} disagrees with the final completed-epoch history record."
-            raise ValueError(msg)

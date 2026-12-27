@@ -7,8 +7,8 @@ Responsibilities:
     the seed in either run order, a run lacking another's token by that token («without rev-1»), the facets they share forming
     the subtitle and the left-out ones the run key, which a custom-named run gets no line in, that a custom name stays exact
     while an automatic label meeting it takes a separating facet, and that a table writes subtitle and run key under its title
-  - Check that a transient frame name and a series of several runs name each run and role once, by display names, and that a
-    dataset reads as its material and role in one unit («Chickpea, ID»)
+  - Check that a transient frame name and a series of several runs name each run and role once, by display names, a dataset as
+    its material and role in one unit («Lentil, ID»)
   - Check that table keys read as headings with display units and basis, that a shown table names role, material, family,
     work-unit and status tokens, leaves a missing cell blank and keeps an identity exact
   - Check that the configuration shows the training Dataset short with its exact identity among the details
@@ -134,15 +134,9 @@ def test_a_custom_run_name_replaces_its_label_and_gives_its_run_no_run_key_line(
     assert workspace._comparison_facets(runs, names)[1] == "FNO · A0 · seed 9 · ep-100\nlr-5p3em4: k-32"
 
 
-@pytest.mark.parametrize("dataset", [_DEMO, _DEMO.rsplit("__", 1)[0]], ids=["alike-in-every-facet", "facet-tokens-all-shared"])
-def test_a_custom_name_stays_exact_and_an_automatic_label_meeting_it_takes_a_separating_facet(dataset: str) -> None:
-    """
-    Two FNO A0 alike in every label facet are both «FNO»; the first is named «FNO», so only the second takes a facet.
-
-    The second trains on the first's Dataset or on one whose tokens the first's all hold, which alone would leave it bare.
-    """
+def test_a_custom_name_stays_exact_and_an_automatic_label_meeting_it_takes_a_separating_facet() -> None:
+    """Two FNO A0 alike in every label facet are both «FNO»; the first is named «FNO», so only the second takes a facet."""
     runs = _compared(("fno_m16__seed-9__ep-100__a0", "A0"), ("fno_m16__seed-9__ep-100__a0", "A0"))
-    runs[1].dataset_id = dataset
     labels = workspace._run_labels(runs, compared=True, names={runs[0].run_dir: "FNO"})
     assert labels[0] == "FNO"
     assert labels[1].startswith("FNO · ")
@@ -203,15 +197,13 @@ def test_the_run_level_views_of_a_single_steady_model_name_the_run_by_its_label(
     live = analysis.evaluation.session.EvaluationSession({context.key: context.datasets[label] for context in contexts})
     registry = panel._build_sections(panel._SteadyScope(contexts, session=live, comparison=False, refused_roles={}), comparison=False)
 
-    shown = {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]()
     with analysis.ui.figure_layout.figure_subtitle("seed 9\nFNO: k-16"):  # as inside a comparison panel
-        keyed = {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]()
+        shown = {title: factory for title, factory, _stem in registry["runtime"][0]}["Break-even"]()
 
     assert isinstance(shown, widgets.HTML)  # the fixture records no training work, so the message names the run and what it lacks
     assert f"{label} (no " in shown.value
     assert "ID (no " not in shown.value
-    assert isinstance(keyed, widgets.HTML)
-    assert "seed 9<br>FNO: k-16" in keyed.value  # the subtitle and run key follow the message, as under every table
+    assert "seed 9<br>FNO: k-16" in shown.value  # the subtitle and run key follow the message, as under every table
 
 
 def test_transient_frames_and_their_series_name_each_run_and_role_once_by_display_name() -> None:
@@ -232,12 +224,6 @@ def test_transient_frames_and_their_series_name_each_run_and_role_once_by_displa
         "FNO · A1 · seed 9 · Lentil, ID",
         "FNO · A1 · seed 9 · Kidney bean, Material OOD",
     ]
-
-
-def test_a_dataset_reads_its_material_and_role_as_one_unit() -> None:
-    """«Kidney bean, Material OOD»: the material's display name, a comma and the role's display name, which every view shares."""
-    assert display_labels.material_role_display_label("kidney_bean", "material_ood") == "Kidney bean, Material OOD"
-    assert analysis.presentation.dataset_selection.dataset_label("chickpea", "id") == "Chickpea, ID"
 
 
 @pytest.mark.parametrize(
@@ -276,7 +262,7 @@ def test_a_summary_row_with_an_availability_reason_keeps_its_metric_and_leaves_m
         "physical_relative_h1": None,
     }
     row["normalized_rmse_T"] = 0.25
-    session = SimpleNamespace(dataset_dataframe=lambda: pd.DataFrame([row]))
+    session = SimpleNamespace(field_error_dataframe=lambda: pd.DataFrame([row]))
 
     shown = analysis.evaluation.plots.run_summary.display_table(panel._transient_summary_table(session)).iloc[0]  # type: ignore[arg-type]
 
@@ -287,29 +273,24 @@ def test_a_summary_row_with_an_availability_reason_keeps_its_metric_and_leaves_m
     assert shown["Physical relative H1 [-]"] == ""
 
 
-def test_a_shown_work_table_names_its_tokens_and_keeps_the_run_name_exact() -> None:
-    """Budget unit, unit kind, status and time coverage tokens read as words; the run name, an identity, stays exactly as stored."""
-    work = pd.DataFrame(
-        {
-            "budget_unit": ["supervised_transitions"],
-            "unit_kind": ["transition"],
-            "status": ["no_eligible_checkpoint"],
-            "time_coverage": ["unknown_attempts"],
-            "run_name": ["fno__seed-9"],
-        }
-    )
+def test_a_shown_table_names_its_tokens_and_keeps_numbers_and_the_run_name_exact() -> None:
+    """Stored tokens read as display names and a flag as Yes or No; the count and the run name, an identity, stay exactly as stored."""
+    cells = {  # column: (stored, heading, shown)
+        "dataset_role": ("material_ood", "Role", "Material OOD"),
+        "material_family": ("kidney_bean", "Material", "Kidney bean"),
+        "model_kind": ("uno", "Model family", "U-NO"),
+        "physics_enabled": (True, "Physics loss", "Yes"),
+        "sample_count": (16, "Cases", 16),
+        "budget_unit": ("supervised_transitions", "Budget unit", "Supervised transitions"),
+        "unit_kind": ("transition", "Unit kind", "Transition"),
+        "status": ("no_eligible_checkpoint", "Status", "No eligible checkpoint"),
+        "time_coverage": ("unknown_attempts", "Time coverage", "Unknown attempts"),
+        "run_name": ("fno__seed-9", "Run name", "fno__seed-9"),
+    }
 
-    shown = analysis.evaluation.plots.run_summary.display_table(work)
+    shown = analysis.evaluation.plots.run_summary.display_table(pd.DataFrame({column: [stored] for column, (stored, _head, _text) in cells.items()}))
 
-    assert shown.to_dict("records") == [
-        {
-            "Budget unit": "Supervised transitions",
-            "Unit kind": "Transition",
-            "Status": "No eligible checkpoint",
-            "Time coverage": "Unknown attempts",
-            "Run name": "fno__seed-9",
-        }
-    ]
+    assert shown.to_dict("records") == [{heading: text for _stored, heading, text in cells.values()}]
 
 
 def test_the_configuration_shows_the_training_dataset_short_and_its_exact_identity_in_the_details(tmp_path: Path) -> None:
@@ -322,32 +303,6 @@ def test_the_configuration_shows_the_training_dataset_short_and_its_exact_identi
     assert row["Data · Configured training Dataset"] == display_labels.compact_identity_label(_DEMO)
     assert len(row["Data · Configured training Dataset"]) < len(_DEMO)
     assert row["Runtime/evidence · Configured training Dataset ID"] == _DEMO
-
-
-def test_the_optimizer_betas_read_as_an_ordered_pair_not_a_product(tmp_path: Path) -> None:
-    """AdamW's two decay rates read «(0.9, 0.999)»; «x» stays reserved for spatial sizes such as the spectral modes."""
-    frame, _grid = steady_frame(tmp_path)
-    frame = _configured(
-        frame,
-        {"model": {"kind": "fno", "params": {}}, "optimizer": {"kind": "adamw", "betas": [0.9, 0.999]}, "loss": {"physics": {"enabled": False}}},
-    )
-
-    row = analysis.evaluation.plots.run_summary.build_architecture_table({"FNO": frame}).loc["FNO"].to_dict()
-
-    assert row["Optimization · Betas"] == "(0.9, 0.999)"
-
-
-def test_a_shown_table_names_role_material_and_family_tokens_and_keeps_its_numbers() -> None:
-    """The builders keep raw tokens; the shown table writes their display names and a flag as Yes or No, the count unchanged."""
-    table = pd.DataFrame(
-        {"dataset_role": ["material_ood"], "material_family": ["kidney_bean"], "model_kind": ["uno"], "physics_enabled": [True], "sample_count": [16]}
-    )
-
-    shown = analysis.evaluation.plots.run_summary.display_table(table)
-
-    assert shown.to_dict("records") == [
-        {"Role": "Material OOD", "Material": "Kidney bean", "Model family": "U-NO", "Physics loss": "Yes", "Cases": 16}
-    ]
 
 
 def test_a_physics_informed_run_reads_pi_family_in_the_steady_summary_and_work_tables(tmp_path: Path) -> None:
@@ -381,87 +336,42 @@ def test_the_physical_group_errors_of_the_summary_name_their_units(tmp_path: Pat
     assert {"Normalized group RMSE pressure [-]", "Normalized group RMSE velocity [-]"} <= headings
 
 
-def test_the_work_table_shows_counts_as_whole_numbers_and_every_other_quantity_in_one_notation() -> None:
-    """A count of 249 700 transitions reads «249,700», never «2.497e+05», a large count exactly; seconds and fractions take three digits."""
+def test_the_work_table_shows_counts_whole_and_every_measured_quantity_with_three_digits_in_one_notation() -> None:
+    """A count of 249 700 transitions reads «249,700», never «2.497e+05»; seconds take three digits whatever their stored type and size."""
     work = pd.DataFrame(
         {
-            "optimizer_steps": [249700.0],
-            "supervised_transitions": [249700],
-            "full_set_transitions": [2**53 + 1],
-            "overrun": [0.25],
-            "total_seconds": [1234.5678],
-            "attempted_seconds": [4321.0],
+            "optimizer_steps": [249700.0, 100.0],
+            "supervised_transitions": [249700, 100],
+            "overrun": [0.25, 0.5],
+            "total_seconds": [9605.4, 10110.2],
+            "attempted_seconds": [4321, 4322],
         },
-        index=pd.Index(["Run"]),
+        index=pd.Index(["Run A", "Run B"]),
     )
 
     html = analysis.evaluation.plots.run_summary.show_work_table(work).children[1].value  # type: ignore[attr-defined]
 
     assert html.count("249,700") == 2
-    assert "9,007,199,254,740,993" in html
-    assert "e+05" not in html
-    assert "1230" in html
+    for seconds in ("9610", "10100"):
+        assert f">{seconds}<" in html
+    assert html.count(">4320<") == 2  # never the count format «4,321»
     assert "0.250" in html
-    assert "4320" in html  # seconds are no count: three digits like every other measured quantity
-
-
-def test_a_quantity_of_the_work_table_reads_in_one_notation_across_its_runs() -> None:
-    """Seconds of 9605 and 10 110 stand as three digits in one row, never «9605» beside «1.011e+04»."""
-    work = pd.DataFrame({"total_seconds": [9605.4, 10110.2], "supervised_transitions": [100, 250000]}, index=pd.Index(["Run A", "Run B"]))
-
-    html = analysis.evaluation.plots.run_summary.show_work_table(work).children[1].value  # type: ignore[attr-defined]
-
-    assert "9610" in html
-    assert "10100" in html
     assert "e+" not in html
 
 
-def test_integer_typed_seconds_of_the_work_table_read_like_float_seconds() -> None:
-    """Seconds are a measurement: stored whole (4321, 4322) they take three digits as float seconds do, never the count format «4,321»."""
-    for seconds in ([4321, 4322], [4321.0, 4322.0]):
-        work = pd.DataFrame({"total_seconds": seconds, "optimizer_steps": [100, 200]}, index=pd.Index(["Run A", "Run B"]))
-
-        html = analysis.evaluation.plots.run_summary.show_work_table(work).children[1].value  # type: ignore[attr-defined]
-
-        assert html.count(">4320<") == len(seconds), seconds
-        assert "4,32" not in html, seconds
-
-
-def test_the_runtime_table_writes_its_speedups_with_three_digits_and_the_multiplication_sign(tmp_path: Path) -> None:
-    """A speed-up cell of the steady runtime table is the ratio of sums of the timing report, three digits and the sign."""
-    frame, _grid = steady_frame(tmp_path)
-    ratio = analysis.evaluation.plots.run_summary.build_runtime_table({"ID": frame}).filter(like=" [-]").to_numpy(dtype=float)[0, 0]
-
-    html = analysis.evaluation.plots.run_summary.plot_runtime_table(datasets={"ID": frame}).children[1].value  # type: ignore[attr-defined]
-
-    assert f"{analysis.ui.plot_layout.significant(float(ratio))}\N{MULTIPLICATION SIGN}" in html
-
-
-def test_the_runtime_table_leaves_out_the_role_only_when_every_row_label_already_names_it(tmp_path: Path) -> None:
-    """Rows labelled «ID» need no Role column; a run label that does not name the role keeps it, and a mixed table blanks the repeat."""
+def test_a_table_leaves_out_the_role_only_when_every_row_label_already_names_it(tmp_path: Path) -> None:
+    """Rows labelled «Lentil, ID» or «ID» need no Role column; a run label without the role keeps it, and a mixed table blanks the repeat."""
     plots = analysis.evaluation.plots.run_summary
     frame, _grid = steady_frame(tmp_path)
 
-    named = plots.plot_runtime_table(datasets={"ID": frame}).children[1].value  # type: ignore[attr-defined]
-    unnamed = plots.plot_runtime_table(datasets={"FNO · seed 9": frame}).children[1].value  # type: ignore[attr-defined]
+    for plot, label in ((plots.plot_runtime_table, "ID"), (plots.plot_run_summary_table, "Lentil, ID")):
+        named = plot(datasets={label: frame}).children[1].value  # type: ignore[attr-defined]
+        unnamed = plot(datasets={"FNO · seed 9": frame}).children[1].value  # type: ignore[attr-defined]
+        assert ">Role<" not in named
+        assert ">Role<" in unnamed
     mixed = plots.plot_runtime_table(datasets={"ID": frame, "FNO · seed 9": frame}).children[1].value  # type: ignore[attr-defined]
-
-    assert ">Role<" not in named
-    assert ">Role<" in unnamed
     assert ">Role<" in mixed
     assert mixed.count(">ID<") == 2  # the «ID» row label and the role of the run-labelled row, not a third repeat
-
-
-def test_the_summary_table_leaves_out_the_role_when_every_dataset_label_already_ends_in_it(tmp_path: Path) -> None:
-    """Rows labelled «Lentil, ID» need no Role column; a run label that does not name the role keeps it."""
-    plots = analysis.evaluation.plots.run_summary
-    frame, _grid = steady_frame(tmp_path)
-
-    named = plots.plot_run_summary_table(datasets={"Lentil, ID": frame}).children[1].value  # type: ignore[attr-defined]
-    unnamed = plots.plot_run_summary_table(datasets={"FNO · seed 9": frame}).children[1].value  # type: ignore[attr-defined]
-
-    assert ">Role<" not in named
-    assert ">Role<" in unnamed
 
 
 _ARCHITECTURE = {"hidden_channels": 32, "n_layers": 4, "in_channels": 7, "out_channels": 3}
@@ -482,17 +392,20 @@ def test_a_steady_configuration_shows_every_setting_once_in_its_place_under_its_
     counts stand between the architecture and the data; the shown table puts every setting once under its group, in group order.
     """
     frames = {}
-    for label, physics, digests in (("A", False, ("a", "b")), ("B", True, ("e", "f"))):
+    for label, physics, count, digests in (("A", False, 249700, ("a", "b")), ("B", True, 249701, ("e", "f"))):
         (tmp_path / label).mkdir()
         frame, _grid = steady_frame(tmp_path / label)
 
-        def own_run(provenance: dict[str, Any], label: str = label, physics: bool = physics, digests: tuple[str, str] = digests) -> None:
-            provenance["model"].update(architecture=dict(_ARCHITECTURE), physics_enabled=physics)
+        def own_run(
+            provenance: dict[str, Any], label: str = label, physics: bool = physics, count: int = count, digests: tuple[str, str] = digests
+        ) -> None:
+            counts = {"total": count, "trainable": count}
+            provenance["model"].update(architecture=dict(_ARCHITECTURE), physics_enabled=physics, parameter_counts=counts)
             provenance["run"].update(name=f"steady-{label}", effective_config_digest=digests[0] * 64, best_checkpoint_sha256=digests[1] * 64)
 
         config = {
             "model": {"kind": "fno", "params": dict(_ARCHITECTURE)},
-            "optimizer": {"kind": "adamw"},
+            "optimizer": {"kind": "adamw", "lr": 0.0001, "betas": [0.9, 0.999]},
             "loss": {"physics": dict(_PHYSICS) if physics else {}},
             "run": {"seed": 9},
         }
@@ -509,6 +422,8 @@ def test_a_steady_configuration_shows_every_setting_once_in_its_place_under_its_
         ("Data · Input channels", "7", "7"),
         ("Data · Output channels", "3", "3"),
         ("Optimization · Optimizer", "AdamW", "AdamW"),
+        ("Optimization · Learning rate", "1.00e\N{MINUS SIGN}04", "1.00e\N{MINUS SIGN}04"),
+        ("Optimization · Betas", "(0.9, 0.999)", "(0.9, 0.999)"),  # an ordered pair, not a product
         ("Physics-informed loss · Enabled", "No", "Yes"),
         ("Physics-informed loss · Momentum residual weight", "\N{EN DASH}", "0.100"),
         ("Physics-informed loss · Momentum residual schedule", "\N{EN DASH}", "linear: 0 → target over 20 % of the budget; target thereafter"),
@@ -518,8 +433,8 @@ def test_a_steady_configuration_shows_every_setting_once_in_its_place_under_its_
         ("Physics-informed loss · Pressure-boundary schedule", "\N{EN DASH}", "linear: target active from epoch 0"),
         ("Physics-informed loss · Derivative operator", "\N{EN DASH}", "Physical"),
         ("Physics-informed loss · Interior crop", "\N{EN DASH}", "2"),  # an integer setting only «B» has stays whole
-        ("Runtime/evidence · Total parameters", "8", "8"),
-        ("Runtime/evidence · Trainable parameters", "8", "8"),
+        ("Runtime/evidence · Total parameters", "249,700", "249,701"),  # whole counts, never both «2.50e+05»
+        ("Runtime/evidence · Trainable parameters", "249,700", "249,701"),
         ("Runtime/evidence · Seed", "9", "9"),
         ("Runtime/evidence · Config digest", "a" * 64, "e" * 64),
         ("Runtime/evidence · Checkpoint digest", "b" * 64, "f" * 64),
@@ -607,27 +522,6 @@ def test_the_configuration_shows_tokens_as_names_and_absent_values_as_a_dash_or_
         "Runtime/evidence · Requested device": ["CUDA", "CPU"],
         "Physics-informed loss · Enabled": ["Yes", "No"],
     }  # no row for the positional embedding, which no run has
-
-
-def test_the_configuration_writes_each_setting_across_its_runs_so_adjacent_parameter_counts_stay_exact(tmp_path: Path) -> None:
-    """Trainable counts of 249 700 and 249 701 read whole beside a learning rate of 0.0001, never both «2.50e+05»: a setting is one quantity."""
-    frames = {}
-    for label, count in (("A", 249700), ("B", 249701)):
-        (tmp_path / label).mkdir()
-        frame, _grid = steady_frame(tmp_path / label)
-
-        def own_run(provenance: dict[str, Any], label: str = label, count: int = count) -> None:
-            provenance["model"]["parameter_counts"] = {"total": count, "trainable": count}
-            provenance["run"].update(name=f"steady-{label}", effective_config_digest=label.lower() * 64)
-
-        config = {"model": {"kind": "fno", "params": {}}, "optimizer": {"kind": "adamw", "lr": 0.0001}, "loss": {"physics": {"enabled": False}}}
-        frames[label] = _configured(edited(frame, own_run), config)
-
-    html = analysis.evaluation.plots.run_summary.plot_architecture_table(datasets=frames).children[1].value  # type: ignore[attr-defined]
-
-    assert (html.count(">249,700<"), html.count(">249,701<")) == (2, 2)  # the total and the trainable count of each run, exactly
-    assert "e+05" not in html
-    assert ">1.00e\N{MINUS SIGN}04<" in html
 
 
 def test_a_frame_names_only_its_three_stored_roles_and_any_other_or_missing_role_reads_unspecified() -> None:

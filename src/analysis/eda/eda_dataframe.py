@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -33,16 +33,6 @@ from src.analysis.presentation import analysis_presentation_tables as presentati
 from . import eda_tables as tables
 
 _SPATIAL_DIMENSIONS = 2
-_REQUIRED_SOURCE_KEYS: Final = (
-    "total_discovered_case_count",
-    "failed_case_count",
-    "incomplete_case_count",
-    "invalid_case_count",
-    "exclusion_reasons",
-    "case_accounting_scope",
-    "analysis_representation",
-    "dataset_backend",
-)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -50,14 +40,6 @@ if TYPE_CHECKING:
 
     from src.analysis.eda.eda_sources import GeneratedOutputEDABatch
     from src.domain.tasks.domain_task_spec import TaskSpec
-
-
-def _require_source_keys(loaded: dict[str, Any], *, batch_name: str) -> None:
-    """Require every source to report its case accounting and labels; a missing count is never read as zero."""
-    missing = [key for key in _REQUIRED_SOURCE_KEYS if key not in loaded]
-    if missing:
-        message = f"EDA source {batch_name!r} does not report {missing}; a source without such cases must state 0 explicitly."
-        raise ValueError(message)
 
 
 def _batch_identity(loaded: dict[str, Any]) -> Mapping[str, Any] | None:
@@ -75,7 +57,6 @@ def _transient_dataframe(
     """Build one nested completed-case table without flattening trajectories."""
     from . import eda_transient as transient  # noqa: PLC0415
 
-    _require_source_keys(loaded, batch_name=batch_name)
     sample_ids = loaded["sample_ids"]
     rows = loaded["rows"]
     available = int(loaded["available_case_count"])
@@ -129,7 +110,6 @@ def _transient_dataframe(
             total_discovered_case_count=int(loaded["total_discovered_case_count"]),
             failed_case_count=int(loaded["failed_case_count"]),
             incomplete_case_count=int(loaded["incomplete_case_count"]),
-            invalid_case_count=int(loaded["invalid_case_count"]),
             exclusion_reasons=MappingProxyType(dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded})),
             case_accounting_scope=str(loaded["case_accounting_scope"]),
             spatial_shape=tuple(np.asarray(frame.iloc[0]["state_trajectories"][state_names[0]]).shape[1:]),
@@ -157,7 +137,6 @@ def _steady_dataframe(
     task: TaskSpec,
 ) -> tuple[tables.EDATable, list[str]]:
     """Build one steady-flow table with shared derived-field and accounting semantics."""
-    _require_source_keys(loaded, batch_name=batch_name)
     sample_ids = loaded["sample_ids"]
     rows = loaded["rows"]
     available = int(loaded["available_case_count"])
@@ -191,7 +170,6 @@ def _steady_dataframe(
             total_discovered_case_count=int(loaded["total_discovered_case_count"]),
             failed_case_count=int(loaded["failed_case_count"]),
             incomplete_case_count=int(loaded["incomplete_case_count"]),
-            invalid_case_count=int(loaded["invalid_case_count"]),
             exclusion_reasons=MappingProxyType(dict(loaded["exclusion_reasons"]) | ({} if excluded == 0 else {"bounded_prefix": excluded})),
             case_accounting_scope=str(loaded["case_accounting_scope"]),
             analysis_representation=str(loaded["analysis_representation"]),
@@ -298,10 +276,9 @@ def load_published_dataset_frame(
             "rows": rows,
             "available_case_count": len(identities),
             "total_discovered_case_count": len(identities),
-            # A published package holds admitted cases only: this path defines no failed, incomplete or invalid ones.
+            # A published package holds admitted cases only: this path defines no failed or incomplete ones.
             "failed_case_count": 0,
             "incomplete_case_count": 0,
-            "invalid_case_count": 0,
             "exclusion_reasons": {},
             "generated_batch_identity": None,
             "manifest_sha256": manifest["dataset_digest"],
@@ -366,7 +343,7 @@ def generate_eda_dataframe_from_completed_cases(
             stored = row.pop("stored_case")
             rows.append(row | {"inlet_conditioning": {"schedule": stored.schedule, "T_amb": float(stored.T_amb)}})
         elif task.id == "steady_flow":
-            _shape, inputs, outputs, metadata, source, _fingerprint = datasets.packages.generated_batch.interpret_admitted_source_case(
+            _shape, inputs, outputs, metadata, source = datasets.packages.generated_batch.interpret_admitted_source_case(
                 admitted,
                 package_case_id=case.case_id,
                 task=task,
@@ -389,7 +366,6 @@ def generate_eda_dataframe_from_completed_cases(
         "total_discovered_case_count": batch.discovered_case_count,
         "failed_case_count": batch.failed_case_count,
         "incomplete_case_count": batch.incomplete_case_count,
-        "invalid_case_count": batch.invalid_case_count,
         "exclusion_reasons": {},
         "case_accounting_scope": "generation_source_campaign_candidates",
         "task": task,
@@ -449,7 +425,6 @@ def published_tensor_values(
     if view_id is None or case_id not in frame.rows.index:
         message = "Published tensor inspection requires an admitted package and exact case."
         raise ValueError(message)
-    inspection = datasets.contracts.views.inspect_contract(view_id)
     row = frame.rows.loc[case_id]
     transient = view_id == "transient_drying"
     start = end = 0
@@ -471,11 +446,8 @@ def published_tensor_values(
         message = "Steady tensor inspection has no stored positions."
         raise ValueError(message)
     results = []
-    for group in inspection.groups:
-        # The inlet schedule is the case's node table the boundary rows derive from, not a pair tensor.
-        if group.purpose == "archive" or group.name == "inlet_schedule":
-            continue
-        for index, field in enumerate(group.fields):
+    for group, purpose, fields in datasets.contracts.views.sample_tensor_groups(view_id):
+        for index, field in enumerate(fields):
             if not transient:
                 values = np.asarray(row[field.name])
                 support = "domain"
@@ -483,28 +455,25 @@ def published_tensor_values(
                     y = np.asarray(row["y"])
                     values = values[y == np.min(y)]
                     support = "inlet boundary"
-            elif group.name == "state":
+            elif group == "state":
                 values = np.asarray(row["state_trajectories"][field.name][start])
                 support = "domain at current state time"
-            elif group.name == "next_state":
+            elif group == "next_state":
                 values = np.asarray(row["state_trajectories"][field.name][end])
                 support = "domain at next state time of the pair"
-            elif group.name == "static":
+            elif group == "static":
                 values = np.asarray(row["static_fields"][field.name])
                 support = "static domain"
-            elif group.name == "boundary":
+            elif group == "boundary":
                 values = np.asarray(boundary[index])
                 support = "pair boundary conditioning from the inlet schedule"
-            elif group.name == "scalars":
+            else:
                 values = np.asarray(row["scalar_conditioning"][field.name])
                 support = "material scalar"
-            else:
-                message = f"Unsupported published tensor group: {group.name}."
-                raise ValueError(message)
-            representation = field.representation or "physical value"
+            representation = field.representation if isinstance(field, domain.tasks.spec.FieldSpec) else "physical value"
             unit = "1" if representation.startswith("dimensionless_") else field.unit
             if values.ndim == _SPATIAL_DIMENSIONS and field.name in {"rho_bu_dry", "rho_gr_dry"} and np.all(values == values.flat[0]):
                 values = np.asarray(values.flat[0])
                 support = "constant density (metadata)"
-            results.append(PublishedTensorValue(group.name, group.purpose, field.name, unit, representation, support, values))
+            results.append(PublishedTensorValue(group, purpose, field.name, unit, representation, support, values))
     return tuple(results)

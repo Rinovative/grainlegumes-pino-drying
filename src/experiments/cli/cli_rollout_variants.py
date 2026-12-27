@@ -2,7 +2,8 @@
 
 Responsibilities:
   - Take one run directory, its variants and the device policy
-  - Print one line per variant with the medians over the cases, then the path of the written rows
+  - Print every value with the median of each variant and the number of its cases, then the case counts, those without a drying time by
+    name, then the share of invalid states over all cases, then the path
   - Report every refusal and inference failure as exit 1
 
 Design principles:
@@ -41,7 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse the arguments, write the rows, print the medians and return ``0``, or ``1`` after a refusal or a failure."""
+    """Parse the arguments, write the rows, print medians, counts and shares and return ``0``, or ``1`` after a refusal or a failure."""
     args = _build_parser().parse_args(argv)
     try:
         import pandas as pd  # noqa: PLC0415
@@ -52,7 +53,24 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:  # noqa: BLE001
         print(f"Rollout variants failed: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
-    print(pd.DataFrame(rows).groupby("variant", sort=False).median(numeric_only=True).to_string())
+    table = pd.DataFrame(rows).set_index("variant")
+    values = table.drop(columns=["case_id", "drying_status"]).astype(float)  # a value that no case has keeps its line
+    groups = values.groupby(level=0, sort=False)
+    print(pd.concat({text: pd.DataFrame({"median": group.median(), "count": group.count()}) for text, group in groups}, axis=1).to_string())
+    counts = pd.DataFrame(
+        {
+            "cases": 1,
+            "prediction_not_reached": table["drying_status"] == "not_reached",
+            "prediction_nonfinite": table["drying_status"] == "nonfinite",
+            "reference_not_reached": values["reference_drying_time_h"].isna(),
+        }
+    )
+    print("\nCases of each variant and those whose prediction or reference has no drying time:")
+    print(counts.groupby(level=0, sort=False).sum().T.to_string())
+    states = values[["invalid_state_count", "expected_state_count"]].groupby(level=0, sort=False).sum()
+    shares = (states["invalid_state_count"] / states["expected_state_count"]).to_frame("invalid_state_share")
+    print("\nShare of invalid states of each variant over all its cases:")
+    print(shares.T.to_string())
     print(f"rollout variants done: {path}")
     return 0
 

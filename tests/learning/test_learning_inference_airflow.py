@@ -1,8 +1,8 @@
 """Protect the split-free steady model loader and the steady airflow service on Generation cases of both tasks.
 
 Responsibilities:
-  - Check that the steady model loader admits model and Train scaling without any split or Dataset, for steady runs only,
-    with the model-code guard first, and that the split-aware loader still refuses a split before building a model
+  - Check that the steady model loader admits model and Train scaling without any split or Dataset, for steady runs of the
+    present model code only
   - Check that the service predicts a steady case exactly as the steady artifact generator does, on the full grid
     whatever the training stride
   - Check that a batch of picks is admitted and Train-checked once and yields the one-pick results in pick order
@@ -177,7 +177,13 @@ class _ConstantModel(nn.Module):
 
 
 def _steady_context(
-    train_dataset: dict[str, str], *, stride: int = 1, model: nn.Module | None = None, outputs: tuple[str, ...] | None = None
+    train_dataset: dict[str, str],
+    *,
+    stride: int = 1,
+    model: nn.Module | None = None,
+    outputs: tuple[str, ...] | None = None,
+    flow_reference: str = "pressure",
+    inlet_pressure: str = "inlet_row",
 ) -> learning.inference.context.SteadyModelContext:
     """Return a steady model whose Train scaling binds the published Train Dataset and was fitted at ``stride``."""
     effective = datasets.contracts.grid.resolve_spatial_view(_CANONICAL, stride)
@@ -188,6 +194,8 @@ def _steady_context(
         state_std=2.0,
         membership_digest="a" * 64,
         dataset_identity=train_dataset,
+        flow_reference=flow_reference,
+        inlet_pressure=inlet_pressure,
     )
     return learning.inference.context.SteadyModelContext(
         run_name="airflow-fixture",
@@ -204,14 +212,13 @@ def _predict(
     airflow_storage: dict[str, Any], steady: Any, *, task: str = "steady_flow", source: str = "train_source", case_id: str | None = None
 ) -> Any:
     """Apply the service to one case of a fixture Source; the default is the last Train-Dataset case."""
-    return _AIRFLOW.predict_case_airflow(
-        steady,
-        task=task,
-        source_name=airflow_storage[source],
-        material_family="lentil",
-        case_id=airflow_storage["train_case_ids"][-1] if case_id is None else case_id,
-        storage_root=airflow_storage["storage"],
-    )
+    pick = {
+        "source_name": airflow_storage[source],
+        "material_family": "lentil",
+        "case_id": airflow_storage["train_case_ids"][-1] if case_id is None else case_id,
+    }
+    (admitted,) = _AIRFLOW.admit_cases_airflow(steady, task=task, picks=[pick], storage_root=airflow_storage["storage"])
+    return _AIRFLOW.predict_admitted_airflow(steady, admitted)
 
 
 def _only_case_id(airflow_storage: dict[str, Any], source: str) -> str:
@@ -279,7 +286,6 @@ def test_steady_model_loads_without_split_or_dataset(tmp_path: Path, monkeypatch
             "train_dataset_digest": "f" * 64,
         }
     )
-    assert set(loaded.identity) == context.STEADY_RUN_IDENTITY_FIELDS  # the shape a condition-C artifact must record
     assert loaded.model is model
     assert loaded.scaling.digest == datasets.preprocessing.normalization.TrainScaling.from_state_dict(completed["normalizer_state"]).digest
     assert (loaded.run_name, loaded.device, loaded.input_names, loaded.output_names) == (
@@ -288,39 +294,30 @@ def test_steady_model_loads_without_split_or_dataset(tmp_path: Path, monkeypatch
         tuple(_STEADY.input_names),
         tuple(_STEADY.output_names),
     )
-    monkeypatch.setattr(experiments.run, "validate_evaluable_run", lambda _run_dir: _completed_run(model, task="transient_drying"))
-    with pytest.raises(ValueError, match="steady_flow runs only"):
-        context.load_steady_model(run_dir=tmp_path / "run", device_resolution=resolution)
-
-
-def test_stale_model_code_is_reported_before_the_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A transient run whose recorded model code changed gets the model-code error, as before the steady-only guard."""
-    stale = _completed_run(_linear_model(), task="transient_drying", model_sha256="0" * 64)
-    monkeypatch.setattr(experiments.run, "validate_evaluable_run", lambda _run_dir: stale)
-
-    with pytest.raises(ValueError, match="implementation changed"):
-        learning.inference.context.load_inference_context(run_dir=tmp_path / "run", device_policy="cpu")
-
-
-def test_split_aware_loader_refuses_a_split_before_building_the_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unknown split role is refused before the model is built, so no construction or RNG use precedes it."""
-    _patch_model_build(monkeypatch, _linear_model(), _completed_run(_linear_model(), task="steady_flow"))
-    monkeypatch.setattr(
-        learning.inference.context, "_build_model_from_config", lambda *_args, **_kwargs: pytest.fail("built a model before the split")
-    )
-
-    with pytest.raises(ValueError, match="Unknown inference split"):
-        learning.inference.context.load_inference_context(run_dir=tmp_path / "run", split="unknown", device_policy="cpu")
+    for task, digest, match in (("transient_drying", None, "steady_flow runs only"), ("steady_flow", "0" * 64, "implementation changed")):
+        refused = _completed_run(model, task=task, model_sha256=digest)
+        monkeypatch.setattr(experiments.run, "validate_evaluable_run", lambda _run_dir, run=refused: run)
+        with pytest.raises(ValueError, match=match):
+            context.load_steady_model(run_dir=tmp_path / "run", device_resolution=resolution)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("stride", [1, 3])
+@pytest.mark.parametrize(
+    ("stride", "flow_reference", "inlet_pressure"),
+    [(1, "pressure", "inlet_row"), (3, "permeability", "full_height")],
+)
 def test_steady_case_prediction_equals_the_artifact_generator_on_the_full_grid(
-    airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stride: int
+    airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stride: int, flow_reference: str, inlet_pressure: str
 ) -> None:
-    """The service and the steady artifact generator predict one Train-Dataset case identically on the full grid, whatever the training stride."""
+    """
+    The service and the steady artifact generator predict one Train-Dataset case identically on the full grid at any stride and reference.
+
+    Both feed the network the inlet form its scaling was fitted with: the same profile on every row, or on the inlet row alone.
+    """
     monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
-    steady = _steady_context(airflow_storage["train_dataset"], stride=stride)
+    steady = _steady_context(airflow_storage["train_dataset"], stride=stride, flow_reference=flow_reference, inlet_pressure=inlet_pressure)
+    fed: list[torch.Tensor] = []
+    steady.model.register_forward_pre_hook(lambda _module, args: fed.append(args[0][0, _STEADY.input_names.index("p_in_bc")]))
 
     result = _predict(airflow_storage, steady)
 
@@ -339,6 +336,8 @@ def test_steady_case_prediction_equals_the_artifact_generator_on_the_full_grid(
     assert torch.equal(result.prediction, case["prediction"][0][order])
     assert torch.equal(result.reference, case["y"][0][order])
     assert torch.equal(result.error, result.prediction - result.reference)
+    assert len(fed) == 2
+    assert [torch.equal(field, field[:1].expand_as(field)) for field in fed] == [inlet_pressure == "full_height"] * 2
 
 
 @pytest.mark.integration
@@ -365,14 +364,11 @@ def test_case_batch_is_admitted_once_and_predicts_like_single_cases(airflow_stor
     ):
         monkeypatch.setattr(module, name, counted(name, getattr(module, name)))
 
-    batch = list(_AIRFLOW.predict_cases_airflow(steady, task="steady_flow", picks=picks, storage_root=storage))
-    batch_counts = dict(counts)
-    counts.clear()
+    admitted = _AIRFLOW.admit_cases_airflow(steady, task="steady_flow", picks=picks, storage_root=storage)
+    batch = [_AIRFLOW.predict_admitted_airflow(steady, case) for case in admitted]
+    # The planner admits the picks once and the Train reference once.
+    assert dict(counts) == {"select_exact_cases": 1, "load_package_manifest_evidence": 1, "prepare_dataset_selection": 2}
     singles = [_predict(airflow_storage, steady, case_id=case_id) for case_id in case_ids]
-
-    # The planner admits the picks once and the Train reference once; one-pick calls repeat all three per case.
-    assert batch_counts == {"select_exact_cases": 1, "load_package_manifest_evidence": 1, "prepare_dataset_selection": 2}
-    assert dict(counts) == {"select_exact_cases": 2, "load_package_manifest_evidence": 2, "prepare_dataset_selection": 4}
     assert [result.source_identity["case_id"] for result in batch] == case_ids
     for result, single in zip(batch, singles, strict=True):
         assert result.package_case_id == single.package_case_id
@@ -441,50 +437,22 @@ def test_transient_case_yields_cpu_float32_uvp_with_its_own_comsol_reference(
 
 
 @pytest.mark.integration
-def test_case_on_another_grid_of_the_same_shape_is_refused(airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A case whose coordinates differ from the run's Train grid is refused even though its shape is the same."""
+def test_a_case_or_dataset_that_differs_from_the_training_is_refused(airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse other coordinates of the same grid shape, another T_flow_ref on the Train grid, and a Train manifest the run did not record."""
     monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
     steady = _steady_context(airflow_storage["train_dataset"])
-
-    with pytest.raises(ValueError, match="differs from the grid"):
-        _predict(airflow_storage, steady, source="other_source", case_id=_only_case_id(airflow_storage, "other_source"))
-
-
-@pytest.mark.integration
-def test_case_with_other_stationary_conditioning_is_refused(airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A case on the Train grid whose stationary conditioning (here T_flow_ref) differs from the Train Dataset's is refused."""
-    monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
-    steady = _steady_context(airflow_storage["train_dataset"])
-
-    with pytest.raises(ValueError, match="stationary conditioning"):
-        _predict(airflow_storage, steady, source="conditioned_source", case_id=_only_case_id(airflow_storage, "conditioned_source"))
-
-
-@pytest.mark.integration
-def test_changed_train_manifest_is_refused(airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A Train Dataset whose current manifest digest is not the one the run recorded is refused before any prediction."""
-    monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
-    recorded = {**airflow_storage["train_dataset"], "dataset_digest": "0" * 64}
-
+    for source, match in (("other_source", "differs from the grid"), ("conditioned_source", "stationary conditioning")):
+        with pytest.raises(ValueError, match=match):
+            _predict(airflow_storage, steady, source=source, case_id=_only_case_id(airflow_storage, source))
     with pytest.raises(RuntimeError, match="manifest digest"):
-        _predict(airflow_storage, _steady_context(recorded))
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("value", [float("nan"), float("inf")])
-def test_non_finite_prediction_is_refused(airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, value: float) -> None:
-    """A model that diverges to NaN or infinity yields no airflow that external_airflow would reject later."""
-    monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
-
-    with pytest.raises(ValueError, match="non-finite"):
-        _predict(airflow_storage, _steady_context(airflow_storage["train_dataset"], model=_ConstantModel(value)))
+        _predict(airflow_storage, _steady_context({**airflow_storage["train_dataset"], "dataset_digest": "0" * 64}))
 
 
 @pytest.mark.integration
 def test_admitted_cases_stay_predictable_after_a_refused_case_and_time_warmed_calls(
     airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One admission serves every case: a refused prediction leaves the next admitted case predictable, and timing repeats change nothing."""
+    """One admission serves every case: a refused non-finite prediction leaves the next one predictable, and timing repeats change nothing."""
     monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
     steady = _steady_context(airflow_storage["train_dataset"])
     case_ids = airflow_storage["train_case_ids"][:2]

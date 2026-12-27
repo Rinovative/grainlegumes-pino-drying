@@ -4,7 +4,7 @@ Responsibilities:
   - Put fake sbatch, squeue, sacct, sinfo, and scancel executables with a controllable job table ahead of the real ones
   - Expose the job table, the step accounting rows, and the logged commands of that fake scheduler to a test
   - Drive a tiny steady-flow campaign through submit, feed, and status, and give a process the environment of one case step
-  - Add leased node jobs and dispatched case records to a hand-built run record
+  - Add node jobs and dispatched case records to a hand-built run record
 
 Design principles:
   - The fake queue holds a node job in PENDING until a test moves it; PENDING node jobs accept tickets
@@ -92,7 +92,6 @@ class FakeSlurm:
 
     directory: Path
     storage: Path
-    leases: list[str]
 
     def log(self, name: str) -> list[str]:
         """Return the lines of one fake Slurm log, or an empty list."""
@@ -172,16 +171,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSlurm:
     monkeypatch.setattr(source_service, "validate_admitted_source_before_publication", lambda: None)
     monkeypatch.setattr(generation.campaign, "_repository_commit", lambda: COMMIT)
     monkeypatch.setattr(cluster, "executing_tree_id", lambda: TREE_ID)
-    monkeypatch.setattr(generation.campaign, "_NODE_LEASE_RETRY_SECONDS", 0.0)
-    leases: list[str] = []
-
-    def lease(job_id: str) -> bool:
-        leases.append(job_id)
-        return True
-
-    monkeypatch.setattr(cluster, "lease_executing_tree", lease)
-    storage = tmp_path / "storage"
-    return FakeSlurm(slurm, storage, leases)
+    monkeypatch.setattr(cluster, "_QUERY_RETRY_SECONDS", 0.0)  # a failing fake answers at once
+    return FakeSlurm(slurm, tmp_path / "storage")
 
 
 def make_campaign(factory: Any, **overrides: Any) -> Any:
@@ -255,18 +246,14 @@ def bind_worker(
 
 
 def open_node_job(manifest: dict[str, Any], storage: Path, *, job_id: str = "7001") -> dict[str, Any]:
-    """Add one submitted, leased node job with its real node directory to a hand-built run record."""
+    """Add one submitted node job with its real node directory to a hand-built run record."""
     record = {
         "token": NODE_ID,
         "seat": 1,
-        "node_directory": campaign_evidence.node_job_relative_directory(NODE_ID),
         "job_id": job_id,
         "status": "submitted",
-        "lease": "ok",
         "draining": False,
-        "stop_ticket_seq": None,
         "next_ticket_seq": 1,
-        "cancel_published": False,
         "recorded_at": "2026-10-27T10:00:00+00:00",
         "terminal_observed_at": None,
         "error": None,

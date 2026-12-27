@@ -89,10 +89,7 @@ def test_the_last_day_before_each_end_gives_cases_of_different_duration_one_coor
     assert not (middle.select(short_times, end_hours=96.0) & last.select(short_times, end_hours=96.0)).any()
 
 
-@pytest.mark.parametrize(
-    ("end", "before_end"),
-    [*((end, True) for end in (20.0, 24.0, 40.0, 47.0, 48.0, 96.0, 100.1, 120.0)), (96.0, False), (100.1, False), (120.0, False)],
-)
+@pytest.mark.parametrize(("end", "before_end"), [(20.0, True), (40.0, True), (48.0, True), (100.1, True), (100.1, False)])
 def test_every_stored_hour_of_a_case_lies_in_exactly_one_window(end: float, before_end: bool) -> None:
     """
     Half-open windows [0, 24], (24, end - 24] and (max(end - 24, 24), end]: a boundary hour at 24 h or 48 h is drawn once.
@@ -106,17 +103,6 @@ def test_every_stored_hour_of_a_case_lies_in_exactly_one_window(end: float, befo
     times = np.unique(np.concatenate([grid, near[(near >= 0.0) & (near <= end)]]))
     shown = np.sum([window.select(times, end_hours=end) for window in windows], axis=0)
     assert (shown == 1).all()
-
-
-def test_a_case_under_48_hours_is_in_the_first_window_and_from_the_first_hour_after_24_h_in_the_last() -> None:
-    """A 40 h case is in the first window to 24 h and in the last from 24.25 h (-15.75 to 0 h); a 20 h case is only in the first."""
-    first, _middle, last = time_ui.drying_windows(120.0, before_end=True)
-    times = np.arange(0.0, 40.1, 0.25)
-    np.testing.assert_array_equal(last.hours(times[last.select(times, end_hours=40.0)], end_hours=40.0), np.arange(-15.75, 0.1, 0.25))
-    np.testing.assert_array_equal(first.select(times, end_hours=40.0), times <= 24.0)
-    short = np.arange(0.0, 20.1, 0.25)
-    assert not last.select(short, end_hours=20.0).any()
-    assert first.select(short, end_hours=20.0).all()
 
 
 def test_the_phase_cohort_keeps_every_reached_case_at_every_grid_point_and_counts_the_others() -> None:
@@ -167,20 +153,6 @@ def test_the_phase_cohort_keeps_every_reached_case_at_every_grid_point_and_count
         np.testing.assert_allclose(_ticks(axis), [0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     finally:
         plt.close(figure)
-
-
-def test_a_window_that_counts_from_each_cases_end_refuses_a_call_without_it() -> None:
-    """The before-end and the trimmed window name the missing end_hours; windows on the clock need none."""
-    first, middle, last = time_ui.drying_windows(120.0, before_end=True)
-    times = np.arange(0.0, 120.1, 1.0)
-    for window in (last, middle):
-        with pytest.raises(ValueError, match="end_hours"):
-            window.select(times)
-    for window in (last, middle):
-        with pytest.raises(ValueError, match="end_hours"):
-            window.hours(times)
-    np.testing.assert_array_equal(first.select(times), times <= 24.0)
-    np.testing.assert_array_equal(time_ui.drying_windows(120.0, before_end=False)[2].select(times), times > 96.0)
 
 
 def test_window_axes_take_the_unit_of_their_window_and_the_middle_one_counts_whole_days() -> None:

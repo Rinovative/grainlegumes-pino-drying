@@ -8,7 +8,7 @@ Responsibilities:
   - Admit each requested role on its own and report every refused role with its reason
   - Compose session-owned role contexts for single-run or comparison panels
   - Admit a matched B or A1 without an eligible checkpoint into the A0/A1/B comparison from its finished run
-  - Return concise lifecycle, checkpoint, artifact, and device reporting
+  - Return concise lifecycle, checkpoint, and artifact reporting
   - Give the transient panel a lazy loader of each loaded stage's training history, read only when its view opens
   - Give the transient panel each run's explicit label by frame name, which ends its case titles
 
@@ -27,7 +27,7 @@ Design principles:
 This module does NOT:
   - Admit runs, reconstruct models, generate or rebuild payloads, or publish artifacts; held-out roles are evaluated
     only by the explicit artifact call
-  - Choose datasets, roles, labels, sections, or devices for users
+  - Choose datasets, roles, labels, or sections for users
   - Contact tracking services or mutate run lifecycle evidence
 """
 
@@ -43,7 +43,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pandas as pd
 
 from src import analysis, common, experiments
-from src.analysis.presentation import analysis_compute as compute
 from src.experiments import experiments_matched_budget as matched_budget
 from src.learning.training import learning_training_budget as stage_budget
 from src.learning.transient import learning_transient_handoff as transient_handoff
@@ -59,14 +58,12 @@ if TYPE_CHECKING:
     from src.analysis.evaluation.evaluation_selection import EvaluationProtocol, EvaluationSelectionState
     from src.analysis.evaluation.evaluation_session import EvaluationSession
     from src.analysis.evaluation.evaluation_tables import MatchedPerformanceTable, SteadyTable, TransientEvaluationInput
-    from src.analysis.evaluation.evaluation_transient_comparison import LineageComparison
+    from src.analysis.evaluation.evaluation_transient_comparison import LineageComparison, SharedRoleMembership, TrainingArmEvidence
     from src.analysis.evaluation.evaluation_transient_session import TransientEvaluationSession
-    from src.analysis.presentation.analysis_compute import AnalysisComputePreference
     from src.analysis.ui.analysis_ui_notebook import WidthScope
 
 ArtifactSelectionRole = Literal["id", "material_ood", "parameter_ood", "validation"]
 _SELECTION_ROLES: tuple[ArtifactSelectionRole, ...] = ("id", "material_ood", "parameter_ood", "validation")
-_TRAINING_COMPARISON_ARM_COUNT = 3
 _MINIMUM_COMPARISON_RUNS = 2
 
 
@@ -81,8 +78,6 @@ class EvaluationRunSelection:
         Exact current direct-run or Optuna-trial directory.
     label : str | None, optional
         Presentation-only label. The storage alias is used when omitted.
-    artifact_roots : Mapping | None, optional
-        Explicit scoped transient roots by role.
     evaluation_step : EvaluationStep | None, optional
         Evaluated model step and step mode of a transient run, as discovery lists it; every loaded artifact must record
         exactly this step. None reads a transient run's only trained step and is refused for a run trained on several.
@@ -91,7 +86,6 @@ class EvaluationRunSelection:
 
     run_dir: Path | str
     label: str | None = None
-    artifact_roots: Mapping[ArtifactSelectionRole, Path | str] | None = None
     evaluation_step: EvaluationStep | None = None
 
 
@@ -188,10 +182,6 @@ def _normalized_selections(
         if selection.label is not None and (not isinstance(selection.label, str) or not selection.label.strip()):
             msg = f"run_selections[{position}].label must be non-blank text or None."
             raise ValueError(msg)
-        roots = {} if selection.artifact_roots is None else dict(selection.artifact_roots)
-        if set(roots).difference(_SELECTION_ROLES):
-            msg = f"run_selections[{position}].artifact_roots contains an unsupported role."
-            raise ValueError(msg)
         normalized.append(
             (
                 selection,
@@ -206,36 +196,6 @@ def _unsuccessful(run_dir: Path) -> bool:
     if not common.paths.resolve_run_summary_path(run_dir).is_file():
         return False
     return experiments.run.read_run_summary(run_dir).get("status") == "unsuccessful"
-
-
-def _normalized_context_specs(
-    context_specs: Sequence[EvaluationContextSpec],
-    *,
-    artifact_roles: tuple[ArtifactSelectionRole, ...],
-) -> tuple[EvaluationContextSpec, ...]:
-    """Validate ordered context declarations and retain selected roles."""
-    if isinstance(context_specs, (str, bytes)) or not isinstance(context_specs, Sequence) or not context_specs:
-        msg = "context_specs must be a non-empty ordered sequence."
-        raise TypeError(msg)
-    normalized: list[EvaluationContextSpec] = []
-    for position, spec in enumerate(context_specs):
-        if not isinstance(spec, EvaluationContextSpec):
-            msg = f"context_specs[{position}] must be an EvaluationContextSpec."
-            raise TypeError(msg)
-        if not spec.key.strip() or not spec.label.strip():
-            msg = f"context_specs[{position}] requires non-blank key and label text."
-            raise ValueError(msg)
-        if spec.artifact_role in artifact_roles:
-            normalized.append(spec)
-    if not normalized:
-        msg = "No evaluation context selects one of the requested artifact roles."
-        raise ValueError(msg)
-    keys = tuple(spec.key for spec in normalized)
-    labels = tuple(spec.label for spec in normalized)
-    if len(keys) != len(set(keys)) or len(labels) != len(set(labels)):
-        msg = "Selected evaluation context keys and labels must each be unique."
-        raise ValueError(msg)
-    return tuple(normalized)
 
 
 def _selected_artifact(
@@ -284,26 +244,9 @@ def _required_mapping(value: Any, *, label: str) -> Mapping[str, Any]:
     return value
 
 
-def _required_text(value: Any, *, label: str) -> str:
-    """Return one required non-empty identity string."""
-    if not isinstance(value, str) or not value:
-        msg = f"{label} must be non-empty text."
-        raise TypeError(msg)
-    return value
-
-
-def _required_nonnegative_int(value: Any, *, label: str) -> int:
-    """Return one exact non-negative persisted counter."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        msg = f"{label} must be one non-negative integer."
-        raise TypeError(msg)
-    return value
-
-
 def _lineage_of(loaded: LoadedRunArtifacts) -> Mapping[str, Any]:
     """Return one run's persisted transient lineage from its ID artifact."""
-    provenance = _required_mapping(_selected_artifact(loaded, "id").table.metadata.artifact_provenance, label="transient artifact provenance")
-    return _required_mapping(provenance.get("lineage"), label="transient lineage")
+    return _required_mapping(_selected_artifact(loaded, "id").table.metadata.artifact_provenance, label="transient artifact provenance")["lineage"]
 
 
 def _transient_input(artifact: LoadedEvaluationArtifact) -> TransientEvaluationInput:
@@ -316,140 +259,67 @@ def _transient_input(artifact: LoadedEvaluationArtifact) -> TransientEvaluationI
 
 def _matched_receipt(loaded: LoadedRunArtifacts) -> dict[str, Any] | None:
     """Return the validated B receipt a matched B or A1 artifact carries, or ``None`` for A0."""
-    matched = _required_mapping(_lineage_of(loaded).get("matched_compute_manifest"), label="transient matched-compute manifest")
-    evidence = matched.get("b_train_budget_receipt")
-    return None if evidence is None else matched_budget.validate_b_receipt(dict(_required_mapping(evidence, label="B train budget receipt")))
+    evidence = _lineage_of(loaded)["matched_compute_manifest"].get("b_train_budget_receipt")
+    return None if evidence is None else matched_budget.validate_b_receipt(dict(evidence))
 
 
-def _transient_arm_evidence(loaded: LoadedRunArtifacts) -> Any:
-    """Extract one strict training-arm comparison record from admitted ID evidence."""
+def _transient_arm_evidence(loaded: LoadedRunArtifacts) -> TrainingArmEvidence:
+    """Return the training-arm record of one A0, A1 or B run from its admitted ID artifact, whose writer proved the lineage it records."""
     envelope = _transient_input(_selected_artifact(loaded, "id"))
-    provenance = _required_mapping(envelope.table.metadata.artifact_provenance, label="transient artifact provenance")
-    lineage = _required_mapping(provenance.get("lineage"), label="transient lineage")
-    stage = _required_mapping(lineage.get("stage_identity"), label="transient stage identity")
-    arm_id = _required_text(stage.get("comparison_arm"), label="transient comparison arm")
-    arm = {"a0": "A0", "a1": "A1", "b": "B"}.get(arm_id)
-    if arm is None:
-        msg = f"Unsupported transient comparison arm {arm_id!r}."
-        raise ValueError(msg)
+    provenance = envelope.table.metadata.artifact_provenance
+    lineage, dataset = provenance["lineage"], provenance["dataset"]
+    arm = str(lineage["stage_identity"]["comparison_arm"]).upper()
     source = envelope.source
-    if isinstance(source, tuple) and source:
-        identity_evidence = source[0].identity
-    elif isinstance(source, analysis.evaluation.transient_artifact.TransientSequenceArtifactIndex) and source.summaries:
-        identity_evidence = source.summaries[0].identity
-    else:
-        msg = "Transient comparison requires admitted sequence evidence."
-        raise TypeError(msg)
-    identity = _required_mapping(identity_evidence, label="transient sequence identity")
-    parent = _required_mapping(lineage.get("parent_checkpoint"), label="transient parent checkpoint")
-    dataset = _required_mapping(provenance.get("dataset"), label="transient Dataset provenance")
-    scaling = _required_mapping(identity.get("scaling_identity"), label="transient scaling identity")
-    matched = _required_mapping(lineage.get("matched_compute_manifest"), label="transient matched-compute manifest")
-    controller = _required_mapping(matched.get("actual"), label="transient terminal controller")
-    budget = _required_mapping(matched.get("budget"), label="transient terminal budget")
-    clock_kind = _required_text(budget.get("unit"), label="transient budget unit")
+    identity = (source if isinstance(source, tuple) else source.summaries)[0].identity
+    matched = lineage["matched_compute_manifest"]
     receipt = _matched_receipt(loaded)
     if arm != "A0" and receipt is None:
         msg = "B/A1 lineage comparison requires the validated immutable matched_a1_b B budget receipt."
         raise ValueError(msg)
-    expected_controller = {
-        "A0": ("A0", "stage_a_teacher_forcing", "units"),
-        "A1": ("A1", "stage_a_teacher_forcing", "supervised_transitions"),
-        "B": ("B", "stage_b_self_fed", "supervised_transitions"),
-    }[arm]
-    observed_controller = (
-        controller.get("arm"),
-        controller.get("stage"),
-        clock_kind,
-    )
-    if observed_controller != expected_controller or stage.get("stage") not in ({"b"} if arm == "B" else {"a"}):
-        msg = f"{arm} terminal controller identity is incompatible."
-        raise ValueError(msg)
-    best_epoch = _required_nonnegative_int(
-        controller.get("best_within_budget_epoch"),
-        label=f"{arm} best-within-budget epoch",
-    )
-    try:
-        terminal_budget = stage_budget.StageBudget(**stage_budget.validate_state(budget))
-    except (TypeError, ValueError) as error:
-        msg = f"{arm} budget state is invalid: {error}"
-        raise ValueError(msg) from error
+    budget = stage_budget.StageBudget(**stage_budget.validate_state(matched["budget"]))
     # B's end comes from its receipt, the comparison's one source of it; A0 and A1 report their own training outcome.
     outcome = (
         {"status": receipt["b_status"], "budget_progress": receipt["b_budget_progress"], "eligible_points": receipt["b_eligible_points"]}
         if arm == "B" and receipt is not None
-        else _required_mapping(matched.get("training_outcome"), label="transient training outcome")
+        else matched["training_outcome"]
     )
-    if (not terminal_budget.complete and outcome.get("status") != "diverged") or loaded.selected_checkpoint_epoch != best_epoch + 1:
+    if (not budget.complete and outcome["status"] != "diverged") or (
+        loaded.selected_checkpoint_epoch != matched["actual"]["best_within_budget_epoch"] + 1
+    ):
         msg = f"{arm} selected checkpoint does not match its best-within-budget evidence of a completed or diverged stage."
         raise ValueError(msg)
-    total, spent = float(terminal_budget.total), terminal_budget.spent
-    best_checkpoint_id = f"{loaded.selected_checkpoint_sha256}@epoch={loaded.selected_checkpoint_epoch}"
-    if receipt is None:
-        planned = 0.0
-        actual = 0.0
-        overrun = 0.0
-    else:
-        run = _required_mapping(provenance.get("run"), label="transient run provenance")
-        parent_experiment = _required_mapping(run.get("parent_experiment"), label="matched parent experiment provenance")
-        parent_experiment_sha256 = _required_text(parent_experiment.get("parent_identity_sha256"), label="matched parent experiment identity")
-        if (
-            parent_experiment.get("kind") != "grouped"
-            or parent_experiment_sha256 != receipt["parent_identity_sha256"]
-            or matched.get("parent_experiment_sha256") != parent_experiment_sha256
-            or parent.get("source_run_name") != receipt["a0_run_name"]
-        ):
-            msg = "Matched B/A1 receipt contradicts the common A0 parent experiment."
-            raise ValueError(msg)
-        planned, actual = total, spent
+    planned = actual = 0.0
+    if receipt is not None:
+        planned, actual = float(budget.total), budget.spent
         if (
             arm == "B" and (actual != receipt["supervised_transitions"] or loaded.selected_checkpoint_sha256 != receipt["best_checkpoint_sha256"])
         ) or (
-            arm == "A1" and (planned != receipt["supervised_transitions"] or controller.get("matched_receipt_sha256") != receipt["receipt_sha256"])
+            arm == "A1"
+            and (planned != receipt["supervised_transitions"] or matched["actual"].get("matched_receipt_sha256") != receipt["receipt_sha256"])
         ):
             msg = f"{arm} committed budget contradicts the immutable B receipt."
             raise ValueError(msg)
-        overrun = actual - planned
-    comparison = analysis.evaluation.transient_comparison
-    return comparison.TrainingArmEvidence(
+    digest = common.serialization.canonical_json_sha256
+    return analysis.evaluation.transient_comparison.TrainingArmEvidence(
         arm=arm,
-        parent_id=common.serialization.canonical_json_sha256(parent),
-        architecture_id=common.serialization.canonical_json_sha256(
-            {
-                "kind": identity.get("model_kind"),
-                "parameters": identity.get("model_parameters"),
-            }
-        ),
-        dataset_id=common.serialization.canonical_json_sha256(
-            {
-                "name": dataset.get("name"),
-                "source_dataset_ids": dataset.get("source_dataset_ids"),
-            }
-        ),
-        split_id=common.serialization.canonical_json_sha256(
-            _required_mapping(envelope.table.metadata.physical_split, label="transient physical split")
-        ),
-        model_inputs_id=common.serialization.canonical_json_sha256(_required_mapping(identity.get("model_inputs"), label="transient model inputs")),
-        scaling_id=_required_text(scaling.get("semantic_digest"), label="transient scaling digest"),
-        boundary_representation_id=_required_text(
-            identity.get("boundary_representation"),
-            label="transient boundary representation",
-        ),
-        strategy=_required_text(lineage.get("training_strategy"), label="transient training strategy"),
+        parent_id=digest(lineage["parent_checkpoint"]),
+        architecture_id=digest({"kind": identity["model_kind"], "parameters": identity["model_parameters"]}),
+        dataset_id=digest({"name": dataset["name"], "source_dataset_ids": dataset["source_dataset_ids"]}),
+        split_id=digest(_required_mapping(envelope.table.metadata.physical_split, label="transient physical split")),
+        model_inputs_id=digest(identity["model_inputs"]),
+        scaling_id=identity["scaling_identity"]["semantic_digest"],
+        boundary_representation_id=identity["boundary_representation"],
+        strategy=lineage["training_strategy"],
         planned_post_handoff_compute=planned,
         actual_post_handoff_compute=actual,
-        safe_boundary_overrun=overrun,
-        clock_kind=clock_kind,
-        budget_complete=terminal_budget.complete,
-        training_status=_required_text(outcome.get("status"), label=f"{arm} training outcome status"),
+        safe_boundary_overrun=actual - planned,
+        clock_kind=budget.unit,
+        budget_complete=budget.complete,
+        training_status=outcome["status"],
         budget_progress=float(outcome["budget_progress"]),
-        eligible_points=_required_nonnegative_int(outcome.get("eligible_points"), label=f"{arm} eligible points"),
-        best_within_budget_checkpoint_id=best_checkpoint_id,
-        parent_experiment_sha256=(
-            _required_text(matched.get("parent_experiment_sha256"), label="matched parent experiment identity")
-            if matched.get("parent_experiment_sha256") is not None
-            else None
-        ),
+        eligible_points=outcome["eligible_points"],
+        best_within_budget_checkpoint_id=f"{loaded.selected_checkpoint_sha256}@epoch={loaded.selected_checkpoint_epoch}",
+        parent_experiment_sha256=matched.get("parent_experiment_sha256"),
         receipt_sha256=(str(receipt["receipt_sha256"]) if receipt is not None else None),
         a0_handoff_sha256=str(receipt["a0_handoff_sha256"]) if receipt is not None else _own_handoff_sha256(loaded.run_dir),
     )
@@ -461,12 +331,11 @@ def _own_handoff_sha256(run_dir: Path) -> str | None:
     return common.serialization.file_sha256(manifest) if manifest.is_file() and not manifest.is_symlink() else None
 
 
-def _role_membership(artifact: LoadedEvaluationArtifact) -> Any:
-    """Extract the exact source Datasets and case membership both tasks persist in one admitted artifact's provenance."""
-    provenance = _required_mapping(artifact.table.metadata.artifact_provenance, label="artifact provenance")
-    dataset = _required_mapping(provenance.get("dataset"), label="artifact Dataset provenance")
+def _role_membership(artifact: LoadedEvaluationArtifact) -> SharedRoleMembership:
+    """Return the exact source Datasets and case membership both tasks persist in one admitted artifact's provenance."""
+    dataset = _required_mapping(artifact.table.metadata.artifact_provenance, label="artifact provenance")["dataset"]
     return analysis.evaluation.transient_comparison.SharedRoleMembership(
-        dataset_name=_required_text(dataset.get("name"), label="artifact Dataset name"),
+        dataset_name=dataset["name"],
         source_dataset_ids=tuple(dataset["source_dataset_ids"]),
         membership_digests=tuple(dataset["membership_digests"]),
         case_ids=tuple(sorted(case for group in dataset["case_ids_by_source"] for case in group)),
@@ -506,9 +375,6 @@ def _unavailable_arm(run_dir: Path) -> tuple[Any, dict[str, Any]]:
 
     The run has no artifact; its end comes from its admitted terminal summary
     (``experiments.run.validate_finished_run``), B's from its receipt, the one source of B's end.
-    A B's receipt must be the one its admitted end builds (``build_b_receipt``), so a receipt
-    copied from another B is refused; an A1's receipt is bound by its terminal controller
-    during that admission.
     """
     finished = experiments.run.validate_finished_run(run_dir)
     protocol = finished["config"]["training"].get("matched_a1_b")
@@ -522,15 +388,6 @@ def _unavailable_arm(run_dir: Path) -> tuple[Any, dict[str, Any]]:
         raise FileNotFoundError(msg)
     receipt = matched_budget.validate_b_receipt(json.loads(source.read_text(encoding="utf-8")))
     if role == "b":
-        expected = matched_budget.build_b_receipt(
-            parent_identity_sha256=receipt["parent_identity_sha256"],
-            a0_handoff_sha256=receipt["a0_handoff_sha256"],
-            b_config=finished["config"],
-            finished_b=finished,
-        )
-        if expected != receipt:
-            msg = f"The B budget receipt in {run_dir} is not the receipt of this B's admitted end."
-            raise ValueError(msg)
         return _receipt_arm(receipt), receipt
     outcome = finished["summary"]["training_outcome"]
     arm = analysis.evaluation.transient_comparison.UnavailableArm(
@@ -555,9 +412,7 @@ def _transient_lineage(loaded_runs: Sequence[LoadedRunArtifacts], *, unavailable
     (``unavailable_runs``), and an absent B from the receipt of A1, when the receipt
     records no eligible checkpoint of B.
     """
-    arm_ids = [
-        _required_mapping(_lineage_of(loaded).get("stage_identity"), label="transient stage identity").get("comparison_arm") for loaded in loaded_runs
-    ]
+    arm_ids = [_lineage_of(loaded)["stage_identity"]["comparison_arm"] for loaded in loaded_runs]
     unavailable = [_unavailable_arm(Path(run_dir)) for run_dir in unavailable_runs]
     names = sorted([*(str(arm_id).upper() for arm_id in arm_ids), *(arm.arm for arm, _receipt in unavailable)])
     if names not in (["A0", "A1", "B"], ["A0", "A1"]) or "a0" not in arm_ids:
@@ -588,10 +443,11 @@ def _transient_performance_frame(
     """Attach factual arm and compute evidence to every transient ID summary row, the lineage's comparisons in its record."""
     if lineage is None:
         return None
-    summaries = session.dataset_dataframe()
+    summaries = session.field_error_dataframe()
     frames: list[pd.DataFrame] = []
+    arms = {"a0": lineage.a0, "a1": lineage.a1, "b": lineage.b}
     for loaded, display_label in zip(loaded_runs, display_labels, strict=True):
-        evidence = _transient_arm_evidence(loaded)
+        evidence = cast("TrainingArmEvidence", arms[_lineage_of(loaded)["stage_identity"]["comparison_arm"]])  # a loaded run has a result
         # A row without records (a rolling horizon the material never reaches) has no error to set against compute.
         selected = summaries.loc[(summaries["frame"] == _frame_name(display_label, "id")) & (summaries["contributing_record_count"] > 0)].copy()
         if selected.empty:
@@ -748,7 +604,6 @@ def prepare_evaluation_workflow(
     context_specs: Sequence[EvaluationContextSpec],
     *,
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
-    evaluation_compute_device: str | AnalysisComputePreference = "auto",
     sections: Sequence[str] | str = "all",
     selection_state: EvaluationSelectionState | None = None,
     widths: WidthScope | None = None,
@@ -762,10 +617,6 @@ def prepare_evaluation_workflow(
     holds only admitted roles. ``refused_roles`` given by the caller names roles it refused before loading; they are
     carried into the result and the panel unchanged. ``widths`` is the notebook's width scope.
     """
-    requested_device = (
-        evaluation_compute_device.requested if isinstance(evaluation_compute_device, compute.AnalysisComputePreference) else evaluation_compute_device
-    )
-    compute.admit_analysis_request(requested_device)
     selected = _normalized_selections(run_selections)
     # A run that ended without an eligible checkpoint has no artifact; it enters only the matched comparison.
     unavailable_runs = tuple(path for _selection, path in selected if _unsuccessful(path))
@@ -781,7 +632,6 @@ def prepare_evaluation_workflow(
                 analysis.artifacts.service.load_prepared_run_artifacts(
                     path,
                     artifact_roles=requested_roles,
-                    artifact_root_overrides=selection.artifact_roots,
                     time_step_h=None if selection.evaluation_step is None else selection.evaluation_step.time_step_h,
                 )
             )
@@ -791,7 +641,6 @@ def prepare_evaluation_workflow(
             context_specs,
             requested_roles=requested_roles,
             unavailable_runs=unavailable_runs,
-            evaluation_compute_device=evaluation_compute_device,
             sections=sections,
             selection_state=selection_state,
             widths=widths,
@@ -826,7 +675,6 @@ def _prepare_loaded_workflow(
     *,
     requested_roles: tuple[ArtifactSelectionRole, ...] | None,
     unavailable_runs: tuple[Path, ...],
-    evaluation_compute_device: str | AnalysisComputePreference,
     sections: Sequence[str] | str,
     selection_state: EvaluationSelectionState | None,
     widths: WidthScope | None,
@@ -862,7 +710,6 @@ def _prepare_loaded_workflow(
         if refused:
             msg += " " + "; ".join(f"{role}: {reason}" for role, reason in refused.items())
         raise ValueError(msg)
-    specs = _normalized_context_specs(context_specs, artifact_roles=roles)
 
     # Runs shown alike (one label, or one directory leaf) keep their own frames: the first separating run fact tells them apart.
     display_labels = analysis.presentation.display_labels.unique_display_labels(
@@ -890,7 +737,8 @@ def _prepare_loaded_workflow(
                 label=spec.label,
                 datasets={label: _steady_table(artifacts[(*key, spec.artifact_role)]) for label, key in zip(display_labels, run_keys, strict=True)},
             )
-            for spec in specs
+            for spec in context_specs
+            if spec.artifact_role in roles
         )
     )
 
@@ -940,11 +788,11 @@ def _prepare_loaded_workflow(
                     tuple(dict.fromkeys(summary.mode for summary in summaries)),
                 )
                 horizons = tuple(dict.fromkeys(summary.requested_horizon for summary in summaries))
-                channel_resolution = analysis.evaluation.presentation.transient_channel_resolution(tuple(envelope.table for envelope in inputs))
+                fields = analysis.evaluation.presentation.transient_display_fields(envelope.table for envelope in inputs)
                 selection_state.bind_capabilities(
                     analysis.evaluation.selection.EvaluationViewCapabilities(
                         task="transient_drying",
-                        channels=channel_resolution.keys,
+                        channels=tuple(field.key for field in fields),
                         case_ids=ordered_cases,
                         protocols=protocols,
                         horizons=horizons,
@@ -959,7 +807,6 @@ def _prepare_loaded_workflow(
                 training_histories=_lazy_transient_histories(loaded_runs=loaded_runs, display_labels=display_labels),
                 matched_stage_unavailable_reason=matched_stage_unavailable_reason,
                 selection_state=selection_state,
-                evaluation_compute_device=evaluation_compute_device,
                 widths=widths,
                 refused_roles=refused,
                 # Titles name a run by the label its caller gave (the workspace's short label), never by a storage alias.
@@ -1076,8 +923,6 @@ def prepare_single_model_evaluation_workspace(
     evaluation_step: EvaluationStep | None = None,
     expected_task: str = "transient_drying",
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
-    artifact_roots: Mapping[ArtifactSelectionRole, Path | str] | None = None,
-    evaluation_compute_device: str | AnalysisComputePreference = "auto",
     sections: Sequence[str] | str = "all",
     selection_state: EvaluationSelectionState | None = None,
     widths: WidthScope | None = None,
@@ -1089,13 +934,11 @@ def prepare_single_model_evaluation_workspace(
             EvaluationRunSelection(
                 run_dir=run_dir,
                 label=label,
-                artifact_roots=artifact_roots,
                 evaluation_step=evaluation_step,
             ),
         ),
         _default_context_specs(),
         artifact_roles=artifact_roles,
-        evaluation_compute_device=evaluation_compute_device,
         sections=sections,
         selection_state=selection_state,
         widths=widths,
@@ -1110,7 +953,6 @@ def prepare_model_comparison_evaluation_workspace(
     evaluation_steps: Sequence[EvaluationStep | None] | None = None,
     expected_task: str = "transient_drying",
     artifact_roles: tuple[ArtifactSelectionRole, ...] | None = None,
-    evaluation_compute_device: str | AnalysisComputePreference = "auto",
     sections: Sequence[str] | str = "all",
     selection_state: EvaluationSelectionState | None = None,
     widths: WidthScope | None = None,
@@ -1141,7 +983,6 @@ def prepare_model_comparison_evaluation_workspace(
         selections,
         _default_context_specs(),
         artifact_roles=artifact_roles,
-        evaluation_compute_device=evaluation_compute_device,
         sections=sections,
         selection_state=selection_state,
         widths=widths,

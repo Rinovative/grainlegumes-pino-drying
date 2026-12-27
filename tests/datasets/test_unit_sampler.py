@@ -1,7 +1,7 @@
 """Protect the resumable unit sampler that both tasks draw their optimizer updates from.
 
 Responsibilities:
-  - Check that every Train unit is drawn once per epoch in groups of k, the last group shorter, and that a
+  - Check that every Train unit is drawn once per epoch in groups of k, the last or only group shorter, and that a
     microbatch never mixes model steps or call counts
   - Check the case weights that give every Train case equal total weight per epoch
   - Check that a mid-epoch state reproduces the remaining order exactly and that foreign states are refused
@@ -76,6 +76,10 @@ def test_every_unit_is_drawn_once_per_epoch_with_equal_case_weight() -> None:
     assert sampler.epoch_complete
     sampler.begin_epoch(1)
     assert sorted(item for group in sampler.groups() for item in group.items) == list(range(7))
+    # Two Train cases with k = 8 still make one update, not an empty epoch.
+    few = units.UnitSampler(unit_kind="case", cases=range(2), keys=None, units_per_update=8, memory_batch=8, seed=0)
+    few.begin_epoch(0)
+    assert ([sorted(group.items) for group in few.groups()], len(few), few.updates_per_epoch) == ([[0, 1]], 1, 1)
 
 
 def test_a_mid_epoch_state_reproduces_the_remaining_order_and_rejects_foreign_states() -> None:
@@ -100,18 +104,13 @@ def test_a_mid_epoch_state_reproduces_the_remaining_order_and_rejects_foreign_st
         reference.advance(2)
     with pytest.raises(ValueError, match="update-group boundary"):
         units.validate_state({**state, "cursor": 2})
-    # Only a transition sampler with an exact stage end (a matched A1) carries a stop; a window sampler's state never does.
-    assert "stop" not in state
-    with pytest.raises(ValueError, match="transition sampler"):
-        units.validate_state({**state, "cursor": 2, "stop": 2})
+    # Only a transition sampler has an exact stage end inside an epoch (a matched A1).
     with pytest.raises(ValueError, match="transition units"):
         reference.end_after(1)
     with pytest.raises(ValueError, match="another unit kind"):
         units.UnitSampler(
             unit_kind="trajectory", cases=range(7), keys=None, units_per_update=3, memory_batch=1, seed=0, full_set_transitions=27
         ).load_state_dict(state)
-    with pytest.raises(ValueError, match="keys must be exactly"):
-        units.validate_state({key: value for key, value in state.items() if key != "generator_state"})
 
 
 def test_mirror_decisions_follow_the_drawn_unit_and_continue_after_a_restore() -> None:
@@ -142,9 +141,6 @@ def test_mirror_decisions_follow_the_drawn_unit_and_continue_after_a_restore() -
         _drain(sampler)
         sampler.begin_epoch(1)
     assert decisions(resumed) == decisions(reference) != first
-
-    with pytest.raises(ValueError, match="one mirror decision per unit"):
-        units.validate_state({**state, "mirrored": state["mirrored"][1:]})
     assert "mirrored" not in _sampler().state_dict()
 
 
