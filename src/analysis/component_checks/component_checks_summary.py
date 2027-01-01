@@ -97,8 +97,7 @@ _TRIALS: Final = "160 in part 1, 40 in part 2 on its 10 best networks"
 _LADDER: Final = "all of L, average of 2 seeds; after 1 seed only what is more than 10 % above the limit goes; at most 16 networks per search"
 _CLOSING: Final = "5 seeds; 8, 32 and 128 of 512 cases per material, ablation"
 _STARTS: Final = ", ".join(
-    f"{drying.PHYSICS_START_H[step]:g} h at {step:g} h" if step in drying.PHYSICS_START_H else f"not measured at {step:g} h"
-    for step in drying.MODEL_STEPS_H
+    f"{drying.PHYSICS_START_H[step]:g} h at {step:g} h" if step in drying.PHYSICS_START_H else f"none at {step:g} h" for step in drying.MODEL_STEPS_H
 )
 
 
@@ -380,8 +379,8 @@ def _start_evidence(physics: pd.DataFrame) -> Evidence:
     Return the evidence of the start hour of the physics loss, at every model step the latest one of the training grids.
 
     One line per step gives what the rule selects on each grid and, as the hours on few cases are the late ones, from which hour on fewer
-    than :data:`CASES_MIN` cases have a transition. A step on a grid without a transition selects nothing; a step without a planned start
-    informs and leaves the row open.
+    than :data:`CASES_MIN` cases have a transition. A step on a grid without a transition selects nothing. A step without a planned start
+    never counts, which agrees with no hour that holds on every grid.
     """
     floors, lines, held = _by_grid(physics), [f"{_BY_HOUR}:"], []
     for step_h in drying.MODEL_STEPS_H:
@@ -396,7 +395,7 @@ def _start_evidence(physics: pd.DataFrame) -> Evidence:
         few = f"; from hour {counts.index[counts < CASES_MIN][0]:g} on fewer than {CASES_MIN} cases" if (counts < CASES_MIN).any() else ""
         result = f"none on {grids}" if later is None else f"latest hour {later:g}, by {grids}"
         lines.append(f"step {step_h:g} h, planned {_named(planned)}: {found}; {result}{few}")
-        held.append(None if planned is None or later is None else bool(later == planned))
+        held.append(later is None if planned is None else None if later is None else bool(later == planned))
     holds = False if False in held else None if None in held else True
     return Evidence("\n".join(lines), _START_RULE[1], holds)
 

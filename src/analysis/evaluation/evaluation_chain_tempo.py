@@ -251,34 +251,47 @@ def _replay_course(case: ChainCase, arrays: Mapping[str, np.ndarray], drying_tim
 
 
 def _comsol_points(cases: Sequence[ChainCase], sources: _Map, plan: replay.ReplayPlan | None, storage_root: Path) -> tuple[list[Any], set[str]]:
-    """Return COMSOL's points from the recorded solver times of the cases and of their numerical replays, all on two cores, and the hosts."""
+    """
+    Return COMSOL's points from the recorded solver times of the cases and of their numerical replays, all on two cores, and the hosts.
+
+    A point also has ``process_seconds_per_case``, the mean time of the whole run over its timed cases: for a case as generated with its
+    files, for a replay that of COMSOL's process.
+    """
     rows: dict[tuple[str, str], list[Any]] = {("COMSOL fine", "as generated"): []}
+    whole: dict[tuple[str, str], list[float]] = {("COMSOL fine", "as generated"): []}  # seconds of the whole run of every case
     places, named = set(), {}
     for case in cases:
         timing, source = sources[case.case_id].load_timing(), sources[case.case_id].source_identity
         spent = timing.scientific_solver_seconds
         rows["COMSOL fine", "as generated"].append(_row(case, case.reference, [spent] if spent else []))
+        whole["COMSOL fine", "as generated"].append(timing.complete_execution_seconds)
         places.add((timing.solver_requested_cores, timing.solver_hostname))
         named[f"{source['material_family']}/{source['case_id']}"] = case, source["case_input_id"]
     if plan is not None:
         folder = common.paths.resolve_generation_replay_directory(plan.name, storage_root=storage_root)
         for state in replay.replay_states(plan, storage_root=storage_root):
-            if state.run.case not in named or set(state.run.settings) - {"mesh", "relative_tolerance"}:
+            if state.run.case not in named or set(state.run.settings) - {"mesh", "solver", "relative_tolerance"}:
                 continue  # of another role, or no longer the same case
             case, inputs = named[state.run.case]
-            course, seconds = lost_course(case.reference), []
+            course, seconds, process = lost_course(case.reference), [], math.nan
             if state.state != "failed":  # a failed replay has no answer; a missing one is refused by the reader
                 arrays, record = replay.load_replay_result(folder / state.run.label)
                 if record["parent"]["case_input_id"] != inputs:
                     message = f"Replay {state.run.label} was solved from other inputs than case {case.case_id}."
                     raise ValueError(message)
                 course, seconds = _replay_course(case, arrays, record["drying_time_h"]), [record["wall_seconds"]["both"]]
+                process = record["wall_seconds"]["comsol_process"]
                 places.add((record["cores"], record["node"]))
             rows.setdefault(("COMSOL coarse", state.run.variant), []).append(_row(case, course, seconds))
+            whole.setdefault(("COMSOL coarse", state.run.variant), []).append(process)
     if {cores for cores, _host in places} != {_TWO} or (plan is not None and len(rows) == 1):
         message = f"COMSOL is compared on two cores and with coarser replays of these cases; found {sorted(places)} and {list(rows)}."
         raise ValueError(message)
-    return [_point(*name, listed) for name, listed in rows.items()], {host for _cores, host in places}
+    points = []
+    for name, listed in rows.items():
+        timed = [seconds for seconds, row in zip(whole[name], listed, strict=True) if row["seconds"]]
+        points.append(_point(*name, listed) | {"process_seconds_per_case": math.fsum(timed) / len(timed) if timed else None})
+    return points, {host for _cores, host in places}
 
 
 def _upfront(runs: Sequence[_Map], plan: artifact_plan.ArtifactRolePlan, storage_root: Path) -> dict[str, float | None]:

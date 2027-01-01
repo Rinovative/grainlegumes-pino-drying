@@ -22,7 +22,7 @@ data:
   coarse_shares: null  # Shares of the Train items (one-step pair, window or whole trajectory), drawn anew each epoch, that train on coarser grids, for example {stride_2: 0.5, stride_5: 0.2} for every 2nd and 5th stored node, each item on one grid; the rest, the scaling fit, validation and checkpoint selection keep spatial_stride. Strides are stored ones (2, 5, 10, 25) above spatial_stride that tile the grid, shares lie in (0, 1] and sum to at most 1. null trains every item on spatial_stride.
   mirror: true  # Reflect each drawn Train unit left to right with probability one half (u changes sign), a window or trajectory as one, exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
-  num_workers: 0  # Main-process loading; the loader benchmark measured 905 items/s with 0 workers against 33-37 with 2-4.
+  num_workers: 0  # No worker processes; one background thread reads the Train microbatches ahead. The loader benchmark measured 905 items/s with 0 workers against 33-37 with 2-4.
   persistent_workers: false  # No worker processes exist to keep alive.
 
 optimizer:

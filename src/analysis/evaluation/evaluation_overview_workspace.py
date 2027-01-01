@@ -30,6 +30,7 @@ from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 
 from . import evaluation_overview as overview
+from . import evaluation_start_trials as start_trials
 from .evaluation_plot import evaluation_plot_overview as plots
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ _SECONDS: Final = overview.HEADINGS["seconds"]
 _ERROR: Final = overview.HEADINGS["error"]
 _EXPECTED: Final = "95 % error expected after a whole training [points]"  # of a trial
 _STRONGEST: Final = 4  # searched settings the default picture of a study shows
+_STRONGEST_PAIRS: Final = 10  # pairs of settings a table shows
 _PLACES: Final = 7  # values from which on a searched setting is an axis of numbers
 _BESIDE_POINT: Final = 22  # characters of a line beside a point; a method named with its processor needs several
 _EVERY: Final = ("All", None)
@@ -285,7 +287,8 @@ def flow_drying_pairs(runs: overview.Overview) -> widgets.VBox:
 
 
 def part_effects(runs: overview.Overview, task: str) -> widgets.VBox:
-    """Return what each changed part of the training does to the error of the chosen reference network."""
+    """Return what each changed part does to the error of the chosen reference network, and what the common start trials of the search say."""
+    track = overview.TRACKS[task]
 
     def draw(_networks: pd.DataFrame, *, reference: str) -> list[Any]:
         effects = overview.part_effects(runs, task, reference)
@@ -294,15 +297,37 @@ def part_effects(runs: overview.Overview, task: str) -> widgets.VBox:
             plots.plot_value_groups,
             effects.rename(columns=names).assign(strong=effects["clear"].isin(["better", "worse"])),
             x_label="Error ratio to the reference",
-            title=f"{overview.TRACKS[task]}: effect of one part",
+            title=f"{track}: effect of one part",
             reference=("No effect", 1.0),
             note="Below 1 the change is better; bar: two standard errors; grey: not clear",
         )
         named = {"part": "Part", "differs": "Change", "pairs": "Paired seeds", "ratio": "Error ratio"}
         named |= {"standard_error": "Standard error", "clear": "Effect", "unpaired": "Seeds without a partner"}
-        return [figure, _table(effects[list(named)].rename(columns=named), f"{overview.TRACKS[task]}: runs paired by seed")]
+        named |= {"reference_invalid": "Invalid cases per run, reference", "invalid": "Invalid cases per run, changed"}
+        named |= {"mean_error_range": overview.HEADINGS["mean_error_range"]}
+        table = _table(effects[list(named)].rename(columns=named), f"{track}: runs paired by seed, on the second half of the validation")
+        return [figure, table, _line(effects.attrs["undecided"]) if effects.attrs["undecided"] else None]
 
-    return _section(lambda: overview.compared_networks(runs, task), draw, lambda networks: {"reference": _reference(networks)})
+    def draw_physics(effects: pd.DataFrame) -> list[Any]:
+        named = {"label": "Network", "pairs": "Pairs", "ratio": "Error with over without", "low": "Low", "high": "High", "clear": "Effect"}
+        named |= {"unpaired": "Start trials without a partner"}
+        return [_table(effects[list(named)].rename(columns=named), f"{track}: physics loss at equal settings, from the common start trials")]
+
+    def draw_settings(effects: tuple[pd.DataFrame, pd.DataFrame]) -> list[Any]:
+        (singles, pairs), named = effects, {"ratio": "Error ratio", "low": "Low", "high": "High"}
+        alone = singles.rename(columns={"setting": "Setting", **named, "clear": "Effect"})
+        joint = pairs.head(_STRONGEST_PAIRS).rename(columns={"first": "Setting", "second": "With", **named, "noticeable": "Noticeable"})
+        tested = (
+            f"From {pairs.attrs['trials']} start trials of the architectures with both studies: {pairs.attrs['architectures']}; "
+            f"{singles.attrs['without']} without an error are left out. {pairs.attrs['tested']} pairs of settings were tested, and the strongest "
+            "stand below. With so few trials only strong joint effects can show."
+        )
+        titles = (f"{track}: each setting alone, high against low in its range", f"{track}: two settings together, beyond their single effects")
+        return [_line(tested), _table(alone, titles[0]), _table(joint, titles[1])]
+
+    parts = _section(lambda: overview.compared_networks(runs, task), draw, lambda networks: {"reference": _reference(networks)})
+    physics = _section(lambda: start_trials.physics_effect(runs, task), draw_physics)
+    return widgets.VBox((parts, physics, _section(lambda: start_trials.setting_effects(runs, task), draw_settings)))
 
 
 def training_cases(runs: overview.Overview, task: str) -> widgets.VBox:
@@ -322,9 +347,10 @@ def training_cases(runs: overview.Overview, task: str) -> widgets.VBox:
             y_label=_ERROR,
             title=f"{overview.TRACKS[task]}: error over the number of training cases",
             reference=_limit(overview.LIMITS[task]),
-            note="Line: mean over the seeds; small: single seeds",
+            note="Second half of the validation; line: mean over the seeds; small: single seeds",
         )
-        return [figure, _table(table, f"{overview.TRACKS[task]}: number of training cases")]
+        left = _line(table.attrs["undecided"]) if table.attrs["undecided"] else None
+        return [figure, _table(table, f"{overview.TRACKS[task]}: number of training cases, on the second half of the validation"), left]
 
     return _section(lambda: overview.training_cases(runs, task), draw, controls)
 
@@ -400,31 +426,44 @@ def test_results(runs: overview.Overview) -> widgets.VBox:
         )
         headings = {"name": "Method", "setting": "Setting"}
         table = overview.shown_table(shown, (*headings, "error", "holds", "share", "invalid", "seconds")).rename(columns=headings)
-        return [figure, _table(table, "Whole chain: every timed setting, best first")]
+        both = _table(overview.one_case_and_many(shown), "One case and many cases: every method at its fastest setting, blank where not timed")
+        return [figure, both, _table(table, "Whole chain: every timed setting, best first")]
 
-    held_out = _section(lambda: overview.held_out_scores(runs), lambda table: [_table(table, "Networks on the held-out roles")])
+    def draw_held_out(tables: tuple[pd.DataFrame, pd.DataFrame]) -> list[Any]:
+        verdicts, every = tables
+        over_seeds = (
+            _table(verdicts, "Held-out roles: mean over all seeds; holds when 95 % of the cases lie within 0.5 points") if len(verdicts) else None
+        )
+        return [over_seeds, _table(every, "Held-out roles: single seeds")]
+
+    held_out = _section(lambda: overview.held_out_scores(runs), draw_held_out)
     title = "Pay-off of the best pair, an hour on one GPU counted as one on a whole node"
     pays = _section(lambda: overview.pay_off(runs), lambda table: [_table(table, title)])
     return widgets.VBox((_section(lambda: overview.chain_methods(runs), draw, controls), pays, held_out))
 
 
 def heating_savings(runs: overview.Overview) -> widgets.VBox:
-    """Return what the chosen heating plans save, per deadline and over all loads."""
+    """Return what the chosen heating plans save by the days allowed: judged by COMSOL, and for all loads at each number of days by the own solver."""
 
-    def controls(data: tuple[pd.DataFrame, dict[str, pd.DataFrame]]) -> dict[str, widgets.Widget]:
-        return {"plans": ui.controls.dropdown(list(data[1]), description="Plans"), "single": ui.controls.checkbox("Single loads", value=False)}
+    def section(read: Callable[..., tuple[pd.DataFrame, dict[str, pd.DataFrame]]], title: str, heading: str) -> widgets.VBox:
+        def controls(data: tuple[pd.DataFrame, dict[str, pd.DataFrame]]) -> dict[str, widgets.Widget]:
+            return {"plans": ui.controls.dropdown(list(data[1]), description="Plans"), "single": ui.controls.checkbox("Single loads", value=False)}
 
-    def draw(data: tuple[pd.DataFrame, dict[str, pd.DataFrame]], *, plans: str, single: bool) -> list[Any]:
-        rows = data[1][plans]
-        figure = _figure(
-            plots.plot_means,
-            rows.assign(values=rows["values"].map(lambda loads: loads if single else ())),
-            x_label="Days allowed",
-            y_label="Saving against the fixed plan [%]",
-            title="Heating plans: saving by the days allowed",
-            reference=("No saving", 0.0),
-            note=f"{plans}; bar: two standard errors",
-        )
-        return [figure, _table(data[0], "Heating plans judged by COMSOL")]
+        def draw(data: tuple[pd.DataFrame, dict[str, pd.DataFrame]], *, plans: str, single: bool) -> list[Any]:
+            rows = data[1][plans]
+            figure = _figure(
+                plots.plot_means,
+                rows.assign(values=rows["values"].map(lambda loads: loads if single else ())),
+                x_label="Days allowed",
+                y_label="Saving against the fixed plan [%]",
+                title=title,
+                reference=("No saving", 0.0),
+                note=f"{plans}; bar: two standard errors",
+            )
+            return [figure, _table(data[0], heading)]
 
-    return _section(lambda: overview.heating_savings(runs), draw, controls)
+        return _section(lambda: read(runs), draw, controls)
+
+    by_solver = "All loads at each number of days, judged by the own solver"
+    by_comsol = section(overview.heating_savings, "Heating plans: saving by the days allowed", "Heating plans judged by COMSOL")
+    return widgets.VBox((by_comsol, section(overview.heating_by_days, by_solver, by_solver)))

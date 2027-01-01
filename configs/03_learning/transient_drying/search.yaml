@@ -118,8 +118,8 @@ part_2:  # A proposal, settled before part 2 starts.
   urno:
     mode_ratio: {low: 0.25, high: 0.7}  # As for the U-NO.
 
-fixed:  # Technical values no search touches, as in networks/<kind>.yaml.
-  fno: {training: {memory_batch: 16, rollout: {memory_batch: 1}}}  # Transitions and rollout windows computed at once; memory only.
-  uno: {training: {memory_batch: 16, rollout: {memory_batch: 2}}}
-  rno: {model: {params: {candidate_activation: tanh, memory: carried}}, training: {memory_batch: 1, rollout: {memory_batch: 1}}, temporal: {sampling: {mode: trajectory}}}  # Whole trajectories.
-  urno: {model: {params: {memory: carried}}, training: {memory_batch: 1, rollout: {memory_batch: 1}}, temporal: {sampling: {mode: trajectory}}}
+fixed:  # Technical values no search touches, as in networks/<kind>.yaml. memory_batch is the largest number tried at once: each training halves it until its largest update fits.
+  fno: {training: {memory_batch: 16, rollout: {memory_batch: 8}}}  # Transitions and rollout windows computed at once; memory only, a full grid ends at 1 or 2.
+  uno: {training: {memory_batch: 16, rollout: {memory_batch: 8}}}
+  rno: {model: {params: {candidate_activation: tanh, memory: carried}}, training: {memory_batch: 4, rollout: {memory_batch: 4}}, temporal: {sampling: {mode: trajectory}}}  # Whole trajectories.
+  urno: {model: {params: {memory: carried}}, training: {memory_batch: 4, rollout: {memory_batch: 4}}, temporal: {sampling: {mode: trajectory}}}

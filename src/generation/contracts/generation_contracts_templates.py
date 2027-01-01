@@ -127,6 +127,12 @@ def read_template_parameters(template: ResolvedTemplateIdentity) -> dict[str, st
     return {element.get("name", ""): element.get("expr", "") for element in declared}
 
 
+def read_template_newton_settings(template: ResolvedTemplateIdentity) -> dict[str, str]:
+    """Return the set properties of the fully coupled feature below the time-dependent solver of one resolved template, by COMSOL's names."""
+    properties = _read_model_tree(template).findall(".//SolverFeature[@op='Time']//SolverFeature[@op='FullyCoupled']/propertyValue[@value]")
+    return {element.get("name", "").removeprefix("p:"): element.get("value", "") for element in properties}
+
+
 def read_template_formulas(template: ResolvedTemplateIdentity) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[dict[str, str], ...]]]:
     """
     Read the named expressions and Global Equations ODEs of one resolved COMSOL template.

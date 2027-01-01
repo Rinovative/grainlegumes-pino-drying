@@ -21,6 +21,7 @@ Provides:
 - scores: definition, files and pooling of moisture scores, and the resampled interval of a mean over cases
 - selection: synchronized task-aware notebook selection state
 - session: bounded steady evaluation-case and numerical-summary reuse
+- start_trials: effect of the physics loss and of every searched setting, from the common start trials of the search
 - tables: typed metadata records, table aliases and the transient runtime envelope of evaluation tables
 - transient_artifact: strict sequence-artifact persistence and admission
 - transient_comparison: shared-membership and Airflow-to-Drying comparison contracts
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from . import evaluation_scores as scores
     from . import evaluation_selection as selection
     from . import evaluation_session as session
+    from . import evaluation_start_trials as start_trials
     from . import evaluation_tables as tables
     from . import evaluation_transient_artifact as transient_artifact
     from . import evaluation_transient_comparison as transient_comparison
@@ -87,6 +89,7 @@ _MODULES = {
     "scores": "evaluation_scores",
     "selection": "evaluation_selection",
     "session": "evaluation_session",
+    "start_trials": "evaluation_start_trials",
     "tables": "evaluation_tables",
     "transient_artifact": "evaluation_transient_artifact",
     "transient_comparison": "evaluation_transient_comparison",
@@ -117,6 +120,7 @@ __all__ = [
     "scores",
     "selection",
     "session",
+    "start_trials",
     "tables",
     "transient_artifact",
     "transient_comparison",

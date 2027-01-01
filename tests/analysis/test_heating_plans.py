@@ -218,6 +218,9 @@ def world(runs: dict[str, Any], transient_package: dict[str, Any], monkeypatch: 
         return cases
 
     monkeypatch.setattr(plans, "_open_cases", open_evenly_moist)
+    # A case name ends with the digest of its content, which every change of Generation and another processor changes: these draws leave it out.
+    derive = plans.seeding.derive_seed
+    monkeypatch.setattr(plans.seeding, "derive_seed", lambda seed, *names: derive(seed, *(name.rpartition("__")[0] or name for name in names)))
     plan = plans.evaluated_role(drying, drying["run_dir"], "id_test", None)[0]
     storage_root = common.paths.get_storage_root().resolve()
     sources = artifact_plan.generation_case_sources(plan, task="transient_drying", storage_root=storage_root)

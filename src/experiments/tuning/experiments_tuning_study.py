@@ -22,6 +22,7 @@ This module does NOT:
 Notes:
   How a trial ends:
     - ``scored`` has a value; ``_WITHOUT_VALUE`` names the ends that have none and count with the constraint of a trial 100 points off
+    - In a study with physics loss, a draw whose config trains without it ends as ``no_physics_loss`` and trains nothing
     - Any other end leaves the draw open: a later trial repeats it and names it in ``repeats``
     - A draw that does not fit a smaller card waits for the largest one (``waiting_for_ada``)
 
@@ -57,7 +58,8 @@ SUMMARY_FILENAME: Final = "study_summary.json"
 REFERENCE_CARD: Final = "RTX 6000 Ada"  # the largest card, for which every stored second holds
 WAITING_FOR_ADA: Final = "waiting_for_ada"
 _SCORED: Final = "scored"
-_WITHOUT_VALUE: Final = ("diverged", "no_eligible_checkpoint", "no_finite_error", "no_room")
+_NO_PHYSICS_LOSS: Final = "no_physics_loss"
+_WITHOUT_VALUE: Final = ("diverged", "no_eligible_checkpoint", "no_finite_error", "no_room", _NO_PHYSICS_LOSS)
 _WORST_ERROR: Final = 100.0  # points; an error above it, or none, counts as this much
 _LOCK_FILENAME: Final = "study.lock"
 _IDENTITY: Final = "identity"
@@ -368,9 +370,12 @@ def _run_trial(study: Study, stored: optuna.Study, trial: optuna.Trial, identity
         values |= spaces.suggest(trial, study.space, study.family, physics=study.physics, part=study.part)
         config = trial_config(study, values, trial.number, device=card.device.requested_policy)
         trial.set_user_attr("run_name", config["run"]["name"])
-        context = {"study_name": stored.study_name, "trial_number": trial.number, "sampled_parameters": values}
-        ended, found = _train_and_score(study, config, card, context)
-        status, predictions = ended, [_judged(study, config, own, card) for own in found]
+        if study.physics and not config["loss"]["physics"]["enabled"]:  # it would count as a trial with a physics loss it does not have
+            status = _NO_PHYSICS_LOSS
+        else:
+            context = {"study_name": stored.study_name, "trial_number": trial.number, "sampled_parameters": values}
+            ended, found = _train_and_score(study, config, card, context)
+            status, predictions = ended, [_judged(study, config, own, card) for own in found]
     except (KeyboardInterrupt, SystemExit):
         status = "interrupted"
         raise

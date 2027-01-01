@@ -3,7 +3,8 @@
 Responsibilities:
   - Name the trainings of a step, the state of each and why it is there, and write the config of every missing one
   - Fit how much a whole training still improves a short one, and check the fit on networks it does not know
-  - Order the full trainings of a study, swap the faster winner to the other side of the physics loss and try values beyond a bound
+  - Order the full trainings of a study, swap the faster winner that holds the limit to the other side of the physics loss and try values
+    beyond a bound
   - Name what is missing with the command that makes it
 
 Design principles:
@@ -393,6 +394,10 @@ class _Track:
         label = f"{network.label} of {'pi-' if network.physics else ''}{network.family}"
         return Network(label, network.family, not network.physics, own | gained, origin=network)
 
+    def _keeps_loss(self, network: Network) -> bool:
+        """Return whether a network trains with the physics loss it is named for; at model steps where that never counts it trains without."""
+        return not network.physics or self.training(network, _WHOLE, self.base_seed).config["loss"]["physics"]["enabled"]
+
     def _digest(self, network: Network) -> str:
         """Return what tells two networks apart, the identity of their whole training with the base seed."""
         return config_loader.allocation_digest(self.training(network, _WHOLE, self.base_seed).config)
@@ -402,7 +407,8 @@ class _Track:
         Return by side of the physics loss the networks of its finished study and those that follow from the ones that hold the limit.
 
         These are the ones beyond a bound with a scored short training and the ones swapped from the other side whose full trainings have begun.
-        A swapped one is never swapped back.
+        A swapped one is never swapped back. Its values of the physics loss may come from any network of the other side whose full trainings
+        have begun, because the winner of a study need not hold the limit.
         """
         if family in self._pools:
             return self._pools[family]
@@ -419,8 +425,10 @@ class _Track:
                 for training, _why in self._edges(network)
                 if training is not None and training.predictions
             ]
-            pairs = [(own, other) for physics in holding for own in holding[physics] if not own.origin for other in holding.get(not physics, ())]
-            found += [swapped for own, other in pairs if self._full(swapped := self._swapped(own, other)).begun]
+            begun = {physics: [network for network in pool.values() if self._full(network).begun] for physics, pool in pools.items()}
+            pairs = [(own, other) for physics in holding for own in holding[physics] if not own.origin for other in begun.get(not physics, ())]
+            swapped = (self._swapped(own, other) for own, other in pairs)
+            found += [network for network in swapped if self._keeps_loss(network) and self._full(network).begun]
             new = {digest: network for network in found if (digest := self._digest(network)) not in pools[network.physics]}
             if not new:
                 self._pools[family] = pools
@@ -503,19 +511,29 @@ class _Track:
 
     def swap(self, family: str) -> tuple[Lines, list[str]]:
         """
-        Return the full trainings of the swaps of an architecture: the faster winner trains on the other side of the physics loss.
+        Return the trainings of the swaps of an architecture: the faster winner that holds the limit trains on the other side of the physics loss.
 
-        A network is swapped once, and never one that came by a swap. A swap that has begun ends, whatever network wins by then.
+        The winner of the other study need not hold the limit. A network is swapped once, and never one that came by a swap, nor one trained at
+        model steps where the physics loss never counts. A swap that has begun ends, whatever network wins by then.
         """
-        won = [outcome.winner for outcome in self._outcomes(family).values() if outcome.winner is not None and outcome.holds]
-        if len(won) <= 1:
-            return [], [f"{family}: No swap, because the network of a study does not hold the limit."]
-        faster, other = sorted(won, key=lambda network: (self._full(network).reached or {})["seconds"])
+        outcomes = self._outcomes(family)
+        won = {physics: own.winner for physics, own in outcomes.items() if own.winner is not None}
+        holding = [network for physics, network in won.items() if outcomes[physics].holds]
         swaps = {digest: network for pool in self._pool(family).values() for digest, network in pool.items() if network.origin}
-        if not faster.origin and all(network.origin is not faster for network in swaps.values()):
-            planned = self._swapped(faster, other)
-            swaps[self._digest(planned)] = planned
-        return [(training, full.remark) for full in map(self._full, swaps.values()) for training in full.trainings], []
+        notes = []
+        if not holding:
+            notes.append(f"{family}: No swap, because no winner holds the limit.")
+        elif len(won) <= 1:
+            notes.append(f"{family}: No swap, because the other study has no network with a finite error.")
+        else:
+            faster = min(holding, key=lambda network: (self._full(network).reached or {})["seconds"])
+            if not faster.origin and all(network.origin is not faster for network in swaps.values()):
+                planned = self._swapped(faster, won[not faster.physics])
+                if self._keeps_loss(planned):
+                    swaps[self._digest(planned)] = planned
+                else:
+                    notes.append(f"{family}: No swap, because the physics loss never counts at the model steps of {faster.name}.")
+        return [(training, full.remark) for full in map(self._full, swaps.values()) for training in full.trainings], notes
 
     def edge(self, family: str) -> tuple[Lines, list[str]]:
         """Return the short trainings beyond every arbitrary bound a winner of an architecture lies on, and those a former winner has begun."""

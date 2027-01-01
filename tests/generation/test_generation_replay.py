@@ -14,6 +14,7 @@ This module does NOT:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import shutil
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 import yaml
-from support.generation_fixtures import FakeSource, build_fake_source, copy_fake_source
+from support.generation_fixtures import FakeSource, build_fake_source, copy_fake_source, synthetic_transient_dmodel, write_synthetic_template
 
 from src.generation import generation_replay as replay
 from src.generation.cases import generation_cases_case as case_service
@@ -46,8 +47,8 @@ if "-pname" in arguments:
     names, values = (arguments[arguments.index(flag) + 1].split(",") for flag in ("-pname", "-plist"))
     parameters = dict(zip(names, values))
     (received / "parameters.json").write_text(json.dumps(parameters))
-    for table in pathlib.Path().glob("*.csv"):
-        shutil.copy(table, received / table.name)
+    for received_file in (*pathlib.Path().glob("*.csv"), pathlib.Path("case.json")):
+        shutil.copy(received_file, received / received_file.name)
     if parameters["Nx"] == os.environ.get("FAIL_NX"):
         raise SystemExit(7)
     with open("fields.csv", newline="") as stream:
@@ -60,6 +61,13 @@ if "-pname" in arguments:
         csv.writer(stream, delimiter=";", lineterminator="\n").writerows([header, *rows])
 runpy.run_path(str(here / "shared_fake.py"), run_name="__main__")
 """
+
+
+_NEWTON = (
+    '<SolverFeature op="Time" tag="t1"><SolverFeature op="FullyCoupled" tag="fc1"><propertyValue name="p:maxiter" value="{maxiter}"/>'
+    '<propertyValue name="p:jtech" value="{jtech}"/><propertyValue name="p:dtech" value="const"/><propertyValue name="p:damp" value="{damp}"/>'
+    "</SolverFeature></SolverFeature>"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +168,36 @@ def test_mesh_and_tolerance_reach_comsol_as_parameters_on_the_parent_tables(repl
         replay.load_replay_result(replays.result("coarse"))
 
 
+def test_the_full_newton_solver_is_a_template_of_the_same_model_beside_the_parents(replays: _Replays) -> None:
+    """
+    Finds a solver variant that runs the parent's template, one of another model or one with the parent's Newton settings.
+
+    Also a continued configuration that mixes two templates, a scratch identity that still names the parent's template, and a mesh refused
+    for nodes off the parent grid.
+    """
+    plan, storage = replays.plan({"newton": {"solver": "full_newton", "mesh": _MESH}}), replays.source.storage
+    solver = replay._frozen_campaign(plan, storage=storage).template.absolute_path.with_name("transient_drying_full_newton_template.mph")
+    model = synthetic_transient_dmodel()
+    newton = model.replace("</Model>", _NEWTON.format(maxiter=25, jtech="onevery", damp=1) + "</Model>")
+    slow = model.replace("</Model>", _NEWTON.format(maxiter=5, jtech="once", damp=0.7) + "</Model>")
+    for dmodel, refusal in ((newton.replace("w_int", "w_surf"), "does not hold the model"), (slow, "does not hold the full_newton settings")):
+        write_synthetic_template(solver, dmodel=dmodel, note="wrong")
+        with pytest.raises(ValueError, match=refusal):
+            replays.run(plan)
+    assert replays.received() == []
+    write_synthetic_template(solver, dmodel=newton, note="full Newton")
+    digest = hashlib.sha256(solver.read_bytes()).hexdigest()
+    assert replays.run(plan) == {"newton": "done"}
+    assert replay.load_replay_result(replays.result("newton"))[1]["template_sha256"] == digest
+    assert json.loads((replays.received()[0] / "case.json").read_text(encoding="utf-8"))["template"]["sha256"] == digest
+    write_synthetic_template(solver, dmodel=newton, note="built again")
+    more = replays.plan({"newton": {"solver": "full_newton", "mesh": _MESH}, "fine": {"solver": "full_newton"}})
+    with pytest.raises(ValueError, match="ran another full_newton template"):
+        replays.run(more)
+    between = replays.plan({"between": {"mesh": {"nx": 6, "ny": 4}}})
+    assert list(replay.admit_parents(between, between.runs, storage=storage)) == [_CASE]
+
+
 def _outside_air(replays: _Replays) -> tuple[np.ndarray, dict[str, Any]]:
     payload = json.loads((replays.case_directory / "inputs/case.json").read_text(encoding="utf-8"))
     return np.array(payload["schedule_diagnostics"]["source_air_temperature_K"]), payload
@@ -189,7 +227,8 @@ def test_a_heater_plan_gives_comsol_the_table_a_planner_sees_and_changes_nothing
     ("variant", "options", "fault", "message"),
     [
         ({"relative_tolerance": 0.01}, {}, None, "rel_tol"),
-        ({"mesh": {"nx": 8, "ny": 6}}, {}, None, "share its nodes"),
+        ({"mesh": {"nx": 9, "ny": 12}}, {}, None, "coarser than the parent"),
+        ({"solver": "full_newton"}, {}, None, "is missing"),
         ({"heating": {"rise_K": [3.0]}}, {}, None, "one rise for each"),
         ({"mesh": _MESH}, {"source": "lentil-9"}, None, "campaign-run"),
         ({"mesh": _MESH}, {"case": "lentil/case_0099"}, None, "no case"),
@@ -217,6 +256,7 @@ def test_an_impossible_replay_is_refused_before_any_solve(
     [
         ("- {cases: [lentil/case_0001], variants: {a: {mash: {nx: 9, ny: 6}}}}", "mash"),
         ("- {cases: [lentil/case_0001], variants: {a: {}}}", "at least one"),
+        ("- {cases: [lentil/case_0001], variants: {a: {solver: fast}}}", "one of"),
         ("- {cases: [lentil/case_0001], variants: {a: {inlet_pressure_factor: 1.0}}}", "change"),
         ("- {cases: [lentil/case_0001, lentil/case_0001], variants: {a: {inlet_pressure_factor: 0.9}}}", "once"),
         ("- {cases: [lentil/case_0001], variants: {a: {inlet_pressure_factor: 0.9}, a: {inlet_pressure_factor: 0.8}}}", "a"),

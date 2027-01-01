@@ -143,12 +143,17 @@ class StudyTrial:
 
 @dataclass(frozen=True, slots=True)
 class StudySummary:
-    """The keys of one study summary the study curve and the overview read; ``error_limit_points`` bounds the ``full_error`` of its trials."""
+    """
+    The keys of one study summary the study curve and the overview read; ``error_limit_points`` bounds the ``full_error`` of its trials.
+
+    ``identity`` is what the study was run with: among others its architecture, physics loss, ranges, judgement and Datasets.
+    """
 
     study_name: str
     trial_counts: Mapping[str, int]
     trials: tuple[StudyTrial, ...]
     error_limit_points: float
+    identity: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -841,18 +846,18 @@ def _study_trial(record: object, *, previous: int | None) -> StudyTrial:
         run_name=_text(trial.get("run_name")),
         predictions=predictions,
         chosen=predictions[trial["chosen"]] if predictions else None,
-        start=bool(predictions) and trial["start"],
+        start=trial["start"],
     )
 
 
 def read_study_summary(path: Path | str) -> StudySummary:
     """
-    Read the study name, error limit, trial counts and trials of one Optuna ``study_summary.json``.
+    Read the study name, error limit, identity, trial counts and trials of one Optuna ``study_summary.json``.
 
     Only the keys the study curve and the overview read are checked; the tuning service owns the full schema and derives the counts
-    and the best so far. Every trial records its value and best so far (null when it has none); its sampled values, its run name and
-    its ``predictions`` are read where it has them. A trial with predictions, each a record with exactly the fields of
-    :class:`TrialPrediction`, also says which of them decides it (``chosen``) and whether it is a common start trial (``start``).
+    and the best so far. Every trial records its value and best so far (null when it has none) and whether it is a common start trial
+    (``start``); its sampled values, its run name and its ``predictions`` are read where it has them. A trial with predictions, each a
+    record with exactly the fields of :class:`TrialPrediction`, also says which of them decides it (``chosen``).
 
     Raises
     ------
@@ -861,7 +866,7 @@ def read_study_summary(path: Path | str) -> StudySummary:
     ValueError
         If a checked key is missing or invalid.
     KeyError
-        If a trial with predictions does not record ``chosen`` or ``start``.
+        If a trial does not record ``start``, one with predictions not ``chosen``, or the summary no ``identity``.
 
     """
     payload = _read_json(Path(path))
@@ -880,4 +885,4 @@ def read_study_summary(path: Path | str) -> StudySummary:
     trials: list[StudyTrial] = []
     for record in records:
         trials.append(_study_trial(record, previous=trials[-1].number if trials else None))
-    return StudySummary(study_name, dict(counts), tuple(trials), limit)
+    return StudySummary(study_name, dict(counts), tuple(trials), limit, payload["identity"])

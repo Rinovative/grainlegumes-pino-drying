@@ -102,19 +102,10 @@ executor="${PROJECT_ROOT}/scripts/apptainer_exec.sh"
 [[ -x "${executor}" ]] || { printf 'Maintained Apptainer executor is unavailable.\n' >&2; exit 1; }
 container_args=()
 [[ "${mode}" == gpu ]] && container_args+=(--gpu)
-if [[ "${operation}" == train ]]; then
-  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_train "$@"
-fi
-if [[ "${operation}" == rate-test ]]; then
-  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_rate_test "$@"
-fi
-if [[ "${operation}" == score ]]; then
-  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_score_runs "$@"
-fi
-if [[ "${operation}" == optuna ]]; then
-  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_optuna "$@"
-fi
-if [[ "${operation}" == artifacts ]]; then
-  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_build_artifacts "$@"
-fi
-exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_probe "${mode}"
+case "${operation}" in
+  probe) exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_probe "${mode}" ;;
+  score) command=score_runs ;;
+  artifacts) command=build_artifacts ;;
+  *) command="${operation//-/_}" ;;
+esac
+exec "${executor}" "${container_args[@]}" python -m "src.experiments.cli.cli_${command}" "$@"

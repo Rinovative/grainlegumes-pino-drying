@@ -9,7 +9,7 @@ Responsibilities:
 
 Design principles:
   - The maintained files are the input, because they must hold together; their numbers are never asserted
-  - A rule is checked on hand-written draws, so another range cannot change what a test means
+  - A rule is checked on hand-written draws, and a bound on ranges of this module, so another range cannot change what a test means
 
 This module does NOT:
   - Train, sample with a study's own sampler or read a Dataset
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +42,30 @@ _FAMILIES = [(_FLOW, "fno"), (_FLOW, "uno"), *((_DRYING, family) for family in (
 _SPACES = {task: spaces.load_search_space(task) for task in (_FLOW, _DRYING)}
 _ONE_GRID = {"grid_1": 1, "grid_2": 0, "grid_5": 0, "grid_10": 0}
 _ONE_STEP = {"step_1": 1, "step_2": 0, "step_4": 0, "step_8": 0}
+_SHAPE = {"width": 32, "layers": 4, "halvings": 1, "middle_layers": 2, "end_layers": False, "lr": 1e-3, "update": 3, "memory_window": 4}
+_SHAPE |= {"rollout_share": 0, "rollout_length": 4}
+
+# Ranges of the drying U-NO and a draw of every name of them that lies on none of their arbitrary bounds with an effect.
+_COUNT = spaces.Range(low=0, high=4, step=1)
+_TERMS = ("heat", "surface_water", "internal_water", "boundary")
+_RANGES = {
+    "width": spaces.Range(low=16, high=64, step=8),
+    "modes": spaces.Range(low=6, high=64, step=1, log=True),
+    "lr": spaces.Range(low=1e-4, high=1e-2, log=True),
+    "halvings": spaces.Range(low=1, high=2, step=1, fixed=("low", "high")),
+    "middle_layers": spaces.Range(low=1, high=3, step=1, fixed=("low",)),
+    "end_layers": spaces.Range(values=(False, True)),
+    "update": spaces.Range(low=3, high=7, step=1),
+    **dict.fromkeys(("grid_1", "grid_2", "grid_5", "grid_10", "step_1", "step_2", "step_4"), _COUNT),
+    "step_8": replace(_COUNT, fixed=("low", "high")),
+    "rollout_share": spaces.Range(low=0, high=6, step=1, fixed=("low",)),
+    "rollout_length": spaces.Range(low=2, high=12, step=1),
+    **{f"{term}_on": spaces.Range(values=(True, False)) for term in _TERMS},
+    **{f"{term}_weight": spaces.Range(low=0.01, high=100.0, log=True) for term in _TERMS},
+}
+_CALM = {"width": 40, "modes": 12, "lr": 1e-3, "halvings": 2, "middle_layers": 2, "end_layers": True, "update": 5, **_ONE_STEP, "step_8": 4}
+_CALM |= {**_ONE_GRID, "grid_1": 4, "rollout_share": 0, "rollout_length": 12, **{f"{term}_on": False for term in _TERMS}}
+_CALM |= {**{f"{term}_weight": 1.0 for term in _TERMS}, "heat_on": True, "surface_water_weight": 100.0}  # an unused weight on a bound
 
 
 def _config(task: str, family: str, values: dict[str, Any], *, physics: bool = False, length_share: float = 0.125) -> dict[str, Any]:
@@ -55,30 +80,32 @@ def _resolved(task: str, config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _draw(task: str = _DRYING, family: str = "uno", **changes: Any) -> dict[str, Any]:
-    """Return one start draw with only the full grid and the 1 h step, changed where a test says so."""
-    return {**spaces.start_draws(_SPACES[task], family)[0], **_ONE_GRID, "modes": 8, **(_ONE_STEP if task == _DRYING else {}), **changes}
+    """Return a draw of a small network with only the full grid and the 1 h step, changed where a test says so."""
+    start = {name: _SHAPE.get(name, value) for name, value in spaces.start_draws(_SPACES[task], family)[0].items()}
+    return {**start, **_ONE_GRID, "modes": 8, **(_ONE_STEP if task == _DRYING else {}), **changes}
 
 
-@pytest.mark.parametrize("skips_a_grid", [False, True])
-def test_every_start_draw_resolves_and_lies_in_its_ranges(skips_a_grid: bool) -> None:
-    """Both studies of every architecture can train each of their common start draws."""
-    failures, count = [], 0
+def _bounded() -> spaces.SearchSpace:
+    """Return the drying space whose U-NO has the ranges of this module, so the bounds of the file can move."""
+    return replace(_SPACES[_DRYING], parts={1: {"uno": _RANGES}, 2: {"uno": {}}})
+
+
+def test_every_start_draw_resolves_and_lies_in_its_ranges() -> None:
+    """Both studies of every architecture can train each of their common start draws, and one whose coarse grid is no multiple of its finest."""
+    failures = []
     for task, family in _FAMILIES:
-        for index, values in enumerate(spaces.start_draws(_SPACES[task], family)):
-            assert all(_SPACES[task].ranges(family)[name].holds(value) for name, value in values.items())
+        space = _SPACES[task]
+        for index, values in enumerate(spaces.start_draws(space, family)):
+            assert all(space.ranges(family)[name].holds(value) for name, value in values.items())
             for physics in (False, True):
-                config = _config(task, family, values, physics=physics)
-                strides = [int(name.removeprefix("stride_")) for name in config["data"]["coarse_shares"] or {}]
-                if any(stride % config["data"]["spatial_stride"] for stride in strides) is not skips_a_grid:
-                    continue
-                count += 1
                 try:
-                    _resolved(task, config)
+                    _resolved(task, _config(task, family, values, physics=physics, length_share=float(space.trials["length_share"])))
                 except ValueError as error:
                     failures.append(f"{task} {family} {index} physics={physics}: {error}")
 
-    assert count
     assert failures == []
+    skipping = _resolved(_DRYING, _config(_DRYING, "uno", _draw(grid_1=0, grid_2=1, grid_5=1)))["data"]
+    assert (skipping["spatial_stride"], skipping["coarse_shares"]) == (2, {"stride_5": 0.5})
 
 
 @pytest.mark.parametrize(("task", "family"), _FAMILIES)
@@ -173,13 +200,10 @@ def test_equal_length_shares_cost_equal_computing_time() -> None:
 
 def test_only_arbitrary_bounds_with_an_effect_are_an_edge() -> None:
     """Fixed bounds, weights of finer grids and values without effect are no edge; the coarsest trained grid is."""
-    inside = {"width": 40, "modes": 12, "lr": 1e-3, "middle_layers": 2, "update": 5, "heat_on": True, "heat_weight": 1.0}
-    off = {"surface_water_on": False, "surface_water_weight": 100.0, "internal_water_on": False, "boundary_on": False}
-    calm = _draw(**inside, **off, halvings=2, step_8=4, grid_1=4, rollout_share=0, rollout_length=12)
     edges = {"width": 64, "lr": 9.9e-3, "rollout_share": 6, "grid_10": 1, "heat_weight": 0.01}
 
-    assert spaces.at_edge(_SPACES[_DRYING], "uno", calm) == []
-    assert set(spaces.at_edge(_SPACES[_DRYING], "uno", calm | edges)) == {*edges, "rollout_length"}
+    assert spaces.at_edge(_bounded(), "uno", _CALM) == []
+    assert set(spaces.at_edge(_bounded(), "uno", _CALM | edges)) == {*edges, "rollout_length"}
 
 
 @pytest.mark.parametrize(("task", "family"), _FAMILIES)
@@ -200,21 +224,17 @@ def test_the_pilot_draws_more_networks_that_are_estimated_to_predict_fast(task: 
 
 def test_beyond_a_bound_lies_a_quarter_of_the_range_in_whole_steps() -> None:
     """A number goes on by its own scale and at least one step, the farthest value first; past the coarsest grid comes the next stored one."""
-    space = _SPACES[_DRYING]
-    ranges = space.ranges("uno")
-    step = ranges["width"].step or 0
-    values = _draw(
-        width=ranges["width"].high, middle_layers=ranges["middle_layers"].high, lr=ranges["lr"].low, grid_10=2, halvings=1, end_layers=True
-    )
+    space = _bounded()
+    values = _CALM | {"width": 64, "middle_layers": 3, "lr": 1e-4, "grid_1": 1, "grid_10": 2, "halvings": 1, "modes": 8}  # modes that fit 25
     width, layers, rate = ([own[name] for own in spaces.beyond_edge(space, "uno", values, name)] for name in ("width", "middle_layers", "lr"))
     grid = spaces.beyond_edge(space, "uno", values, "grid_10")
 
-    assert width[-1] == ranges["width"].high + step
-    assert abs(width[0] - ranges["width"].high - 0.25 * (ranges["width"].high - ranges["width"].low)) <= step / 2
-    assert layers == [ranges["middle_layers"].high + 1]
-    assert math.isclose(rate[0], ranges["lr"].low * (ranges["lr"].low / ranges["lr"].high) ** 0.25)
+    assert width == [80, 72]  # a quarter of 48 is 1.5 steps of 8, rounded to 2
+    assert layers == [4]
+    assert math.isclose(rate[0], 1e-4 * 100**-0.25)
     assert grid == [{**values, "grid_25": 2}]
-    assert _config(_DRYING, "uno", grid[0])["data"]["coarse_shares"] == {"stride_10": 0.4, "stride_25": 0.4}
+    coarse = spaces.experiment(space, "uno", grid[0], physics=False, length_share=1.0, seed=3, train_dataset="data")["data"]["coarse_shares"]
+    assert coarse == {"stride_10": 0.4, "stride_25": 0.4}
     assert spaces.beyond_edge(space, "uno", grid[0], "grid_10") == []
 
 

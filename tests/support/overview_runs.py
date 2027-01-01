@@ -186,10 +186,18 @@ def write_score(
 
 
 def _train(root: Path, config: Mapping[str, Any], *, every_step: bool = False, coarse_factor: float = 1.0) -> Path:
-    """Write a run with its validation scores, on request one per trained step, the one at 4 h with ``coarse_factor`` times its error."""
-    run_dir = write_run(root, config)
-    for step_h in config["data"]["time_steps_h"] if every_step else (None,):
+    """
+    Write a run with its validation scores, on request one per trained step, the one at 4 h with ``coarse_factor`` times its error.
+
+    A full training at a seed of the comparison also has the score on the second half of the validation at its largest scored step, one on
+    fewer cases, which may predict best at another, at each.
+    """
+    run_dir, steps = write_run(root, config), config["data"]["time_steps_h"] if every_step else [None]
+    for step_h in steps:
         write_score(run_dir, config, step_h=step_h, factor=coarse_factor if step_h == 4.0 else 1.0)
+    if config["run"]["seed"] in SEEDS and config["training"]["length"] == FULL:
+        for step_h in steps if config["data"]["train_subset"] else steps[-1:]:
+            write_score(run_dir, config, step_h=step_h, role="confirmation", factor=coarse_factor)
     return run_dir
 
 
@@ -202,7 +210,7 @@ def write_study(root: Path, task: str, kind: str, *, physics: bool = False, tria
     """
     folder, records, limit = root, [], 1.8 * _TRACK_ERROR[task] * 1.2
     for number in range(trials):
-        draw, same = _noise(kind, physics, number), number in _SAME_NETWORK
+        draw, same = _noise(kind, number), number in _SAME_NETWORK  # both studies of an architecture share their start trials
         lr = _SAME_NETWORK[number] if same else float(10 ** draw.uniform(-4, -2.5))
         width = 32 if same else int(draw.choice([16, 24, 32, 48]))
         middle = 3 if same else int(draw.choice([1, 3]))
@@ -228,7 +236,10 @@ def write_study(root: Path, task: str, kind: str, *, physics: bool = False, tria
             record["chosen"] = judged[-1]
         records.append(record)
     counts = {"scored": trials - 2, "no_finite_error": 1, "failed": 1}
-    payload = {"study_name": folder.name, "error_limit_points": limit, "trials": records, "trial_counts": counts}
+    ranges = {"width": [16, 48, 8, False], "middle_layers": [1, 3], "lr": [1e-4, 10**-2.5, None, True]}
+    datasets = {config["data"]["train_dataset"]: "digest"}
+    identity = {"architecture": kind, "physics_loss": physics, "ranges": ranges, "judgement": {"measure": "final_q95"}, "datasets": datasets}
+    payload = {"study_name": folder.name, "error_limit_points": limit, "identity": identity, "trials": records, "trial_counts": counts}
     path = folder / "study_summary.json"
     common.serialization.atomic_write_json(path, payload)
     return path
@@ -323,7 +334,7 @@ def write_storage(storage_root: Path) -> Path:
                 config = configs.resolve(authored(task, kind, seed=seed, physics=physics))
                 winners.setdefault((task, kind, physics), []).append((config, _train(root, config, every_step=task == DRYING)))
             _train(root, configs.resolve(authored(task, kind, length=SHORT, physics=physics)))
-            if not physics:
+            if (task, kind, physics) == (FLOW, "uno", False):
                 for width in (16, 48):  # two further networks at both lengths
                     for length in (SHORT, FULL):
                         _train(root, configs.resolve(authored(task, kind, length=length, hidden_channels=width)))
@@ -333,7 +344,7 @@ def write_storage(storage_root: Path) -> Path:
             config = resolved(authored(DRYING, "uno", seed=seed), family, **{name: value})
             _train(root, config, every_step=True, coarse_factor=1.7 if family == "grids" else 1.0)
     for physics in (False, True):
-        for subset in (32, 64, 128):
+        for subset in (32, 128):
             for seed in SEEDS[:2]:
                 _train(root, resolved(authored(DRYING, "uno", seed=seed, physics=physics), f"cases_{subset}", train_subset=subset), every_step=True)
     (flow_chose, _run_dir), (drying_chose, run_dir) = _search(root, FLOW), _search(root, DRYING)
@@ -341,7 +352,7 @@ def write_storage(storage_root: Path) -> Path:
     _search(root, DRYING, physics=True)
     for config, run_dir in winners[DRYING, "rno", False]:
         for hours, factor in ((4, 1.6), (16, 1.05)):
-            write_score(run_dir, config, checks=(f"reset-{hours}",), factor=factor)
+            write_score(run_dir, config, step_h=4.0, role="confirmation", checks=(f"reset-{hours}",), factor=factor)
     plain = winners[DRYING, "uno", False]
     for (config, run_dir), stride in zip([*plain, plain[0]], (*[2] * len(plain), 5), strict=True):  # every seed on every 2nd node, one on every 5th
         write_score(run_dir, config, step_h=4.0, stride=stride, factor=1.7)

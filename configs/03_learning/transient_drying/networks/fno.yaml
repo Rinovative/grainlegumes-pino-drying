@@ -13,7 +13,7 @@ optimizer:
 training:
   memory_batch: 16  # Transitions computed at once in the normal part; gradients accumulate up to k, so it changes only floating-point rounding, never the science.
   rollout:
-    memory_batch: 1  # One rollout window at a time; two exceed 48 GB on the full grid.
+    memory_batch: 8  # Rollout windows computed at once, the largest number tried: the training halves it until its largest update fits. Two exceed 48 GB on the full grid, which ends at 1.
 
 task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
 base: ../base.yaml  # Shared task settings; every value set in this file overrides them.

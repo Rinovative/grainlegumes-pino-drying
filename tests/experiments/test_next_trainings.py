@@ -9,7 +9,7 @@ Responsibilities:
 
 Design principles:
   - Every printed command is carried out as ``train`` would resolve it, so a run is found only if command, config file and registry agree
-  - Errors and times are functions of the resolved config; no number of the maintained search file is asserted
+  - Errors and times are functions of the resolved config; the ranges, trials, seeds and terms an outcome hangs on are those of this module
 
 This module does NOT:
   - Train or score a network
@@ -17,6 +17,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import shlex
 import shutil
@@ -33,6 +34,7 @@ from src.experiments.cli import cli_next_trainings
 from src.experiments.config import experiments_config_loader as loader
 from src.experiments.config import experiments_config_naming as naming
 from src.experiments.tuning import experiments_tuning_space as spaces
+from src.experiments.tuning import experiments_tuning_steps as steps
 from src.experiments.tuning import experiments_tuning_study as studies
 
 if TYPE_CHECKING:
@@ -40,7 +42,47 @@ if TYPE_CHECKING:
 
 _CONFIGS = Path(__file__).resolve().parents[2] / "configs/03_learning"
 _FLOW, _DRYING = "steady_flow", "transient_drying"
-_FIRST, _SECOND = spaces.load_search_space(_FLOW).seeds["choosing"]
+_SEEDS = {"pilot": [12, 13], "choosing": [21, 22], "comparison": [31, 32]}
+_FIRST, _SECOND = _SEEDS["choosing"]
+_PILOT = {"lengths": [0.125, 0.25, 0.5, 1, 2], "lr_factors": [0.32, 3.2], "networks": 12, "faster": 8}
+# The flow ranges of the invented studies, on whose bounds the values beyond a bound hang.
+_RANGES = yaml.safe_load("""
+part_1:
+  common:
+    lr: {low: 1.0e-4, high: 1.0e-2, log: true}
+    update: {low: 1, high: 5, step: 1}
+    grid_1: &weight {low: 0, high: 4, step: 1}
+    grid_2: *weight
+    grid_5: *weight
+    grid_10: *weight
+    momentum_on: &switch {values: [true, false]}
+    momentum_weight: &factor {low: 0.01, high: 100.0, log: true}
+    continuity_on: *switch
+    continuity_weight: *factor
+    boundary_on: *switch
+    boundary_weight: *factor
+  fno:
+    width: {low: 16, high: 96, step: 8}
+    modes: {low: 6, high: 128, step: 1, log: true}
+    layers: {low: 2, high: 6, step: 1}
+  uno:
+    width: {low: 16, high: 64, step: 8}
+    modes: {low: 6, high: 96, step: 1, log: true}
+    halvings: {low: 1, high: 2, step: 1, edge: fixed}
+    middle_layers: {low: 1, high: 3, step: 1, edge: fixed_low}
+    end_layers: {values: [false, true]}
+part_2:
+  common:
+    scheduler: {values: [cosine, reduce_on_plateau]}
+    weight_decay: {low: 1.0e-6, high: 1.0e-2, log: true}
+    weight_average: {values: [null, 0.99, 0.999]}
+    channel_mlp_expansion: {low: 0.25, high: 2.0, log: true}
+    physics_warmup: {low: 0.0, high: 0.5, edge: fixed_low}
+    flow_reference: {values: [pressure, permeability]}
+  fno: {}
+  uno:
+    mode_ratio: {low: 0.25, high: 0.7}
+""")
 _LIMIT = 0.1
 _SHORT = 2.0  # a short training of the invented networks has this many times the error of a whole one
 _LOSS = 1.2  # and with physics loss this many times more
@@ -182,10 +224,12 @@ def _write_project(root: Path, task: str, **blocks: dict[str, Any]) -> Path:
 @pytest.fixture(scope="module")
 def pilot(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Write a flow project with a finished pilot once, whose search file states the terms of the invented networks."""
-    terms = {"limit_points": _LIMIT, "constant": math.log(_SHORT), "physics": math.log(_LOSS)}
+    terms = dict.fromkeys(("per_log_seconds", "rollout", "fno", "uno"), 0.0) | {"measure": "final_q95"}
+    terms |= {"limit_points": _LIMIT, "constant": math.log(_SHORT), "physics": math.log(_LOSS)}
     small: dict[str, dict[str, Any]] = {"pilot": {"lengths": [0.125, 1], "lr_factors": [2.0], "networks": 4, "faster": 2}}
-    small |= {"trials": {"part_1": 4, "part_2": 1}, "ladder": {"networks": 3, "drop_above": 1.1}}
-    root = _write_project(tmp_path_factory.mktemp("pilot"), _FLOW, judgement=terms, **small)
+    small |= {"trials": {"length_share": 0.125, "part_1": 4, "start_share": 0.25, "part_2": 1, "part_2_networks": 1}}
+    small |= {"ladder": {"networks": 3, "drop_above": 1.1}, "seeds": _SEEDS, "plateau": {"factor": 0.5, "patience": 0}}
+    root = _write_project(tmp_path_factory.mktemp("pilot"), _FLOW, judgement=terms, **small, **_RANGES)
     lab = _Lab(root, _FLOW)
     with pytest.MonkeyPatch.context() as patch:
         _enter(root, patch)
@@ -214,7 +258,7 @@ def copied(pilot: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 
 def test_the_pilot_trains_the_maintained_networks_and_spread_groups_of_drawn_ones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finds a missing or doubled training, physics loss tied to rollout, a shape left out, and a short length that changes the full training."""
-    lab = _Lab(_enter(_write_project(tmp_path, _DRYING), monkeypatch), _DRYING)
+    lab = _Lab(_enter(_write_project(tmp_path, _DRYING, pilot=_PILOT, trials={"length_share": 0.125}), monkeypatch), _DRYING)
     space = spaces.load_search_space(_DRYING)
 
     reference = [lab.resolve(command)[0] for command in lab.commands("reference")]
@@ -236,7 +280,9 @@ def test_the_pilot_trains_the_maintained_networks_and_spread_groups_of_drawn_one
         sides = Counter((config["loss"]["physics"]["enabled"], config["training"]["normal_share"] < 1) for config in full)
         assert set(sides.values()) == {space.pilot["networks"] / 4}
         if family in {"uno", "urno"}:
-            assert len({tuple(config["model"]["params"][name] for name in ("halvings", "middle_layers", "end_layers")) for config in full}) == 12
+            names, ranges = ("halvings", "middle_layers", "end_layers"), space.ranges(family)
+            shapes = math.prod(len(ranges[name].every()) for name in names)
+            assert len({tuple(config["model"]["params"][name] for name in names) for config in full}) == min(shapes, len(full))
     assert [lab.resolve(command) for command in lab.commands("drawn", "--length-share", "1/4") if not lab.resolve(command)[1]] == [
         own for own in drawn if not own[1]
     ]
@@ -375,10 +421,14 @@ def test_a_winner_is_swapped_tried_beyond_its_bounds_and_compared(copied: Path) 
 
 
 def test_a_network_is_swapped_once_whoever_wins_on_the_other_side_later(copied: Path) -> None:
-    """Finds a begun swap that is left or done again, with the values of the physics loss of a winner that came after it."""
-    # Error expected after the short training, then those of the two seeds. pi-uno 40 holds on a slower grid than expected, so 48 is faster than it.
+    """
+    Finds no swap where one winner alone holds the limit, and a begun swap that is left or done again with other values of the physics loss.
+
+    The values come from a winner that misses the limit, and a winner that holds it comes after the swap has begun.
+    """
+    # Error expected after the short training, then those of the two seeds. pi-uno 40 misses the limit, so 48 trains with the second network.
     table = {("uno", 64): ((0.05, 0.05), 1.0), ("pi-uno", 64): ((0.05, 0.09, 0.2), 1.0)}
-    table |= {("pi-uno", 40): ((0.05, 0.0985), 2.0), ("pi-uno", 48): ((0.05, 0.05), 2.1)}
+    table |= {("pi-uno", 40): ((0.05, 0.105), 2.0), ("pi-uno", 48): ((0.05, 0.05), 2.1)}
     lab = _Lab(copied, _FLOW, _by_width({key: (own[:1], seconds) for key, (own, seconds) in table.items()}))
     lab.write_study("uno", [lab.draw("uno", width=64)])
     lab.write_study("uno", [lab.draw("uno", physics=True, width=width, momentum_weight=width / 40) for width in (40, 48)], physics=True)
@@ -393,8 +443,37 @@ def test_a_network_is_swapped_once_whoever_wins_on_the_other_side_later(copied: 
     assert (ended["loss"], begun["run"]["seed"], ended["run"]["seed"]) == (begun["loss"], _FIRST, _SECOND)
 
 
+@pytest.mark.parametrize("hours", [4, 8])
+def test_a_network_whose_physics_loss_would_never_count_is_not_swapped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hours: int) -> None:
+    """Finds a network of the 8 h step alone that comes back as one with physics loss, although both are the same training."""
+    lab = _Lab(_enter(_write_project(tmp_path, _DRYING), monkeypatch), _DRYING)
+    study = studies.load_study(lab.tree / "search.yaml", family="fno", physics=False, train_dataset="data", drying_dataset=None, part=1)
+    physics = {**study.space.physics, "start_h": {"dt_1": 3, "dt_2": 4, "dt_4": 12, "dt_8": None}}
+    study = dataclasses.replace(study, space=dataclasses.replace(study.space, physics=physics))
+    own_steps = {f"step_{step}": int(step == hours) for step in (1, 2, 4, 8)}
+    draws = {physics: lab.draw("fno", physics=physics, width=48 if physics else 64, **own_steps) for physics in (False, True)}
+    won = {physics: steps.Network("trial 1", "fno", physics, drawn) for physics, drawn in draws.items()}
+    track = steps._Track(study)
+    monkeypatch.setattr(track, "_trials", lambda _family, *, physics: ([won[physics]], None))
+    monkeypatch.setattr(track, "_edges", lambda _network: [])
+    ended = steps.Training(won[False], 1.0, _FIRST, {}, {}, state=steps.FINISHED)
+    monkeypatch.setattr(track, "_full", lambda network: steps._Full([ended], {"seconds": 1.0}, holds=not network.physics, due=False))
+    outcomes = {physics: steps._Outcome(network, holds=not physics, due=False, trainings=[]) for physics, network in won.items()}
+    monkeypatch.setattr(track, "_outcomes", lambda _family: outcomes)
+
+    trainings, notes = track.swap("fno")
+
+    assert [network.origin for network in track._pool("fno")[True].values()] == ([None, won[False]] if hours == 4 else [None])
+    assert len(trainings) == (1 if hours == 4 else 0)
+    assert ["the physics loss never counts" in note for note in notes] == ([] if hours == 4 else [True])
+
+
 def test_a_training_beyond_a_bound_ends_whoever_wins_by_then(copied: Path) -> None:
-    """Finds a running training that no step names any more, because another network won meanwhile."""
+    """
+    Finds a running training that no step names any more, because another network won meanwhile.
+
+    The other study has no network with a finite error, so nothing is swapped and the edge step is open at once.
+    """
 
     def truth(config: dict[str, Any]) -> Truth:
         coarsest = "stride_25" in (config["data"]["coarse_shares"] or {})
@@ -403,7 +482,10 @@ def test_a_training_beyond_a_bound_ends_whoever_wins_by_then(copied: Path) -> No
     lab = _Lab(copied, _FLOW, truth)
     lab.write_study("uno", [lab.draw("uno", width=64, grid_10=2)])
     lab.write_study("uno", [lab.draw("uno", physics=True, width=40)], physics=True)
+    for command in lab.commands("ladder"):
+        lab.train(command, status="unsuccessful" if "/pi-uno_" in command else "completed")
     lab.finish("ladder")
+    assert "uno: No swap, because the other study has no network with a finite error." in lab.step("swap")
     for command in lab.commands("edge"):
         lab.train(command, status="running" if lab.resolve(command)[0]["model"]["params"]["hidden_channels"] == 80 else "completed")
     assert len(lab.finish("ladder")) == 2
@@ -423,7 +505,7 @@ def test_a_study_of_another_search_file_is_refused_by_what_differs(copied: Path,
 
 def test_what_exists_is_named_and_never_planned_as_new(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A training is started once and continued where it lies, also after its job was killed; a finished one is scored; no call changes a file."""
-    lab = _Lab(_enter(_write_project(tmp_path, _FLOW), monkeypatch), _FLOW)
+    lab = _Lab(_enter(_write_project(tmp_path, _FLOW, pilot=_PILOT, seeds=_SEEDS), monkeypatch), _FLOW)
     assert lab.commands("reference", "--dry-run")
     assert not (lab.tree / "experiments").exists()
     commands = lab.commands("reference")

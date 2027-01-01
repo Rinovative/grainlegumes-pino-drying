@@ -1160,11 +1160,11 @@ def _study_payload() -> dict[str, Any]:
     trials = [
         {"number": 0, "status": "scored", "value": 0.02, "best_objective_so_far": 0.02, "params": {"width": 32}, "run_name": "study__trial-0000"}
         | {"start": True, "predictions": [{**prediction, "stride": 1}, prediction], "chosen": 1},
-        {"number": 1, "status": "diverged", "value": None, "best_objective_so_far": 0.02},
-        {"number": 2, "status": "failed", "value": None, "best_objective_so_far": 0.02},
+        {"number": 1, "status": "diverged", "value": None, "best_objective_so_far": 0.02, "start": True},
+        {"number": 2, "status": "failed", "value": None, "best_objective_so_far": 0.02, "start": False},
     ]
     counts = {"scored": 1, "diverged": 1, "failed": 1}
-    return {"study_name": "study", "trial_counts": counts, "trials": trials, "error_limit_points": 0.65}
+    return {"study_name": "study", "trial_counts": counts, "trials": trials, "error_limit_points": 0.65, "identity": {"architecture": "fno"}}
 
 
 def test_study_summary_reads_the_drawn_keys(tmp_path: Path) -> None:
@@ -1178,12 +1178,13 @@ def test_study_summary_reads_the_drawn_keys(tmp_path: Path) -> None:
         (2, "failed", None),
     ]
     assert summary.trial_counts == {"scored": 1, "diverged": 1, "failed": 1}
+    assert [trial.start for trial in summary.trials] == [True, True, False]  # also of a trial without a value
     first, second = summary.trials[:2]
-    assert (first.params, first.run_name, first.start) == ({"width": 32}, "study__trial-0000", True)
+    assert (first.params, first.run_name) == ({"width": 32}, "study__trial-0000")
     assert [own.stride for own in first.predictions] == [1, 2]
     assert first.chosen == discovery.TrialPrediction(2, None, 0.2, 0.7, 0.6, 0.02, 1.5, "card")
     assert (second.params, second.predictions, second.chosen) == ({}, (), None)
-    assert summary.error_limit_points == 0.65
+    assert (summary.error_limit_points, summary.identity) == (0.65, {"architecture": "fno"})
 
 
 def test_study_summary_without_a_drawn_trial_key_is_refused(tmp_path: Path) -> None:

@@ -54,7 +54,7 @@ _VALIDATION_MARKER_SIZE: Final = 3.5
 # Outcome groups of the study curve; only a scored trial has a value, and the draw of a repeated one belongs to a later trial.
 STUDY_GROUPS: Final[Mapping[str, tuple[str, ...]]] = {
     "Scored": ("scored",),
-    "Without a value": ("diverged", "no_eligible_checkpoint", "no_finite_error", "no_room"),
+    "Without a value": ("diverged", "no_eligible_checkpoint", "no_finite_error", "no_room", "no_physics_loss"),
     "Repeated": ("waiting_for_ada", "killed", "interrupted", "failed"),
 }
 _SWITCH_LINE: Final[Mapping[str, Any]] = {"linestyle": ":", "linewidth": 1.2}  # where a run's rollout part begins

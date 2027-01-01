@@ -17,9 +17,9 @@ optimizer:
 
 training:
   units_per_update: 1  # k, whole trajectories per optimizer update (about 100 transitions), as for the RNO.
-  memory_batch: 1  # Whole trajectories computed at once in the normal part, of any length; a value above k has no effect. On the full grid each takes 12 GiB for the network alone, measured with two instead of three recurrent layers and 64 modes along both axes.
+  memory_batch: 4  # Whole trajectories computed at once in the normal part, of any length, the largest number tried: the training halves it until its largest update fits. A value above k has no effect. 4 make the U-RNO 1.8 times as fast as 1 on the half grid; on the full grid each takes 12 GiB for the network alone, measured with two instead of three recurrent layers and 64 modes along both axes.
   rollout:
-    memory_batch: 1  # Whole trajectories computed at once in the rollout part.
+    memory_batch: 4  # Whole trajectories computed at once in the rollout part, the largest number tried as above.
 
 temporal:
   sampling:

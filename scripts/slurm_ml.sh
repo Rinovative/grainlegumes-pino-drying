@@ -11,17 +11,22 @@ Usage:
       [--train-dataset ID] [--drying-dataset ID] [--revision LABEL] [--n-trials N] [--dry-run] [--continue-with-current-code]
   scripts/slurm_ml.sh [RESOURCES] artifacts [artifact CLI options]
   scripts/slurm_ml.sh [RESOURCES] score RUN_DIR... [score CLI options]
+  scripts/slurm_ml.sh [RESOURCES] rollout-variants --run-dir RUN_DIR --variant SCHEDULE [--variant SCHEDULE ...]
+  scripts/slurm_ml.sh [RESOURCES] chain-tempo networks|solver RUN_DIR [chain tempo CLI options]
+  scripts/slurm_ml.sh [RESOURCES] heating-plans plan DRYING_RUN_DIR FLOW_RUN_DIR --role ROLE [heating plan CLI options]
   scripts/slurm_ml.sh [RESOURCES] probe
 
 Training and Optuna never evaluate ID test or OOD and build no artifacts, and a study scores its trials on validation
-cases only; the artifacts and score operations are the only, explicit evaluation of held-out roles. artifacts evaluates only the roles named by repeated --split id|material_ood|parameter_ood|validation
-(validation is not held out: build it first and alone, before any held-out role is released); score takes one --role.
+cases only; artifacts, score, chain-tempo and heating-plans are the only, explicit evaluation of held-out roles. artifacts
+evaluates only the roles named by repeated --split id|material_ood|parameter_ood|validation (validation is not held out:
+build it first and alone, before any held-out role is released); the others take one --role.
 rate-test trains the network of CONFIG (drying: its normal part) for 200 updates with a rising learning rate and reports
-where it breaks; it creates no run.
+where it breaks; it creates no run. chain-tempo times the networks or the project's own solver on the allocated hardware,
+which must hold the --resource it names. heating-plans runs its plan step alone, as the other steps need no job.
 
 RESOURCES are all optional: [--mode cpu|gpu] [--partition PARTITION] [--cpus-per-task N] [--mem SIZE] [--time HH:MM:SS] [--gres gpu:TYPE:1].
 Defaults: mode gpu (probe: cpu); 4 CPUs; cpu: partition standard, 16G; gpu: partition gpu,
-32G, gres gpu:rtx6000ada:1; time 04:00:00 (train, optuna), 02:00:00 (artifacts, score, rate-test), 00:10:00 (probe).
+32G, gres gpu:rtx6000ada:1; time 04:00:00 (train, optuna), 00:10:00 (probe), 02:00:00 (the others).
 GPU TYPE is v100, rtxa6000, or rtx6000ada; a run may use any, a study v100 or rtx6000ada. The probe checks the
 allocated container and ML CLIs without opening datasets or starting workloads.
 Rerunning train CONFIG continues an interrupted run automatically; a finished
@@ -35,7 +40,7 @@ Every job runs from a frozen, read-only copy of the code under runtime/sources/.
 A job that continues an existing run or study uses the copy the unit last ran in;
 --continue-with-current-code (train and optuna only) switches it to the current
 code and is recorded as an explicit source transition. A job with new units only,
-artifacts, score, rate-test and probe always use the current code.
+every other operation always use the current code.
 EOF
 }
 
@@ -73,7 +78,7 @@ while (( $# > 0 )); do
         --gres) gres="${value}" ;;
       esac
       ;;
-    train|rate-test|optuna|artifacts|score|probe)
+    train|rate-test|optuna|artifacts|score|rollout-variants|chain-tempo|heating-plans|probe)
       operation="$1"
       shift
       break
@@ -89,12 +94,12 @@ while (( $# > 0 )); do
   esac
 done
 
-[[ -n "${operation:-}" ]] || fail 2 "Choose train, rate-test, optuna, artifacts, score, or probe."
+[[ -n "${operation:-}" ]] || fail 2 "Choose train, rate-test, optuna, artifacts, score, rollout-variants, chain-tempo, heating-plans, or probe."
 # Defaults for every omitted resource option; an explicit option always wins.
 case "${operation}" in
   probe) mode="${mode:-cpu}"; wall_time="${wall_time:-00:10:00}" ;;
-  artifacts|score|rate-test) mode="${mode:-gpu}"; wall_time="${wall_time:-02:00:00}" ;;
-  *) mode="${mode:-gpu}"; wall_time="${wall_time:-04:00:00}" ;;
+  train|optuna) mode="${mode:-gpu}"; wall_time="${wall_time:-04:00:00}" ;;
+  *) mode="${mode:-gpu}"; wall_time="${wall_time:-02:00:00}" ;;
 esac
 cpus="${cpus:-4}"
 case "${mode}" in
@@ -238,18 +243,39 @@ elif [[ "${operation}" == train || "${operation}" == rate-test || "${operation}"
   fi
   preflight="$("${EXECUTOR}" python -m src.experiments.cli.cli_config_preflight "${workflow}" "${config_container}" "${preflight_args[@]}")" || fail 2 "${operation} config preflight failed."
   read_preflight "${expected_family}" "${preflight}"
-elif [[ "${operation}" == score ]]; then
-  (( $# > 0 )) || fail 2 "score requires a run directory."
-  task="score"
+elif [[ "${operation}" != artifacts ]]; then
+  (( $# > 0 )) || fail 2 "${operation} requires a run directory."
+  task="${operation}"
   # A given --device follows the default one and wins; the parser of the command judges every option.
-  semantic_args+=("--device" "${device}")
+  case "${operation}" in
+    chain-tempo)  # its --resource names the hardware
+      [[ "$1" == networks || "$1" == solver ]] || fail 2 "chain-tempo runs networks and solver as jobs; comsol and compare only read files."
+      semantic_args+=("$1")
+      shift
+      ;;
+    heating-plans)
+      [[ "$1" == plan ]] || fail 2 "heating-plans runs plan alone as a job; compare, export and judge only read files."
+      semantic_args+=("plan" "--device" "${device}")
+      shift
+      ;;
+    *) semantic_args+=("--device" "${device}") ;;
+  esac
+  [[ "${operation}" == rollout-variants || "${1:--}" != -* ]] || fail 2 "${operation} takes its run directories before every option."
+  names_run=true  # whether a value is a run directory: those before every option, and the one of --run-dir or --flow-run
   while (( $# > 0 )); do
-    [[ "$1" != --continue-with-current-code ]] || reject_source_choice
     value="$1"
-    if [[ "$1" != -* && "$1" == */* ]]; then  # a run directory, also that of --flow-run; no other option value holds a slash
-      value="$(translate_path "$1")"
-      [[ "${value}" == /workspace/storage/* ]] || fail 2 "A scored run must be below durable storage: $1"
-    fi
+    case "$1" in
+      --continue-with-current-code) reject_source_choice ;;
+      --run-dir=*|--flow-run=*) fail 2 "Pass the value of ${1%%=*} as a separate argument." ;;
+      --run-dir|--flow-run) names_run=true ;;
+      -*) names_run=false ;;
+      *)
+        if [[ "${names_run}" == true ]]; then
+          value="$(translate_path "$1")"
+          [[ "${value}" == /workspace/storage/* ]] || fail 2 "A run must be below durable storage: $1"
+        fi
+        ;;
+    esac
     semantic_args+=("${value}")
     shift
   done

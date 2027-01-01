@@ -59,7 +59,7 @@ if TYPE_CHECKING:
 STATE: Final = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state)
 ERROR_AMPLITUDE: Final = 0.01
 ERROR_SEEDS: Final = (0, 1)
-# The hour from which the physics loss counts a transition, per model step in h; 8 h is not measured yet.
+# The hour from which the physics loss counts a transition, per model step in h; at 8 h it never counts, as no hour sees an error of 1 % there.
 PHYSICS_START_H: Final = MappingProxyType({1.0: 3.0, 2.0: 4.0, 4.0: 12.0})
 # The teacher-forced sampling of the normal part; the windows of the rollout part and whole trajectories hold the same transitions.
 _PAIRS: Final = datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition")
@@ -120,7 +120,7 @@ MODEL_STEPS_H: Final = (1.0, 2.0, 4.0, 8.0)
 
 
 def physics_start_h(step_h: float) -> float:
-    """Return the start hour of the physics loss at a model step; an unmeasured step takes the latest one, as the starts grow with the step."""
+    """Return the start hour of the physics loss at a model step; a step without one takes the latest one, as the starts grow with it."""
     return PHYSICS_START_H.get(step_h, max(PHYSICS_START_H.values()))
 
 

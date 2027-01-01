@@ -428,13 +428,26 @@ def test_rate_test_submission_reads_its_config_like_train_and_runs_the_current_c
     assert (refused.returncode, harness.sbatch_capture.exists()) == (2, False)
 
 
-def test_score_submission_translates_run_folders_and_leaves_the_options_to_the_command(harness: _Harness) -> None:
-    options = ["--role", "validation", "--reset-every", "4h", "--with-solver"]
-    result = _submit(harness, *_resources("cpu"), "score", str(harness.storage / "run one"), *options)
+@pytest.mark.parametrize(
+    ("operation", "before", "options", "command"),
+    [
+        ("score", [], ["--role", "validation", "--reset-every", "4h", "--with-solver"], ["cli_score_runs", "--device", "cpu"]),
+        ("rollout-variants", ["--run-dir"], ["--variant", "1:8,4,end=1"], ["cli_rollout_variants", "--device", "cpu", "--run-dir"]),
+        ("chain-tempo", ["networks"], ["--flow-run", "STORAGE/flow", "--resource", "no/path"], ["cli_chain_tempo", "networks"]),
+        ("heating-plans", ["plan"], ["--role", "confirmation", "--reserve", "solver=0.1"], ["cli_heating_plans", "plan", "--device", "cpu"]),
+    ],
+)
+def test_a_submission_on_finished_runs_translates_their_folders_and_leaves_the_options_to_the_command(
+    harness: _Harness, operation: str, before: list[str], options: list[str], command: list[str]
+) -> None:
+    """Finds a wrong command module, a device the command does not take, a run folder that keeps its host path and a value taken for one."""
+    given = [option.replace("STORAGE", str(harness.storage)) for option in options]
+    result = _submit(harness, *_resources("cpu"), operation, *before, str(harness.storage / "run one"), *given)
     assert result.returncode == 0, result.stderr
     assert _run_worker(harness, gpu=False).returncode == 0
-    command = ["src.experiments.cli.cli_score_runs", "--device", "cpu", "/workspace/storage/run one", *options]
-    assert _args(harness.executor_capture)[2:] == command
+    module, *first = command
+    passed = [option.replace("STORAGE", "/workspace/storage") for option in options]
+    assert _args(harness.executor_capture)[2:] == [f"src.experiments.cli.{module}", *first, "/workspace/storage/run one", *passed]
 
 
 def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _Harness) -> None:
@@ -477,6 +490,10 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
         ("optuna", ["config.yaml", "--resume", "run"]),
         ("score", ["/workspace/storage/../runtime/run"]),
         ("score", []),
+        ("score", ["--role", "validation", "/workspace/storage/run"]),  # its parser would take the run, but no check saw it
+        ("chain-tempo", ["solver", "."]),
+        ("rollout-variants", ["--run-dir=/workspace/storage/run", "--variant", "1"]),
+        ("heating-plans", ["judge", "/workspace/storage/plans.json", "replays.yaml"]),  # reads files only and needs no job
         ("artifacts", ["--task", "steady_flow", "--device", "cuda"]),
         ("artifacts", ["--run-dir", "/workspace/storage/../runtime/run"]),
         ("artifacts", ["--rebuild"]),

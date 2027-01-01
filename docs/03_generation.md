@@ -319,7 +319,7 @@ source: SOURCE_NAME         # one published transient Source
 runs:                       # every entry applies its variants to its cases
   - cases: [lentil/case_0041, chickpea/case_0041]
     variants:
-      mesh_15mm: {mesh: {nx: 81, ny: 51}, relative_tolerance: 0.01}
+      mesh_15mm: {mesh: {nx: 81, ny: 51}, solver: full_newton, relative_tolerance: 0.03}
       less_pressure: {inlet_pressure_factor: 0.95}
   - cases: [lentil/case_0042]
     variants:
@@ -328,12 +328,15 @@ runs:                       # every entry applies its variants to its cases
 
 | Variant key | What changes |
 | --- | --- |
-| `mesh` | Node counts of the COMSOL mesh and of the export grid, for the airflow and the drying stage. `nx - 1` and `ny - 1` divide those of the parent grid, so the nodes coincide; the input tables stay on the parent grid. |
+| `mesh` | Node counts of the COMSOL mesh and of the export grid, for the airflow and the drying stage, coarser than the parent grid. The nodes need not coincide: the input tables stay on the parent grid and COMSOL interpolates them, and the evaluation interpolates the states back. |
+| `solver` | `full_newton`: the drying solver takes up to 25 Newton iterations per step instead of 5, with a new Jacobian in each and damping 1 instead of 0.7. A coarse mesh stalls with the settings of the data. COMSOL reads them from the model file alone, so the variant runs the template `transient_drying_full_newton_template.mph` beside the one of the data. |
 | `relative_tolerance` | Template parameter `rel_tol` of the drying solver. A template that does not declare it refuses the replay. |
 | `inlet_pressure_factor` | Factor on the stored inlet-pressure profile at every node. |
 | `heating` | Heater plan `rise_K`: the rise in K at every knot of the stored inlet schedule, linear between the knots. The inlet temperature is the outside air plus the rise, up to the inlet cap of the case; the cap limits the heater, not the weather, so warmer outside air passes unheated. The humidity ratio and the start-up ramp of the case stay. |
 
-The keys combine freely. The loader refuses an unknown key, a variant that changes nothing, a repeated case and a variant name with two meanings; a heater plan belongs to the weather of its case, so one name may hold another plan in every case. An unknown Source or case, missing inputs, a digest mismatch, a heater plan with another number of knots, an unsuitable mesh or an undeclared `rel_tol` ends the command before the first solve.
+The keys combine freely. The loader refuses an unknown key, a variant that changes nothing, a repeated case and a variant name with two meanings; a heater plan belongs to the weather of its case, so one name may hold another plan in every case. An unknown Source or case, missing inputs, a digest mismatch, a heater plan with another number of knots, an unsuitable mesh, an undeclared `rel_tol`, a solver template of another model or with other Newton settings, or one that differs from that of finished replays of the same file ends the command before the first solve.
+
+The solver template is a copy of `transient_drying_template.mph` with four settings of `Fully Coupled 1.1` below the time-dependent solver changed: maximum number of iterations 25, Jacobian update «On every iteration», nonlinear method «Constant (Newton)» and damping factor 1. Its parameters, named expressions and Global Equations must equal those of the parent's template, so every change of that file needs a new copy and its `.sha256`.
 
 `generation.replay.case_inlets(source, cases, storage=...)` gives a planner the outside air and the heater of stored cases; `CaseInlet.table` is the inlet table a replay of a heater plan gives COMSOL.
 

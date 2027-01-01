@@ -237,16 +237,18 @@ def test_a_failed_replay_is_an_invalid_case_and_one_without_a_result_is_refused(
     replay, inputs, variant = generation.replay, {"case_input_id": "inputs"}, {"mesh": {"nx": 6, "ny": 6}}
     plan = replay.ReplayPlan("coarse", "source", tuple(replay.ReplayRun(f"lentil/case_{number}", "mesh", variant) for number in (1, 2, 3)))
     folder = common.paths.resolve_generation_replay_directory(plan.name, storage_root=tmp_path) / "lentil"
-    record = {"parent": {"source": "source", **inputs}, "variant": variant, "drying_time_h": 1.2, "wall_seconds": {"both": 10.0}}
+    clocks = {"both": 10.0, "comsol_process": 14.0}
+    record = {"parent": {"source": "source", **inputs}, "variant": variant, "drying_time_h": 1.2, "wall_seconds": clocks}
     replay._publish(folder / "case_1" / "mesh", replayed, {**record, "cores": 2, "node": "b"})
     common.serialization.atomic_write_json(folder / "case_2" / "mesh.failed.json", {"reason": "diverged"})
-    timing = SimpleNamespace(scientific_solver_seconds=100.0, solver_requested_cores=2, solver_hostname="a")
+    timing = SimpleNamespace(scientific_solver_seconds=100.0, complete_execution_seconds=130.0, solver_requested_cores=2, solver_hostname="a")
     cases = [replace(_until(case, 3), case_id=case_id) for case_id in ("case_1", "case_2")]
     named = {own.case_id: {"material_family": "lentil", "case_id": own.case_id, **inputs} for own in cases}
     sources = {case_id: SimpleNamespace(load_timing=lambda: timing, source_identity=identity) for case_id, identity in named.items()}
     (fine, coarse), hosts = tempo._comsol_points(cases, sources, plan, tmp_path)
     assert [(row["valid"], row["seconds"]) for row in (*fine["cases"], *coarse["cases"])] == [(True, [100.0])] * 2 + [(True, [10.0]), (False, [])]
     assert hosts == {"a", "b"}
+    assert [point["process_seconds_per_case"] for point in (fine, coarse)] == [130.0, 14.0]  # without the case that has no answer
     with pytest.raises(FileNotFoundError):
         tempo._comsol_points(cases, sources, replace(plan, runs=(replace(plan.runs[0], variant="finer"),)), tmp_path)
 

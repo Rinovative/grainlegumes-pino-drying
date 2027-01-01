@@ -9,7 +9,7 @@ The project runs on the OST ICE cluster. The login node is for editing, configur
 | Folder | Content |
 | --- | --- |
 | `repo/` | Git checkout: code, configuration, notebooks and docs. Commands in these guides run from here. |
-| `storage/` | Research data: `01_generation/` (physical Sources), `02_datasets/<task>/<dataset>/` (published Datasets), `03_experiments/` (runs, checkpoints, predictions), `04_field_tests/<task>/<test_id>/` (results of the finished parameter field test, never a Source), `source_snapshots/` (exact source bytes shared by Generation, Datasets and ML). |
+| `storage/` | Research data: `01_generation/` (physical Sources), `02_datasets/<task>/<dataset>/` (published Datasets), `03_experiments/` (runs, checkpoints, predictions), `04_evidence/` (scripts, tables, logs and code states behind the preliminary tests and the results of the parameter field test, never a Source; its `README.md` is the index), `source_snapshots/` (exact source bytes shared by Generation, Datasets and ML). |
 | `runtime/` | Environments (`venvs/native`), the ML container (`containers/grainlegumes-pino-drying.sif`), frozen source trees (`sources/`), caches, temporary files and job logs (`logs/`). |
 
 `STORAGE_ROOT` and `RUNTIME_ROOT` override the default sibling locations; `PROJECT_ROOT` overrides the repository root. Open the project root in VS Code Remote SSH.
@@ -38,8 +38,8 @@ storage/
   03_experiments/
     <task>/<dataset>[__train-<N>]/<family>/<config_name>/seed-N__n-L__k-k__sch-S[__rev-<label>]/   one experiment (train-N only with data.train_subset); family = networks or the folder below experiments/
     <task>/<dataset>[__train-<N>]/optuna/<study>[__rev-<label>]/trials/<NNNN>__<model label>/   study = <architecture>[_physics]_part-<1|2>_share-<share>
-  04_field_tests/
-    <task>/<test_id>/                                  results of the finished parameter field test: roster, members, nodes, analysis
+  04_evidence/                                         preliminary tests before the production data: plan/, earlier/, logs/, literature/, archives of the deleted demo data and its code; README.md is the index, SHA256SUMS the checksums
+    field_test/<task>/<test_id>/                       results of the finished parameter field test: roster, planning, analysis
   source_snapshots/<commit12>-<fp12>/                  exact source bytes (commit, diff, untracked files) shared by Generation, Datasets and ML
 runtime/
   sources/<commit12>-<fp12>/                           frozen read-only execution copies; reconstructible cache, removed only when no queued or running job uses them, nobody touched them for 24 hours and no launcher holds their lock
@@ -96,7 +96,7 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 
 ## ML jobs
 
-`scripts/slurm_ml.sh` submits training, learning-rate tests, Optuna, moisture scores, artifact generation and container probes to Slurm and runs them in the Apptainer image. All resource options are optional and an explicit option always wins; the command below equals `./scripts/slurm_ml.sh train CONFIG --train-dataset DATASET_ID`.
+`scripts/slurm_ml.sh` submits training, learning-rate tests, Optuna, moisture scores, rollout variants, whole-chain times, heating plans, artifact generation and container probes to Slurm and runs them in the Apptainer image. All resource options are optional and an explicit option always wins; the command below equals `./scripts/slurm_ml.sh train CONFIG --train-dataset DATASET_ID`.
 
 ```bash
 ./scripts/slurm_ml.sh --mode gpu --partition gpu --cpus-per-task 4 --mem 32G \
@@ -112,12 +112,12 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 | `--partition` | Slurm partition | `gpu` in GPU mode, `standard` in CPU mode |
 | `--cpus-per-task` | CPUs | 4 |
 | `--mem` | Memory (`<int>M`, `G` or `T`) | `32G` in GPU mode, `16G` in CPU mode |
-| `--time` | Wall limit `[D-]HH:MM:SS` | `04:00:00` for `train` and `optuna`, `02:00:00` for `artifacts`, `score` and `rate-test`, `00:10:00` for `probe` |
+| `--time` | Wall limit `[D-]HH:MM:SS` | `04:00:00` for `train` and `optuna`, `00:10:00` for `probe`, `02:00:00` for every other operation |
 | `--gres gpu:TYPE:1` | GPU type `v100`, `rtxa6000` or `rtx6000ada` (GPU mode only; CPU mode refuses it) | `gpu:rtx6000ada:1` in GPU mode, none in CPU mode |
-| `train`, `rate-test`, `optuna`, `artifacts`, `score`, `probe` | Operation and its CLI arguments | required, no default |
+| `train`, `rate-test`, `optuna`, `artifacts`, `score`, `rollout-variants`, `chain-tempo`, `heating-plans`, `probe` | Operation and its CLI arguments | required, no default |
 | `--continue-with-current-code` | `train` and `optuna` only: continue an existing run or study with the current code instead of the code it last ran in; the code-identity checks still apply ([Training](05_training.md#continue-and-resume)) | off: the run or study continues in the code it last ran in |
 
-For `train`, `rate-test` and `optuna` the wrapper runs a preflight before submission, which refuses an unknown or invalid option (`rate-test` reads its config as `train` does, takes `--train-dataset` alone and always runs the current code); `artifacts`, `score` and `probe` have their own argument validation and no configuration preflight. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
+For `train`, `rate-test` and `optuna` the wrapper runs a preflight before submission, which refuses an unknown or invalid option (`rate-test` reads its config as `train` does, takes `--train-dataset` alone and always runs the current code); the other operations have their own argument validation and no configuration preflight. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
 
 To run a single command inside the image, for example a preflight, use `scripts/apptainer_exec.sh [--gpu] [--] COMMAND [ARGUMENT ...]`; `COMMAND` is required. `--gpu` is off by default (CPU run); with it the call needs a Slurm GPU allocation with `CUDA_VISIBLE_DEVICES`. `PROJECT_ROOT`, `STORAGE_ROOT` and `RUNTIME_ROOT` default to the repository root and its sibling `storage/` and `runtime/`.
 

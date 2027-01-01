@@ -168,7 +168,7 @@ The checkout lives in `repo/`. The sibling `storage/` holds physical Sources, Da
 │   ├── 01_generation/
 │   │   ├── execution.yaml        # Slurm resources, timeouts, retention
 │   │   ├── physical_model/       # Grid, parameters, materials, operation, task profiles, bibliography
-│   │   ├── replays/              # Stored drying cases solved again with one variant (mesh, tolerance, inlet pressure, heating)
+│   │   ├── replays/              # Stored drying cases solved again with one variant (mesh, solver, tolerance, inlet pressure, heating)
 │   │   └── transient_drying_corner_test.yaml  # Point-list Source of the transient corner test
 │   ├── 02_datasets/              # Dataset plans per task (materials, roles, design counts, seed)
 │   └── 03_learning/
@@ -192,14 +192,14 @@ The checkout lives in `repo/`. The sibling `storage/` holds physical Sources, Da
 │   ├── generation_node.sh        # Node-side Generation entry for Slurm jobs
 │   ├── generation_replay.sh      # Stored drying cases solved again with one variant: submits itself from a frozen source tree
 │   ├── generation_prerequisites.sh  # Shared prerequisite diagnostics for Generation scripts
-│   ├── slurm_ml.sh               # Slurm wrapper for train, rate-test, optuna, score, artifacts, probe
+│   ├── slurm_ml.sh               # Slurm wrapper for training, studies and everything that runs on a finished network
 │   ├── slurm_ml_worker.sh        # Job-side ML worker: verifies the tree, runs the operation
 │   ├── apptainer_exec.sh         # Run a command inside the ML container
 │   ├── source_fingerprint.py     # Source snapshots and restore
 │   └── check_notebooks.py        # Notebook structure and cleared-state check
 ├── simulation/
 │   ├── steady_flow/              # COMSOL airflow template and digest
-│   └── transient_drying/         # COMSOL drying template and digest
+│   └── transient_drying/         # COMSOL drying templates (data, full Newton solver) and digests
 ├── src/
 │   ├── common/                   # Paths, identity and shared persistence
 │   ├── domain/                   # Fields, equations and task contracts

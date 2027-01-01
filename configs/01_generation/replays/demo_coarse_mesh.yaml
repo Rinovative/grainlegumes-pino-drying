@@ -1,16 +1,14 @@
-# Role: replays of eight demo ID-test cases on coarser COMSOL meshes, 24 runs. Edit: cases and variants; docs/03_generation.md «Replays».
+# Role: COMSOL as the fast classical opponent, on the eight demo validation cases that choose, 8 runs. Edit: cases and variants; docs/03_generation.md «Replays».
 source: lentil-32-8-8+chickpea-32-8-8-32+kidney-bean-16__ref-param-ext__sobol3-seed-2100
 runs:
-  - cases:  # The first four ID-test cases of each training material.
-      - lentil/case_0041
-      - lentil/case_0042
-      - lentil/case_0043
-      - lentil/case_0044
-      - chickpea/case_0041
-      - chickpea/case_0042
-      - chickpea/case_0043
-      - chickpea/case_0044
-    variants:  # The tolerance needs the template parameter rel_tol; without it no run starts.
-      mesh_15mm: {mesh: {nx: 81, ny: 51}, relative_tolerance: 0.01}
-      mesh_30mm: {mesh: {nx: 41, ny: 26}, relative_tolerance: 0.01}
-      mesh_75mm: {mesh: {nx: 17, ny: 11}, relative_tolerance: 0.01}
+  - cases:  # The first half of the validation of each training material; settings are chosen on it alone.
+      - lentil/case_0033
+      - lentil/case_0034
+      - lentil/case_0035
+      - lentil/case_0036
+      - chickpea/case_0033
+      - chickpea/case_0034
+      - chickpea/case_0035
+      - chickpea/case_0036
+    variants:  # Chosen on eight corner cases. If a case misses the limit of 0.5 points, add mesh_10mm: nx 121, ny 76, the rest as here.
+      mesh_15mm: {mesh: {nx: 81, ny: 51}, solver: full_newton, relative_tolerance: 0.03}

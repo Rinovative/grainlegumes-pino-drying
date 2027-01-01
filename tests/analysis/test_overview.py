@@ -37,6 +37,8 @@ from support import configs, overview_runs
 from src import common
 from src.analysis.evaluation import evaluation_overview as overview
 from src.analysis.evaluation import evaluation_overview_workspace as workspace
+from src.analysis.evaluation import evaluation_run_discovery as run_discovery
+from src.analysis.evaluation import evaluation_scores as scores
 
 FLOW, DRYING = overview.FLOW, overview.DRYING
 SEEDS = overview_runs.SEEDS
@@ -142,7 +144,9 @@ def test_networks_with_and_without_a_rollout_part_differ_in_that_one_part(tmp_pa
             raw = overview_runs.authored(DRYING, "fno", seed=seed)
             raw["training"] |= {"normal_share": normal_share, "units_per_update": 32, "rollout": rollout}
             config = overview_runs.resolved(raw, family)
-            overview_runs.write_score(overview_runs.write_run(tmp_path / "03_experiments", config), config)
+            run_dir = overview_runs.write_run(tmp_path / "03_experiments", config)
+            for role in ("validation", "confirmation"):
+                overview_runs.write_score(run_dir, config, role=role)
     runs = overview.load_overview(tmp_path)
     identities = runs.rows.groupby("rollout")["identity"].agg(set)
     (reference,) = identities["rollout 50 %, 32 h"]
@@ -185,8 +189,12 @@ def test_all_networks_hold_to_the_limit_of_the_track_where_a_study_has_a_wider_o
 
 def test_a_part_is_compared_run_by_run_at_equal_seeds_and_a_run_without_a_partner_is_named(runs: overview.Overview) -> None:
     reference, variant = _network(runs, DRYING, "U-NO"), _network(runs, DRYING, "U-NO · without mirrored cases")
-    ours, theirs = (runs.rows.loc[list(row["rows"])].set_index("seed")["error"].astype(float) for row in (variant, reference))
-    (lost,) = runs.rows.loc[list(variant["rows"])].query(f"seed == {SEEDS[-1]}").index
+    decides = runs.rows[(runs.rows["role"] == "confirmation") & runs.rows["flow_run"].isna()]
+    own, other = (
+        decides[decides["identity"] == row["identity"]].set_index("seed", append=True)["error"].astype(float) for row in (variant, reference)
+    )
+    (lost,) = own.xs(SEEDS[-1], level="seed").index
+    ours, theirs = own.droplevel(0), other.droplevel(0)
     fewer = dataclasses.replace(runs, rows=runs.rows.drop(index=lost))
 
     effects = overview.part_effects(fewer, DRYING, reference["identity"]).set_index("differs")
@@ -195,9 +203,175 @@ def test_a_part_is_compared_run_by_run_at_equal_seeds_and_a_run_without_a_partne
     effect: Any = effects.loc["without mirrored cases"]
     assert effect["unpaired"] == f"{SEEDS[-1]}: only the reference"
     assert (effect["pairs"], effect["ratio"]) == (4, pytest.approx(math.prod(ratios) ** (1 / 4)))
-    assert effect["standard_error"] == pytest.approx(np.std(np.log(ratios), ddof=1) / 2.0)
-    # Neither another architecture nor another number of cases is one changed part here.
-    assert set(effects["part"]) == {"mirrored cases", "grids", "model steps", "physics loss"}
+    # Neither another architecture nor another number of cases is one changed part here, and the network on 1 h steps has no score at 4 h.
+    assert set(effects["part"]) == {"mirrored cases", "grids", "physics loss"}
+    assert "predicted with 1 h steps instead of 4 h" in effects.attrs["undecided"]
+
+
+_BASE = {"grids": "1 (50%), 2 (50%)", "model steps": "4", "physics loss": True, "rollout": "rollout 50 %", "training length": 100, "width": 32}
+_PATHS = {
+    "grids": "data.coarse_shares",
+    "model steps": "data.time_steps_h",
+    "physics loss": "loss.physics.enabled",
+    "rollout": "training.normal_share",
+    "training length": "training.length",
+    "width": "model.params.hidden_channels",
+}
+
+
+def _invented(changes: dict[str, dict[str, Any]], records: list[dict[str, Any]], *, plans: Any = None) -> overview.Overview:
+    """
+    Return an overview without files: networks by name with what they change of ``_BASE``, and scores by ``identity``, ``seed`` and ``error``.
+
+    A score is a plain one of a drying at 4 h on validation unless its record says otherwise; its ``cases`` are the errors of its cases.
+    """
+    shown = {name: _BASE | {"modes": "8", "layers": "3"} | change for name, change in changes.items()}
+    networks = {name: overview.Network({path: own[part] for part, path in _PATHS.items()}, "uno", own) for name, own in shown.items()}
+    plain = {"task": DRYING, "family": "uno", "dataset": "data", "role": "validation", "check": "", "limit": 0.49, "holds": True, "stride": 1}
+    plain |= {"step": 4.0, "invalid": 0, "seconds": 1.0, "share": 1.0, "mean_error": 0.1, "hours": 1.0, "device": "A", "train_cases": 8}
+    rows = [plain | {"run": f"{own['identity']}-{own['seed']}"} | own for own in records]
+    columns = [*dict.fromkeys((*(column.key for column in overview.COLUMNS), *overview._NAMES))]
+    frame = pd.DataFrame([dict.fromkeys(columns) | row for row in rows], columns=columns, dtype=object).astype({"holds": bool})
+    scored = {}
+    for label, row in enumerate(rows):
+        errors = row.get("cases", (row["error"],))
+        cases = pd.DataFrame({"case_id": range(len(errors)), "material": "lentil", "mean": errors, "final": errors})
+        scored[label] = scores.ScoredRun({"values": {"mean_error_interval": (0.0, 1.0)}}, cases, {})
+    return overview.Overview(frame, networks, scored, (), (), {}, plans or {}, ())
+
+
+def _seeded(identity: str, log_errors: tuple[float, ...], **names: Any) -> list[dict[str, Any]]:
+    """Return one score per seed of the comparison from the logarithms of their errors."""
+    return [{"identity": identity, "seed": seed, "error": math.exp(log), **names} for seed, log in zip(SEEDS, log_errors, strict=False)]
+
+
+def test_an_effect_is_clear_beside_the_spread_of_all_repeated_networks_on_the_second_half() -> None:
+    """
+    Finds the spread of the few pairs in place of that of all seeds, and a verdict from the half that chose the networks.
+
+    Around their means the logarithms deviate by 0.1 twice in the reference and in the variant and by 0.2 twice in a third network: the squares
+    sum to 0.02 + 0.02 + 0.08 = 0.12 over 3 · 4 = 12 degrees of freedom, a variance of 0.01. The mean of five log ratios then has a standard
+    error of sqrt(2 · 0.01 / 5) = 0.0632, and 0.12 is not clear although all five pairs agree on it. On the first half the variant is better.
+    """
+    spread, second = np.array([0.1, -0.1, 0.0, 0.0, 0.0]), {"role": "confirmation"}
+    records = _seeded("reference", tuple(spread - 1.5)) + _seeded("reference", tuple(spread - 1.5), **second, invalid=2)
+    records += _seeded("plain", tuple(spread - 1.9)) + _seeded("plain", tuple(spread - 1.38), **second)
+    records += _seeded("other", tuple(2.0 * spread - 1.0)) + _seeded("other", tuple(2.0 * spread - 1.0), **second)
+    records += _seeded("unscored", tuple(spread - 1.5)) + _seeded("unscored", (-1.5,), **second)
+    changes: dict[str, dict[str, Any]] = {"reference": {}, "plain": {"physics loss": False}, "unscored": {"width": 64}}
+    changes |= {"other": {"width": 16, "rollout": "no rollout"}}
+
+    effects = overview.part_effects(_invented(changes, records), DRYING, "reference")
+
+    (effect, partly) = effects.to_dict("records")
+    assert (partly["part"], partly["clear"]) == ("width", "one pair")
+    assert (effect["part"], effect["pairs"], effect["clear"]) == ("physics loss", 5, "not clear")
+    assert (effect["ratio"], effect["standard_error"]) == (pytest.approx(math.exp(0.12)), pytest.approx(math.sqrt(0.004)))
+    assert (effect["reference_invalid"], effect["invalid"]) == (2.0, 0.0)
+    assert f"width 64 instead of 32 (seed {', '.join(map(str, SEEDS[1:]))})" in effects.attrs["undecided"]
+    first_half = [record for record in records if "role" not in record]
+    with pytest.raises(overview.MissingEvidenceError, match=r"the reference U-NO.*physics loss.*width 64"):  # all that is missing at once
+        overview.part_effects(_invented(changes, first_half), DRYING, "reference")
+
+
+def test_several_parts_are_shown_where_each_has_its_own_row_and_all_of_them_are_named_so() -> None:
+    """Finds a length that follows from the grids as a second part, an untested part, and another training at another prediction setting in a row."""
+    one_grid = {"grids": "1", "training length": 60}
+    changes: dict[str, dict[str, Any]] = {
+        "reference": {},
+        "no physics": {"physics loss": False},
+        "one grid": one_grid,
+        "no rollout": {"rollout": "no rollout"},
+        "two": {"physics loss": False, "rollout": "no rollout"},
+        "all": {"physics loss": False, "rollout": "no rollout", **one_grid},
+        "untested": {"physics loss": False, "width": 64},
+    }
+    halves = ("validation", "confirmation")
+    records = [record for name in changes for role in halves for record in _seeded(name, (-1.0, -1.1), role=role)]
+    for name in ("reference", "no rollout"):  # at another step, where both are slower
+        records += [record for role in halves for record in _seeded(name, (-0.9, -0.9), role=role, step=2.0, seconds=2.0)]
+    changes |= {"narrow": {"width": 16}, "narrow, no physics": {"width": 16, "physics loss": False}}  # without a score that decides
+    records += [record for name in ("narrow", "narrow, no physics") for record in _seeded(name, (-1.0, -1.1))]
+
+    table = overview.part_effects(_invented(changes, records), DRYING, "reference")
+    effects = table.set_index("part")["differs"]
+
+    assert sorted(effects.index) == ["all parts together", "grids", "model steps", "physics loss", "physics loss + rollout", "rollout"]
+    assert effects["model steps"] == "predicted with 2 h steps instead of 4 h"
+    assert effects["grids"].endswith("training length 60 instead of 100")
+    assert table.attrs["undecided"].count("width 16 instead of 32") == 2  # alone and with the missing physics loss
+
+
+def test_a_training_on_one_model_step_is_one_changed_part(tmp_path: Path) -> None:
+    """Finds shares and start hours that follow from the steps as parts of their own, and a lost physics loss or another update or window as none."""
+    mixture: dict[str, Any] = {"time_steps_h": [1.0, 2.0, 4.0], "time_step_shares": {"dt_1": 0.25, "dt_2": 0.25, "dt_4": 0.5}}
+    for kind in ("uno", "urno"):
+        for family, data, physics in (("mixture", mixture, True), ("four", {"time_steps_h": [4.0]}, True), ("two", {"time_steps_h": [2.0]}, False)):
+            raw = overview_runs.authored(DRYING, kind, physics=physics)
+            if family == "two" and kind == "urno":
+                raw["temporal"]["sampling"]["rollout_length_h"] = 8.0
+            elif family == "two":
+                raw["training"]["units_per_update"] = 2
+            overview_runs.write_run(tmp_path / "03_experiments", overview_runs.resolved(raw, family, **data))
+    networks = {(own.family.removeprefix("pi-"), own.shown["model steps"]): own for own in overview.load_overview(tmp_path).networks.values()}
+
+    for kind, own in (("uno", "update size"), ("urno", "memory window [h]")):
+        alone = overview.changed_parts(networks[kind, "1, 2, 4"], networks[kind, "4"])
+        assert alone == {"model steps": "trained with 4 h steps instead of 1, 2, 4 h"}
+        assert set(overview.changed_parts(networks[kind, "1, 2, 4"], networks[kind, "2"])) == {"model steps", "physics loss", own}
+
+
+def test_a_held_out_role_is_judged_by_the_mean_over_all_seeds() -> None:
+    """
+    Finds a verdict by the worst or by fewer seeds, cases counted once per seed, and a second score of one seed that hides the verdict.
+
+    The shares 1, 1, 1, 0.95 and 0.8 have the mean 0.95, which holds. Over the seeds the three cases have the final errors (0 · 3 + 10 · 2) / 5
+    = 4, 3 and 5, with the median 4, while the median of all 15 values is 3.
+    """
+    shares, held_out = (1.0, 1.0, 1.0, 0.95, 0.8), {"role": "id_test"}
+    records = _seeded("judged", (-1.0,) * 5, **held_out) + _seeded("lacking", (-1.0,) * 4, **held_out)
+    for record, share, first in zip(records, shares, (0.0, 0.0, 0.0, 10.0, 10.0), strict=False):
+        record.update(share=share, cases=(first, 3.0, 5.0))
+    records.append(records[0] | {"invalid": 1})  # the same prediction scored once more, beside the own solver
+    runs = _invented({"judged": {}, "lacking": {"width": 64}}, records)
+
+    verdicts, every = overview.held_out_scores(runs)
+
+    (verdict,) = verdicts.to_dict("records")
+    assert (verdict["Share within 0.5"], verdict["Holds"]) == (pytest.approx(0.95), True)
+    assert (verdict["Mean final error [points]"], verdict["Median final error [points]"]) == (pytest.approx(4.0), pytest.approx(4.0))
+    assert (len(every), verdict["Invalid cases"], every["Invalid cases"].sum()) == (10, 0, 1)
+
+
+def test_one_case_alone_and_many_cases_take_the_fastest_admitted_setting_of_each_method() -> None:
+    """
+    Finds a setting above the limit, a time on another card, a ratio between two processors or sets of cases, and solver time as process time.
+
+    The own solver is faster on other cases, which the networks were not timed on. Of the cases on the node one is not timed on the card.
+    """
+    machine = {"a": "2 cores of A", "b": "2 cores of B", "ada": overview_runs.ADA, "v100": _V100, "node": "32 cores of A"}
+    rows = [
+        ("Networks", "two_cores", machine["a"], 6.0, True, None),
+        ("Networks", "two_cores", machine["a"], 1.0, False, None),
+        ("Networks", "gpu", machine["v100"], 0.01, True, None),
+        ("Networks", "gpu", machine["ada"], 0.05, True, None),
+        ("Own solver", "two_cores", machine["b"], 2.0, True, None),
+        ("Own solver", "node", machine["node"], 1.5, True, None),
+        ("Own solver", "node", machine["node"], 0.5, True, None),
+        ("COMSOL coarse", "two_cores", None, 120.0, True, 150.0),
+    ]
+    frame = pd.DataFrame(rows, columns=["method", "resource", "machine", "seconds", "eligible", "process_seconds"], dtype=object)
+
+    timed: list[Any] = [{"first": seconds} for seconds in frame["seconds"]]
+    timed[5] = {"first": 1.0, "second": 2.0}
+    evidence = ["same"] * 6 + ["other", "same"]
+
+    table = overview.one_case_and_many(frame.assign(setting="any", evidence=evidence, timed=timed)).set_index("Method")
+
+    numbers = table[[name for name in table if not str(name).startswith("Setting")]].astype(float).to_numpy()
+    lacks = math.nan
+    expected = [[6.0, 0.05, 1.0, 1.0, lacks], [2.0, 1.5, lacks, 20.0, lacks], [120.0, lacks, 20.0, lacks, 150.0], [lacks] * 5]
+    np.testing.assert_allclose(numbers, expected)
 
 
 def test_a_short_training_and_a_trial_find_the_full_training_of_the_same_network(runs: overview.Overview) -> None:
@@ -266,6 +440,12 @@ def test_the_matrices_compare_like_with_like_and_name_the_best_and_the_absent_pa
     matrix = overview.trained_on_predicted_on(runs, DRYING)["uno"]["error"]
     assert [name.partition(" of ")[0] for name in matrix.index] == ["Winner, trained on 1", "Trial 1"]
     assert matrix.isna().to_numpy().tolist() == [[False, False, True], [False, False, False]]
+    # A start trial that ended without an error stands there without a number, also one without a run; one on the full grid does not.
+    (study,) = [study for study in runs.studies if study.task == DRYING and not study.summary.identity["physics_loss"]]
+    lost = [run_discovery.StudyTrial(30 + grid, "no_room", None, None, {"grid_1": 1 - grid, "grid_10": 4}, start=True) for grid in (0, 1)]
+    failed = dataclasses.replace(study, summary=dataclasses.replace(study.summary, trials=(*study.summary.trials, *lost)))
+    matrix = overview.trained_on_predicted_on(dataclasses.replace(runs, studies=(failed,)), DRYING)["uno"]["error"]
+    assert [name for name, row in matrix.iterrows() if row.isna().all()] == [f"Trial 31 of {study.name}, trained on 10: no room"]
 
 
 def test_scores_on_several_grids_stand_apart_and_a_pair_has_the_best_grid_of_each_network(tmp_path: Path) -> None:
@@ -280,7 +460,8 @@ def test_scores_on_several_grids_stand_apart_and_a_pair_has_the_best_grid_of_eac
             drying = configs.resolve(overview_runs.authored(DRYING, "uno", seed=seed, **shape))
             run_dir = overview_runs.write_run(root, drying)
             for stride in (None, 2):
-                overview_runs.write_score(run_dir, drying, stride=stride)
+                for role in ("validation", "confirmation"):
+                    overview_runs.write_score(run_dir, drying, role=role, stride=stride)
                 overview_runs.write_score(run_dir, drying, role="confirmation", stride=stride, flow_config=flow)
                 overview_runs.write_score(run_dir, drying, role="confirmation", stride=stride, flow_config=flow, flow_stride=5, factor=1.1)
     overview_runs.write_score(run_dir, drying, role="id_test", flow_config=flow, flow_stride=5)
@@ -294,7 +475,7 @@ def test_scores_on_several_grids_stand_apart_and_a_pair_has_the_best_grid_of_eac
     assert sorted(pairs.to_numpy().ravel()) == pytest.approx(sorted(chosen["error"].astype(float).groupby(chosen["identity"]).mean()))
     reference = rows[rows["layers"] == "7 (2-3)"]["identity"].iloc[0]
     assert "predicted on grid stride 1 instead of 2" in overview.part_effects(runs, DRYING, reference)["differs"].tolist()
-    held_out = overview.held_out_scores(runs)
+    _verdicts, held_out = overview.held_out_scores(runs)
     assert held_out[["Airflow", "Predicted grid"]].to_numpy().tolist() == [["FNO, grid 5", "1"]]
 
 
@@ -433,6 +614,10 @@ def test_a_method_on_other_hardware_stands_apart_and_only_a_timed_setting_is_rin
     ringed = {name.replace("\n", " "): x for name, x in drawn.dropna(subset="name").set_index("name")["x"].items()}
     cards, nodes = ("Networks (GPU)", f"Networks ({_V100})"), ("Own solver (32 cores of A)", "Own solver (36 cores of B)")
     assert ringed == dict.fromkeys(cards, fastest) | dict.fromkeys(nodes, 3.0) | ({} if role == "id_test" else {"COMSOL coarse": 9.0})
+    other_step = json.loads(files[1].read_text(encoding="utf-8"))
+    other_step["identity"]["setting"] |= {"step_h": 8.0}  # a held-out role must not choose between two steps of the networks either
+    both = overview.chain_methods(dataclasses.replace(runs, timings={files[1]: timings[files[1]], tmp_path / "other-step.json": other_step}))
+    assert both["eligible"].any() == (role == "validation")
     alone = overview.chain_methods(dataclasses.replace(runs, timings={files[0]: timings[files[0]]}))
     assert set(alone["name"]) == {f"Networks ({_V100})"}
 
@@ -501,7 +686,8 @@ def test_an_infinite_error_never_wins_and_hides_no_table(tmp_path: Path, unencod
             config = overview_runs.resolved(overview_runs.authored(DRYING, "uno", seed=seed), "cases", train_subset=subset)
             run_dir = overview_runs.write_run(root, config)
             overview_runs.write_score(run_dir, config, invalid=invalid)
-            overview_runs.write_score(run_dir, config, role="confirmation", invalid=invalid, flow_config=flow)
+            for airflow in (None, flow):
+                overview_runs.write_score(run_dir, config, role="confirmation", invalid=invalid, flow_config=airflow)
     runs = overview.load_overview(tmp_path)
 
     assert overview.flow_drying_pairs(runs)["chosen"].empty
@@ -571,6 +757,38 @@ def test_a_heating_plan_that_breaks_a_limit_is_charged_the_constant_plan(runs: o
     energy = {name: run["energy_kwh"] for name, run in broken["methods"].items()}
     assert any(value == pytest.approx(100.0 * (1.0 - energy["constant_10K"] / energy["fixed"])) for value in savings["values"])
     assert np.mean(savings["values"]) == pytest.approx(savings["centre"])
+
+
+def test_all_loads_at_each_number_of_days_are_judged_by_the_own_solver() -> None:
+    """
+    Finds plans of other settings or with drawn deadlines in one curve, and a broken limit that costs nothing.
+
+    The fixed plan takes 100 kWh, the constant one 120. The networks' plans take 80 and 50, and the second load dries after 90 h: with 3 days
+    it is charged 120, so the mean saving is (20 - 20) / 2 = 0 %, with 4 days (20 + 50) / 2 = 35 %.
+    """
+    runs = [{"identity": name, "seed": SEEDS[0], "error": 0.1, "task": task} for name, task in (("flow", FLOW), ("drying", DRYING))]
+    identity = {f"{name}_run": {"effective_config_digest": f"{name}-{SEEDS[0]}"} for name in ("flow", "drying")}
+
+    def plan_file(days: tuple[int, int], drafts: int = 1000) -> dict[str, Any]:
+        loads = []
+        for place, (energy, end) in enumerate(((80.0, 60.0), (50.0, 90.0))):
+            energies = {"network": (energy, end), "constant_10K": (120.0, 50.0), "fixed": (100.0, 50.0)}
+            methods = {name: {"solver": {"energy_kwh": own, "time_h": time, "mould_share": 0.1}} for name, (own, time) in energies.items()}
+            loads.append({"case_id": str(place), "deadline_h": 24.0 * days[place], "feasible": True, "methods": methods})
+        settings = {"interval_h": 24, "drafts": drafts, "reserve": {"network": 0.1}, "weather": "so_far"}
+        bound = identity | {"deadlines_h": {load["case_id"]: load["deadline_h"] for load in loads}}
+        record = {"identity": bound, "role": "id_test", "settings": settings, "loads": loads, "seconds": {"network": 2.0}}
+        return record | {"hardware": {"network": overview_runs.ADA, "solver_processes": 32}}
+
+    files = (plan_file((4, 4)), plan_file((3, 3)), plan_file((3, 4)), plan_file((3, 3), drafts=10))
+    plans = {Path(f"plans-{place}.json"): record for place, record in enumerate(files)}
+
+    table, frames = overview.heating_by_days(_invented({"flow": {}, "drying": {}}, runs, plans=plans))
+
+    curve, other = frames.values()
+    assert curve[["x", "centre"]].to_numpy().tolist() == [[3.0, pytest.approx(0.0)], [4.0, pytest.approx(35.0)]]
+    assert curve["values"].iloc[0] == pytest.approx((20.0, -20.0))
+    assert (len(other), table["Violated"].tolist()) == (1, [1, 0, 1])
 
 
 def test_missing_files_give_one_line_and_a_damaged_score_its_reason_while_the_rest_is_shown(tmp_path: Path) -> None:

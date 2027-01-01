@@ -229,14 +229,19 @@ def prepare_replay_work_directory(
     """
     Prepare a fresh case directory from the inputs a replay derived from one admitted case.
 
-    The workspace holds the case.json of ``reference`` with the given ``schedule_diagnostics`` and the file and case
-    identities of the rendered ``inputs``; unchanged inputs therefore keep every identity of the stored case.
+    The workspace holds the case.json of ``reference`` with the given ``schedule_diagnostics``, the template of ``config`` and the
+    file and case identities of the rendered ``inputs``; unchanged inputs and template therefore keep every identity of the stored case.
     """
 
     def materialize(work_directory: Path, _storage: Path) -> tuple[case_service.CaseBundle, str, Path]:
         payload = reference.case_payload()
         rendered = case_service.render_input_files(inputs, payload["input_contract"])
         payload["schedule_diagnostics"] = dict(schedule_diagnostics)
+        payload["template"] = {
+            "relative_path": config.template_relative_path,
+            "filename": config.template_path.name,
+            "sha256": config.template_sha256,
+        }
         payload["input_files"] = {name: {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)} for name, data in rendered.items()}
         payload["case_input_id"] = case_service.compute_case_input_id(payload)
         payload["simulation_case_id"] = case_service.compute_simulation_case_id(payload)

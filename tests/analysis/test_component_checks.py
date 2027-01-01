@@ -1626,9 +1626,9 @@ def test_a_rule_that_holds_on_some_grids_only_leaves_its_row_provisional_and_nam
 
 def test_the_physics_loss_starts_per_model_step_at_the_latest_hour_of_the_grids() -> None:
     """
-    Every step has its own planned hour, the latest grid counting; a step without a planned one leaves the row open.
+    Every step has its own planned hour, the latest grid counting; at 8 h the plan is that no hour holds.
 
-    A later hour on one grid contradicts that step's plan, and a step without a visible hour on one grid selects none.
+    Another hour contradicts that step's plan, at 8 h any hour does, and a planned step without a visible hour on one grid leaves the row open.
     """
 
     def row(grid: int, **changes: tuple[float, float, float]) -> dict[Any, Any]:
@@ -1638,15 +1638,18 @@ def test_the_physics_loss_starts_per_model_step_at_the_latest_hour_of_the_grids(
         return summary.transient_decisions(**_transient_tables(physics=physics)).to_dict("index")["Start of the physics loss"]
 
     agreeing = row(2)
-    assert agreeing["status"] == summary.PROVISIONAL  # 8 h is not measured yet
+    assert agreeing["status"] == summary.CONFIRMED
     assert "step 4 h, planned 12: " in agreeing["measured"]
     assert "step 8 h, planned none: " in agreeing["measured"]
     late = row(10, h2=(5.0, 5.0, 5.0))["measured"]
     assert "latest hour 5, by the tenth grid" in late
     assert late.endswith("differs from the plan")
-    never = row(2, h1=(math.inf, math.inf, math.inf))["measured"]
-    assert "none on the half grid" in never
-    assert "differs" not in never
+    never = row(2, h1=(math.inf, math.inf, math.inf))
+    assert "none on the half grid" in never["measured"]
+    assert (never["status"], "differs" in never["measured"]) == (summary.PROVISIONAL, False)
+    every = {"physics": _on_grids(_physics_steps({8.0: (12.0, 12.0, 12.0)}))}
+    shown = summary.transient_decisions(**_transient_tables(**every)).to_dict("index")["Start of the physics loss"]["measured"]
+    assert shown.endswith("differs from the plan")
 
 
 def test_a_thinned_case_holds_every_second_node_and_its_terms_are_those_of_the_loss_there() -> None:
@@ -1713,13 +1716,13 @@ def _physics_steps(
     """
     Return floor shares of three cases at which every rule selects the planned drying values, for every model step and setting.
 
-    The starts of a step before the hour of each case in ``visible_from`` are blind, by default those before the planned hour of the step (12 h
+    The starts of a step before the hour of each case in ``visible_from`` are blind, by default those before the planned hour of the step (all
     where none is planned). ``trapezoid_heat`` holds the heat share of the planned time scheme at the steps where it is another one.
     """
     crops: dict[int, float] = dict(zip(steady.LOSS_CROPS, (100.0, 5.0, 1.0, 0.95, 0.93), strict=True))
     rows = []
     for step_h in drying.MODEL_STEPS_H:
-        hours = (visible_from or {}).get(step_h, (drying.PHYSICS_START_H.get(step_h, 12.0),) * 3)
+        hours = (visible_from or {}).get(step_h, (drying.PHYSICS_START_H.get(step_h, math.inf),) * 3)
         heat = (trapezoid_heat or {}).get(step_h, 0.02)
         for case, first in zip(_CASES, hours, strict=True):
             for setting in drying.PHYSICS_SETTINGS:
@@ -1851,9 +1854,9 @@ def test_a_setting_of_the_drying_loss_is_confirmed_only_where_every_model_step_s
 def test_transient_decisions_follow_every_rule_and_name_each_disagreement() -> None:
     """Agreeing evidence confirms every fixed value it can decide; each contradicting table turns exactly its own row."""
     agreeing = summary.transient_decisions(**_transient_tables())
-    # The start of the physics loss stays open while its 8 h hour is not measured, the two others rest on one grid and model step alone.
+    # These two rest on one grid and model step alone.
     unconfirmed = agreeing.index[(agreeing["kind"] == "fixed") & (agreeing["status"] != summary.CONFIRMED)]
-    assert list(unconfirmed) == ["Start of the physics loss", "Grain water", "Domain padding"]
+    assert list(unconfirmed) == ["Grain water", "Domain padding"]
     steps = {"Network output": summary.PART_2, "Shares of the training grids": summary.PART_1, "Training length": summary.PILOT}
     steps |= {"Parts the ablation removes": summary.COMPARISON}
     assert {name: agreeing["status"].to_dict()[name] for name in steps} == steps

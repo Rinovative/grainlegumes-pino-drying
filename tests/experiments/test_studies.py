@@ -3,11 +3,12 @@
 Responsibilities:
   - Follow the draws of a study over invocations on both kinds of cards, with a kill, an error and a missing room in between
   - Check value and constraint of a trial, the seconds of another card and the networks part 2 starts from
+  - Check that a draw whose physics loss would never count trains nothing
   - Check that a changed identity, a second invocation, an unknown card and an unfinished part 1 are refused
 
 Design principles:
   - Training and scoring are replaced by scripted ends; the draws, configs, database and summary are the real ones
-  - The maintained search files are the input, only the number of trials is smaller
+  - The maintained search files are the input, with a number of trials, a judgement and card factors of this module
 
 This module does NOT:
   - Train or score a network. The integration tests run one small study of each task
@@ -92,7 +93,10 @@ def script(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Script:
 
 def _study(family: str = "uno", **changes: Any) -> studies.Study:
     """Return a small drying study."""
-    space = replace(spaces.load_search_space("transient_drying"), trials=_TRIALS)
+    space = spaces.load_search_space("transient_drying")
+    judgement = {**dict.fromkeys(space.judgement, 0.0), "limit_points": 0.49, "measure": "final_q95"}
+    factors = {"V100": dict.fromkeys(space.grid_cost, 3.0)}
+    space = replace(space, trials=_TRIALS, judgement=judgement, card_seconds=factors)
     study = studies.Study(space, family, physics=False, part=1, length_share=Fraction(1, 8), train_dataset="data")
     return replace(study, **changes)
 
@@ -151,6 +155,20 @@ def test_every_draw_gets_one_outcome_over_invocations_on_both_cards(script: _Scr
     assert [trial["number"] for trial in summary["trials"] if trial["predictions"]] == [0, 5, 6, 7]
     # Every invocation seeds its sampler anew, so none draws what an earlier one drew.
     assert len({json.dumps(trial["params"], sort_keys=True) for trial in summary["trials"]}) == drawn["drawn"]
+
+
+def test_a_draw_whose_physics_loss_would_never_count_trains_nothing(script: _Script) -> None:
+    """Finds draws of the 8 h step alone that the study with physics loss trains without it, or leaves open."""
+    study = _study(physics=True)
+    steps = {f"step_{hours}": spaces.Range(values=(int(hours == 8),)) for hours in (1, 2, 4, 8)}
+    parts = {**study.space.parts, 1: {"uno": {**study.space.parts[1]["uno"], **steps}}}
+    physics = {**study.space.physics, "start_h": {**study.space.physics["start_h"], "dt_8": None}}
+
+    drawn = script.run(replace(study, space=replace(study.space, parts=parts, physics=physics)))
+
+    assert drawn == {"total": 6, "drawn": 6, "scored": 0, "without_value": 6, "waiting_for_ada": 0, "remaining": 0}
+    assert {trial["status"] for trial in _summary(study)["trials"]} == {"no_physics_loss"}
+    assert script.configs == []
 
 
 def test_value_and_constraint_follow_from_the_predictions_and_the_limit() -> None:

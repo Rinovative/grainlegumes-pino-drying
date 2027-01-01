@@ -14,9 +14,9 @@ optimizer:
 
 training:
   units_per_update: 1  # k, whole trajectories per optimizer update (about 100 transitions). Measured field error on validation 0.31 with 1, 0.38 with 2 and 0.41 with 4.
-  memory_batch: 1  # Whole trajectories computed at once in the normal part, of any length; a value above k has no effect. On the full grid each takes 16 GiB for the network alone, measured with 24 modes along both axes, and 2 do not fit 32 GB.
+  memory_batch: 4  # Whole trajectories computed at once in the normal part, of any length, the largest number tried: the training halves it until its largest update fits. A value above k has no effect. 4 make the RNO 1.4 times as fast as 1 on the half grid; on the full grid each takes 16 GiB for the network alone, measured with 24 modes along both axes, and 2 do not fit 32 GB.
   rollout:
-    memory_batch: 1  # Whole trajectories computed at once in the rollout part.
+    memory_batch: 4  # Whole trajectories computed at once in the rollout part, the largest number tried as above.
 
 temporal:
   sampling:

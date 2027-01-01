@@ -11,7 +11,9 @@ Design principles:
   - A network is the digest of every setting of its resolved config but the seed, so two networks that differ in any are never merged
   - Values stand beside each other only where nothing else differs: a short and a full training, a pair of networks at equal seeds, one
     network on several grids
-  - Networks are chosen on the first half of the validation and the best pair on its second half; every other role is a result
+  - Networks and their prediction settings are chosen on the first half of the validation; the best pair, the effect of a part and that of
+    the number of cases are read on its second half; every other role is a result
+  - An effect is clear beside the spread between the seeds of all repeated networks, not beside that of its own few pairs
   - Seconds carry one name only on one kind of hardware: those of a prediction come from one card, and a chain timed on another card,
     processor or node size is a method of its own
   - Nothing is dropped silently: an unreadable file or a time from another card is an issue, a run without a partner and a pair without
@@ -44,9 +46,11 @@ from src.experiments.config import experiments_config_naming as config_naming
 from src.experiments.tuning import experiments_tuning_space as spaces
 
 from . import evaluation_chain_tempo as chain_tempo
+from . import evaluation_heating_plans as heating_plans
 from . import evaluation_run_discovery as run_discovery
 from . import evaluation_score_runs as score_runs
 from . import evaluation_scores as scores
+from .evaluation_heating_methods import meets_limits
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Container, Iterable, Sequence, Sized
@@ -61,7 +65,7 @@ CHAIN_LIMIT: Final = scores.LIMIT_POINTS
 _FINITE: Final = math.nextafter(math.inf, 0.0)  # bound of an error that chooses nothing; a failed point stays outside
 ALL_MATERIALS: Final = "All together"  # in place of a material
 _ROLE: Final = "validation"  # its first half, what networks and their prediction settings are chosen by
-_CONFIRMING: Final = "confirmation"  # its second half, what the best pair is chosen by; the other roles are test results
+_CONFIRMING: Final = "confirmation"  # its second half, by which the best pair is chosen and a part is judged; the other roles are test results
 _GPU: Final = "RTX 6000 Ada"  # the one card whose prediction seconds are compared
 _SIMULATED_LUCK: Final[Mapping[str, float]] = {FLOW: 2.0, DRYING: 1.6}  # ratio of two winners' seconds that luck of the search can give
 _SPEED_PAIRS: Final = (("uno", "fno"), ("urno", "rno"), ("rno", "fno"), ("urno", "uno"))
@@ -73,6 +77,8 @@ _VALUE_GROUPS: Final = 4  # groups of a searched number whose errors are compare
 _FEWEST_CASES: Final = 5  # cases that still dry below which an error over the hours says little
 _METHODS: Final[Mapping[str, str]] = {"networks": "Networks", "solver": "Own solver", "comsol": "COMSOL"}
 _HARDWARE: Final[Mapping[str, str]] = {"two_cores": "2 cores", "gpu": "GPU", "node": "all cores of a node"}
+# How a tried network ends without an error
+_NO_RESULT: Final = frozenset({"diverged", "no_eligible_checkpoint", "no_finite_error", "no_room", "no_physics_loss"})
 _LEARNING_RATE: Final = "optimizer.lr"
 _LENGTH: Final = "training.length"
 _SUBSET: Final = "data.train_subset"
@@ -85,7 +91,7 @@ _PARTS: Final[Mapping[str, str]] = {
     "training.rollout": "rollout",
     "data.coarse_shares": "grids",
     "data.spatial_stride": "grids",
-    "data.time_steps_h": "model steps",
+    "data.time_step": "model steps",  # the steps and their shares
     _SUBSET: "training cases",
     _LENGTH: "training length",
     "training.units_per_update": "update size",
@@ -96,6 +102,7 @@ _PARTS: Final[Mapping[str, str]] = {
     _LEARNING_RATE: "learning rate",
 }
 _OWN_QUESTION: Final = frozenset({"training length", "training cases"})  # parts a question of its own compares
+_START_HOURS: Final = "loss.physics.start_h."  # from when on the physics loss counts, one for every trained step
 # How the new value of a part reads, and the unit of the old one; any other part reads as its name and value.
 _FORMS: Final[Mapping[str, tuple[str, str]]] = {
     "grids": ("{verb} on grid stride {value}", ""),
@@ -224,9 +231,14 @@ def _grid_shares(config: Mapping[str, Any]) -> dict[int, float]:
     return {stride: share for stride, share in sorted(shares.items()) if share > 0.0}
 
 
-def _grids(source: _Source) -> str:
-    """Return the strides the network trains on with their shares."""
-    shares = _grid_shares(source.config)
+def _drawn_grid_shares(params: Mapping[str, Any]) -> dict[int, float]:
+    """Return the strides and shares a trial drew as weights ``grid_<stride>``, none where all weights are 0, which stands for every grid."""
+    weights = {int(name.removeprefix("grid_")): weight for name, weight in params.items() if name.startswith("grid_") and weight}
+    return {stride: weight / sum(weights.values()) for stride, weight in sorted(weights.items())}
+
+
+def _shares_text(shares: Mapping[int, float]) -> str:
+    """Return strides with their shares as text."""
     return str(*shares) if len(shares) == 1 else ", ".join(f"{stride}\N{NO-BREAK SPACE}({share:.0%})" for stride, share in shares.items())
 
 
@@ -252,7 +264,7 @@ COLUMNS: Final = (
     Column("width", "Width", lambda source: _setting(source, "model.params.hidden_channels"), "width"),
     Column("modes", "Modes y\N{MULTIPLICATION SIGN}x", _modes, "modes"),
     Column("layers", "Layers", _layers, "layers"),
-    Column("grids", "Trained grids", _grids, "grids"),
+    Column("grids", "Trained grids", lambda source: _shares_text(_grid_shares(source.config)), "grids"),
     Column("steps", "Trained steps [h]", _steps, "model steps"),
     Column("rollout", "Rollout", lambda source: display_labels.rollout_display_label(source.config), "rollout"),
     Column("lr", "Learning rate", lambda source: _setting(source, _LEARNING_RATE), "learning rate"),
@@ -269,6 +281,10 @@ _FURTHER: Final = {
     "seeds": "Seeds",
     "unscored": "Runs without a score",
     "two_core_seconds": "Seconds per case, one at a time on 2 cores",
+    "reaches": "Holds",
+    "mean_error_range": "Mean error (95 % interval) [points]",
+    "final_mean": "Mean final error [points]",
+    "final_median": "Median final error [points]",
 }
 HEADINGS: Final[Mapping[str, str]] = {column.key: column.heading for column in COLUMNS} | _FURTHER
 _PREDICTION: Final = ("dataset", "stride", "step")  # what tells the predictions of one run apart
@@ -278,6 +294,7 @@ _NAMES: Final = (
 )
 _MEANS: Final = ("error", "seconds", "share", "mean_error", "hours")  # what a network has as the mean over its seeds
 _JUDGED: Final = ("error", "holds", "share", "invalid")
+_OVER_CASES: Final = ("mean_error_range", "final_mean", "final_median")
 
 
 def _flatten(node: Any, prefix: str = "") -> dict[str, Any]:
@@ -331,19 +348,30 @@ def _change(name: str, before: Any, after: Any, *, both: bool = True, verb: str 
 
 
 def changed_parts(first: Network, second: Network, *, both: bool = True) -> dict[str, str]:
-    """Return in words, by part of the training, what the second network has where it differs from the first, with ``both`` instead of what."""
+    """
+    Return in words, by part of the training, what the second network has where it differs from the first, with ``both`` instead of what.
+
+    Equal computing time gives another mix of grids another length, so beside other grids the length is no part of its own but stands in
+    their text. So do shares and start hours of steps that one of them does not train in that of the steps.
+    """
     parts: dict[str, dict[str, None]] = {}
+    other_steps = first.shown.get("model steps") != second.shown.get("model steps")
     for path in sorted({*first.settings, *second.settings}):
         before, after = first.settings.get(path), second.settings.get(path)
         if before == after:
             continue
         name = part = next((part for start, part in _PARTS.items() if path.startswith(start)), words(path))
+        if other_steps and path.startswith(_START_HOURS) and (path in first.settings) != (path in second.settings):
+            name = part = "model steps"  # the start hour of a step that one of them does not train
         if first.shown.get(part) == second.shown.get(part):  # no column shows the part, or not this change of it
             name = words(path)
         else:
             before, after = first.shown[part], second.shown[part]
         parts.setdefault(part, {})[_change(name, before, after, both=both)] = None
-    return {part: ", ".join(texts) for part, texts in parts.items()}
+    changes = {part: ", ".join(texts) for part, texts in parts.items()}
+    if {"grids", "training length"} <= changes.keys():
+        changes["grids"] += f", {changes.pop('training length')}"
+    return changes
 
 
 def network_labels(overview: Overview, identities: Iterable[str]) -> dict[str, str]:
@@ -603,6 +631,59 @@ def _at_best(rows: pd.DataFrame) -> pd.DataFrame:
     return settings[settings["scored"] == settings.groupby("identity")["scored"].transform("max")].drop_duplicates("identity")
 
 
+def _scored_on(overview: Overview, task: str, role: str) -> pd.DataFrame:
+    """Return the scores on one role of the runs that compare networks, those with a check included, without pairs with a flow network."""
+    rows = overview.rows
+    rows = rows[(rows["task"] == task) & (rows["role"] == role) & rows["flow_run"].isna() & rows["trial"].isna() & rows["error"].notna()]
+    return rows[_seeded(rows, task, "comparison")].drop_duplicates(["run", *_PREDICTION, "check"])
+
+
+def _at_settings(rows: pd.DataFrame, networks: pd.DataFrame) -> pd.DataFrame:
+    """Return the rows without a check of the given networks, each at the prediction setting it has there."""
+    keys = ["identity", *_PREDICTION]
+    wanted = set(networks[keys].itertuples(index=False, name=None))
+    plain = rows[rows["check"] == ""]
+    return plain.loc[[key in wanted for key in plain[keys].itertuples(index=False, name=None)]]
+
+
+def _undecided(task: str, names: Iterable[str]) -> str:
+    """Return the sentence that names what has no score on the second half of the validation and the command that writes it."""
+    command = f"python -m src.experiments.cli.cli_score_runs <run> --role {_CONFIRMING}"
+    command += " --drying-dataset <drying Dataset>" if task == FLOW else ""
+    return (
+        f"Without a score on the second half of the validation, which decides here: {'; '.join(names)}. `{command}`, with the grid, model step "
+        "and check of its score on the first half, writes it."
+    )
+
+
+def _lacking(first: Iterable[int], second: Iterable[int]) -> str:
+    """Return the seeds scored on the first half of the validation alone as an addition to a name, empty where there is none."""
+    seeds = sorted({*first} - {*second})
+    return f" (seed {', '.join(map(str, seeds))})" if seeds else ""
+
+
+def _over_cases(overview: Overview, labels: Sequence[Any]) -> dict[str, Any]:
+    """Return the mean error with its 95 % interval and mean and median of the final error over the cases, each first averaged over the scores."""
+    cases = pd.concat([overview.scored[label].cases for label in labels]).groupby("case_id", sort=False)
+    means = cases[["mean", "final"]].mean()
+    if len(labels) == 1:  # a score holds its own interval
+        low, high = overview.scored[labels[0]].record["values"]["mean_error_interval"]
+    else:
+        low, high = scores.bootstrap_mean(means["mean"].to_numpy(), cases["material"].first().tolist())[1:]
+    error = _range_text(float(means["mean"].mean()), low, high, form=".3g")
+    return {"mean_error_range": error, "final_mean": float(means["final"].mean()), "final_median": float(means["final"].median())}
+
+
+def _with_cases(overview: Overview, rows: pd.DataFrame, labels: Iterable[Sequence[Any]]) -> pd.DataFrame:
+    """Return rows with the values of :func:`_over_cases` of the scores that ``labels`` names for each."""
+    return rows.join(pd.DataFrame([_over_cases(overview, own) for own in labels], index=rows.index, columns=list(_OVER_CASES)))
+
+
+def _range_text(mean: float, low: float, high: float, *, form: str) -> str:
+    """Return a mean with its range, alone where there is none."""
+    return f"{mean:{form}} ({low:{form}} to {high:{form}})" if math.isfinite(low) else f"{mean:{form}}"
+
+
 def compared_networks(overview: Overview, task: str) -> pd.DataFrame:
     """
     Return the networks trained at several seeds of the comparison on the most cases, each at its best prediction setting, best first.
@@ -800,12 +881,16 @@ def full_training(overview: Overview, task: str) -> dict[str, pd.DataFrame]:
 
 
 def winners(overview: Overview, networks: pd.DataFrame) -> pd.DataFrame:
-    """Return networks with several seeds as a table: the means over the seeds, every seed's error and what sets a network apart."""
+    """
+    Return networks with several seeds as a table: the means over the seeds, every seed's error and what sets a network apart.
+
+    Beside the 95 % value stand the mean error with its interval over the cases and mean and median of the final error.
+    """
     records = networks.to_dict("records")
     first = {row["family"]: overview.networks[row["identity"]] for row in reversed(records)}
     each = [", ".join(f"{seed}: {error:.3g}" for seed, error in sorted(zip(row["seeds"], row["errors"], strict=True))) for row in records]
     apart = [", ".join(changed_parts(first[row["family"]], overview.networks[row["identity"]]).values()) for row in records]
-    table = shown_table(networks, ("label", *_JUDGED, "seconds", "stride", "step"))
+    table = shown_table(_with_cases(overview, networks, networks["rows"]), ("label", *_JUDGED, *_OVER_CASES, "seconds", "stride", "step"))
     return table.assign(**{"Error of each seed": each, "Differs from the first of its kind": apart})
 
 
@@ -881,65 +966,132 @@ def flow_drying_pairs(overview: Overview) -> dict[str, pd.DataFrame]:
     return _matrices(pairs, "flow", "drying", (flows.values(), dryings.values())) | {"chosen": chosen, "absent": left}
 
 
-def _ratios(own: pd.DataFrame, reference: pd.DataFrame) -> tuple[pd.Series, str]:
-    """Return per seed that both have the ratio of their finite errors, and every other seed by name with the reason."""
-    errors = {name: rows.drop_duplicates("seed").set_index("seed")["error"].astype(float) for name, rows in (("own", own), ("reference", reference))}
-    both = pd.concat(errors, axis=1).sort_index()
-    paired = (both < math.inf).all(axis=1)
-    reasons = np.select([both["reference"].isna(), both["own"].isna()], ["no reference", "only the reference"], "no finite error")
-    left = "; ".join(f"{seed}: {reason}" for seed, reason, pair in zip(both.index, reasons, paired, strict=True) if not pair)
-    return (both["own"] / both["reference"])[paired], left
+def _has_logarithm(errors: pd.Series) -> pd.Series:
+    """Return which errors are above zero and finite."""
+    return errors.astype(float).between(0.0, math.inf, inclusive="neither")
+
+
+def _pairs(own: pd.DataFrame, reference: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """
+    Return the seeds for which both have a finite error, and every other seed by name with the reason.
+
+    A row has the error and the number of invalid cases of both: ``own``, ``reference``, ``own_invalid`` and ``reference_invalid``.
+    """
+    named = (("own", own), ("reference", reference))
+    sides = {name: rows.drop_duplicates("seed").set_index("seed")[["error", "invalid"]].astype(float) for name, rows in named}
+    both = pd.concat({name: rows["error"] for name, rows in sides.items()}, axis=1).sort_index()
+    paired = _has_logarithm(both["own"]) & _has_logarithm(both["reference"])
+    reasons = np.select([both["reference"].isna(), both["own"].isna()], ["no reference", "only the reference"], "error zero or infinite")
+    left = "; ".join(f"{seed}: {reason}" for seed, reason, pair in zip(both.index, reasons, paired.tolist(), strict=True) if not pair)
+    return both.assign(**{f"{name}_invalid": rows["invalid"] for name, rows in sides.items()}).loc[paired], left
+
+
+def _seed_variance(rows: pd.DataFrame) -> float:
+    """Return the variance of the logarithm of the error between the seeds of one network, pooled over all in the rows; NaN without a repeated one."""
+    finite = rows[_has_logarithm(rows["error"])]
+    logs, networks = finite["error"].astype(float).map(math.log), finite["identity"]
+    freedom = len(logs) - networks.nunique()
+    return float(((logs - logs.groupby(networks).transform("mean")) ** 2).sum() / freedom) if freedom else math.nan
+
+
+def _predicted_otherwise(row: Mapping[Any, Any], best: Mapping[Any, Any]) -> dict[str, str]:
+    """Return by part what a score has where its model step, grid or check is not that of the best prediction."""
+    others = (("model steps", "step"), ("grids", "stride"))
+    parts = {part: _change(part, best[key], row[key], verb="predicted") for part, key in others if row[key] != best[key]}
+    for name in filter(None, row["check"].split(", ")):
+        erased = name.startswith("reset-")
+        parts["memory" if erased else name] = f"memory erased every {name.removeprefix('reset-')} h" if erased else name
+    return parts
 
 
 def part_effects(overview: Overview, task: str, reference: str) -> pd.DataFrame:
     """
-    Compare a reference network (its ``identity``) with every one that differs from it in one part, run by run at equal seeds.
+    Compare a reference network (its ``identity``) with every variant of it, run by run at equal seeds on the second half of the validation.
 
-    A variant has its ``part``, in words what ``differs``, its ``ratios`` of the errors by seed, their geometric mean ``ratio`` with its
-    ``standard_error`` as a share, the range of two standard errors ``low`` to ``high``, whether the effect is ``clear`` and the
-    ``unpaired`` seeds. Training length and number of cases are not among the parts, as each has its own question.
+    A variant is the same network predicted in one other way, or another network at the prediction setting of the reference, the best on the
+    first half. It differs in one part, or in several that each are the single change of another variant compared here. Training length and
+    number of cases are not among the parts, as each has its own question.
+
+    A row has the ``part`` or parts, in words what ``differs``, the ``ratios`` of the errors by seed, their geometric mean ``ratio`` with its
+    ``standard_error`` as a share, the range of two standard errors ``low`` to ``high``, whether the effect is ``clear``, the ``unpaired``
+    seeds, the mean numbers of invalid cases per paired run (``reference_invalid``, ``invalid``) and the variant's ``mean_error_range``. The
+    standard error comes from the spread between the seeds of every repeated network of the track. ``attrs["undecided"]`` names the scores
+    that only the first half has, by variant and seed, empty if there is none.
     """
-    rows = overview.rows
-    rows = rows[(rows["task"] == task) & (rows["role"] == _ROLE) & rows["flow_run"].isna() & rows["trial"].isna() & rows["error"].notna()]
-    rows = rows[_seeded(rows, task, "comparison")]
-    best = _at_best(_finished(overview, task)).set_index("identity").loc[reference]
-    effects = []
-    for _key, group in rows.groupby(["identity", *_PREDICTION, "check"], sort=False, dropna=False):
-        row = group.iloc[0]
-        parts = changed_parts(overview.networks[reference], overview.networks[row["identity"]])
-        for part, key in (("model steps", "step"), ("grids", "stride")):
-            if row[key] != best[key]:
-                parts[part] = ", ".join(filter(None, (parts.get(part), _change(part, best[key], row[key], verb="predicted"))))
-        for name in filter(None, row["check"].split(", ")):
-            erased = name.startswith("reset-")
-            parts["memory" if erased else name] = f"memory erased every {name.removeprefix('reset-')} h" if erased else name
-        if len(parts) != 1 or parts.keys() & _OWN_QUESTION or row["dataset"] != best["dataset"]:
+    chosen = _at_best(_finished(overview, task)).set_index("identity", drop=False)
+    (best,), deciding = chosen.loc[[reference]].to_dict("records"), _scored_on(overview, task, _CONFIRMING)
+    own = _at_settings(deciding, chosen.loc[[reference]])
+    setting = f"grid stride {best['stride']}" + (f" with {best['step']:g} h steps" if task == DRYING else "")
+    named = f"the reference {visual_semantics.architecture_label(best['family'])}, predicted on {setting}{_lacking(best['seeds'], own['seed'])}"
+    rows = pd.concat([_scored_on(overview, task, _ROLE), deciding])
+    variants: list[tuple[dict[str, str], bool, pd.DataFrame]] = []  # parts, whether it was trained otherwise, and its scores on both halves
+    for _key, group in rows[rows["dataset"] == best["dataset"]].groupby(["identity", *_PREDICTION, "check"], sort=False, dropna=False):
+        row = group.iloc[0].to_dict()
+        parts, predicted = changed_parts(overview.networks[reference], overview.networks[row["identity"]]), _predicted_otherwise(row, best)
+        if not (parts and predicted) and not parts.keys() & _OWN_QUESTION:
+            variants.append((parts or predicted, bool(parts), group))
+    alone = [
+        (text, part, _CONFIRMING in set(own["role"]))
+        for parts, trained, own in variants
+        if trained and len(parts) == 1
+        for part, text in parts.items()
+    ]
+    tried, single = {text for text, _part, _decided in alone}, {text: part for text, part, decided in alone if decided}
+    shown = [(parts, both) for parts, trained, both in variants if len(parts) == 1 or (trained and tried >= {*parts.values()})]
+    lacking = [(parts, _lacking(both["seed"], both.loc[both["role"] == _CONFIRMING, "seed"])) for parts, both in shown]
+    left = [named] if _lacking(best["seeds"], own["seed"]) else []
+    left += [", ".join(parts.values()) + seeds for parts, seeds in lacking if seeds]
+    undecided = _undecided(task, left) if left else ""
+    _require(own, undecided)
+    variance, effects = _seed_variance(_at_settings(deciding, chosen)), []
+    for parts, both in shown:
+        scored = both[both["role"] == _CONFIRMING]
+        if not len(scored) or (len(parts) > 1 and not single.keys() >= {*parts.values()}):
             continue
-        ((part, differs),) = parts.items()
-        ratios, unpaired = _ratios(group, rows.loc[list(best["rows"])])
-        logs: Any = ratios.map(math.log)
-        mean, spread = float(logs.mean()), float(logs.sem())  # no spread below two pairs
+        pairs, unpaired = _pairs(scored, own)
+        logs = np.log(pairs["own"] / pairs["reference"])
+        mean, spread = float(logs.mean()), math.sqrt(2.0 * variance / len(logs)) if len(logs) else math.nan
         verdict = "not clear" if not abs(mean) > _CLEAR * spread else "worse" if mean > 0.0 else "better"
-        effect = {"part": part, "differs": differs, "pairs": len(logs), "ratio": math.exp(mean), "standard_error": spread, "ratios": tuple(ratios)}
-        effect |= {"low": math.exp(mean - _CLEAR * spread), "high": math.exp(mean + _CLEAR * spread)}
+        name = "all parts together" if len(parts) > 1 and parts.keys() >= {*single.values()} else " + ".join(parts)
+        effect = {"part": name, "differs": ", ".join(parts.values()), "pairs": len(logs), "ratio": math.exp(mean), "standard_error": spread}
+        effect |= {"ratios": tuple(np.exp(logs)), "low": math.exp(mean - _CLEAR * spread), "high": math.exp(mean + _CLEAR * spread)}
+        effect |= {"reference_invalid": pairs["reference_invalid"].mean(), "invalid": pairs["own_invalid"].mean()}
+        effect |= {"mean_error_range": _over_cases(overview, scored.index.tolist())["mean_error_range"]}
         effects.append(effect | {"clear": {0: "no pair", 1: "one pair"}.get(len(logs), verdict), "unpaired": unpaired})
-    _require(effects, f"No scored {task} network differs from the reference in one part alone yet. Train one with that change at the same seeds.")
-    return pd.DataFrame(effects).sort_values(["part", "ratio"], ignore_index=True)
+    missing = f"No scored {task} network differs from the reference in one part alone yet. `./scripts/slurm_ml.sh train <config> --seed <seed>` "
+    missing += "trains one with that change, at the same seeds."
+    _require(effects, undecided or missing)
+    table = pd.DataFrame(effects).sort_values(["part", "ratio"], ignore_index=True)
+    table.attrs["undecided"] = undecided
+    return table
 
 
 def training_cases(overview: Overview, task: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Return the error over the number of training cases, of each architecture for its network with the most numbers.
 
-    The table holds per network and number the means over the seeds. The frame has a row per ``material``, ``ALL_MATERIALS`` among them,
+    Errors are those on the second half of the validation, at the prediction setting that is best on the first half. The table holds per
+    network and number the means over the seeds; its ``attrs["undecided"]`` names the scores that only the first half has, by number and
+    seed, empty if there is none. The frame has a row per ``material``, ``ALL_MATERIALS`` among them,
     family (``group``) and number of cases per material (``x``), with the error of every seed (``values``) and their mean (``centre``).
     """
     rows = _finished(overview, task)
     rows = rows.assign(curve=[_digest(overview.networks[identity].settings, (_SUBSET,)) for identity in rows["identity"]])
     rows = rows.assign(numbers=rows.groupby("curve")["train_cases"].transform("nunique"))
     most = rows[rows["numbers"] > 1].sort_values("numbers", ascending=False, kind="stable").drop_duplicates("family")
-    _require(most, f"No {task} network has scores at several numbers of training cases yet. `data.train_subset` in a config sets the number.")
-    best = _at_best(rows[rows["curve"].isin(most["curve"])]).sort_values(["family", "train_cases"])
+    commands = "`data.train_subset` in a config sets the number, `./scripts/slurm_ml.sh train <config> --seed <seed>` trains it, and "
+    commands += "`./scripts/slurm_ml.sh score <run> --role validation` scores it."
+    _require(most, f"No {task} network has scores at several numbers of training cases yet. {commands}")
+    chosen = _at_best(rows[rows["curve"].isin(most["curve"])]).sort_values(["family", "train_cases"])
+    decided = _at_settings(_scored_on(overview, task, _CONFIRMING), chosen)
+    names = [
+        f"{visual_semantics.architecture_label(row['family'])} with {row['train_cases']} Train cases{lacking}"
+        for row in chosen.to_dict("records")
+        if (lacking := _lacking(row["seeds"], decided.loc[decided["identity"] == row["identity"], "seed"]))
+    ]
+    undecided = _undecided(task, names) if names else ""
+    _require(decided, undecided)
+    best = _by_network(decided).sort_values(["family", "train_cases"])
     means = []
     for row in best.to_dict("records"):
         seeds = [overview.scored[label].record["materials"] for label in row["rows"]]
@@ -947,6 +1099,7 @@ def training_cases(overview: Overview, task: str) -> tuple[pd.DataFrame, pd.Data
         place = {"group": row["family"], "x": round(row["train_cases"] / len(seeds[0]))}
         means += [{"material": name, "values": values, "centre": float(np.mean(values)), **place} for name, values in errors.items()]
     table = shown_table(best.assign(label=best["family"].map(visual_semantics.architecture_label)), ("label", "train_cases", "seeds", *_JUDGED))
+    table.attrs["undecided"] = undecided
     return table, pd.DataFrame(means)
 
 
@@ -974,7 +1127,8 @@ def trained_on_predicted_on(overview: Overview, task: str) -> dict[str, dict[str
     Return per family error and seconds on every predicted grid (a column) of networks named with the grids they trained on (a row).
 
     These are its winner, the mean over the seeds, and the common start trials of its studies that never trained on the full grid. All cells
-    of a row are one network at one model step, that of its best prediction, and its seeds; every error is the 95 % value.
+    of a row are one network at one model step, that of its best prediction, and its seeds; every error is the 95 % value. A start trial that
+    ended without an error has no value in any cell and its end in the name.
     """
     cells: list[tuple[Any, ...]] = []
     for best in _winners(overview, task).to_dict("records"):
@@ -983,17 +1137,23 @@ def trained_on_predicted_on(overview: Overview, task: str) -> dict[str, dict[str
         own_seeds = [own for own in _by_network(rows).to_dict("records") if sorted(own["seeds"]) == sorted(best["seeds"])]
         cells += [(best["family"], name, own["stride"], own["error"], own["seconds"]) for own in own_seeds]
     for study in (study for study in overview.studies if study.task == task):
-        for trial in (trial for trial in study.summary.trials if trial.start and trial.run_name in study.runs):
-            config, chosen = study.runs[str(trial.run_name)].config, trial.chosen
-            if chosen is None or 1 in _grid_shares(config):
+        family = f"{'pi-' if study.summary.identity['physics_loss'] else ''}{study.summary.identity['architecture']}"
+        for trial in (trial for trial in study.summary.trials if trial.start):
+            run, chosen = study.runs.get(trial.run_name or ""), trial.chosen
+            shares = _drawn_grid_shares(trial.params) if run is None else _grid_shares(run.config)  # one without room can have left no run
+            if not shares or 1 in shares or (chosen is None and trial.status not in _NO_RESULT):
                 continue
-            name = f"Trial {trial.number} of {study.name}, trained on {_grids(_Source(config, {}, {}))}"
-            family, alike = config_naming.model_family(config), [own for own in trial.predictions if own.step_h == chosen.step_h]
+            name = f"Trial {trial.number} of {study.name}, trained on {_shares_text(shares)}"
+            if chosen is None:
+                cells.append((family, f"{name}: {words(trial.status)}", None, None, None))
+                continue
+            alike = [own for own in trial.predictions if own.step_h == chosen.step_h]
             cells += [(family, name, own.stride, own.final_q95, _compared_seconds(own.seconds, own.gpu)) for own in alike]
-    _require(cells, f"No {task} network has a finite error at several seeds yet, nor is there a scored start trial trained on coarser grids alone.")
+    missing = f"No {task} network has a finite error at several seeds yet, nor is there a scored start trial trained on coarser grids alone."
+    _require(cells, f"{missing} {_missing(task)}")
     table = pd.DataFrame(cells, columns=["family", "network", "stride", "error", "seconds"])
     return {
-        str(family): _matrices(own, "network", "stride", (dict.fromkeys(own["network"]), sorted(set(own["stride"]))))
+        str(family): _matrices(own, "network", "stride", (dict.fromkeys(own["network"]), sorted(set(own["stride"].dropna())) or [1]))
         for family, own in table.groupby("family", sort=False)
     }
 
@@ -1070,9 +1230,11 @@ def chain_methods(overview: Overview) -> pd.DataFrame:
     ``kind`` is networks, own solver or COMSOL; ``name`` also tells COMSOL's settings apart, and the ``hardware`` where a method has several
     or its ``machine`` is named: another card than the compared one, or a processor or node size beside others. A setting is ``eligible`` as
     the best of its method when it has a time and holds the limit, on a held-out role, which chooses nothing, with any finite error and as
-    the only setting of an opponent.
+    the only setting of its method; the networks have one where all their timings there are of one pair of networks at one grid and step.
+    ``method`` is the name without hardware, ``resource`` that of the timing, ``evidence`` its cases and code, ``timed`` the seconds of every
+    timed case and ``process_seconds`` the time of COMSOL's whole process per case.
     """
-    records = []
+    records, runs = [], _comparing_runs(overview)["identity"]
     for measurement in overview.timings.values():
         identity, kind = measurement["identity"], _METHODS[measurement["identity"]["method"]]
         if identity["method"] == "networks" and not _by_comparing_runs(overview, identity):
@@ -1083,7 +1245,14 @@ def chain_methods(overview: Overview) -> pd.DataFrame:
         place = {"kind": kind, "role": display_labels.token_display_label(identity["role"]), "machine": machine, "hardware": hardware}
         for point in measurement["points"]:
             error, share, invalid = (point["values"][key] for key in ("final_q95", "share_within", "invalid_cases"))
-            records.append(place | {"name": point["method"] if kind == "COMSOL" else kind, "setting": point["setting"]})
+            method = point["method"] if kind == "COMSOL" else kind
+            records.append(place | {"name": method, "method": method, "resource": identity["resource"], "setting": point["setting"]})
+            records[-1] |= {"evidence": json.dumps([identity["cases"], identity["code"]], sort_keys=True), "timed": _case_seconds(point)}
+            records[-1] |= {"process_seconds": point.get("process_seconds_per_case")}  # COMSOL alone has a process of its own per case
+            records[-1] |= {"choice": point["setting"]}
+            if identity["method"] == "networks":  # their points differ in the batch alone, which changes no error
+                pair = [runs[identity[run]["effective_config_digest"]] for run in ("flow_run", "drying_run")]
+                records[-1] |= {"choice": json.dumps([pair, identity["setting"]], sort_keys=True)}
             records[-1] |= {"error": error, "holds": error <= CHAIN_LIMIT, "share": share, "invalid": invalid}
             records[-1] |= {"seconds": point["seconds_per_case"], "eligible": error <= bound and point["seconds_per_case"] is not None}
     command = "python -m src.experiments.cli.cli_chain_tempo networks <drying run> --flow-run <flow run>"
@@ -1091,42 +1260,176 @@ def chain_methods(overview: Overview) -> pd.DataFrame:
     rows = pd.DataFrame(records, dtype=object)
     several = rows["machine"].notna() & (rows.groupby("hardware")["machine"].transform("nunique") > 1)
     rows["hardware"] = rows["hardware"].mask(several, rows["machine"])
-    settings = rows.groupby(["role", "name", "hardware"])["setting"].transform("nunique")
-    rows["eligible"] &= (rows["role"] == display_labels.token_display_label(_ROLE)) | (rows["kind"] == _METHODS["networks"]) | (settings == 1)
+    choices = rows.groupby(["role", "name", "hardware"])["choice"].transform("nunique")
+    rows["eligible"] &= (rows["role"] == display_labels.token_display_label(_ROLE)) | (choices == 1)
     named = (rows["hardware"] == rows["machine"]) | (rows.groupby("name")["hardware"].transform("nunique") > 1)
     return best_first(rows.assign(name=rows["name"].mask(named, rows["name"] + " (" + rows["hardware"] + ")")))
 
 
-def held_out_scores(overview: Overview) -> pd.DataFrame:
-    """Return every score of a held-out role with its airflow, setting and check, and the project's own solver where the score has it."""
-    rows = overview.rows[~overview.rows["role"].isin([_ROLE, "confirmation"])]
+def one_case_and_many(rows: pd.DataFrame) -> pd.DataFrame:
+    """
+    Return per method its seconds for one case alone and per case of many, from the rows of :func:`chain_methods` on one role.
+
+    One case runs alone on two cores. Many run on the best hardware of a method, the networks on the compared card and the own solver on a
+    whole node. Each time is that of the fastest eligible setting there, missing where none is timed. Beside it stands its ratio to that of
+    the networks over the cases timed on both, missing between other cases, other code or two different processors. A time that has such a
+    ratio goes before a faster one without.
+    """
+
+    def fastest(method: str, resource: str | None, networks: Mapping[str, Any]) -> dict[str, Any]:
+        own = rows[rows["eligible"].astype(bool) & (rows["method"] == method) & (rows["resource"] == resource)]
+        own = own[own["machine"].str.contains(_GPU, regex=False).astype(bool)] if resource == "gpu" else own
+        other, elsewhere = own["evidence"] != networks.get("evidence"), own["machine"].notna() & (own["machine"] != networks.get("machine"))
+        own = own.assign(other=other, elsewhere=elsewhere, seconds=own["seconds"].astype(float))
+        records: list[Any] = own.sort_values(["other", "elsewhere", "seconds"], kind="stable").to_dict("records")
+        return records[0] if records else {}
+
+    def times(own: Mapping[str, Any], networks: Mapping[str, Any]) -> float | None:
+        if not own or not networks or own["evidence"] != networks["evidence"]:
+            return None
+        both = pd.DataFrame({"own": own["timed"], "networks": networks["timed"]}, dtype=float).dropna()
+        return both["own"].mean() / both["networks"].mean() if len(both) else None
+
+    alone, crowd = (fastest(_METHODS["networks"], resource, {}) for resource in ("two_cores", "gpu"))
+    table = []
+    for method, best_hardware in ((_METHODS["networks"], "gpu"), (_METHODS["solver"], "node"), ("COMSOL coarse", None), ("COMSOL fine", None)):
+        one, many = fastest(method, "two_cores", alone), fastest(method, best_hardware, crowd)
+        comparable = one.get("machine") in {None, alone.get("machine")}  # COMSOL's processor is not recorded
+        row = {"Method": method, "One case alone on 2 cores [s]": one.get("seconds"), "Many cases, per case [s]": many.get("seconds")}
+        row |= {"One case: times the networks": times(one, alone) if comparable else None, "Many cases: times the networks": times(many, crowd)}
+        row |= {"Whole process of one case, start and files included [s]": one.get("process_seconds")}
+        table.append(row | {"Setting for one case": one.get("setting"), "Setting for many cases": many.get("setting")})
+    return pd.DataFrame(table, dtype=object)
+
+
+def held_out_scores(overview: Overview) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Return the verdicts on the held-out roles and every score behind them, each with its airflow, setting and check.
+
+    A verdict is the mean over the scores of a network at all seeds of the comparison, in a pair those whose two runs have the same seed. It
+    holds when the mean share of the cases within 0.5 points reaches 95 %. A network that lacks a seed has none. The project's own solver
+    stands beside a single score that has it.
+    """
+    rows = overview.rows[~overview.rows["role"].isin([_ROLE, _CONFIRMING])]
     _require(rows, "No held-out role is scored yet. `python -m src.experiments.cli.cli_score_runs <run> --role id_test --with-solver` writes it.")
     rows = best_first(rows).sort_values(["task", "role"], kind="stable")
     labels = {name: label for _task, group in rows.groupby("task") for name, label in network_labels(overview, group["identity"]).items()}
-    networks = overview.rows.drop_duplicates("run").set_index("run")["identity"]
-    flows = {run: networks[run] for run in rows["flow_run"].dropna() if run in networks}
-    names = network_labels(overview, dict.fromkeys(flows.values()))
-    airflow = [names[flows[run]] if run in flows else "COMSOL" if run is None else "another network" for run in rows["flow_run"]]
+    runs = overview.rows.drop_duplicates("run").set_index("run")
+    flows = {run: runs.loc[run] for run in rows["flow_run"].dropna() if run in runs.index}
+    names = network_labels(overview, dict.fromkeys(flow["identity"] for flow in flows.values()))
+    airflow = [names[flows[run]["identity"]] if run in flows else "COMSOL" if run is None else "another network" for run in rows["flow_run"]]
     grids = ["" if stride is None else f", grid {stride}" for stride in rows["flow_stride"]]
-    table = shown_table(rows.assign(label=rows["identity"].map(labels)), ("label", "seed", "stride", "step", "error", "share", "seconds"))
-    table.insert(0, "Track", rows["task"].map(TRACKS))
-    table.insert(1, "Role", rows["role"].map(display_labels.token_display_label))
-    table.insert(2, "Airflow", np.where(rows["task"] == FLOW, "own", [name + grid for name, grid in zip(airflow, grids, strict=True)]))
-    if (rows["check"] != "").any():
-        table.insert(3, "Check", rows["check"])
+    named = np.where(rows["task"] == FLOW, "own", [name + grid for name, grid in zip(airflow, grids, strict=True)])
+    rows = rows.assign(label=rows["identity"].map(labels), airflow=named)
+
+    def shown(own: pd.DataFrame, labels: Iterable[Sequence[Any]], first: Sequence[str], last: Sequence[str]) -> pd.DataFrame:
+        keys = ("label", *first, "stride", "step", "error", *last, *_OVER_CASES, "seconds")
+        table = shown_table(_with_cases(overview, own, labels), keys)
+        table.insert(0, "Track", own["task"].map(TRACKS))
+        table.insert(1, "Role", own["role"].map(display_labels.token_display_label))
+        table.insert(2, "Airflow", own["airflow"])
+        if (own["check"] != "").any():
+            table.insert(3, "Check", own["check"])
+        return table
+
+    same_seed = [run is None or (run in flows and flows[run]["seed"] == seed) for run, seed in zip(rows["flow_run"], rows["seed"], strict=True)]
+    means = []
+    setting = ["task", "role", "airflow", "check", "identity", *_PREDICTION]
+    once = rows[same_seed].drop_duplicates(["run", *setting])  # a score with the own solver can stand beside a plain one
+    for _key, group in once.groupby(setting, sort=False, dropna=False):
+        if sorted(group["seed"]) == sorted(spaces.load_search_space(str(group["task"].iloc[0])).seeds["comparison"]):
+            (mean,) = _by_network(group).to_dict("records")
+            means.append(mean | {"reaches": round(mean["share"], 9) >= scores.CASE_QUANTILE})  # the mean of equal shares can round off
+    verdicts = pd.DataFrame(means, dtype=object)
+    if means:
+        verdicts = best_first(verdicts).sort_values(["task", "role"], kind="stable")
+        verdicts = shown(verdicts, verdicts["rows"], (), ("share", "reaches", "invalid"))
+    table = shown(rows, [[label] for label in rows.index], ("seed",), ("share", "invalid"))
     for index in rows.index:
         own = overview.scored[index].cases.filter(regex="^solver_").rename(columns=lambda name: name.removeprefix("solver_"))
         if len(own.columns):
             solver = scores.summarize_cases(own)
             table.loc[index, "Own solver: 95 % error"] = solver["final_q95"]
             table.loc[index, "Own solver: share within 0.5"] = solver["share_within"]
-    return table
+            table.loc[index, "Own solver: invalid cases"] = solver["invalid_cases"]
+    return verdicts, table
 
 
 def _charged(load: Mapping[str, Any], method: str) -> float:
     """Return the energy a method pays for one load: one that breaks a limit pays that of the constant plan."""
     run = load["methods"][method]
     return float((run if run["meets_limits"] else load["methods"]["constant_10K"])["energy_kwh"])
+
+
+def _plans_name(path: Path, plans: Mapping[str, Any], taken: Container[str]) -> str:
+    """Return role and settings of a plan file in words, with the digest of its file where the name is taken."""
+    settings, role = plans["settings"], display_labels.token_display_label(plans["role"])
+    weather = "weather known" if settings["weather"] == "known" else f"every {settings['interval_h']:g} h"
+    reserves = ", ".join(f"{method} {100 * share:g} %" for method, share in sorted(settings["reserve"].items()))
+    name = f"{role} · {weather} · {settings['drafts']} drafts · reserve {reserves}"
+    return name if name not in taken else f"{name} ({path.stem.removeprefix('plans-')})"
+
+
+def _plan_savings(plans: Mapping[str, Any], judged: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return per method that chose the plans its row of the table, and per method and days allowed its savings in percent, from the judged loads."""
+    records, rows = [], []
+    for method, label in (("network", _METHODS["networks"]), ("solver", _METHODS["solver"])):
+        if method not in judged["violated"]:
+            continue
+        row = {"Chosen by": label, "Loads": len(judged["loads"]), "Feasible": judged["feasible"]}
+        for plan, other in (("fixed plan", "fixed"), ("constant 10 K", "constant_10K")):
+            saving = judged["savings"].get(f"{method}_against_{other}")  # none without a feasible load
+            numbers = [100.0 * saving["all"][key] for key in ("mean", "low", "high")] if saving else None
+            row[f"Saving against {plan} [%]"] = numbers and _range_text(*numbers, form=".1f")
+        row |= {"Violated": judged["violated"][method], "Planning seconds per load": plans["seconds"][method] / len(plans["loads"])}
+        row["Planned on"] = plans["hardware"]["network"] if method == "network" else f"{plans['hardware']['solver_processes']} processes"
+        share = judged["share_of_solver"] if method == "network" else None
+        row["Share of the own solver's saving (reference) [%]"] = None if share is None else 100.0 * share
+        records.append(row)
+        for deadline in sorted({load["deadline_h"] for load in judged["loads"] if load["feasible"]}):
+            loads = [load for load in judged["loads"] if load["feasible"] and load["deadline_h"] == deadline]
+            values = tuple(100.0 * (1.0 - _charged(load, method) / _charged(load, "fixed")) for load in loads)
+            saving = judged["savings"][f"{method}_against_fixed"][f"{deadline:g}"]
+            places = {place: 100.0 * saving[key] for place, key in (("centre", "mean"), ("low", "low"), ("high", "high"))}
+            rows.append({"group": label, "strong": method == "network", "x": deadline / 24.0, "values": values, **places})
+    return records, rows
+
+
+def heating_by_days(overview: Overview) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """
+    Return what the heating plans save when all loads have the same number of days, judged by the project's own solver alone.
+
+    These plans come from runs that compare networks and were made with one deadline for every load (``plan --deadline-h``), which COMSOL
+    does not judge. Files belong together when nothing but the deadline tells them apart. Table and frames are those of
+    :func:`heating_savings`, a row per number of ``Days allowed``, without an outcome.
+    """
+    together: dict[str, list[tuple[float, Path, Mapping[str, Any]]]] = {}
+    for path, plans in overview.plans.items():
+        deadlines = {load["deadline_h"] for load in plans["loads"]}
+        if "settings" not in plans or len(deadlines) != 1 or not _by_comparing_runs(overview, plans["identity"]):  # a verdict has no settings
+            continue
+        alike = {name: value for name, value in plans["identity"].items() if name != "deadlines_h"}
+        key = json.dumps([plans["role"], plans["settings"], alike, sorted(load["case_id"] for load in plans["loads"])], sort_keys=True)
+        together.setdefault(key, []).append((*deadlines, path, plans))
+    table: list[dict[str, Any]] = []
+    frames: dict[str, pd.DataFrame] = {}
+    for files in together.values():
+        name, rows = _plans_name(*files[0][1:], frames), []
+        for deadline, _path, plans in sorted(files, key=lambda own: own[0]):
+            loads = heating_plans.checked_loads(plans)
+            for load in loads:
+                runs = load["methods"].items()
+                load["methods"] = {who: run | {"meets_limits": meets_limits(run["time_h"], run["mould_share"], deadline)} for who, run in runs}
+            records, own_rows = _plan_savings(plans, {"loads": loads, **heating_plans.compare_loads(loads)})
+            table += [{"Plans": name, "Days allowed": deadline / 24.0, **record} for record in records]
+            rows += own_rows
+        frames[name] = pd.DataFrame(rows, columns=["group", "strong", "x", "values", "centre", "low", "high"])
+    command = "python -m src.experiments.cli.cli_heating_plans plan <drying run> <flow run> --role <role> --deadline-h 72"
+    _require(
+        table,
+        f"No heating plans of a pair at a seed of the comparison give all loads the same number of days yet. `{command}` makes them for 3 days.",
+    )
+    return pd.DataFrame(table, dtype=object), frames
 
 
 def heating_savings(overview: Overview) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
@@ -1144,29 +1447,12 @@ def heating_savings(overview: Overview) -> tuple[pd.DataFrame, dict[str, pd.Data
         verdict = overview.plans.get(path.with_name(f"{path.stem}__verdict.json"))
         if verdict is None or not _by_comparing_runs(overview, plans["identity"]):
             continue
-        settings, role = plans["settings"], display_labels.token_display_label(plans["role"])
-        weather = "weather known" if settings["weather"] == "known" else f"every {settings['interval_h']:g} h"
-        reserves = ", ".join(f"{method} {100 * share:g} %" for method, share in sorted(settings["reserve"].items()))
-        name = f"{role} · {weather} · {settings['drafts']} drafts · reserve {reserves}"
-        name = name if name not in deadlines else f"{name} ({path.stem.removeprefix('plans-')})"
-        feasible, rows = [load for load in verdict["loads"] if load["feasible"]], []
-        for method, label in (("network", _METHODS["networks"]), ("solver", _METHODS["solver"])):
-            if (fixed := verdict["savings"].get(f"{method}_against_fixed")) is None:
-                continue
-            row = {"Plans": name, "Chosen by": label, "Loads": len(verdict["loads"]), "Feasible": verdict["feasible"]}
-            for plan, saving in (("fixed plan", fixed["all"]), ("constant 10 K", verdict["savings"][f"{method}_against_constant_10K"]["all"])):
-                mean, low, high = (f"{100.0 * saving[key]:.1f}" for key in ("mean", "low", "high"))
-                row[f"Saving against {plan} [%]"] = f"{mean} ({low} to {high})"
-            row |= {"Violated": verdict["violated"][method], "Planning seconds per load": plans["seconds"][method] / len(plans["loads"])}
-            row["Planned on"] = plans["hardware"]["network"] if method == "network" else f"{plans['hardware']['solver_processes']} processes"
-            share = verdict["share_of_solver"] if method == "network" else None
-            row["Share of the own solver's saving (reference) [%]"] = None if share is None else 100.0 * share
-            table.append(row | {"Outcome": verdict.get("outcome") if method == "network" else None})  # unseen materials have none
-            for deadline in sorted({load["deadline_h"] for load in feasible}):
-                loads = [load for load in feasible if load["deadline_h"] == deadline]
-                values = tuple(100.0 * (1.0 - _charged(load, method) / _charged(load, "fixed")) for load in loads)
-                numbers = {place: 100.0 * fixed[f"{deadline:g}"][key] for place, key in (("centre", "mean"), ("low", "low"), ("high", "high"))}
-                rows.append({"group": label, "strong": method == "network", "x": deadline / 24.0, "values": values, **numbers})
+        name = _plans_name(path, plans, deadlines)
+        records, rows = _plan_savings(plans, verdict)
+        outcomes = (
+            verdict.get("outcome") if record["Chosen by"] == _METHODS["networks"] else None for record in records
+        )  # unseen materials have none
+        table += [{"Plans": name, **record, "Outcome": outcome} for record, outcome in zip(records, outcomes, strict=True)]
         deadlines[name] = pd.DataFrame(rows)
     command = "python -m src.experiments.cli.cli_heating_plans"
     _require(

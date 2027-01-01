@@ -25,7 +25,8 @@ from . import cli_device
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the rollout-variant parser."""
-    parser = argparse.ArgumentParser(description="Compare step schedules and memory lengths of one finished transient run on its validation cases.")
+    purpose = "Compare step schedules and memory lengths of one finished transient run on its validation cases."
+    parser = argparse.ArgumentParser(description=purpose, allow_abbrev=False)
     parser.add_argument("--run-dir", type=Path, required=True, help="Completed transient run directory.")
     parser.add_argument(
         "--variant",

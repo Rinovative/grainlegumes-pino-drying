@@ -1,4 +1,4 @@
-"""Solve stored transient cases again, each with one declared variant of its mesh, tolerance, inlet pressure or heating.
+"""Solve stored transient cases again, each with one declared variant of its mesh, solver, tolerance, inlet pressure or heating.
 
 Responsibilities:
   - Load one replay configuration and refuse every key, variant or repetition outside its closed contract
@@ -10,6 +10,7 @@ Responsibilities:
 
 Design principles:
   - Everything a variant does not name stays the parent's: its stored inputs, frozen science, template and cores
+  - Another solver is another template beside the parent's, which must compute the same formulas with the declared Newton settings
   - Preparation, solver execution, licence wait and stall stop are those of a campaign case
   - A result appears complete under its final name or not at all, and is never replaced
 
@@ -57,6 +58,10 @@ RESULT_FILENAME: Final = "result.json"
 _CASE_PATTERN: Final = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*/case_[0-9]{4,}")
 _VARIANT_PATTERN: Final = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
 _AIRFLOW_FIELDS: Final = ("u", "v", "p")
+# COMSOL takes the settings of its nonlinear solver from the model file alone, so each solver is a template beside the campaign's.
+_SOLVERS: Final = {
+    "full_newton": ("transient_drying_full_newton_template.mph", {"maxiter": "25", "jtech": "onevery", "dtech": "const", "damp": "1"}),
+}
 _MINIMUM_NODES: Final = 2
 
 
@@ -149,7 +154,7 @@ def _number(value: Any, *, label: str, minimum: float, below: float) -> float:
 
 def _variant_settings(value: Any, *, label: str) -> dict[str, Any]:
     """Return the validated settings of one variant, which must change something."""
-    settings = _keys(value, {"mesh", "relative_tolerance", "inlet_pressure_factor", "heating"}, label=label, complete=False)
+    settings = _keys(value, {"mesh", "solver", "relative_tolerance", "inlet_pressure_factor", "heating"}, label=label, complete=False)
     result: dict[str, Any] = {}
     if "mesh" in settings:
         mesh = _keys(settings["mesh"], {"nx", "ny"}, label=f"{label}.mesh")
@@ -157,6 +162,11 @@ def _variant_settings(value: Any, *, label: str) -> dict[str, Any]:
             message = f"{label}.mesh needs integer node counts of at least {_MINIMUM_NODES}, got {mesh}."
             raise ValueError(message)
         result["mesh"] = {"nx": mesh["nx"], "ny": mesh["ny"]}
+    if "solver" in settings:
+        if settings["solver"] not in list(_SOLVERS):
+            message = f"{label}.solver must be one of {sorted(_SOLVERS)}, got {settings['solver']!r}."
+            raise ValueError(message)
+        result["solver"] = settings["solver"]
     for name, below in (("relative_tolerance", 1.0), ("inlet_pressure_factor", float("inf"))):
         if name in settings:
             result[name] = _number(settings[name], label=f"{label}.{name}", minimum=0.0, below=below)
@@ -269,9 +279,26 @@ def comsol_module(plan: ReplayPlan, *, storage_root: Path | str | None = None) -
     return str(command).removeprefix("module load ")
 
 
+def _solver_template(parent: templates.ResolvedTemplateIdentity, solver: str) -> templates.ResolvedTemplateIdentity:
+    """Return the template of a solver beside the parent's, which must compute the same formulas with the settings of that solver."""
+    filename, settings = _SOLVERS[solver]
+    relative = Path(parent.relative_path).with_name(filename)
+    template = templates.resolve_template_identity(relative.as_posix())
+    if templates.read_template_formulas(template) != templates.read_template_formulas(parent):  # the global parameters are among them
+        message = f"{relative} does not hold the model of {parent.relative_path}; build it again from that template (docs/03 «Replays»)."
+        raise ValueError(message)
+    held = {name: value for name, value in templates.read_template_newton_settings(template).items() if name in settings}
+    if held != settings:
+        message = f"{relative} does not hold the {solver} settings {settings}, but {held}."
+        raise ValueError(message)
+    return template
+
+
 def admit_parents(plan: ReplayPlan, runs: Sequence[ReplayRun], *, storage: Path) -> dict[str, _Parent]:
     """Admit every parent of ``runs`` with its digests and refuse a variant that its grid or template cannot carry."""
     campaign = _frozen_campaign(plan, storage=storage)
+    for solver in sorted({run.settings["solver"] for run in runs if "solver" in run.settings}):
+        _solver_template(campaign.template, solver)
     if any("relative_tolerance" in run.settings for run in runs):
         parameters = templates.read_template_parameters(campaign.template)
         if comsol_service.RELATIVE_TOLERANCE_PARAMETER not in parameters:
@@ -303,14 +330,16 @@ def admit_parents(plan: ReplayPlan, runs: Sequence[ReplayRun], *, storage: Path)
         if mesh is None:
             continue
         sizes = [(int(grid[name]), mesh[name]) for name in ("nx", "ny")]
-        if any((parent - 1) % (nodes - 1) for parent, nodes in sizes) or all(parent == nodes for parent, nodes in sizes):
-            message = f"{run.label}: the mesh {mesh} must be coarser than the parent grid {[parent for parent, _ in sizes]} and share its nodes."
+        if any(nodes > parent for parent, nodes in sizes) or all(nodes == parent for parent, nodes in sizes):
+            message = f"{run.label}: the mesh {mesh} must be coarser than the parent grid {[parent for parent, _ in sizes]}."
             raise ValueError(message)
     return parents
 
 
 def _replay_config(config: config_service.GenerationConfig, settings: Mapping[str, Any]) -> config_service.GenerationConfig:
-    """Return the parent's configuration with the mesh and export grid of the variant."""
+    """Return the parent's configuration with the template of the variant's solver and its mesh and export grid."""
+    if "solver" in settings:
+        config = replace(config, template=_solver_template(config.template, settings["solver"]))
     if "mesh" not in settings:
         return config
     grid = {**config.scientific_values["grid"], **settings["mesh"]}
@@ -489,6 +518,16 @@ def _solve(plan: ReplayPlan, run: ReplayRun, parent: _Parent, directory: Path, *
                 workspace_service.cleanup_case_workspace(scratch.work_directory, work_root=scratch.work_root)
 
 
+def _require_same_solver_templates(finished: Sequence[ReplayRun], parents: Mapping[str, _Parent], *, root: Path) -> None:
+    """Refuse to continue a configuration whose finished replays ran another template of their solver than the one installed now."""
+    campaign_template = next(iter(parents.values())).config.template
+    for run in finished:
+        solver = run.settings.get("solver")
+        if solver and _load_record(root / run.label / RESULT_FILENAME)["template_sha256"] != _solver_template(campaign_template, solver).sha256:
+            message = f"{run.label} ran another {solver} template than the installed one; solve the cases under a new configuration name."
+            raise ValueError(message)
+
+
 def run_replays(
     plan: ReplayPlan, *, workers: int, storage_root: Path | str | None = None, work_root: Path | str | None = None
 ) -> tuple[RunState, ...]:
@@ -545,9 +584,11 @@ def run_replays(
             print(f"{run.label}: done", flush=True)
 
     with common.locking.exclusive_file_lock(locks / f"replays~{plan.name}.lock", blocking=False):
-        open_runs = [state.run for state in replay_states(plan, storage_root=storage) if state.state != "done"]
+        states = replay_states(plan, storage_root=storage)
+        open_runs = [state.run for state in states if state.state != "done"]
         if open_runs:
             parents = admit_parents(plan, open_runs, storage=storage)
+            _require_same_solver_templates([state.run for state in states if state.state == "done"], parents, root=root)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for future in [pool.submit(attempt, slot, run, parents[run.case]) for slot, run in enumerate(open_runs)]:
                     future.result()

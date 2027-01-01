@@ -34,7 +34,9 @@ def _build_parser() -> argparse.ArgumentParser:
     roles = "validation (default), or id_test, material_ood, parameter_ood; naming a held-out role evaluates it."
     measured.add_argument("--role", default="validation", help=roles)
     measured.add_argument("--resource", default="two_cores", help="two_cores (default), for networks also gpu, for the solver also node.")
-    networks, solver, comsol = (commands.add_parser(name, parents=[measured], help=f"Measure {name}.") for name in ("networks", "solver", "comsol"))
+    networks, solver, comsol = (
+        commands.add_parser(name, parents=[measured], help=f"Measure {name}.", allow_abbrev=False) for name in ("networks", "solver", "comsol")
+    )
     airflow = networks.add_mutually_exclusive_group(required=True)
     airflow.add_argument("--flow-run", type=Path, help="Completed flow run that predicts the airflow.")
     airflow.add_argument("--airflow", choices=("comsol",), help="Take the airflow of COMSOL, untimed and marked.")
