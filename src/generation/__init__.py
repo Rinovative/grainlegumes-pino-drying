@@ -5,6 +5,7 @@ Provides:
 - campaign: campaign planning, execution evidence, and finalization
 - lifecycle: append-only campaign candidate and selected-success evidence
 - controller: service-backed workflow execution and continuation
+- replay: stored cases solved again with one declared variant each
 - cases: deterministic case planning and construction services
 - contracts: immutable scientific vocabularies and registries
 - publication: canonical storage and terminal-evidence publication
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from . import generation_campaign as campaign
     from . import generation_campaign_lifecycle as lifecycle
     from . import generation_controller as controller
+    from . import generation_replay as replay
     from . import generation_run as run
 
 _MODULES = {
@@ -31,6 +33,7 @@ _MODULES = {
     "cases": "cases",
     "contracts": "contracts",
     "publication": "publication",
+    "replay": "generation_replay",
     "run": "generation_run",
     "runtime": "runtime",
     "validation": "validation",
@@ -42,6 +45,7 @@ __all__ = [
     "controller",
     "lifecycle",
     "publication",
+    "replay",
     "run",
     "runtime",
     "validation",

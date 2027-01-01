@@ -19,8 +19,8 @@ Responsibilities:
   - Keep the transient sample viewer's state-map norms over all stored times for its last case and setting while any
     field is fixed over time
   - Offer the break-even against COMSOL from each run's timing and training evidence, naming a run without it with each
-    missing piece (a continued stage's A0 apart from its own seconds), the transient training curves from a lazy history
-    loader, and the pooled time views over the drying phase or in hours
+    missing piece, the transient training curves from a lazy history loader, and the pooled time views over the drying phase
+    or in hours
   - Offer the out-of-distribution views of both tasks (``evaluation_ood``) for every panel with a held-out frame
   - Show the tables with display headings and names, the run-level ones (configuration, work, break-even) one entry per run, a
     transient run once per evaluated Δt (``_distinct_run_steps``), named with it where the frames of a panel differ in it
@@ -53,16 +53,12 @@ from functools import partial, wraps
 from html import escape
 from itertools import pairwise
 from math import isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 from weakref import WeakKeyDictionary
 
 import ipywidgets as widgets
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.animation import PillowWriter
-from PIL import Image
 
 from src import analysis
 from src.analysis.evaluation import evaluation_datasets as dataset_cuts
@@ -73,16 +69,14 @@ from src.learning.models import naming
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Hashable, Iterable
-    from typing import IO
 
     from matplotlib.figure import Figure
 
     from src.analysis.evaluation.evaluation_plot.evaluation_plot_series import SeriesStyles
-    from src.analysis.evaluation.evaluation_run_discovery import StageHistory
+    from src.analysis.evaluation.evaluation_run_discovery import TrainingHistory
     from src.analysis.evaluation.evaluation_selection import EvaluationSelectionState
     from src.analysis.evaluation.evaluation_session import EvaluationSession
-    from src.analysis.evaluation.evaluation_tables import MatchedPerformanceTable, SteadyTable, TransientTable
-    from src.analysis.evaluation.evaluation_transient_comparison import LineageComparison
+    from src.analysis.evaluation.evaluation_tables import SteadyTable, TransientTable
     from src.analysis.evaluation.evaluation_transient_session import TransientEvaluationSession
     from src.analysis.presentation.analysis_dataset_selection import DatasetChoice, DatasetInventory
     from src.analysis.ui.analysis_ui_navigation import TimeNavigator, TimeStepSelection
@@ -107,37 +101,14 @@ _DRYING_HEADINGS: Final = {  # the per-case drying columns of ``TransientEvaluat
     "dry_air_hours": "Exposure to air below 40 % RH [h]",
     "moisture_gap_points": "Core minus surface moisture, points dry basis",
 }
+_MOISTURE_HEADINGS: Final = {  # the moisture errors of a full rollout that the table shows
+    "signed_final": "Moisture of the wettest grain, points wet basis",
+    "mean": "Mean |moisture error| over all hours, points wet basis",
+    "first_invalid_hour": "Moisture invalid since [h]",
+}
 _INVALID_STATE_HEADINGS: Final = ("Run", "Share of invalid states [1]", "Invalid states", "Expected states", "Affected cases", "Cases")
 _TARGET_STATUS: Final = {"reached": "reached", "not_reached": "not reached within {:g} h", "nonfinite": "non-finite at {:g} h"}
 _DEFAULT_TRANSIENT_CHANNELS: Final = ("T", "phi", "w_gr")  # owner 14.11.: checked before any view chose, as in EDA
-# Owner 14.11.: tick labels sharp. One frame per time of the evaluated chain: three states over 169 frames (a 1 h step
-# over 168 h) need about 1.2 GB and stay under the memory limit; 337 (0.5 h) or 673 frames (0.25 h) are refused below.
-_GIF_DPI = 100
-_GIF_FPS = 3  # the default of the viewer's fps field, which is bounded to 1 to 10
-_GIF_BYTES_PER_PIXEL = 4  # Pillow keeps RGB and RGBA frames at four bytes per pixel
-# Beside the stored frames: renderer buffer 4, first or previous frame's colour keys 4, one RGB conversion with its
-# raw bytes and colour keys 12, and the unchanged- or changed-pixel mask 1.
-_GIF_WORKING_BYTES_PER_PIXEL = 21
-_GIF_COLOUR_KEYS = 1 << 24  # every 24-bit RGB colour
-_GIF_COUNT_CHUNK = 1 << 18  # colour keys counted per sort
-_GIF_PALETTE_SIZE = 256
-_GIF_STATIC_ENTRIES = 160  # frame 0's entries for pixels equal in every frame; its maps get the other 96
-_GIF_TRANSPARENT_INDEX = 255  # unchanged pixels of a later frame; its changed pixels use the 255 entries below
-_GIF_KEEP_DISPOSAL = 1  # "do not dispose": a later frame's transparent pixels show the frames before
-_GIF_RESCUE_SHARE = 8  # one in eight entries goes to the colour farthest from all entries
-_GIF_CANDIDATE_CAP = 1 << 16  # more distinct colours are merged into coarser RGB bins
-_GIF_KMEANS_ITERATIONS = 20
-_GIF_DISTANCE_BLOCK = 1 << 12  # colours per block of palette distances
-_GIF_PALETTE_STEP_BYTES = (
-    _GIF_COLOUR_KEYS * (4 + 1)  # pixel-count table and colour-to-index table
-    + _GIF_COUNT_CHUNK * 64  # one chunk's sorted keys, mask, indices and counts
-    + (1 << 18) * 6 * 8  # coarse-bin sums, their occupancy and one bin count at four values per channel
-    + _GIF_CANDIDATE_CAP * 16 * 8  # candidate colours, counts, labels, distances and their temporaries
-    + _GIF_DISTANCE_BLOCK * _GIF_PALETTE_SIZE * 8 * 3  # one block of distances, its channel difference and square
-    + (1 << 16) * 8 * 8  # one blue plane: its counts, keys, colours and per-plane bin weights
-)
-_GIF_MEMORY_LIMIT_BYTES = 1_500_000_000
-_GIF_PROGRESS_STEP = 10
 
 STEADY_SINGLE_SECTION_KEYS = (
     "overview",
@@ -173,7 +144,7 @@ TRANSIENT_SINGLE_SECTION_KEYS = (
     "outlier_analysis",
     "out_of_distribution",
     "runtime",
-    "matched_stages",
+    "training",
 )
 TRANSIENT_COMPARISON_SECTION_KEYS = (
     "overview",
@@ -185,7 +156,7 @@ TRANSIENT_COMPARISON_SECTION_KEYS = (
     "outlier_analysis",
     "out_of_distribution",
     "runtime",
-    "matched_stages",
+    "training",
 )
 
 EVALUATION_SECTION_TITLES = {
@@ -201,7 +172,7 @@ EVALUATION_SECTION_TITLES = {
     "out_of_distribution": "Out of Distribution",
     "temporal_rollout": "Temporal & Rollout Analysis",
     "runtime": "Measured Runtime & Accuracy",
-    "matched_stages": "Controlled Training Stages",
+    "training": "Training",
 }
 
 
@@ -880,14 +851,14 @@ def _pressure_velocity_available(datasets: Mapping[str, SteadyTable]) -> bool:
     return True
 
 
-# Physics flag, COMSOL and surrogate seconds per case, training seconds before the run's own (or why they are missing), clocks, role.
-type _BreakEvenEvidence = tuple[bool, Mapping[str, float], Mapping[str, float], float | str, str, str]
+# Physics flag, COMSOL and surrogate seconds per case, clocks, role.
+type _BreakEvenEvidence = tuple[bool, Mapping[str, float], Mapping[str, float], str, str]
 
 
 def _break_even_view[T: (SteadyTable, TransientTable)](
     frames: Mapping[str, T],
     runs: Mapping[str, Mapping[str, Any]],
-    evidence: Callable[[str, T, Mapping[str, Any], Mapping[str, Any]], _BreakEvenEvidence],
+    evidence: Callable[[str, T], _BreakEvenEvidence],
     *,
     styles: SeriesStyles,
     labels: Mapping[str, str] | None = None,
@@ -899,12 +870,11 @@ def _break_even_view[T: (SteadyTable, TransientTable)](
     ``runs`` maps the first frame of each run to its completed-run summary (``run_discovery.distinct_runs``; a transient view
     takes each run once per evaluated Δt, ``_distinct_run_steps``). A run is its first frame, as in the work table, shown by its
     run label (``labels`` by frame, else the frame's key) in the colour ``styles`` gives that frame in the other views.
-    ``evidence`` (given the key, frame, summary and work row) gives the
-    physics flag, the per-case COMSOL and surrogate seconds (the clocks of the speed-up view), the training seconds spent before
-    the run's own (``0.0``, or the text naming why they cannot be told), the text naming clocks and hardware and the frame's
-    role. A run lacking model kind, its own training seconds, those before them, train cases or a case with both clocks is named
-    with each missing piece below the figure, or in a message when no run has its evidence. ``models`` end the title. The
-    figure comes with its runtime details, one plain line of clocks and hardware per drawn run, shown below it.
+    ``evidence`` (given the key and frame) gives the physics flag, the per-case COMSOL and surrogate seconds (the clocks of the
+    speed-up view), the text naming clocks and hardware and the frame's role. A run lacking model kind, training seconds, train
+    cases or a case with both clocks is named with each missing piece below the figure, or in a message when no run has its
+    evidence. ``models`` end the title. The figure comes with its runtime details, one plain line of clocks and hardware per
+    drawn run, shown below it.
     """
     plots = analysis.evaluation.plots
     costs: list[Any] = []
@@ -913,8 +883,8 @@ def _break_even_view[T: (SteadyTable, TransientTable)](
     shown.run_colours = styles.run_colours
     for key, summary in runs.items():
         label = (labels or {}).get(key, key)
-        work = analysis.evaluation.run_discovery.stage_work_row(summary)
-        physics, comsol, surrogate, prior_seconds, clocks, role = evidence(key, frames[key], summary, work)
+        work = analysis.evaluation.run_discovery.work_row(summary)
+        physics, comsol, surrogate, clocks, role = evidence(key, frames[key])
         present = {
             "model kind": work["model_kind"] is not None,
             "training seconds": work["total_seconds"] is not None,
@@ -922,8 +892,6 @@ def _break_even_view[T: (SteadyTable, TransientTable)](
             "case with both clocks": bool(comsol.keys() & surrogate.keys()),
         }
         missing = [f"no {name}" for name, available in present.items() if not available]
-        if isinstance(prior_seconds, str):  # the seconds a continued stage needs from its A0, apart from its own
-            missing.append(prior_seconds)
         if missing:
             unavailable.append(f"{label} ({'; '.join(missing)})")
             continue
@@ -934,7 +902,7 @@ def _break_even_view[T: (SteadyTable, TransientTable)](
                 entity,
                 comsol_case_seconds=comsol,
                 surrogate_case_seconds=surrogate,
-                training_seconds=cast("float", work["total_seconds"]) + cast("float", prior_seconds),
+                training_seconds=work["total_seconds"],
                 train_cases=work["train_cases"],
                 clocks=clocks,
             )
@@ -964,7 +932,7 @@ def _steady_break_even(*, datasets: Mapping[str, SteadyTable], models: Sequence[
     """
     component = analysis.artifacts.timing.STEADY_SPEEDUPS["solver_speedup"][0]
 
-    def evidence(_label: str, frame: SteadyTable, _summary: Mapping[str, Any], _work: Mapping[str, Any]) -> _BreakEvenEvidence:
+    def evidence(_label: str, frame: SteadyTable) -> _BreakEvenEvidence:
         physics = analysis.evaluation.plots.series.model_metadata(frame)[2]
         report = analysis.evaluation.dataframe.require_complete_provenance(frame)["timing"]["report"]
         comsol = {case["case_id"]: case[component] for case in report["cases"] if case[component] is not None}
@@ -974,7 +942,7 @@ def _steady_break_even(*, datasets: Mapping[str, SteadyTable], models: Sequence[
         device = _device_text(runtime["resolved_device"], runtime.get("cuda_device_name") or runtime["processor"])
         clocks = f"COMSOL solver time on {solver_hardware}; surrogate batch-amortized forward on {device}"
         role = str(frame.metadata.dataset_role)
-        return physics, comsol, surrogate, 0.0, clocks, "id" if role == "eval" else role
+        return physics, comsol, surrogate, clocks, "id" if role == "eval" else role
 
     runs = analysis.evaluation.run_discovery.distinct_runs(datasets)
     return _break_even_view(datasets, runs, evidence, styles=analysis.evaluation.plots.series.series_styles(datasets, by_run=True), models=models)
@@ -1226,7 +1194,7 @@ def _build_sections(
         "runtime": (
             [
                 runtime_toggle("Runtime and speed-up", plots.run_summary.plot_runtime_table, plot_name="Runtime and speed-up"),
-                run_toggle("Work per stage", plots.run_summary.plot_work_table, plot_name="Work per stage"),
+                run_toggle("Work per run", plots.run_summary.plot_work_table, plot_name="Work per run"),
                 run_toggle("Break-even", _steady_break_even, plot_name="Break-even", models=models),
             ],
             EVALUATION_SECTION_TITLES["runtime"],
@@ -1785,212 +1753,6 @@ def _series_reference_scales(
     return {"error_mode": str(error_mode.value), "reference_scales": result}
 
 
-def _gif_peak_bytes(frame_count: int, frame_pixels: int) -> int:
-    """Return an upper bound of one GIF export's memory: stored and working frames plus the bounded palette step."""
-    return (frame_count * _GIF_BYTES_PER_PIXEL + _GIF_WORKING_BYTES_PER_PIXEL) * frame_pixels + _GIF_PALETTE_STEP_BYTES
-
-
-def _rgb_keys(frame: Image.Image) -> np.ndarray:
-    """Return the 24-bit RGB key (red + 256 green + 65536 blue) of every pixel of one frame in row-major order."""
-    rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
-    return np.frombuffer(rgb.tobytes("raw", "RGBX"), dtype="<u4") & 0xFFFFFF
-
-
-def _key_colours(keys: np.ndarray) -> np.ndarray:
-    """Return the RGB rows of 24-bit colour keys as floats."""
-    return np.stack([(keys >> shift) & 0xFF for shift in (0, 8, 16)], axis=1).astype(np.float64)
-
-
-def _squared_distances(colours: np.ndarray, centre: np.ndarray) -> np.ndarray:
-    """Return the squared RGB distance of every colour to one centre."""
-    return ((colours - centre) ** 2).sum(axis=1)
-
-
-def _nearest_entries(colours: np.ndarray, entries: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return the nearest entry and its squared distance for every colour, in blocks of bounded size (exact for integers)."""
-    labels = np.empty(len(colours), dtype=np.intp)
-    distances = np.empty(len(colours))
-    for start in range(0, len(colours), _GIF_DISTANCE_BLOCK):
-        block = colours[start : start + _GIF_DISTANCE_BLOCK]
-        squared = np.zeros((len(block), len(entries)))
-        for channel in range(3):
-            squared += np.subtract.outer(block[:, channel], entries[:, channel]) ** 2
-        labels[start : start + len(block)] = squared.argmin(axis=1)
-        distances[start : start + len(block)] = squared.min(axis=1)
-    return labels, distances
-
-
-def _count_colours(counts: np.ndarray, keys: np.ndarray) -> None:
-    """Add the exact pixel count of every 24-bit colour key to ``counts``; chunks bound the sorting memory whatever the colours."""
-    for start in range(0, keys.size, _GIF_COUNT_CHUNK):
-        colours, chunk_counts = np.unique(keys[start : start + _GIF_COUNT_CHUNK], return_counts=True)
-        counts[colours] += chunk_counts.astype(np.uint32)
-
-
-def _gif_candidates(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Return candidate colours and their pixel counts: the distinct colours, or above the cap coarser RGB bins.
-
-    A bin (4 or, if still too many, 8 values per channel) carries the summed counts and the count-weighted mean
-    colour of its members, so runtime and memory stay bounded whatever the frames contain.
-    """
-    if np.count_nonzero(counts) <= _GIF_CANDIDATE_CAP:
-        keys = np.flatnonzero(counts)
-        return _key_colours(keys), counts[keys].astype(np.float64)
-    shift = 2 if np.count_nonzero(counts.reshape(64, 4, 64, 4, 64, 4).any(axis=(1, 3, 5))) <= _GIF_CANDIDATE_CAP else 3
-    side = 256 >> shift
-    green, red = np.divmod(np.arange(1 << 16), 256)
-    plane_bins = (green >> shift) * side + (red >> shift)
-    sums = np.zeros((side**3, 4))  # pixels and red, green, blue sums per bin
-    for blue, plane in enumerate(counts.reshape(256, 1 << 16)):
-        pixels = plane.astype(np.float64)
-        start = (blue >> shift) * side * side
-        for column, weights in enumerate((pixels, pixels * red, pixels * green, pixels * blue)):
-            sums[start : start + side * side, column] += np.bincount(plane_bins, weights=weights, minlength=side * side)
-    occupied = sums[:, 0] > 0
-    return sums[occupied, 1:] / sums[occupied, :1], sums[occupied, 0]
-
-
-def _gif_palette_entries(colours: np.ndarray, weights: np.ndarray, fixed: np.ndarray, size: int) -> np.ndarray:
-    """
-    Return the ``fixed`` entries followed by at most ``size - len(fixed)`` entries for weighted candidate colours.
-
-    Without fixed entries the heaviest candidate (the background) becomes one, exact. When the free entries hold every
-    candidate no fixed entry matches, all are kept exactly. Otherwise weighted Lloyd k-means places all free entries
-    but the rescue share where the weight is, while the fixed entries stay; it starts from a deterministic
-    farthest-point traversal that weights each squared distance with the candidate's weight and stops after a fixed
-    number of iterations. Each rescue entry then goes to the candidate farthest from all entries, so a rare colour
-    never maps to another hue.
-    """
-    if len(colours) == 0:
-        return fixed
-    if len(fixed) == 0:
-        fixed = colours[[int(np.argmax(weights))]].round()
-    free = size - len(fixed)
-    distance = _nearest_entries(colours, fixed)[1]
-    if np.count_nonzero(distance) <= free:
-        return np.vstack((fixed, colours[distance > 0].round()))
-    rescue = free // _GIF_RESCUE_SHARE
-    chosen: list[int] = []
-    while len(chosen) < free - rescue:
-        chosen.append(int(np.argmax(weights * distance)))
-        distance = np.minimum(distance, _squared_distances(colours, colours[chosen[-1]]))
-    centres = np.vstack((fixed, colours[chosen]))
-    movable = np.arange(len(centres)) >= len(fixed)
-    for _iteration in range(_GIF_KMEANS_ITERATIONS):
-        labels = _nearest_entries(colours, centres)[0]
-        mass = np.bincount(labels, weights=weights, minlength=len(centres))
-        moved = movable & (mass > 0)
-        updated = centres.copy()
-        for channel in range(3):
-            sums = np.bincount(labels, weights=weights * colours[:, channel], minlength=len(centres))
-            updated[moved, channel] = sums[moved] / mass[moved]
-        if np.array_equal(updated, centres):
-            break
-        centres = updated
-    entries = centres.round()
-    residual = _nearest_entries(colours, entries)[1]
-    for _rescue in range(rescue):
-        farthest = int(np.argmax(residual))
-        if residual[farthest] == 0.0:
-            break
-        entries = np.vstack((entries, colours[farthest].round()))
-        residual = np.minimum(residual, _squared_distances(colours, entries[-1]))
-    return entries
-
-
-def _colour_candidates(keys: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return the candidate colours of the colour keys and their pixel counts; ``counts`` is a reused scratch table."""
-    counts.fill(0)
-    _count_colours(counts, keys)
-    return _gif_candidates(counts)
-
-
-def _nearest_indices(keys: np.ndarray, entries: np.ndarray, counts: np.ndarray, table: np.ndarray) -> np.ndarray:
-    """Return each colour key's nearest-entry index; ``counts`` and ``table`` are reused scratch tables over all colours."""
-    counts.fill(0)
-    _count_colours(counts, keys)
-    for blue, plane in enumerate(counts.reshape(256, 1 << 16)):  # one blue plane at a time bounds the memory
-        present = np.flatnonzero(plane) + (blue << 16)
-        if present.size:
-            table[present] = _nearest_entries(_key_colours(present), entries)[0]
-    return table[keys]
-
-
-def _index_gif_frames(frames: list[Image.Image]) -> None:
-    """
-    Replace every frame in place by palette indices for an animation of delta frames, without dithering.
-
-    Frame 0 is complete. Its first entries are fitted to the pixels equal in every frame (colour bars, text,
-    background), weighted with the square root of their pixel counts so that thin bars get entries beside the
-    large background; the remaining entries are fitted, pixel-weighted, to its other pixels (the maps at t = 0),
-    and each pixel takes its nearest entry. Each later frame encodes only the pixels whose RGB differs from the
-    previous frame, with up to 255 pixel-weighted entries fitted to those pixels; every other pixel takes the
-    transparent index 255. Written with disposal 1 ("do not dispose"), an unchanged pixel keeps its earlier decode:
-    colour bars, text and background decode alike in every frame, and changing maps get a nearly full palette in
-    every later frame. Frame 0 redraws every pixel when the animation loops.
-    """
-    counts = np.zeros(_GIF_COLOUR_KEYS, dtype=np.uint32)
-    table = np.zeros(_GIF_COLOUR_KEYS, dtype=np.uint8)
-    previous = _rgb_keys(frames[0])
-    static = np.ones(previous.size, dtype=bool)
-    for frame in frames[1:]:
-        static &= _rgb_keys(frame) == previous
-    colours, pixels = _colour_candidates(previous[static], counts)
-    shared = _GIF_PALETTE_SIZE if static.all() else _GIF_STATIC_ENTRIES
-    entries = _gif_palette_entries(colours, np.sqrt(pixels), np.empty((0, 3)), shared)
-    colours, pixels = _colour_candidates(previous[~static], counts)
-    entries = _gif_palette_entries(colours, pixels, entries, _GIF_PALETTE_SIZE)
-    del static, colours, pixels
-    first = Image.fromarray(_nearest_indices(previous, entries, counts, table).reshape(frames[0].height, frames[0].width))
-    first.putpalette(entries.astype(np.uint8).tobytes())
-    frames[0] = first  # the original is released once indexed
-    for index in range(1, len(frames)):
-        frame = frames[index]
-        keys = _rgb_keys(frame)
-        changed = keys != previous
-        selected = keys[changed]
-        colours, pixels = _colour_candidates(selected, counts)
-        entries = _gif_palette_entries(colours, pixels, np.empty((0, 3)), _GIF_TRANSPARENT_INDEX)
-        indices = np.full(keys.size, _GIF_TRANSPARENT_INDEX, dtype=np.uint8)
-        indices[changed] = _nearest_indices(selected, entries, counts, table)
-        del changed, selected
-        indexed = Image.fromarray(indices.reshape(frame.height, frame.width))
-        indexed.putpalette(np.vstack((entries, np.zeros((_GIF_PALETTE_SIZE - len(entries), 3)))).astype(np.uint8).tobytes())
-        indexed.info["transparency"] = _GIF_TRANSPARENT_INDEX
-        frames[index] = indexed
-        previous = keys
-
-
-class _HandleGifWriter(PillowWriter):
-    """Collect frames like PillowWriter, then write a GIF of delta frames through one already open handle."""
-
-    _frames: list[Image.Image]
-
-    def __init__(self, handle: IO[bytes], fps: int) -> None:
-        super().__init__(fps=fps)
-        self._handle = handle
-
-    def finish(self) -> None:
-        """Write the collected frames as one looping GIF without reopening the reserved path."""
-        # One palette over all frames leaves colours shown in a few frames too few entries, and a palette shared by
-        # unchanged and changing pixels steps the colour bars; delta frames give each frame's changes their own palette.
-        _index_gif_frames(self._frames)
-        # Another process could replace the reserved path after its exclusive creation; the open handle stays the reserved file.
-        # optimize=False keeps each palette and transparent index as they are; frames after the first carry their palette
-        # as a local colour table, and Pillow crops each to where it differs from the frame before.
-        self._frames[0].save(
-            self._handle,
-            format="GIF",
-            save_all=True,
-            append_images=self._frames[1:],
-            duration=int(1000 / self.fps),
-            loop=0,
-            disposal=_GIF_KEEP_DISPOSAL,
-            optimize=False,
-        )
-
-
 def _state_norms_over_all_times(record: Any, plot_kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
     """Return the state-map norms over all stored times for the viewer's settings: the scales of every GIF frame."""
     return analysis.evaluation.plots.transient.state_map_norms(
@@ -2017,31 +1779,6 @@ def _viewer_state_norms(cache: dict[str, Any], entry: Any, record: Any, plot_kwa
     if cache.get("key") != key:
         cache.update(key=key, norms=_state_norms_over_all_times(record, plot_kwargs))
     return cache["norms"]
-
-
-def _write_state_map_gif(
-    handle: IO[bytes],
-    *,
-    record: Any,
-    times: tuple[float, ...],
-    plot_kwargs: dict[str, Any],
-    fps: int,
-    progress: Callable[[int], None],
-) -> None:
-    """Render one frame per stored time with the viewer's settings on one reused figure; write them as a looping GIF at ``fps``."""
-    transient = analysis.evaluation.plots.transient
-    norms = _state_norms_over_all_times(record, plot_kwargs)
-    geometry = transient.state_map_geometry(record, state_fields=plot_kwargs["state_fields"])
-    figure, _grid = analysis.ui.plot_layout.map_figure(geometry)
-    try:
-        # The writer keeps its frames in memory; the setup path only names the reserved file's folder.
-        with _HandleGifWriter(handle, fps).saving(figure, str(Path(handle.name)), _GIF_DPI) as writer:
-            for done, time in enumerate(times, start=1):
-                transient.plot_state_maps(record, physical_time=time, norms=norms, figure=figure, **plot_kwargs)
-                writer.grab_frame()
-                progress(done)
-    finally:
-        plt.close(figure)
 
 
 def _transient_material_role(entry: Any) -> str:
@@ -2129,31 +1866,27 @@ def _transient_sample_stem(entry: Any, plot_name: str | None, channels: tuple[st
 
 
 def _export_state_map_gif(status: analysis.ui.controls.StatusLine, *, stem: str, record: Any, plot_kwargs: dict[str, Any], fps: int) -> None:
-    """Refuse a GIF whose frames would exceed the memory limit, otherwise export it through the shared allocator."""
-    channels = plot_kwargs["state_fields"]
+    """Export one frame per stored time with the viewer's settings as a GIF at ``fps``."""
+    transient, channels = analysis.evaluation.plots.transient, plot_kwargs["state_fields"]
     if not channels:
         status.set("[GIF] Select at least one compatible channel.", "warning")
         return
-    times = tuple(float(value) for value in record.physical_times)
-    geometry = analysis.evaluation.plots.transient.state_map_geometry(record, state_fields=channels)
-    frame_bytes = _gif_peak_bytes(len(times), round(geometry.figure_width * _GIF_DPI) * round(geometry.figure_height * _GIF_DPI))
-    if frame_bytes > _GIF_MEMORY_LIMIT_BYTES:
-        status.set(
-            f"[GIF] Refused: {len(times)} frames need about {frame_bytes / 1e9:.1f} GB (limit {_GIF_MEMORY_LIMIT_BYTES / 1e9:.1f} GB). "
-            "Deselect channels or choose a case with fewer times on its evaluated chain (a shorter case or a larger evaluated Δt).",
-            "warning",
-        )
-        return
+    geometry = transient.state_map_geometry(record, state_fields=channels)
 
-    def progress(done: int) -> None:
-        if done % _GIF_PROGRESS_STEP == 0 and done < len(times):
-            status.progress("[GIF] Error scales and the fixed state scales over all times, frame", done, len(times))
+    def prepare() -> tuple[Figure, Callable[[float], Figure]]:
+        norms = _state_norms_over_all_times(record, plot_kwargs)
+        figure, _grid = analysis.ui.plot_layout.map_figure(geometry)
+        return figure, lambda time: transient.plot_state_maps(record, physical_time=time, norms=norms, figure=figure, **plot_kwargs)
 
-    analysis.ui.notebook.write_export(
+    analysis.ui.gif.export_gif(
         status,
         stem=stem,
-        suffix=".gif",
-        write=partial(_write_state_map_gif, record=record, times=times, plot_kwargs=plot_kwargs, fps=fps, progress=progress),
+        times=tuple(float(value) for value in record.physical_times),
+        size_in=(geometry.figure_width, geometry.figure_height),
+        prepare=prepare,
+        fps=fps,
+        progress_label="Error scales and the fixed state scales over all times",
+        advice="Deselect channels or choose a case with fewer times on its evaluated chain (a shorter case or a larger evaluated Δt).",
     )
 
 
@@ -2216,9 +1949,11 @@ def _coverage_time(shown: Mapping[str, Sequence[Any]]) -> float:
     """
     Return the latest stored time that every shown record holds, so every selected case has a state there: the snapshot default.
 
-    Full rollouts all store their origin, so a common time exists; records without one are refused rather than given another default.
+    A case that ends before one model step stores its origin alone and does not count beside longer ones. Full rollouts all store
+    their origin, so a common time exists; records without one are refused rather than given another default.
     """
     stored = [{float(value) for value in record.physical_times} for records in shown.values() for record in records]
+    stored = [times for times in stored if len(times) > 1] or stored
     common = set.intersection(*stored) if stored else set()
     if not common:
         msg = "The shown records share no stored time, so the snapshot has no time at which every selected case has a state."
@@ -2288,7 +2023,7 @@ def _make_transient_sample_viewer(
 
     def gif_controls() -> tuple[widgets.BoundedIntText, widgets.Button]:
         """Return the fps field and the «Export GIF» button, which writes the shown case's state maps over all stored times."""
-        fps = ui.controls.int_field("fps", value=_GIF_FPS, minimum=1, maximum=10)  # frames per second of the GIF
+        fps = ui.controls.int_field("fps", value=ui.gif.DEFAULT_FPS, minimum=1, maximum=10)  # frames per second of the GIF
         button = ui.controls.action_button("Export GIF", kind="export")
         button.tooltip = "Export a GIF over all stored times; error and fixed-over-time state scales stay fixed, other state scales follow each frame"
         guard = ui.controls.BusyGuard([button], status)
@@ -2790,7 +2525,8 @@ def _transient_summary_table(session: TransientEvaluationSession, frame_runs: Ma
         for row, role in zip(frame.to_dict("records"), roles, strict=True)
     ]
     frame = frame.iloc[sorted(range(len(frame)), key=keys.__getitem__)]
-    identity = ("frame", "material_family", "mode", "requested_horizon", "scope", "contributing_record_count")
+    counts = ("contributing_record_count", "contributing_case_count", "unavailable_case_count")
+    identity = ("frame", "material_family", "mode", "requested_horizon", "scope", *counts)
     relative = ("physical_relative_l2", "physical_relative_h1")
     errors = ("normalized_drying_group_macro_rmse", *(f"normalized_rmse_{field}" for field in transient_artifact.STATE_ORDER), *relative)
 
@@ -2840,7 +2576,9 @@ def _transient_comparison_summary(session: TransientEvaluationSession) -> pd.Dat
             ranked[column] = field_labels.display_values(ranked[column].to_numpy(dtype=np.float64), unit, field=field, quantity_kind="difference")
             shown[column] = f"{column} [{field_labels.display_unit(unit, field=field, quantity_kind='difference') if percent else unit}]"
     ranked = ranked.rename(columns=shown)
-    ranked["Material count"] = ranked["frame"].map(selected.groupby("frame")["material_family"].nunique())
+    scored = selected[selected["contributing_case_count"] > 0]
+    ranked["Material count"] = ranked["frame"].map(scored.groupby("frame")["material_family"].nunique()).fillna(0).astype(int)
+    ranked["Case count"] = ranked["frame"].map(selected.groupby("frame")["contributing_case_count"].sum())
     ranked["Metric available"] = ranked["normalized_drying_group_macro_rmse"].map(lambda value: pd.notna(value) and isfinite(float(value)))
     return ranked
 
@@ -2855,7 +2593,8 @@ def _comparison_summary_view(session: TransientEvaluationSession, frame_runs: Ma
     ranked = _transient_comparison_summary(session)
     frames = [str(name) for name in ranked["frame"]]
     runs = _frame_role_labels(session, frame_runs)  # one run's frames of two roles are told apart by role, never by the frame name
-    raw = ranked.drop(columns="frame").assign(**{"Material count": ranked["Material count"].map(str)})  # a count is no error to shade
+    raw = ranked.drop(columns="frame")
+    raw = raw.assign(**{name: raw[name].map(str) for name in ("Material count", "Case count")})  # a count is no error to shade
     criterion = "normalized_drying_group_macro_rmse"
     blocks = [column for field in transient_artifact.STATE_ORDER for column in raw.columns if str(column).split(" [")[0].endswith(f"_{field}")]
     order = [criterion, *blocks, *(column for column in raw.columns if column not in {*blocks, criterion})]
@@ -2917,15 +2656,14 @@ def _transient_architecture_table(session: TransientEvaluationSession, frame_run
         except (KeyError, TypeError, ValueError):
             architecture_label = "Unavailable: incomplete architecture metadata"
         run = saved_config.get("run", {}) if isinstance(saved_config, Mapping) else {}
-        lineage = identity.get("stage_identity")  # the artifact's stage mapping, where no run config was saved
-        stage = run.get("layout", {}).get("stage", lineage.get("stage", "Unavailable") if isinstance(lineage, Mapping) else "Unavailable")
+        rollout = analysis.presentation.display_labels.rollout_display_label(saved_config) if isinstance(saved_config, Mapping) else "Unavailable"
         configuration = analysis.evaluation.plots.run_summary.architecture_items(parameters) if isinstance(parameters, Mapping) else ()
         rows.append(
             {
                 "Run": label,
                 "model_kind": identity.get("model_kind"),
                 "Architecture label": architecture_label,
-                "Stage": stage.upper() if stage in {"a0", "b", "a1"} else stage,
+                "Rollout": rollout,
                 "Seed": run.get("seed", "Unavailable"),
                 **(dict(configuration) or {"Configuration": "Unavailable"}),
                 **(analysis.evaluation.plots.run_summary.channel_items(parameters) if isinstance(parameters, Mapping) else {}),
@@ -2992,8 +2730,9 @@ def _transient_drying_table(session: TransientEvaluationSession, frame_runs: Map
     names, or the predicted final wet share where the prediction is not finite or the compared frames share no time. The wet share is its
     distance to the limit where the prediction is compared with the reference; its difference pairs only equal final times. Drying time
     and measures are the stored ones up to each side's own end in every comparison; the prediction's row names the hour it left the
-    physical bounds and its share of invalid states, which leave its values as they are. The moisture error of the wettest grain
-    stands in the row of the differences.
+    physical bounds and its share of invalid states, which leave its values as they are. The row of the differences holds the moisture
+    errors of the wettest grain of the run score, at COMSOL's last full hour and as the mean over all, with the hour since which the
+    moisture is invalid.
     """
     frame = session.case_dataframe(modes=("autonomous_full",))
     selected = frame.loc[(frame["requested_horizon"] == "full") & (frame["scope"] == "cumulative")]
@@ -3010,7 +2749,7 @@ def _transient_drying_table(session: TransientEvaluationSession, frame_runs: Map
             "Outside bounds since [h]": row["predicted_outside_bounds_h"] if side == "predicted" else None,
             "Share of invalid states [1]": row["invalid_state_share"] if side == "predicted" else None,
             "Final wet share minus limit [1]": row["target_final_gap_error_mean" if side == "error" else f"{side}_final_target_gap_mean"],
-            "Moisture of the wettest grain, points wet basis": row["wet_tail_error_points"] if side == "error" else None,
+            **{heading: row[f"moisture_error_{name}"] if side == "error" else None for name, heading in _MOISTURE_HEADINGS.items()},
             **{heading: row.get(f"{side}_{name}") for name, heading in _DRYING_HEADINGS.items()},
         }
         for row in selected.to_dict("records")
@@ -3091,7 +2830,7 @@ def _frames_by_role(session: TransientEvaluationSession, frame_runs: Mapping[str
 
 
 def _frame_role_labels(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None) -> dict[str, str]:
-    """Return every frame named by its run (``FrameRun.shown``) and its role (``FNO · B · ID``), never by the frame."""
+    """Return every frame named by its run (``FrameRun.shown``) and its role (``FNO · ID``), never by the frame."""
     label = analysis.presentation.display_labels.evaluation_role_display_label
     return {name: f"{run} · {label(role)}" for role, runs in _frames_by_role(session, frame_runs).items() for run, name in runs.items()}
 
@@ -3168,8 +2907,8 @@ def _make_transient_runtime_viewer(
                 for name, item in evidence.items()
             )
             status.set(
-                "Airflow conditions A/B/C are reference, drying-surrogate and full airflow-surrogate pipelines, D the classical solver for both; "
-                f"they are separate from training stages A0/B/A1. Pipelines C and D: {states or 'no run has evidence'}."
+                "Airflow conditions A/B/C are reference, drying-surrogate and full airflow-surrogate pipelines, D the classical solver for both. "
+                f"Pipelines C and D: {states or 'no run has evidence'}."
             )
             if not evidence:  # no run to draw: the empty view names every run's gap instead of a failure
                 ui.viewers.clear_view(view, "No selected run has airflow substitution evidence. " + "; ".join(gaps), **export)
@@ -3221,18 +2960,11 @@ def _make_transient_runtime_viewer(
     return view
 
 
-def _transient_matched_stage_status(reason: str | None) -> widgets.HTML:
-    """Explain missing controlled comparison evidence without blocking general plots."""
-    text = reason or "Select exactly one admitted A0/B/A1 group with shared A0 and immutable B budget evidence."
-    sentence = text[:1].upper() + text[1:] + ("" if text.endswith(".") else ".")  # the reason is a clause of the lineage check
-    return widgets.HTML(f"<b>Controlled stage comparison unavailable.</b> {escape(sentence)} General prediction comparisons remain available.")
-
-
 def _transient_training_curves(
-    session: TransientEvaluationSession, loader: Callable[[], Mapping[str, StageHistory]], frame_runs: Mapping[str, FrameRun] | None
+    session: TransientEvaluationSession, loader: Callable[[], Mapping[str, TrainingHistory]], frame_runs: Mapping[str, FrameRun] | None
 ) -> Figure:
     """
-    Plot the training curves of the loaded stages; each run takes the colour its run has in the session's other views.
+    Plot the training curves of the loaded runs; each takes the colour it has in the session's other views.
 
     The history label is the display label of the run, which ``frame_runs`` maps every frame to. A run takes the colour of its
     first frame, as its break-even does, also when it is the only run. The line style is always the plot's own: a history has
@@ -3251,73 +2983,24 @@ def _transient_training_curves(
     return analysis.evaluation.plots.training.plot_training_curves(histories, styles=styles, models=models)
 
 
-def _transient_training_compute(
-    session: TransientEvaluationSession,
-    loader: Callable[[], MatchedPerformanceTable | None],
-    lineage: LineageComparison | None,
-    frame_runs: Mapping[str, FrameRun] | None = None,
-) -> Figure:
-    """
-    Plot only the performance evidence admitted by the workflow lineage validator, with every arm's end from it and its run's colour.
-
-    The legend names each arm's run by its label of ``frame_runs`` and the title the compared runs.
-    """
-    performance = loader()
-    if performance is None or lineage is None:
-        msg = "Admitted controlled stage comparison lacks performance evidence."
-        raise RuntimeError(msg)
-    return analysis.evaluation.plots.transient.plot_training_performance_vs_compute(
-        performance,
-        lineage=lineage,
-        styles=session.series_styles(),
-        run_labels={name: run.shown for name, run in (frame_runs or {}).items()},
-        models=_run_models(frame_runs, session.frame_names),
-    )
-
-
 def _transient_break_even(session: TransientEvaluationSession, frame_runs: Mapping[str, FrameRun] | None = None) -> tuple[Figure, str] | widgets.HTML:
     """
-    Show the break-even of the loaded stages with the clocks of the drying-only speed-up (COMSOL drying study, drying model calls).
+    Show the break-even of the loaded runs with the clocks of the drying-only speed-up (COMSOL drying study, drying model calls).
 
-    The training seconds of B and A1 are those of the A0 their teacher handoff records plus their own. That A0 is the one loaded
-    stage whose selected checkpoint has the handoff's checkpoint digest (a run name is not an identity); a B or A1 without
-    exactly one such A0 is named with that reason (no A0 selected, none selected of its handoff, or several), apart from
-    missing seconds of its own.
     Each clock is passed as recorded: the cost pairs the cases and counts the rest. A run is shown by its label of ``frame_runs``
     in its session colour, once per evaluated Δt (its model calls differ), with the Δt in the label where the frames differ in it;
     the title names the compared runs.
     """
-    discovery = analysis.evaluation.run_discovery
     timing = analysis.evaluation.transient_timing
-    # The distinct A0 runs, whatever their Δt, with their selected checkpoint digest and training seconds.
-    a0_runs = [
-        (session.canonical_frames[label].metadata.artifact_provenance.get("run", {}).get("best_checkpoint_sha256"), summary.get("elapsed_seconds"))
-        for label, summary in discovery.distinct_runs(session.canonical_frames).items()
-        if discovery.stage_work_row(summary)["stage"] == "A0"
-    ]
 
-    def evidence(label: str, _frame: TransientTable, summary: Mapping[str, Any], work: Mapping[str, Any]) -> _BreakEvenEvidence:
+    def evidence(label: str, _frame: TransientTable) -> _BreakEvenEvidence:
         report = session.timing_report(label)
         comsol = timing.component_case_medians(report, "comsol_transient_drying_seconds")
         surrogate = timing.component_case_medians(report, "drying_no_rollout_model_seconds")
         solver = ", ".join(sorted({f"{case.solver_hostname} ({case.solver_requested_cores} cores)" for case in report.cases}))
         device = ", ".join(sorted({_device_text(case.device, case.gpu or case.cpu) for case in report.cases}))
-        continued = work["stage"] in {"B", "A1"}
-        prior: float | str = 0.0
-        if continued:
-            handoff = ((summary.get("teacher_handoff") or {}).get("files") or {}).get("checkpoint", {}).get("sha256")
-            a0 = [elapsed for checkpoint, elapsed in a0_runs if handoff is not None and checkpoint == handoff]
-            if not a0_runs:
-                prior = "no A0 is selected: select the A0 of its handoff to cost the stage"
-            elif len(a0) != 1:
-                prior = f"{len(a0)} selected A0 runs have its handoff checkpoint, not one" if a0 else "no selected A0 has its handoff checkpoint"
-            else:
-                prior = "no training seconds of its A0" if a0[0] is None else float(a0[0])
-        clocks = (
-            f"COMSOL transient drying study time on {solver}; surrogate drying rollout model calls on {device}; "
-            f"training seconds {'A0 + stage' if continued else 'of the stage'}"
-        )
-        return False, comsol, surrogate, prior, clocks, str(session.dataset_role(label))
+        clocks = f"COMSOL transient drying study time on {solver}; surrogate drying rollout model calls on {device}"
+        return False, comsol, surrogate, clocks, str(session.dataset_role(label))
 
     runs = _distinct_run_steps(session)
     labels = _frame_run_labels(frame_runs, list(runs))
@@ -3417,10 +3100,7 @@ def _build_transient_sections(
     session: TransientEvaluationSession,
     comparison: bool,
     selection_state: EvaluationSelectionState | None,
-    training_performance: Callable[[], MatchedPerformanceTable | None] | None = None,
-    training_lineage: LineageComparison | None = None,
-    training_histories: Callable[[], Mapping[str, StageHistory]],
-    matched_stage_unavailable_reason: str | None = None,
+    training_histories: Callable[[], Mapping[str, TrainingHistory]],
     refused_roles: Mapping[str, str] | None = None,
     frame_runs: Mapping[str, FrameRun] | None = None,
 ) -> dict[str, tuple[list[tuple[str, Callable[..., Any], str]], str]]:
@@ -3597,27 +3277,14 @@ def _build_transient_sections(
             ("Boundary-specific duration ratios", _transient_runtime_entry(session, "ratios", frame_runs), "runtime_boundary_ratios"),
             ("Accuracy vs measured runtime", _transient_runtime_entry(session, "tradeoff", frame_runs), "accuracy_runtime_comparison"),
             ("Airflow substitution evidence", _transient_runtime_entry(session, "pipeline", frame_runs), "airflow_substitution"),
-            ("Work per stage", lambda: run_summary.show_work_table(_transient_work_table(session, frame_runs)), "work_per_stage"),
+            ("Work per run", lambda: run_summary.show_work_table(_transient_work_table(session, frame_runs)), "work_per_run"),
             ("Break-even", partial(_transient_break_even, session, frame_runs), "break_even"),
         ],
         EVALUATION_SECTION_TITLES["runtime"],
     )
-    registry["matched_stages"] = (
-        [
-            ("Training curves", partial(_transient_training_curves, session, training_histories, history_runs), "training_curves"),
-            (
-                "Shared-A0 performance vs committed budget",
-                partial(_transient_training_compute, session, training_performance, training_lineage, frame_runs),
-                "matched_stage_compute",
-            )
-            if training_performance is not None
-            else (
-                "Controlled stage availability",
-                partial(_transient_matched_stage_status, matched_stage_unavailable_reason),
-                "matched_stage_availability",
-            ),
-        ],
-        EVALUATION_SECTION_TITLES["matched_stages"],
+    registry["training"] = (
+        [("Training curves", partial(_transient_training_curves, session, training_histories, history_runs), "training_curves")],
+        EVALUATION_SECTION_TITLES["training"],
     )
     has_full, has_horizon, has_target = _transient_temporal_capabilities(session)
     ood, frames = analysis.evaluation.ood, _frames_by_role(session, frame_runs)
@@ -3681,10 +3348,7 @@ def build_transient_panel(
     session: TransientEvaluationSession,
     sections: Sequence[str] | str = "all",
     comparison: bool = False,
-    training_performance: Callable[[], MatchedPerformanceTable | None] | None = None,
-    training_lineage: LineageComparison | None = None,
-    training_histories: Callable[[], Mapping[str, StageHistory]],
-    matched_stage_unavailable_reason: str | None = None,
+    training_histories: Callable[[], Mapping[str, TrainingHistory]],
     selection_state: EvaluationSelectionState | None = None,
     widths: WidthScope | None = None,
     refused_roles: Mapping[str, str] | None = None,
@@ -3694,7 +3358,7 @@ def build_transient_panel(
     Build the baseline Evaluation architecture with transient capabilities; a refused role is listed as unavailable with its reason.
 
     ``frame_runs`` maps every frame of the session to its run: the display label that ``training_histories`` is keyed by, and whether
-    that label is an explicit short label (``FNO · B · seed 9``). Only explicit labels name the runs in titles, as a suffix of one run or
+    that label is an explicit short label (``FNO · seed 9``). Only explicit labels name the runs in titles, as a suffix of one run or
     «A vs B» of two; a storage alias names none. With several runs the training curves take each run's colour from the session.
     Only the workflow, which names the frames, knows how a frame name is built, so it supplies this mapping.
     """
@@ -3710,10 +3374,7 @@ def build_transient_panel(
         session=session,
         comparison=comparison,
         selection_state=selection_state,
-        training_performance=training_performance,
-        training_lineage=training_lineage,
         training_histories=training_histories,
-        matched_stage_unavailable_reason=matched_stage_unavailable_reason,
         refused_roles=refused_roles,
         frame_runs=frame_runs,
     )

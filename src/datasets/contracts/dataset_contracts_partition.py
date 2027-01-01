@@ -5,6 +5,8 @@ Responsibilities:
   - Bind ordered Train, validation, ID-test, parameter-OOD and material-OOD membership to explicit material roles
   - Select the Train subset of a run: the first N Train cases per ID material in stored order
   - Refuse a whole Train role with unequal case counts per ID material, so every ID material weighs equally
+  - Halve the validation cases of a run per material: the first half in stored order chooses, the rest confirm
+  - Select the first cases per material of the choosing half that training validates its checkpoints on
   - Refuse training on a Dataset without a fixed partition or without Train cases, for every Dataset view
 
 Design principles:
@@ -27,6 +29,8 @@ from typing import Any, Final
 CASE_ROLES: Final = ("train", "validation", "id_test", "parameter_ood", "ood")
 # The partition role each OOD Evaluation role reads: held-out materials, and ID materials outside the parameter support.
 OOD_PARTITION_ROLES: Final = {"material_ood": "ood", "parameter_ood": "parameter_ood"}
+# Validation points during training read this many cases per ID material; the scores of a finished run read the whole choosing half.
+CHECKPOINT_CASES_PER_MATERIAL: Final = 16
 _PARTITION_KEYS: Final = frozenset({"material_roles", *CASE_ROLES})
 _ID_ROLE_BY_DESIGN_KIND: Final = {"train": "train", "validation": "validation", "test": "id_test", "parameter_ood": "parameter_ood"}
 
@@ -34,6 +38,14 @@ _ID_ROLE_BY_DESIGN_KIND: Final = {"train": "train", "validation": "validation", 
 def _sha256(value: object) -> str:
     encoded = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _cases_by_material(case_ids: Sequence[str], material_by_case: Mapping[str, str]) -> list[list[str]]:
+    """Return the cases of each material in the given order."""
+    by_material: dict[str, list[str]] = {}
+    for case_id in case_ids:
+        by_material.setdefault(material_by_case[case_id], []).append(case_id)
+    return list(by_material.values())
 
 
 def _case_evidence(source: Sequence[str], evidence: object, *, label: str) -> Mapping[str, str]:
@@ -126,6 +138,25 @@ def train_subset_cases(partition: Mapping[str, Any], *, material_by_case: Mappin
         raise ValueError(msg)
     selected = {case_id for cases in by_material.values() for case_id in cases[:train_subset]}
     return tuple(case_id for case_id in train if case_id in selected)
+
+
+def validation_halves(partition: Mapping[str, Any], *, material_by_case: Mapping[str, str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return the run's choosing and confirming validation cases, each in stored order.
+
+    Per material the first ``ceil(n / 2)`` of its n validation cases choose (trials, and checkpoints on the first of them, see
+    :func:`checkpoint_cases`); the rest confirm the chosen network and are seen by no choice. One case per material leaves
+    nothing to confirm. The stored order is the order of the validation design, so the choosing half is itself evenly spread.
+    """
+    validation = tuple(partition["validation"])
+    choosing = {case_id for cases in _cases_by_material(validation, material_by_case) for case_id in cases[: (len(cases) + 1) // 2]}
+    return tuple(case_id for case_id in validation if case_id in choosing), tuple(case_id for case_id in validation if case_id not in choosing)
+
+
+def checkpoint_cases(partition: Mapping[str, Any], *, material_by_case: Mapping[str, str]) -> tuple[str, ...]:
+    """Return the cases validated during training: the first ``CHECKPOINT_CASES_PER_MATERIAL`` of each material's choosing half, in stored order."""
+    choosing, _confirming = validation_halves(partition, material_by_case=material_by_case)
+    first = {case_id for cases in _cases_by_material(choosing, material_by_case) for case_id in cases[:CHECKPOINT_CASES_PER_MATERIAL]}
+    return tuple(case_id for case_id in choosing if case_id in first)
 
 
 def require_disjoint_roles(value: Mapping[str, Any]) -> None:

@@ -35,7 +35,7 @@ from support.steady_evaluation import steady_frame
 from support.transient_evaluation import production_frame
 from support.widget_construction import built_widget_types
 from test_steady_evaluation import _contexts_of, _steady_peer
-from test_transient_evaluation_session import _stage_histories, _stage_history, _two_run_session, sequence_record
+from test_transient_evaluation_session import _training_histories, _training_history, _two_run_session, sequence_record
 
 from src import analysis
 from src.analysis.evaluation import evaluation_panel as panel
@@ -153,7 +153,7 @@ def _transient_release(
     with _makers() as makers, built_widget_types() as built_here:
         evaluation = open_session()
         runs = {name: panel.FrameRun(name.removesuffix(" ID"), named=True) for name in evaluation.frame_names} if comparison else None
-        histories = (lambda: {run.label: _stage_history() for run in runs.values()}) if runs else _stage_histories  # keyed by run label
+        histories = (lambda: {run.label: _training_history() for run in runs.values()}) if runs else _training_histories  # keyed by run label
         built = panel.build_transient_panel(session=evaluation, comparison=comparison, training_histories=histories, frame_runs=runs)
         _show_every_view(panel._LAZY_PANELS[built])
         assert loaded

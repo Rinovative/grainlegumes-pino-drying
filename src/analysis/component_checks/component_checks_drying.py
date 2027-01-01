@@ -4,6 +4,7 @@ Responsibilities:
   - Relate every physics term of the training loss on reference transitions to its response to a 1 % error, at the maintained setting
     on every transition that training forms and per interior crop, time scheme and derivative backend on a few of them
   - Split the boundary term into its edges and equations, evaluated at the end of a step and at both its ends
+  - Hold the start hour of the physics loss per model step and tabulate from which start hour on each training grid sees the error
   - Compare input variants (water per dry mass, distance to equilibrium, sorption rates) with one pointwise surrogate
     fitted on Train cases of one material and tested on cases of the other
   - Tabulate the pressure share, the smallest grain water, the drying time read from longer steps and the change over two steps
@@ -35,6 +36,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import fields, replace
 from functools import cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 import numpy as np
@@ -45,6 +47,7 @@ from src import datasets, domain, learning
 from src.domain.physics import domain_physics_transient_drying as physics
 from src.learning.losses import learning_losses_warmup as warmup
 
+from . import component_checks_sources as sources
 from . import component_checks_spectral as spectral
 from . import component_checks_steady as steady
 
@@ -56,8 +59,9 @@ if TYPE_CHECKING:
 STATE: Final = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state)
 ERROR_AMPLITUDE: Final = 0.01
 ERROR_SEEDS: Final = (0, 1)
-PHYSICS_START_H: Final = 2.0
-# The teacher-forced sampling of A0 and A1; the windows of B and whole trajectories hold the same transitions.
+# The hour from which the physics loss counts a transition, per model step in h; 8 h is not measured yet.
+PHYSICS_START_H: Final = MappingProxyType({1.0: 3.0, 2.0: 4.0, 4.0: 12.0})
+# The teacher-forced sampling of the normal part; the windows of the rollout part and whole trajectories hold the same transitions.
 _PAIRS: Final = datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition")
 _SPREAD_STARTS: Final = 5
 # Stored times evaluated at once: more leave the processor cache, which takes up to twice as long and far more memory.
@@ -83,8 +87,6 @@ WEIGHTED_TERMS: Final = ("heat", "surface_water", "internal_water", "boundary")
 # The parts of the boundary term, which weighs them equally, and the times at which it can take them: the loss uses the first.
 EDGE_TERMS: Final = tuple(item.name for item in fields(physics.DryingBoundaryResiduals))
 BOUNDARY_FORMS: Final = ("end of step", "both ends")
-# The model steps of the plan, at each of which the floors of the physics loss are compared.
-LOSS_STEPS_H: Final = (1.0, 2.0, 4.0)
 
 
 class InputVariant(NamedTuple):
@@ -113,14 +115,20 @@ _RIDGE_TOLERANCE: Final = 0.10
 _VELOCITY_FLOOR: Final = 1e-3
 _CONSTANT_TOLERANCE: Final = 1e-9
 CHANGE_START_H: Final = 4.0
+# The model steps of the plan, at each of which the floors of the physics loss and the losses of the step are compared.
 MODEL_STEPS_H: Final = (1.0, 2.0, 4.0, 8.0)
+
+
+def physics_start_h(step_h: float) -> float:
+    """Return the start hour of the physics loss at a model step; an unmeasured step takes the latest one, as the starts grow with the step."""
+    return PHYSICS_START_H.get(step_h, max(PHYSICS_START_H.values()))
 
 
 def _physics_loss(case: TransientReferenceCase, setting: PhysicsSetting) -> learning.losses.transient.TransientPhysicsLoss:
     """Return the training loss with weight one on every physics term from the first transition on."""
     x, y = case.static["x"], case.static["y"]
     return learning.losses.transient.TransientPhysicsLoss(
-        data_loss=learning.losses.factory.build_data_loss(domain.tasks.registry.get_task("transient_drying"), "mse"),
+        data_loss=learning.losses.factory.build_data_loss(domain.tasks.registry.get_task("transient_drying")),
         data_weight=1.0,
         fixed=physics.drying_fixed_values(case.constants),
         derivatives=steady.backend_by_label(setting.backend).build(),
@@ -128,8 +136,8 @@ def _physics_loss(case: TransientReferenceCase, setting: PhysicsSetting) -> lear
         interior_crop=setting.crop,
         time_scheme=setting.time_scheme,
         chi=1,
-        start_h=0.0,
-        weights={term: warmup.LinearWarmup(target=1.0, epochs=0) for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS},
+        start_h=dict.fromkeys(MODEL_STEPS_H, 0.0),
+        weights={term: warmup.LinearWarmup(target=1.0, budget_share=0.0) for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS},
     )
 
 
@@ -192,11 +200,11 @@ def boundary_term_floors(case: TransientReferenceCase) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        Rows with ``case``, ``step_h`` of :data:`LOSS_STEPS_H`, ``form``, ``start_h`` of the :func:`training_transitions` from the physics start
-        time on, ``seed``, ``edge``, one of :data:`EDGE_TERMS` or ``all`` for their mean, ``floor``, ``response``, its change by the error,
-        and ``share``, their :func:`component_checks_steady.floor_share`; a step without such a transition has no row. The form
-        ``end of step`` is that of the loss, ``both ends`` the mean of the squares at the start and the end, both states with the error, as
-        in a self-fed rollout.
+        Rows with ``case``, ``step_h`` of :data:`MODEL_STEPS_H`, ``form``, ``start_h`` of the :func:`training_transitions` from the
+        :func:`physics_start_h` of the step on, ``seed``, ``edge``, one of :data:`EDGE_TERMS` or ``all`` for their mean, ``floor``,
+        ``response``, its change by the error, and ``share``, their :func:`component_checks_steady.floor_share`; a step without such a
+        transition has no row. The form ``end of step`` is that of the loss, ``both ends`` the mean of the squares at the start and the end,
+        both states with the error, as in a self-fed rollout.
 
     """
     hours, evaluated, rows = case.time_hours, [], []
@@ -205,8 +213,8 @@ def boundary_term_floors(case: TransientReferenceCase) -> pd.DataFrame:
         evaluated.append(np.stack([_edge_squares(case, state, hours[picks]) for state in (states, *perturbed)]))
     squares = np.concatenate(evaluated, axis=1)
     squares = np.concatenate([squares, squares.mean(axis=2, keepdims=True)], axis=2)
-    for step_h in LOSS_STEPS_H:
-        starts, ends = training_transitions(case, step_h, start_h=PHYSICS_START_H).T
+    for step_h in MODEL_STEPS_H:
+        starts, ends = training_transitions(case, step_h, start_h=physics_start_h(step_h)).T
         begin, end, labels = squares[:, starts], squares[:, ends], {"case": case.case_id, "step_h": step_h}
         for form, (floor, *values) in zip(BOUNDARY_FORMS, (end, 0.5 * (begin + end)), strict=True):
             for seed, value in zip(ERROR_SEEDS, values, strict=True):
@@ -232,11 +240,11 @@ def physics_term_floors(case: TransientReferenceCase, *, time_step_h: float, set
     pandas.DataFrame
         Rows with ``case``, ``step_h``, ``sample``, ``start_h``, the setting, ``term``, the error's ``seed``, ``floor``, ``response`` and ``share``,
         in float64. The sample ``every`` holds all these transitions at the maintained setting, ``spread`` at most five for every setting,
-        evenly spaced over those from the physics start time on; a case shorter than the step has no row.
+        evenly spaced over those from the :func:`physics_start_h` of the step on; a case shorter than the step has no row.
 
     """
     contract, terms = datasets.contracts.transient, learning.losses.factory.TRANSIENT_PHYSICS_TERMS
-    every, late = (training_transitions(case, time_step_h, start_h=start_h) for start_h in (0.0, PHYSICS_START_H))
+    every, late = (training_transitions(case, time_step_h, start_h=start_h) for start_h in (0.0, physics_start_h(time_step_h)))
     spread = late[np.unique(np.linspace(0, len(late) - 1, min(_SPREAD_STARTS, len(late))).round().astype(int))]
     static = torch.from_numpy(np.stack([case.static[field.name] for field in contract.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning]))
     scalars = torch.tensor([case.scalars[field.name] for field in contract.TRANSIENT_STEP_CONTRACT.scalar_conditioning], dtype=torch.float64)
@@ -267,9 +275,16 @@ def physics_term_floors(case: TransientReferenceCase, *, time_step_h: float, set
 
 
 def case_shares(floors: pd.DataFrame) -> pd.DataFrame:
-    """Return per case the floor share of every setting and term, the median over the ``spread`` starts and the seeds."""
+    """
+    Return per case the floor share of every planned model step, setting and term, the median over the ``spread`` starts and the seeds.
+
+    A step or setting without a sample keeps its empty columns, so that no number of another one stands for it.
+    """
+    names = ["step_h", *PhysicsSetting._fields, "term"]
+    options = itertools.product(MODEL_STEPS_H, PHYSICS_SETTINGS, learning.losses.factory.TRANSIENT_PHYSICS_TERMS)
+    planned = pd.MultiIndex.from_tuples([(step_h, *setting, term) for step_h, setting, term in options], names=names)
     spread = floors[floors["sample"] == "spread"]
-    return spread.pivot_table(index="case", columns=[*PhysicsSetting._fields, "term"], values="share", aggfunc="median")
+    return spread.pivot_table(index="case", columns=names, values="share", aggfunc="median").reindex(columns=planned)
 
 
 def start_shares(floors: pd.DataFrame) -> pd.DataFrame:
@@ -277,6 +292,28 @@ def start_shares(floors: pd.DataFrame) -> pd.DataFrame:
     every = floors[(floors["sample"] == "every") & floors["term"].isin(WEIGHTED_TERMS)]
     shares = every.pivot_table(index="case", columns=["start_h", "term"], values="share", aggfunc="median").T
     return shares.groupby(np.floor(shares.index.get_level_values("start_h") + domain.time_axis.TIME_TOLERANCE_H)).max().T
+
+
+def start_table(floors: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tabulate by start hour from which on the floor of the weighted terms stays below the response, per training grid.
+
+    Parameters
+    ----------
+    floors : pandas.DataFrame
+        :func:`physics_term_floors` of one model step, the ``stride`` of each training grid as the outer index level.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Index ``start_h`` in full hours; one column per training grid with the median over the cases of their :func:`start_shares`,
+        and ``cases``, how many cases have a transition in that hour.
+
+    """
+    strides = floors.index.get_level_values("stride")
+    shares = {grid: start_shares(floors[strides == stride]) for stride, grid in sources.TRAINING_GRIDS.items()}
+    table = pd.DataFrame({grid: part.median() for grid, part in shares.items()})
+    return table.assign(cases=pd.concat([part.count() for part in shares.values()], axis=1).max(axis=1)).rename_axis("start_h")
 
 
 def sample_nodes(case: TransientReferenceCase, *, time_step_h: float, draw: int, case_index: int) -> dict[str, np.ndarray]:
@@ -291,7 +328,7 @@ def sample_nodes(case: TransientReferenceCase, *, time_step_h: float, draw: int,
         ``oswin`` ``[node, 3]`` and the ``case`` index.
 
     """
-    generator, pairs = np.random.default_rng([draw, case_index]), training_transitions(case, time_step_h, start_h=PHYSICS_START_H)
+    generator, pairs = np.random.default_rng([draw, case_index]), training_transitions(case, time_step_h, start_h=physics_start_h(time_step_h))
     times, ends = np.repeat(generator.choice(pairs, min(_TIMES_PER_DRAW, len(pairs)), replace=False), _NODES_PER_TIME, axis=0).T
     height, width = case.static["y"].shape
     row, column = generator.integers(_UPSTREAM_NODES[-1], height, times.size), generator.integers(0, width, times.size)

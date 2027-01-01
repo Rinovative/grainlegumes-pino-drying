@@ -11,6 +11,7 @@ Responsibilities:
   - Check that frames at different steps keep the drying time, status and measures each has alone, also of a run continued past the
     reference and where they share no later time, which leaves only their field errors and rankings refused; that they read only the
     final gap on their common times, which a prediction lost later keeps; and that frames at one step keep the native evidence
+  - Check that a case shorter than one step is counted beside the state errors of the others, in one frame and across steps
   - Check that a step reads as Δt in minutes below an hour, else in hours
   - Check that a comparison of several steps gives one run's frames one colour, a line style per step and, on its line views
     only, a marker per role, refuses more steps than line styles, and leaves a comparison of one step as it was
@@ -68,6 +69,7 @@ def _record(
     hours: float = 3.0,
     horizon: float | str = "full",
     mode: str | None = None,
+    material_family: str = "lentil",
 ) -> SimpleNamespace:
     """
     Return one case's record evaluated at ``step`` over ``hours`` from ``origin``: every channel errs ``error`` on whole hours, 10 between.
@@ -76,7 +78,8 @@ def _record(
     """
     count = round(hours / step) + 1
     times = origin + np.arange(count, dtype=np.float64) * step
-    record = sequence_record(mode or ("autonomous_full" if horizon == "full" else "rolling_origin"), horizon, case_id=case_id, length=count)
+    mode = mode or ("autonomous_full" if horizon == "full" else "rolling_origin")
+    record = sequence_record(mode, horizon, case_id=case_id, length=count, material_family=material_family)
     record.identity.update(
         dataset_role="id",
         checkpoint_identity={"best_checkpoint_sha256": "d" * 64},
@@ -178,8 +181,8 @@ def test_opening_a_panel_reads_the_evaluated_step_from_the_record_summaries_with
         assert any("evaluated at Δt 1 h" in text for text in _texts(lazy.export_state["fig"]))
         # A click on «Export GIF» draws outside the view's renders; the writer keeps the texts of each frame here instead of its pixels.
         frames: list[list[str]] = []
-        monkeypatch.setattr(panel._HandleGifWriter, "grab_frame", lambda writer: frames.append(_texts(writer.fig)))
-        monkeypatch.setattr(panel._HandleGifWriter, "finish", lambda _writer: None)
+        monkeypatch.setattr(analysis.ui.gif.HandleGifWriter, "grab_frame", lambda writer: frames.append(_texts(writer.fig)))
+        monkeypatch.setattr(analysis.ui.gif.HandleGifWriter, "finish", lambda _writer: None)
         monkeypatch.setattr(analysis.ui.notebook, "_export_destination", lambda: tmp_path)
         (button,) = (item for row in view.rows for item in row.children if getattr(item, "description", "") == "Export GIF")
         button.click()
@@ -206,7 +209,7 @@ def test_a_panel_of_a_trained_and_an_untrained_step_names_each_frames_step_with_
         comparison=True,
         selection_state=None,
         training_histories=dict,
-        frame_runs={name: panel.FrameRun("FNO · B", named=True) for name in frames},
+        frame_runs={name: panel.FrameRun("FNO · seed 9", named=True) for name in frames},
     )
     entries = {title: factory for section_entries, _name in registry.values() for title, factory, _stem in section_entries}
     figure = entries["Error vs rollout horizon"]()
@@ -214,8 +217,8 @@ def test_a_panel_of_a_trained_and_an_untrained_step_names_each_frames_step_with_
         title, _note = _title_and_note(figure)
         keys = [" ".join(text.get_text().split()) for legend in figure.legends for text in legend.findobj(Text)]  # its run headings too
         for step in ("evaluated at Δt 1 h", "evaluated at Δt 15 min (untrained Δt)"):
-            assert f"FNO · B · {step}" in title
-            assert any(f"FNO · B · {step}" in key for key in keys), step
+            assert f"FNO · seed 9 · {step}" in title
+            assert any(f"FNO · seed 9 · {step}" in key for key in keys), step
         ticks = {label.get_text().split("\n")[0]: label.get_text() for label in figure.axes[0].get_xticklabels()}
         assert (ticks["0.25"], ticks["0.5"], ticks["2"]) == ("0.25\nn/a", "0.5\nn/a", "2")
     finally:
@@ -324,17 +327,53 @@ def test_a_comparison_of_a_1_h_and_a_4_h_run_keeps_the_drying_time_each_has_alon
     [pytest.param(math.inf, 1.0 - _TARGET_LIMIT, 3.0, id="after-the-reference"), pytest.param(2.5, None, None, id="on-the-reference")],
 )
 def test_the_final_gap_on_common_times_needs_the_state_there_and_no_target_evidence(lost_from: float, gap: float | None, time: float | None) -> None:
-    """
-    A prediction that turned non-finite has the gap of the last common hour, 3 h, where its wet bed is still finite, else none.
-
-    So has the moisture error of its wet end, 50 kg/m³ of water over 100 kg/m³ of dry mass against a reference without water.
-    """
+    """A prediction that turned non-finite has the gap of the last common hour, 3 h, where its wet bed is still finite, else none."""
     quarter = _drying(_record(0.25, error=1.0))
     quarter.target.update(predicted_available=False, predicted_final_gap=None, predicted_final_time=None)
     quarter.predicted_states[quarter.physical_times >= lost_from] = np.nan
     target = _joined({0.25: quarter, 1.0: _drying(_record(1.0, error=1.0))})[0.25].target
     assert (target["predicted_final_gap"], target["predicted_final_time"]) == (gap, time)
-    assert target["wet_tail_error_points"] == (None if time is None else pytest.approx(100.0 / 3.0))
+
+
+@pytest.mark.parametrize("steps", [(4.0,), (4.0, 1.0)], ids=["one-step", "across-steps"])
+def test_a_case_shorter_than_one_step_is_counted_beside_the_state_errors_of_the_others(tmp_path: Path, steps: tuple[float, ...]) -> None:
+    """
+    Of a 3 h and an 8 h case at 4 h steps only the longer has state errors: they are its own, the views draw, and all count the other.
+
+    Beside a 1 h run, which has states of both, the shorter case has no state error in either frame. Its moisture error and drying time
+    stand in each: they come from the run's own course.
+    """
+    frames = {}
+    for step in steps:
+        long, short = _record(step, error=2.0, hours=8.0, case_id="long"), _record(step, error=5.0, hours=3.0 // step * step, case_id="short")
+        long.target.update(predicted_final_time=8.0)
+        frames[f"{step:g} h"] = production_frame((long, short), artifact_root=str(tmp_path / f"{step:g}"))
+    evaluation = session.TransientEvaluationSession(frames)
+    try:
+        summary, cases = evaluation.dataset_dataframe(modes=("autonomous_full",)), evaluation.field_error_case_dataframe()
+        assert summary["physical_rmse_T"].tolist() == [2.0] * 2 * len(steps)
+        assert {tuple(row) for row in summary[["contributing_case_count", "unavailable_case_count", "moisture_cases"]].to_numpy()} == {(1, 1, 2)}
+        assert set(cases.query("case_id == 'short'")["unavailable_reason"]) == {"case_ends_before_one_model_step"}
+        assert evaluation.selection_errors("4 h")["physical_rmse_T"] == 2.0
+        assert set(panel._transient_comparison_summary(evaluation)["Case count"]) == {1}
+        figure = analysis.evaluation.plots.transient.plot_error_distributions(cases, styles=evaluation.series_styles())
+        assert f"{len(steps)} case" in _title_and_note(figure)[1]
+        assert panel._coverage_time({"4 h": evaluation.full_autonomous_records("4 h")}) == 8.0
+    finally:
+        evaluation.close()
+        plt.close("all")
+
+
+def test_a_material_whose_cases_all_end_before_one_step_leaves_the_run_ranked_by_the_others(tmp_path: Path) -> None:
+    """The one lentil case has state errors at 4 h steps, the one chickpea case none: the run ranks by the first and counts one material."""
+    long = _record(4.0, error=2.0, hours=8.0)
+    short = _record(4.0, error=5.0, hours=0.0, case_id="short", material_family="chickpea")
+    evaluation = session.TransientEvaluationSession({"4 h": production_frame((long, short), artifact_root=str(tmp_path))})
+    try:
+        assert evaluation.selection_errors("4 h")["physical_rmse_T"] == 2.0
+        assert panel._transient_comparison_summary(evaluation)[["Material count", "Case count"]].to_numpy().tolist() == [[1, 1]]
+    finally:
+        evaluation.close()
 
 
 def test_frames_without_a_common_field_time_keep_their_drying_outcomes_while_field_errors_and_rankings_refuse(tmp_path: Path) -> None:
@@ -459,7 +498,7 @@ def test_more_steps_than_line_styles_are_refused() -> None:
 
 
 def _one_run_at_steps(tmp_path: Path, steps: dict[str, float]) -> session.TransientEvaluationSession:
-    """Open one run's frames at ``steps``, each with a full rollout and a rolling origin; the run records its training as an A0 stage."""
+    """Open one run's frames at ``steps``, each with a full rollout and a rolling origin; the run records its training work."""
     frames = {}
     for name, step in steps.items():
         records = (_record(step, error=1.0), _record(step, error=1.0, origin=1.0, hours=2.0, horizon=2.0))
@@ -469,7 +508,6 @@ def _one_run_at_steps(tmp_path: Path, steps: dict[str, float]) -> session.Transi
             "model_kind": "fno",
             "elapsed_seconds": 3600.0,
             "training_units": {"train_cases": 10},
-            "terminal_controller": {"arm": "A0"},
         }
         metadata = replace(data.table.metadata, completed_run_summary=snapshot_document(trained))
         frames[name] = TransientEvaluationInput(replace(data.table, metadata=metadata), data.source)
@@ -488,7 +526,7 @@ def test_a_session_of_one_run_at_two_steps_marks_the_role_on_its_line_views_and_
         comparison=True,
         selection_state=None,
         training_histories=dict,
-        frame_runs={name: panel.FrameRun("FNO · B", named=True) for name in evaluation.frame_names},
+        frame_runs={name: panel.FrameRun("FNO · seed 9", named=True) for name in evaluation.frame_names},
     )
     entries = {title: factory for section_entries, _name in registry.values() for title, factory, _stem in section_entries}
     figure = entries["Error vs rollout horizon"]()
@@ -510,8 +548,8 @@ def test_a_session_of_one_run_at_two_steps_marks_the_role_on_its_line_views_and_
 @pytest.mark.parametrize(
     ("steps", "rows"),
     [
-        ({"quarter": 0.25, "hourly": 1.0}, ["FNO · B · evaluated at Δt 15 min", "FNO · B · evaluated at Δt 1 h"]),
-        ({"A": 1.0, "B": 1.0}, ["FNO · B"]),
+        ({"quarter": 0.25, "hourly": 1.0}, ["FNO · seed 9 · evaluated at Δt 15 min", "FNO · seed 9 · evaluated at Δt 1 h"]),
+        ({"first": 1.0, "second": 1.0}, ["FNO · seed 9"]),
     ],
 )
 def test_the_run_views_show_a_run_once_per_step_where_the_frames_differ_in_it_else_once(
@@ -520,7 +558,7 @@ def test_the_run_views_show_a_run_once_per_step_where_the_frames_differ_in_it_el
     """The configuration and work tables have a row and the break-even a panel per run and step, named by the run's label and Δt."""
     evaluation = _one_run_at_steps(tmp_path, steps)
     try:
-        runs = panel._step_runs({name: panel.FrameRun("FNO · B", named=True) for name in steps}, panel._evaluated_steps(evaluation))
+        runs = panel._step_runs({name: panel.FrameRun("FNO · seed 9", named=True) for name in steps}, panel._evaluated_steps(evaluation))
         assert list(panel._transient_architecture_table(evaluation, runs).index) == rows
         assert list(panel._transient_work_table(evaluation, runs).index) == rows
         figure, details = cast("tuple[Figure, str]", panel._transient_break_even(evaluation, runs))
@@ -533,7 +571,7 @@ def test_the_run_views_show_a_run_once_per_step_where_the_frames_differ_in_it_el
 def test_one_run_at_several_steps_names_each_delta_t_once() -> None:
     """Catalog labels, comparison labels and the labels the panel shows of one run at two steps are distinct and each name their Δt once."""
     steps = (EvaluationStep(0.25, "trained_step"), EvaluationStep(0.5, "untrained_step"))
-    facts = {"model_family": "fno", "model_label": "fno_m2x2_h4_l1", "stage": "B", "seed": 9, "pair_label": None, "config_label": None}
+    facts = {"model_family": "fno", "model_label": "fno_m2x2_h4_l1", "rollout": "no rollout", "seed": 9, "config_label": None}
     runs: tuple[Any, ...] = tuple(
         SimpleNamespace(**facts, dataset_id=None, run_name="a", run_dir=Path("/x/a"), evaluation_step=step, key=f"/x/a#{step.folder_name}")
         for step in steps

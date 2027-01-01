@@ -14,16 +14,15 @@ Design principles:
   - Every Train case has weight one in the fit; the values within one case weigh equally
   - The scale of a channel is its population standard deviation sigma, without a floor. A channel that is constant over Train up
     to its float32 rounding carries no information: the fit alone knows its stored level, records sigma as 0, and its scale is 1
-  - A boundary value of a state uses that state's mean and scale: steady ``p_in_bc`` on the inlet row the scale of ``p``, the
-    transient inlet temperatures (endpoints and step mean) and the ambient temperature the scale of ``T``; the inlet humidity
-    ratios (endpoints and step mean) share the fitted ``omega_boundary`` scale. Over the full height ``p_in_bc`` is an input
-    with its own statistics
+  - The transient inlet temperatures (endpoints and step mean) and the ambient temperature use the mean and scale of the state
+    ``T``; the inlet humidity ratios (endpoints and step mean) share the fitted ``omega_boundary`` scale. Steady ``p_in_bc`` is
+    an input with its own statistics
   - A transient scalar or state-derived input is fitted and standardized in the transform its task field names (identity,
     log or logit); the task contract digest binds the transforms, so statistics of other transforms are refused
   - The transient preprocessing names its fit policy, so the scaling identity tells apart scalings fitted under different policies
   - The steady network sees and learns quotients of a per-case reference; the reference is never a model input, every
     steady encode and decode takes it explicitly, and the physical state statistics stay available for metrics and selection
-  - The steady preprocessing names its reference and its inlet form, so the scaling identity refuses one fitted with another
+  - The steady preprocessing names its reference, so the scaling identity refuses one fitted with another
   - Increments use the state scale without centering, so exact zeros stay zero
   - Persisted values are device-independent JSON-compatible lists, so digests do not depend on the runtime device
   - The envelope of the scaling service binds the state to its identity; the state repeats it so that its readers can decode alone
@@ -40,15 +39,14 @@ Notes:
     D is P for p. For u and v it is P with ``data.flow_reference: pressure`` and P kappa_ref/(mu L_y) with
     ``permeability``, which also subtracts log10 kappa_ref from the log10 permeabilities Kxx and Kyy, in float64
     (:meth:`SteadyChannels.quotients`).
-    With ``data.inlet_pressure: full_height`` the encoding repeats the inlet row of p_in_bc on every row and mean_p and
-    scale_p are those of this field over P. Callers give and get back the Dataset's field, zero above the inlet row.
+    The encoding repeats the inlet profile of p_in_bc on every row, and mean_p and scale_p are those of this field over P.
+    Callers give and get back the Dataset's field, zero above the first row.
     The Darcy-Brinkman equations are linear with homogeneous other boundary conditions and outlet gauge 0, so the
     physical (p, u, v) scale exactly with the inlet pressure and the dimensionless fields do not depend on its level.
     In the Darcy limit (u, v) also scale with the permeability; the second reference makes that exact for the network.
   Channel groups:
     - steady_flow: ``state`` (the dimensionless outputs that the encoding standardizes), ``static`` (every input relative to
-      the reference, ``p_in_bc`` only over the full height) and ``physical_state`` (the physical outputs, for metrics and
-      selection)
+      the reference) and ``physical_state`` (the physical outputs, for metrics and selection)
     - transient_drying: ``state``, ``static`` (all stored fields, ``p`` also when it is no input), ``scalar`` (the
       selected material scalars or rates, never the isotherm coefficients), ``equilibrium`` (the equilibrium water of a
       state, its two derivatives and, when selected, the distance of the surface water to it), ``omega_boundary``
@@ -84,13 +82,10 @@ STATE_DERIVED_LOG_FLOOR: Final = 1.0e-3
 STATE_DERIVED_ENCODED_LIMIT: Final = 1.0e6
 STEADY_TASK: Final = "steady_flow"
 TRANSIENT_TASK: Final = "transient_drying"
-STEADY_BOUNDARY_STATES: Final = MappingProxyType({"p_in_bc": "p"})
 # The state reference the steady preprocessing names for each ``data.flow_reference``, so a state of another representation is refused.
 STEADY_STATE_REFERENCES: Final = MappingProxyType({"pressure": "mean_inlet_pressure", "permeability": "mean_inlet_pressure_and_permeability"})
 # Inputs that hold the log10 permeability, from which the permeability reference takes log10 kappa_ref.
 _STEADY_LOG_PERMEABILITIES: Final = frozenset({"Kxx", "Kyy"})
-# Each ``data.inlet_pressure``: the prescribed inlet pressure on the inlet row, as the Dataset stores it, or that row repeated on every row.
-STEADY_INLET_FORMS: Final = ("inlet_row", "full_height")
 _STATE_KEYS: Final = frozenset(
     {
         "schema_kind",
@@ -110,7 +105,6 @@ _SPATIAL_RANKS: Final = frozenset({4, 5})
 _SPATIAL_BATCH_RANK: Final = 4
 _VECTOR_BATCH_RANK: Final = 2
 _UNBATCHED_SPATIAL_RANK: Final = 3
-_SPATIAL_AXES: Final = 2
 # The transient fit policy the preprocessing names: every regular state and the schedule at the regular times, case-equal.
 TRANSIENT_FIT_POLICY: Final = "case_equal_regular_states_schedule_at_regular_times"
 
@@ -137,16 +131,11 @@ def expected_groups(task: str, preprocessing: Mapping[str, Any]) -> dict[str, tu
     """
     Return the ordered channel names of every scaling group of one task under its preprocessing specification.
 
-    The transient ones follow the tensorizer's ``model_inputs``; the inlet pressure over the full height is a fitted steady input.
+    The transient ones follow the tensorizer's ``model_inputs``.
     """
     if task == STEADY_TASK:
         spec = domain.tasks.registry.get_task(STEADY_TASK)
-        fitted = preprocessing.get("inlet_pressure") == "full_height"
-        return {
-            "state": spec.output_names,
-            "static": tuple(name for name in spec.input_names if fitted or name not in STEADY_BOUNDARY_STATES),
-            "physical_state": spec.output_names,
-        }
+        return {"state": spec.output_names, "static": spec.input_names, "physical_state": spec.output_names}
     if task == TRANSIENT_TASK:
         contract = transient_contract.TRANSIENT_STEP_CONTRACT
         spec = domain.tasks.registry.get_task(TRANSIENT_TASK)
@@ -266,44 +255,37 @@ class SteadyChannels(NamedTuple):
     """
     Hold what a steady reference does to each channel, as ``[B, C, 1, 1]`` views: ``y/state_divisor`` and ``(x - input_offset)/input_divisor``.
 
-    Relative to the pressure alone there is no offset, and no input is shifted. ``full_height`` tells the inlet form of the network's input.
+    Relative to the pressure alone there is no offset, and no input is shifted.
     """
 
     state_divisor: torch.Tensor
     input_divisor: torch.Tensor
     input_offset: torch.Tensor | None
-    full_height: bool
 
     def quotients(self, inputs: torch.Tensor) -> torch.Tensor:
         """
-        Return physical inputs in the inlet form and the quotients the network sees: the one transform of the fit, the encoding and the validator.
+        Return the quotients the network sees, the inlet pressure on every row: the one transform of the fit, the encoding and the validator.
 
-        The centering is taken in the float64 of the offset, so a centered log carries the rounding of the stored logs alone. The inlet row is
+        The centering is taken in the float64 of the offset, so a centered log carries the rounding of the stored logs alone. The inlet is
         grid row 0, because every reference requires a y that increases with the row.
         """
-        if self.full_height:
-            inlet_row = inputs[:, _INLET_PRESSURE, :1]
-            inputs = inputs.clone()
-            inputs[:, _INLET_PRESSURE] = inlet_row
+        inlet = inputs[:, _INLET_PRESSURE, :1]
+        inputs = inputs.clone()
+        inputs[:, _INLET_PRESSURE] = inlet
         centered = inputs if self.input_offset is None else (inputs - self.input_offset).to(inputs.dtype)
         return centered / self.input_divisor
 
     def physical(self, quotients: torch.Tensor) -> torch.Tensor:
-        """Return the physical inputs of :meth:`quotients` as the Dataset stores them, the inlet pressure zero above the inlet row."""
+        """Return the physical inputs of :meth:`quotients` as the Dataset stores them, the inlet pressure zero above the inlet."""
         inputs = quotients * self.input_divisor
         if self.input_offset is not None:
             inputs = (inputs + self.input_offset).to(quotients.dtype)
-        if self.full_height:
-            inputs[:, _INLET_PRESSURE, 1:] = 0.0
+        inputs[:, _INLET_PRESSURE, 1:] = 0.0
         return inputs
 
 
-def steady_channels(reference: torch.Tensor, *, inlet_pressure: Any) -> SteadyChannels:
-    """
-    Return the float32 divisors of a steady reference per channel and, from the third column of one with the permeability, the offset.
-
-    ``inlet_pressure`` is the inlet form the preprocessing names.
-    """
+def steady_channels(reference: torch.Tensor) -> SteadyChannels:
+    """Return the float32 divisors of a steady reference per channel and, from the third column of one with the permeability, the offset."""
     task = domain.tasks.registry.get_task(STEADY_TASK)
     pressure, velocity, *log10_permeability = reference.unbind(dim=1)
     one, zero = torch.ones_like(pressure), torch.zeros_like(pressure)
@@ -315,9 +297,8 @@ def steady_channels(reference: torch.Tensor, *, inlet_pressure: Any) -> SteadyCh
     offset = views(log10_permeability[0] if name in _STEADY_LOG_PERMEABILITIES else zero for name in task.input_names) if log10_permeability else None
     return SteadyChannels(
         state_divisor=views(pressure if name == "p" else velocity for name in task.output_names).float(),
-        input_divisor=views(pressure if name in STEADY_BOUNDARY_STATES else one for name in task.input_names).float(),
+        input_divisor=views(pressure if name == "p_in_bc" else one for name in task.input_names).float(),
         input_offset=offset,
-        full_height=inlet_pressure == "full_height",
     )
 
 
@@ -478,18 +459,6 @@ def _runtime_value(value: Any, *, label: str, device: torch.device, dtype: torch
     return value
 
 
-def _positive_shape(value: Any, *, label: str) -> tuple[int, int]:
-    """Return one exact positive ``(Y, X)`` shape."""
-    if (
-        not isinstance(value, tuple)
-        or len(value) != _SPATIAL_AXES
-        or any(isinstance(axis, bool) or not isinstance(axis, int) or axis < 1 for axis in value)
-    ):
-        message = f"{label} must be one exact (Y, X) tuple of positive integers."
-        raise ValueError(message)
-    return value
-
-
 @dataclass(frozen=True, slots=True)
 class TrainScaling:
     """
@@ -625,24 +594,6 @@ class TrainScaling:
         target = _concrete_device(device)
         return replace(self, groups={name: statistics.to(target) for name, statistics in self.groups.items()})
 
-    def assess_spatial_compatibility(self, evaluation_shape: tuple[int, int]) -> dict[str, Any]:
-        """Describe exact or broadcast-safe use on one evaluation grid."""
-        shape = _positive_shape(evaluation_shape, label="evaluation_shape")
-        decision = "SUPPORTED_EXACTLY" if shape == self.spatial_shape else "SUPPORTED_WITH_CONTRACT"
-        return {
-            "decision": decision,
-            "training_shape": list(self.spatial_shape),
-            "evaluation_shape": list(shape),
-            "statistics_scope": "channelwise_pointwise_broadcastable",
-            "shape_specific_values": [],
-            "fitted_statistics_mutated": False,
-            "reason": (
-                "Evaluation shape equals the admitted Training shape."
-                if decision == "SUPPORTED_EXACTLY"
-                else "All admitted fitted statistics are channel vectors and broadcast pointwise without spatial interpolation."
-            ),
-        }
-
     def _value(self, value: Any, *, label: str, require_finite: bool = True) -> torch.Tensor:
         """Admit one runtime tensor on this scaling's device and dtype."""
         return _runtime_value(value, label=label, device=self.device, dtype=self.dtype, require_finite=require_finite)
@@ -684,7 +635,7 @@ class TrainScaling:
                 f"{expected}, got {tuple(tensor.shape)}."
             )
             raise ValueError(message)
-        return steady_channels(tensor, inlet_pressure=self.preprocessing["inlet_pressure"])
+        return steady_channels(tensor)
 
     def encode_state(self, value: torch.Tensor, *, reference: torch.Tensor | None = None) -> torch.Tensor:
         """Standardize physical state channels of a BCHW or BLCHW tensor; steady states are divided by ``reference`` first."""
@@ -769,37 +720,17 @@ class TrainScaling:
         scale = torch.stack([sources[source][1] for source in _BOUNDARY_SOURCES])
         return (tensor - mean.view(1, -1)) / scale.view(1, -1)
 
-    def input_affine(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the per-input mean and scale of the steady model inputs, a boundary input (divided by P) without fitted ones taking its state's."""
-        if self.task != STEADY_TASK:
-            message = "Model-input encoding applies to steady_flow; the transient tensorizer assembles its inputs."
-            raise ValueError(message)
-        static, state = self.groups["static"], self.groups["state"]
-        means: list[torch.Tensor] = []
-        scales: list[torch.Tensor] = []
-        for name in domain.tasks.registry.get_task(STEADY_TASK).input_names:
-            source, channel = (static, name) if name in static.names else (state, STEADY_BOUNDARY_STATES[name])
-            index = source.names.index(channel)
-            means.append(source.mean[index])
-            scales.append(source.scale[index])
-        return torch.stack(means), torch.stack(scales)
-
     def encode_inputs(self, value: torch.Tensor, *, reference: torch.Tensor | None = None) -> torch.Tensor:
-        """
-        Standardize steady model inputs ``[B, C, Y, X]``, given as the Dataset stores them, relative to ``reference``.
-
-        ``p_in_bc/P`` uses the mean and scale of ``p/P`` on the inlet row and its own over the full height.
-        """
+        """Standardize steady model inputs ``[B, C, Y, X]``, given as the Dataset stores them, relative to ``reference``."""
         tensor = self._value(value, label="model inputs")
-        mean, scale = self.input_affine()
-        tensor = cast("SteadyChannels", self._per_case(reference, tensor)).quotients(tensor)
-        return (tensor - _channel_view(mean, tensor, channels=mean.numel())) / _channel_view(scale, tensor, channels=scale.numel())
+        return self.encode_static(cast("SteadyChannels", self._per_case(reference, tensor)).quotients(tensor))
 
     def decode_inputs(self, value: torch.Tensor, *, reference: torch.Tensor | None = None) -> torch.Tensor:
-        """Return physical steady model inputs from standardized ones, the exact inverse of :meth:`encode_inputs`."""
+        """Return physical steady model inputs as the Dataset stores them from standardized ones, the exact inverse of :meth:`encode_inputs`."""
         tensor = self._value(value, label="standardized model inputs")
-        mean, scale = self.input_affine()
-        decoded = tensor * _channel_view(scale, tensor, channels=scale.numel()) + _channel_view(mean, tensor, channels=mean.numel())
+        static = self.groups["static"]
+        channels = len(static.names)
+        decoded = tensor * _channel_view(static.scale, tensor, channels=channels) + _channel_view(static.mean, tensor, channels=channels)
         return cast("SteadyChannels", self._per_case(reference, tensor)).physical(decoded)
 
 
@@ -809,7 +740,6 @@ def preprocessing_spec(
     spatial_view: Mapping[str, int],
     tensorizer: Mapping[str, Any] | None = None,
     flow_reference: str | None = None,
-    inlet_pressure: str | None = None,
 ) -> dict[str, Any]:
     """
     Return the preprocessing specification that the shared scaling identity binds.
@@ -824,8 +754,6 @@ def preprocessing_spec(
         The transient tensorizer identity; required for the transient task and refused for steady flow.
     flow_reference : str | None, optional
         ``data.flow_reference``, a key of ``STEADY_STATE_REFERENCES``; required for steady flow and refused for the transient task.
-    inlet_pressure : str | None, optional
-        ``data.inlet_pressure``, one of ``STEADY_INLET_FORMS``; required and refused like ``flow_reference``.
 
     """
     if (task == TRANSIENT_TASK) != (tensorizer is not None):
@@ -834,12 +762,9 @@ def preprocessing_spec(
     if flow_reference not in (STEADY_STATE_REFERENCES if task == STEADY_TASK else (None,)):
         message = f"Steady preprocessing names one flow reference of {list(STEADY_STATE_REFERENCES)}, {TRANSIENT_TASK} none; got {flow_reference!r}."
         raise ValueError(message)
-    if inlet_pressure not in (STEADY_INLET_FORMS if task == STEADY_TASK else (None,)):
-        message = f"Steady preprocessing names one inlet form of {list(STEADY_INLET_FORMS)}, {TRANSIENT_TASK} none; got {inlet_pressure!r}."
-        raise ValueError(message)
     spec: dict[str, Any] = {"kind": PREPROCESSING_KIND, "spatial_view": dict(spatial_view)}
     if flow_reference is not None:
-        spec |= {"state_reference": STEADY_STATE_REFERENCES[flow_reference], "inlet_pressure": inlet_pressure}
+        spec |= {"state_reference": STEADY_STATE_REFERENCES[flow_reference]}
     if tensorizer is not None:
         spec |= {"tensorizer": dict(tensorizer), "fit_policy": TRANSIENT_FIT_POLICY}
     expected_groups(task, spec)
@@ -891,13 +816,10 @@ def fit_steady_scaling(
 
     Every item holds inputs ``x`` ``[C_in, Y, X]`` and outputs ``y`` ``[C_out, Y, X]`` of one case, so
     every case weighs one. The ``state`` and ``static`` moments are fitted on the quotients of the state
-    reference the preprocessing names, the ``physical_state`` moments on ``y``. ``p_in_bc`` on the inlet row is not
-    fitted, ``p_in_bc/P`` is encoded with the dimensionless state scale of ``p``; over the full height it is a
-    ``static`` channel, fitted in that form.
+    reference the preprocessing names, the ``physical_state`` moments on ``y``.
     """
     task = domain.tasks.registry.get_task(STEADY_TASK)
     names = expected_groups(STEADY_TASK, preprocessing)
-    static_indices = [task.input_names.index(name) for name in names["static"]]
     moments = {name: CaseWeightedMoments(len(channels)) for name, channels in names.items()}
     spatial_shape: tuple[int, int] | None = None
     for position, item in enumerate(items):
@@ -914,10 +836,9 @@ def fit_steady_scaling(
             raise ValueError(message)
         spatial_shape = shape
         reference = _steady_reference(inputs[None], preprocessing.get("state_reference"), offset=position)
-        per_case = steady_channels(reference, inlet_pressure=preprocessing.get("inlet_pressure"))
+        per_case = steady_channels(reference)
         # A centered log permeability is as coarse as its stored absolute value.
-        stored = (inputs[None] / per_case.input_divisor)[0, static_indices]
-        moments["static"].update(per_case.quotients(inputs[None])[0, static_indices], stored=stored)
+        moments["static"].update(per_case.quotients(inputs[None])[0], stored=(inputs[None] / per_case.input_divisor)[0])
         moments["state"].update(outputs / per_case.state_divisor[0])
         moments["physical_state"].update(outputs)
         for moment in moments.values():

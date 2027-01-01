@@ -22,28 +22,32 @@ This module does NOT:
   - Own checkpoint, resume, run-directory, or artifact lifecycle
 
 Notes:
-  Stage budgets:
-    - Steady and A0 state ``training.budget_epochs``, epochs of the full Train set that the run converts to seen units.
-    - ``stage_a_only`` trains A0 alone; ``training.budget_epochs`` equals the schedule's ``budget_epochs``.
-    - ``matched_a1_b`` keeps A0's budget epochs K with ``budget_unit: supervised_transitions``: B stops after
-      K x N supervised transitions (N those of the full Train set over every model step) and A1 after B's receipt;
-      neither has an epoch cap.
+  Training length:
+    - ``training.length`` is the absolute work a run commits: cases (steady) or supervised transitions (drying),
+      whatever the size of its Train set.
+    - A drying run spends its ``training.normal_share`` teacher-forced (the normal part) and the rest self-fed over
+      windows of ``training.rollout.length_h`` (the rollout part); a share of 1 has no rollout part.
   Model steps and durations:
-    - A transient run trains on the model steps ``data.time_steps_h`` (hours, canonical ascending); every configured
-      duration (``temporal.sampling.*_h``, ``training.curriculum.lengths_h``) is in hours and must be a whole number
-      of model calls at each of them. Steady flow has no time axis and refuses the key.
+    - A transient run trains on the model steps ``data.time_steps_h`` (hours, canonical ascending), with
+      ``data.time_step_shares`` in given shares of its supervised transitions. The memory window
+      ``temporal.sampling.rollout_length_h`` and the self-fed window are in hours and must be a whole number of model
+      calls at each of them. Steady flow has no time axis and refuses both keys.
+    - ``loss.physics.start_h`` gives every trained step the hour from which its transitions count; entries of
+      other steps are dropped.
   Run layout:
-    - Budget epochs, units per update and schedule name every run's seed group, so another value is another run.
+    - Length, units per update and schedule name every run's seed group, so another value is another run.
 
 """
 
 from __future__ import annotations
 
 import copy
+import functools
 import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
@@ -55,7 +59,6 @@ from src import common, datasets, domain, learning
 from src.learning.losses import learning_losses_factory as loss_factory
 from src.learning.models import learning_models_factory as model_factory
 from src.learning.transient.learning_transient_contracts import OUTPUT_FORMS, TransientTensorizerSpec
-from src.learning.transient.learning_transient_curriculum import RolloutCurriculum
 
 from . import experiments_config_defaults as config_defaults
 from . import experiments_config_naming as config_naming
@@ -98,7 +101,7 @@ _PRODUCER_KEY = "producer"
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _ADAM_BETA_COUNT = 2
 _LOSS_KEYS = frozenset({"data", "physics"})
-_DATA_LOSS_KEYS = frozenset({"kind", "weight"})
+_DATA_LOSS_KEYS = frozenset({"weight"})
 _DATA_KEYS = frozenset(
     {
         "train_dataset",
@@ -109,11 +112,12 @@ _DATA_KEYS = frozenset(
         "pin_memory",
         "persistent_workers",
         "spatial_stride",
+        "coarse_shares",
         "mirror",
     }
 )
-# The nodes with fixed keys, a parent before its children. The loss, the scheduler, the temporal branch and a transient training
-# section depend on a setting of theirs, so their own validators state their keys.
+# The nodes with fixed keys, a parent before its children. The loss, the scheduler and the temporal branch depend on a setting of
+# theirs, so their own validators state their keys.
 _NODE_KEYS = {
     "run": frozenset({"seed", "revision", "deterministic", "device"}),
     "evaluation": frozenset({"objective"}),
@@ -122,17 +126,19 @@ _NODE_KEYS = {
     "tracking.wandb": frozenset({"mode", "workflow", "monitor"}),
     "tracking.wandb.monitor": frozenset({"enabled", "max_cases"}),
 }
-# A steady run also selects the reference it learns the flow relative to and the form of its inlet pressure. A transient one
-# selects its model steps, what the output of its network means and how its next states are bounded.
+# A steady run also selects the reference it learns the flow relative to. A transient one selects its model steps and their
+# shares, what the output of its network means and how its next states are bounded.
 _TASK_NODE_KEYS = {
     "steady_flow": {
-        "data": _DATA_KEYS | {"flow_reference", "inlet_pressure"},
+        "data": _DATA_KEYS | {"flow_reference"},
         "model": frozenset({"kind", "params"}),
-        "training": frozenset({"budget_epochs", "units_per_update", "memory_batch", "weight_average"}),
+        "training": frozenset({"length", "units_per_update", "memory_batch", "weight_average"}),
     },
     "transient_drying": {
-        "data": _DATA_KEYS | {"time_steps_h"},
+        "data": _DATA_KEYS | {"time_steps_h", "time_step_shares"},
         "model": frozenset({"kind", "params", "output", "nonnegative_water"}),
+        "training": frozenset({"length", "normal_share", "units_per_update", "memory_batch", "weight_average", "start_state_noise", "rollout"}),
+        "training.rollout": frozenset({"length_h", "lr_scale", "memory_batch"}),
     },
 }
 # What resolution adds to these nodes and to the root: a saved config states it, an authored one must not.
@@ -180,6 +186,22 @@ def is_positive_finite(value: object) -> bool:
     """Return whether one YAML value is a positive finite real number, rejecting booleans and integers beyond the float range."""
     number = _real_number(value)
     return math.isfinite(number) and number > 0
+
+
+def share_of_length(length: object, share: object, *, path: str) -> int:
+    """Return the ``share`` in (0, 1] of a training length, refusing a part that is no whole number of cases or transitions."""
+    if type(length) is not int or length < 1:
+        msg = f"training.length must be a positive integer, got {length!r}."
+        raise ConfigError(msg)
+    if not is_positive_finite(share) or _real_number(share) > 1:
+        msg = f"{path} must be a number in (0, 1], got {share!r}."
+        raise ConfigError(msg)
+    # The decimal the file states, not its binary float, splits the length.
+    part = Fraction(str(share)) * length
+    if part.denominator != 1:
+        msg = f"{path} {share} of the length {length} is {float(part)}; the part must be whole."
+        raise ConfigError(msg)
+    return int(part)
 
 
 def _non_negative_number(value: object, *, path: str) -> float:
@@ -381,19 +403,10 @@ def deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, A
     return result
 
 
-def _validated_data_loss(loss: Mapping[str, Any], *, task: domain.tasks.spec.TaskSpec) -> dict[str, Any]:
-    """
-    Return the canonical data-loss mapping of either task: exactly ``kind`` and ``weight``.
-
-    Any other key is rejected, and ``kind`` must be a task-admitted state loss.
-    """
+def _validated_data_loss(loss: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the canonical data-loss mapping of either task: exactly ``weight``, every other key rejected."""
     data_loss = _exact_mapping(loss["data"], _DATA_LOSS_KEYS, path="loss.data")
-    kind = data_loss["kind"]
-    if kind not in task.data_losses:
-        msg = f"loss.data.kind {kind!r} is not allowed by task {task.id!r}: {list(task.data_losses)}."
-        raise ConfigError(msg)
-    loss_factory.resolve_data_loss_kind(kind)
-    return {"kind": kind, "weight": _non_negative_number(data_loss["weight"], path="loss.data.weight")}
+    return {"weight": _non_negative_number(data_loss["weight"], path="loss.data.weight")}
 
 
 def _validate_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) -> None:
@@ -405,7 +418,7 @@ def _validate_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) 
     after their path-qualified constraints have been checked.
     """
     loss = _exact_mapping(config["loss"], _LOSS_KEYS, path="loss")
-    data_loss = _validated_data_loss(loss, task=task)
+    data_loss = _validated_data_loss(loss)
 
     physics = _exact_mapping(loss["physics"], frozenset({"enabled", "derivatives", "interior_crop", *_PHYSICS_WEIGHT_NAMES}), path="loss.physics")
     if not isinstance(physics["enabled"], bool):
@@ -441,7 +454,7 @@ def _validate_physics_schedules(physics: dict[str, Any], weight_names: Sequence[
         share_path = f"loss.physics.{weight_name}.warmup.budget_share"
         warmup["budget_share"] = _non_negative_number(warmup["budget_share"], path=share_path)
         if warmup["budget_share"] > 1:
-            msg = f"{share_path} is a share of the stage budget from 0 to 1, got {warmup['budget_share']!r}."
+            msg = f"{share_path} is a share of the training length from 0 to 1, got {warmup['budget_share']!r}."
             raise ConfigError(msg)
         weight_config["warmup"] = warmup
         physics[weight_name] = weight_config
@@ -495,7 +508,7 @@ def _validate_dataset_ids(data: Mapping[str, Any]) -> None:
 
 
 def resolved_model_variant(config: Mapping[str, Any]) -> str:
-    """Return the shared architecture label, separately from physics and stage."""
+    """Return the shared architecture label, separately from physics."""
     return learning.models.naming.architecture_label(config)
 
 
@@ -578,7 +591,7 @@ def _validate_train_subset(data: Mapping[str, Any]) -> None:
 def _validate_data_section(data: dict[str, Any], *, transient: bool) -> None:
     """Validate the data section both tasks share, the grid stride of training, scaling fit and selection included.
 
-    A transient section also holds ``time_steps_h``, which :func:`_validate_transient_extensions` resolves.
+    A transient section also holds ``time_steps_h`` and ``time_step_shares``, which :func:`_validate_transient_extensions` resolves.
     """
     batch_size = data["evaluation_batch_size"]
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
@@ -604,12 +617,14 @@ def _validate_data_section(data: dict[str, Any], *, transient: bool) -> None:
     except (TypeError, ValueError) as error:
         msg = f"data.spatial_stride: {error}"
         raise ConfigError(msg) from error
-    normalization = datasets.preprocessing.normalization
-    forms = {"flow_reference": list(normalization.STEADY_STATE_REFERENCES), "inlet_pressure": list(normalization.STEADY_INLET_FORMS)}
-    for key, admitted in ({} if transient else forms).items():
-        if data[key] not in admitted:
-            msg = f"data.{key} must be one of {admitted}, got {data[key]!r}."
-            raise ConfigError(msg)
+    try:
+        data["coarse_shares"] = datasets.contracts.grid.validate_coarse_shares(data["coarse_shares"], spatial_stride=data["spatial_stride"])
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+    references = list(datasets.preprocessing.normalization.STEADY_STATE_REFERENCES)
+    if not transient and data["flow_reference"] not in references:
+        msg = f"data.flow_reference must be one of {references}, got {data['flow_reference']!r}."
+        raise ConfigError(msg)
 
 
 def _validate_scheduler(scheduler: Mapping[str, Any]) -> None:
@@ -648,10 +663,7 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
     _validate_scheduler(_as_mapping(config.get("scheduler"), path="scheduler"))
 
     training = config["training"]
-    # Steady and A0 state a budget in epochs of the full Train set; a matched B or A1 trains supervised transitions and states none.
-    for key in ("budget_epochs", "units_per_update", "memory_batch"):
-        if key not in training:
-            continue
+    for key in ("length", "units_per_update", "memory_batch"):
         value = training[key]
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             msg = f"training.{key} must be a positive integer, got {value!r}."
@@ -681,47 +693,30 @@ def _validate_runtime_sections(config: dict[str, Any], *, require_derived_tracki
             raise ConfigError(str(error)) from error
 
 
-# One refusal for the matched-only training flags, whichever workflow or plan received them.
-MATCHED_TRAINING_FLAGS_MESSAGE = "--rollout-length-h and --lr-scale require a transient matched_a1_b plan."
-
-
 def layout_run_terms(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the budget, units per update and schedule that name a run's seed group (``run.layout``).
+    """Return the length, units per update and schedule kind that name a run's seed group (``run.layout``).
 
-    The budget is the epochs of the full Train set of a steady run, an Optuna trial and
-    A0; every stage of a transient seed group (A0, B and A1) carries A0's, because B and
-    A1 start from that A0 and B's budget is K x N transitions with A0's K. So does k: an
-    A1 with its own k names it in its own folder (:func:`common.paths.a1_layout_stage`).
-    The schedule is the scheduler kind. A run never changes these terms, so another value is
-    another run.
+    A run never changes these terms, so another value is another run.
     """
     training = config["training"]
-    protocol = training.get("matched_a1_b") or {}
-    schedule = training.get("stage_schedule")
-    matched = isinstance(schedule, Mapping) and schedule.get("mode") == "matched_a1_b"
     return {
-        "budget_epochs": schedule["a0_budget_epochs"] if matched else training["budget_epochs"],
-        "units_per_update": protocol.get("a0_units_per_update", training["units_per_update"]),
+        "length": training["length"],
+        "units_per_update": training["units_per_update"],
         "schedule": common.names.text_token(config["scheduler"]["kind"]),
     }
 
 
-def allocation_digest(config: Mapping[str, Any], *, stage: str | None = None) -> str:
+def allocation_digest(config: Mapping[str, Any]) -> str:
     """Identify one experiment independently of labels and paths.
 
     Equal digests mean the same experiment: a later start may only continue the
-    run that owns it after an interruption. The digest binds the budget, k and
-    the schedule, so another budget is another experiment. The first 16
-    characters are the layout's ``a0_id`` of single runs and A0. An A0 excludes
-    the branch-planning metadata of the B/A1 pairs that may follow it; B and A1
-    include the ``a0_id`` they start from.
+    run that owns it after an interruption. The digest binds the length, k and
+    the schedule, so another length is another experiment.
 
     Parameters
     ----------
     config : Mapping[str, Any]
         Resolved configuration.
-    stage : str | None, optional
-        Layout stage; defaults to ``config["run"]["layout"]["stage"]``.
 
     Returns
     -------
@@ -729,14 +724,7 @@ def allocation_digest(config: Mapping[str, Any], *, stage: str | None = None) ->
         Lowercase SHA-256 digest of the scientific identity payload.
 
     """
-    stage = config["run"]["layout"]["stage"] if stage is None else stage
-    payload = learning.training.checkpoint.effective_config_identity_payload(config)
-    if stage == "a0":
-        training = payload["training"]
-        training.pop("stage_schedule", None)
-        training.pop("teacher_handoff", None)
-        training.pop("matched_a1_b", None)
-    return common.serialization.canonical_json_sha256(payload)
+    return learning.training.checkpoint.config_digest(config)
 
 
 def layout_dataset(config: Mapping[str, Any]) -> str:
@@ -746,31 +734,10 @@ def layout_dataset(config: Mapping[str, Any]) -> str:
     return str(data["train_dataset"]) if subset is None else f"{data['train_dataset']}__train-{subset}"
 
 
-def _a1_layout_stage(config: Mapping[str, Any]) -> str:
-    """Return the layout stage of a resolved A1, which names its k when that is not its seed group's."""
-    training = config["training"]
-    return common.paths.a1_layout_stage(training["units_per_update"], training["matched_a1_b"]["a0_units_per_update"])
-
-
-def _derive_layout(
-    config: Mapping[str, Any],
-    source: config_naming.ConfigSource,
-    *,
-    a0_id: str | None,
-    branch_id: str | None,
-    stage: str | None,
-    pair: str | None,
-    trial: str | None,
-) -> dict[str, Any]:
-    """Derive the complete layout and run name as a pure function of config, source and revision."""
+def _derive_layout(config: Mapping[str, Any], source: config_naming.ConfigSource, *, trial: int | None) -> dict[str, Any]:
+    """Derive the complete layout and run name as a pure function of config, source, revision and trial number."""
     resolved = copy.deepcopy(dict(config))
     run = resolved["run"]
-    stage = "single" if stage is None else stage
-    if stage == "a1":
-        stage = _a1_layout_stage(resolved)
-    if source.family == common.paths.OPTUNA_FAMILY and trial is None:
-        # The study's base config is a template; every sampled trial re-finalizes with its own leaf.
-        trial = config_naming.trial_leaf(0, resolved, {})
     run["layout"] = {
         "task": resolved["task"],
         "dataset": layout_dataset(resolved),
@@ -780,14 +747,8 @@ def _derive_layout(
         "seed": run["seed"],
         "revision": run.get("revision"),
         **layout_run_terms(resolved),
-        "stage": stage,
-        "pair": pair,
-        "trial": trial,
-        "a0_id": a0_id,
-        "branch_id": branch_id,
+        "trial": None if trial is None else config_naming.trial_leaf(trial, resolved),
     }
-    if a0_id is None:
-        run["layout"]["a0_id"] = allocation_digest(resolved)[:16]
     run["name"] = config_naming.run_name(run["layout"])
     try:
         # The composed name is a label; the seed group is the one path component composed here, bounded at load like the others.
@@ -799,49 +760,8 @@ def _derive_layout(
     return resolved
 
 
-def finalize_run_layout(
-    config: Mapping[str, Any],
-    *,
-    a0_id: str | None = None,
-    branch_id: str | None = None,
-    stage: str | None = None,
-    pair: str | None = None,
-    trial: str | None = None,
-) -> dict[str, Any]:
-    """Re-derive a resolved config's layout and run name, keeping its config source.
-
-    Parameters
-    ----------
-    config : Mapping[str, Any]
-        Resolved config whose ``run.layout`` already names its source (task, family
-        and config name), as produced by :func:`resolve_config`.
-    a0_id, branch_id : str | None, optional
-        Exact A0 and branch identities. ``a0_id`` defaults to the allocation digest.
-    stage : str | None, optional
-        ``single`` (default), ``a0``, ``b`` or ``a1``; the layout of an A1 with its own k
-        names it as ``a1k-<k>``.
-    pair : str | None, optional
-        Pair key shared by a matched plan's B and A1 stages.
-    trial : str | None, optional
-        Optuna trial leaf; an Optuna-family config defaults to the study template leaf.
-
-    Returns
-    -------
-    dict[str, Any]
-        Independent copy with the re-derived ``run.layout`` and ``run.name``.
-
-    """
-    layout = _as_mapping(_as_mapping(config.get("run"), path="run").get("layout"), path="run.layout")
-    try:
-        source = config_naming.ConfigSource(layout["task"], layout["family"], layout["config_name"])
-    except KeyError as error:
-        msg = "run.layout must name its config source (task, family, config_name) before it is re-derived."
-        raise ConfigError(msg) from error
-    return _derive_layout(config, source, a0_id=a0_id, branch_id=branch_id, stage=stage, pair=pair, trial=trial)
-
-
-def _validate_run_layout(config: Mapping[str, Any], *, verify_identity: bool) -> dict[str, Any]:
-    """Share lexical validation while reserving live identity checks for execution."""
+def _validate_run_layout(config: Mapping[str, Any], *, verify_identity: bool) -> None:
+    """Share lexical validation while reserving the live model label for execution."""
     run = _as_mapping(config.get("run"), path="run")
     layout = dict(_as_mapping(run.get("layout"), path="run.layout"))
     try:
@@ -855,21 +775,11 @@ def _validate_run_layout(config: Mapping[str, Any], *, verify_identity: bool) ->
         or layout["revision"] != run.get("revision")
         or any(layout[key] != value for key, value in layout_run_terms(config).items())
     ):
-        msg = "Run layout task, dataset, seed, revision, epoch budget, units per update and schedule must match its saved configuration."
+        msg = "Run layout task, dataset, seed, revision, length, units per update and schedule must match its saved configuration."
         raise ConfigError(msg)
-    if config["training"].get("comparison_arm") == "a1" and layout["stage"] not in {"single", _a1_layout_stage(config)}:
-        msg = f"Run layout stage {layout['stage']} must be {_a1_layout_stage(config)}, which names the units per update of its A1."
+    if verify_identity and layout["model_label"] != config_naming.model_label(config):
+        msg = "Model label contradicts the resolved model and physics-loss settings."
         raise ConfigError(msg)
-    if verify_identity:
-        if layout["model_label"] != config_naming.model_label(config):
-            msg = "Model label contradicts the resolved model and physics-loss settings."
-            raise ConfigError(msg)
-        if layout["stage"] in {"single", "a0"}:
-            expected = allocation_digest(config)[:16]
-            if layout["a0_id"] != expected:
-                msg = "Initial run layout identity does not match its scientific dependencies."
-                raise ConfigError(msg)
-    return layout
 
 
 def _raise_config_error(message: str) -> NoReturn:
@@ -877,10 +787,10 @@ def _raise_config_error(message: str) -> NoReturn:
     raise ConfigError(message)
 
 
-def _validate_transient_loss(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec) -> None:
+def _validate_transient_loss(config: dict[str, Any]) -> None:
     """Validate the transient loss: the shared data-loss mapping and either exactly disabled physics or a complete physics block."""
     loss = _exact_mapping(config["loss"], _LOSS_KEYS, path="loss")
-    data = _validated_data_loss(loss, task=task)
+    data = _validated_data_loss(loss)
     physics = _as_mapping(loss["physics"], path="loss.physics")
     # 0 equals False, but the loss factory tests identity, so only a boolean may select disabled or enabled physics.
     if type(physics.get("enabled")) is not bool:
@@ -896,26 +806,31 @@ def _validate_transient_loss(config: dict[str, Any], *, task: domain.tasks.spec.
             _raise_config_error(f"loss.physics.time_scheme must be one of {schemes}, got {physics['time_scheme']!r}.")
         if type(physics["chi"]) is not int or physics["chi"] not in {0, 1}:
             _raise_config_error(f"loss.physics.chi must be the integer 0 or 1, got {physics['chi']!r}.")
-        physics["start_h"] = _non_negative_number(physics["start_h"], path="loss.physics.start_h")
+        physics["start_h"] = _resolve_start_hours(physics["start_h"], steps=config["data"]["time_steps_h"])
+        if all(physics[name]["target"] == 0 for name in _TRANSIENT_PHYSICS_WEIGHT_NAMES):
+            _raise_config_error("loss.physics is enabled with every term weight 0: weigh a term or set loss.physics to {enabled: false}.")
     config["loss"] = {"data": data, "physics": physics}
 
 
-def resolve_transient_stage_schedule(schedule: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve canonical transient epoch-allocation evidence."""
-    raw = _as_mapping(schedule, path="training.stage_schedule")
-    mode = raw.get("mode")
-    if mode == "matched_a1_b":
-        if set(raw) != {"mode", "budget_unit", "a0_budget_epochs"} or raw.get("budget_unit") != "supervised_transitions":
-            _raise_config_error("matched_a1_b stage_schedule must be exactly {mode, budget_unit: supervised_transitions, a0_budget_epochs}.")
-        if type(raw["a0_budget_epochs"]) is not int or raw["a0_budget_epochs"] < 1:
-            _raise_config_error("matched_a1_b a0_budget_epochs must be a positive integer.")
-        return dict(raw)
-    if mode != "stage_a_only" or set(raw) != {"mode", "budget_unit", "budget_epochs"} or raw.get("budget_unit") != "units":
-        _raise_config_error("training.stage_schedule must be matched_a1_b or exactly {mode: stage_a_only, budget_unit: units, budget_epochs}.")
-    total = raw.get("budget_epochs")
-    if type(total) is not int or total < 1:
-        _raise_config_error("training.stage_schedule.budget_epochs must be a positive integer.")
-    return dict(raw)
+def _resolve_start_hours(value: object, *, steps: Sequence[float]) -> dict[str, float | None]:
+    """Return ``loss.physics.start_h`` of the trained ``steps`` in their order; other steps are dropped, ``null`` never counts."""
+    if not isinstance(value, Mapping) or any(loss_factory.model_step_hours(name) is None for name in value):
+        _raise_config_error(f"loss.physics.start_h must map model steps, named such as dt_1 or dt_0p25, to hours, got {value!r}.")
+    hours = {name: None if at is None else _non_negative_number(at, path=f"loss.physics.start_h.{name}") for name, at in value.items()}
+    names = [loss_factory.model_step_name(step) for step in steps]
+    if missing := [name for name in names if name not in hours]:
+        _raise_config_error(f"loss.physics.start_h needs an entry for every trained model step, missing {missing}.")
+    if all(hours[name] is None for name in names):
+        _raise_config_error(f"loss.physics.start_h is null at every trained model step {names}, so the physics loss would never count.")
+    return {name: hours[name] for name in names}
+
+
+def _rollout_sampling(config: Mapping[str, Any]) -> datasets.contracts.transient.TransientSamplingSpec:
+    """Return the Train items of the rollout part: whole trajectories of a model with a hidden state, else windows of its length."""
+    sampling = datasets.contracts.transient.TransientSamplingSpec
+    if model_factory.carries_hidden_state(config["model"]["kind"]):
+        return sampling(mode="trajectory")
+    return sampling(mode="rollout_window", rollout_length_h=config["training"]["rollout"]["length_h"])
 
 
 def _resolve_temporal_config(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -940,37 +855,36 @@ def _resolve_time_steps(value: object) -> list[float]:
     return steps
 
 
+def _resolve_time_step_shares(value: object, *, steps: Sequence[float]) -> dict[str, float] | None:
+    """Return ``data.time_step_shares`` in the ascending order of ``steps``, or ``None`` for a run on every item of every step."""
+    if value is None:
+        return None
+    if len(steps) == 1:
+        _raise_config_error(f"data.time_step_shares must be null with the single model step {steps[0]} h, got {value!r}.")
+    names = [loss_factory.model_step_name(step) for step in steps]
+    if not isinstance(value, Mapping) or set(value) != set(names):
+        _raise_config_error(
+            f"data.time_step_shares must be null or give exactly the steps of data.time_steps_h a share, {names}, got {value!r}; "
+            "leave a step without a share out of data.time_steps_h."
+        )
+    for name in names:
+        if not 0 < _real_number(value[name]) < 1:
+            _raise_config_error(f"data.time_step_shares.{name} must be a share in (0, 1), got {value[name]!r}.")
+    total = math.fsum(value.values())
+    if not math.isclose(total, 1, rel_tol=0, abs_tol=1e-12):
+        _raise_config_error(f"data.time_step_shares must sum to 1, got {total}.")
+    return {name: float(value[name]) for name in names}
+
+
 def _require_whole_calls(sampling: Mapping[str, Any], *, steps: Sequence[float]) -> None:
-    """Require every ``temporal.sampling`` duration to be a whole number of calls of every model step."""
+    """Require the ``temporal.sampling`` window to be a whole number of calls of every model step."""
     spec = datasets.contracts.transient.TransientSamplingSpec.from_mapping(sampling)
     for step in steps:
         try:
-            spec.counts(step)
+            spec.window_calls(step)
         except ValueError as error:
             message = f"temporal.sampling at the model step {step} h: {error}"
             raise ConfigError(message) from error
-
-
-def _resolve_curriculum(value: object, *, rollout_length_h: float, steps: Sequence[float]) -> dict[str, Any]:
-    """Return a Stage-B curriculum in canonical hours; its horizons fit the rollout window and are whole calls of every step."""
-    curriculum = _exact_mapping(value, frozenset({"lengths_h", "milestone_fractions"}), path="training.curriculum")
-    lengths, fractions = curriculum["lengths_h"], curriculum["milestone_fractions"]
-    if (
-        not isinstance(lengths, list)
-        or not isinstance(fractions, list)
-        or any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in (*lengths, *fractions))
-    ):
-        _raise_config_error("training.curriculum.lengths_h and milestone_fractions must be lists of numbers.")
-    try:
-        resolved = RolloutCurriculum(lengths_h=tuple(lengths), milestone_fractions=tuple(float(item) for item in fractions))
-        for step in steps:
-            resolved.calls(step)
-    except (TypeError, ValueError) as error:
-        message = f"training.curriculum: {error}"
-        raise ConfigError(message) from error
-    if resolved.lengths_h[-1] > rollout_length_h + domain.time_axis.TIME_TOLERANCE_H:
-        _raise_config_error("training.curriculum.lengths_h must fit temporal.sampling.rollout_length_h.")
-    return resolved.as_dict()
 
 
 def _validate_next_state(model: Mapping[str, Any]) -> None:
@@ -982,13 +896,13 @@ def _validate_next_state(model: Mapping[str, Any]) -> None:
 
 
 def _validate_transient_extensions(config: dict[str, Any]) -> TransientTensorizerSpec:
-    """Resolve strict transient-only model steps, temporal, loader, and curriculum semantics; return the tensorizer they select.
+    """Resolve strict transient-only model steps and temporal semantics; return the tensorizer they select.
 
-    Every configured duration (``temporal.sampling`` and ``training.curriculum``) is in hours and must be a whole
-    number of model calls at every step of ``data.time_steps_h``, which is canonicalized ascending here.
+    The steps ``data.time_steps_h`` and their shares are canonicalized ascending here.
     """
     steps = _resolve_time_steps(config["data"]["time_steps_h"])
-    config["data"] = {**config["data"], "time_steps_h": steps}
+    shares = _resolve_time_step_shares(config["data"]["time_step_shares"], steps=steps)
+    config["data"] = {**config["data"], "time_steps_h": steps, "time_step_shares": shares}
     try:
         temporal = _resolve_temporal_config(_as_mapping(config["temporal"], path="temporal"))
         tensorizer = TransientTensorizerSpec.from_mapping(
@@ -998,127 +912,55 @@ def _validate_transient_extensions(config: dict[str, Any]) -> TransientTensorize
         msg = f"temporal/model_inputs: {error}"
         raise ConfigError(msg) from error
     config["temporal"] = temporal
-    training = _as_mapping(config["training"], path="training")
-    stage, arm = training.get("stage"), training.get("comparison_arm")
-    if stage not in {"a", "b"} or arm not in {"a0", "a1", "b"} or (stage == "a" and arm not in {"a0", "a1"}) or (stage == "b" and arm != "b"):
-        _raise_config_error("Transient training stage and comparison_arm are inconsistent.")
-    # Only Stage B draws rollout horizons, so only Stage B has a curriculum.
-    if stage == "a" and "curriculum" in training:
-        _raise_config_error("Stage A trains teacher-forced and draws no rollout horizon; only Stage B sets training.curriculum.")
-    # A0 trains for its budget in epochs of the full Train set; B and A1 for supervised transitions without an epoch cap.
-    required_training = {
-        *(("budget_epochs",) if arm == "a0" else ()),
-        "stage_schedule",
-        "stage",
-        "comparison_arm",
-        "units_per_update",
-        "memory_batch",
-        "weight_average",
-        *(("curriculum",) if stage == "b" else ()),
-        *(("start_state_noise",) if arm == "a0" else ()),
-        "teacher_handoff",
-    }
-    if set(training) not in (required_training, required_training | {"matched_a1_b"}):
-        _raise_config_error("Transient training keys do not match the curriculum contract.")
-    if arm == "a0":
-        # Only A0 perturbs its start states; B feeds itself its own errors and A1 repeats the plain teacher forcing.
-        training["start_state_noise"] = _non_negative_number(training["start_state_noise"], path="training.start_state_noise")
     _validate_next_state(config["model"])
-    schedule = resolve_transient_stage_schedule(_as_mapping(training["stage_schedule"], path="training.stage_schedule"))
-    matched_protocol = schedule["mode"] == "matched_a1_b"
-    if arm == "a0" and training["budget_epochs"] != schedule["a0_budget_epochs" if matched_protocol else "budget_epochs"]:
-        _raise_config_error("training.budget_epochs must equal the resolved stage_schedule allocation.")
     sampling = temporal["sampling"]
-    recurrent = model_factory.carries_hidden_state(config["model"]["kind"])
-    if recurrent != (sampling["mode"] == "trajectory"):
+    if sampling["mode"] != ("trajectory" if model_factory.carries_hidden_state(config["model"]["kind"]) else "one_step_transition"):
         _raise_config_error(
             "A recurrent model carries its hidden state through whole trajectories and requires temporal.sampling.mode='trajectory'; "
-            "stateless models train on one-step transitions or rollout windows."
+            "a stateless model trains teacher-forced on one-step transitions."
         )
-    if stage == "b" and sampling["mode"] == "one_step_transition":
-        _raise_config_error("Stage B self-feeds rollout windows and cannot use one-step sampling.")
-    if recurrent and sampling.get("rollout_length_h") is None:
-        _raise_config_error("Trajectory sampling requires rollout_length_h, the window across which its hidden state is carried.")
+    if sampling["mode"] == "trajectory" and "rollout_length_h" not in sampling:
+        _raise_config_error("Teacher-forced trajectory sampling requires rollout_length_h, the memory window its hidden state trains over.")
     _require_whole_calls(sampling, steps=steps)
-    curriculum = None if stage == "a" else _resolve_curriculum(training["curriculum"], rollout_length_h=sampling["rollout_length_h"], steps=steps)
-    handoff = training["teacher_handoff"]
-    if handoff is not None and (
-        not isinstance(handoff, Mapping)
-        or set(handoff) != {"source_run_name"}
-        or not isinstance(handoff["source_run_name"], str)
-        or not handoff["source_run_name"]
-    ):
-        _raise_config_error("training.teacher_handoff must be null or contain only source_run_name.")
-    requires_handoff = arm in {"b", "a1"}
-    if requires_handoff != (handoff is not None):
-        _raise_config_error("B and A1 require a teacher handoff; A0 forbids one.")
-    protocol = training.get("matched_a1_b")
-    if matched_protocol:
-        if (
-            arm not in {"a0", "b", "a1"}
-            or not isinstance(protocol, Mapping)
-            or set(protocol) != {"role", "receipt_source_run_name", "initialization", "lr_scale", *(("a0_units_per_update",) if arm == "a1" else ())}
-        ):
-            _raise_config_error("matched_a1_b requires its exact stage-owned protocol mapping.")
-        if protocol["role"] != arm or protocol["initialization"] != "a0_best_full_common_fresh_controller":
-            _raise_config_error("matched_a1_b role or branch initialization is invalid.")
-        if (arm == "a1") != (isinstance(protocol["receipt_source_run_name"], str) and bool(protocol["receipt_source_run_name"])):
-            _raise_config_error("matched_a1_b A1 must name its B receipt source, other stages must not.")
-        if not (protocol["lr_scale"] is None if arm == "a0" else is_positive_finite(protocol["lr_scale"])):
-            _raise_config_error("matched_a1_b B and A1 require a positive continuation lr_scale; A0 must not declare one.")
-    elif protocol is not None or arm != "a0":
-        _raise_config_error("Outside matched_a1_b, transient training is the stage-A-only A0 protocol.")
-    config["training"] = {
-        **training,
-        **({} if curriculum is None else {"curriculum": curriculum}),
-        "teacher_handoff": None if handoff is None else {"source_run_name": handoff["source_run_name"]},
-    }
     return tensorizer
 
 
-def apply_epoch_budget(raw: Mapping[str, Any], epochs: int | None) -> dict[str, Any]:
-    """Copy an authored request and apply an explicit budget in epochs of the full Train set.
-
-    Steady single-stage training uses ``training.budget_epochs``. A stage-A-only A0 run
-    sets ``training.budget_epochs`` and its schedule's together. A matched plan sets
-    A0's ``training.a0.budget_epochs`` K, which also sets B's K x N supervised transitions;
-    A1 stops at B's receipt. The budget names the run, so another budget is another run.
-    """
-    requested = copy.deepcopy(dict(raw))
-    if epochs is None:
-        return requested
-    if type(epochs) is not int or epochs < 1:
-        msg = "--epochs must be a positive integer."
-        raise ConfigError(msg)
-    training = _as_mapping(requested.get("training"), path="training")
-    schedule = training.get("stage_schedule")
-    if training.get("mode") == "matched_a1_b":
-        training["a0"] = {**_as_mapping(training.get("a0"), path="training.a0"), "budget_epochs": epochs}
-    elif isinstance(schedule, Mapping):
-        training["stage_schedule"] = {**schedule, "budget_epochs": epochs}
-        training["budget_epochs"] = epochs
-    else:
-        training["budget_epochs"] = epochs
-    requested["training"] = training
-    return requested
+def _validate_training_parts(config: dict[str, Any]) -> None:
+    """Validate the two parts of a drying training in place: the share that splits its length, the start-state noise and the self-fed rollout."""
+    training, steps = config["training"], config["data"]["time_steps_h"]
+    share_of_length(training["length"], training["normal_share"], path="training.normal_share")
+    noise = _non_negative_number(training["start_state_noise"], path="training.start_state_noise")
+    rollout = dict(training["rollout"])
+    for key in ("length_h", "lr_scale"):
+        if not is_positive_finite(rollout[key]):
+            _raise_config_error(f"training.rollout.{key} must be a positive finite number, got {rollout[key]!r}.")
+        rollout[key] = float(rollout[key])
+    if type(rollout["memory_batch"]) is not int or rollout["memory_batch"] < 1:
+        _raise_config_error(f"training.rollout.memory_batch must be a positive integer, got {rollout['memory_batch']!r}.")
+    try:
+        calls = max(domain.time_axis.steps_in(rollout["length_h"], step, label="training.rollout.length_h") for step in steps)
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+    # An update of a stateless model that is smaller than a window would cut every window before its end.
+    if training["normal_share"] < 1 and not model_factory.carries_hidden_state(config["model"]["kind"]) and training["units_per_update"] < calls:
+        _raise_config_error(
+            f"training.units_per_update {training['units_per_update']} must hold one whole rollout window: "
+            f"training.rollout.length_h {rollout['length_h']} h is {calls} transitions at the step {steps[0]} h."
+        )
+    config["training"] = {**training, "normal_share": float(training["normal_share"]), "start_state_noise": noise, "rollout": rollout}
 
 
 def apply_training_overrides(
     raw: Mapping[str, Any],
     *,
-    epochs: int | None = None,
+    length: int | None = None,
     train_dataset: str | None = None,
-    rollout_length_h: float | None = None,
-    lr_scale: float | None = None,
     revision: str | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    """Copy and bind explicit Dataset, matched-protocol, revision, seed and epoch-budget overrides.
+    """Copy and bind explicit length, Dataset, revision and seed overrides; resolution validates the settings.
 
-    ``rollout_length_h`` and ``lr_scale`` apply only to an authored matched plan: the B
-    window in hours (also its stride, offset 0) with its curriculum truncated to it, and the
-    continuation learning-rate factor shared by B and A1 for a paired sweep. Resolution
-    admits the window only as a whole multiple of every model step in ``data.time_steps_h``.
+    ``length`` replaces ``training.length``, the whole training's.
     ``revision`` names a deliberately separate output location for otherwise identical
     science and is stored as ``run.revision``. ``seed`` replaces ``run.seed`` so a replicate
     needs no further config file; it derives the layout and every seed-plan entry.
@@ -1137,33 +979,9 @@ def apply_training_overrides(
         requested["run"] = {**_as_mapping(requested.get("run", {}), path="run"), "seed": seed}
     if train_dataset is not None:
         requested["data"]["train_dataset"] = common.paths.validate_logical_name(train_dataset, label="--train-dataset")
-    matched = (
-        requested.get("task") == "transient_drying"
-        and isinstance(requested.get("training"), Mapping)
-        and (requested["training"].get("mode") == "matched_a1_b")
-    )
-    if not matched and any(value is not None for value in (rollout_length_h, lr_scale)):
-        raise ConfigError(MATCHED_TRAINING_FLAGS_MESSAGE)
-    if rollout_length_h is not None:
-        if not is_positive_finite(rollout_length_h):
-            msg = f"--rollout-length-h must be a positive finite duration in hours, got {rollout_length_h!r}."
-            raise ConfigError(msg)
-        hours = float(rollout_length_h)
-        stage_b = requested["training"]["b"]
-        stage_b["sampling"] = (
-            {"mode": "trajectory", "rollout_length_h": hours}
-            if stage_b["sampling"]["mode"] == "trajectory"
-            else {"mode": "rollout_window", "rollout_length_h": hours, "window_stride_h": hours, "window_offset_h": 0.0}
-        )
-        curriculum = stage_b["curriculum"]
-        lengths = sorted({float(length) for length in curriculum["lengths_h"] if length <= hours} | {hours})
-        curriculum["lengths_h"] = lengths
-        curriculum["milestone_fractions"] = [index / len(lengths) for index in range(len(lengths))]
-    # The matched plan resolver validates the value after binding; it is copied unchanged here.
-    if lr_scale is not None:
-        requested["training"]["b"]["lr_scale"] = lr_scale
-        requested["training"]["a1"]["lr_scale"] = lr_scale
-    return apply_epoch_budget(requested, epochs)
+    if length is not None:
+        requested["training"] = {**_as_mapping(requested.get("training"), path="training"), "length": length}
+    return requested
 
 
 def _validate_model(config: dict[str, Any], *, task: domain.tasks.spec.TaskSpec, tensorizer: TransientTensorizerSpec | None, saved: bool) -> None:
@@ -1200,14 +1018,17 @@ def _validate_semantics(config: dict[str, Any], *, task: domain.tasks.spec.TaskS
     if tensorizer is None:
         _validate_loss(config, task=task)
     else:
-        _validate_transient_loss(config, task=task)
+        _validate_transient_loss(config)
     _validate_runtime_sections(config, require_derived_tracking=saved)
+    if tensorizer is not None:
+        _validate_training_parts(config)
 
 
 def resolve_config(
     user_config: dict[str, Any],
     *,
     source: config_naming.ConfigSource,
+    trial: int | None = None,
     storage_root: Path | str | None = None,
     output_root: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -1220,7 +1041,10 @@ def resolve_config(
         Raw semantic experiment mapping.
     source : config_naming.ConfigSource
         Task, family and name of the YAML the mapping came from. The task must equal
-        the config task, and an experiment family's name must be the name its settings derive.
+        the config task; a source without a name takes the one its settings derive, an experiment
+        family's name must be that one.
+    trial : int or None, optional
+        Number of the trial of the study that ``source`` names.
     storage_root : Path or str or None, optional
         Explicit Dataset-reference and resolved-path root for controlled callers.
     output_root : Path or str or None, optional
@@ -1259,7 +1083,7 @@ def resolve_config(
         raise ConfigError(msg) from error
     if source.task != task_id:
         msg = (
-            f"Task config path mismatch for {source.family}/{source.name}: source task is {source.task!r}, "
+            f"Task config path mismatch for family {source.family}: source task is {source.task!r}, "
             f"but config task is {task_id!r}. Move the YAML or set its task to {source.task!r}."
         )
         raise ConfigError(msg)
@@ -1282,8 +1106,7 @@ def resolve_config(
         "training_sha256": learning.training.checkpoint.scientific_implementation_digest(task_id),
         "model_sha256": learning.training.checkpoint.model_implementation_digest(task_id),
     }
-    config_naming.validate_config_name(source, effective)
-    return _derive_layout(effective, source, a0_id=None, branch_id=None, stage=None, pair=None, trial=None)
+    return _derive_layout(effective, config_naming.named_source(source, effective), trial=trial)
 
 
 def validate_resolved_task_contract(config: Mapping[str, Any]) -> domain.tasks.spec.TaskSpec:
@@ -1333,10 +1156,9 @@ def validate_resolved_config(config: Mapping[str, Any], *, verify_layout_identit
     config : Mapping[str, Any]
         Fully resolved candidate, commonly loaded from a saved ``config.yaml``.
     verify_layout_identity : bool, optional
-        Recompute the layout identity (model label, ``a0_id`` against the allocation
-        digest of the config's own recorded ``producer`` evidence) with the running
-        identity functions. ``False`` keeps the structural checks only; use it where the
-        code that will execute the config is not yet known, never to admit execution.
+        Recompute the layout's model label with the running naming functions. ``False``
+        keeps the structural checks only; use it where the code that will execute the
+        config is not yet known, never to admit execution.
         Neither mode compares the recorded producer digests with the running code: a
         saved config stays valid under later code changes, and continuations compare
         those digests themselves.
@@ -1457,7 +1279,8 @@ def create_dataloaders_from_config(
     -------
     dict[str, Any]
         Train and validation (``eval``) loaders, the held-out loaders when requested, the admitted Train scaling,
-        its artifact, and resolved split membership.
+        its artifact, and resolved split membership. Of a drying run ``train`` serves the normal part and ``rollout``
+        the rollout part, ``None`` without one.
 
     Raises
     ------
@@ -1480,6 +1303,7 @@ def create_dataloaders_from_config(
     data_cfg = _as_mapping(config.get("data"), path="data")
     num_workers = _effective_num_workers(data_cfg["num_workers"])
     model_sha256 = config[_PRODUCER_KEY]["model_sha256"]
+    coarse_shares = datasets.contracts.grid.shares_by_stride(data_cfg["coarse_shares"])
     if task.id == "transient_drying":
         if held_out_loaders:
             msg = "Transient drying has no held-out loaders; its ID-test and OOD roles are evaluated only by the artifact step."
@@ -1493,29 +1317,45 @@ def create_dataloaders_from_config(
             pin_memory=data_cfg["pin_memory"],
             persistent_workers=data_cfg["persistent_workers"],
         )
-        loaders = datasets.runtime.transient_training.create_transient_training_loaders(
+        steps, step_shares = data_cfg["time_steps_h"], data_cfg["time_step_shares"]
+        training = config["training"]
+        part_loaders = functools.partial(
+            datasets.runtime.transient_training.create_transient_training_loaders,
             train_dataset_id=data_cfg["train_dataset"],
             material_ood_dataset_ids=data_cfg["material_ood_datasets"],
             train_subset=data_cfg["train_subset"],
             tensorizer=tensorizer,
-            train_sampling=datasets.contracts.transient.TransientSamplingSpec.from_mapping(config["temporal"]["sampling"]),
             loader_settings=settings,
-            units_per_update=config["training"]["units_per_update"],
-            memory_batch=config["training"]["memory_batch"],
+            units_per_update=training["units_per_update"],
             mirror=data_cfg["mirror"],
+            coarse_shares=coarse_shares,
             model_sha256=model_sha256,
             storage_root=dataset_storage_root(config),
             spatial_stride=data_cfg["spatial_stride"],
-            time_steps_h=tuple(data_cfg["time_steps_h"]),
+            time_steps_h=tuple(steps),
+            time_step_shares=None if step_shares is None else {step: step_shares[loss_factory.model_step_name(step)] for step in steps},
             loader_seed=seed_plan["loader"],
             worker_seed=seed_plan["worker"],
+        )
+        loaders = part_loaders(
+            train_sampling=datasets.contracts.transient.TransientSamplingSpec.from_mapping(config["temporal"]["sampling"]),
+            memory_batch=training["memory_batch"],
             saved_split=split_indices,
             scaling_artifact=scaling_artifact,
             startup_callback=startup_callback,
             split_persist_callback=split_persist_callback,
         )
+        # The rollout part reads the same Train cases, whose memory-mapped shards both parts share, under the same scaling.
+        rollout = (
+            part_loaders(
+                train_sampling=_rollout_sampling(config), memory_batch=training["rollout"]["memory_batch"], scaling_artifact=loaders.scaling_artifact
+            )
+            if training["normal_share"] < 1
+            else None
+        )
         return {
             "train": loaders.train,
+            "rollout": None if rollout is None else rollout.train,
             "eval": loaders.evaluation,
             "scaling": loaders.scaling,
             "scaling_artifact": loaders.scaling_artifact,
@@ -1528,7 +1368,6 @@ def create_dataloaders_from_config(
         material_ood_dataset_ids=tuple(data_cfg["material_ood_datasets"]),
         train_subset=data_cfg["train_subset"],
         flow_reference=data_cfg["flow_reference"],
-        inlet_pressure=data_cfg["inlet_pressure"],
         task=task,
         model_sha256=model_sha256,
         storage_root=dataset_storage_root(config),
@@ -1536,6 +1375,7 @@ def create_dataloaders_from_config(
         units_per_update=config["training"]["units_per_update"],
         memory_batch=config["training"]["memory_batch"],
         mirror=data_cfg["mirror"],
+        coarse_shares=coarse_shares,
         evaluation_batch_size=data_cfg["evaluation_batch_size"],
         num_workers=num_workers,
         pin_memory=data_cfg["pin_memory"],

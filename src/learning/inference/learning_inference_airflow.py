@@ -5,9 +5,11 @@ Responsibilities:
     Dataset planner, for one case or a batch
   - Convert each into steady model inputs and reference fields with the steady Dataset builder's own conversion
   - Refuse cases whose coordinate grid or stationary conditioning differs from the run's Train Dataset
-  - Predict each case's airflow on the full canonical grid with the run's model and Train scaling, refusing non-finite values
+  - Predict each case's airflow at the points of the loaded context's grid with its model and Train scaling and restore it to
+    the full canonical grid, refusing non-finite values
   - Return reference, prediction and error in u, v, p with the relative L2 per field of the shared case metric
-  - Time the predicting model call and, on request, warmed repetitions between device synchronizations
+  - Time the predicting model call between device synchronizations and the complete prediction around it, on request in
+    warmed repetitions too
 
 Design principles:
   - Admission, case ID, grid identity, conditioning check, field transforms, scaling, metric and floors are their
@@ -15,13 +17,13 @@ Design principles:
   - A batch is admitted and checked against the Train evidence once, before any prediction; the planner already
     requires one grid and one stationary conditioning of every case of a selection, so the Train check of the batch
     covers each case, and a per-case prediction refusal leaves the other admitted cases predictable
-  - Inference follows the steady artifact generator: the full canonical grid whatever the training stride, encoded
-    inputs, a forward in evaluation mode, decoded states
+  - Inference follows the steady artifact generator: the inputs at the grid points, encoded, a forward in evaluation
+    mode, decoded states, restored to the full canonical grid on which they are compared
   - Channels are selected by field name, never by position
 
 This module does NOT:
   - Load the run: ``learning.inference.context.load_steady_model`` owns that, once for many cases
-  - Select a spatial view: a consumer such as the transient inference selects its own grid
+  - Select a consumer's grid: the transient inference takes its own grid points of the restored airflow
   - Run the transient model or chain steady and transient inference
   - Publish artifacts, plots or any other file
 
@@ -50,6 +52,8 @@ import torch
 from src import datasets, domain, learning
 from src.datasets.packages import dataset_packages_selection as selection
 
+from . import learning_inference_grid as inference_grid
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
@@ -59,7 +63,7 @@ if TYPE_CHECKING:
 
     from .learning_inference import SteadyModelContext
 
-AIRFLOW_FIELDS: Final = ("u", "v", "p")
+AIRFLOW_FIELDS: Final[tuple[str, ...]] = ("u", "v", "p")
 _SELECTION_NAME: Final = "steady_airflow_case"
 
 
@@ -86,6 +90,8 @@ class CaseAirflow:
         Wall seconds of the predicting model call between device synchronizations.
     warmed_model_seconds : tuple[float, ...]
         Wall seconds of each timed repeated model call, empty unless repetitions were requested.
+    cold_case_seconds, warmed_case_seconds : float, tuple[float, ...]
+        Wall seconds of the same passes as a whole, from the case's full-grid inputs to its restored fields in host memory.
 
     """
 
@@ -99,6 +105,8 @@ class CaseAirflow:
     relative_l2: Mapping[str, float | None]
     cold_model_seconds: float
     warmed_model_seconds: tuple[float, ...]
+    cold_case_seconds: float
+    warmed_case_seconds: tuple[float, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,12 +165,24 @@ def _timed_forward(steady: SteadyModelContext, encoded_inputs: torch.Tensor) -> 
     return output, perf_counter() - started
 
 
+def predict_full_grid(steady: SteadyModelContext, inputs: torch.Tensor) -> tuple[torch.Tensor, float, float]:
+    """Return the physical full-grid predictions of a batch of full-grid host inputs, its model seconds and those of the complete prediction."""
+    started = perf_counter()
+    grid_inputs = inference_grid.at_grid_points(inputs, steady.grid).to(steady.device)
+    reference = steady.scaling.state_reference(grid_inputs)
+    encoded, model_seconds = _timed_forward(steady, steady.scaling.encode_inputs(grid_inputs, reference=reference))
+    decoded = steady.scaling.decode_state(encoded, reference=reference)
+    # The copy to the host waits for the device, so the clock contains the restoration.
+    restored = inference_grid.restore_full_grid(decoded, steady.grid).cpu()
+    return restored, model_seconds, perf_counter() - started
+
+
 def predict_admitted_airflow(steady: SteadyModelContext, case: AdmittedAirflowCase, *, warmup_passes: int = 0, repetitions: int = 0) -> CaseAirflow:
     """
-    Predict one admitted case on its full canonical grid and compare it with its COMSOL airflow.
+    Predict one admitted case at the points of the context's grid and compare the restored fields with its COMSOL airflow on the full canonical grid.
 
-    The first model call is the prediction and its cold time; ``warmup_passes`` untimed and ``repetitions`` timed
-    further calls of the same encoded input measure the warmed model-only time.
+    The first pass is the prediction and its cold times; ``warmup_passes`` untimed and ``repetitions`` timed further passes
+    over the same inputs measure the warmed times.
 
     Raises
     ------
@@ -177,16 +197,14 @@ def predict_admitted_airflow(steady: SteadyModelContext, case: AdmittedAirflowCa
     _shape, inputs, outputs, _metadata, _source = datasets.packages.generated_batch.interpret_admitted_source_case(
         case.admitted, package_case_id=case.package_case_id, task=steady_task
     )
-    model_inputs = inputs[[steady_task.input_names.index(name) for name in steady.input_names]].unsqueeze(0).to(steady.device)
+    model_inputs = inputs[[steady_task.input_names.index(name) for name in steady.input_names]].unsqueeze(0)
     steady.model.eval()
     with torch.no_grad():
-        state_reference = steady.scaling.state_reference(model_inputs)
-        encoded_inputs = steady.scaling.encode_inputs(model_inputs, reference=state_reference)
-        encoded, cold_seconds = _timed_forward(steady, encoded_inputs)
+        decoded, cold_seconds, cold_case_seconds = predict_full_grid(steady, model_inputs)
+        decoded = decoded[0]
         for _ in range(warmup_passes):
-            _timed_forward(steady, encoded_inputs)
-        warmed = tuple(_timed_forward(steady, encoded_inputs)[1] for _ in range(repetitions))
-        decoded = steady.scaling.decode_state(encoded, reference=state_reference)[0].cpu()
+            predict_full_grid(steady, model_inputs)
+        warmed = [predict_full_grid(steady, model_inputs)[1:] for _ in range(repetitions)]
     if not bool(torch.isfinite(decoded).all()):
         msg = f"Run {steady.run_name} predicts non-finite airflow for case {case.package_case_id}."
         raise ValueError(msg)
@@ -207,7 +225,9 @@ def predict_admitted_airflow(steady: SteadyModelContext, case: AdmittedAirflowCa
         error=prediction - reference,
         relative_l2=relative_l2,
         cold_model_seconds=cold_seconds,
-        warmed_model_seconds=warmed,
+        warmed_model_seconds=tuple(model_seconds for model_seconds, _case_seconds in warmed),
+        cold_case_seconds=cold_case_seconds,
+        warmed_case_seconds=tuple(case_seconds for _model_seconds, case_seconds in warmed),
     )
 
 

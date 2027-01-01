@@ -1,19 +1,17 @@
-"""Plot how models train and what they cost: training curves, study progress, learning curves and the break-even case count.
+"""Plot how models train and what they cost: training curves, study progress and the break-even case count.
 
 Responsibilities:
-  - Draw each stage's training loss per completed epoch and its validation objective at every validation point, marking the
-    selected checkpoint, with B and A1 continuing from their A0 handoff epoch
-  - Draw an Optuna study's trial values by outcome group and its best value so far as a step line, with the counts per group
-  - Reduce a learning-curve table to the median and the seed range per material, architecture and train size, and draw it
+  - Draw each run's training loss per completed epoch and its validation objective at every validation point, marking the
+    selected checkpoint and where a drying run's rollout part begins
+  - Draw the prediction seconds of a study's scored trials and the fastest within its limit so far, with the counts per outcome group
   - Pair per-case COMSOL and surrogate seconds into one cost per model and draw cumulative COMSOL against surrogate cost with
     the break-even case count
 
 Design principles:
-  - Colour comes from ``plots.series.resolve_styles``; in training curves and the break-even a run takes the colour the
-    evaluation comparison gives it when given, and a training curve's line style is the stage (A0 and steady solid, B dashed,
-    A1 dash-dot)
+  - Colour comes from ``plots.series.resolve_styles``; in training curves and the break-even a run takes the colour and line
+    style the evaluation comparison gives it when given
   - A positive axis spanning less than a decade stays linear with plain decimal ticks
-  - Histories are read only through ``run_discovery.stage_history``; this module never opens run files
+  - Histories are read only through ``run_discovery.training_history``; this module never opens run files
   - Break-even n* = (C_gen + C_train) / (t_c - t_s) with C_gen = t_c x train cases; a surrogate not faster per case never breaks even
   - Values that cannot be drawn on the chosen axes raise ``ValueError`` instead of being clipped or dropped
 
@@ -27,20 +25,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
-import pandas as pd
 from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 from matplotlib.ticker import ScalarFormatter
 
-from src.analysis.evaluation import evaluation_run_discovery as run_discovery
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_layout as layout
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
 from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.presentation import analysis_field_labels as field_labels
-from src.analysis.presentation import analysis_visual_semantics as visual_semantics
 from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 from src.analysis.ui import analysis_ui_plot_layout as shared_layout
 
@@ -51,21 +45,19 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
-_STAGE_LINESTYLES: Final = {"steady": "-", "A0": "-", "B": "--", "A1": "-."}
+    from src.analysis.evaluation import evaluation_run_discovery as run_discovery
+
 _LOSS_KEY: Final = "train/loss_total"
 _ELIGIBLE_KEY: Final = "validation/eligible"
 _SELECTED_MARKER_SIZE: Final = 13.0
 _VALIDATION_MARKER_SIZE: Final = 3.5
-# Outcome groups of the study curve: finished trials trained to their budget (a duplicate reuses a completed training).
+# Outcome groups of the study curve; only a scored trial has a value, and the draw of a repeated one belongs to a later trial.
 STUDY_GROUPS: Final[Mapping[str, tuple[str, ...]]] = {
-    "Finished": run_discovery.STUDY_FINISHED_STATUSES,
-    "Pruned": ("pruned", "nonfinite_pruned", "oom_pruned", "duplicate_pruned"),
-    "Not eligible": ("no_eligible_checkpoint",),
-    "Diverged": ("diverged",),
+    "Scored": ("scored",),
+    "Without a value": ("diverged", "no_eligible_checkpoint", "no_finite_error", "no_room"),
+    "Repeated": ("waiting_for_ada", "killed", "interrupted", "failed"),
 }
-_STUDY_STYLES: Final = {"Finished": ("o", "#0072B2"), "Pruned": ("x", "#7F7F7F"), "Not eligible": ("^", "#E69F00"), "Diverged": ("v", "#D62728")}
-LEARNING_CURVE_COLUMNS: Final = ("material", "architecture", "train_cases_per_material", "seed", "error")
-_BAND_ALPHA: Final = 0.2
+_SWITCH_LINE: Final[Mapping[str, Any]] = {"linestyle": ":", "linewidth": 1.2}  # where a run's rollout part begins
 _SECONDS_PER_HOUR: Final = 3600.0
 _BREAK_EVEN_SPAN: Final = 2.0  # the cost axis runs to twice the largest break-even (or train) case count
 _BREAK_EVEN_PANEL_IN: Final = (4.2, 3.0)  # one panel of several, as ``panel_figure`` sizes it by default
@@ -195,34 +187,33 @@ def _objective_label(objective_id: str, direction: str) -> str:
     return f"{label} [{field_labels.display_unit('1')}]\n({'lower' if direction == 'minimize' else 'higher'} is better)"
 
 
-def validation_positions(history: run_discovery.StageHistory) -> np.ndarray:
+def validation_positions(history: run_discovery.TrainingHistory) -> np.ndarray:
     """
-    Return the epoch position of every validation record on the shared axis.
+    Return the epoch position of every validation record.
 
-    A validation sits at its stage's start epoch plus the completed epochs before it and the share of its own epoch's optimizer
-    steps: the global step is interpolated between the steps at the ends of the completed epochs (0 at the stage start).
+    A validation sits at the completed epochs before it and the share of its own epoch's optimizer steps: the global step is
+    interpolated between the steps at the ends of the completed epochs (0 at the start).
     """
     ends = np.array([0.0, *(record["global_step"] for record in history.epochs)])
     steps = np.array([record["global_step"] for record in history.validations], dtype=float)
-    return history.start_epoch + np.interp(steps, ends, np.arange(ends.size, dtype=float))
+    return np.interp(steps, ends, np.arange(ends.size, dtype=float))
 
 
 def plot_training_curves(
-    histories: Mapping[str, run_discovery.StageHistory],
+    histories: Mapping[str, run_discovery.TrainingHistory],
     *,
     styles: series.SeriesStyles | None = None,
     models: Sequence[str] = (),
 ) -> Figure:
     """
-    Plot the training loss per epoch and the validation objective per validation point of every labelled stage.
+    Plot the training loss per epoch and the validation objective per validation point of every labelled run.
 
     The left panel draws ``train/loss_total`` at the end of every completed epoch, the right one the objective at every
-    eligible validation point (a point) and at the selected checkpoint (a star). The x axis is the epoch counted from the
-    start of A0 (or of the steady run): B and A1 continue from their A0 handoff epoch. An ineligible validation's value
-    is not bound to the checkpoint, so it is not drawn; the note counts such validations. A stage's colour is its run's:
-    ``styles`` (by history label) gives the colours the evaluation views of the same comparison use; without it every stage
-    run is its own series. The line style is always the stage. The title ends with the short labels ``models`` of the compared
-    runs (``layout.models_suffix``).
+    eligible validation point (a point) and at the selected checkpoint (a star). A dotted line in the run's colour marks where
+    its rollout part begins; the normal part is before it. An ineligible validation's value is not bound to the checkpoint, so
+    it is not drawn; the note counts such validations. ``styles`` (by history label) gives the colours and line styles the
+    evaluation views of the same comparison use; without it every run is its own series. The title ends with the short labels
+    ``models`` of the compared runs (``layout.models_suffix``).
 
     Raises
     ------
@@ -235,11 +226,11 @@ def plot_training_curves(
         raise ValueError(message)
     objectives = {(item.objective_id, item.objective_direction) for item in histories.values()}
     if len(objectives) != 1:
-        message = f"Training curves compare stages of one validation objective; got {sorted(objectives)}."
+        message = f"Training curves compare runs of one validation objective; got {sorted(objectives)}."
         raise ValueError(message)
     ((objective_id, direction),) = objectives
     objective_key = f"id/{objective_id}"
-    if styles is None:  # each stage is its own run, as in the evaluation views, where B and A1 differ by checkpoint
+    if styles is None:
         styles = series.resolve_styles([_entity(label, item.model_family, item.run_name) for label, item in histories.items()])
     elif missing := sorted(set(histories).difference(styles)):
         message = f"Training-curve styles lack the histories {missing}."
@@ -251,9 +242,12 @@ def plot_training_curves(
     objectives_drawn: list[float] = []
     ineligible = 0
     for label, history in histories.items():
-        color, linestyle = styles[label].color, _STAGE_LINESTYLES[history.stage]
+        color, linestyle = styles[label].color, styles[label].linestyle
         loss = [record[_LOSS_KEY] for record in history.epochs]
-        loss_axis.plot([history.start_epoch + record["epoch"] for record in history.epochs], loss, color=color, linestyle=linestyle)
+        loss_axis.plot([record["epoch"] for record in history.epochs], loss, color=color, linestyle=linestyle)
+        if history.rollout_start is not None:
+            for axis in axes[0]:  # a reference line: the key clears it without counting it as data extent
+                axis.axvline(history.rollout_start, color=color, gid=figure_layout.REFERENCE_GID, **_SWITCH_LINE)
         placed = list(zip(validation_positions(history), history.validations, strict=True))
         # The validator binds the objective only of an eligible validation; the selected point is always eligible.
         drawn = [(float(x), record[objective_key]) for x, record in placed if record[_ELIGIBLE_KEY] == 1.0]
@@ -271,11 +265,15 @@ def plot_training_curves(
     loss_axis.set_ylabel(f"Total training loss [{field_labels.display_unit('1')}]")
     objective_axis.set_ylabel(_objective_label(objective_id, direction))
     for axis in axes[0]:
-        axis.set_xlabel("Epoch from the start of A0" if any(item.stage != "steady" for item in histories.values()) else "Epoch")
+        axis.set_xlabel("Epoch")
         axis.grid(True, linestyle="--", alpha=0.3)
-    selected_handle = Line2D([], [], marker="*", markersize=_SELECTED_MARKER_SIZE, color="white", markeredgecolor="black", linestyle="none")
-    figure_layout.add_legend(figure, axes, [*handles, selected_handle], [*histories, "Selected checkpoint"])
-    note = "Line style: stage (steady and A0 solid, B dashed, A1 dash-dot); points: validations; B and A1 start at the A0 handoff"
+    keys = [*handles, Line2D([], [], marker="*", markersize=_SELECTED_MARKER_SIZE, color="white", markeredgecolor="black", linestyle="none")]
+    labels = [*histories, "Selected checkpoint"]
+    if any(item.rollout_start is not None for item in histories.values()):
+        keys.append(Line2D([], [], color="grey", **_SWITCH_LINE))
+        labels.append("Start of the rollout part")
+    figure_layout.add_legend(figure, axes, keys, labels)
+    note = "Points: validations"
     skipped = [f"{ineligible} ineligible validation{'s' if ineligible > 1 else ''} not drawn"] if ineligible else []
     figure_layout.set_figure_title(figure, axes, "Training curves" + layout.models_suffix(models), note=layout.series_note(styles, note, *skipped))
     return figure
@@ -291,113 +289,37 @@ def study_counts(summary: run_discovery.StudySummary) -> tuple[dict[str, int], d
 
 def plot_study_curve(summary: run_discovery.StudySummary) -> Figure:
     """
-    Plot every trial's objective value by outcome group over its trial number and the best value so far as a step line.
+    Plot the seconds per case of every scored trial over its number and the fastest within the error limit so far as a step line.
 
-    Trials without a value (most pruned or diverged ones) have no point; the note counts every group and every other status.
+    Trials without a value have no point; the note counts every group and every other status.
 
     Raises
     ------
     ValueError
-        If no trial has an objective value.
+        If no trial has a value.
 
     """
-    groups = {status: group for group, statuses in STUDY_GROUPS.items() for status in statuses}
     best = [(trial.number, trial.best_so_far) for trial in summary.trials if trial.best_so_far is not None]
-    valued = [trial for trial in summary.trials if trial.value is not None]
+    valued = [(trial.number, trial.value) for trial in summary.trials if trial.value is not None]
     if not valued:
-        message = f"No trial of study {summary.study_name!r} has an objective value."
+        message = f"No trial of study {summary.study_name!r} has a value."
         raise ValueError(message)
     figure, axes = figure_layout.panel_figure(1, 1, panel_in=(6.4, 3.6))
     axis = axes[0, 0]
     grouped, other = study_counts(summary)
-    handles: list[Artist] = []
-    labels: list[str] = []
-    for group, (marker, color) in _STUDY_STYLES.items():
-        members = [trial for trial in valued if groups.get(trial.status) == group]
-        if members:
-            numbers, values = [trial.number for trial in members], [trial.value for trial in members]
-            handles.append(axis.scatter(numbers, values, marker=marker, color=color, s=18, zorder=2))
-            labels.append(f"{group} ({grouped[group]})")
+    handles: list[Artist] = [axis.scatter(*zip(*valued, strict=True), color="#0072B2", s=18, zorder=2)]
+    labels = ["Scored trial"]
     if best:
         (step,) = axis.step(*zip(*best, strict=True), where="post", color="black", linewidth=1.2)
         handles.append(step)
-        labels.append("Best so far")
+        labels.append("Fastest within the limit so far")
     axis.set_xlabel("Trial number")
-    axis.set_ylabel(_objective_label(summary.objective_id, summary.direction))
+    axis.set_ylabel("Prediction time per case [s]\n(lower is better)")
     axis.grid(True, linestyle="--", alpha=0.3)
     figure_layout.add_legend(figure, axes, handles, labels)
     counts = ", ".join(f"{group.lower()} {count}" for group, count in grouped.items())
     rest = "; other: " + ", ".join(f"{status} {count}" for status, count in other.items()) if other else ""
     figure_layout.set_figure_title(figure, axes, f"Study progress: {summary.study_name}", note=f"Trials: {counts}{rest}")
-    return figure
-
-
-def learning_curve_statistics(frame: pd.DataFrame) -> pd.DataFrame:
-    """
-    Return the median, minimum, maximum and count of the error over seeds per material, architecture and train size.
-
-    ``frame`` has one row per run with ``LEARNING_CURVE_COLUMNS``; errors must be finite and positive (log axes), train sizes
-    positive integers, and every (material, architecture, train size, seed) unique.
-
-    Raises
-    ------
-    ValueError
-        If a column is missing or a value or row violates the rules above.
-
-    """
-    missing = [column for column in LEARNING_CURVE_COLUMNS if column not in frame.columns]
-    if missing:
-        message = f"Learning-curve frame lacks the columns {missing}."
-        raise ValueError(message)
-    errors = pd.to_numeric(frame["error"], errors="coerce").to_numpy(dtype=float)
-    sizes = frame["train_cases_per_material"]
-    if not (np.isfinite(errors).all() and (errors > 0.0).all()):
-        message = "Learning-curve errors must be finite and positive."
-        raise ValueError(message)
-    if not all(isinstance(size, int | np.integer) and not isinstance(size, bool) and size >= 1 for size in sizes):
-        message = "Learning-curve train sizes must be positive integers."
-        raise ValueError(message)
-    keys = ["material", "architecture", "train_cases_per_material"]
-    if frame.duplicated([*keys, "seed"]).any():
-        message = "Learning-curve frame repeats a seed of one material, architecture and train size."
-        raise ValueError(message)
-    statistics = frame.groupby(keys, sort=False)["error"].agg(median="median", low="min", high="max", seeds="count")
-    return statistics.reset_index().sort_values(keys, kind="stable", ignore_index=True)
-
-
-def plot_learning_curve(frame: pd.DataFrame, *, error_label: str) -> Figure:
-    """
-    Plot the error over train cases per material: one panel per material, one line per architecture with its seed band.
-
-    The line is the median over seeds and the band runs from the smallest to the largest seed error, both on log axes
-    (base 2 for the nested train sizes). ``error_label`` names the error with its unit on the y axis.
-    """
-    statistics = learning_curve_statistics(frame)
-    materials = list(dict.fromkeys(frame["material"]))
-    architectures = list(dict.fromkeys(frame["architecture"]))
-    styles = series.resolve_styles([_entity(architecture, architecture, architecture) for architecture in architectures])
-    figure, axes = figure_layout.panel_figure(1, len(materials), sharey="row")
-    handles: dict[str, Artist] = {}
-    for axis, material in zip(axes[0], materials, strict=True):
-        for architecture in architectures:
-            rows = statistics[(statistics["material"] == material) & (statistics["architecture"] == architecture)]
-            if rows.empty:
-                continue
-            color = styles[architecture].color
-            (line,) = axis.plot(rows["train_cases_per_material"], rows["median"], color=color, marker="o", markersize=4)
-            axis.fill_between(rows["train_cases_per_material"], rows["low"], rows["high"], color=color, alpha=_BAND_ALPHA, linewidth=0)
-            handles.setdefault(visual_semantics.architecture_label(architecture), line)
-        axis.set_xscale("log", base=2)
-        figure_layout.set_log_scale(axis, "y")
-        axis.set_xlabel("Train cases per material")
-        axis.grid(True, which="both", linestyle="--", alpha=0.3)
-        figure_layout.set_panel_title(axis, display_labels.material_display_label(str(material)))
-    figure_layout.label_rows_once(axes, error_label)
-    band = Patch(color="grey", alpha=_BAND_ALPHA)
-    figure_layout.add_legend(figure, axes, [*handles.values(), band], [*handles, "Seed range (min to max)"])
-    seeds = statistics["seeds"]
-    note = f"Line: median over seeds; band: smallest to largest seed error; {seeds.min()} to {seeds.max()} seeds per point"
-    figure_layout.set_figure_title(figure, axes, "Learning curve", note=note)
     return figure
 
 

@@ -34,9 +34,11 @@ if TYPE_CHECKING:
 
 def drift_training_code(monkeypatch: pytest.MonkeyPatch, task: str) -> None:
     """Make the running training digest of ``task`` differ from every digest a run recorded before this call."""
-    projections = learning.training.checkpoint.TRAINING_PROJECTIONS
-    drifted = common.code_identity.CodeProjection(name=projections[task].name, files=("common/common_names.py",))
-    monkeypatch.setitem(projections, task, drifted)
+    checkpoint = learning.training.checkpoint
+    drifted = common.code_identity.CodeProjection(name=checkpoint.TRAINING_PROJECTIONS[task].name, files=("common/common_names.py",))
+    monkeypatch.setitem(checkpoint.TRAINING_PROJECTIONS, task, drifted)
+    # a process computes each digest once, so the changed code needs a function without the earlier result
+    monkeypatch.setattr(checkpoint, "scientific_implementation_digest", checkpoint.scientific_implementation_digest.__wrapped__)
 
 
 def resume_training(**arguments: Any) -> dict[str, Any]:
@@ -46,17 +48,17 @@ def resume_training(**arguments: Any) -> dict[str, Any]:
     Like an attempt it loads and restores the checkpoint once, and the global random streams move before the loop starts.
     """
     payload = torch.load(arguments["save_dir"] / "last_checkpoint.pt", map_location="cpu", weights_only=False)
+    part = next(part for part in arguments["parts"] if part.name == payload["training_part"])
     learning.training.checkpoint.restore_checkpoint(
         payload,
         expected_identity=arguments["checkpoint_identity"],
         model=arguments["model"],
         optimizer=arguments["optimizer"],
-        scheduler=arguments.get("scheduler"),
+        scheduler=part.scheduler,
         loss=arguments["train_loss"],
-        train_loader=arguments["train_loader"],
+        train_loader=part.loader,
         budget=arguments["budget"],
         adapter=arguments.get("adapter"),
-        adapter_expected=arguments.get("adapter") is not None,
         weight_average=arguments.get("weight_average"),
     )
     random.seed(0)

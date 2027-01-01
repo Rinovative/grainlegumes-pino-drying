@@ -4,6 +4,7 @@ Responsibilities:
   - Validate one repository-relative configured COMSOL template path
   - Derive and parse the adjacent SHA-256 sidecar
   - Bind the expected digest to the exact template bytes
+  - Read the global parameters of a template from its dmodel.xml model tree
   - Read the named expressions and Global Equations ODEs from a resolved template's dmodel.xml model tree
 
 Design principles:
@@ -102,6 +103,30 @@ def _comsol_string_list(value: str | None, *, label: str) -> tuple[str, ...]:
     return items
 
 
+def _read_model_tree(template: ResolvedTemplateIdentity) -> ET.Element:
+    """Parse the ``dmodel.xml`` model tree of one template whose bytes still match the resolved digest."""
+    path = template.absolute_path
+    if common.serialization.cached_file_sha256(path) != template.sha256:
+        message = f"COMSOL template changed after its SHA-256 was resolved, expected {template.sha256}: {path}"
+        raise ValueError(message)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            # The template is a repository file bound by its sidecar digest, not foreign input.
+            return ET.fromstring(archive.read("dmodel.xml"))  # noqa: S314
+    # LookupError covers both a missing dmodel.xml member (KeyError) and a declared encoding Python does not know;
+    # NotImplementedError covers a zip feature zipfile lacks, such as the member's compression method.
+    except (OSError, LookupError, NotImplementedError, zipfile.BadZipFile, ET.ParseError) as error:
+        message = f"COMSOL template has no readable dmodel.xml model tree: {path}"
+        raise ValueError(message) from error
+
+
+def read_template_parameters(template: ResolvedTemplateIdentity) -> dict[str, str]:
+    """Return the expression of every global parameter of one resolved template, whose bytes must match its digest."""
+    # The other expression lists of the model tree, such as variables, sit outside this node; parameter groups sit deeper in it.
+    declared = _read_model_tree(template).findall(".//ModelParam[@tag='param']/expressions")
+    return {element.get("name", ""): element.get("expr", "") for element in declared}
+
+
 def read_template_formulas(template: ResolvedTemplateIdentity) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[dict[str, str], ...]]]:
     """
     Read the named expressions and Global Equations ODEs of one resolved COMSOL template.
@@ -131,18 +156,7 @@ def read_template_formulas(template: ResolvedTemplateIdentity) -> tuple[dict[str
 
     """
     path = template.absolute_path
-    if common.serialization.cached_file_sha256(path) != template.sha256:
-        message = f"COMSOL template changed after its SHA-256 was resolved, expected {template.sha256}: {path}"
-        raise ValueError(message)
-    try:
-        with zipfile.ZipFile(path) as archive:
-            # The template is a repository file bound by its sidecar digest, not foreign input.
-            model = ET.fromstring(archive.read("dmodel.xml"))  # noqa: S314
-    # LookupError covers both a missing dmodel.xml member (KeyError) and a declared encoding Python does not know;
-    # NotImplementedError covers a zip feature zipfile lacks, such as the member's compression method.
-    except (OSError, LookupError, NotImplementedError, zipfile.BadZipFile, ET.ParseError) as error:
-        message = f"COMSOL template has no readable dmodel.xml model tree: {path}"
-        raise ValueError(message) from error
+    model = _read_model_tree(template)
     expressions: dict[str, list[str]] = {}
     for element in model.iter("expressions"):
         expressions.setdefault(element.get("name", ""), []).append(element.get("expr", ""))

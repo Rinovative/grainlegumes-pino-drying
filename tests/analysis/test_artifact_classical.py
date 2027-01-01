@@ -165,16 +165,16 @@ def test_a_setting_that_fails_keeps_its_message_and_the_other_its_result_and_clo
     np.testing.assert_array_equal(states["fast"], undisturbed["fast"])
 
 
-def test_a_singular_or_non_finite_airflow_fails_both_settings_and_a_backflow_is_refused_by_the_drying() -> None:
-    """A NaN permeability has no factorization, a NaN inlet pressure a solution without a finite value; backflow is an airflow D cannot dry with."""
+def test_a_singular_or_non_finite_airflow_fails_both_settings_and_a_reversed_one_is_refused_by_the_drying() -> None:
+    """A NaN permeability has no factorization, a NaN inlet pressure a solution without a finite value; D cannot dry with air that only goes back."""
     problem = _flow_problem()
     for changed in ({"Kxx": np.full_like(problem.Kxx, np.nan)}, {"inlet_pressure": np.full_like(problem.x, np.nan)}):
         evidence, states, seconds = _solve(flow_problem=replace(problem, **changed))
         assert all(item["reason"].startswith("airflow_solve_failed: ") for item in evidence.values())
         assert (set(evidence), states, seconds) == ({"fast", "accurate"}, {}, {})
 
-    evidence, states, seconds = _solve(flow_problem=replace(problem, inlet_pressure=200.0 - 400.0 * problem.x))
-    refused = "drying_solve_failed: Backflow through the inlet or outlet is not covered by the drying solver."
+    evidence, states, seconds = _solve(flow_problem=replace(problem, inlet_pressure=-problem.inlet_pressure))
+    refused = "drying_solve_failed: No air passes from the inlet to the outlet."
     assert evidence == {name: {"reason": refused, "target": None} for name in ("fast", "accurate")}
     assert (states, seconds) == ({}, {})
 

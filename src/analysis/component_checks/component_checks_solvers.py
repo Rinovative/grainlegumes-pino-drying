@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Turn reference cases into solver problems
-  - Tabulate solver error, wall time and water-balance gap per case and setting
-  - Solve every case mirrored from left to right and report the largest relative difference to the mirrored solution
+  - Tabulate solver error and wall time per case, of the flow on every training grid, of the drying per setting with its water-balance gap
+  - Solve every case mirrored from left to right on every training grid and report the largest relative difference to the mirrored solution
   - Measure what a model step loses because it sees the inlet only as start value, end value and mean, from the start hours of
     training, and give full start hours apart from those between
   - Hold the measured moisture profile of one ventilated rapeseed column and solve that column with the present rapeseed record
@@ -36,6 +36,7 @@ from src.analysis import classical_solvers
 from src.domain.physics import domain_physics_transient_drying as physics
 
 from . import component_checks_drying as drying
+from . import component_checks_sources as sources
 from . import component_checks_spectral as spectral
 from . import component_checks_steady as steady
 
@@ -44,10 +45,9 @@ if TYPE_CHECKING:
 
     from .component_checks_sources import SteadyReference, TransientReferenceCase
 
-FLOW_STRIDES: Final = (1, 2)
 MIRROR_HOURS: Final = 6.0
+INLET_STRIDE: Final = 10
 _FLOW_MIRROR_SIGNS: Final = np.array([1.0, -1.0, 1.0])[:, None, None]
-_INLET_STRIDE: Final = 10
 _INLET_STEP_H: Final = 0.25
 _INLET_STARTS: Final = 8
 # Rapeseed test 4 of Sharma and Muir (1974, Canadian Agricultural Engineering 16(1), 41-44; ``rapeseed_column_sharma_muir_1974`` in sources.yaml):
@@ -98,7 +98,7 @@ def _relative(value: np.ndarray, reference: np.ndarray) -> float:
 
 def flow_solver_errors(reference: SteadyReference) -> pd.DataFrame:
     """
-    Solve every steady case per stride and mirrored.
+    Solve every steady case on every training grid and mirrored.
 
     Returns
     -------
@@ -110,7 +110,7 @@ def flow_solver_errors(reference: SteadyReference) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for index, case_id in enumerate(reference.case_ids):
         problem, target = flow_problem(reference, index), reference.outputs[index].numpy().astype(np.float64)
-        for stride in FLOW_STRIDES:
+        for stride in sources.TRAINING_GRIDS:
             began = time.perf_counter()
             solution = classical_solvers.flow.solve_flow(problem, stride=stride)
             seconds = time.perf_counter() - began
@@ -123,15 +123,13 @@ def flow_solver_errors(reference: SteadyReference) -> pd.DataFrame:
 
 def drying_solver_errors(case: TransientReferenceCase) -> pd.DataFrame:
     """
-    Solve one drying case per setting, and its first hours mirrored.
+    Solve one drying case per setting.
 
     Returns
     -------
     pandas.DataFrame
         Rows with ``case``, the setting, ``seconds``, the RMSE of every state in physical units over all nodes and whole hours after
-        the start, ``balance_gap``, and ``mirror``, the largest L2 difference of a state between the solution of the mirrored case
-        and the mirrored solution over the first :data:`MIRROR_HOURS`, :func:`component_checks_steady.relative_to` the state's
-        variation. The solver returns float32, so a mirror difference below that resolution reads zero.
+        the start, and ``balance_gap``.
 
     """
     problem = drying_problem(case)
@@ -143,14 +141,31 @@ def drying_solver_errors(case: TransientReferenceCase) -> pd.DataFrame:
         began = time.perf_counter()
         solution = classical_solvers.drying.solve_drying(problem, end_h=end_h, **options)
         seconds = time.perf_counter() - began
-        rmse = np.sqrt(np.square(solution.states[1:] - target).mean(axis=(0, 2, 3)))
-        mirror_h = min(MIRROR_HOURS, end_h)
-        mirrored = classical_solvers.drying.solve_drying(problem.mirrored(), end_h=mirror_h, **options).states[..., ::-1].astype(np.float64)
-        straight = solution.states[: len(mirrored)].astype(np.float64)
-        parts = (mirrored - straight, straight - straight.mean(axis=(0, 2, 3), keepdims=True))
+        rmse = dict(zip(case.states, np.sqrt(np.square(solution.states[1:] - target).mean(axis=(0, 2, 3))).tolist(), strict=True))
+        rows.append({"case": case.case_id, **options, "seconds": seconds, **rmse, "balance_gap": solution.balance_gap})
+    return pd.DataFrame(rows)
+
+
+def drying_mirror_differences(case: TransientReferenceCase) -> pd.DataFrame:
+    """
+    Solve the first hours of one drying case and of its mirror image on every training grid.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Rows with ``case``, ``stride`` and ``mirror``, the largest L2 difference of a state between the solution of the mirrored case and the
+        mirrored solution over the first :data:`MIRROR_HOURS` in steps of 1 h, :func:`component_checks_steady.relative_to` the state's
+        variation. The solver returns float32, so a mirror difference below that resolution reads zero.
+
+    """
+    problem, end_h = drying_problem(case), min(MIRROR_HOURS, float(np.floor(case.time_hours[-1])))
+    rows: list[dict[str, object]] = []
+    for stride in sources.TRAINING_GRIDS:
+        solutions = [classical_solvers.drying.solve_drying(item, end_h=end_h, stride=stride) for item in (problem, problem.mirrored())]
+        straight, mirrored = (solution.states.astype(np.float64) for solution in solutions)
+        parts = (mirrored[..., ::-1] - straight, straight - straight.mean(axis=(0, 2, 3), keepdims=True))
         difference, variation = (np.sqrt(np.square(part).sum(axis=(0, 2, 3))) for part in parts)
-        measured = {"seconds": seconds, **dict(zip(case.states, rmse.tolist(), strict=True)), "balance_gap": solution.balance_gap}
-        rows.append({"case": case.case_id, **options, **measured, "mirror": float(steady.relative_to(difference, variation).max())})
+        rows.append({"case": case.case_id, "stride": stride, "mirror": float(steady.relative_to(difference, variation).max())})
     return pd.DataFrame(rows)
 
 
@@ -167,14 +182,17 @@ def _step_inlet(
     """
     Return the inlet of one model step rebuilt from its start value, end value and exact mean, with the time counted from its start.
 
-    The first step has a known shape, as Generation builds it: on the start ramp T and the relative humidity are linear and omega follows
-    from them, after it T and omega are linear, and the mean gives the air at the end of the ramp. Every later step is the parabola with
-    the three numbers, whose mean is that of its nodes. None where no humidity at the end of the ramp gives the mean, or where Generation
-    could not draw the rebuilt air: T and omega are positive and the relative humidity lies inside (0, 1), at the nodes and between them.
+    A first step without a knot after the start ramp has a known shape, as Generation builds it: on the ramp T and the relative humidity
+    are linear and omega follows from them, after it T and omega are linear, and the mean gives the air at the end of the ramp. A later
+    step that starts on a knot of the plan and holds one more has one unknown, which the mean gives, so it is exact. Every other step
+    leaves knots open and is the parabola with the three numbers, whose mean is that of its nodes. None where Generation could not draw
+    the rebuilt air: T and omega are positive and the relative humidity lies inside (0, 1), at the nodes and between them.
     """
     first, last = schedule.at(np.array([start_h, start_h + step_h]))
     mean, ramp_h, air = schedule.mean(start_h, start_h + step_h), _ramp_rows(schedule), generation.cases.schedule
-    if start_h == 0.0 and 0.0 < ramp_h[-1] < step_h:
+    tolerance, offsets = domain.time_axis.TIME_TOLERANCE_H, schedule.times_h - start_h
+    knots = offsets[(offsets > tolerance) & (offsets < step_h - tolerance)]
+    if start_h == 0.0 and knots.size and np.isclose(knots[-1], ramp_h[-1], rtol=0.0, atol=tolerance):
         part, node = ramp_h / ramp_h[-1], 2.0 * mean[0] - (ramp_h[-1] * first[0] + (step_h - ramp_h[-1]) * last[0]) / step_h
         T = np.interp(part, [0.0, 1.0], [first[0], node])
         begun = float(air.humidity_ratio_to_relative_humidity(first[1], first[0], pressure=pressure))
@@ -188,9 +206,15 @@ def _step_inlet(
             """Return how far the mean omega of that inlet lies above the given one; it grows with the humidity."""
             return float(rebuilt(humidity).mean(0.0, step_h)[1] - mean[1])
 
-        if not excess(0.0) <= 0.0 <= excess(1.0):
-            return None
         inlet = rebuilt(cast("float", optimize.brentq(excess, 0.0, 1.0)))
+    elif (
+        knots.size == 1
+        # The network knows where the knot of such a step lies; from a start between two knots it does not.
+        and np.isclose(schedule.times_h, start_h, rtol=0.0, atol=tolerance).any()
+    ):
+        knot = knots[0]
+        node = 2.0 * mean - (knot * first + (step_h - knot) * last) / step_h
+        inlet = domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, knot, step_h]), np.stack([first, node, last]))
     else:
         part = np.linspace(0.0, 1.0, 129)
         bow = part * (1.0 - part)
@@ -217,13 +241,14 @@ def step_inlet_losses(case: TransientReferenceCase) -> pd.DataFrame:
 
     """
     problem, schedule, clock = drying_problem(case), case.inlet_schedule, domain.time_axis
-    solver, hourly = classical_solvers.drying.VolumeSolver(problem, stride=_INLET_STRIDE), clock.step_stride(1.0, case.stored_interval_h)
+    solver = classical_solvers.drying.VolumeSolver(problem, stride=INLET_STRIDE)
+    hourly = clock.step_stride(1.0, case.stored_interval_h)
     # About a quarter of an hour per solver step, a whole number of them per stored interval, so that the solver passes every start.
     parts = max(round(case.stored_interval_h / _INLET_STEP_H), 1)
 
     def advance(begin: np.ndarray, inlet: domain.time_axis.PiecewiseLinearSchedule, end_h: float) -> list[np.ndarray]:
         """Return the states after every solver step from ``begin``; a new solver, so that no factorization of another run enters."""
-        fresh = classical_solvers.drying.VolumeSolver(replace(problem, schedule=inlet), stride=_INLET_STRIDE)
+        fresh = classical_solvers.drying.VolumeSolver(replace(problem, schedule=inlet), stride=INLET_STRIDE)
         return [state for state, _flows in fresh.run(begin, end_h=end_h, step_h=case.stored_interval_h / parts)]
 
     states = [solver.start(), *advance(solver.start(), schedule, float(case.time_hours[-1]))]
@@ -251,6 +276,12 @@ def inlet_loss_overview(losses: pd.DataFrame) -> pd.DataFrame:
     start = losses["full_hour"].map({True: "full hour", False: "other"}).rename("start")
     groups = losses["loss"].groupby([losses["step_h"], start])
     return pd.DataFrame({"median": groups.median(), "90 %": groups.quantile(0.9), "steps": groups.count()})
+
+
+def left_out_steps(losses: pd.DataFrame) -> str:
+    """Return how many steps of :func:`step_inlet_losses` have no measurement and why, empty where every step has one."""
+    unphysical = int((~losses["rebuilt"]).sum())
+    return f"{unphysical} of {len(losses)} steps left out, as no physical inlet of the assumed shape has their three numbers" if unphysical else ""
 
 
 def _rapeseed_science() -> Mapping[str, Any]:

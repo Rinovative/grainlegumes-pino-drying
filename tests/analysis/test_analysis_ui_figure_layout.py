@@ -235,7 +235,7 @@ def test_a_note_of_tall_mathtext_lines_keeps_a_gap_above_the_panel_titles_before
 @pytest.mark.parametrize(
     ("text", "second_run"),
     [
-        ("Endpoint vs cumulative error (FNO · B · rollout-32 vs FNO · A1 · rollout-32)", "vs FNO · A1"),
+        ("Endpoint vs cumulative error (FNO · no rollout · seed 9 vs U-NO · no rollout · seed 9)", "vs U-NO"),
         ("Endpoint error over the whole rollout (Run A vs Run $\\mathrm{B vs C}$)", "vs Run $"),  # its « vs » outside mathtext
         ("Error (A vs B) over the whole time window of every selected case", None),  # no trailing comparison: words only
         (r"Cost \$5 and $x + y$ after every case (Run A vs Run $B$)", "vs Run $B$)"),  # an escaped dollar opens no span

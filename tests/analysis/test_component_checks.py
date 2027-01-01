@@ -18,6 +18,8 @@ Responsibilities:
   - Check that the notebook shows a drying panel or table only when the reader admits the cases it uses, and the measured column always
   - Check the measured rapeseed column: the digitised points against the axes of the figure, and the solution with the present record
   - Check every rule of the decision tables, its repetition without single cases, and the status of the rows
+  - Check that a check on a coarse grid sees its training points alone, how the evidence of the grids and model steps makes one row, that
+    one grid or step alone confirms nothing, and the start hour of the physics loss per model step
   - Check that cases of two campaigns with the same short label stay apart, and that the wall comes from the recorded template
   - Check every measurement of the settings the code fixes and the rules of their two tables
   - Check that the figures draw the numbers of their tables: relative closures only under net removal, the worst error per mode count,
@@ -41,6 +43,7 @@ import json
 import math
 import re
 import zipfile
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -446,11 +449,10 @@ def test_balance_availability_reads_generation_and_dataset_contracts() -> None:
     assert not table.loc["COMSOL balance mt_mass_balance", "dataset_has_required_fields"]
 
 
-def test_physics_setting_inventory_reads_authored_experiments_and_studies(tmp_path: Path) -> None:
+def test_physics_setting_inventory_reads_networks_and_physics(tmp_path: Path) -> None:
     """Enabled physics blocks are listed with their derivative and crop, omitted keys take the loader defaults; disabled ones are skipped."""
     root = tmp_path / "steady_flow"
-    (root / "experiments").mkdir(parents=True)
-    (root / "optuna").mkdir()
+    (root / "networks").mkdir(parents=True)
     physics = {
         "enabled": True,
         "derivatives": {"kind": "physical"},
@@ -460,26 +462,16 @@ def test_physics_setting_inventory_reads_authored_experiments_and_studies(tmp_pa
         "boundary_weight": {"target": 7.0},
     }
     (root / "base.yaml").write_text(yaml.safe_dump({"loss": {"physics": {**physics, "enabled": False}}}), encoding="utf-8")
-    (root / "experiments" / "pi.yaml").write_text(
-        yaml.safe_dump({"task": "steady_flow", "base": "../base.yaml", "loss": {"physics": physics}}), encoding="utf-8"
-    )
-    (root / "experiments" / "plain.yaml").write_text(yaml.safe_dump({"task": "steady_flow", "base": "../base.yaml"}), encoding="utf-8")
-    (root / "experiments" / "minimal.yaml").write_text(
-        yaml.safe_dump({"task": "steady_flow", "loss": {"physics": {"enabled": True}}}), encoding="utf-8"
-    )
-    study = {
-        "experiment": {"task": "steady_flow", "base": "../base.yaml", "loss": {"physics": {**physics, "interior_crop": 1}}},
-        "search_space": {"loss.physics.momentum_weight.target": {"kind": "float"}, "optimizer.lr": {"kind": "float"}},
-    }
-    (root / "optuna" / "study.yaml").write_text(yaml.safe_dump(study), encoding="utf-8")
+    (root / "physics.yaml").write_text(yaml.safe_dump({"loss": {"physics": physics}}), encoding="utf-8")
+    (root / "networks" / "plain.yaml").write_text(yaml.safe_dump({"task": "steady_flow", "base": "../base.yaml"}), encoding="utf-8")
+    (root / "networks" / "minimal.yaml").write_text(yaml.safe_dump({"task": "steady_flow", "loss": {"physics": {"enabled": True}}}), encoding="utf-8")
     table = steady.maintained_physics_settings(root).set_index("config")
-    assert sorted(table.index) == ["experiments/minimal.yaml", "experiments/pi.yaml", "optuna/study.yaml"]
-    assert table.loc["experiments/pi.yaml", "interior_crop"] == 3
+    assert list(table.index) == ["networks/minimal.yaml", "physics.yaml"]
+    assert table.loc["physics.yaml", "interior_crop"] == 3
     defaults = experiments.config.defaults.get_task_defaults("steady_flow")["loss"]["physics"]
-    assert table.loc["experiments/minimal.yaml", "derivative"] == defaults["derivatives"]["kind"]
-    assert table.loc["experiments/minimal.yaml", "interior_crop"] == defaults["interior_crop"]
-    assert table.loc["experiments/minimal.yaml", "momentum_weight"] == pytest.approx(defaults["momentum_weight"]["target"])
-    assert table.loc["optuna/study.yaml", "searched_physics_keys"] == "loss.physics.momentum_weight.target"
+    assert table.loc["networks/minimal.yaml", "derivative"] == defaults["derivatives"]["kind"]
+    assert table.loc["networks/minimal.yaml", "interior_crop"] == defaults["interior_crop"]
+    assert table.loc["networks/minimal.yaml", "momentum_weight"] == pytest.approx(defaults["momentum_weight"]["target"])
 
 
 def test_backend_tables_cover_every_backend_crop_and_band() -> None:
@@ -602,10 +594,10 @@ def test_residual_maps_show_every_backend_on_the_locked_scale_and_mark_values_be
 
 
 def test_membership_filter_resolves_roles_before_the_case_limit_and_refuses_test_and_ood() -> None:
-    """Train and validation resolve in stored order and are cut after filtering; test, OOD, unknown and absent roles fail closed."""
-    partition = {"train": ["t1", "t2", "t3"], "validation": ["v1"], "id_test": ["e1"], "parameter_ood": ["p1"], "ood": ["o1"]}
+    """Train and validation (its choosing half) resolve in stored order and are cut after filtering; other roles fail closed."""
+    partition = {"train": ["t1", "t2", "t3"], "validation": ["lentil__1", "lentil__2"], "id_test": ["e1"], "parameter_ood": ["p1"], "ood": ["o1"]}
     assert sources.select_membership_cases(partition, "train", dataset_id="d", max_cases=2) == ("t1", "t2")
-    assert sources.select_membership_cases(partition, "validation", dataset_id="d", max_cases=4) == ("v1",)
+    assert sources.select_membership_cases(partition, "validation", dataset_id="d", max_cases=4) == ("lentil__1",)
     materials = {"train": ["lentil__1", "lentil__2", "lentil__3", "chickpea__1", "chickpea__2"]}
     balanced = sources.select_membership_cases(materials, "train", dataset_id="d", max_cases=3)
     assert balanced == ("lentil__1", "lentil__2", "chickpea__1")
@@ -764,7 +756,7 @@ def test_the_drying_panels_need_the_shown_cases_admitted_and_the_drying_tables_t
     table = pd.DataFrame({"measured": [1.0]})
     for name in ("transient_decisions", "transient_settings"):
         monkeypatch.setattr(summary, name, lambda **_evidence: table)
-    evidence = ("drying_physics", "drying_approximation", "step_inlet", "drying_solver", "physics_by_step", "boundary_by_step", "padding_fills")
+    evidence = ("drying_physics", "drying_approximation", "step_inlet", "stride_errors", "drying_mirror", "boundary_by_step", "padding_fills")
     stand_ins = {**dict.fromkeys(evidence, lambda *_args: table), "drying_inputs": lambda *_args: (table, table)}
     for cell in ("component-checks-setup", "component-checks-transient-panel", "a66f39e2", "component-checks-summary-drying", "824997a1"):
         source = cells[cell].replace('MEMBERSHIP = "train"', 'MEMBERSHIP = "validation"')
@@ -792,7 +784,7 @@ def test_the_drying_scaling_is_the_one_of_the_train_cases_when_validation_is_sho
     shown = list(sources.iter_transient_reference_cases(dataset_id, membership="validation", storage_root=root))
     settings = pd.DataFrame({"model": ["fno"], "modes_y": [4], "modes_x": [4]})
     tables = increments.scan_transient_cases(shown, scaling=scaling, spatial_stride=1, time_step_h=1.0, settings=settings)
-    assert tables.stride["case"].unique().tolist() == partition["validation"]
+    assert tables.spectral["case"].unique().tolist() == partition["validation"]
     change = np.diff(shown[0].states["T"].astype(np.float64), axis=0)
     assert tables.increments.loc["T", "rms"] == pytest.approx(np.sqrt(np.square(change).mean()) / float(scaling.state_scale[0]), rel=1e-3)
 
@@ -880,28 +872,21 @@ def test_truncation_keeps_each_sample_mean_so_zero_padding_shows_its_jump() -> N
     assert errors.loc[errors["padding"] == 0.0, ["relative_l2", "edge_relative"]].to_numpy() == pytest.approx(0.0, abs=1e-12)
 
 
-def test_stride_views_keep_endpoints_and_rebuild_bilinear_fields_exactly() -> None:
-    """Views keep both endpoints, stride one and linear fields rebuild exactly, and a stride that drops an endpoint is refused."""
-    grid = torch.arange(9 * 13, dtype=torch.float32).reshape(9, 13)
-    view = spectral.stride_view(grid, 2)
-    assert view.shape == (5, 7)
-    assert float(view[0, 0]) == float(grid[0, 0])
-    assert float(view[-1, -1]) == float(grid[-1, -1])
-    y_grid, x_grid = np.meshgrid(np.linspace(0.0, 1.0, 9), np.linspace(0.0, 1.0, 11), indexing="ij")
-    linear = np.stack([(step + 1.0) * x_grid + 2.0 * y_grid for step in range(3)]).astype(np.float32)
-    case = dataclasses.replace(_transient_case(), states={name: linear.copy() for name in ("T", "phi", "w_surf", "w_int")})
-    floor = spectral.stride_floor(case, time_step_h=1.0)
+def test_stride_floor_restores_linear_fields_from_every_training_grid_and_has_no_row_for_a_step_beyond_the_case() -> None:
+    """Fields linear over the bed, the grain water per dry mass of a rough bed, come back; a 2 h case has its states and 1 h changes alone."""
+    y_grid, x_grid = np.meshgrid(np.linspace(0.0, 1.0, 11), np.linspace(0.0, 1.0, 21), indexing="ij")
+    linear, density = np.stack([(step + 1.0) * x_grid + 2.0 * y_grid for step in range(3)]), np.random.default_rng(0).uniform(600.0, 900.0, (11, 21))
+    states = {name: (linear * (density if name.startswith("w_") else 1.0)).astype(np.float32) for name in drying.STATE}
+    floor = spectral.stride_floor(dataclasses.replace(_transient_case(), states=states, static={"rho_bu_dry": density}), time_steps_h=(1.0, 8.0))
+    assert set(floor[["stride", "step_h"]].itertuples(index=False, name=None)) == set(itertools.product(sources.TRAINING_GRIDS, (0.0, 1.0)))
     assert (floor.loc[floor["stride"] == 1, "max_normalized_rmse"] == 0.0).all()
-    assert (floor.loc[floor["stride"] == 2, "max_normalized_rmse"] < 1e-6).all()
-    assert floor.loc[floor["stride"] == 4, "status"].str.startswith("refused").all()
+    assert floor["max_normalized_rmse"].max() < 1e-5
 
 
 def test_increments_of_a_quarter_hour_case_span_the_model_step_and_a_step_beyond_the_case_is_refused() -> None:
     """On a 0.25 h clock a 0.5 h model step spans two stored intervals; a case shorter than the step has no pair."""
     quarter = dataclasses.replace(_transient_case(), time_hours=np.arange(3) * 0.25, stored_interval_h=0.25)
     assert spectral.model_step_stride(quarter, 0.5) == 2
-    increments_only = spectral.stride_floor(quarter, time_step_h=0.5).query("quantity == 'increment' and stride == 1")
-    assert increments_only["status"].eq("admissible").all()
     with pytest.raises(ValueError, match="no pair"):
         spectral.model_step_stride(quarter, 1.0)
     with pytest.raises(ValueError, match="whole multiple"):
@@ -914,7 +899,7 @@ def test_increment_statistics_count_zeros_and_group_weighted_loss_shares_and_fla
     channels = task.metric_names
     first = torch.tensor([[[0.0, 0.5]], [[0.1, 0.1]], [[0.2, 0.2]], [[0.0, 0.0]]])
     second = torch.tensor([[[2.0, 0.0]], [[0.1, 0.1]], [[0.2, 0.2]], [[0.0, 0.0]]])
-    loss = learning.losses.factory.build_data_loss(task, "mse")
+    loss = learning.losses.factory.build_data_loss(task)
     stats = increments.scaled_increment_statistics([torch.stack((first, second))], channels=channels, loss=loss)
     assert stats.loc["T", "zero_fraction"] == 0.5
     assert stats.loc["T", "max"] == 2.0
@@ -951,7 +936,7 @@ def test_timing_without_cuda_reports_unavailable_gpu_rows_and_measured_cpu_rows(
 def test_best_approximation_reproduces_the_padded_modes_and_ignores_scale_and_offset(monkeypatch: pytest.MonkeyPatch) -> None:
     """A mode of the padded period is represented exactly only at its padding; a ramp needs padding, and an affine change cancels."""
     height, width, padding = 24, 40, 0.1
-    period = width + 2 * round(padding * width)
+    period = round(1.2 * (width - 1))
     wave = torch.cos(2.0 * math.pi * 3.0 * torch.arange(width) / period + 0.4).expand(height, width)
     ramp = torch.linspace(0.0, 1.0, width, dtype=torch.float64).expand(height, width)
     fields = torch.stack([wave.to(torch.float64), ramp, 7.0 * ramp + 300.0])[None]
@@ -963,8 +948,8 @@ def test_best_approximation_reproduces_the_padded_modes_and_ignores_scale_and_of
     assert best["ramp"][padding] < 0.2 * best["ramp"][0.0]
     assert best["scaled"] == pytest.approx(best["ramp"], rel=1e-6)
     # The table per case holds its worst field: the ramp for the first case, the wave alone for the second.
-    monkeypatch.setattr(spectral, "APPROXIMATION_MODES", {"steady_flow": ((8, 8), (24, 40))})
-    table = spectral.approximation_errors({"ramp": fields, "wave": fields[:, [0, 0, 0]]}, ("a", "b", "c"), task="steady_flow")
+    monkeypatch.setattr(spectral, "APPROXIMATION_MODES", ((8, 8), (24, 40)))
+    table = spectral.approximation_errors({"ramp": fields, "wave": fields[:, [0, 0, 0]]}, ("a", "b", "c"))
     assert list(table.columns) == [(modes, pad) for modes in ("8 x 8", "24 x 40") for pad in spectral.APPROXIMATION_PADDINGS]
     assert table["8 x 8", 0.0].to_dict() == pytest.approx({"ramp": max(best["ramp"][0.0], best["wave"][0.0]), "wave": best["wave"][0.0]})
     assert table["24 x 40", 0.0].to_numpy() == pytest.approx(0.0, abs=1e-6)
@@ -976,9 +961,9 @@ def test_best_approximation_spans_exactly_the_fields_the_installed_layer_can_out
 
     An even mode count keeps the highest y frequency with one sign only: of cos(2 pi (-4 y + x)) and cos(2 pi (4 y + x)) only the first.
     """
-    shape, modes, padding = (12, 16), (4, 6), 0.1
-    noise = torch.randn(80, 1, 14, 20, generator=torch.Generator().manual_seed(0))
-    outputs = _unit_layer(modes)(noise).detach()[..., 1:-1, 2:-2].to(torch.float64)
+    shape, modes, padding = (12, 16), (4, 6), 0.2
+    noise = torch.randn(80, 1, 15, 21, generator=torch.Generator().manual_seed(0))
+    outputs = _unit_layer(modes)(noise).detach()[..., 1:-2, 2:-3].to(torch.float64)
     assert float(spectral._best_approximation_error(outputs, modes, padding=padding)) < 1e-10 * float(outputs.square().mean())
     nodes = math.prod(shape)
     impulses = torch.eye(nodes, dtype=torch.float64).reshape(1, nodes, *shape)
@@ -1027,15 +1012,14 @@ def _calm_bed(steps: int, *, warm: tuple[int, ...] = (), seed: int = 0) -> sourc
 
 def test_physics_floors_vanish_at_equilibrium_and_every_start_hour_up_to_the_end_of_the_case_is_covered() -> None:
     """A uniform bed in equilibrium has no interior floor and sees the 1 % error; the single starts end with the last transition of the case."""
-    settings = (drying.MAINTAINED._replace(crop=1), drying.PhysicsSetting("fd", "backward_euler", 0))
+    settings = (drying.MAINTAINED._replace(crop=1), drying.MAINTAINED._replace(time_scheme="backward_euler"))
     floors = drying.physics_term_floors(_calm_bed(8), time_step_h=1.0, settings=settings)
     assert floors.loc[floors["term"] != "boundary", "floor"].max() < 1e-10
     assert floors.loc[floors["term"].isin(["surface_water", "internal_water"]), "share"].max() < 1e-3
     spread = floors[floors["sample"] == "spread"]
-    assert spread["start_h"].min() == drying.PHYSICS_START_H
-    assert set(spread["crop"]) == {0, 1}
-    assert {column[:3] for column in drying.case_shares(floors).columns} == set(settings)
-    assert drying.start_shares(floors).columns.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert spread["start_h"].min() == drying.PHYSICS_START_H[1.0]
+    assert {column[:4] for column in drying.case_shares(floors).dropna(axis=1).columns} == {(1.0, *setting) for setting in settings}
+    assert drying.start_shares(floors).columns.tolist() == [*np.arange(7.0)]
 
 
 def test_a_start_off_the_chain_of_a_longer_step_counts_for_the_hour_from_which_the_physics_loss_sees_the_error() -> None:
@@ -1057,7 +1041,7 @@ def test_every_loss_term_is_measured_on_the_transitions_training_forms_also_afte
 
     The longest bed is 1 K warmer at 12 h alone: only steps into and out of this hour fail, and they move the start hour of every step behind it.
     """
-    cases, steps = [_calm_bed(10), _calm_bed(10, seed=1), _calm_bed(18, warm=(12,), seed=2)], drying.LOSS_STEPS_H
+    cases, steps = [_calm_bed(10), _calm_bed(10, seed=1), _calm_bed(18, warm=(12,), seed=2)], drying.MODEL_STEPS_H
     physics = pd.concat([drying.physics_term_floors(case, time_step_h=step_h, settings=()) for step_h in steps for case in cases], ignore_index=True)
     boundary = pd.concat([drying.boundary_term_floors(case) for case in cases], ignore_index=True)
     chains = datasets.runtime.transient.expand_item_references(
@@ -1068,18 +1052,24 @@ def test_every_loss_term_is_measured_on_the_transitions_training_forms_also_afte
         chain_view="every_offset",
     )
     trained = {(cases[chain.case_index].case_id, chain.time_step_h, float(start)) for chain in chains for start in chain.positions[:-1]}
-    for table, first in ((physics, 0.0), (boundary, drying.PHYSICS_START_H)):
-        assert set(table[["case", "step_h", "start_h"]].itertuples(index=False, name=None)) == {key for key in trained if key[2] >= first}
+    for table, started in ((physics, lambda _step_h: 0.0), (boundary, drying.physics_start_h)):
+        expected = {key for key in trained if key[2] >= started(key[1])}
+        assert set(table[["case", "step_h", "start_h"]].itertuples(index=False, name=None)) == expected
 
-    row = summary.transient_settings(physics=physics, boundary=boundary, fills=_fills()).to_dict("index")["Physics loss at longer steps"]
-    assert row["follows"].startswith("Start the physics loss")
-    assert row["measured"].count("rule gives 13; sensitive: 2 without one of the cases") == len(steps)
-    assert re.findall(r"hour (\d+): \S+ \(1 of 1\)", row["measured"]) == ["11", "12", "10", "12", "8", "12"]
-    assert re.findall(r"from hour (\d+) on fewer than 3 cases", row["measured"]) == ["9", "8", "6"]
+    evidence = summary._start_evidence(_on_grids(physics))
+    assert evidence.holds is False
+    # Every step before 8 h misses the hours into and out of 12 h; the 8 h step only the one into it, from 4 h.
+    assert evidence.measured.count("rule gives 13; sensitive: 0 without one of the cases") == 3 * len(sources.TRAINING_GRIDS)
+    assert re.findall(r"from hour (\d+) on fewer than 3 cases", evidence.measured) == ["9", "8", "6", "2"]
+    for step_h, blind in zip(steps, ([11.0, 12.0], [10.0, 12.0], [8.0, 12.0], [4.0]), strict=True):
+        table = drying.start_table(_on_grids(physics[physics["step_h"] == step_h]))
+        for grid in sources.TRAINING_GRIDS.values():
+            assert table.index[table[grid] > summary.TERM_SHARE_MAX].tolist() == blind
+        assert table.loc[blind, "cases"].tolist() == [1] * len(blind)
 
 
 def test_a_case_too_short_for_a_model_step_adds_nothing_to_the_tables_of_the_longer_ones() -> None:
-    """A 3 h case has no 4 h step and from the physics start time on no 2 h step; the table of a longer case beside it stays as it is."""
+    """A 3 h case has no 4 h step and from a physics start hour on no step at all; the table of a longer case beside it stays as it is."""
     longer, short = _drying_case("lentil", steps=9), _drying_case("lentil", steps=4, seed=1)
     for table in (
         lambda case: drying.physics_term_floors(case, time_step_h=4.0),
@@ -1098,12 +1088,13 @@ def test_the_edges_of_the_boundary_term_average_to_the_term_of_the_loss_and_both
     Under an inlet humidity ratio that rises over the case this miss is known at every hour, for the bed as it is and with a uniform error of 1 %,
     and unequal at the two ends of a step, which both carry the error.
     """
-    case = _drying_case("lentil", steps=10)
+    case = _drying_case("lentil", steps=22)
     whole = drying.boundary_term_floors(case).query('edge == "all" and form == "end of step"')
-    for step_h in drying.LOSS_STEPS_H:
-        floors = drying.physics_term_floors(case, time_step_h=step_h, settings=()).query('term == "boundary" and start_h >= 2.0')
+    for step_h in drying.MODEL_STEPS_H:
+        start = drying.physics_start_h(step_h)
+        floors = drying.physics_term_floors(case, time_step_h=step_h, settings=()).query('term == "boundary" and start_h >= @start')
         term, total = (rows.sort_values(["seed", "start_h"]) for rows in (floors, whole[whole["step_h"] == step_h]))
-        assert total["start_h"].tolist() == term["start_h"].tolist() == [*np.arange(2.0, 10.0 - step_h)] * len(drying.ERROR_SEEDS)
+        assert total["start_h"].tolist() == term["start_h"].tolist() == [*np.arange(start, 22.0 - step_h)] * len(drying.ERROR_SEEDS)
         assert total[["floor", "share"]].to_numpy() == pytest.approx(term[["floor", "share"]].to_numpy())
 
     # Bed, ambient air and inlet air have 300 K; the humidity ratio of the inlet is not that of the pore air.
@@ -1122,8 +1113,8 @@ def test_the_edges_of_the_boundary_term_average_to_the_term_of_the_loss_and_both
     given, wrong = squares(0.5), squares(0.5 * (1.0 + amplitude))
     rows = drying.boundary_term_floors(uniform)
     table = rows[rows["step_h"] == 1.0].pivot_table(index="start_h", columns=["form", "edge"], values=["floor", "response", "share"])
-    assert table.index.tolist() == [2.0, 3.0, 4.0, 5.0, 6.0]
-    for form, ends in (("end of step", [slice(3, None)]), ("both ends", [slice(2, -1), slice(3, None)])):
+    assert table.index.tolist() == [3.0, 4.0, 5.0, 6.0]
+    for form, ends in (("end of step", [slice(4, None)]), ("both ends", [slice(3, -1), slice(4, None)])):
         floor, value = (np.mean([part[end] for end in ends], axis=0) for part in (given, wrong))
         for edge, parts in (("inlet_vapour", 1), ("all", len(drying.EDGE_TERMS))):
             assert table["floor", form, edge].to_numpy() == pytest.approx(floor / parts)
@@ -1140,13 +1131,13 @@ def test_the_padding_fills_continue_a_field_by_zeros_its_edge_value_or_its_mirro
     """
     rows = {"constant": np.ones(20), "half waves": np.cos(3.0 * np.pi * np.arange(20) / 19.0), "ramp": np.linspace(0.0, 1.0, 20)}
     samples = {name: torch.from_numpy(row).expand(1, 1, 24, 20) for name, row in rows.items()}
-    errors = spectral.padding_fill_errors(samples, modes=(8, 8), padding=0.45).to_dict()
+    errors = spectral.padding_fill_errors(samples, modes=(8, 8), padding=0.5).to_dict()
     for name, row in rows.items():
-        continued = {"edge value": (np.full(9, row[0]), np.full(9, row[-1])), "mirror": (row[9:0:-1], row[-2:-11:-1])}
+        continued = {"edge value": (np.full(6, row[0]), np.full(12, row[-1])), "mirror": (row[6:0:-1], row[-2:-14:-1])}
         for fill, (before, after) in continued.items():
             spectrum = np.fft.rfft(np.concatenate([before, row, after]))
             spectrum[5:] = 0.0
-            lost = np.fft.irfft(spectrum, 38)[9:-9] - row
+            lost = np.fft.irfft(spectrum, 38)[6:-12] - row
             assert errors["whole", fill][name] == pytest.approx(np.sqrt(np.square(lost).mean()), abs=1e-9)
     assert errors["whole", "mirror"]["half waves"] < 1e-9
     assert errors["whole", "edge value"]["half waves"] > 0.05
@@ -1273,15 +1264,16 @@ def test_nothing_of_a_held_out_case_reaches_the_fit_but_the_choice_of_the_ridge(
 
 
 def test_solver_tables_reproduce_plug_flow_and_report_a_mirrored_drying_case() -> None:
-    """The flow solver returns the exact plug flow at both strides; the drying table has one finite row per setting."""
-    flow = solvers.flow_solver_errors(_reference(13, 17))
-    assert list(flow["stride"]) == [*solvers.FLOW_STRIDES] * 2
+    """The flow solver returns the exact plug flow, both mirror a case on every training grid, and the drying table has one finite row per setting."""
+    flow, mirrored = solvers.flow_solver_errors(_reference(21, 31)), solvers.drying_mirror_differences(_drying_case("lentil"))
+    assert list(flow["stride"]) == [*sources.TRAINING_GRIDS] * 2
     assert flow[["p", "velocity", "mirror"]].to_numpy().max() < 1e-6
+    assert list(mirrored["stride"]) == [*sources.TRAINING_GRIDS]
+    assert mirrored["mirror"].max(skipna=False) < summary.MIRROR_DIFFERENCE_MAX
     table = solvers.drying_solver_errors(_drying_case("lentil"))
     assert len(table) == len(solvers.classical_solvers.drying.SETTINGS)
-    assert np.isfinite(table[["T", "phi", "w_surf", "w_int", "balance_gap", "mirror"]].to_numpy()).all()
+    assert np.isfinite(table[["T", "phi", "w_surf", "w_int", "balance_gap"]].to_numpy()).all()
     assert table["balance_gap"].max() < 1e-3
-    assert table["mirror"].max() < summary.MIRROR_DIFFERENCE_MAX
 
 
 def test_the_digitised_points_agree_with_the_axes_of_the_figure() -> None:
@@ -1324,20 +1316,24 @@ def _rebuilt_inlet(schedule: domain.time_axis.PiecewiseLinearSchedule, start_h: 
 
 def test_a_step_loses_what_the_inlet_does_between_its_start_and_end() -> None:
     """
-    An inlet that swings and returns within two hours costs a 2 h step, not a 1 h step between hourly nodes, although the state may return.
+    An inlet that swings every hour costs a 4 h step, although the state may return, and no 2 h step from a full hour.
+
+    Such a step holds one knot, which the mean gives, and loses as little as a 1 h step between hourly nodes.
 
     The first step knows the start ramp: a ramp to the first node and a straight line after it are rebuilt exactly.
     """
     case = _swinging_case()
     losses = solvers.step_inlet_losses(case).groupby("step_h")["loss"].max()
-    assert losses[1.0] < 1e-6
-    assert losses[2.0] > 1e-3
+    assert max(losses[1.0], losses[2.0]) < 1e-6
+    assert losses[4.0] > 1e-3
     ramp = domain.time_axis.PiecewiseLinearSchedule(np.array([0.0, 0.25, 2.0]), np.array([[290.0, 0.006], [310.0, 0.01], [306.0, 0.008]]))
     rebuilt = _rebuilt_inlet(ramp, 0.0, 2.0)
     assert rebuilt.at(np.linspace(0.0, 2.0, 9)) == pytest.approx(ramp.at(np.linspace(0.0, 2.0, 9)))
     later = _rebuilt_inlet(case.inlet_schedule, 1.0, 2.0)
-    assert later.at([0.0, 2.0]) == pytest.approx(case.inlet_schedule.at([1.0, 3.0]))
-    assert later.mean(0.0, 2.0) == pytest.approx(case.inlet_schedule.mean(1.0, 3.0), rel=1e-12)
+    assert later.at(np.linspace(0.0, 2.0, 9)) == pytest.approx(case.inlet_schedule.at(np.linspace(1.0, 3.0, 9)))
+    longer = _rebuilt_inlet(case.inlet_schedule, 0.0, 4.0)
+    assert longer.at([0.0, 4.0]) == pytest.approx(case.inlet_schedule.at([0.0, 4.0]))
+    assert longer.mean(0.0, 4.0) == pytest.approx(case.inlet_schedule.mean(0.0, 4.0), rel=1e-12)
 
 
 def test_the_inlet_loss_takes_full_and_other_start_hours_of_training_in_their_shares() -> None:
@@ -1367,21 +1363,23 @@ def test_the_inlet_loss_takes_full_and_other_start_hours_of_training_in_their_sh
 
 def test_an_inlet_kink_on_the_full_hour_costs_a_start_at_the_half_hour_so_that_no_model_step_passes() -> None:
     """
-    A 1 h step from a full hour sees the whole inlet, one from the half hour has the kink inside and misses the limit; a 2 h step always has one.
+    A 1 h step from a full hour sees the whole inlet, one from the half hour has the kink inside and misses the limit.
 
-    The row decides on all starts, so no step passes with half-hour starts and 1 h passes without them.
+    A 2 h step sees it from a full hour alone. The row decides on all starts, so no step passes with half-hour starts and 2 h pass without
+    them.
     """
     ranges = _transient_tables()["ranges"]
     rows = solvers.step_inlet_losses(_swinging_case(interval_h=0.5))
     losses = rows.set_index(["step_h", "start_h"])["loss"]
     assert losses[1.0, 1.0] < 1e-6
     assert losses[1.0, 1.5] > summary.STEP_LOSS_MAX
-    assert losses[2.0, 1.0] > summary.STEP_LOSS_MAX
-    row = summary._step_evidence(rows, ranges)
-    assert "nothing can be chosen; at 1 h only the other start hours miss the limit" in row.measured
+    assert losses[2.0, 1.0] < 1e-6
+    assert losses[2.0, 0.5] > summary.STEP_LOSS_MAX
+    row = summary._step_evidence(rows, ranges, time_step_h=1.0)
+    assert "nothing can be chosen; at 1 and 2 h only the other start hours miss the limit" in row.measured
     assert row.holds is None
-    hourly = summary._step_evidence(solvers.step_inlet_losses(_swinging_case()), ranges)
-    assert "rule gives 1." in hourly.measured
+    hourly = summary._step_evidence(solvers.step_inlet_losses(_swinging_case()), ranges, time_step_h=1.0)
+    assert "rule gives 2." in hourly.measured
 
 
 def _generated_inlet() -> domain.time_axis.PiecewiseLinearSchedule:
@@ -1408,7 +1406,7 @@ def test_the_first_model_step_rebuilds_the_start_ramp_of_the_generated_schedule_
     """
     Between hourly knots the start, the end and the mean give the whole first hour back, whose humidity ratio bends over ten rows.
 
-    A longer first step keeps the ramp and its three numbers, but not the knots inside it.
+    A longer first step has knots after the ramp, which its three numbers leave open, so it is the parabola of every other such step.
     """
     schedule = _generated_inlet()
     assert schedule.times_h[:12] == pytest.approx([*(np.arange(11) / 60.0), 1.0])
@@ -1418,34 +1416,25 @@ def test_the_first_model_step_rebuilds_the_start_ramp_of_the_generated_schedule_
     longer = _rebuilt_inlet(schedule, 0.0, 4.0)
     assert longer.at([0.0, 4.0]) == pytest.approx(schedule.at([0.0, 4.0]))
     assert longer.mean(0.0, 4.0) == pytest.approx(schedule.mean(0.0, 4.0), rel=1e-9)
-    assert np.abs(longer.at(minutes) - schedule.at(minutes))[:, 0].max() > 0.1
+    assert np.diff(longer.at(np.linspace(0.0, 4.0, 9)), n=3, axis=0) == pytest.approx(0.0, abs=1e-9)
 
 
-_RAMPED, _HOURLY = (0.0, 1.0 / 6.0, 1.0, 2.0, 3.0, 4.0), tuple(float(hour) for hour in range(9))
+def test_a_step_whose_rebuilt_inlet_is_no_physical_air_is_reported_and_left_out() -> None:
+    """
+    The given inlet is physical; the step has no loss, and the row of the model step counts it and decides on the others.
 
-
-@pytest.mark.parametrize(
-    ("hours", "T", "omega", "left_out"),
-    [
-        # A heater that drops after the ramp and is back at the end asks for air above saturation at the end of the ramp of a 4 h step.
-        pytest.param(_RAMPED, (290.0, 305.0, 290.0, 290.0, 290.0, 308.0), 0.0085, [4.0, 0.0], id="no humidity after the ramp gives the mean"),
-        # A flat dip of the temperature between equal ends: the parabola with its mean goes half as deep again.
-        pytest.param(_HOURLY, (*[300.0] * 5, *[291.0] * 3, 300.0), 0.012, [4.0, 4.0], id="later step saturated"),
-    ],
-)
-def test_a_step_whose_rebuilt_inlet_is_no_physical_air_is_reported_and_left_out(
-    hours: tuple[float, ...], T: tuple[float, ...], omega: float, left_out: list[float]
-) -> None:
-    """The given inlets are physical; the step has no loss, and the row of the model step counts it and decides on the others."""
-    values = np.stack([np.array(T), np.full(len(hours), omega)], axis=1)
+    Its temperature has a flat dip between equal ends, and the parabola with its mean goes half as deep again.
+    """
+    hours = np.arange(9.0)
+    values = np.stack([np.array([*[300.0] * 5, *[291.0] * 3, 300.0]), np.full(hours.size, 0.012)], axis=1)
     assert 0.0 < generation.cases.schedule.derived_relative_humidity_extrema(*values.T, pressure=101325.0)[1] < 0.96
-    schedule = domain.time_axis.PiecewiseLinearSchedule(np.array(hours), values)
-    case = dataclasses.replace(_drying_case("lentil", steps=int(hours[-1]) + 1), inlet_schedule=schedule)
+    schedule = domain.time_axis.PiecewiseLinearSchedule(hours, values)
+    case = dataclasses.replace(_drying_case("lentil", steps=hours.size), inlet_schedule=schedule)
     inlet = solvers.step_inlet_losses(case)
-    assert inlet.loc[~inlet["rebuilt"], ["step_h", "start_h"]].to_numpy().tolist() == [left_out]
+    assert inlet.loc[~inlet["rebuilt"], ["step_h", "start_h"]].to_numpy().tolist() == [[4.0, 4.0]]
     assert inlet["loss"].isna().tolist() == (~inlet["rebuilt"]).tolist()
     ranges = pd.DataFrame([drying.case_ranges(case, time_step_h=1.0)]).set_index("case")
-    assert f"1 of {len(inlet)} steps" in summary._step_evidence(inlet, ranges).measured
+    assert f"1 of {len(inlet)} steps" in summary._step_evidence(inlet, ranges, time_step_h=1.0).measured
 
 
 def test_both_inlets_of_a_step_start_from_one_state_on_the_volumes_of_the_solver() -> None:
@@ -1454,7 +1443,7 @@ def test_both_inlets_of_a_step_start_from_one_state_on_the_volumes_of_the_solver
 
     A restart from the stored grid would count the smoothing of a warm spot and the lost checkerboard as changes over the step.
     """
-    plain, nodes = _swinging_case(), np.arange(21)
+    plain, nodes = _swinging_case(6), np.arange(21)
     heights, schedule = {"T": 5.0, "phi": 0.05, "w_surf": 10.0, "w_int": 10.0}, plain.inlet_schedule
 
     def bed(pattern: np.ndarray) -> sources.TransientReferenceCase:
@@ -1471,21 +1460,21 @@ def test_both_inlets_of_a_step_start_from_one_state_on_the_volumes_of_the_solver
 
     hat = 1.0 - np.abs(nodes - 10) / 10
     spot = bed(np.outer(hat, hat))
-    part, before = _rebuilt_inlet(schedule, 2.0, 2.0), np.array([0.0, 1.0])
+    part, before = _rebuilt_inlet(schedule, 2.0, 4.0), np.array([0.0, 1.0])
     times, nodal = np.concatenate((before, 2.0 + part.times_h)), np.concatenate((schedule.at(before), part.at(part.times_h)))
     problem, widths = solvers.drying_problem(spot), np.array([0.25, 0.5, 0.25])
     runs = [dataclasses.replace(problem, schedule=inlet) for inlet in (schedule, domain.time_axis.PiecewiseLinearSchedule(times, nodal))]
     solve = solvers.classical_solvers.drying.solve_drying
-    full, other = (solve(run, end_h=4.0, step_h=0.25, stride=10).states[..., ::10, ::10].astype(np.float64) for run in runs)
-    missed, change = (np.sqrt(np.einsum("cyx,y,x->c", np.square(gap), widths, widths)) for gap in (other[4] - full[4], full[4] - full[2]))
+    full, other = (solve(run, end_h=6.0, step_h=0.25, stride=10).states[..., ::10, ::10].astype(np.float64) for run in runs)
+    missed, change = (np.sqrt(np.einsum("cyx,y,x->c", np.square(gap), widths, widths)) for gap in (other[6] - full[6], full[6] - full[2]))
     losses = solvers.step_inlet_losses(spot).set_index(["step_h", "start_h"])["loss"]
-    assert losses[2.0, 2.0] == pytest.approx((missed / change).max(), rel=2e-3)
+    assert losses[4.0, 2.0] == pytest.approx((missed / change).max(), rel=2e-3)
 
 
 def test_two_campaigns_that_share_a_material_and_a_case_number_stay_two_cases() -> None:
     """Every table keys its rows by the full package ID, so no pivot merges the two and leaving one out keeps the other; labels are for display."""
     ids = ("lentil__case_0001__0a1b", "lentil__case_0001__9f8e")
-    reference = dataclasses.replace(_reference(13, 17), case_ids=ids)
+    reference = dataclasses.replace(_reference(21, 31), case_ids=ids)
     sensitivity = steady.evaluate_sensitivity(reference, settings=(("fd", 0),), perturbations=(steady.CROP_PERTURBATION,), seeds=(1,))
     assert tuple(steady.crop_shares(sensitivity).index) == ids
     assert tuple(solvers.flow_solver_errors(reference)["case"].unique()) == ids
@@ -1494,7 +1483,8 @@ def test_two_campaigns_that_share_a_material_and_a_case_number_stay_two_cases() 
     physics = pd.concat([drying.physics_term_floors(case, time_step_h=1.0, settings=(drying.MAINTAINED,)) for case in cases])
     _errors, ranges = drying.scan_inputs(cases, membership="train", time_step_h=1.0)
     assert tuple(drying.case_shares(physics).index) == tuple(drying.start_shares(physics).index) == tuple(ranges.index) == ids
-    for table in (solvers.step_inlet_losses, solvers.drying_solver_errors, lambda case: spectral.stride_floor(case, time_step_h=1.0)):
+    restored = partial(spectral.stride_floor, time_steps_h=(1.0,))
+    for table in (solvers.step_inlet_losses, solvers.drying_solver_errors, solvers.drying_mirror_differences, restored):
         assert tuple(pd.concat([table(case) for case in cases])["case"].unique()) == ids
 
     labels = plots.case_labels([*ids, "chickpea__case_0001__0a1b"])
@@ -1507,10 +1497,14 @@ def test_two_campaigns_that_share_a_material_and_a_case_number_stay_two_cases() 
 _CASES = ["a", "b", "c"]
 
 
-def _approximation(task: str, planned: float = 0.006) -> pd.DataFrame:
-    """Return errors of three cases at which the planned modes and padding 0.05 are the smallest sufficient setting, with the error ``planned``."""
-    modes = ("48 x 48", "64 x 64") if task == "steady" else ("30 x 48", "40 x 64")
-    columns = pd.MultiIndex.from_product([modes, (0.0, 0.025, 0.05, 0.1)], names=["modes", "padding"])
+def _on_grids(full: pd.DataFrame, others: dict[int, pd.DataFrame] | None = None) -> pd.DataFrame:
+    """Return the tables of every training grid as one, by default the full grid's on all of them."""
+    return pd.concat({stride: (others or {}).get(stride, full) for stride in sources.TRAINING_GRIDS}, names=["stride"])
+
+
+def _approximation(planned: float = 0.006) -> pd.DataFrame:
+    """Return errors of three cases at which 40 x 64 modes and padding 0.06 are the smallest sufficient setting, with the error ``planned``."""
+    columns = pd.MultiIndex.from_product([("30 x 48", "40 x 64"), (0.0, 0.025, 0.06, 0.1)], names=["modes", "padding"])
     values = [0.1, 0.05, 0.02, 0.02, 0.08, 0.02, planned, 0.0058]
     return pd.DataFrame(np.outer([0.9, 1.0, 1.1], values), index=_CASES, columns=columns)
 
@@ -1521,12 +1515,17 @@ def _steady_shares(uncropped: float) -> pd.DataFrame:
     return pd.DataFrame(np.outer([0.9, 1.0, 1.1], [0.5, 0.1, 0.05, uncropped, 1e-3, 9e-4]), index=_CASES, columns=columns)
 
 
+def _mirrored(*failing: int) -> pd.DataFrame:
+    """Return the mirror difference of one case on every training grid, none or, on the ``failing`` ones, a whole variation."""
+    return pd.DataFrame([{"case": "a", "stride": stride, "mirror": float(stride in failing)} for stride in sources.TRAINING_GRIDS])
+
+
 def _steady_table(**changes: Any) -> pd.DataFrame:
     """Return the steady decisions on evidence at which every rule agrees with the plan, apart from the changes."""
     evidence = {
-        "shares": _steady_shares(0.005),
-        "approximation": _approximation("steady"),
-        "solver": pd.DataFrame({"mirror": [1e-13]}),
+        "shares": _on_grids(_steady_shares(0.005)),
+        "approximation": _approximation(),
+        "solver": _mirrored(),
         "walls": (None, 0.98, 0.0),
     }
     return summary.steady_decisions(**{**evidence, **changes})
@@ -1562,9 +1561,9 @@ def test_a_choice_that_flips_without_a_single_case_is_marked_as_sensitive() -> N
 
 def test_an_infinite_share_is_no_candidate_and_without_a_finite_one_nothing_is_chosen() -> None:
     """Where no response is visible every share is infinite: the rows say that nothing can be chosen and are not confirmed, also with slip."""
-    blind = _steady_table(shares=_steady_shares(0.005) * math.inf)
+    blind = _steady_table(shares=_on_grids(_steady_shares(0.005) * math.inf))
     rows = ["Derivative in the physics loss", "Interior crop of the physics loss"]
-    assert blind.loc[rows, "measured"].str.endswith("nothing can be chosen").all()
+    assert (blind.loc[rows, "measured"].str.count("nothing can be chosen") == len(sources.TRAINING_GRIDS)).all()
     assert (blind.loc[rows, "status"] == summary.PROVISIONAL).all()
     crops = pd.DataFrame({0: math.inf, 1: [0.5, 0.6, math.inf], 2: 0.55}, index=_CASES)
     chosen = summary._choice("floors", crops, summary._CROP_RULE, 1)
@@ -1577,36 +1576,103 @@ def test_an_infinite_share_is_no_candidate_and_without_a_finite_one_nothing_is_c
 def test_steady_decisions_confirm_fixed_values_only_with_slip_and_an_agreeing_rule() -> None:
     """With slip and a small floor the crop is confirmed; the former wall or another selected crop makes it provisional and visible."""
     agreeing = _steady_table()
-    status = agreeing["status"]
-    fixed = agreeing["kind"] == "fixed"
-    assert (status[fixed] == summary.CONFIRMED).all()
-    assert status[~fixed].str.fullmatch(rf"{summary.OPEN} S\d.*").all()
+    status, fixed = agreeing["status"], agreeing["kind"] == "fixed"
+    # The padding is measured on the full grid alone.
+    assert list(agreeing.index[fixed & (status != summary.CONFIRMED)]) == ["Domain padding"]
+    assert status[~fixed].isin([summary.PART_1, summary.PART_2, summary.PILOT, summary.COMPARISON]).all()
     assert not agreeing["measured"].str.contains("differs").any()
 
     # The notebook's medians are NumPy numbers, whose comparisons are no Python booleans.
     walls = (None, *np.median(np.zeros((8, 2)), axis=0))
-    differing = {"approximation": _approximation("steady", 0.02), "solver": pd.DataFrame({"mirror": [1.0]})}
-    former = _steady_table(shares=_steady_shares(0.6), walls=walls, **differing)
-    changed = ["Wall in COMSOL", "Mirror left and right", "Interior crop of the physics loss"]
+    differing = {"approximation": _approximation(0.02), "solver": _mirrored(*sources.TRAINING_GRIDS)}
+    former = _steady_table(shares=_on_grids(_steady_shares(0.6)), walls=walls, **differing)
+    changed = ["Wall in COMSOL", "Mirror left and right", "Interior crop of the physics loss", "Domain padding"]
     assert (former.loc[changed, "status"] == summary.PROVISIONAL).all()
     assert former.loc[changed, "measured"].str.endswith("differs from the plan").all()
     text = former["measured"].to_dict()
-    assert "rule gives 1;" in text["Interior crop of the physics loss"]
+    assert text["Interior crop of the physics loss"].count("rule gives 1") == len(sources.TRAINING_GRIDS)
     assert former["value"].to_dict()["Interior crop of the physics loss"] == "0"
     assert former["reason"].str.contains("former no-slip wall").sum() == 4
     assert steady.wall_velocity_shares(np.array([[0.1, 1.0, 1.0, 0.1]]), np.array([[0.0, 1.0, 1.0, 0.0]])) == pytest.approx((0.0, 0.2))
 
 
-def test_the_fourier_rows_inform_and_leave_the_choice_to_training() -> None:
-    """Whatever modes and padding represent the targets best, both rows give it as information and never contradict the plan."""
-    rows = ["Domain padding", "Fourier modes, along x across"]
-    for planned, padding, sufficient in ((0.006, "0.05", True), (0.05, "0.1", False)):
-        drying_tables = _transient_tables(approximation=_approximation("drying", planned))
-        for table in (_steady_table(approximation=_approximation("steady", planned)), summary.transient_decisions(**drying_tables)):
-            shown = table.loc[rows, "measured"].tolist()
-            assert [text.rsplit("for information: ", 1)[1] for text in shown] == [padding, table.loc[rows[1], "value"] if sufficient else "none"]
-            assert table.loc[rows, "status"].tolist() == [f"{summary.OPEN} S3", f"{summary.OPEN} S3 and S6"]
-            assert table.loc[rows, "reason"].str.contains("no limit of the network").all()
+def test_the_fourier_check_of_one_grid_confirms_no_padding_and_leaves_the_modes_to_training() -> None:
+    """Both rows name the grid and the model step they rest on; another selected padding contradicts the plan, the modes are information alone."""
+    for planned, padding, modes in ((0.006, "0.06", "40 x 64"), (0.05, "0.1", "none")):
+        approximation = _approximation(planned)
+        tables = (_steady_table(approximation=approximation), summary.transient_decisions(**_transient_tables(approximation=approximation)))
+        for table, where in zip(tables, ("full grid", "full grid at 1 h steps"), strict=True):
+            fixed, tested = (table.to_dict("index")[name] for name in ("Domain padding", "Fourier modes, along x across"))
+            assert fixed["measured"].startswith(f"{where} alone: ")
+            assert f"rule gives {padding}" in fixed["measured"]
+            assert fixed["measured"].endswith("differs from the plan") == (padding != fixed["value"])
+            assert tested["measured"].endswith(f"for information: {modes}")
+            assert (fixed["status"], tested["status"]) == (summary.PROVISIONAL, summary.PART_1)
+
+
+def test_a_rule_that_holds_on_some_grids_only_leaves_its_row_provisional_and_names_the_other_grid() -> None:
+    """Whichever grid fails, a fixed value is not confirmed and not contradicted, and a setting recommends no change that one grid alone supports."""
+    setting, supported = "Outlet in the physics loss", _steady_shares(0.005)
+    for stride, failing in ((1, "full grid"), (10, "tenth grid")):
+        table = _steady_table(shares=_on_grids(supported, {stride: _steady_shares(0.6)}), solver=_mirrored(stride))
+        for found in (table.to_dict("index")[row] for row in ("Interior crop of the physics loss", "Mirror left and right")):
+            assert found["measured"].endswith(f"\nplanned value not supported on the {failing}")
+            assert [line.split(":")[0] for line in found["measured"].split("\n")[:4]] == list(sources.TRAINING_GRIDS.values())
+            assert found["status"] == summary.PROVISIONAL
+        outlet = _on_grids(_outlet_forms(0.5, 0.0), {stride: _outlet_forms(math.inf, 0.0)})
+        changed = summary.steady_settings(outlet=outlet, fills=_fills()).to_dict("index")[setting]
+        assert (changed["follows"], changed["status"]) == ("open", summary.PROVISIONAL)
+
+
+def test_the_physics_loss_starts_per_model_step_at_the_latest_hour_of_the_grids() -> None:
+    """
+    Every step has its own planned hour, the latest grid counting; a step without a planned one leaves the row open.
+
+    A later hour on one grid contradicts that step's plan, and a step without a visible hour on one grid selects none.
+    """
+
+    def row(grid: int, **changes: tuple[float, float, float]) -> dict[Any, Any]:
+        """Return the start row with one grid's hours of some steps, ``h<step>`` naming the step, changed."""
+        visible = {float(name.removeprefix("h")): hours for name, hours in changes.items()}
+        physics = _on_grids(_physics_steps(), {grid: _physics_steps(visible)})
+        return summary.transient_decisions(**_transient_tables(physics=physics)).to_dict("index")["Start of the physics loss"]
+
+    agreeing = row(2)
+    assert agreeing["status"] == summary.PROVISIONAL  # 8 h is not measured yet
+    assert "step 4 h, planned 12: " in agreeing["measured"]
+    assert "step 8 h, planned none: " in agreeing["measured"]
+    late = row(10, h2=(5.0, 5.0, 5.0))["measured"]
+    assert "latest hour 5, by the tenth grid" in late
+    assert late.endswith("differs from the plan")
+    never = row(2, h1=(math.inf, math.inf, math.inf))["measured"]
+    assert "none on the half grid" in never
+    assert "differs" not in never
+
+
+def test_a_thinned_case_holds_every_second_node_and_its_terms_are_those_of_the_loss_there() -> None:
+    """Both end points stay, coordinates and drying fields included; the half-grid floor is the loss the domain gives for hand-thinned tensors."""
+    reference = _reference(31, 41)
+    reference = _with_outputs(reference, u=1e-3 * torch.sin(5.0 * reference.inputs[:, reference.input_fields.index("x")]))
+    loss = domain.physics.brinkman.evaluate_steady_2d_brinkman(
+        *(fields[..., ::2, ::2] for fields in reference.tensors(torch.float64)),
+        input_fields=reference.input_fields,
+        output_fields=reference.output_fields,
+        derivatives=_FD.build(),
+        boundary=domain.physics.contracts.PRESSURE_BOUNDARY_KIND,
+        interior_crop=0,
+    )
+    options: dict[str, Any] = {"backends": (_FD,), "crops": (0,), "dtypes": (torch.float64,)}
+    floors = sources.on_training_grids((reference,), lambda case: steady.summarize_reference_residuals(case, **options))
+    means = floors["momentum"].groupby("stride").mean()
+    assert list(means.index) == list(sources.TRAINING_GRIDS)
+    assert means[2] == pytest.approx(loss.momentum_mse.item(), rel=1e-9)
+    assert means[1] != pytest.approx(means[2], rel=1e-3)
+
+    case = _drying_case("lentil")
+    half = sources.at_stride(case, 2)
+    for whole, thinned in ((case.states, half.states), (case.static, half.static)):
+        assert all(np.array_equal(thinned[name], field[..., ::2, ::2]) for name, field in whole.items())
+    assert (half.static["x"][-1, -1], half.static["y"][-1, -1]) == (0.6, 0.5)
 
 
 @pytest.mark.parametrize(
@@ -1641,22 +1707,30 @@ def test_the_recorded_wall_is_read_from_the_one_template_with_that_digest(tmp_pa
     assert [sources.recorded_slip(digests) for digests in recorded] == [True, False, None, None, None]
 
 
-def _physics_table(
-    *, visible_from: tuple[float, float, float] = (2.0, 2.0, 2.0), trapezoid_heat: float = 0.02, total_water: float = 3.0
+def _physics_steps(
+    visible_from: dict[float, tuple[float, float, float]] | None = None, *, trapezoid_heat: dict[float, float] | None = None, total_water: float = 3.0
 ) -> pd.DataFrame:
-    """Return floor shares of three cases at which every rule selects the planned drying values when starts before 2 h are blind."""
+    """
+    Return floor shares of three cases at which every rule selects the planned drying values, for every model step and setting.
+
+    The starts of a step before the hour of each case in ``visible_from`` are blind, by default those before the planned hour of the step (12 h
+    where none is planned). ``trapezoid_heat`` holds the heat share of the planned time scheme at the steps where it is another one.
+    """
     crops: dict[int, float] = dict(zip(steady.LOSS_CROPS, (100.0, 5.0, 1.0, 0.95, 0.93), strict=True))
     rows = []
-    for case, first in zip(_CASES, visible_from, strict=True):
-        for setting in drying.PHYSICS_SETTINGS:
-            shares = {"heat": trapezoid_heat * crops[setting.crop], "vapour": 6.0 if setting.backend == "fc" else 3.0, "total_water": total_water}
-            shares |= {"surface_water": 0.01, "internal_water": 0.01, "boundary": 0.01}
-            if setting.time_scheme == "backward_euler":
-                shares |= {"heat": 0.01, "surface_water": 0.2}
-            key = {"case": case, "seed": 0, **setting._asdict()}
-            rows += [{**key, "sample": "spread", "start_h": 2.0, "term": term, "share": share} for term, share in shares.items()]
-        key = {"case": case, "seed": 0, **drying.MAINTAINED._asdict(), "sample": "every", "term": "heat"}
-        rows += [{**key, "start_h": hour, "share": 1.5 if hour < first else 0.1} for hour in (0.0, 1.0, 2.0, 3.0)]
+    for step_h in drying.MODEL_STEPS_H:
+        hours = (visible_from or {}).get(step_h, (drying.PHYSICS_START_H.get(step_h, 12.0),) * 3)
+        heat = (trapezoid_heat or {}).get(step_h, 0.02)
+        for case, first in zip(_CASES, hours, strict=True):
+            for setting in drying.PHYSICS_SETTINGS:
+                shares = {"heat": heat * crops[setting.crop], "vapour": 6.0 if setting.backend == "fc" else 3.0, "total_water": total_water}
+                shares |= {"surface_water": 0.01, "internal_water": 0.01, "boundary": 0.01}
+                if setting.time_scheme == "backward_euler":
+                    shares |= {"heat": 0.01, "surface_water": 0.2}
+                key = {"case": case, "step_h": step_h, "seed": 0, **setting._asdict()}
+                rows += [{**key, "sample": "spread", "start_h": 3.0, "term": term, "share": share} for term, share in shares.items()]
+            key = {"case": case, "step_h": step_h, "seed": 0, **drying.MAINTAINED._asdict(), "sample": "every", "term": "heat"}
+            rows += [{**key, "start_h": float(hour), "share": 1.5 if hour < first else 0.1} for hour in range(14)]
     return pd.DataFrame(rows)
 
 
@@ -1665,18 +1739,19 @@ def _transient_tables(**changes: Any) -> dict[str, Any]:
     ratios = {"water per dry mass": 1.0, "distance to equilibrium": 0.75, "sorption rates": 1.1}
     variants = pd.DataFrame([{"variant": name, "state": "w_surf", "ratio": ratio} for name, ratio in ratios.items()])
     ranges = pd.DataFrame({"pressure_share": 0.016, "grain_water_min": 28.0, "grain_water_min_share": 0.23, "change_ratio_T": 1.9}, index=_CASES)
-    ranges = ranges.assign(**{f"drying_time_loss_{step:g}h": 0.002 * step for step in drying.MODEL_STEPS_H})
-    steps = [{"case": case, "step_h": step, "full_hour": True, "rebuilt": True, "loss": 1e-3} for case in _CASES for step in drying.MODEL_STEPS_H]
-    stride = pd.DataFrame({"stride": [1, 2, 4], "status": ["admissible"] * 2 + ["refused"], "max_normalized_rmse": [0.0, 0.04, math.nan]})
+    ranges = ranges.assign(**{f"drying_time_loss_{step:g}h": 0.001 * step for step in drying.MODEL_STEPS_H})
+    step = {"start_h": 0.0, "full_hour": True, "rebuilt": True, "loss": 1e-3}
+    steps = [{"case": case, "step_h": step_h, **step} for case in _CASES for step_h in drying.MODEL_STEPS_H]
+    stride = pd.DataFrame(itertools.product(_CASES, sources.TRAINING_GRIDS, (0.0, *drying.MODEL_STEPS_H)), columns=["case", "stride", "step_h"])
     evidence = {
-        "physics": _physics_table(),
-        "approximation": _approximation("drying"),
+        "physics": _on_grids(_physics_steps()),
+        "approximation": _approximation(),
         "variants": variants,
         "ranges": ranges,
         "inlet": pd.DataFrame(steps),
-        "stride": stride,
+        "stride": stride.assign(max_normalized_rmse=0.01 * stride["stride"] * (1.0 + stride["step_h"])),
     }
-    return {**evidence, "solver": pd.DataFrame({"mirror": [1e-7]}), "walls": (None, 0.98, 0.0), **changes}
+    return {**evidence, "solver": _mirrored(), "walls": (None, 0.98, 0.0), "time_step_h": 1.0, **changes}
 
 
 def _by_option(name: str, **options: float) -> pd.DataFrame:
@@ -1698,21 +1773,22 @@ def _outlet_forms(squared_mean: float, point_by_point: float) -> pd.DataFrame:
 
 
 def test_steady_settings_recommend_a_change_only_where_a_measured_alternative_passes_the_rule() -> None:
-    """Agreeing evidence confirms every row; a contradiction turns its own row alone, which stays open without an alternative that passes."""
-    agreeing = {"outlet": _outlet_forms(0.5, 0.0), "fills": _fills()}
+    """Evidence of every grid confirms its row; a contradiction turns its own row alone, which stays open without an alternative that passes."""
+    agreeing = {"outlet": _on_grids(_outlet_forms(0.5, 0.0)), "fills": _fills()}
     table = summary.steady_settings(**agreeing)
-    assert (table["status"] == summary.CONFIRMED).all()
-    assert (table["follows"] == "stays").all()
+    # The fills are measured on the full grid alone.
+    assert list(table["status"]) == [summary.CONFIRMED, summary.PROVISIONAL, summary.PROVISIONAL]
+    assert list(table["follows"]) == ["stays", "open", "open"]
 
     contradictions = [
-        ("Outlet in the physics loss", True, {"outlet": _outlet_forms(math.inf, 0.0)}),
-        ("Outlet in the physics loss", False, {"outlet": _outlet_forms(math.inf, 2.0)}),
+        ("Outlet in the physics loss", True, {"outlet": _on_grids(_outlet_forms(math.inf, 0.0))}),
+        ("Outlet in the physics loss", False, {"outlet": _on_grids(_outlet_forms(math.inf, 2.0))}),
         ("Padding fill, inputs", True, {"fills": {**_fills(), "inputs": _fills()["inputs"] * np.array([1.0, 1.0, 0.5] * 2)}}),
     ]
     for name, alternative, change in contradictions:
-        changed = summary.steady_settings(**{**agreeing, **change})
-        assert list(changed.index[changed["status"] == summary.PROVISIONAL]) == [name]
-        assert (changed["follows"].to_dict()[name] != "open") == alternative
+        changed = summary.steady_settings(**{**agreeing, **change})["follows"]
+        assert list(changed.index[changed != table["follows"]]) == [name]
+        assert (changed.to_dict()[name] != "open") == alternative
 
 
 def test_drying_settings_are_decided_at_every_model_step() -> None:
@@ -1722,18 +1798,21 @@ def test_drying_settings_are_decided_at_every_model_step() -> None:
     The boundary term is judged as a whole: blind edges alone decide nothing, and a blind term stays open although each of its edges passes. A
     planned step without a transition leaves its rows open.
     """
-    steps = drying.LOSS_STEPS_H
+    steps = drying.MODEL_STEPS_H
     parts = itertools.product(_CASES, steps, drying.BOUNDARY_FORMS, [*drying.EDGE_TERMS, "all"])
     columns = ["case", "step_h", "form", "edge", "floor", "response", "share"]
     boundary = pd.DataFrame([(*key, 0.1, 0.5, 0.2) for key in parts], columns=columns)
-    physics = pd.concat([_physics_table().assign(step_h=step_h) for step_h in steps], ignore_index=True)
-    agreeing = {"physics": physics, "boundary": boundary, "fills": _fills()}
-    table = summary.transient_settings(**agreeing)
-    assert (table["status"] == summary.CONFIRMED).all()
-    assert table["measured"].to_dict()["Time of the boundary term"].count("both ends") == len(steps)
+
+    def settings(table: pd.DataFrame) -> pd.DataFrame:
+        """Return the settings from a table that is the same on every grid."""
+        return summary.transient_settings(boundary=_on_grids(table), fills={}, time_step_h=1.0)
+
+    agreeing = settings(boundary)
+    assert (agreeing["status"] == summary.CONFIRMED).all()
+    assert agreeing["measured"].to_dict()["Time of the boundary term"].count("both ends") == len(sources.TRAINING_GRIDS) * len(steps)
 
     ended, whole, longest = boundary["form"] == "end of step", boundary["edge"] == "all", boundary["step_h"] == 4.0
-    both, late = ~ended & whole, (physics["step_h"] == 4.0) & (physics["sample"] == "every")
+    both = ~ended & whole
 
     def shares(table: pd.DataFrame, *changes: tuple[pd.Series, float]) -> pd.DataFrame:
         """Return the table with other shares where a condition holds."""
@@ -1742,60 +1821,77 @@ def test_drying_settings_are_decided_at_every_model_step() -> None:
         return table
 
     # The rows that a table turns, whether each of them names a change, and what a row says.
-    edges, time, begin = "Edges of the boundary term", "Time of the boundary term", "Physics loss at longer steps"
+    edges, time = "Edges of the boundary term", "Time of the boundary term"
     contradictions = [
-        ({}, {"boundary": shares(boundary, (~whole, math.inf))}, "12% of the floor"),
-        ({edges: False, time: True}, {"boundary": shares(boundary, (ended & whole & longest, math.inf))}, "4: inf"),
-        ({edges: False, time: False}, {"boundary": shares(boundary, (whole & longest, 2.0))}, "nothing can be chosen"),
-        ({time: True}, {"boundary": shares(boundary, (both & longest, 0.1))}, "rule gives both ends"),
-        ({time: False}, {"boundary": shares(boundary, (both & longest, 0.1), (both & (boundary["step_h"] == 1.0), 0.4))}, "nothing can be chosen"),
-        ({edges: False, time: False}, {"boundary": boundary[~longest]}, "4: not measured"),
-        ({begin: True}, {"physics": shares(physics, (late & (physics["start_h"] == 2.0), 2.0))}, "step 4 h: hour 2: 2 (3 of 3); rule gives 3"),
-        ({begin: False}, {"physics": shares(physics, (late, 2.0))}, "step 4 h: hour 2: 2 (3 of 3), hour 3: 2 (3 of 3); nothing can be chosen"),
-        ({begin: False}, {"physics": physics[physics["step_h"] != 4.0]}, "step 4 h: no transition"),
+        ({}, shares(boundary, (~whole, math.inf)), "12% of the floor"),
+        ({edges: False, time: True}, shares(boundary, (ended & whole & longest, math.inf)), "4: inf"),
+        ({edges: False, time: False}, shares(boundary, (whole & longest, 2.0)), "nothing can be chosen"),
+        ({time: True}, shares(boundary, (both & longest, 0.1)), "rule gives both ends"),
+        ({time: False}, shares(boundary, (both & longest, 0.1), (both & (boundary["step_h"] == 1.0), 0.4)), "nothing can be chosen"),
+        ({edges: False, time: False}, boundary[~longest], "4: not measured"),
     ]
     for turned, change, words in contradictions:
-        changed = summary.transient_settings(**{**agreeing, **change})
+        changed = settings(change)
         provisional = changed[changed["status"] == summary.PROVISIONAL]
         assert (provisional["follows"] != "open").to_dict() == turned
         assert changed["measured"].str.contains(words, regex=False).any()
 
 
+def test_a_setting_of_the_drying_loss_is_confirmed_only_where_every_model_step_supports_it_on_every_grid() -> None:
+    """A time scheme that fails for 8 h steps on the tenth grid alone is not confirmed, and neither is one without a sample there."""
+    failing, unmeasured = _physics_steps(trapezoid_heat={8.0: 0.5}), _physics_steps().query("step_h < 8 or sample == 'every'")
+    for tenth, words in ((failing, "rule gives backward_euler"), (unmeasured, "not measured")):
+        table = summary.transient_decisions(**_transient_tables(physics=_on_grids(_physics_steps(), {10: tenth})))
+        found = table.to_dict("index")["Time scheme of the physics loss"]
+        assert found["status"] == summary.PROVISIONAL
+        assert words in found["measured"]
+        assert found["measured"].endswith("\nplanned value not supported on the tenth grid at 8 h steps")
+
+
 def test_transient_decisions_follow_every_rule_and_name_each_disagreement() -> None:
     """Agreeing evidence confirms every fixed value it can decide; each contradicting table turns exactly its own row."""
     agreeing = summary.transient_decisions(**_transient_tables())
-    training = agreeing["status"].str.startswith(summary.OPEN)
-    assert (agreeing.loc[(agreeing["kind"] == "fixed") & ~training, "status"] == summary.CONFIRMED).all()
-    assert agreeing["status"].to_dict()["Network output"] == f"{summary.OPEN} S3"
-    assert agreeing["status"].to_dict()["Rollout horizon"] == f"{summary.OPEN} S4"
+    # The start of the physics loss stays open while its 8 h hour is not measured, the two others rest on one grid and model step alone.
+    unconfirmed = agreeing.index[(agreeing["kind"] == "fixed") & (agreeing["status"] != summary.CONFIRMED)]
+    assert list(unconfirmed) == ["Start of the physics loss", "Grain water", "Domain padding"]
+    steps = {"Network output": summary.PART_2, "Shares of the training grids": summary.PART_1, "Training length": summary.PILOT}
+    steps |= {"Parts the ablation removes": summary.COMPARISON}
+    assert {name: agreeing["status"].to_dict()[name] for name in steps} == steps
     assert not agreeing["measured"].str.contains("differs|sensitive").any()
 
     plain = _transient_tables()
     contradictions = {
-        "Start of the physics loss": {"physics": _physics_table(visible_from=(3.0, 3.0, 2.0))},
-        "Time scheme of the physics loss": {"physics": _physics_table(trapezoid_heat=0.5)},
-        "Terms of the physics loss": {"physics": _physics_table(total_water=0.8)},
+        "Start of the physics loss": {"physics": _on_grids(_physics_steps({1.0: (4.0, 4.0, 3.0)}))},
+        "Time scheme of the physics loss": {"physics": _on_grids(_physics_steps(trapezoid_heat=dict.fromkeys(drying.MODEL_STEPS_H, 0.5)))},
+        "Terms of the physics loss": {"physics": _on_grids(_physics_steps(total_water=0.8))},
         "Grain water": {"variants": plain["variants"].assign(ratio=[0.5, 0.75, 1.1])},
-        "Spatial stride": {"stride": plain["stride"].assign(max_normalized_rmse=[0.0, 1e-4, math.nan])},
+        "Lower limit of the grain water": {"ranges": plain["ranges"].assign(grain_water_min_share=0.05)},
     }
     for name, change in contradictions.items():
         table = summary.transient_decisions(**_transient_tables(**change))
         assert list(table.index[table["measured"].str.endswith("differs from the plan")]) == [name]
         assert table["status"].to_dict()[name] == summary.PROVISIONAL
     start = summary.transient_decisions(**_transient_tables(**contradictions["Start of the physics loss"]))["measured"].to_dict()
-    assert "hour 2: 1.5 (2 of 3); rule gives 3; sensitive: 2 without one of the cases" in start["Start of the physics loss"]
+    assert "full grid; rule gives 4; sensitive: 3 without one of the cases" in start["Start of the physics loss"]
+    # The interpolation error of each grid stands beside its model step.
+    grids = summary.transient_decisions(**_transient_tables(stride=plain["stride"].query("step_h < 8")))["measured"].to_dict()
+    assert re.findall(r"4: ([\d.]+) \(.*\), 8: not measured", grids["Shares of the training grids"]) == ["0.05", "0.1", "0.25", "0.5"]
 
-    # Without a sample of a planned model step the row says so and leaves the step to training, whatever the shorter ones lose.
+    # Without a sample of a planned model step the row says so and leaves the step to the search, whatever the shorter ones lose.
     inlet, ranges = plain["inlet"].query("step_h < 4.0"), plain["ranges"].assign(drying_time_loss_4h=math.nan, drying_time_loss_8h=math.nan)
     for change in ({"inlet": inlet, "ranges": ranges}, {"inlet": inlet}, {"ranges": ranges}):
-        row = summary.transient_decisions(**_transient_tables(**change)).to_dict("index")["Model step"]
+        row = summary.transient_decisions(**_transient_tables(**change)).to_dict("index")["Shares of the model steps"]
         assert "4: not measured" in row["measured"]
-        assert row["status"] == f"{summary.OPEN} S3"
+        assert row["status"] == summary.PART_1
 
-    # A prior stays provisional either way, so its measurement has to say that it no longer supports the plan.
-    beyond = plain["ranges"].assign(pressure_share=0.03, grain_water_min_share=0.05, drying_time_loss_2h=0.02)
+    # The step stays provisional either way, so its measurement has to say that it no longer supports the plan; a switch whose two values
+    # training compares gets the choice of its rule as information.
+    beyond = plain["ranges"].assign(pressure_share=0.03, drying_time_loss_2h=0.02)
     ratios = plain["variants"].assign(ratio=[1.0, 0.95, 0.5])
     table = summary.transient_decisions(**_transient_tables(ranges=beyond, variants=ratios))
-    named = ["Pressure field as input", "Distance to equilibrium", "Kinetics", "Lower limit of the grain water", "Model step"]
-    assert list(table.index[table["measured"].str.endswith("differs from the plan")]) == named
-    assert (table.loc[named, "status"] == summary.PROVISIONAL).all()
+    assert list(table.index[table["measured"].str.endswith("differs from the plan")]) == ["Shares of the model steps"]
+    assert table["status"].to_dict()["Shares of the model steps"] == summary.PROVISIONAL
+    switches = ["Pressure field as input", "Distance to equilibrium", "Kinetics"]
+    for shown, picks in ((agreeing, ["leave out", "adopt", "leave out"]), (table, ["give", "leave out", "adopt"])):
+        assert [text.rsplit("rule: ", 1)[1] for text in shown.loc[switches, "measured"]] == picks
+        assert (shown.loc[switches, "status"] == summary.PART_2).all()

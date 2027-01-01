@@ -1,13 +1,13 @@
 """Expose host-safe configuration workflow preflight on the command line.
 
 Responsibilities:
-  - Parse the requested train or Optuna workflow, configuration path, optional resume target, and matched stage selection
+  - Parse the requested train or Optuna workflow, its configuration path and the options that workflow knows
   - Delegate semantic validation and emit a tab-delimited configuration summary ending in the bound source tree or ``-``
   - Return exit status 2 for validation failures or unsafe summary fields
 
 Design principles:
   - Configuration services are imported only after argument parsing
-  - Options are never abbreviated: a retired option such as ``--rollout-length`` is refused, never read as its successor
+  - Options are never abbreviated: an option such as ``--rev`` is refused, never read as a longer one
   - Output fields reject tabs and newlines before machine-readable publication
 
 This module does NOT:
@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+from . import cli_optuna
+
 _NO_SOURCE_TREE = "-"
 
 
@@ -29,37 +31,25 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Classify and strictly validate a train or Optuna config without runtime allocation",
         allow_abbrev=False,
     )
-    parser.add_argument("workflow", choices=("train", "optuna"))
-    parser.add_argument("config_path")
-    parser.add_argument("--epochs", type=int, help="Explicit single-stage, A0 or HPO epoch budget")
-    parser.add_argument("--train-dataset")
-    parser.add_argument("--rollout-length-h", type=float, help="Matched plan: Stage-B rollout window in hours")
-    parser.add_argument("--lr-scale", type=float)
-    parser.add_argument("--revision", help="Label of a deliberately separate output location")
-    parser.add_argument("--seed", type=int, help="Train only: replicate seed replacing run.seed")
-    parser.add_argument("--resume", help="Exact run directory for explicit training resume")
-    parser.add_argument("--train-stages", help="Matched mode only: all or a comma-separated subset of a0,b,a1")
+    workflows = parser.add_subparsers(dest="requested_workflow", required=True, metavar="{train,optuna}")
+    train = workflows.add_parser("train", allow_abbrev=False)
+    train.add_argument("path")
+    train.add_argument("--length", type=int, help="Explicit training length of the run")
+    train.add_argument("--train-dataset")
+    train.add_argument("--revision", help="Label of a deliberately separate output location")
+    train.add_argument("--seed", type=int, help="Replicate seed replacing run.seed")
+    train.add_argument("--resume", help="Exact run directory for explicit training resume")
+    cli_optuna.add_study_arguments(workflows.add_parser("optuna", allow_abbrev=False))
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Validate one requested workflow and emit a tab-delimited host summary."""
-    args = _build_parser().parse_args(argv)
+    options = vars(_build_parser().parse_args(argv))
     try:
         from src.experiments.config import experiments_config_preflight as preflight  # noqa: PLC0415
 
-        result = preflight.validate_workflow(
-            args.config_path,
-            requested_workflow=args.workflow,
-            epochs=args.epochs,
-            train_dataset=args.train_dataset,
-            rollout_length_h=args.rollout_length_h,
-            lr_scale=args.lr_scale,
-            revision=args.revision,
-            seed=args.seed,
-            resume=args.resume,
-            train_stages=None if args.train_stages in {None, "all"} else tuple(args.train_stages.split(",")),
-        )
+        result = preflight.validate_workflow(**options)
     except Exception as error:  # noqa: BLE001
         print(str(error), file=sys.stderr)
         return 2

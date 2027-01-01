@@ -2,12 +2,13 @@
 
 Responsibilities:
   - Build FNO models from channel, mode and layer settings
-  - Build UNO models with configured mode schedules and the project-owned spectral layer
+  - Build UNO models with configured modes and the project-owned spectral layer
   - Build neuraloperator RNO models with the project-owned tanh-candidate cell when the installed dependency exposes the RNO
   - Build U-RNO models: the configured UNO with gated memory on the layers that stay on its coarsest grid
   - State which model kinds carry a hidden state, the one property that rollouts, sampling and inference ask
-  - Declare the maintained neuraloperator UNO resampling semantics
+  - Derive the layers, grids and horizontal skips of a U shape from its halvings, middle layers and end layers
   - Validate the model parameters once, for config admission, and the spectral modes against a concrete grid
+  - State the periodic box that the domain padding puts around the bed
   - Resolve semantic model identifiers from strict registries
 
 Design principles:
@@ -18,7 +19,8 @@ Design principles:
 
 This module does NOT:
   - Implement FNO, UNO, or RNO architectures. ``neuraloperator`` supplies them; only the RNO cell variant lives in ``learning_models_rno_cell``,
-    the U-RNO forward pass in ``learning_models_urno`` and the spectral layer of the U-shaped kinds in ``learning_models_spectral``
+    the memory of the U-RNO in ``learning_models_urno``, the spectral layer and the pass of the U-shaped kinds in
+    ``learning_models_spectral`` and the domain padding of every kind in ``learning_models_padding``
   - Orchestrate training. ``learning.training.loop`` owns execution
   - Derive task channels or axes. Task contracts and config resolution own them
 """
@@ -30,7 +32,6 @@ import importlib
 import io
 import itertools
 import math
-import operator
 import sys
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
@@ -38,98 +39,78 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     import torch
-    from neuralop.models import FNO, UNO
+    from neuralop.models import FNO
+
+    from .learning_models_spectral import LevelUNO
 
 _SKIP_CONNECTIONS: Final = ("linear", "identity", "soft-gating")
-_UNO_LAYERS_5 = 5
-_UNO_LAYERS_7 = 7
-_MIN_UNO_MODE = 8
 _FNO_MODE_DIMENSIONS = 2
-_UNO_SPATIAL_DIMENSIONS = 2
-# Halving, keeping and doubling an axis multiply without rounding, so the products and the coarsest grid of a schedule are exact.
-_UNO_SCALING_FACTORS: Final = (0.5, 1.0, 2.0)
-_UNO_COARSENING_HALVINGS: Final = {2: 1, 4: 2, 8: 3}
-_UNO_DEFAULT_COARSENING: Final = {_UNO_LAYERS_5: 2, _UNO_LAYERS_7: 4}
+_U_HALVINGS: Final = (1, 2)
+# ``erased`` starts every step of a recurrent layer from its learned constant initial state.
+_MEMORIES: Final = ("carried", "erased")
 # The block normalizations the plan compares, passed to neuraloperator, which gives ``group_norm`` one group.
 _BLOCK_NORMS: Final = (None, "group_norm")
-# Kinds built from the U-NO parameters: layer-wise [y, x] scalings, modes_y and modes_x with a mode ratio, bicubic resampling.
+# Kinds built from the U-NO parameters: the three numbers of a U shape, modes_y and modes_x with a mode ratio.
 UNO_SCHEDULE_KINDS: Final = frozenset({"uno", "urno"})
 
 
-def coarsened_uno_scalings(n_layers: int, coarsening: int) -> list[list[float]]:
+@dataclass(frozen=True, slots=True)
+class UShape:
     """
-    Return the symmetric UNO schedule whose coarsest grid has 1/``coarsening`` (2, 4 or 8) of the resolution on both axes.
+    Layers of one U shape: an own-grid layer if asked for, the halvings, the middle layers, the doublings, an own-grid layer.
 
-    As many layers halve the grid as double it back, the doublings last. The layers between them stay on the coarsest grid,
-    where the U-RNO keeps its memory, except that the first layer stays on the input grid when at least two are left. A
-    depth that leaves none between them raises ``ValueError``.
+    Attributes
+    ----------
+    levels : tuple[int, ...]
+        Number of halvings between the own grid and the output grid of each layer.
+    skips : Mapping[int, int]
+        Layer that reads a horizontal skip, mapped to the layer whose output it reads.
+    middle : range
+        Layers that stay on the coarsest grid, the recurrent ones of a U-RNO; none of them gives or reads a skip.
+
     """
-    halvings = _UNO_COARSENING_HALVINGS.get(coarsening, n_layers)
-    staying = n_layers - 2 * halvings
-    if n_layers not in _UNO_DEFAULT_COARSENING or staying < 1:
-        msg = f"No UNO schedule reaches coarsening {coarsening} with {n_layers} layers: use 2, 4 or 8, and 8 only with {_UNO_LAYERS_7} layers."
-        raise ValueError(msg)
-    leading = min(1, staying - 1)
-    factors = [1.0] * leading + [0.5] * halvings + [1.0] * (staying - leading) + [2.0] * halvings
-    return [[factor, factor] for factor in factors]
+
+    levels: tuple[int, ...]
+    skips: Mapping[int, int]
+    middle: range
 
 
-def resolve_uno_scalings(
-    n_layers: int,
-    uno_scalings: list[list[float]] | None,
-) -> list[list[float]]:
-    """Return validated explicit or layer-derived UNO spatial scalings: 0.5, 1 or 2 per layer and axis, multiplying to 1 on each axis."""
-    if not isinstance(n_layers, int) or n_layers not in _UNO_DEFAULT_COARSENING:
-        msg = f"UNO supports exactly {_UNO_LAYERS_5} or {_UNO_LAYERS_7} layers, got {n_layers!r}."
-        raise ValueError(msg)
-
-    selected = coarsened_uno_scalings(n_layers, _UNO_DEFAULT_COARSENING[n_layers]) if uno_scalings is None else uno_scalings
-    if len(selected) != n_layers:
-        msg = f"uno_scalings length must match n_layers={n_layers}, got {len(selected)}."
-        raise ValueError(msg)
-
-    resolved: list[list[float]] = []
-    for index, pair in enumerate(selected):
-        if not isinstance(pair, (list, tuple)) or len(pair) != _UNO_SPATIAL_DIMENSIONS:
-            msg = f"uno_scalings[{index}] must contain exactly two spatial scaling values, got {pair!r}."
-            raise ValueError(msg)
-        values: list[float] = []
-        for axis, value in zip(("y", "x"), pair, strict=True):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                msg = f"uno_scalings[{index}][{axis}] must be one of {list(_UNO_SCALING_FACTORS)}, got {value!r}."
-                raise TypeError(msg)
-            numeric = float(value)
-            if numeric not in _UNO_SCALING_FACTORS:
-                msg = f"uno_scalings[{index}][{axis}] must be one of {list(_UNO_SCALING_FACTORS)}, got {value!r}."
-                raise ValueError(msg)
-            values.append(numeric)
-        resolved.append(values)
-    # The last layer lands on the input grid, which every loss and rollout step compares with, only when the scalings cancel out.
-    cumulative = [math.prod(axis) for axis in zip(*resolved, strict=True)]
-    if cumulative != [1.0, 1.0]:
-        msg = f"uno_scalings must multiply to 1 on each axis, so that the output keeps the input grid, got [y, x] products {cumulative}."
-        raise ValueError(msg)
-    return resolved
-
-
-def resolve_urno_recurrent_layers(n_layers: int, uno_scalings: list[list[float]] | None) -> tuple[int, ...]:
+def resolve_u_shape(halvings: int, middle_layers: int, end_layers: bool) -> UShape:
     """
-    Return the layers that carry a hidden state in a U-RNO: those that stay on the coarsest grid of the UNO schedule.
+    Return the U shape that halves both axes ``halvings`` times and has ``middle_layers`` on the coarsest grid.
 
-    The layer that downsamples onto the coarsest grid and the one that leaves it stay feed-forward. A schedule that
-    never coarsens or only passes through its coarsest grid has no such bottleneck and raises ``ValueError``.
+    Raises
+    ------
+    ValueError
+        If ``halvings`` is not 1 or 2, ``middle_layers`` no whole number from 1 on or ``end_layers`` no boolean.
+
     """
-    scalings = resolve_uno_scalings(n_layers, uno_scalings)
-    areas = list(itertools.accumulate((y * x for y, x in scalings), operator.mul))
-    coarsest = min(areas)  # at most 1, the input grid the schedule returns to
-    layers = tuple(index for index, (pair, area) in enumerate(zip(scalings, areas, strict=True)) if pair == [1.0, 1.0] and area == coarsest)
-    if coarsest == 1.0 or not layers:
-        msg = f"U-RNO needs a schedule that coarsens and keeps at least one layer on its coarsest grid, got {scalings}."
+    counted = type(halvings) is int and halvings in _U_HALVINGS and type(middle_layers) is int and middle_layers >= 1
+    if not counted or type(end_layers) is not bool:
+        msg = (
+            f"A U shape needs halvings from {list(_U_HALVINGS)}, one or more middle_layers and end_layers true or false, "
+            f"got {halvings!r}, {middle_layers!r} and {end_layers!r}."
+        )
         raise ValueError(msg)
-    return layers
+    end = (0,) * end_layers
+    levels = (*end, *range(1, halvings + 1), *(halvings,) * middle_layers, *reversed(range(halvings)), *end)
+    first_middle = end_layers + halvings
+    skips = {len(levels) - 1 - source: source for source in range(first_middle)}
+    if any(levels[source] != levels[reader - 1] for reader, source in skips.items()):
+        msg = f"A horizontal skip must join layers of one grid, got the levels {levels} and the skips {skips}."
+        raise RuntimeError(msg)
+    return UShape(levels, MappingProxyType(skips), range(first_middle, first_middle + middle_layers))
+
+
+def level_grids(grid: Sequence[int], halvings: int) -> list[list[int]]:
+    """Return the own grid of a U shape and the grid after each halving, every axis rounded to whole nodes."""
+    grids = [list(grid)]
+    for _ in range(halvings):
+        grids.append([max(1, round(size / 2)) for size in grids[-1]])
+    return grids
 
 
 def build_fno(
@@ -167,7 +148,7 @@ def build_fno(
     positional_embedding : str | None
         Neuraloperator positional embedding; ``None`` disables it
     domain_padding : float | None
-        Symmetric zero padding per side as a fraction of the lifted field; ``None`` disables it
+        Mean zero padding per side as a share of the bed length (:func:`box_margins`); ``None`` disables it
     lifting_channel_ratio : float, optional
         Channel ratio for lifting layer (default: 2)
     projection_channel_ratio : float, optional
@@ -207,9 +188,9 @@ def build_fno(
         "norm": norm,
         "implementation": implementation,
         "positional_embedding": positional_embedding,
-        "domain_padding": domain_padding,
     }
     model = FNO(**kwargs)
+    _put_into_box(model, domain_padding)
 
     if device is not None:
         model.to(device)
@@ -231,7 +212,7 @@ def _filter_uno_constructor_stdout() -> Iterator[None]:
                 sys.stdout.write(line)
 
 
-def _validate_transient_axis_modes(
+def _validate_axis_modes(
     *,
     label: str,
     n_modes: tuple[int, int],
@@ -255,101 +236,89 @@ def _uno_mode_schedule(
     modes_x: int,
     mode_ratio: float,
 ) -> list[list[int]]:
-    """Build the authoritative UNO [Y, X] spectral-mode schedule."""
-    mid_y = max(_MIN_UNO_MODE, int(modes_y * mode_ratio))
-    mid_x = max(_MIN_UNO_MODE, int(modes_x * mode_ratio))
-    middle = [[mid_y, mid_x]] * (n_layers - 2)
+    """
+    Return the [Y, X] modes of each layer of a U shape: the first and the last layer keep the outer ones, all others the inner ones.
+
+    With end layers these two are the own-grid layers, so the first halving and the last doubling, which also touch the own
+    grid, keep inner modes; without them they are the first halving and the last doubling. The inner modes are
+    ``mode_ratio`` times the outer ones, rounded down, at least one.
+    """
+    inner = [max(int(outer * mode_ratio), 1) for outer in (modes_y, modes_x)]
+    middle = [inner] * (n_layers - 2)
     return [[modes_y, modes_x], *middle, [modes_y, modes_x]]
 
 
-def _scaled_axis_size(size: int, scale: float) -> int:
-    """Return neuraloperator's positive integer resampling target size."""
-    return max(1, round(size * scale))
+def box_margins(points: int, padding: float | None) -> tuple[int, int]:
+    """
+    Return the zero nodes before and after the ``points`` nodes of one axis.
+
+    They fill a periodic box that is ``1 + 2 * padding`` times as long as the bed, the distance between its first and its last
+    node, rounded to whole grid intervals; without padding the grid itself is the box. At 0.06 the full grid of 251 x 401 nodes and
+    every other node of it get exactly the same period, as 280 x 448 and 140 x 224 nodes, whose small prime factors suit the FFT.
+    A Fourier layer does not depend on where the bed lies in its box.
+    A third of the gap goes before the bed, because that splits the gaps of 30, 48, 15 and 24 intervals into whole numbers: the nodes of
+    the half grid are then every other node of the full one in the box too.
+    """
+    added = max(0, round((points - 1) * (1 + 2 * (padding or 0.0))) - points)
+    before = (added + 1) // 3
+    return before, added - before
 
 
-def validate_transient_model_spatial_shape(
+def _put_into_box(model: Any, domain_padding: float | None) -> None:
+    """Give a library network, built without padding, the project's zero padding."""
+    # Imported here for the reason given in build_rno.
+    from . import learning_models_padding as box  # noqa: PLC0415
+
+    model.domain_padding = box.BoxPadding(domain_padding) if domain_padding else None
+
+
+def validate_model_spatial_shape(
     config: Mapping[str, Any],
     spatial_shape: tuple[int, int],
 ) -> None:
     """
-    Validate a transient model's spectral modes against Train-admitted [Y, X], and a U-shaped model's in either task.
+    Validate a model's spectral modes against the domain-padded grid of the Train-admitted [Y, X].
 
     A grid cuts the modes it cannot hold without notice. A U-shaped model is checked block by block on the coarser of the two
-    domain-padded grids between which a layer changes, where a strong coarsening leaves few points. The parameters themselves
+    padded grids between which a layer changes, where a strong coarsening leaves few points. The parameters themselves
     were admitted by :func:`validate_model_params`.
     """
     kind, params = config["model"]["kind"], config["model"]["params"]
-    if config["task"] != "transient_drying" and kind not in UNO_SCHEDULE_KINDS:
-        return
+    rows, columns = (points + sum(box_margins(points, params.get("domain_padding"))) for points in spatial_shape)
+    grid = (rows, columns)
     if kind in {"fno", "rno"}:
         modes_y, modes_x = params["n_modes"]
-        _validate_transient_axis_modes(
-            label=kind.upper(),
-            n_modes=(modes_y, modes_x),
-            spatial_shape=spatial_shape,
-        )
+        _validate_axis_modes(label=kind.upper(), n_modes=(modes_y, modes_x), spatial_shape=grid)
     elif kind in UNO_SCHEDULE_KINDS:
-        n_layers = params["n_layers"]
-        scalings = resolve_uno_scalings(n_layers, params.get("uno_scalings"))
-        padding = params.get("domain_padding") or 0.0
-        grid = (spatial_shape[0] + 2 * round(padding * spatial_shape[0]), spatial_shape[1] + 2 * round(padding * spatial_shape[1]))
-        shape = grid
-        for index, block_modes in enumerate(
-            _uno_mode_schedule(
-                n_layers=n_layers,
-                modes_y=params["modes_y"],
-                modes_x=params["modes_x"],
-                mode_ratio=params.get("mode_ratio", 0.5),
-            )
-        ):
-            scale_y, scale_x = scalings[index]
-            # The last layer returns to the input grid itself, which halving and doubling an odd size would miss.
-            output_shape = grid if index == n_layers - 1 else (_scaled_axis_size(shape[0], scale_y), _scaled_axis_size(shape[1], scale_x))
-            _validate_transient_axis_modes(
-                label=f"{kind.upper()} block {index}",
-                n_modes=(block_modes[0], block_modes[1]),
-                spatial_shape=(min(shape[0], output_shape[0]), min(shape[1], output_shape[1])),
-            )
-            shape = output_shape
-
-
-def assess_transient_model_spatial_compatibility(
-    config: Mapping[str, Any],
-    *,
-    training_shape: tuple[int, int],
-    evaluation_shape: tuple[int, int],
-) -> dict[str, Any]:
-    """
-    Return the record of both grids once the evaluation grid holds the model's modes; the training checked its own grid at its start.
-
-    The parameters of every kind are independent of the grid, so the modes alone decide; a grid that cannot hold them raises ``ValueError``.
-    """
-    validate_transient_model_spatial_shape(config, evaluation_shape)
-    return {
-        "decision": "SUPPORTED_EXACTLY" if evaluation_shape == training_shape else "SUPPORTED_WITH_CONTRACT",
-        "training_shape": list(training_shape),
-        "evaluation_shape": list(evaluation_shape),
-    }
+        levels = resolve_u_shape(params["halvings"], params["middle_layers"], params["end_layers"]).levels
+        grids = level_grids(grid, params["halvings"])
+        schedule = _uno_mode_schedule(
+            n_layers=len(levels), modes_y=params["modes_y"], modes_x=params["modes_x"], mode_ratio=params.get("mode_ratio", 0.5)
+        )
+        for index, ((modes_y, modes_x), adjacent) in enumerate(zip(schedule, itertools.pairwise((0, *levels)), strict=True)):
+            rows, columns = grids[max(adjacent)]
+            _validate_axis_modes(label=f"{kind.upper()} block {index}", n_modes=(modes_y, modes_x), spatial_shape=(rows, columns))
 
 
 def build_uno(
     in_channels: int,
     out_channels: int,
-    n_layers: int,
+    halvings: int,
+    middle_layers: int,
+    end_layers: bool,
     hidden_channels: int,
     modes_x: int,
     modes_y: int,
     positional_embedding: str | None,
     domain_padding: float | None,
     mode_ratio: float = 0.5,
-    uno_scalings: list[list[float]] | None = None,
     lifting_channel_ratio: float = 2,
     projection_channel_ratio: float = 2,
     channel_mlp_skip: str = "linear",
     channel_mlp_expansion: float = 0.5,
     norm: str | None = None,
     device: torch.device | str | None = None,
-) -> UNO:
+) -> LevelUNO:
     """
     Build a U-shaped Neural Operator (UNO) model.
 
@@ -359,8 +328,12 @@ def build_uno(
         Number of input channels
     out_channels : int
         Number of output channels
-    n_layers : int
-        Number of UNO layers
+    halvings : int
+        Number of layers that halve both axes of the grid, and of layers that double them back: 1 or 2
+    middle_layers : int
+        Number of layers that stay on the coarsest grid: 1, 2 or 3
+    end_layers : bool
+        Whether one further layer each works on the own grid before the first halving and after the last doubling
     hidden_channels : int
         Number of hidden channels
     modes_x : int
@@ -370,11 +343,9 @@ def build_uno(
     positional_embedding : str | None
         Neuraloperator positional embedding; ``None`` disables it
     domain_padding : float | None
-        Symmetric zero padding per side as a fraction of the lifted field; ``None`` disables it
+        Mean zero padding per side as a share of the bed length (:func:`box_margins`); ``None`` disables it
     mode_ratio : float, optional
-        Ratio for computing intermediate layer modes (default: 0.5)
-    uno_scalings : list[list[float]] | None, optional
-        Layer-specific spatial scalings (default: None - auto-computed)
+        Share of the outer modes that all layers but the first and the last keep (default: 0.5)
     lifting_channel_ratio : float, optional
         Lifting width relative to ``hidden_channels`` (default: 2)
     projection_channel_ratio : float, optional
@@ -390,40 +361,30 @@ def build_uno(
 
     Returns
     -------
-    UNO
+    LevelUNO
         Initialized UNO model
 
     """
-    from neuralop.models import UNO  # noqa: PLC0415
-
     # Imported here for the reason given in build_rno.
     from . import learning_models_spectral as spectral  # noqa: PLC0415
 
-    uno_scalings = resolve_uno_scalings(n_layers, uno_scalings)
-
-    uno_n_modes = _uno_mode_schedule(
-        n_layers=n_layers,
-        modes_y=modes_y,
-        modes_x=modes_x,
-        mode_ratio=mode_ratio,
-    )
-
-    uno_out_channels = [hidden_channels] * n_layers
-
+    shape = resolve_u_shape(halvings, middle_layers, end_layers)
+    n_layers = len(shape.levels)
     constructor_options: dict[str, Any] = {
         "positional_embedding": positional_embedding,
-        "domain_padding": domain_padding,
         "channel_mlp_skip": channel_mlp_skip,
     }
     with _filter_uno_constructor_stdout():
-        model = UNO(
+        model = spectral.LevelUNO(
+            levels=shape.levels,
             in_channels=in_channels,
             out_channels=out_channels,
             hidden_channels=hidden_channels,
             n_layers=n_layers,
-            uno_out_channels=uno_out_channels,
-            uno_n_modes=uno_n_modes,
-            uno_scalings=uno_scalings,
+            uno_out_channels=[hidden_channels] * n_layers,
+            uno_n_modes=_uno_mode_schedule(n_layers=n_layers, modes_y=modes_y, modes_x=modes_x, mode_ratio=mode_ratio),
+            uno_scalings=[[2.0 ** (before - after)] * 2 for before, after in itertools.pairwise((0, *shape.levels))],
+            horizontal_skips_map=dict(shape.skips),
             lifting_channels=int(lifting_channel_ratio * hidden_channels),
             projection_channels=int(projection_channel_ratio * hidden_channels),
             channel_mlp_expansion=channel_mlp_expansion,
@@ -431,6 +392,7 @@ def build_uno(
             integral_operator=spectral.ResizingSpectralConv,
             **constructor_options,
         )
+    _put_into_box(model, domain_padding)
 
     if device is not None:
         model.to(device)
@@ -443,10 +405,11 @@ def build_rno(
     out_channels: int,
     n_modes: list[int] | tuple[int, int],
     hidden_channels: int,
+    n_layers: int,
     candidate_activation: str,
     positional_embedding: str | None,
     domain_padding: float | None,
-    n_layers: int = 4,
+    memory: str = "carried",
     rno_skip: bool = False,
     lifting_channel_ratio: float = 2,
     projection_channel_ratio: float = 2,
@@ -457,7 +420,11 @@ def build_rno(
     return_sequences: bool = False,
     device: torch.device | str | None = None,
 ) -> torch.nn.Module:
-    """Build the neuraloperator recurrent neural operator with the project-owned tanh-candidate cell, the one admitted ``candidate_activation``."""
+    """
+    Build the neuraloperator recurrent neural operator with the project-owned tanh-candidate cell, the one admitted ``candidate_activation``.
+
+    With ``memory`` ``"erased"`` every step starts from the learned constant initial states, whatever states a call passes.
+    """
     del candidate_activation
     rno_builder = _resolve_rno_builder()
     if rno_builder is None:
@@ -473,7 +440,6 @@ def build_rno(
         lifting_channel_ratio=lifting_channel_ratio,
         projection_channel_ratio=projection_channel_ratio,
         positional_embedding=positional_embedding,
-        domain_padding=domain_padding,
         channel_mlp_skip=channel_mlp_skip,
         fno_skip=fno_skip,
         channel_mlp_expansion=channel_mlp_expansion,
@@ -484,20 +450,21 @@ def build_rno(
     # available_model_kinds() must keep working when the dependency lacks the RNO.
     from . import learning_models_rno_cell as rno_cell  # noqa: PLC0415
 
-    rno_cell.use_tanh_candidate_cells(model, n_layers=n_layers)
+    rno_cell.use_tanh_candidate_cells(model, n_layers=n_layers, erased=memory == "erased")
+    _put_into_box(model, domain_padding)
     if device is not None:
         model.to(device)
     return model
 
 
-def build_urno(*, device: torch.device | str | None = None, **uno_params: Any) -> torch.nn.Module:
-    """Build the UNO of ``uno_params``, the parameters of :func:`build_uno`, with gated memory on its coarsest layers."""
-    recurrent_layers = resolve_urno_recurrent_layers(uno_params["n_layers"], uno_params.get("uno_scalings"))
+def build_urno(*, memory: str = "carried", device: torch.device | str | None = None, **uno_params: Any) -> torch.nn.Module:
+    """Build the UNO of ``uno_params``, the parameters of :func:`build_uno`, with the RNO's ``memory`` in all its middle layers."""
+    middle = resolve_u_shape(uno_params["halvings"], uno_params["middle_layers"], uno_params["end_layers"]).middle
     network = build_uno(**uno_params)
     # Imported here for the reason given in build_rno.
     from . import learning_models_urno as urno  # noqa: PLC0415
 
-    model = urno.URNO(network, recurrent_layers=recurrent_layers, norm=uno_params.get("norm"))
+    model = urno.URNO(network, recurrent_layers=middle, erased=memory == "erased", norm=uno_params.get("norm"))
     if device is not None:
         model.to(device)
     return model
@@ -538,7 +505,7 @@ class ModelKindSpec:
     required_params : frozenset[str]
         Required resolved model parameter names.
     carries_hidden_state : bool
-        Whether the model is called step by step with the hidden state of the preceding step.
+        Whether the model reads a sequence of steps and continues from the hidden state of the preceding call.
 
     """
 
@@ -567,12 +534,13 @@ _UNO_SPEC: Final = ModelKindSpec(
         {
             "in_channels",
             "out_channels",
-            "n_layers",
+            "halvings",
+            "middle_layers",
+            "end_layers",
             "hidden_channels",
             "modes_x",
             "modes_y",
             "mode_ratio",
-            "uno_scalings",
             "lifting_channel_ratio",
             "projection_channel_ratio",
             "channel_mlp_skip",
@@ -585,7 +553,9 @@ _UNO_SPEC: Final = ModelKindSpec(
         {
             "in_channels",
             "out_channels",
-            "n_layers",
+            "halvings",
+            "middle_layers",
+            "end_layers",
             "hidden_channels",
             "modes_x",
             "modes_y",
@@ -641,14 +611,21 @@ _MODEL_KINDS = MappingProxyType(
             ),
         ),
         "uno": _UNO_SPEC,
-        # The U-RNO admits exactly the UNO parameters: its recurrent layers follow from the schedule, its candidate is always tanh.
-        "urno": replace(_UNO_SPEC, kind="urno", builder=build_urno, carries_hidden_state=True),
+        # The U-RNO adds only its memory to the UNO parameters: its recurrent layers are the middle ones, its candidate is always tanh.
+        "urno": replace(
+            _UNO_SPEC,
+            kind="urno",
+            builder=build_urno,
+            defaults=MappingProxyType({**_UNO_SPEC.defaults, "memory": "carried"}),
+            allowed_params=_UNO_SPEC.allowed_params | {"memory"},
+            carries_hidden_state=True,
+        ),
         "rno": ModelKindSpec(
             kind="rno",
             builder=build_rno,
             defaults=MappingProxyType(
                 {
-                    "n_layers": 4,
+                    "memory": "carried",
                     "rno_skip": False,
                     "lifting_channel_ratio": 2,
                     "projection_channel_ratio": 2,
@@ -666,6 +643,7 @@ _MODEL_KINDS = MappingProxyType(
                     "hidden_channels",
                     "n_layers",
                     "candidate_activation",
+                    "memory",
                     "rno_skip",
                     "lifting_channel_ratio",
                     "projection_channel_ratio",
@@ -678,7 +656,16 @@ _MODEL_KINDS = MappingProxyType(
                 }
             ),
             required_params=frozenset(
-                {"in_channels", "out_channels", "n_modes", "hidden_channels", "candidate_activation", "positional_embedding", "domain_padding"}
+                {
+                    "in_channels",
+                    "out_channels",
+                    "n_modes",
+                    "hidden_channels",
+                    "n_layers",
+                    "candidate_activation",
+                    "positional_embedding",
+                    "domain_padding",
+                }
             ),
             carries_hidden_state=True,
         ),
@@ -823,6 +810,14 @@ def validate_model_params(
         message = "model.params.candidate_activation must be 'tanh' for RNO; the project cell bounds the hidden state."
         raise ValueError(message)
 
+    if kind not in UNO_SCHEDULE_KINDS and (type(params["n_layers"]) is not int or params["n_layers"] < 1):
+        message = f"model.params.n_layers must be a whole number from 1 on, got {params['n_layers']!r}."
+        raise ValueError(message)
+
+    if params.get("memory", "carried") not in _MEMORIES:
+        message = f"model.params.memory must be one of {list(_MEMORIES)}, got {params['memory']!r}."
+        raise ValueError(message)
+
     if params.get("norm") not in _BLOCK_NORMS:
         message = f"model.params.norm must be null or 'group_norm', got {params['norm']!r}."
         raise ValueError(message)
@@ -856,9 +851,7 @@ def validate_model_params(
         if type(ratio) not in {int, float} or not 0 < ratio < math.inf:
             message = f"model.params.mode_ratio must be one positive finite number, got {ratio!r}."
             raise ValueError(message)
-        resolve_uno_scalings(params["n_layers"], params.get("uno_scalings"))
-        if kind == "urno":
-            resolve_urno_recurrent_layers(params["n_layers"], params.get("uno_scalings"))
+        resolve_u_shape(params["halvings"], params["middle_layers"], params["end_layers"])
 
 
 def build_model(config: dict[str, Any], *, device: torch.device) -> torch.nn.Module:

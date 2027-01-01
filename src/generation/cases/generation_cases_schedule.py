@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Draw the weather and the heater process of a case and derive source-air temperature, inlet temperature and humidity ratio
+  - Draw further heater plans from the same process and ranges for a caller that plans the heating of a case
   - Record beside the plan the pressure and the weather constants it was drawn with, so that the case file alone gives the plan again
   - Convert between humidity ratio and relative humidity and give the exact extrema of the latter between table rows
   - Build physical COMSOL startup and boundary interpolation tables, and refuse one whose air is not physical
@@ -418,6 +419,12 @@ def _canonical_rejoin_row(canonical_rows: np.ndarray, duration_h: float) -> np.n
     return np.concatenate(([duration_h], values))
 
 
+def boundary_table(canonical_rows: np.ndarray, start_row: np.ndarray, *, ramp_duration_h: float, pressure: float) -> np.ndarray:
+    """Return the COMSOL table rows of canonical knot rows, the startup ramp leading from ``start_row``, both as ``(t, T_in_bc, omega_in_bc)``."""
+    ramp = _ramp_rows(start_row, _canonical_rejoin_row(canonical_rows, ramp_duration_h), pressure=pressure)
+    return np.concatenate((ramp, canonical_rows[is_later(canonical_rows[:, 0], ramp_duration_h)]), axis=0)
+
+
 def canonical_knot_rows(
     schedule_values: np.ndarray,
     handoff: Mapping[str, Any],
@@ -587,8 +594,8 @@ def build_comsol_boundary_schedule(
     later = is_later(regular_times, duration_h)
     rejoin_row = _canonical_rejoin_row(canonical_values, duration_h)
     start_row = np.asarray((canonical_values[0, 0], initial_temperature, startup.startup_humidity_ratio))
-    ramp = _ramp_rows(start_row, rejoin_row, pressure=pressure)
-    handoff_values = np.concatenate((ramp, canonical_values[later]), axis=0)
+    handoff_values = boundary_table(canonical_values, start_row, ramp_duration_h=duration_h, pressure=pressure)
+    ramp = handoff_values[: ramp_times(duration_h).size]
     startup_metadata = _startup_ramp_metadata(
         duration_h=duration_h,
         initial_temperature=initial_temperature,
@@ -778,7 +785,7 @@ def _regular_time(
     return time, interval
 
 
-def _smooth_process(seed: int, *, correlation_intervals: float, size: int) -> np.ndarray:
+def _smooth_process(seed: int | np.random.Generator, *, correlation_intervals: float, size: int) -> np.ndarray:
     """Return ``size`` knots of a stationary Gaussian process with zero mean, unit variance and the autocorrelation exp(-(lag/correlation)^2).
 
     White noise passes a Gaussian low-pass of unit energy. The knots take the first draws and the margins the later ones, outwards
@@ -790,6 +797,26 @@ def _smooth_process(seed: int, *, correlation_intervals: float, size: int) -> np
     kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1, dtype=np.float64) / kernel_sigma) ** 2)
     inner, margins = random.standard_normal(size), random.standard_normal((radius, 2))
     return np.convolve(np.concatenate((margins[::-1, 0], inner, margins[:, 1])), kernel / np.linalg.norm(kernel), mode="valid")
+
+
+def _heater_rise(values: Mapping[str, Any], heater: np.ndarray) -> np.ndarray:
+    """Return the temperature rise in K of a heater plan from its standard normal process."""
+    return np.maximum(0.0, float(values["heater.rise_mean"]) + float(values["heater.rise_std"]) * heater)
+
+
+def draw_heater_rise(registry: Mapping[str, Mapping[str, Any]], random: np.random.Generator, *, interval_h: float, size: int) -> np.ndarray:
+    """
+    Return the temperature rise in K at ``size`` knots of one new heater plan, drawn like the plans of the cases.
+
+    Mean, spread and time scale are uniform between their ID bounds in the parameter ``registry`` of a material, in the transform space
+    recorded there (linear or log); the case's own weather, inlet cap and random streams do not enter.
+    """
+    values = {}
+    for name in ("heater.rise_mean", "heater.rise_std", "heater.timescale"):
+        lower, upper, share = float(registry[name]["lower"]), float(registry[name]["upper"]), random.random()
+        logarithmic = registry[name]["transform"] == "log"
+        values[name] = lower * (upper / lower) ** share if logarithmic else lower + share * (upper - lower)
+    return _heater_rise(values, _smooth_process(random, correlation_intervals=values["heater.timescale"] / interval_h, size=size))
 
 
 def inlet_air(
@@ -831,8 +858,7 @@ def inlet_air(
     humidity_ratio = np.minimum(
         float(values["weather.rh_mean"]) * saturation(daily_mean), float(fixed["weather_saturation_limit"]) * saturation(source)
     )
-    rise = np.maximum(0.0, float(values["heater.rise_mean"]) + float(values["heater.rise_std"]) * heater)
-    return source, np.maximum(source, np.minimum(source + rise, float(values["heater.inlet_cap"]))), humidity_ratio
+    return source, np.maximum(source, np.minimum(source + _heater_rise(values, heater), float(values["heater.inlet_cap"]))), humidity_ratio
 
 
 def generate_schedule(values: Mapping[str, Any], time_contract: Mapping[str, Any], fixed: Mapping[str, Any], *, seeds: Mapping[str, int]) -> Schedule:

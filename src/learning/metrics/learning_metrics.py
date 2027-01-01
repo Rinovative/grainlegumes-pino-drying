@@ -5,7 +5,7 @@ Responsibilities:
   - Compute the physical field statistics of one case: squared and absolute errors, reference and H1 energies
   - Reduce case statistics equally over the cases of a material and over the materials into per-field RMSE, MAE
     and relative norms, and into the one group objective of checkpoint selection, the scheduler, Optuna and ranking
-  - Accumulate these reductions over evaluation batches from physical views
+  - Accumulate these reductions over evaluation batches from physical views, whose error sums several metrics can share
 
 Design principles:
   - One implementation serves training validation, artifacts and notebooks
@@ -61,6 +61,7 @@ _NORM_COLUMNS: Final = {"l2": (_COUNT, _SQUARED, _REFERENCE), "h1": (_H1_COUNT, 
 _RELATIVE_KINDS: Final = {"relative_l2": "l2", "relative_h1": "h1"}
 _GROUP_KINDS: Final = frozenset({"group_macro_rmse", "group_rmse", "vector_rmse"})
 _CASE_TENSOR_RANK: Final = 4
+_STATISTICS_ROWS: Final = 64  # rows whose float64 copies and gradients are held at once
 _SPATIAL_AXES: Final = 2
 
 
@@ -305,6 +306,12 @@ def field_statistics(
     if prediction.shape != target.shape or prediction.ndim != _CASE_TENSOR_RANK:
         msg = f"Field statistics require matching (rows, fields, Y, X) tensors, got {tuple(prediction.shape)} and {tuple(target.shape)}."
         raise ValueError(msg)
+    chunks = zip(prediction.split(_STATISTICS_ROWS), target.split(_STATISTICS_ROWS), strict=True)
+    return torch.cat([_row_statistics(*chunk, grid_spacing) for chunk in chunks]).detach().cpu().numpy()
+
+
+def _row_statistics(prediction: torch.Tensor, target: torch.Tensor, grid_spacing: Sequence[float] | None) -> torch.Tensor:
+    """Return the :func:`field_statistics` sums of one bounded chunk of rows on its device."""
     error = prediction.double() - target.double()
     reference = target.double()
     height, width = error.shape[-2:]
@@ -321,7 +328,7 @@ def field_statistics(
         result[..., _H1_COUNT] = float((height - 2 * H1_INTERIOR_CROP) * (width - 2 * H1_INTERIOR_CROP))
         result[..., _H1_ERROR] = _h1_energy(error, spacing)
         result[..., _H1_REFERENCE] = _h1_energy(reference, spacing)
-    return result.detach().cpu().numpy()
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -861,12 +868,30 @@ class CaseMembership:
             msg = "Evaluation batches must carry simulation_case_id and material_family metadata for every case."
             raise ValueError(msg) from error
 
-    def repeat(self, count: int) -> CaseMembership:
-        """Return the membership of rows flattened from ``count`` consecutive entries per row, such as the states of one trajectory."""
+    def repeat(self, counts: Sequence[int]) -> CaseMembership:
+        """Return the membership of rows flattened from ``counts[row]`` consecutive entries per row, such as the states of its trajectory."""
         return CaseMembership(
-            tuple(case for case in self.case_ids for _ in range(count)),
-            tuple(material for material in self.materials for _ in range(count)),
+            tuple(case for case, count in zip(self.case_ids, counts, strict=True) for _ in range(count)),
+            tuple(material for material, count in zip(self.materials, counts, strict=True) for _ in range(count)),
         )
+
+
+class ViewStatistics:
+    """Share the error sums of every field of one physical view among metrics: checked for finiteness once, computed once per grid spacing."""
+
+    def __init__(self, prediction: torch.Tensor, target: torch.Tensor, *, batch_index: int) -> None:
+        """Bind the finite ``(rows, fields, Y, X)`` tensors that every sharing metric is updated with."""
+        if not bool(torch.isfinite(prediction).all().item()) or not bool(torch.isfinite(target).all().item()):
+            msg = f"The metrics received non-finite values in evaluation batch {batch_index}."
+            raise FloatingPointError(msg)
+        self._prediction, self._target = prediction, target
+        self._sums: dict[tuple[float, float] | None, np.ndarray] = {}
+
+    def rows(self, field_indices: tuple[int, ...], *, grid_spacing: tuple[float, float] | None) -> np.ndarray:
+        """Return the :func:`field_statistics` rows of the selected fields."""
+        if grid_spacing not in self._sums:
+            self._sums[grid_spacing] = field_statistics(self._prediction, self._target, grid_spacing=grid_spacing)
+        return self._sums[grid_spacing][:, list(field_indices)]
 
 
 class DatasetMetric:
@@ -929,19 +954,8 @@ class DatasetMetric:
         """Clear the per-case statistics."""
         self._cases: dict[str, tuple[str, np.ndarray]] = {}
 
-    def _validate_update(
-        self,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-        *,
-        batch_index: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Validate one physical batch view and select the declared task channels.
-
-        Prediction and target must share shape ``(batch, channel, Y, X)``, concrete
-        device, and finite values. Failures include metric and batch identity.
-        """
+    def _validate_update(self, pred: torch.Tensor, target: torch.Tensor) -> None:
+        """Require one shape ``(batch, channel, Y, X)`` with the declared task channels on the metric's concrete device."""
         if pred.shape != target.shape:
             msg = f"Metric {self.id!r} prediction/target shapes differ: {tuple(pred.shape)} != {tuple(target.shape)}."
             raise ValueError(msg)
@@ -951,15 +965,10 @@ class DatasetMetric:
         if pred.ndim != _CASE_TENSOR_RANK:
             msg = f"Metric {self.id!r} requires batch, channel, and two spatial axes."
             raise ValueError(msg)
-        if not bool(torch.isfinite(pred).all().item()) or not bool(torch.isfinite(target).all().item()):
-            msg = f"Metric {self.id!r} received non-finite values in evaluation batch {batch_index}."
-            raise FloatingPointError(msg)
         maximum_index = max(self.definition.field_indices)
         if pred.shape[1] <= maximum_index:
             msg = f"Metric {self.id!r} field index {maximum_index} exceeds {pred.shape[1]} channels."
             raise ValueError(msg)
-        indices = torch.tensor(self.definition.field_indices, device=pred.device)
-        return pred.index_select(1, indices), target.index_select(1, indices)
 
     def update(
         self,
@@ -968,13 +977,25 @@ class DatasetMetric:
         *,
         batch_index: int,
         cases: CaseMembership | None = None,
+        statistics: ViewStatistics | None = None,
     ) -> None:
-        """Add the physical field statistics of every row to its case; ``cases`` is required."""
-        selected_pred, selected_target = self._validate_update(pred, target, batch_index=batch_index)
-        if not isinstance(cases, CaseMembership) or len(cases.case_ids) != selected_pred.shape[0]:
+        """
+        Add the physical field statistics of every row to its case; ``cases`` is required.
+
+        With the shared ``statistics`` of exactly these tensors the metric reads its fields from them.
+        """
+        self._validate_update(pred, target)
+        if not isinstance(cases, CaseMembership) or len(cases.case_ids) != pred.shape[0]:
             msg = f"Metric {self.id!r} requires one case membership per batch row."
             raise ValueError(msg)
-        rows = field_statistics(selected_pred, selected_target, grid_spacing=self._grid_spacing)
+        if statistics is None:
+            if not bool(torch.isfinite(pred).all().item()) or not bool(torch.isfinite(target).all().item()):
+                msg = f"Metric {self.id!r} received non-finite values in evaluation batch {batch_index}."
+                raise FloatingPointError(msg)
+            indices = torch.tensor(self.definition.field_indices, device=pred.device)
+            rows = field_statistics(pred.index_select(1, indices), target.index_select(1, indices), grid_spacing=self._grid_spacing)
+        else:
+            rows = statistics.rows(self.definition.field_indices, grid_spacing=self._grid_spacing)
         if not np.isfinite(rows).all():
             msg = f"Metric {self.id!r} produced non-finite statistics in evaluation batch {batch_index}."
             raise FloatingPointError(msg)

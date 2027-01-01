@@ -1,7 +1,6 @@
 """Protect adapter-owned evaluation aggregation contracts.
 
 Responsibilities:
-  - Check rollout scoring with the one-step guardrail view
   - Check that physical moisture telemetry accumulates in float64 and stays finite for finite float32 predictions
   - Check that grain-moisture validation errors are reduced per case, then over cases and materials
   - Check that a validation over several model steps reports the mean over steps of each step's value
@@ -11,7 +10,6 @@ Design principles:
   - Fixed evaluation views isolate the aggregation from rollout numerics
 
 This module does NOT:
-  - Resolve stage plans or allocate parent experiment records
   - Test the training update path; the unit-update tests own it
 """
 
@@ -24,38 +22,19 @@ import pytest
 import torch
 from torch import nn
 
+from src.learning.metrics import learning_metrics as metrics
 from src.learning.training import learning_training_adapter as adapter_contract
 from src.learning.training import learning_training_loop as loop
 from src.learning.transient import learning_transient_adapter as transient_adapter
 
-
-class _Metric:
-    """Return the mean absolute error of everything it saw and keep the masks."""
-
-    id = "metric"
-    requires_cases = True
-
-    def reset(self) -> None:
-        self.values: list[float] = []
-        self.masks: list[torch.Tensor | None] = []
-
-    def update(self, pred: torch.Tensor, target: torch.Tensor, *, batch_index: int, cases: Any, mask: torch.Tensor | None = None) -> None:
-        del batch_index, cases
-        self.values.extend((pred - target).flatten().tolist())
-        self.masks.append(mask)
-
-    def compute(self) -> float:
-        return float(sum(abs(value) for value in self.values) / len(self.values))
-
-    def components(self) -> dict[str, float]:
-        return {}
+_MAE = metrics.ResolvedMetric("metric", "mae", ("T",), (0,), "material_case_mean", "minimize", "K", (), ())
 
 
 class _ViewsAdapter:
     """Return the evaluation views each test batch carries."""
 
-    def prepare_batch(self, raw: Any, *, device: torch.device, training: bool) -> Any:
-        del device, training
+    def prepare_batch(self, raw: Any, *, device: torch.device) -> Any:
+        del device
         return raw
 
     def evaluation_step(self, model: nn.Module, batch: Any) -> adapter_contract.AdapterEvaluationViews:
@@ -69,11 +48,10 @@ def _batch(case_ids: str, prediction: torch.Tensor, target: torch.Tensor | None 
     fields: dict[str, Any] = {
         "physical_prediction": prediction,
         "physical_target": torch.zeros_like(prediction) if target is None else target,
-        "one_step_physical_prediction": prediction,
         "sample_count": rows,
-        "processed_target_transitions": rows * length,
         "case_complete": torch.ones(rows, dtype=torch.bool),
         "bound_violations": {},
+        "valid_mask": torch.ones(rows, length, dtype=torch.bool),
         **views,
     }
     metadata = {"simulation_case_id": list(case_ids), "material_family": ["lentil"] * rows}
@@ -85,11 +63,11 @@ def _errors(*errors: float, length: int = 2) -> torch.Tensor:
     return torch.tensor(errors).view(-1, 1, 1, 1, 1).expand(-1, length, 4, 1, 1)
 
 
-def _validate(*batches: dict[str, Any], metric: _Metric | None = None, **options: Any) -> dict[str, float]:
-    """Validate the batches with one metric through the adapter path of the loop."""
-    metrics = {"metric": _Metric() if metric is None else metric}
+def _validate(*batches: dict[str, Any], **options: Any) -> dict[str, float]:
+    """Validate the batches with the mean absolute error of T through the adapter path of the loop."""
+    device = torch.device("cpu")
     adapter: Any = _ViewsAdapter()
-    return loop._eval_adapter_one_epoch(nn.Identity(), batches, metrics, torch.device("cpu"), adapter, **options)
+    return loop._eval_adapter_one_epoch(nn.Identity(), batches, {"metric": metrics.FieldMAEMetric(_MAE, device=device)}, device, adapter, **options)
 
 
 def test_adapter_moisture_telemetry_stays_finite_for_finite_float32_predictions() -> None:
@@ -118,26 +96,12 @@ def test_grain_moisture_validation_averages_each_case_before_the_cases_like_the_
     assert values["physical/w_gr_rmse"] == pytest.approx(math.sqrt(5.0))
 
 
-@pytest.mark.parametrize("one_step_finite", [True, False])
-def test_adapter_evaluation_scores_the_rollout_and_guards_with_the_one_step_view(one_step_finite: bool) -> None:
-    """The metric scores the autonomous rollout; a non-finite one-step view only loses its guardrail value, never the eligibility."""
-    one_step = _errors(1.0, 1.0 if one_step_finite else math.inf)
-    metric, mask = _Metric(), torch.ones(2, 2, 1, 1, 1, dtype=torch.bool)
-    values = _validate(_batch("ab", _errors(1.0, 9.0), one_step_physical_prediction=one_step, valid_mask=mask), metric=metric)
-
-    assert values["metric"] == 5.0
-    assert values.get("guardrail/one_step/metric") == (1.0 if one_step_finite else None)
-    assert values["nonfinite_cases"] == 0.0
-    assert metric.masks[0] is not None
-    assert loop.validation_eligible(values, "metric")
-
-
 def test_validation_with_several_model_steps_is_the_mean_over_steps_of_each_steps_value() -> None:
     """Row a at 0.25 h misses by 1 and rows b, c at 1 h by 3 and 5: the steps score 1 and 4, so 2.5, not the pooled 3."""
     values = _validate(_batch("ab", _errors(1.0, 3.0), time_steps_h=(0.25, 1.0)), _batch("c", _errors(5.0), time_steps_h=(1.0,)))
 
     assert values["metric"] == pytest.approx(2.5)
-    assert values["guardrail/one_step/metric"] == pytest.approx(2.5)
+    assert loop.validation_eligible(values, "metric")
     with pytest.raises(ValueError, match="model steps for every batch or for none"):
         _validate(_batch("a", _errors(1.0), time_steps_h=(0.25,)), _batch("b", _errors(3.0)))
 

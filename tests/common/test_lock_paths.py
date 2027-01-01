@@ -28,9 +28,9 @@ from src import common
 if TYPE_CHECKING:
     from pathlib import Path
 
-_TARGET = "03_experiments/a0/analysis/id/dt-0p25h"
+_TARGET = "03_experiments/run/analysis/id/dt-0p25h"
 # Where _TARGET lands below the runtime root when 03_experiments links to ../runtime/experiments.
-_RUNTIME_TARGET = "experiments/a0/analysis/id/dt-0p25h"
+_RUNTIME_TARGET = "experiments/run/analysis/id/dt-0p25h"
 
 
 def _digest(key: str) -> str:

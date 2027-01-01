@@ -105,12 +105,6 @@ _IDENTITY_KEYS: Final = {
     "spatial_representation",
     "training_airflow_source",
     "inference_airflow_source",
-    "stage_identity",
-    "training_strategy",
-    "curriculum_identity",
-    "parent_checkpoint",
-    "stage_a_handoff",
-    "matched_compute_manifest",
     "pt_payload_identity",
     "evaluation_config_identity",
     "timing_evidence_identity",
@@ -140,8 +134,12 @@ _TARGET_KEYS: Final = {
     "predicted_negative_water",
     "predicted_course",
     "measures",
-    "wet_tail_error_points",
+    "moisture_error",
 }
+# What a full rollout keeps of its case row of the run score (``evaluation_scores.score_case``), whose drying times stand beside it.
+MOISTURE_ERROR: Final = ("valid", "first_invalid_hour", "final", "mean", "signed_final")
+# Why a case has no state errors at a step: its chain holds the initial state alone.
+CASE_BEFORE_ONE_STEP: Final = "case_ends_before_one_model_step"
 _FULL_GRID_STRIDE: Final = 1
 
 
@@ -355,13 +353,13 @@ def course_evidence(course: Mapping[str, Any], *, calls: int, limit: float) -> d
     ``f_wet_dm`` holds one fraction per time of ``time_hours``, ``None`` for a non-finite last state. The crossing is searched before that
     state: a prediction lost after its crossing keeps its status and time to target, one lost before any has neither. The final gap and
     final time are those after ``calls`` calls, where the prediction is compared with the reference, whatever follows; a prediction
-    non-finite by then has none.
+    non-finite by then has none, nor has one without a call on the reference.
     """
     hours, wet = course["time_hours"], course["f_wet_dm"]
     lost = wet[-1] is None
     crossing, reached = domain.time_axis.first_crossing(hours[: len(hours) - lost], wet[: len(wet) - lost], limit)
     available = reached or not lost
-    compared = wet[calls] if calls < len(wet) else None
+    compared = wet[calls] if 0 < calls < len(wet) else None
     return {
         "predicted_evidence_scope": "regular_sequence_grid",
         "predicted_available": available,
@@ -470,8 +468,8 @@ class TransientSequenceRecord:
         """
         calls, origin = self.available_horizon, self.origin_index
         known = self.mode in EVALUATION_MODES and self.dataset_role in DATASET_ROLES
-        if not known or origin < 0 or not 1 <= calls < self.trajectory_length - origin:
-            message = "A record needs a known mode and Dataset role and a non-empty interval within the complete trajectory."
+        if not known or origin < 0 or not min(1, self.trajectory_length - 1) <= calls < self.trajectory_length - origin:
+            message = "A record needs a known mode and Dataset role and an interval in the complete trajectory, empty only where that has no call."
             raise TransientSequenceArtifactError(message)
         _require_evidence_schema(self.identity, self.target)
         self._require_arrays()
@@ -548,22 +546,18 @@ class TransientSequenceRecord:
         if identity["model_inputs"] != identity["scaling_identity"]["tensorizer"]["model_inputs"]:
             message = "Sequence identity.model_inputs contradict those of the tensorizer its scaling was fitted for."
             raise TransientSequenceArtifactError(message)
-        # Only Stage B draws rollout horizons.
-        if (identity["stage_identity"]["stage"] == "b") is not bool(identity["curriculum_identity"]):
-            message = "Sequence identity.curriculum_identity must be Stage B's non-empty mapping and null for Stage A."
-            raise TransientSequenceArtifactError(message)
 
     def _require_target(self) -> None:
         """
-        Require the completed reference, the predicted course and the practical measures on the full rollout alone.
+        Require the completed reference, the predicted course, the moisture error and the practical measures on the full rollout alone.
 
         The predicted evidence must be that of the stored states; on a full rollout its course goes on after them and gives that evidence.
         The completed reference ends at the last stored regular time or its exact stop, and the measures at the end of their side.
         """
         target, course, measures = self.target, self.target["predicted_course"], self.target["measures"]
         full = self.mode == "autonomous_full"
-        if {target["reference_available"], course is not None, measures is not None} != {full}:
-            message = "Exactly the full-autonomous record carries the completed reference, the predicted course and the measures of its case."
+        if {target["reference_available"], *(value is not None for value in (course, measures, target["moisture_error"]))} != {full}:
+            message = "Exactly the full-autonomous record carries the completed reference, the predicted course, the moisture error and the measures."
             raise TransientSequenceArtifactError(message)
         from src.analysis.evaluation import evaluation_transient_rollout as transient_rollout  # noqa: PLC0415 -- it imports this module
 
@@ -1178,7 +1172,7 @@ def _record_from_row(row: Mapping[str, Any], payload: _TransientCasePayload) -> 
         scaled_model_outputs=None,
         prediction_available=prediction_available,
         prediction_nonfinite_mask=(~np.isfinite(predicted_states[1:])) & computed_mask,
-        prediction_physical_invalid_mask=transient_validity.prediction_physical_invalid_mask(predicted_states[1:]) & computed_mask,
+        prediction_physical_invalid_mask=transient_validity.prediction_physical_invalid_mask(predicted_states)[1:] & computed_mask,
         prediction_validity=json.loads(str(row["prediction_validity_json"])),
         temporal_mask=payload["temporal_mask"][origin : origin + state_count],
         static_conditioning=payload["static_conditioning"],
@@ -1222,6 +1216,11 @@ class TransientSequenceRecordSummary:
     target: Mapping[str, Any]
     timing: Mapping[str, Any]
     exclusion: Mapping[str, Any]
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        """Return why the record has no state errors, ``None`` where it has a state after its origin."""
+        return None if self.available_horizon else CASE_BEFORE_ONE_STEP
 
 
 @dataclass(slots=True)
@@ -1405,7 +1404,6 @@ def load_transient_sequence_artifact_index(root: Path | str) -> TransientSequenc
         "evaluation",
         "spatial_representation",
         "runtime",
-        "lineage",
         "timing",
         "availability",
         "outputs",

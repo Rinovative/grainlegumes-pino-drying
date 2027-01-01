@@ -1,8 +1,7 @@
 """Find the frozen source tree in which an experiment unit last ran and guard continuing it.
 
 Responsibilities:
-  - List the existing run leaves a resolved train request or Optuna study would write into
-  - Separate the leaves a job may still write from completed, read-only ones
+  - List the existing trial runs of an Optuna study
   - Name the source tree of a runtime session from its recorded Slurm source commit and fingerprint
   - Select the tree of the newest Slurm-recorded session across a unit's leaves and study sessions, or none
   - Record the executing Slurm job's source binding in a study's own session file
@@ -10,7 +9,6 @@ Responsibilities:
 
 Design principles:
   - The unit's own saved summaries and study session record are the only evidence; no scheduler, Git or source tree is consulted
-  - Run leaves come from the saved layout resolvers, never from directory-name guesses
   - Sessions without Slurm source provenance (interactive runs) bind nothing
   - A study binds independently of its trials, so a study that never ran a trial keeps its tree
 
@@ -32,66 +30,19 @@ from . import experiments_run as run
 from . import experiments_run_identity as run_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
     from pathlib import Path
 
 STUDY_SESSIONS_FILENAME: Final = "study_sessions.json"
 _RECORDED_SLURM_FIELDS: Final = ("job_id", "source_commit", "source_worktree_sha256", "source_transition")
 
 
-def existing_train_run_dirs(configs: Iterable[Mapping[str, Any]]) -> tuple[Path, ...]:
-    """Return the run leaves the resolved configs' layouts name that already exist.
-
-    A steady run names its run directory; a matched transient plan names the shared
-    A0 leaf and the pair's B and A1 leaves.
-    """
-    leaves = (common.paths.resolve_config_run_dir(config) for config in configs)
-    return tuple(leaf for leaf in leaves if leaf.is_dir())
-
-
-def study_dir(base_config: Mapping[str, Any]) -> Path:
-    """Return the directory of the Optuna study a resolved base config names."""
-    layout = base_config["run"]["layout"]
-    return common.paths.resolve_study_dir(
-        layout["task"],
-        layout["dataset"],
-        layout["config_name"],
-        layout["budget_epochs"],
-        layout["revision"],
-        output_root=base_config["paths"]["output_root"],
-    )
-
-
-def existing_study_run_dirs(base_config: Mapping[str, Any]) -> tuple[Path, ...]:
-    """Return the existing trial run directories of the Optuna study a resolved base config names."""
-    trials = study_dir(base_config) / common.paths.STUDY_TRIALS_DIRNAME
+def existing_study_run_dirs(study: Path) -> tuple[Path, ...]:
+    """Return the existing trial run directories of the study in one directory."""
+    trials = study / common.paths.STUDY_TRIALS_DIRNAME
     if not trials.is_dir():
         return ()
     return tuple(sorted(path for path in trials.iterdir() if path.is_dir()))
-
-
-def unfinished_run_dirs(run_dirs: Iterable[Path]) -> tuple[Path, ...]:
-    """Return the leaves whose summary does not record the completed status.
-
-    A completed leaf is read-only for the job: it is a prerequisite or an unchanged
-    result, never written, and so never decides which source tree the job runs in.
-    A leaf without a summary counts as unfinished.
-
-    Raises
-    ------
-    RunLifecycleError
-        If a leaf's summary is malformed.
-
-    """
-    unfinished: list[Path] = []
-    for run_dir in run_dirs:
-        try:
-            completed = run.read_run_summary(run_dir).get("status") == "completed"
-        except FileNotFoundError:
-            completed = False
-        if not completed:
-            unfinished.append(run_dir)
-    return tuple(unfinished)
 
 
 def _slurm_sessions(raw_sessions: object, *, origin: Path) -> list[tuple[datetime, str]]:

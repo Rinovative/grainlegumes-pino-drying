@@ -3,10 +3,10 @@
 Responsibilities:
   - Check that a run label prefers a compact run-name token over a long Dataset alias, and that the run-level views of a
     single steady model name the run by its label, never by the role of a context
-  - Check that compared runs are labelled by the fewest leading facets they differ in that tell them apart, the stage before
-    the seed in either run order, a run lacking another's token by that token («without rev-1»), the facets they share forming
-    the subtitle and the left-out ones the run key, which a custom-named run gets no line in, that a custom name stays exact
-    while an automatic label meeting it takes a separating facet, and that a table writes subtitle and run key under its title
+  - Check that compared runs are labelled by the fewest leading facets they differ in that tell them apart, a run
+    lacking another's token by that token («without rev-1»), the facets they share forming the subtitle and the left-out
+    ones the run key, which a custom-named run gets no line in, that a custom name stays exact while an
+    automatic label meeting it takes a separating facet, and that a table writes subtitle and run key under its title
   - Check that a transient frame name and a series of several runs name each run and role once, by display names, a dataset as
     its material and role in one unit («Lentil, ID»)
   - Check that table keys read as headings with display units and basis, that a shown table names role, material, family,
@@ -50,16 +50,15 @@ _DEMO = "lentil-train32-val8-test8+chickpea-train32-val8-test8+kidney-bean-ood16
 _SMOKE = "lentil-train2-val1-test1+chickpea-train2-val1-test1+kidney-bean-train2-val1-test1__ref-range__sobol-seed-9250"
 
 
-def _discovered_a0(run_name: str, dataset_id: str) -> Any:
-    """Return the fields of a discovered FNO A0 run of seed 9 that its short label reads (a stand-in for the discovery record)."""
-    run_dir = Path("/runs") / dataset_id / "a0"
+def _discovered(run_name: str, dataset_id: str) -> Any:
+    """Return the fields of a discovered FNO drying run of seed 9 that its short label reads (a stand-in for the discovery record)."""
+    run_dir = Path("/runs") / dataset_id / "run"
     return SimpleNamespace(
         model_family="fno",
         model_label="fno_m64x80",
-        stage="A0",
+        rollout="no rollout",
         seed=9,
-        pair_label=None,
-        config_label="architecture_comparison/fno_m64x80",
+        config_label="comparison/fno_m64x80",
         dataset_id=dataset_id,
         run_name=run_name,
         run_dir=run_dir,
@@ -68,97 +67,86 @@ def _discovered_a0(run_name: str, dataset_id: str) -> Any:
     )
 
 
-def test_two_a0_runs_on_different_datasets_are_told_apart_by_their_compact_run_name_token() -> None:
+def test_two_runs_on_different_datasets_are_told_apart_by_their_compact_run_name_token() -> None:
     """The run names differ in one token where the Dataset aliases differ at length: the label takes that token, not the alias."""
-    runs = (
-        _discovered_a0("fno_m64x80__seed-9__ep-100__k-16__a0", _DEMO),
-        _discovered_a0("fno_m64x80__seed-9__ep-2__k-16__a0", _SMOKE),
-    )
+    runs = (_discovered("fno_m64x80__seed-9__n-100__k-16", _DEMO), _discovered("fno_m64x80__seed-9__n-2__k-16", _SMOKE))
 
-    assert workspace._run_labels(runs) == ("FNO · A0 · seed 9 · ep-100", "FNO · A0 · seed 9 · ep-2")
+    assert workspace._run_labels(runs) == ("FNO · no rollout · seed 9 · n-100", "FNO · no rollout · seed 9 · n-2")
 
 
-def _compared(*names: tuple[str, str | None]) -> list[Any]:
-    """Return compared runs of seed 9 by (run name, stage), each family from its name's head and in a directory of its own."""
-    runs = [_discovered_a0(name, _DEMO) for name, _stage in names]
-    for index, (run, (name, stage)) in enumerate(zip(runs, names, strict=True)):
-        run.model_family, run.stage, run.run_dir, run.key = name.split("_", 1)[0], stage, Path(f"/runs/{index}"), f"/runs/{index}"
+def _compared(*names: str, rollouts: tuple[str, ...] = ()) -> list[Any]:
+    """Return compared runs of seed 9 by run name and rollout (all without one by default), each family from its name's head."""
+    runs = [_discovered(name, _DEMO) for name in names]
+    for index, (run, rollout) in enumerate(zip(runs, rollouts or ("no rollout",) * len(runs), strict=True)):
+        run.model_family, run.rollout = run.run_name.split("_", 1)[0], rollout
+        run.run_dir, run.key = Path(f"/runs/{index}"), f"/runs/{index}"
     return runs
 
 
 @pytest.mark.parametrize(
-    ("names", "labels", "subtitle"),
+    ("names", "rollouts", "labels", "subtitle"),
     [
         (
-            (("fno_m16_h32__seed-9__ep-100__a0", "A0"), ("fno_m16_h64__seed-9__ep-100__a0", "A0"), ("uno_m16_h32__seed-9__ep-100__a0", "A0")),
+            ("fno_m16_h32__seed-9__n-100", "fno_m16_h64__seed-9__n-100", "uno_m16_h32__seed-9__n-100"),
+            (),
             ("FNO h32", "FNO h64", "U-NO"),
-            "A0 · seed 9 · ep-100",
+            "no rollout · seed 9 · n-100",
         ),
         (
-            (
-                ("fno_m16__seed-9__ep-100__a0", "A0"),
-                ("fno_m16__seed-9__ep-100__b-a1__rollout-32__lrs-1__b", "B"),
-                ("fno_m16__seed-9__ep-100__b-a1__rollout-32__lrs-1__a1", "A1"),
-            ),
-            ("A0", "B", "A1"),
-            "FNO · seed 9 · ep-100\nB: rollout-32 lrs-1\nA1: rollout-32 lrs-1",
+            ("fno_m16__seed-9__n-100__ns-1", "fno_m16__seed-9__n-100__ns-0p5__roll-16", "fno_m16__seed-9__n-100__ns-0p5__roll-32__rlr-0p5"),
+            ("no rollout", "rollout 50 %, 16 h", "rollout 50 %, 32 h"),
+            ("no rollout", "rollout 50 %, 16 h", "rollout 50 %, 32 h"),
+            "FNO · seed 9 · n-100\nrollout 50 %, 32 h: rlr-0p5",
         ),
         (
-            (("fno_m16__lr-3p9em4__seed-9__ep-100__k-16__a0", "A0"), ("fno_m16__lr-5p3em4__seed-9__ep-100__k-32__a0", "A0")),
+            ("fno_m16__lr-3p9em4__seed-9__n-100__k-16", "fno_m16__lr-5p3em4__seed-9__n-100__k-32"),
+            (),
             ("lr-3p9em4", "lr-5p3em4"),
-            "FNO · A0 · seed 9 · ep-100\nlr-3p9em4: k-16\nlr-5p3em4: k-32",
+            "FNO · no rollout · seed 9 · n-100\nlr-3p9em4: k-16\nlr-5p3em4: k-32",
         ),
-        ((("fno_m16__seed-9__rev-1__a0", "A0"), ("fno_m16__seed-9__a0", "A0")), ("rev-1", "without rev-1"), "FNO · A0 · seed 9"),
+        (("fno_m16__seed-9__rev-1", "fno_m16__seed-9"), (), ("rev-1", "without rev-1"), "FNO · no rollout · seed 9"),
     ],
-    ids=["architecture-detail", "stages", "learning-rate", "lacked-token"],
+    ids=["architecture-detail", "rollout", "learning-rate", "lacked-token"],
 )
 def test_compared_labels_name_the_fewest_leading_differing_facets_and_the_subtitle_the_shared_ones_and_the_run_key(
-    names: tuple[tuple[str, str | None], ...], labels: tuple[str, ...], subtitle: str
+    names: tuple[str, ...], rollouts: tuple[str, ...], labels: tuple[str, ...], subtitle: str
 ) -> None:
     """
-    The width of two FNO, the stage of A0, B and A1, the learning rate of two A0: in the labels; what all share: once, in the subtitle.
+    The width of two FNO, the rollout of three, the learning rate of two: in the labels; what all share: once, in the subtitle.
 
-    A differing facet the labels leave out (the B/A1 protocol, k) stands once in the run key under the shared line, one line per
-    run that has it. A run that differs only by lacking another's token is labelled by that token («without rev-1»).
+    A differing facet the labels leave out (the rollout's learning rate, k) stands once in the run key under the shared line, one
+    line per run that has it. A run that differs only by lacking another's token is labelled by that token («without rev-1»).
     """
-    runs = _compared(*names)
+    runs = _compared(*names, rollouts=rollouts)
     assert workspace._run_labels(runs, compared=True) == labels
     assert workspace._comparison_facets(runs)[1] == subtitle
 
 
 def test_a_custom_run_name_replaces_its_label_and_gives_its_run_no_run_key_line() -> None:
-    """The first of two A0 differing in learning rate and k is named «Baseline»: the other keeps its short label and its key line."""
-    runs = _compared(("fno_m16__lr-3p9em4__seed-9__ep-100__k-16__a0", "A0"), ("fno_m16__lr-5p3em4__seed-9__ep-100__k-32__a0", "A0"))
+    """The first of two runs differing in learning rate and k is named «Baseline»: the other keeps its short label and its key line."""
+    runs = _compared("fno_m16__lr-3p9em4__seed-9__n-100__k-16", "fno_m16__lr-5p3em4__seed-9__n-100__k-32")
     names = {runs[0].run_dir: "Baseline"}
     assert workspace._run_labels(runs, compared=True, names=names) == ("Baseline", "lr-5p3em4")
-    assert workspace._comparison_facets(runs, names)[1] == "FNO · A0 · seed 9 · ep-100\nlr-5p3em4: k-32"
+    assert workspace._comparison_facets(runs, names)[1] == "FNO · no rollout · seed 9 · n-100\nlr-5p3em4: k-32"
 
 
 def test_a_custom_name_stays_exact_and_an_automatic_label_meeting_it_takes_a_separating_facet() -> None:
-    """Two FNO A0 alike in every label facet are both «FNO»; the first is named «FNO», so only the second takes a facet."""
-    runs = _compared(("fno_m16__seed-9__ep-100__a0", "A0"), ("fno_m16__seed-9__ep-100__a0", "A0"))
+    """Two FNO alike in every label facet are both «FNO»; the first is named «FNO», so only the second takes a facet."""
+    runs = _compared("fno_m16__seed-9__n-100", "fno_m16__seed-9__n-100")
     labels = workspace._run_labels(runs, compared=True, names={runs[0].run_dir: "FNO"})
     assert labels[0] == "FNO"
     assert labels[1].startswith("FNO · ")
-
-
-def test_the_stage_leads_the_seed_in_compared_labels_whatever_the_order_of_the_runs() -> None:
-    """An FNO without a stage and an FNO A0 differ in stage and seed: either order labels them «seed 9» and «A0 · seed 10»."""
-    runs = _compared(("fno_m16__seed-9__ep-100", None), ("fno_m16__seed-10__ep-100__a0", "A0"))
-    runs[1].seed = 10
-    assert workspace._run_labels(runs, compared=True) == ("seed 9", "A0 · seed 10")
-    assert workspace._run_labels(runs[::-1], compared=True) == ("A0 · seed 10", "seed 9")
 
 
 def test_a_table_writes_the_subtitle_and_run_key_under_its_title_as_a_figure_does() -> None:
     """Inside a comparison's subtitle a table and grouped tables write each line once under their title; outside it, none."""
     table = pd.DataFrame({"error": [1.0, 2.0]}, index=["lr-3p9em4", "lr-5p3em4"])
     tables = analysis.ui.tables
-    with analysis.ui.figure_layout.figure_subtitle("A0 · seed 9\nlr-3p9em4: k-16"):
+    with analysis.ui.figure_layout.figure_subtitle("no rollout · seed 9\nlr-3p9em4: k-16"):
         single = str(tables.styled_dataframe(table, title="Summary").children[0].value)  # type: ignore[attr-defined]
         grouped = tables.grouped_styled_dataframes([("A", table), ("B", table)], title="Outliers")
     assert "</h2><p" in single
-    assert "A0 · seed 9<br>lr-3p9em4: k-16</p>" in single
+    assert "no rollout · seed 9<br>lr-3p9em4: k-16</p>" in single
     grouped_html = [str(widget.value) for widget in _html_widgets(grouped)]
     assert sum("lr-3p9em4: k-16" in html for html in grouped_html) == 1
     assert "seed 9" not in str(tables.styled_dataframe(table, title="Summary").children[0].value)  # type: ignore[attr-defined]
@@ -210,7 +198,7 @@ def test_transient_frames_and_their_series_name_each_run_and_role_once_by_displa
     """A frame name is the run label and the role's display name; a series of several runs names its run, then material and role once."""
     runs = {}
     rows = []
-    for run in ("FNO · B · seed 9", "FNO · A1 · seed 9"):
+    for run in ("FNO · no rollout · seed 9", "FNO · no rollout · seed 10"):
         for role, material in (("id", "lentil"), ("material_ood", "kidney_bean")):
             frame = analysis.evaluation.workflow._frame_name(run, role)
             runs[frame] = run
@@ -219,10 +207,10 @@ def test_transient_frames_and_their_series_name_each_run_and_role_once_by_displa
     labels = list(analysis.evaluation.plots.transient._summary_series(pd.DataFrame(rows), runs))
 
     assert labels == [
-        "FNO · B · seed 9 · Lentil, ID",
-        "FNO · B · seed 9 · Kidney bean, Material OOD",
-        "FNO · A1 · seed 9 · Lentil, ID",
-        "FNO · A1 · seed 9 · Kidney bean, Material OOD",
+        "FNO · no rollout · seed 9 · Lentil, ID",
+        "FNO · no rollout · seed 9 · Kidney bean, Material OOD",
+        "FNO · no rollout · seed 10 · Lentil, ID",
+        "FNO · no rollout · seed 10 · Kidney bean, Material OOD",
     ]
 
 
@@ -342,7 +330,7 @@ def test_the_work_table_shows_counts_whole_and_every_measured_quantity_with_thre
         {
             "optimizer_steps": [249700.0, 100.0],
             "supervised_transitions": [249700, 100],
-            "overrun": [0.25, 0.5],
+            "inference_seconds_per_case": [0.25, 0.5],
             "total_seconds": [9605.4, 10110.2],
             "attempted_seconds": [4321, 4322],
         },
@@ -462,22 +450,22 @@ def test_a_transient_configuration_keeps_its_leading_run_rows_and_every_setting_
                 "Run": run,
                 "model_kind": "fno",
                 "Architecture label": "FNO h8",
-                "Stage": stage,
+                "Rollout": rollout,
                 "Seed": 9,
                 **dict(plots.architecture_items(parameters)),
                 **plots.channel_items(parameters),
             }
-            for run, stage in (("FNO · A0", "A0"), ("FNO · B", "B"))
+            for run, rollout in (("first", "no rollout"), ("second", "rollout 50 %, 32 h"))
         ]
     ).set_index("Run")
 
     shown = plots.display_configuration_table(raw)
 
-    assert list(shown.columns) == ["FNO · A0", "FNO · B"]
+    assert list(shown.columns) == ["first", "second"]
     assert [(row, *values) for row, values in zip(shown.index, shown.to_numpy().tolist(), strict=True)] == [
         ("Model family", "FNO", "FNO"),
         ("Architecture label", "FNO h8", "FNO h8"),
-        ("Stage", "A0", "B"),
+        ("Rollout", "no rollout", "rollout 50 %, 32 h"),
         ("Seed", "9", "9"),
         ("Architecture · Hidden channels", "8", "8"),
         ("Architecture · Layers", "4", "4"),
@@ -506,7 +494,6 @@ def test_the_configuration_shows_tokens_as_names_and_absent_values_as_a_dash_or_
             "Architecture · Positional embedding": [None, None],
             "Architecture · Channel-MLP skip": [None, "linear"],
             "Optimization · Optimizer": ["adamw", "adamw"],
-            "Optimization · Data loss": ["mse", "mse"],
             "Runtime/evidence · Requested device": ["cuda", "cpu"],
             "Physics-informed loss · Enabled": [True, False],
         },
@@ -518,7 +505,6 @@ def test_the_configuration_shows_tokens_as_names_and_absent_values_as_a_dash_or_
     assert {key: list(row) for key, row in shown.iterrows()} == {
         "Architecture · Channel-MLP skip": ["\N{EN DASH}", "Linear"],
         "Optimization · Optimizer": ["AdamW", "AdamW"],
-        "Optimization · Data loss": ["MSE", "MSE"],
         "Runtime/evidence · Requested device": ["CUDA", "CPU"],
         "Physics-informed loss · Enabled": ["Yes", "No"],
     }  # no row for the positional embedding, which no run has

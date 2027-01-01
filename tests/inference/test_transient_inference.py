@@ -5,6 +5,9 @@ Responsibilities:
   - Check that a request holds one step, admitted as a trained or an explicitly untrained step and recorded in its results
   - Check that every regular step up to 168 h forms one request and that a joint or a step end that misses by more
     than float32 rounding late in a case is refused
+  - Check that a network runs at the points of its prediction grid alone, that of its training or another one, that its fields come
+    back bilinearly on the full grid, grain water per dry mass, and that a drying network reads the restored airflow of a steady run at
+    another stride
   - Check that weights recorded by other model code are refused before any inference state is built
   - Check that a steady airflow model passed to the context runs under the transient run's numerics on its device
 
@@ -23,6 +26,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import pytest
 import torch
+from support import scaling as scaling_support
 from support.scaling import STORED_SCALARS, model_inputs, spatial_view, tensorizer_spec, transient_scaling
 from torch import nn
 
@@ -54,7 +58,7 @@ class _IncrementModel(nn.Module):
             if hidden is not None and not isinstance(hidden, int):
                 message = "Synthetic hidden state must be an integer or null."
                 raise TypeError(message)
-            current = value[:, 0, :4]
+            current = value[:, :, :4]
             next_hidden = 0 if hidden is None else hidden + 1
             return current + 1.0, next_hidden
         if self.use_airflow:
@@ -102,10 +106,6 @@ def _context(model: nn.Module, *, model_kind: str = "fno", horizon: float = 8.0)
         device=torch.device("cpu"),
         model_kind=model_kind,  # type: ignore[arg-type]
         precision="float32",
-        training_spatial_shape=scaling.spatial_shape,
-        evaluation_spatial_shape=scaling.spatial_shape,
-        architecture_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
-        scaling_spatial_compatibility={"decision": "SUPPORTED_EXACTLY"},
         trained_steps_h=(0.5, 1.0),
     )
 
@@ -181,7 +181,7 @@ def test_completed_loader_uses_admitted_scaling_best_checkpoint_and_output_form(
     monkeypatch: pytest.MonkeyPatch, output: str, next_state: float
 ) -> None:
     """
-    Load only admitted transient bundle state and validate its spatial model contract first.
+    Load only admitted transient bundle state.
 
     From the state 5 the network returns 6, which the run's own output form reads as the increment to 11 or as the next state; every
     result names that form beside the raw 6.
@@ -191,8 +191,6 @@ def test_completed_loader_uses_admitted_scaling_best_checkpoint_and_output_form(
     form = {"kind": "fno", "output": output, "nonnegative_water": False, "params": {}}
     completed = _completed(scaling, model, data={"time_steps_h": [0.25, 1.0]}, model=form)
     config = completed["config"]
-    observed: list[tuple[dict[str, Any], tuple[int, int]]] = []
-    monkeypatch.setattr(transient.model_factory, "validate_transient_model_spatial_shape", lambda cfg, shape: observed.append((cfg, shape)))
     monkeypatch.setattr(transient.model_factory, "build_model", lambda _cfg, *, device: model.to(device))
 
     context = transient.build_transient_inference_context(completed=completed)
@@ -200,11 +198,12 @@ def test_completed_loader_uses_admitted_scaling_best_checkpoint_and_output_form(
     assert context.model is model
     assert context.trained_steps_h == (0.25, 1.0)
     assert context.scaling.spatial_shape == (2, 3)
-    assert observed == [(config, (2, 3))]
     assert context.model.training is False
     assert context.model.weight.dtype == torch.float32
     assert context.model.spectral_weight.dtype == torch.complex64
     assert context.model.spectral_weight.imag.item() == pytest.approx(2.0)
+    completed["last_checkpoint"] = {"model_state_dict": {**model.state_dict(), "weight": torch.tensor(3.0)}}
+    assert transient.build_transient_inference_context(completed=completed, checkpoint="last").model.weight.item() == 3.0
     request: _Request = {**_request(1), "state": torch.full((1, 4, 2, 3), 5.0)}
     prepared = transient.prepare_transient_request(context, **request)
     diagnostic = transient.rollout_prepared_transient_autonomous_diagnostic(context, prepared)
@@ -237,7 +236,6 @@ def test_context_applies_the_run_numerics_before_building_the_model(monkeypatch:
         flags_at_build.append((backends.cuda.matmul.allow_tf32, backends.cudnn.allow_tf32, backends.cudnn.benchmark))
         return model.to(device)
 
-    monkeypatch.setattr(transient.model_factory, "validate_transient_model_spatial_shape", lambda _cfg, _shape: None)
     monkeypatch.setattr(transient.model_factory, "build_model", build)
     # monkeypatch restores every process flag the policy changes, so later tests see the state they started with.
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
@@ -257,7 +255,6 @@ def test_airflow_model_loaded_before_the_context_runs_under_the_transient_numeri
     """A steady model of condition C, loaded first under its own run's numerics, ends under the transient run's setting on the same device."""
     model = _IncrementModel()
     completed = _completed(_scaling(), model, run={"deterministic": True})
-    monkeypatch.setattr(transient.model_factory, "validate_transient_model_spatial_shape", lambda _cfg, _shape: None)
     monkeypatch.setattr(transient.model_factory, "build_model", lambda _cfg, *, device: model.to(device))
     # monkeypatch restores every process flag the policy changes.
     for owner, name in ((torch.backends.cudnn, "deterministic"), (torch.backends.cudnn, "benchmark"), (torch.backends.cudnn, "allow_tf32")):
@@ -280,56 +277,97 @@ def test_airflow_model_loaded_before_the_context_runs_under_the_transient_numeri
     assert deterministic_after is True
 
 
-def test_stride_two_trained_rno_admits_original_grid_without_refitting_scaling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A model trained at stride two predicts on the original grid with its own scaling, and the context records both shapes."""
-    training_shape, canonical_shape = (3, 5), (5, 9)
-    scaling = _scaling(spatial_view(training_shape, stride=2, canonical=canonical_shape))
-    model = _IncrementModel()
-    observed_model_inputs: list[tuple[int, ...]] = []
-    model.register_forward_pre_hook(lambda _module, args: observed_model_inputs.append(tuple(args[0].shape)))
-    rno = {"kind": "rno", "output": "increment", "nonnegative_water": False, "params": {"in_channels": 28, "n_modes": [3, 3]}}
+def _stride_two_context(
+    monkeypatch: pytest.MonkeyPatch, model: nn.Module, *, view: dict[str, int] | None = None, stride: int | None = None
+) -> tuple[transient.TransientInferenceContext, list[torch.Tensor]]:
+    """
+    Return the context of an RNO run on stride two of a 5 x 9 grid, and the list its later network inputs ``[C, Y, X]`` are added to.
+
+    The run was trained there, or on ``view`` and predicts at ``stride``.
+    """
+    seen: list[torch.Tensor] = []
+    model.register_forward_pre_hook(lambda _module, args: seen.append(args[0][0, 0].clone()))
+    rno = {"kind": "rno", "output": "increment", "nonnegative_water": False, "params": {}}
     monkeypatch.setattr(transient.model_factory, "build_model", lambda _cfg, *, device: model.to(device))
-
-    context = transient.build_transient_inference_context(completed=_completed(scaling, model, model=rno), evaluation_spatial_shape=canonical_shape)
-
-    assert context.training_spatial_shape == training_shape
-    assert context.evaluation_spatial_shape == canonical_shape
-    assert context.architecture_spatial_compatibility == {
-        "decision": "SUPPORTED_WITH_CONTRACT",
-        "training_shape": list(training_shape),
-        "evaluation_shape": list(canonical_shape),
-    }
-    assert context.scaling_spatial_compatibility["decision"] == "SUPPORTED_WITH_CONTRACT"
-    assert context.scaling.spatial_shape == training_shape
-    assert context.scaling.digest == scaling.digest
-
-    request: _Request = {**_request(1), "state": torch.zeros(1, 4, *canonical_shape), "static": torch.zeros(1, 7, *canonical_shape)}
-    result = transient.rollout_prepared_transient_autonomous_diagnostic(context, transient.prepare_transient_request(context, **request))
-    assert observed_model_inputs == [(1, 1, 28, *canonical_shape)]
-    assert result.states.shape == (1, 1, 4, *canonical_shape)
+    completed = _completed(_scaling(spatial_view((3, 5), stride=2, canonical=(5, 9)) if view is None else view), model, model=rno)
+    return transient.build_transient_inference_context(completed=completed, stride=stride), seen
 
 
-def test_cross_resolution_incompatibility_fails_before_model_setup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reject retained modes that do not fit the requested grid before case inference."""
-    scaling = _scaling(spatial_view((6, 9), stride=2, canonical=(11, 17)))
-    completed = _completed(scaling, _IncrementModel(), model={"kind": "rno", "params": {"in_channels": 20, "n_modes": [4, 4]}})
-    monkeypatch.setattr(transient.model_factory, "build_model", lambda *_args, **_kwargs: pytest.fail("incompatible grid reached model setup"))
+@pytest.mark.parametrize("trained_at", [2, 1, 4])
+def test_a_prediction_at_stride_two_sees_its_grid_points_and_restores_its_states_bilinearly(monkeypatch: pytest.MonkeyPatch, trained_at: int) -> None:
+    """
+    Every call sees the 3 x 5 grid points of the static fields and of its own state, also after a training on another grid.
 
-    # The four retained Y modes fit the six-row Training grid but exceed the three rows of the requested grid.
-    with pytest.raises(ValueError, match=r"modes_y=4 exceeds admitted Y axis 3\b"):
-        transient.build_transient_inference_context(completed=completed, evaluation_spatial_shape=(3, 5))
+    Results are on the 5 x 9 grid. From the state s the network returns s + 1, so a step gives 2 s + 1 at the grid points. The start
+    state is not bilinear, so a network on the full grid gives other values between them. Grain water is bilinear per dry mass, whose
+    density varies from node to node. States and increments agree at every cell, also over reference states.
+    """
+    view = spatial_view((4 // trained_at + 1, 8 // trained_at + 1), stride=trained_at, canonical=(5, 9))
+    context, seen = _stride_two_context(monkeypatch, _IncrementModel(), view=view, stride=None if trained_at == 2 else 2)
+    generator = torch.Generator().manual_seed(1)
+    start, static = torch.rand(1, 4, 5, 9, generator=generator), 0.5 + torch.rand(1, 7, 5, 9, generator=generator)
+    prepared = transient.prepare_transient_request(context, **{**_request(2), "state": start, "static": static})
+
+    result = transient.rollout_prepared_transient_autonomous_diagnostic(context, prepared)
+
+    nodes = result.states[0, :, :, ::2, ::2]
+    assert [tuple(value.shape[-2:]) for value in seen] == [(3, 5), (3, 5)]
+    for value, state in zip(seen, (start[0, :, ::2, ::2], nodes[0]), strict=True):
+        assert torch.equal(value[:4], state)
+        assert torch.equal(value[6], static[0, 2, ::2, ::2])
+    torch.testing.assert_close(nodes[0], 2.0 * start[0, :, ::2, ::2] + 1.0)
+    torch.testing.assert_close(nodes[1], 2.0 * nodes[0] + 1.0)
+    states = result.states[0]
+    linear = states / torch.stack([torch.ones(5, 9)] * 2 + [static[0, 6]] * 2)
+    torch.testing.assert_close(linear[:, :, 1::2], (linear[:, :, :-1:2] + linear[:, :, 2::2]) / 2.0)
+    torch.testing.assert_close(linear[..., 1::2], (linear[..., :-1:2] + linear[..., 2::2]) / 2.0)
+    torch.testing.assert_close(torch.cat((start, states[:1])) + result.decoded_deltas[0], states)
+
+    reference = torch.stack((start, start + 1.0), dim=1)
+    forced = transient.teacher_forced_prepared_transient_diagnostic(context, prepared, reference_states=reference)
+    assert torch.equal(seen[-1][:4], reference[0, 1, :, ::2, ::2])
+    torch.testing.assert_close(forced.next_states[:, :, :, ::2, ::2], 2.0 * reference[..., ::2, ::2] + 1.0)
+    torch.testing.assert_close(reference + forced.decoded_deltas, forced.next_states)
 
 
-def test_context_rejects_an_optuna_trial_before_reading_scaling_evidence() -> None:
-    """A trial keeps no checkpoints, so inference names that instead of failing on the missing scaling evidence."""
-    completed = {"config": {"task": "transient_drying", "run": {"layout": {"trial": "0000__study"}}}}
+def test_the_drying_network_reads_the_restored_airflow_of_a_steady_run_of_another_stride(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A steady network trained on the full 5 x 9 grid predicts at stride 4 and feeds a drying network on the 3 x 5 points of stride 2.
 
-    with pytest.raises(RuntimeError, match="trials keep no checkpoints"):
-        transient.build_transient_inference_context(completed=completed)
+    The one gives the other its fields through the full grid.
+    """
+    task = domain.tasks.steady_flow.STEADY_FLOW
+    fed: list[tuple[int, ...]] = []
+
+    class _Airflow(nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            fed.append(tuple(value.shape[-2:]))
+            return torch.arange(1.0, 1.0 + len(task.output_names) * value[0, 0].numel()).square().view(1, -1, *value.shape[-2:])
+
+    statistics: dict[str, Any] = {"state_mean": 0.0, "state_std": 1.0, "membership_digest": "a" * 64, "dataset_identity": {}}
+    steady = learning.inference.context.SteadyModelContext(
+        run_name="steady",
+        model=_Airflow(),
+        scaling=scaling_support._scaling("steady_flow", view=spatial_view((5, 9)), **statistics),
+        device=torch.device("cpu"),
+        input_names=tuple(task.input_names),
+        output_names=tuple(task.output_names),
+        identity={},
+        stride=4,
+    )
+    converted = (None, scaling_support.steady_inputs(1, (5, 9))[0], torch.ones(len(task.output_names), 5, 9), None, None)
+    monkeypatch.setattr(learning.inference.airflow.datasets.packages.generated_batch, "interpret_admitted_source_case", lambda *_a, **_k: converted)
+    admitted = learning.inference.airflow.AdmittedAirflowCase(admitted=cast("Any", None), package_case_id="case", source_identity={})
+    airflow = learning.inference.airflow.predict_admitted_airflow(steady, admitted).prediction
+    context, seen = _stride_two_context(monkeypatch, _IncrementModel())
+    request: _Request = {**_request(1), "state": torch.zeros(1, 4, 5, 9), "static": torch.zeros(1, 7, 5, 9)}
+
+    prepared = transient.prepare_transient_request(context, **request, airflow_source="external", external_airflow=airflow[None])
+    transient.rollout_prepared_transient_autonomous_diagnostic(context, prepared)
+
+    assert fed == [(2, 3)]
+    torch.testing.assert_close(airflow[:, 2, ::4], (airflow[:, 0, ::4] + airflow[:, 4, ::4]) / 2.0)
+    assert torch.equal(seen[0][6:9], airflow[:, ::2, ::2])
 
 
 def test_request_validation_rejects_shape_dtype_placement_and_time_contracts() -> None:

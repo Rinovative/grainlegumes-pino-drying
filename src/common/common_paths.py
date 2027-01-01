@@ -56,21 +56,20 @@ Notes:
     (kind inputs or case_NNNN), and staging/<task>~<campaign>/ holds reservation,
     publication and input-transaction staging by material and regime. No task or
     campaign folder holds state of its own.
+    replays/<config name>/<material>/<case>/<variant>/ holds one stored case solved
+    again with a declared variant; it is no task folder and belongs to no Source.
   Dataset layout (relative to the datasets root):
     <task>/<dataset>/ owns dataset_manifest.json and one fixed-name payload, namely
     dataset.pt for steady flow, or dataset.json plus transient_pt_shards/ for transient
     drying. Coordination state lives in .state/ (build locks, identity registry).
   Experiment layout (relative to the experiments root):
-    <task>/<dataset>/<family>/<config_name>/seed-<n>__ep-<epochs>__k-<k>__sch-<schedule>[__rev-<revision>]/
-    holds a steady run directly; a transient seed directory names A0's epoch budget
-    and holds the shared A0 in a0/ and each B/A1 pair in <pair>/{b,a1}/ beside the
-    pair's experiment.json, an A1 with its own k in <pair>/a1k-<k>/. Budget, units
-    per update and learning-rate schedule name every run, because a run never
+    <task>/<dataset>/<family>/<config_name>/seed-<n>__n-<length>__k-<k>__sch-<schedule>[__rev-<revision>]/
+    holds one run of either task. The length (steady cases, supervised transitions),
+    units per update and learning-rate schedule name every run, because a run never
     changes them.
-    <task>/<dataset>/optuna/<study>__ep-<epochs>[__rev-<revision>]/ holds the study
-    database and summary and numbered trial runs in trials/<trial>/. The epoch
-    budget names the unit because it is part of its scientific identity; a revision
-    label always comes last.
+    <task>/<dataset>/optuna/<study>[__rev-<revision>]/ holds the study database and
+    summary and numbered trial runs in trials/<trial>/. The trials of a study differ
+    in length, so no length names it; a revision label always comes last.
   Saved-run discovery:
     Evaluable discovery requires the best checkpoint and a terminal summary, but
     not the last checkpoint; resume-file discovery requires the last checkpoint
@@ -145,7 +144,6 @@ DATASETS_AREA_NAME = "02_datasets"
 EXPERIMENTS_AREA_NAME = "03_experiments"
 OPTUNA_FAMILY = "optuna"
 STUDY_TRIALS_DIRNAME = "trials"
-EXPERIMENT_RECORD_FILENAME = "experiment.json"
 _MAX_COMPONENT_BYTES = 255
 _LAYOUT_KEYS = frozenset(
     {
@@ -156,20 +154,12 @@ _LAYOUT_KEYS = frozenset(
         "model_label",
         "seed",
         "revision",
-        "budget_epochs",
+        "length",
         "units_per_update",
         "schedule",
-        "stage",
-        "pair",
         "trial",
-        "a0_id",
-        "branch_id",
     }
 )
-_LAYOUT_STAGES = frozenset({"a0", "b", "a1", "single"})
-_PAIRED_STAGES = frozenset({"b", "a1"})
-# The layout stage of an A1 with its own k: its folder beside its pair's b/ and a1/, for example a1k-512.
-_OWN_K_A1_STAGE = re.compile(r"a1k-[1-9][0-9]*")
 CURRENT_RUN_REQUIRED_FILES = (
     RUN_CONFIG_FILENAME,
     RUN_SPLIT_INDICES_FILENAME,
@@ -406,6 +396,11 @@ def resolve_generation_campaign_directory(
     task = validate_logical_name(task, label="generation_task")
     campaign_name = validate_logical_name(campaign_name, label="campaign_name")
     return get_generation_root(storage_root=storage_root) / task / campaign_name
+
+
+def resolve_generation_replay_directory(replay_name: str, *, storage_root: Path | str | None = None) -> Path:
+    """Locate the replays of one configuration, beside the task folders and outside every Source."""
+    return get_generation_root(storage_root=storage_root) / "replays" / validate_logical_name(replay_name, label="replay_name")
 
 
 def generation_execution_key(batch_storage_name: str) -> str:
@@ -801,6 +796,15 @@ def locate_generation_attempt_case_directory(attempt_run_directory: Path | str) 
     return case_directory
 
 
+def _physical_layout_root(actual_path: Path | str, suffix: Path) -> Path:
+    """Invert an exact declared layout suffix without fixed-depth navigation."""
+    actual = Path(actual_path).expanduser().resolve(strict=False)
+    if len(actual.parts) <= len(suffix.parts) or actual.parts[-len(suffix.parts) :] != suffix.parts:
+        msg = f"Physical path contradicts its declared layout: {actual_path}"
+        raise ValueError(msg)
+    return Path(*actual.parts[: -len(suffix.parts)])
+
+
 def resolve_generation_input_metadata_storage_root(directory: Path | str, batch_storage_name: str, input_generation_id: str) -> Path:
     """Invert the exact canonical or staged-transaction design location of an input generation to its storage root."""
     generation_id = validate_logical_name(input_generation_id, label="input_generation_id")
@@ -1142,7 +1146,7 @@ def resolve_dataset_path(task: str, dataset_id: str, *, dataset_root: Path | str
 
 
 def _positive_name_integer(value: object, *, label: str) -> int:
-    """Require the positive integer (epoch budget or units per update) that names a seed group or study directory."""
+    """Require the positive integer (training length or units per update) that names a seed group."""
     if type(value) is not int or value < 1:
         message = f"{label} must be a positive integer, got {value!r}."
         raise ValueError(message)
@@ -1152,37 +1156,23 @@ def _positive_name_integer(value: object, *, label: str) -> int:
 def seed_group_name(layout: Mapping[str, Any]) -> str:
     """Return the seed-group directory name of a run layout, which is also the run-name seed segment.
 
-    The result is ``seed-<n>__ep-<epochs>__k-<k>__sch-<schedule>[__rev-<revision>]``: the
-    budget in epochs of the full Train set (a transient seed group's A0 budget, which its
-    pairs share), the units per update and the learning-rate schedule. A run never changes
-    them, so another value is another run beside the first. Where the name becomes a
-    directory, :func:`resolve_config_experiment_dir` bounds it like every logical name;
+    The result is ``seed-<n>__n-<length>__k-<k>__sch-<schedule>[__rev-<revision>]``: the
+    training length in cases or supervised transitions, the units per update and the learning-rate
+    schedule. A run never changes them, so another value is another run beside the first. Where the
+    name becomes a directory, :func:`resolve_config_run_dir` bounds it like every logical name;
     a trial lives below its study and never uses it.
     """
     name = (
-        f"seed-{layout['seed']}__ep-{_positive_name_integer(layout['budget_epochs'], label='run.layout.budget_epochs')}"
+        f"seed-{layout['seed']}__n-{_positive_name_integer(layout['length'], label='run.layout.length')}"
         f"__k-{_positive_name_integer(layout['units_per_update'], label='run.layout.units_per_update')}"
         f"__sch-{validate_logical_name(layout['schedule'], label='run.layout.schedule')}"
     )
     return name if layout["revision"] is None else f"{name}__rev-{layout['revision']}"
 
 
-def a1_layout_stage(units_per_update: int, group_units_per_update: int) -> str:
-    """Return an A1's layout stage: ``a1``, or ``a1k-<k>`` when it trains another k than its seed group, so its pair and B keep their names."""
-    if units_per_update == group_units_per_update:
-        return "a1"
-    return f"a1k-{_positive_name_integer(units_per_update, label='A1 units per update')}"
-
-
-def matched_stage(layout_stage: str) -> str:
-    """Return the stage a layout stage names: ``a1`` also for an A1 with its own k (``a1k-<k>``), any other value itself."""
-    return "a1" if _OWN_K_A1_STAGE.fullmatch(str(layout_stage)) else layout_stage
-
-
-def study_group_name(study: str, epochs: int, revision: str | None = None) -> str:
-    """Return the study directory name ``<study>__ep-<epochs>[__rev-<revision>]``."""
-    name = f"{study}__ep-{_positive_name_integer(epochs, label='study epochs')}"
-    return name if revision is None else f"{name}__rev-{revision}"
+def study_group_name(study: str, revision: str | None = None) -> str:
+    """Return the study directory name ``<study>[__rev-<revision>]``."""
+    return study if revision is None else f"{study}__rev-{revision}"
 
 
 def _selected_output_root(config: Mapping[str, Any], output_root: Path | str | None) -> Path:
@@ -1205,80 +1195,18 @@ def _config_layout(config: Mapping[str, Any]) -> Mapping[str, Any]:
         raise ValueError(message)
     for key in ("task", "dataset", "family", "config_name", "model_label"):
         validate_logical_name(layout[key], label=f"run.layout.{key}")
-    for key in ("revision", "pair", "trial"):
+    for key in ("revision", "trial"):
         if layout[key] is not None:
             validate_logical_name(layout[key], label=f"run.layout.{key}")
     if type(layout["seed"]) is not int or layout["seed"] < 0:
         message = "run.layout.seed must be a non-negative integer."
         raise ValueError(message)
-    # Every run is named by its budget, units per update and schedule; an earlier layout without them is refused.
+    # Every run is named by its length, units per update and schedule; an earlier layout without them is refused.
     seed_group_name(layout)
-    for key in ("a0_id", "branch_id"):
-        value = layout[key]
-        if key == "branch_id" and value is None:
-            continue
-        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{16}", value) is None:
-            message = f"run.layout.{key} must be a lowercase 16-character content identity."
-            raise ValueError(message)
-    stage = matched_stage(layout["stage"])
-    if stage not in _LAYOUT_STAGES:
-        message = "run.layout.stage must be a0, b, a1, a1k-<k> or single."
-        raise ValueError(message)
-    paired = stage in _PAIRED_STAGES
-    if paired != (layout["branch_id"] is not None) or paired != (layout["pair"] is not None):
-        message = "Only B and A1 carry a pair and a branch identity, and both are required for them."
-        raise ValueError(message)
-    is_trial = layout["family"] == OPTUNA_FAMILY
-    if is_trial != (layout["trial"] is not None) or (is_trial and layout["stage"] != "single"):
-        message = f"Only single-stage runs of family {OPTUNA_FAMILY!r} carry a trial, and they require one."
+    if (layout["family"] == OPTUNA_FAMILY) != (layout["trial"] is not None):
+        message = f"Only runs of family {OPTUNA_FAMILY!r} carry a trial, and they require one."
         raise ValueError(message)
     return layout
-
-
-def resolve_config_family_dir(
-    config: Mapping[str, Any],
-    *,
-    output_root: Path | str | None = None,
-) -> Path:
-    """Resolve the ``<task>/<dataset>/<family>`` directory shared by comparable configs."""
-    layout = _config_layout(config)
-    return _selected_output_root(config, output_root) / layout["task"] / layout["dataset"] / layout["family"]
-
-
-def resolve_config_experiment_dir(
-    config: Mapping[str, Any],
-    *,
-    output_root: Path | str | None = None,
-) -> Path:
-    """Resolve a config's seed directory, or a study trial's own directory, without creating it.
-
-    The result is a pure function of the saved layout: it depends on neither the
-    stage nor on which runs already exist. Steady runs live directly in it.
-    """
-    layout = _config_layout(config)
-    root = _selected_output_root(config, output_root)
-    if layout["trial"] is not None:
-        study = resolve_study_dir(
-            layout["task"], layout["dataset"], layout["config_name"], layout["budget_epochs"], layout["revision"], output_root=root
-        )
-        return study / STUDY_TRIALS_DIRNAME / layout["trial"]
-    family = resolve_config_family_dir(config, output_root=root)
-    return family / layout["config_name"] / validate_logical_name(seed_group_name(layout), label="run.layout seed group")
-
-
-def resolve_config_branch_dir(
-    config: Mapping[str, Any],
-    *,
-    output_root: Path | str | None = None,
-) -> Path:
-    """Resolve the directory holding a B/A1 pair's record and stages, else the experiment directory.
-
-    This pure metadata resolver never discovers anything, creates directories,
-    loads neural networks or infers compatibility from a human label.
-    """
-    layout = _config_layout(config)
-    experiment = resolve_config_experiment_dir(config, output_root=output_root)
-    return experiment / layout["pair"] if layout["pair"] is not None else experiment
 
 
 def resolve_config_run_dir(
@@ -1286,23 +1214,17 @@ def resolve_config_run_dir(
     *,
     output_root: Path | str | None = None,
 ) -> Path:
-    """Resolve the run directory of a single, a0, b or a1 stage, or of an A1 with its own k, from its saved layout."""
+    """Resolve a config's run directory, its seed directory or a study trial's own, without creating it.
+
+    The result is a pure function of the saved layout: it does not depend on which runs already exist.
+    """
     layout = _config_layout(config)
-    stage = layout["stage"]
-    if stage == "single":
-        return resolve_config_experiment_dir(config, output_root=output_root)
-    if stage == "a0":
-        return resolve_config_experiment_dir(config, output_root=output_root) / "a0"
-    return resolve_config_branch_dir(config, output_root=output_root) / stage
-
-
-def _physical_layout_root(actual_path: Path | str, suffix: Path) -> Path:
-    """Invert an exact declared layout suffix without fixed-depth navigation."""
-    actual = Path(actual_path).expanduser().resolve(strict=False)
-    if len(actual.parts) <= len(suffix.parts) or actual.parts[-len(suffix.parts) :] != suffix.parts:
-        msg = f"Physical result path contradicts its declared layout: {actual_path}"
-        raise ValueError(msg)
-    return Path(*actual.parts[: -len(suffix.parts)])
+    root = _selected_output_root(config, output_root)
+    if layout["trial"] is not None:
+        study = resolve_study_dir(layout["task"], layout["dataset"], layout["config_name"], layout["revision"], output_root=root)
+        return study / STUDY_TRIALS_DIRNAME / layout["trial"]
+    seed_group = validate_logical_name(seed_group_name(layout), label="run.layout seed group")
+    return root / layout["task"] / layout["dataset"] / layout["family"] / layout["config_name"] / seed_group
 
 
 def resolve_config_output_root(config: Mapping[str, Any], actual_run_dir: Path | str) -> Path:
@@ -1313,49 +1235,29 @@ def resolve_config_output_root(config: Mapping[str, Any], actual_run_dir: Path |
     This operation reads no model, checkpoint, tensor or Dataset payload.
     """
     suffix = resolve_config_run_dir(config, output_root=Path())
-    return _physical_layout_root(actual_run_dir, suffix)
-
-
-def resolve_experiment_record_root(
-    marker: Path | str,
-    layout: Mapping[str, Any],
-    *,
-    experiments_root: Path | str | None = None,
-) -> Path:
-    """Recover a parent marker's root and optionally bind it to a discovery root.
-
-    The marker must lie inside the explicitly selected catalog root when one is
-    given; equal-looking paths outside it fail.
-    """
-    config = {"run": {"layout": layout}}
-    suffix = resolve_config_branch_dir(config, output_root=Path()) / EXPERIMENT_RECORD_FILENAME
-    root = _physical_layout_root(marker, suffix)
-    if experiments_root is not None and not root.is_relative_to(Path(experiments_root).expanduser().resolve(strict=False)):
-        msg = "Experiment parent is outside the selected discovery root."
+    actual = Path(actual_run_dir).expanduser().resolve(strict=False)
+    if len(actual.parts) <= len(suffix.parts) or actual.parts[-len(suffix.parts) :] != suffix.parts:
+        msg = f"Physical result path contradicts its declared layout: {actual_run_dir}"
         raise ValueError(msg)
-    return root
+    return Path(*actual.parts[: -len(suffix.parts)])
 
 
 def resolve_study_dir(
     task: str,
     dataset: str,
     study: str,
-    epochs: int,
     revision: str | None = None,
     *,
     output_root: Path | str | None = None,
 ) -> Path:
-    """Resolve one Optuna study directory ``<task>/<dataset>/optuna/<study>__ep-<epochs>[__rev-<revision>]``.
-
-    ``epochs`` is the trial epoch budget: another budget is another study, so it names the directory.
-    """
+    """Resolve one study directory ``<task>/<dataset>/optuna/<study>[__rev-<revision>]``; its trials differ in length, so none names it."""
     task = validate_logical_name(task, label="task")
     dataset = validate_logical_name(dataset, label="dataset")
     study = validate_logical_name(study, label="study_name")
     if revision is not None:
         revision = validate_logical_name(revision, label="revision")
     root = Path(output_root).expanduser() if output_root is not None else get_experiments_root()
-    return root / task / dataset / OPTUNA_FAMILY / validate_logical_name(study_group_name(study, epochs, revision), label="study directory")
+    return root / task / dataset / OPTUNA_FAMILY / validate_logical_name(study_group_name(study, revision), label="study directory")
 
 
 def resolve_run_config_path(run_dir: Path | str) -> Path:
@@ -1595,6 +1497,16 @@ def resolve_validation_analysis_dir(run_dir: Path | str) -> Path:
 def resolve_rollout_variants_dir(run_dir: Path | str) -> Path:
     """Resolve the directory ``analysis/rollout-variants`` of a run's rollout-variant table."""
     return resolve_analysis_root(run_dir) / "rollout-variants"
+
+
+def resolve_heating_plans_dir(run_dir: Path | str) -> Path:
+    """Resolve the directory ``analysis/heating-plans`` of the heating-plan searches and verdicts of a drying run."""
+    return resolve_analysis_root(run_dir) / "heating-plans"
+
+
+def resolve_scores_dir(run_dir: Path | str) -> Path:
+    """Resolve the directory ``scores`` of a run's moisture scores."""
+    return Path(run_dir) / "scores"
 
 
 def resolve_ood_analysis_dir(run_dir: Path | str, role: str, dataset_name: str) -> Path:

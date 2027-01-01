@@ -3,6 +3,7 @@ Generation-input discovery, diagnostics, presentation, and notebook views.
 
 Provides:
 - diagnostics: immutable scientific diagnostics over admitted generation inputs
+- forecast: own-solver drying forecast of the planned cases of a Dataset plan and its comparison with COMSOL
 - labels: canonical-metadata-driven compact dataset presentation labels
 - material_distance: distance of a plan's materials from its Train materials per property
 - panel: lazy generation-input EDA panel with view-local controls
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import generation_input_diagnostics as diagnostics
+    from . import generation_input_forecast as forecast
     from . import generation_input_labels as labels
     from . import generation_input_material_distance as material_distance
     from . import generation_input_panel as panel
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
 _MODULES = {
     "diagnostics": "generation_input_diagnostics",
+    "forecast": "generation_input_forecast",
     "labels": "generation_input_labels",
     "material_distance": "generation_input_material_distance",
     "panel": "generation_input_panel",
@@ -45,6 +48,7 @@ _MODULES = {
 }
 __all__ = [
     "diagnostics",
+    "forecast",
     "labels",
     "material_distance",
     "panel",

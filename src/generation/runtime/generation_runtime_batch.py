@@ -915,8 +915,9 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
     scheduler_kind: str,
     allocated_node: str | None = None,
     progress_reporter: progress_service.RuntimeProgressReporter | None = None,
+    relative_tolerance: float | None = None,
 ) -> ExecutionResult:
-    """Run one isolated COMSOL process and create its validated canonical HDF5."""
+    """Run one isolated COMSOL process and create its validated canonical HDF5; only a replay gives a ``relative_tolerance``."""
     batch_log = prepared.runtime_directory / comsol_timing.COMSOL_BATCH_LOG_FILENAME
     command = comsol_service.build_comsol_command(
         config,
@@ -924,6 +925,7 @@ def execute_prepared_case(  # noqa: C901, PLR0912, PLR0915 -- centralized COMSOL
         scalar_entries=prepared.bundle.scalar_entries,
         batch_log_path=str(batch_log),
         scratch_directory=str(prepared.comsol_directory),
+        relative_tolerance=relative_tolerance,
     )
     try:
         _require_executable(command, comsol_executable=comsol_service.resolve_comsol_executable(config))

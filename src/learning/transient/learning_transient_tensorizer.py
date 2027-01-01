@@ -3,7 +3,7 @@
 Responsibilities:
   - Validate and normalize one-step and rollout batch shapes and their time evidence
   - Assemble the selected input channels, the step channel ``dt``, and optional normalized time
-  - Build teacher-forced sequence inputs from the stored reference states
+  - Provide the Train scaling of a training, which encodes admitted values without checking them again
   - Reconstruct absolute physical state from a predicted increment or next state, with the optional hard bound of
     non-negative grain water
 
@@ -16,8 +16,8 @@ Design principles:
   - One sample row is one chain at one step: its ``dt`` is constant, ``t_n + dt`` ends at ``t_n+1`` within the
     rounding of its operands, and every transition starts at the time where the previous one ended, within the time
     tolerance alone
-  - A batch's values are checked for finiteness once, at :meth:`TransientTensorizer.tensorize`, and a predicted state once per step
-  - Physical evidence remains available beside scaled model tensors
+  - A training batch's values, device and dtype are checked once, at :meth:`TransientTensorizer.tensorize`; the rollouts judge
+    the predicted states, because every check of values makes the host wait for the device
   - Reference and teacher states are the stored states, never a cumulative sum of increments
 
 This module does NOT:
@@ -29,8 +29,8 @@ This module does NOT:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, fields
+from typing import Any, Self
 
 import torch
 
@@ -52,10 +52,11 @@ _VECTOR_BATCH_RANK = 2
 @dataclass(frozen=True, slots=True)
 class TransientBatch:
     """
-    Hold validated physical evidence and model-ready transient tensors.
+    Hold the validated physical evidence of one batch of chains.
 
-    ``start_states`` ``[B,L,4,Y,X]`` are the perturbed current states the inputs were assembled from, set only where
-    training perturbs them; ``state`` and ``next_state`` always hold the stored ones.
+    ``start_states`` ``[B,L,4,Y,X]`` are the perturbed current states teacher forcing feeds the model, set only where
+    training perturbs them; ``state`` and ``next_state`` always hold the stored ones. ``transitions`` ``[B]`` counts each
+    row's own transitions where the collation padded shorter trajectories at their end; without it every row fills ``L``.
     """
 
     state: torch.Tensor
@@ -66,9 +67,8 @@ class TransientBatch:
     t_n: torch.Tensor
     t_n_plus_1: torch.Tensor
     dt: torch.Tensor
-    step_input: torch.Tensor
-    sequence_input: torch.Tensor
     start_states: torch.Tensor | None = None
+    transitions: torch.Tensor | None = None
 
     @property
     def batch_size(self) -> int:
@@ -79,6 +79,36 @@ class TransientBatch:
     def rollout_length(self) -> int:
         """Return the normalized transition-window length."""
         return int(self.next_state.shape[1])
+
+    def fed_states(self) -> torch.Tensor:
+        """Return the current states ``[B,L,4,Y,X]`` teacher forcing feeds the model: the perturbed ones where training set them, else the stored."""
+        return torch.cat((self.state.unsqueeze(1), self.next_state[:, :-1]), dim=1) if self.start_states is None else self.start_states
+
+    def valid_mask(self) -> torch.Tensor:
+        """Return the ``[B,L]`` mask of the rows' own transitions, false where a row is padded."""
+        steps = torch.arange(self.rollout_length, device=self.state.device).expand(self.batch_size, -1)
+        return steps < (self.rollout_length if self.transitions is None else self.transitions[:, None])
+
+
+class AdmittedScaling(datasets.preprocessing.normalization.TrainScaling):
+    """
+    Encode the values of a training batch, admitted once where the batch entered, without checking them again at every call.
+
+    Each check would make the host wait for the device several times per model step. A non-finite predicted state passes the encoding
+    and reaches the one check of its window.
+    """
+
+    __slots__ = ()
+
+    @classmethod
+    def of(cls, scaling: datasets.preprocessing.normalization.TrainScaling) -> Self:
+        """Return the same statistics and identity without the checks."""
+        return cls(**{field.name: getattr(scaling, field.name) for field in fields(scaling)})
+
+    def _value(self, value: Any, *, label: str, require_finite: bool = True) -> torch.Tensor:
+        """Return the admitted value."""
+        del label, require_finite
+        return value
 
 
 def _finite_tensor(value: Any, *, label: str) -> torch.Tensor:
@@ -132,7 +162,11 @@ class TransientTensorizer:
         self.output = output
 
     def tensorize(self, raw: Mapping[str, Any]) -> TransientBatch:
-        """Validate collated one-step/rollout evidence and assemble model tensors."""
+        """
+        Validate collated one-step/rollout evidence, the one check of its values.
+
+        The rollouts assemble the model inputs where they call the model.
+        """
         if not isinstance(raw, Mapping):
             message = "Transient batch must be a mapping."
             raise TypeError(message)
@@ -238,15 +272,8 @@ class TransientTensorizer:
         if not times_agree(t_next[:, :-1], t_n[:, 1:]):
             message = "Transient time evidence must be one chain per sample: every t_n must equal the previous t_n_plus_1."
             raise ValueError(message)
-
-        sequence_input = self.sequence_inputs(
-            current_states=torch.cat((state.unsqueeze(1), next_state[:, :-1]), dim=1),
-            static=static,
-            boundary=boundary,
-            scalars=scalars,
-            t_n=t_n,
-            dt=dt,
-        )
+        # A stored material value outside the domain of its transform is an error of the data, never a divergence of the network.
+        _finite_tensor(self.scaling.encode_scalars(material_inputs(scalars, self.scaling.group("scalar").names)), label="transformed scalars")
         return TransientBatch(
             state=state,
             next_state=next_state,
@@ -256,8 +283,7 @@ class TransientTensorizer:
             t_n=t_n,
             t_n_plus_1=t_next,
             dt=dt,
-            step_input=sequence_input[:, 0],
-            sequence_input=sequence_input,
+            transitions=raw.get("transitions"),
         )
 
     @staticmethod
@@ -277,30 +303,6 @@ class TransientTensorizer:
             raise ValueError(message)
         return value
 
-    def sequence_inputs(
-        self,
-        *,
-        current_states: torch.Tensor,
-        static: torch.Tensor,
-        boundary: torch.Tensor,
-        scalars: torch.Tensor,
-        t_n: torch.Tensor,
-        dt: torch.Tensor,
-    ) -> torch.Tensor:
-        """Assemble every transition ``[B,L]`` from its given physical current state."""
-        inputs = [
-            self.assemble_step(
-                current_state=current_states[:, step],
-                static=static,
-                boundary=boundary[:, step],
-                scalars=scalars,
-                t_n=t_n[:, step],
-                dt=dt[:, step],
-            )
-            for step in range(current_states.shape[1])
-        ]
-        return torch.stack(inputs, dim=1)
-
     def assemble_step(
         self,
         current_state: torch.Tensor,
@@ -319,8 +321,9 @@ class TransientTensorizer:
         to step, so the state is detached before they are computed and the gradient reaches an earlier state only
         through the state channels themselves.
 
-        Finite values and a positive step are the caller's: :meth:`tensorize` and the inference request admit the evidence
-        once, and every rollout stops at a non-finite state before it feeds it back.
+        Finite values, a positive step, device and dtype are the caller's: :meth:`tensorize` and the inference request admit
+        the evidence once. An autonomous rollout stops at a non-finite state before it feeds it back; a self-fed training
+        window computes to its end and is then refused.
         """
         if current_state.ndim != _SPATIAL_BATCH_RANK or current_state.shape[1] != _STATE_CHANNELS:
             message = "current_state must have shape [B,4,Y,X]."
@@ -343,18 +346,6 @@ class TransientTensorizer:
         if t_n.shape != (batch_size,) or dt.shape != (batch_size,):
             message = "t_n and dt must have shape [B]."
             raise ValueError(message)
-        _require_shared_placement(
-            (
-                ("current_state", current_state),
-                ("static", static),
-                ("boundary", boundary),
-                ("scalars", scalars),
-                ("t_n", t_n),
-                ("dt", dt),
-            ),
-            device=self.scaling.device,
-            dtype=self.scaling.dtype,
-        )
 
         state_encoded = self.scaling.encode_state(current_state)
         static_encoded = self.scaling.encode_static(static)
@@ -421,47 +412,27 @@ class TransientTensorizer:
         increment = self.scaling.decode_delta(output)
         return current + increment, increment
 
-    def _next_state(self, current: torch.Tensor, output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return the next state and the decoded increment of one raw model output, the one place where every loss, rollout and prediction forms them.
-
-        With ``nonnegative_water`` a finite negative ``w_surf`` or ``w_int`` of :meth:`unbounded_next_state` becomes zero and
-        passes no gradient; a non-finite value stays, so it remains evidence of a divergence. The increment is never bounded.
-        """
-        result, increment = self.unbounded_next_state(current, output)
-        if self.nonnegative_water:
-            water = result[:, _WATER_START:]
-            result = torch.cat((result[:, :_WATER_START], torch.where(water.isfinite(), water.clamp_min(0.0), water)), dim=1)
-        return result, increment
-
-    def reconstruct_next_state(
-        self,
-        current_state: torch.Tensor,
-        scaled_delta: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Return the finite physical next state from a raw model output.
-
-        A non-finite output or an overflow makes the state non-finite and raises ``FloatingPointError``, the one check per step.
-        """
-        result, _ = self.reconstruct_next_state_diagnostic(current_state, scaled_delta)
-        if not bool(torch.isfinite(result).all().item()):
-            message = "Transient reconstruction produced non-finite state."
-            raise FloatingPointError(message)
-        return result
-
     def reconstruct_next_state_diagnostic(
         self,
         current_state: torch.Tensor,
         scaled_delta: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the next state and the decoded increment with their IEEE values unchanged; the decoded increment is never bounded."""
-        if current_state.ndim != _SPATIAL_BATCH_RANK or current_state.shape[1] != _STATE_CHANNELS or scaled_delta.shape != current_state.shape:
-            message = "Transient reconstruction requires matching [B,4,Y,X] tensors."
+        """
+        Return the next states and the decoded increments of raw model outputs, the one place where every loss, rollout and prediction forms them.
+
+        Both tensors are ``[B,4,Y,X]`` or ``[B,L,4,Y,X]``. With ``nonnegative_water`` a finite negative ``w_surf`` or ``w_int`` of
+        :meth:`unbounded_next_state` becomes zero and passes no gradient; a non-finite value stays, so it remains evidence of a
+        divergence. The increment is never bounded.
+        """
+        if (
+            current_state.ndim not in {_SPATIAL_BATCH_RANK, _SEQUENCE_BATCH_RANK}
+            or current_state.shape[-3] != _STATE_CHANNELS
+            or scaled_delta.shape != current_state.shape
+        ):
+            message = "Transient reconstruction requires matching [B,4,Y,X] or [B,L,4,Y,X] tensors."
             raise ValueError(message)
-        _require_shared_placement(
-            (("current state", current_state), ("scaled delta", scaled_delta)),
-            device=self.scaling.device,
-            dtype=self.scaling.dtype,
-        )
-        return self._next_state(current_state, scaled_delta)
+        result, increment = self.unbounded_next_state(current_state, scaled_delta)
+        if self.nonnegative_water:
+            air, water = result[..., :_WATER_START, :, :], result[..., _WATER_START:, :, :]
+            result = torch.cat((air, torch.where(water.isfinite(), water.clamp_min(0.0), water)), dim=-3)
+        return result, increment

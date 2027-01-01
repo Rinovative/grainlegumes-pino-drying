@@ -1,0 +1,27 @@
+# Role: the RNO of transient_drying, a complete supervised experiment; states only what differs from base.yaml and the RNO defaults. Edit: freely; the run folder's name follows the values.
+
+model:
+  kind: rno  # Architecture family; its params below are interpreted by that family.
+  params:
+    n_modes: [24, 38]  # Fourier modes retained along each spatial axis, ordered [Y, X], 1.6 times as many along the 1.2 m as along the 0.75 m; higher values increase spectral capacity and cost.
+    hidden_channels: 16  # Width of the hidden feature representation.
+    n_layers: 3  # Number of recurrent layers, 1 or more; affects capacity and compute.
+    candidate_activation: tanh  # Recurrent candidate activation; tanh bounds the hidden state (project deviation from neuraloperator's SELU, docs/05_training.md).
+    memory: carried  # erased starts every step from the learned initial state, in training and in prediction, to tell what the memory brings.
+
+optimizer:
+  lr: 3.9e-4  # Initial learning rate.
+
+training:
+  units_per_update: 1  # k, whole trajectories per optimizer update (about 100 transitions). Measured field error on validation 0.31 with 1, 0.38 with 2 and 0.41 with 4.
+  memory_batch: 1  # Whole trajectories computed at once in the normal part, of any length; a value above k has no effect. On the full grid each takes 16 GiB for the network alone, measured with 24 modes along both axes, and 2 do not fit 32 GB.
+  rollout:
+    memory_batch: 1  # Whole trajectories computed at once in the rollout part.
+
+temporal:
+  sampling:
+    mode: trajectory  # Trains on whole trajectories cut into consecutive windows in temporal order, the last a shorter rest window.
+    rollout_length_h: 32  # Memory window of the normal part in hours; the hidden state carries across windows of one chain while gradients stop at each boundary.
+
+task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
+base: ../base.yaml  # Shared task settings; every value set in this file overrides them.

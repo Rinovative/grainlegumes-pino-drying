@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
+    from src.datasets.contracts.dataset_contracts_grid import SpatialRepresentation
     from src.datasets.preprocessing.dataset_preprocessing_normalization import TrainScaling
     from src.domain.tasks.domain_task_spec import TaskSpec
 
@@ -100,6 +101,7 @@ _ANALYSIS_FILES: Final = (
     "analysis/artifacts/analysis_artifact_service.py",
     "analysis/artifacts/analysis_artifact_timing.py",
     "analysis/evaluation/evaluation_prediction_validity.py",
+    "learning/inference/learning_inference_grid.py",
 )
 _ANALYSIS_EXEMPTIONS: Final = {
     "analysis/artifacts/analysis_artifact_performance.py": "operational progress and performance reporting, outside scientific identity",
@@ -108,7 +110,6 @@ _ANALYSIS_EXEMPTIONS: Final = {
     "analysis/presentation/analysis_presentation_tables.py": "in-memory pair of rows and metadata after persistence, never written to an artifact",
     "experiments/config/experiments_config_loader.py": "admission of the saved resolved config, whose recorded identities bind the run",
     "experiments/experiments_run.py": "admission of the completed run and its checkpoints, bound by their recorded identities",
-    "learning/losses/learning_losses_factory.py": "training H1 loss constructor of the metric module, never reached by artifact metrics",
     "learning/training/learning_training_checkpoint.py": (
         "checkpoint schema and projection declarations; recorded identities bind the checkpoint and the model projection is included"
     ),
@@ -137,6 +138,7 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             *_ANALYSIS_FILES,
             "analysis/artifacts/analysis_artifact_classical.py",
             "analysis/artifacts/analysis_artifact_transient.py",
+            "analysis/evaluation/evaluation_scores.py",
             "analysis/evaluation/evaluation_transient_artifact.py",
             "analysis/evaluation/evaluation_transient_metrics.py",
             "analysis/evaluation/evaluation_transient_rollout.py",
@@ -148,7 +150,6 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "domain/domain_moisture.py",
             "domain/domain_time_axis.py",
             "domain/physics/domain_physics_transient_drying.py",
-            "experiments/experiments_matched_budget.py",
             "learning/inference/learning_inference.py",
             "learning/inference/learning_inference_airflow.py",
             "learning/inference/learning_inference_transient.py",
@@ -160,15 +161,6 @@ ANALYSIS_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "analysis/artifacts/analysis_artifact_generation.py": "steady artifact writer, reached through the service's task dispatch",
             "datasets/packages/dataset_packages_planning.py": (
                 "Dataset planner admission of condition C's airflow cases; it selects and refuses cases, the conversion is a member"
-            ),
-            "learning/training/learning_training_budget.py": (
-                "admission of a completed lineage from its recorded budget state, bound by the checkpoint and receipt digests"
-            ),
-            "learning/training/learning_training_history.py": (
-                "admission of B's receipt, rebuilt from B's history file and required to equal the persisted receipt digest"
-            ),
-            "learning/transient/learning_transient_handoff.py": (
-                "training handoff publication; artifacts use only its directory name and bind the manifest bytes by digest"
             ),
         },
         includes=(learning.training.checkpoint.MODEL_PROJECTIONS["transient_drying"], learning.training.checkpoint.MODEL_PROJECTIONS["steady_flow"]),
@@ -284,7 +276,7 @@ def artifact_identity_payload(provenance: Mapping[str, Any]) -> dict[str, Any]:
         ),
         "generation": _selected_identity_fields(
             provenance["generation"],
-            fields=("effective_case_limit", "inference_batch_size", "compression"),
+            fields=("effective_case_limit", "inference_batch_size", "compression", "training_shape", "canonical_shape"),
             label="generation",
         ),
     }
@@ -894,6 +886,15 @@ def steady_physics_provenance(task: TaskSpec) -> dict[str, Any]:
     }
 
 
+def grid_shapes(grid: SpatialRepresentation) -> dict[str, list[int]]:
+    """
+    Return the record both tasks' artifacts hold of a training ``grid``: where the network ran and the full grid its fields are restored to.
+
+    The reader requires both names, so an artifact whose network ran on another grid than its training one, which names none, is refused.
+    """
+    return {"training_shape": list(grid.represented_shape), "canonical_shape": list(grid.source_shape)}
+
+
 def steady_role_provenance(admitted: Mapping[str, Any], role: ArtifactRolePlan) -> dict[str, Any]:
     """
     Return every provenance section one admitted run fixes for one of its steady roles.
@@ -972,6 +973,7 @@ def steady_role_provenance(admitted: Mapping[str, Any], role: ArtifactRolePlan) 
             "effective_case_limit": None,
             "inference_batch_size": int(config["data"]["evaluation_batch_size"]),
             "compression": "numpy savez_compressed",
+            **grid_shapes(learning.inference.grid.training_grid(scaling)),
         },
     }
 

@@ -65,9 +65,7 @@ def automatic_history_metric_definitions(
     physics_training_enabled: bool,
     physics_monitor_enabled: bool,
     cuda_enabled: bool,
-    optuna_trial: bool = False,
     task_id: str | None = None,
-    rollout_curriculum: bool = False,
     weight_average_enabled: bool = False,
 ) -> tuple[wandb_schema.MetricProjection, ...]:
     """Return the ordered curated history contract; the schema module owns sections and key names."""
@@ -78,8 +76,6 @@ def automatic_history_metric_definitions(
         physics_training_enabled=physics_training_enabled,
         physics_monitor_enabled=physics_monitor_enabled,
         cuda_enabled=cuda_enabled,
-        optuna_trial=optuna_trial,
-        rollout_curriculum=rollout_curriculum,
         weight_average_enabled=weight_average_enabled,
     )
 
@@ -255,7 +251,6 @@ def _build_transient_semantic_config(
     device_metadata: Mapping[str, Any],
     duration_contract: Mapping[str, Any],
     transient_scaling: Mapping[str, Any] | None,
-    transient_handoff: Mapping[str, Any] | None,
     tuning_context: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Build bounded transient-drying provenance without steady split assumptions."""
@@ -270,21 +265,18 @@ def _build_transient_semantic_config(
     model_payload["parameter_counts"] = model_parameter_counts(model)
     payload: dict[str, Any] = {
         "task": {"id": config["task"], "contract_digest": task_contract.get("digest"), "contract": copy.deepcopy(dict(task_contract))},
-        "run": {
-            "name": run_config["name"],
-            "seed": run_config["seed"],
-            "stage": cast("Mapping[str, Any]", config["training"]).get("stage"),
-        },
+        "run": {"name": run_config["name"], "seed": run_config["seed"]},
         "data": {
             "datasets": datasets_payload,
             "configured_identity": {
                 "train_dataset": data_config["train_dataset"],
                 "material_ood_datasets": copy.deepcopy(data_config["material_ood_datasets"]),
                 "time_steps_h": copy.deepcopy(data_config["time_steps_h"]),
+                "time_step_shares": copy.deepcopy(data_config["time_step_shares"]),
             },
             "loader": {
                 key: copy.deepcopy(data_config.get(key))
-                for key in ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "spatial_stride", "mirror")
+                for key in ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "spatial_stride", "coarse_shares", "mirror")
             },
             "split": split_payload,
             "normalization": scaling_payload,
@@ -296,7 +288,6 @@ def _build_transient_semantic_config(
         "scheduler": copy.deepcopy(config.get("scheduler")),
         "training": copy.deepcopy(config["training"]),
         "checkpoint": copy.deepcopy(dict(checkpoint_identity)),
-        "teacher_handoff": copy.deepcopy(dict(transient_handoff)) if transient_handoff is not None else None,
         "provenance": {
             "repository": _git_metadata(),
             "resolved_config_sha256": run_identity.resolved_config_digest(config),
@@ -326,7 +317,6 @@ def build_semantic_config(
     duration_contract: Mapping[str, Any],
     tuning_context: Mapping[str, Any] | None = None,
     transient_scaling: Mapping[str, Any] | None = None,
-    transient_handoff: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one complete, nested, path-free scientific W&B configuration."""
     if config.get("task") == "transient_drying":
@@ -340,7 +330,6 @@ def build_semantic_config(
             device_metadata=device_metadata,
             duration_contract=duration_contract,
             transient_scaling=transient_scaling,
-            transient_handoff=transient_handoff,
             tuning_context=tuning_context,
         )
     task_contract = config.get("task_contract")
@@ -349,7 +338,15 @@ def build_semantic_config(
         raise TypeError(msg)
     dataset_payload, split_payload = _split_semantics(split_indices, split_indices_sha256=split_indices_sha256)
     data_config = cast("Mapping[str, Any]", config["data"])
-    loader_keys = ("evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers", "flow_reference", "inlet_pressure", "mirror")
+    loader_keys = (
+        "evaluation_batch_size",
+        "num_workers",
+        "pin_memory",
+        "persistent_workers",
+        "flow_reference",
+        "coarse_shares",
+        "mirror",
+    )
     preprocessing = task_contract.get("preprocessing")
     physics_contract = task_contract.get("physics")
     if not isinstance(preprocessing, Mapping) or not isinstance(physics_contract, Mapping):
@@ -635,7 +632,7 @@ class WandbSession:
         not sent again, at any step, and a new point is sent even at a lower one.
         The point is persisted before it is sent, so a crash in between loses at
         most that point and never duplicates it. History is logged without W&B's
-        own step, which only counts calls; ``supervised_transitions`` (the stage's committed supervised transitions,
+        own step, which only counts calls; ``supervised_transitions`` (the run's committed supervised transitions,
         a steady run's seen cases) in the payload is the x-axis, so curves of different GPUs and memory batches align.
         """
         if self._last_logged_step is not None and step <= self._last_logged_step:
@@ -711,20 +708,9 @@ class WandbSession:
             for source, target in (
                 ("study_name", "tuning/study_name"),
                 ("trial_number", "tuning/trial_number"),
-                ("training_seed", "tuning/training_seed"),
-                ("sampler_seed", "tuning/sampler_seed"),
-                ("search_signature", "tuning/search_signature"),
                 ("sampled_parameters", "tuning/sampled_parameters"),
             ):
-                if source in tuning:
-                    summary[target] = copy.deepcopy(tuning[source])
-            summary["tuning/final_state"] = status
-            summary["Optuna/trial_number"] = tuning.get("trial_number")
-            # A trial whose training ended states its training outcome: a diverged or ineligible trial is pruned in its study.
-            trained = isinstance(training_outcome, Mapping) and status in {"completed", "unsuccessful"}
-            optuna_state = str(cast("Mapping[str, Any]", training_outcome)["status"]) if trained else status
-            summary["Optuna/state"] = optuna_state
-            summary["Optuna/pruned"] = optuna_state in wandb_schema.PRUNED_OUTCOMES
+                summary[target] = copy.deepcopy(tuning[source])
 
         if result is not None:
             for source, target in (
@@ -761,8 +747,6 @@ class WandbSession:
             if isinstance(local_summary.get("training_work"), Mapping):
                 # The local summary holds the counts in every terminal state.
                 summary["training_work"] = dict(local_summary["training_work"])
-            if isinstance(tuning, Mapping) and "elapsed_seconds" in local_summary:
-                summary["Optuna/trial_duration_seconds"] = local_summary["elapsed_seconds"]
             checkpoint_digest = local_summary.get("best_checkpoint_sha256")
             if isinstance(checkpoint_digest, str):
                 summary["selected/checkpoint_sha256_short"] = checkpoint_digest[:16]
@@ -806,7 +790,7 @@ class WandbSession:
                 # One entry, replaced as a whole, so a resumed run keeps no value of its earlier end.
                 self._run.config.update({"result": terminal}, allow_val_change=True)
             finally:
-                # The SDK hands a run left open to the next init of the process, here the next Optuna trial.
+                # The SDK hands a run left open to the next init of the process, here the next trial.
                 self._run.finish(exit_code=exit_code)
             self._persist({"status": "failed" if self._observer_failed else "finished", "finished_at": _utc_now()})
         except Exception as failure:  # noqa: BLE001 -- the local run has ended; its published state stands
@@ -917,10 +901,7 @@ def initialize_wandb(
         physics_training_enabled=bool(physics_config["enabled"]),
         physics_monitor_enabled=bool(monitor_settings["enabled"]),
         cuda_enabled=cuda_enabled,
-        optuna_trial=workflow == "optuna_trial",
         task_id=task_id,
-        # The resolved training section carries a curriculum only for the stage that draws rollout horizons (Stage B).
-        rollout_curriculum="curriculum" in cast("Mapping[str, Any]", config["training"]),
         weight_average_enabled=cast("Mapping[str, Any]", config["training"]).get("weight_average") is not None,
     )
 
@@ -961,13 +942,8 @@ def initialize_wandb(
         sdk_run.define_metric("global_step", hidden=True, summary="none")
         sdk_run.define_metric("supervised_transitions", hidden=True, summary="none")
         for definition in history_definitions:
-            # summary=None keeps the SDK default, the last value under the history key; "none" keeps a series out of the summary.
-            sdk_run.define_metric(
-                definition.wandb_key,
-                step_metric="supervised_transitions",
-                step_sync=False,
-                summary=None if definition.in_summary else "none",
-            )
+            # "none" keeps the last value of a series out of the summary.
+            sdk_run.define_metric(definition.wandb_key, step_metric="supervised_transitions", step_sync=False, summary="none")
     except Exception as error:
         if sdk_run is not None:
             with suppress(Exception):
@@ -1051,7 +1027,7 @@ def combine_event_callbacks(
     Parameters
     ----------
     *callbacks : EventCallback | None
-        Scheduler-independent lifecycle callbacks such as console, Optuna reporting and W&B.
+        Scheduler-independent lifecycle callbacks such as console and W&B.
 
     Returns
     -------

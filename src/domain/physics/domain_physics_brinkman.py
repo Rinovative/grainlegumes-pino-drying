@@ -41,7 +41,7 @@ Notes:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -537,6 +537,7 @@ def evaluate_steady_2d_brinkman(
     boundary: str,
     interior_crop: int = 0,
     grid_spacing: tuple[float, float] | None = None,
+    terms: Collection[str] | None = None,
 ) -> BrinkmanDiagnostics:
     """
     Evaluate task-bound steady-flow residuals on physical tensor views.
@@ -560,6 +561,9 @@ def evaluate_steady_2d_brinkman(
     grid_spacing : tuple[float, float] | None, optional
         Physical grid spacing in m along rows and columns that the caller already checked, as the training loss
         does once per run. ``None`` infers it from the coordinates and refuses a grid that is not uniform.
+    terms : Collection[str] | None, optional
+        Terms to evaluate among ``momentum``, ``continuity`` and ``boundary``; ``None`` evaluates all three.
+        The equations of a term left out are not evaluated, and its residual fields and scalars are NaN.
 
     Returns
     -------
@@ -598,24 +602,35 @@ def evaluate_steady_2d_brinkman(
         spacing_y, spacing_x = grid_spacing
     permeability_xx = torch.pow(10.0, input_values["Kxx"])
     permeability_yy = torch.pow(10.0, input_values["Kyy"])
-    momentum = brinkman_momentum_residuals(
-        output_values["p"],
-        output_values["u"],
-        output_values["v"],
-        input_values["eps_bed"],
-        permeability_xx,
-        input_values["Kxy"],
-        permeability_yy,
-        derivatives,
-        spacing_x,
-        spacing_y,
+    with_momentum, with_continuity, with_boundary = (terms is None or term in terms for term in ("momentum", "continuity", "boundary"))
+    pressure = output_values["p"]
+    # NaN, not zero: a value that nobody computed must not read as a vanishing residual.
+    skipped = pressure.new_full((), math.nan)
+    momentum = (
+        brinkman_momentum_residuals(
+            pressure,
+            output_values["u"],
+            output_values["v"],
+            input_values["eps_bed"],
+            permeability_xx,
+            input_values["Kxy"],
+            permeability_yy,
+            derivatives,
+            spacing_x,
+            spacing_y,
+        )
+        if with_momentum
+        else MomentumResiduals(x=skipped.expand_as(pressure), y=skipped.expand_as(pressure))
     )
-    pressure_boundary = pressure_boundary_residuals(
-        output_values["p"],
-        input_values["p_in_bc"],
-        input_values["y"],
-        spacing_y,
-        spatial_axes=_SPATIAL_AXES,
+    pressure_boundary = (
+        pressure_boundary_residuals(pressure, input_values["p_in_bc"], input_values["y"], spacing_y, spatial_axes=_SPATIAL_AXES)
+        if with_boundary
+        # The scales need the inlet mask also without the boundary term.
+        else PressureBoundaryResiduals(
+            inlet_sample_mse=skipped.expand(pressure.shape[0]),
+            outlet_sample_mean=skipped.expand(pressure.shape[0]),
+            masks=pressure_boundary_masks(input_values["y"], spacing_y, spatial_axes=_SPATIAL_AXES),
+        )
     )
     scales = brinkman_scales(
         input_values["p_in_bc"],
@@ -625,19 +640,29 @@ def evaluate_steady_2d_brinkman(
         input_values["x"],
         input_values["y"],
     )
-    flux_balance = cross_section_flux_balance(output_values["v"], input_values["x"], scales.flux)
-    gradient = scales.pressure_gradient[:, None, None]
-    momentum_x_interior = crop_interior(momentum.x / gradient, interior_crop, axes=_SPATIAL_AXES)
-    momentum_y_interior = crop_interior(momentum.y / gradient, interior_crop, axes=_SPATIAL_AXES)
+    flux_balance = (
+        cross_section_flux_balance(output_values["v"], input_values["x"], scales.flux) if with_continuity else skipped.expand(pressure.shape[:2])
+    )
+    momentum_mse = continuity_mse = pressure_inlet_mse = pressure_outlet_mean_square = skipped
+    if with_momentum:
+        gradient = scales.pressure_gradient[:, None, None]
+        momentum_x_interior = crop_interior(momentum.x / gradient, interior_crop, axes=_SPATIAL_AXES)
+        momentum_y_interior = crop_interior(momentum.y / gradient, interior_crop, axes=_SPATIAL_AXES)
+        momentum_mse = (momentum_x_interior.square() + momentum_y_interior.square()).mean()
+    if with_continuity:
+        continuity_mse = flux_balance.square().mean()
+    if with_boundary:
+        pressure_inlet_mse = (pressure_boundary.inlet_sample_mse / scales.pressure.square()).mean()
+        pressure_outlet_mean_square = (pressure_boundary.outlet_sample_mean / scales.pressure).square().mean()
     return BrinkmanDiagnostics(
         momentum=momentum,
         flux_balance=flux_balance,
         boundary=pressure_boundary,
         scales=scales,
-        momentum_mse=(momentum_x_interior.square() + momentum_y_interior.square()).mean(),
-        continuity_mse=flux_balance.square().mean(),
-        pressure_inlet_mse=(pressure_boundary.inlet_sample_mse / scales.pressure.square()).mean(),
-        pressure_outlet_mean_square=(pressure_boundary.outlet_sample_mean / scales.pressure).square().mean(),
+        momentum_mse=momentum_mse,
+        continuity_mse=continuity_mse,
+        pressure_inlet_mse=pressure_inlet_mse,
+        pressure_outlet_mean_square=pressure_outlet_mean_square,
         interior_crop=interior_crop,
     )
 

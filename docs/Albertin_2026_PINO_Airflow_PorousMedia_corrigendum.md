@@ -16,7 +16,7 @@ What the code does: the ID data were split 80/20 into training and validation on
 <details>
 <summary>In VP2</summary>
 
-Each Dataset fixes a Train, validation and ID-test partition per ID material by fixed design roles, without a split seed: the maintained steady plans take 512 Train, 64 validation and 128 ID-test cases per ID material, and the OOD set is a whole held-out material ([maintained plans](04_datasets.md#the-maintained-plans)). The normalisation is fitted on Train only, checkpoints and configurations are selected on validation only, and the ID-test and OOD cases never enter a selection ([Datasets and splits](08_scientific_decisions.md#datasets-and-splits), [Model selection](08_scientific_decisions.md#model-selection)).
+Each Dataset fixes a Train, validation and ID-test partition per ID material by fixed design roles, without a split seed: the maintained steady plans take 512 Train, 128 validation and 128 ID-test cases per ID material, and the OOD set is a whole held-out material ([maintained plans](04_datasets.md#the-maintained-plans)). The normalisation is fitted on Train only, checkpoints and configurations are selected on one half of the validation cases and confirmed on the other, and the ID-test and OOD cases never enter a selection ([Datasets and splits](08_scientific_decisions.md#datasets-and-splits), [Model selection](08_scientific_decisions.md#model-selection)).
 
 </details>
 
@@ -82,7 +82,7 @@ The report states that the losses "follow the discrete, quadrature-based definit
 <details>
 <summary>In VP2</summary>
 
-The H1 data loss uses one-sided differences at the boundaries (`periodic_in_x` and `periodic_in_y` false), so it no longer joins inlet and outlet, and it differentiates at the physical grid spacing in metres, like the evaluation `rel_h1` ([Steady flow](05_training.md#steady-flow)).
+The data loss is the mean squared error of the Train-scaled states, without derivatives ([Data loss and selection objective](05_training.md#data-loss-and-selection-objective)). The evaluation `rel_h1` uses one-sided differences at the boundaries, so it does not join inlet and outlet, and the physical grid spacing in metres.
 
 </details>
 

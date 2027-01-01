@@ -3,6 +3,7 @@ Scientific field, moisture, permeability, physics, and task contracts.
 
 Provides:
 - drying_measures: energy, damp-air and dry-air exposure, and moisture gap of a drying case
+- heating_plan: inlet temperature of a heater plan, humidity rules and the weather a planner assumes
 - moist_air: moist-air properties of the transient template
 - moisture: canonical dry-basis, wet-basis, and bulk-moisture conversions
 - permeability: permeability representations and validation
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import domain_drying_measures as drying_measures
+    from . import domain_heating_plan as heating_plan
     from . import domain_moist_air as moist_air
     from . import domain_moisture as moisture
     from . import domain_permeability as permeability
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 
 _MODULES = {
     "drying_measures": "domain_drying_measures",
+    "heating_plan": "domain_heating_plan",
     "moist_air": "domain_moist_air",
     "moisture": "domain_moisture",
     "permeability": "domain_permeability",
@@ -33,7 +36,7 @@ _MODULES = {
     "tasks": "tasks",
     "time_axis": "domain_time_axis",
 }
-__all__ = ["drying_measures", "moist_air", "moisture", "permeability", "physics", "tasks", "time_axis"]
+__all__ = ["drying_measures", "heating_plan", "moist_air", "moisture", "permeability", "physics", "tasks", "time_axis"]
 
 
 def __getattr__(name: str) -> object:

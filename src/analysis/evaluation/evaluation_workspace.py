@@ -4,9 +4,9 @@ Responsibilities:
   - Discover persisted experiments once and retain the normalized catalog
   - Offer the runs as one open selector grouped by architecture: one run (single, closes after the pick) or several compatible (comparison);
     a transient run evaluated at several steps is one choice per evaluated step, loaded at that step and step mode
-  - Label every run once over the catalog (``FNO · B · seed 9``) for the run selector, the single-run panel and the details, which
-    alone name the full run and its storage-relative directory; a comparison's panel and details, of a failed load too, name its
-    runs by the fewest leading facets they differ in that tell them apart, and its panel's figures and tables name the facets
+  - Label every run once over the catalog (``FNO · rollout 50 %, 32 h · seed 9``) for the run selector, the single-run panel and the
+    details, which alone name the full run and its storage-relative directory; a comparison's panel and details, of a failed load
+    too, name its runs by the fewest leading facets they differ in that tell them apart, and its panel's figures and tables name the facets
     they share once, as a subtitle under the title, followed by a run key of the differing facets the labels leave out
   - Replace the label of a run in its views by the owner's custom name (``run_names``, keyed by the storage-relative run
     directory), stripped and validated fail-closed against the catalog, never changed, and met by no automatic label
@@ -24,7 +24,7 @@ Design principles:
 
 This module does NOT:
   - Generate, rebuild, or delete Evaluation artifacts
-  - Infer task, stage, Dataset, or protocol identity from directory names
+  - Infer task, Dataset, or protocol identity from directory names
   - Reimplement scientific metrics, plotting, or artifact admission
   - Choose among the datasets of a run; the views of the panel do
 
@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -63,8 +63,6 @@ from .evaluation_plot import evaluation_plot_transient as transient_plots
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
 
-    from src.analysis.artifacts.analysis_artifact_plan import EvaluationStep
-
 WorkspaceKind = Literal["single", "comparison"]
 
 _MINIMUM_COMPARISON_RUNS = 2
@@ -73,8 +71,8 @@ _VALUE_CELL = "text-align:left;vertical-align:top"
 ArtifactRole = transient_artifact.DatasetRole
 _ARTIFACT_ROLES: tuple[ArtifactRole, ...] = transient_artifact.DATASET_ROLES
 _VALIDATION_ALONE = "never shown beside held-out cases"
-_NAMED_FACETS = ("architecture", "stage", "seed")  # the facets of a run label by name; every other one is a saved training token
-_PAIR_HEAD = "b-a1"  # the fixed first token of every B/A1 pair key (``experiments_config_naming.pair_key``)
+_NAMED_FACETS = ("architecture", "rollout", "seed")  # the facets of a run label by name; every other one is a saved training token
+_NAMED_TOKENS = ("seed-", "ns-", "roll-")  # the run-name tokens of the seed and the rollout, which the named facets give
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,12 +134,12 @@ def _role_label(role: str) -> str:
 
 def _run_facets(runs: Sequence[run_discovery.EvaluationRunDiscovery]) -> list[dict[str, str]]:
     """
-    Return the label facets of each of ``runs`` in label order: architecture, stage (where set), seed, then each training token.
+    Return the label facets of each of ``runs`` in label order: architecture, rollout (drying), seed, then each training token.
 
     The architecture is the family's display name (else the run's architecture descriptor) and the tokens of its run name's
     architecture descriptor (``m64x80``, ``h32``) that not every run of its family among ``runs`` shares. A training token is
-    any other token of the saved run name (configuration, budget, k, schedule, revision, B/A1 pair key), keyed by itself, but
-    its seed and stage, which the named facets give, and the fixed head of the pair key (``b-a1``), which the stage names.
+    any other token of the saved run name (configuration, length, k, schedule, revision), keyed by itself, but those of its
+    seed and rollout, which the named facets give.
     """
     families = {spec.family: spec.label for spec in analysis.presentation.visual_semantics.ARCHITECTURES}
     names = [run.run_name.split("__") for run in runs]
@@ -151,9 +149,8 @@ def _run_facets(runs: Sequence[run_discovery.EvaluationRunDiscovery]) -> list[di
         kin = [other for other, peer in zip(details, runs, strict=True) if peer.model_family == run.model_family]
         own = [token for token in detail if any(token not in other for other in kin)]  # where runs of its family differ
         model = " ".join([families.get(run.model_family or "") or run.model_label, *own])
-        named = {"architecture": model} | ({} if run.stage is None else {"stage": run.stage}) | {"seed": _seed_text(run)}
-        skipped = {(run.stage or "").lower(), _PAIR_HEAD}
-        facets.append(named | {token: token for token in name[1:] if token not in skipped and not token.startswith("seed-")})
+        named = {"architecture": model} | ({} if run.rollout is None else {"rollout": run.rollout}) | {"seed": _seed_text(run)}
+        facets.append(named | {token: token for token in name[1:] if not token.startswith(_NAMED_TOKENS)})
     return facets
 
 
@@ -169,13 +166,13 @@ def _comparison_facets(runs: Sequence[run_discovery.EvaluationRunDiscovery], nam
     Return the label of each compared run and the subtitle: the line of the facets all share, then the run key.
 
     A facet (``_run_facets``) differs where two runs give it different values or one run has it and another lacks it. The
-    differing facets form kinds in label order: architecture, stage, seed, then each training token by its name before the
+    differing facets form kinds in label order: architecture, rollout, seed, then each training token by its name before the
     first «-» (``lr-3p9em4`` and ``lr-5p3em4`` are one kind), in the order the runs first give them. Every label names
     the same leading kinds, the fewest that make the labels of the runs without a custom name (``names``, by run directory)
-    non-empty, distinct and unlike every custom name («FNO», «U-NO»; «A0», «B»; «lr-3p9em4», «lr-5p3em4»). Where no such
+    non-empty, distinct and unlike every custom name («FNO», «U-NO»; «seed 9», «seed 10»; «lr-3p9em4», «lr-5p3em4»). Where no such
     lead exists, a run whose label would stay empty names the facets of those kinds it lacks («without rev-1»), runs alike
     in every facet keep their architecture, and labels still equal take a separating facet (``_separated``). A custom name
-    replaces its run's label and never changes. The shared facets («A1 · seed 9 · rollout-32») stand in no label but once
+    replaces its run's label and never changes. The shared facets («no rollout · seed 9 · k-32») stand in no label but once
     under every figure and table title of the comparison (``evaluation_panel.set_figure_subtitle``), followed by the run
     key: one line «label: facets» per run without a custom name that has a differing facet the labels leave out.
     """
@@ -266,9 +263,9 @@ def _separated(bases: Sequence[str], runs: Sequence[run_discovery.EvaluationRunD
     """
     Return ``bases`` made unique over ``runs``: runs of one label take their first separating saved facet in compact form.
 
-    The facets are the pair, configuration, run name, Dataset and directory, last a short digest of the catalog key, which
-    always separates, so a label never carries a full run name or path. The run name comes before the Dataset: two A0 of one
-    configuration on different Datasets differ in a run name token (``ep-100``) where their Dataset aliases differ at length.
+    The facets are the configuration, run name, Dataset and directory, last a short digest of the catalog key, which
+    always separates, so a label never carries a full run name or path. The run name comes before the Dataset: two runs of one
+    configuration on different Datasets differ in a run name token (``n-640000``) where their Dataset aliases differ at length.
     A run directory listed at several evaluated steps is one run: its entries take one label, separated from other runs by
     those facets, and each then names its complete Δt after it, as every view names it (``Δt 15 min (untrained Δt)``,
     ``transient_plots.step_display``), never shortened as a facet beyond 24 characters is and never its artifact folder;
@@ -280,7 +277,7 @@ def _separated(bases: Sequence[str], runs: Sequence[run_discovery.EvaluationRunD
     """
     digest = common.serialization.canonical_json_sha256
     leads = {run.run_dir: (run, base) for run, base in zip(runs, bases, strict=True)}  # one per run; its entries share base and facets
-    facets = [(run.pair_label, run.config_label, run.run_name, run.dataset_id, str(run.run_dir), digest(run.key)) for run, _base in leads.values()]
+    facets = [(run.config_label, run.run_name, run.dataset_id, str(run.run_dir), digest(run.key)) for run, _base in leads.values()]
     unique = analysis.presentation.display_labels.unique_display_labels
     kept = [names.get(run_dir) or label for run_dir, label in zip(leads, unique([base for _run, base in leads.values()], facets), strict=True)]
     custom = [("",) * len(facet) if run_dir in names else facet for run_dir, facet in zip(leads, facets, strict=True)]
@@ -300,21 +297,20 @@ def _run_labels(
     runs: Sequence[run_discovery.EvaluationRunDiscovery], *, compared: bool = False, names: Mapping[Path, str] | None = None
 ) -> tuple[str, ...]:
     """
-    Return one short label per run, unique across ``runs`` (``FNO · B · seed 9``, ``PI-U-NO · seed 9``); the details name the full run.
+    Return one short label per run, unique across ``runs`` (``FNO · no rollout · seed 9``, ``PI-U-NO · seed 9``); the details name the full run.
 
     ``compared`` runs are the runs of one comparison: each label names the fewest leading facets they differ in that tell them
     apart, or the custom name ``names`` gives its run (``_comparison_facets``), and the other facets stand in the figures'
     subtitle and run key instead. Without ``compared`` (the catalog's run choice, and the one run of a single view, which so
-    stays told apart from its catalog neighbours) a label is family, stage and seed, and only colliding labels take a facet
+    stays told apart from its catalog neighbours) a label is family, rollout and seed, and only colliding labels take a facet
     (``_separated``).
     """
     if compared:
         return _comparison_facets(runs, names)[0]
     families = {spec.family: spec.label for spec in analysis.presentation.visual_semantics.ARCHITECTURES}
-    # The display name of the model family; a run whose family does not resolve keeps its architecture descriptor. Discovery
-    # normalizes the stage (A0, B, A1).
+    # The display name of the model family; a run whose family does not resolve keeps its architecture descriptor.
     bases = [
-        " · ".join([families.get(run.model_family or "") or run.model_label, *([] if run.stage is None else [run.stage]), _seed_text(run)])
+        " · ".join([families.get(run.model_family or "") or run.model_label, *([] if run.rollout is None else [run.rollout]), _seed_text(run)])
         for run in runs
     ]
     return _separated(bases, runs, {})
@@ -391,17 +387,12 @@ class _EvaluationWorkspaceController:
         # One label per run over the whole catalog, so a run reads the same in the selector, the legends and the details; only the
         # details name the full run.
         self._labels = dict(zip((run.key for run in catalog.runs), _run_labels(catalog.runs), strict=True))
-        by_name: dict[tuple[str, str | None, str | None, EvaluationStep | None], str] = {
-            (run.task, run.dataset_id, run.run_name, run.evaluation_step): run.key for run in catalog.runs
-        }
         options = [
             ui.selectors.RunOption(
                 name=self._labels[run.key],
                 family=run.model_family,
                 key=run.key,
                 issue="; ".join(run.metadata_issues) or None,
-                # A B or A1 run stands below its A0 at the same evaluated step when that is listed.
-                parent=by_name.get((run.task, run.dataset_id, run.a0_run_name, run.evaluation_step)),
             )
             for run in catalog.runs
         ]
@@ -451,17 +442,6 @@ class _EvaluationWorkspaceController:
         matches = tuple(run for run in self.catalog.runs if run.key == key)
         if len(matches) != 1:
             message = f"Selected run is absent from the Evaluation catalog: {key}"
-            raise RuntimeError(message)
-        return matches[0]
-
-    def _group_for_run(
-        self,
-        run: run_discovery.EvaluationRunDiscovery,
-    ) -> run_discovery.EvaluationRunGroup:
-        """Return the exact logical experiment that owns one selected child."""
-        matches = tuple(group for group in self.catalog.groups if run in group.children)
-        if len(matches) != 1:
-            message = "Selected Evaluation run has no unique logical experiment owner."
             raise RuntimeError(message)
         return matches[0]
 
@@ -592,7 +572,7 @@ class _EvaluationWorkspaceController:
                 ),
             ),
             ("Model", label if label.startswith(run.model_label) else f"{label} ({run.model_label})"),
-            ("Stage", run.stage or "—"),
+            ("Rollout", run.rollout or "—"),
             ("Seed", "—" if run.seed is None else str(run.seed)),
             ("Metadata", "; ".join(run.metadata_issues) if run.metadata_issues else "Available"),
             ("Run name", run.run_name),
@@ -662,8 +642,7 @@ class _EvaluationWorkspaceController:
             self._publish(lambda: _Outcome(None, "Select a run.", "warning", "<p>No run with architecture metadata is selected.</p>"))
             return
         run = self._run_by_key(str(keys[0]))
-        group = self._group_for_run(run)
-        self.state.select_experiment(group.identity_sha256, keys=(run.key,))
+        self.state.select_runs((run.key,))
         selected_roles = self._available_roles(run)
         self.state.select_artifact_role(self._artifact_role(selected_roles))
         self._publish(lambda: self._load_single(run, selected_roles))
@@ -768,7 +747,7 @@ class _EvaluationWorkspaceController:
             return
         shared = {role for _label, role in bindings.values()}
         roles = _shown_together(tuple(role for role in _ARTIFACT_ROLES if role in shared))
-        self.state.select_catalog_runs(tuple(run.key for run in selected))
+        self.state.select_runs(tuple(run.key for run in selected))
         self.state.select_artifact_role(self._artifact_role(roles))
         self._publish(lambda: self._load_comparison(selected, roles))
 
@@ -847,7 +826,6 @@ def _summary(
         f"Evaluation workspace summary\n\n"
         f"Mode: {kind}\n"
         f"Discovered runs: {len(catalog.runs)}\n"
-        f"Logical experiments: {len(catalog.groups)}\n"
         f"Tasks: {task_counts}\n"
         f"Artifact roles: {states}\n"
         f"Discovery issues: {len(catalog.issues)}"
@@ -881,20 +859,9 @@ def prepare_evaluation_workspace(
     catalog = run_discovery.discover_evaluation_runs(root)
     keys = _run_keys(catalog.runs, root)
     names = _custom_names(keys, run_names or {})
-    if not catalog.groups:
+    if not catalog.runs:
         message = "No persisted Evaluation runs were discovered. Complete or inspect Training runs below the canonical experiments root."
-        empty_catalog = run_discovery.EvaluationRunCatalog(
-            catalog.runs,
-            catalog.groups,
-            (
-                *catalog.issues,
-                run_discovery.EvaluationDiscoveryIssue(Path(root), message),
-            ),
-            catalog.counts_by_task,
-            catalog.counts_by_status,
-            catalog.counts_by_identity,
-            catalog.counts_by_artifact_state,
-        )
+        empty_catalog = replace(catalog, issues=(*catalog.issues, run_discovery.EvaluationDiscoveryIssue(Path(root), message)))
         placeholder = analysis.ui.panel.ViewPanel((), status=analysis.ui.controls.StatusLine(message, "warning"))
         return PreparedEvaluationWorkspace(
             catalog=empty_catalog,

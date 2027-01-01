@@ -1,13 +1,13 @@
 """Define the curated W&B history projection and run organization for both tasks.
 
 Responsibilities:
-  - Map authoritative training-event metrics to the W&B sections of both tasks: Validation, Training, Physics, Weight_average
-    (runs with averaged weights), Curriculum (Stage B) and Optuna (trials); a section appears when its series exist
+  - Map authoritative training-event metrics to the W&B sections of both tasks: Validation, Training, Physics and Weight_average
+    (runs with averaged weights); a section appears when its series exist
   - Give every panel a fixed place in rows of six
   - Select the series that change during a run, for the task and the run's loss, monitor and device settings
   - Derive the terminal key that a projected evaluation series keeps
   - Apply presentation-only unit projections without recomputing scientific values
-  - Derive group, job type and name of a run from its saved layout and training stage, the group within W&B's length limit
+  - Derive group, job type and name of a run from its saved layout, the group within W&B's length limit
 
 Design principles:
   - Local training and evaluation metrics remain authoritative
@@ -16,7 +16,7 @@ Design principles:
   - Keys have one slash; the name starts with its place, ``<row><column>``, so alphabetical order is the layout: a column holds one
     quantity, a row one kind of value. A series without a producer leaves its place empty and moves no other panel
   - The same name means the same logic in both tasks
-  - Validation holds the ID validation series alone; training and Optuna evaluate no held-out role, the artifact step evaluates OOD
+  - Validation holds the ID validation series alone; training and studies evaluate no held-out role, the artifact step evaluates OOD
 
 This module does NOT:
   - Initialize W&B, persist opaque run IDs, or perform network operations
@@ -37,14 +37,11 @@ if TYPE_CHECKING:
 
 _GIB: Final = float(1024**3)
 _CUDA_PEAK_SOURCE: Final = "system/cuda_peak_memory_allocated_bytes"
-# Training outcomes and run statuses that prune an Optuna trial.
-PRUNED_OUTCOMES: Final = frozenset({"pruned", "nonfinite_pruned", "oom_pruned", "duplicate_pruned", "diverged", "no_eligible_checkpoint"})
 # State fields as (panel label, field id) in column order.
 _TRANSIENT_FIELDS: Final = (("phi", "phi"), ("temperature", "T"), ("w_surf", "w_surf"), ("w_int", "w_int"))
 _STEADY_FIELDS: Final = (("p", "p"), ("u", "u"), ("v", "v"))
 _PHYSICS_TERMS: Final = ("boundary", "continuity", "momentum")
 _TRANSIENT_PHYSICS_TERMS: Final = ("boundary", "heat", "internal_water", "surface_water", "total_water", "vapour")
-_STAGE_JOB_TYPES: Final = {("a", "a0"): "stage_a0", ("b", "b"): "stage_b", ("a", "a1"): "stage_a1"}
 # W&B refuses a longer group name at initialization ("128 limit exceeded for GroupName"); a longer one keeps its head and a digest.
 # The limit is counted in UTF-8 bytes, which bounds it whether W&B counts bytes or characters.
 _GROUP_NAME_LIMIT: Final = 128
@@ -53,8 +50,6 @@ _GROUP_DIGEST_CHARS: Final = 12
 _SHORTENED_GROUP_MARKER: Final = "//"
 # The only metric kind whose value comes with one component per field and group.
 _COMPONENT_KIND: Final = "group_macro_rmse"
-# The one-step view of a transient validation; its keys carry the metric id of the rollout view.
-_ONE_STEP: Final = "guardrail/one_step/"
 # The rows of the Validation section as (label, source below ``id/``); ``{objective}`` is the objective id.
 _STEADY_VALIDATION: Final = (
     (
@@ -81,11 +76,7 @@ _TRANSIENT_VALIDATION: Final = (
         *((f"physical-{label}", f"physical_rmse_{field}") for label, field in _TRANSIENT_FIELDS),
         ("physical-w_gr", "physical/w_gr_rmse"),
     ),
-    (
-        ("one_step-objective", f"{_ONE_STEP}{{objective}}"),
-        *((f"one_step-{label}", f"{_ONE_STEP}normalized_rmse_{field}") for label, field in _TRANSIENT_FIELDS),
-        ("relative-h1", "physical_relative_h1"),
-    ),
+    (("relative-h1", "physical_relative_h1"),),
 )
 
 # Source suffix below ``physics/id/`` to the term it monitors; the monitor producer owns the suffixes.
@@ -98,23 +89,21 @@ PHYSICS_VALIDATION_METRICS: Final = {
 
 @dataclass(frozen=True, slots=True)
 class MetricProjection:
-    """Bind one authoritative source key to one W&B history key; only ``in_summary`` series keep their last value in the run summary.
+    """Bind one authoritative source key to one W&B history key.
 
-    ``validation`` marks a series that exists only in validation events (every evaluation loader, the physics monitor and the
-    trial's best value); the tracker deduplicates those by point index and every other series by global step.
+    ``validation`` marks a series that exists only in validation events (every evaluation loader and the physics monitor);
+    the tracker deduplicates those by point index and every other series by global step.
     """
 
     source_key: str
     wandb_key: str
     multiplier: float = 1.0
-    in_summary: bool = False
     validation: bool = False
 
 
 def _is_validation_source(source_key: str) -> bool:
     """Return whether a source key is filled only at validation points."""
-    prefixes = ("id/", "physics/id/", "system/id_evaluation_", "weight_average/")
-    return source_key.startswith(prefixes) or source_key == "optuna/best_objective"
+    return source_key.startswith(("id/", "physics/id/", "system/id_evaluation_", "weight_average/"))
 
 
 def _placed(section: str, *rows: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -124,7 +113,7 @@ def _placed(section: str, *rows: Sequence[tuple[str, str]]) -> list[tuple[str, s
 
 def _is_evaluated(source: str, metric_ids: set[str]) -> bool:
     """Return whether the resolved metrics fill an evaluation source; a name below a metric id is no metric of its own."""
-    name = source.removeprefix("id/").removeprefix(_ONE_STEP)
+    name = source.removeprefix("id/")
     return "/" in name or name in metric_ids
 
 
@@ -156,14 +145,11 @@ def curated_metric_projections(
     physics_training_enabled: bool,
     physics_monitor_enabled: bool,
     cuda_enabled: bool,
-    optuna_trial: bool,
-    rollout_curriculum: bool,
     weight_average_enabled: bool = False,
 ) -> tuple[MetricProjection, ...]:
     """Return the ordered curated history of one run; a series no producer fills is not listed.
 
     A validation panel that names a metric id appears only when the resolved metrics contain it; its place stays empty otherwise.
-    ``rollout_curriculum`` marks a transient run whose stage draws rollout horizons (Stage B); only it fills the horizon series.
     """
     if not isinstance(objective_id, str) or not objective_id:
         message = "W&B projection requires a non-empty objective identifier."
@@ -202,8 +188,6 @@ def curated_metric_projections(
             *((f"validation-{term}", f"physics/id/{suffixes[term]}") for term in _PHYSICS_TERMS),
         ]
     pairs += _placed("Physics", physics_panels)
-    # The largest horizon the curriculum draws, in hours.
-    pairs += _placed("Curriculum", (("horizon_h", "transient/curriculum_max_horizon_h"),))
     # The objective of the current and of the averaged weights; Validation shows the better one of every point.
     pairs += _placed("Weight_average", [(f"objective-{name}", f"weight_average/objective_{name}") for name in ("current", "averaged")])
     producers = {
@@ -211,7 +195,6 @@ def curated_metric_projections(
         _CUDA_PEAK_SOURCE: cuda_enabled,
         "physics/train/": physics_training_enabled,
         "physics/id/": physics_monitor_enabled,
-        "transient/curriculum_": transient and rollout_curriculum,
         "weight_average/": weight_average_enabled,
     }
     unfilled = tuple(prefix for prefix, produced in producers.items() if not produced)
@@ -225,8 +208,6 @@ def curated_metric_projections(
         )
         for source, key in pairs
     ]
-    if optuna_trial:
-        projections.append(MetricProjection("optuna/best_objective", "Optuna/best_objective", in_summary=True, validation=True))
     destinations = [projection.wandb_key for projection in projections]
     if len(destinations) != len(set(destinations)):
         message = "Curated W&B projections must have unique destination keys."
@@ -237,27 +218,17 @@ def curated_metric_projections(
 def run_organization(config: Mapping[str, Any], *, workflow: str) -> tuple[str | None, str, str]:
     """Return the W&B group, job type and display name of one run.
 
-    Training runs of both tasks share ``<family>/<config name>`` across seeds, stages and
-    pairs; an Optuna study is ``<family>/<study directory>``, whose budget and revision keep
-    studies apart. A group longer than W&B's limit of 128 UTF-8 bytes keeps its first 114 bytes
-    (whole characters), then ``//`` and 12 hex digits of its SHA-256, so it stays one group per
-    config or study and never equals an unshortened group. The job type
-    is the role: ``train`` (steady), ``stage_a0``, ``stage_b``, ``stage_a1`` (transient) or
-    ``optuna_trial``. Other workflows have no group.
+    Training runs of both tasks share ``<family>/<config name>`` across seeds; a study is
+    ``<family>/<study directory>``, whose revision keeps studies apart. A group longer than
+    W&B's limit of 128 UTF-8 bytes keeps its first 114 bytes (whole characters), then ``//`` and 12 hex
+    digits of its SHA-256, so it stays one group per config or study and never equals an unshortened
+    group. The job type is the workflow, ``train`` or ``optuna_trial``. Other workflows have no group.
     """
     layout = config["run"]["layout"]
     name = str(config["run"]["name"])
     if workflow == "optuna_trial":
-        study = common.paths.study_group_name(layout["config_name"], layout["budget_epochs"], layout["revision"])
+        study = common.paths.study_group_name(layout["config_name"], layout["revision"])
         return _bounded_group(f"{layout['family']}/{study}"), workflow, f"{study}__trial-{str(layout['trial']).split('__', 1)[0]}"
     if workflow != "train":
         return None, workflow, name
-    group = _bounded_group(f"{layout['family']}/{layout['config_name']}")
-    if config["task"] != "transient_drying":
-        return group, workflow, name
-    training = config["training"]
-    job_type = _STAGE_JOB_TYPES.get((training.get("stage"), training.get("comparison_arm")))
-    if job_type is None:
-        message = f"Unsupported transient training stage/arm for W&B organization: {training.get('stage')!r}/{training.get('comparison_arm')!r}."
-        raise ValueError(message)
-    return group, job_type, name
+    return _bounded_group(f"{layout['family']}/{layout['config_name']}"), workflow, name

@@ -2,8 +2,8 @@
 
 Responsibilities:
   - Check that steady and transient runs expose the design's sections, panel places and conditional series
-  - Check the Optuna keys and which series stay in the run summary
-  - Check group, job type and name of the transient stages, the bounded form of a long group and the ungrouped workflows
+  - Check that every key is unique and that the card's memory shows in GiB
+  - Check group, job type and name of training runs, the bounded form of a long group and the ungrouped workflows
 
 Design principles:
   - The design table is the contract: expected key sets are written out, never read back from the producer
@@ -33,14 +33,13 @@ _TRANSIENT = {
         *("11-objective", "12-normalized-phi", "13-normalized-temperature"),
         *("14-normalized-w_surf", "15-normalized-w_int", "16-normalized-grain_moisture"),
         *("21-relative-l2", "22-physical-phi", "23-physical-temperature", "24-physical-w_surf", "25-physical-w_int", "26-physical-w_gr"),
-        *("31-one_step-objective", "32-one_step-phi", "33-one_step-temperature", "34-one_step-w_surf", "35-one_step-w_int", "36-relative-h1"),
+        "31-relative-h1",
     ],
     "Training": [
         *("11-loss-total", "12-loss-data", "13-loss-data_phi", "14-loss-data_temperature", "15-loss-data_w_surf", "16-loss-data_w_int"),
         *("21-learning_rate", "22-optimisation_seconds", "23-units_per_second", "24-validation_seconds", "25-cuda_peak_gib", "26-remaining_seconds"),
     ],
     "Physics": ["11-loss-boundary", "12-loss-heat", "13-loss-internal_water", "14-loss-surface_water", "15-loss-total_water", "16-loss-vapour"],
-    "Curriculum": ["11-horizon_h"],
 }
 _STEADY = {
     "Validation": [
@@ -76,20 +75,16 @@ def _steady(**overrides: Any) -> tuple[schema.MetricProjection, ...]:
         "physics_training_enabled": True,
         "physics_monitor_enabled": True,
         "cuda_enabled": True,
-        "optuna_trial": False,
-        "rollout_curriculum": False,
     } | overrides
     return schema.curated_metric_projections("steady_flow", metrics, objective_id="normalized_group_macro_rmse", **flags)
 
 
 def _transient(**overrides: Any) -> tuple[schema.MetricProjection, ...]:
-    """Return the transient projections of a physics-informed self-fed (Stage B) GPU run unless overridden."""
+    """Return the transient projections of a physics-informed GPU run unless overridden."""
     flags: dict[str, Any] = {
         "physics_training_enabled": True,
         "physics_monitor_enabled": False,
         "cuda_enabled": True,
-        "optuna_trial": False,
-        "rollout_curriculum": True,
     } | overrides
     metrics = [{"id": f"{space}_rmse_{field}"} for space in ("normalized", "physical") for field in ("T", "phi", "w_surf", "w_int")]
     metrics += [{"id": "physical_relative_h1"}, {"id": "physical_relative_l2"}, {"id": _OBJECTIVE, "kind": "group_macro_rmse"}]
@@ -105,23 +100,21 @@ def test_every_panel_has_its_place_in_rows_of_six() -> None:
 
 
 def test_series_without_a_producer_leave_their_place_empty() -> None:
-    """Drop physics, CUDA and curriculum series when the run does not produce them, and move no other panel."""
+    """Drop physics and CUDA series when the run does not produce them, and move no other panel."""
     steady = _sections(_steady(physics_training_enabled=False, cuda_enabled=False))
     unmonitored = _sections(_steady(physics_training_enabled=False, physics_monitor_enabled=False))
-    teacher_forced = _sections(_transient(physics_training_enabled=False, rollout_curriculum=False))
+    supervised = _sections(_transient(physics_training_enabled=False))
 
     assert steady["Physics"] == _STEADY["Physics"][3:]
     assert steady["Training"] == [name for name in _STEADY["Training"] if name != "25-cuda_peak_gib"]
     assert unmonitored == {section: _STEADY[section] for section in ("Validation", "Training")}
-    assert teacher_forced == {section: _TRANSIENT[section] for section in ("Validation", "Training")}
+    assert supervised == {section: _TRANSIENT[section] for section in ("Validation", "Training")}
 
 
 def test_validation_panels_follow_the_resolved_metrics() -> None:
     """List a metric's panel only when the resolved metrics contain it, and the components only for an objective that has them."""
     metrics = [metric for metric in configs.resolve(configs.direct_config())["evaluation"]["metrics"] if metric["id"] != "physical_relative_l2"]
-    flags: dict[str, Any] = dict.fromkeys(
-        ("physics_training_enabled", "physics_monitor_enabled", "cuda_enabled", "optuna_trial", "rollout_curriculum"), False
-    )
+    flags: dict[str, Any] = dict.fromkeys(("physics_training_enabled", "physics_monitor_enabled", "cuda_enabled"), False)
     steady = schema.curated_metric_projections("steady_flow", metrics, objective_id="normalized_group_macro_rmse", **flags)
     transient = schema.curated_metric_projections(
         "transient_drying",
@@ -134,26 +127,18 @@ def test_validation_panels_follow_the_resolved_metrics() -> None:
     )
 
     assert _sections(steady)["Validation"] == [name for name in _STEADY["Validation"] if name != "21-relative-l2"]
-    assert _sections(transient)["Validation"] == [
-        *_TRANSIENT["Validation"][:6],
-        *("22-physical-phi", "26-physical-w_gr", "31-one_step-objective", "32-one_step-phi"),
-    ]
-    assert _sections(single_field)["Validation"] == ["11-objective", "23-physical-temperature", "26-physical-w_gr", "31-one_step-objective"]
+    assert _sections(transient)["Validation"] == [*_TRANSIENT["Validation"][:6], "22-physical-phi", "26-physical-w_gr"]
+    assert _sections(single_field)["Validation"] == ["11-objective", "23-physical-temperature", "26-physical-w_gr"]
 
 
 @pytest.mark.parametrize("task", ["steady", "transient"])
-def test_destinations_are_unique_and_only_optuna_keeps_its_summary_value(task: str) -> None:
-    """Map each destination once; only the Optuna series keeps its last value in the summary."""
-    projections = (_steady if task == "steady" else _transient)(optuna_trial=True)
-    destinations = [projection.wandb_key for projection in projections]
+def test_destinations_are_unique_and_memory_shows_in_gib(task: str) -> None:
+    """Map each destination once, the bytes of the card in GiB."""
+    projections = (_steady if task == "steady" else _transient)()
     by_destination = {projection.wandb_key: projection for projection in projections}
 
-    assert len(destinations) == len(set(destinations))
-    assert _sections(projections)["Optuna"] == ["best_objective"]
-    assert {key for key, projection in by_destination.items() if projection.in_summary} == {"Optuna/best_objective"}
+    assert len(by_destination) == len(projections)
     assert by_destination["Training/25-cuda_peak_gib"].multiplier * 1024**3 == 1.0
-    assert "Optuna" not in _sections(_steady())
-    assert "Optuna" not in _sections(_transient())
 
 
 def test_producer_source_keys_feed_the_curated_series() -> None:
@@ -171,10 +156,7 @@ def test_producer_source_keys_feed_the_curated_series() -> None:
         f"id/{_OBJECTIVE}/component/grain_moisture",
         "id/physical/w_gr_rmse",  # the loop's physical grain-moisture RMSE
         "id/physical_rmse_T",
-        f"id/guardrail/one_step/{_OBJECTIVE}",  # the loop's one-step guardrail of the ID role
-        "id/guardrail/one_step/normalized_rmse_phi",
         "physics/train/loss_vapour",
-        "transient/curriculum_max_horizon_h",
         "system/id_evaluation_duration_seconds",
     } <= transient
 
@@ -189,14 +171,15 @@ def test_terminal_values_keep_the_selected_keys_of_projected_series_only() -> No
     assert schema.selected_summary_key("physics/train/loss_momentum") is None
 
 
-def test_transient_stages_share_group_and_use_distinct_job_types() -> None:
-    """Keep A0, B and A1 of one config in one group under their own job types and run names."""
-    plan = configs.resolve_plan(configs.transient_matched_config())
-    layout = plan.a0["run"]["layout"]
-    group = f"{layout['family']}/{layout['config_name']}"
+def test_the_seeds_of_a_config_share_one_group_under_their_own_run_names() -> None:
+    """Two replicates of a drying config differ in their display name alone."""
+    runs = [configs.resolve(configs.transient_config(seed=seed)) for seed in (1, 2)]
+    layout = runs[0]["run"]["layout"]
 
-    for stage, job_type in ((plan.a0, "stage_a0"), (plan.b, "stage_b"), (plan.a1, "stage_a1")):
-        assert schema.run_organization(stage, workflow="train") == (group, job_type, stage["run"]["name"])
+    organized = [schema.run_organization(run, workflow="train") for run in runs]
+
+    assert organized == [(f"{layout['family']}/{layout['config_name']}", "train", run["run"]["name"]) for run in runs]
+    assert runs[0]["run"]["name"] != runs[1]["run"]["name"]
 
 
 def _organize(config: Mapping[str, Any], *, config_name: str) -> tuple[str | None, str, str]:
@@ -210,20 +193,20 @@ def _shortened(group: str) -> str:
     return f"{group[:114]}//{hashlib.sha256(group.encode()).hexdigest()[:12]}"
 
 
-def test_long_group_is_bounded_and_shared_by_stages() -> None:
+def test_a_long_group_is_bounded_and_stays_one_group_per_config() -> None:
     """Keep a group above W&B's 128 bytes one group per config: its head, ``//`` and a digest; 128 bytes stay unchanged."""
-    plan = configs.resolve_plan(configs.transient_matched_config())
-    family = plan.a0["run"]["layout"]["family"]
+    config = configs.resolve(configs.direct_config())
+    family = config["run"]["layout"]["family"]
     fitting = "x" * (128 - len(family) - 1)
     long_name = "x" * 150
 
-    groups = {_organize(stage, config_name=long_name)[0] for stage in (plan.a0, plan.b, plan.a1)}
-    other_tail = _organize(plan.a0, config_name=f"{long_name[:-1]}y")[0]
+    group, _job_type, name = _organize(config, config_name=long_name)
+    other_tail = _organize(config, config_name=f"{long_name[:-1]}y")[0]
 
-    assert _organize(plan.a0, config_name=fitting)[0] == f"{family}/{fitting}"
-    assert groups == {_shortened(f"{family}/{long_name}")}
-    assert other_tail == _shortened(f"{family}/{long_name[:-1]}y") != _shortened(f"{family}/{long_name}")
-    assert _organize(plan.a0, config_name=long_name)[2] == plan.a0["run"]["name"]
+    assert _organize(config, config_name=fitting)[0] == f"{family}/{fitting}"
+    assert group == _shortened(f"{family}/{long_name}")
+    assert other_tail == _shortened(f"{family}/{long_name[:-1]}y") != group
+    assert name == config["run"]["name"]
 
 
 def test_other_workflows_have_no_group() -> None:

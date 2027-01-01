@@ -3,7 +3,7 @@
 Responsibilities:
   - Check submission arguments, resource admission, and worker dispatch, and that an option the preflight refuses is never submitted
   - Check that every job runs from a frozen source tree: current or bound tree choice, explicit transition, and Git-free worker verification
-  - Check that the trained stage selection reaches the config preflight that discovers the bound tree
+  - Check that a learning-rate test reads its config like a training, takes no other option and runs the current code
   - Check that the Apptainer executor admits exactly the frozen-tree overlap with the runtime root
   - Check that the job's Slurm logs are named once, reach the executor, and are linked into the recorded folders without changing its exit status
 
@@ -90,7 +90,7 @@ def harness(request: pytest.FixtureRequest) -> _Harness:
     executor.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        'if [[ "${1:-}" == python && "${2:-}" == -m && "${3:-}" == src.experiments.cli.cli_config_preflight ]]; then\n'
+        'if [[ "${1:-}" == python && "${3:-}" == src.experiments.cli.cli_config_preflight ]]; then\n'
         '  printf \'%s\\0\' "$@" > "${PREFLIGHT_CAPTURE}"\n'
         '  [[ -z "${PREFLIGHT_STATUS:-}" ]] || exit "${PREFLIGHT_STATUS}"\n'
         '  if [[ "$4" == optuna ]]; then\n'
@@ -254,16 +254,12 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         *_resources("cpu"),
         "train",
         "config.yaml",
-        "--epochs",
+        "--length",
         "5",
-        "--rollout-length-h",
-        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
         "19",
-        "--lr-scale",
-        "0.5",
         "--revision",
         "fixed-loss",
     )
@@ -274,18 +270,14 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
     assert "--gres" not in " ".join(arguments)
     assert f"--output={harness.runtime}/logs/ml/train-%j.out" in arguments
     assert f"--error={harness.runtime}/logs/ml/train-%j.err" in arguments
-    assert arguments[-15:] == [
+    assert arguments[-11:] == [
         "/workspace/repo/config.yaml",
-        "--epochs",
+        "--length",
         "5",
-        "--rollout-length-h",
-        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
         "19",
-        "--lr-scale",
-        "0.5",
         "--revision",
         "fixed-loss",
         "--device",
@@ -297,16 +289,12 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         "src.experiments.cli.cli_config_preflight",
         "train",
         "/workspace/repo/config.yaml",
-        "--epochs",
+        "--length",
         "5",
-        "--rollout-length-h",
-        "0.5",
         "--train-dataset",
         "synthetic_train",
         "--seed",
         "19",
-        "--lr-scale",
-        "0.5",
         "--revision",
         "fixed-loss",
     ]
@@ -316,7 +304,7 @@ def test_cpu_submission_preserves_training_arguments(harness: _Harness) -> None:
         "python",
         "-m",
         "src.experiments.cli.cli_train",
-        *arguments[-15:],
+        *arguments[-11:],
     ]
     provenance = json.loads(harness.provenance_capture.read_text(encoding="utf-8"))
     assert provenance["mode"] == "cpu"
@@ -335,31 +323,8 @@ def test_config_combined_with_resume_is_rejected_before_submission(harness: _Har
     result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--resume", str(harness.storage / "run"))
 
     assert result.returncode == 2
-    assert "--resume takes a stage directory instead of CONFIG" in result.stderr
+    assert "--resume takes a run directory instead of CONFIG" in result.stderr
     assert not harness.sbatch_capture.exists()
-
-
-def test_train_stage_selection_reaches_the_preflight(harness: _Harness) -> None:
-    """The trained stages decide which leaves bind the source tree."""
-    result = _submit(harness, *_resources("cpu"), "train", "config.yaml", "--train-stages", "b,a1")
-
-    assert result.returncode == 0, result.stderr
-    assert _args(harness.preflight_capture) == [
-        "python",
-        "-m",
-        "src.experiments.cli.cli_config_preflight",
-        "train",
-        "/workspace/repo/config.yaml",
-        "--train-stages",
-        "b,a1",
-    ]
-    assert _args(harness.sbatch_capture)[-5:] == [
-        "/workspace/repo/config.yaml",
-        "--train-stages",
-        "b,a1",
-        "--device",
-        "cpu",
-    ]
 
 
 def test_gpu_submission_uses_named_gres_and_worker_forwards_strict_cuda(harness: _Harness) -> None:
@@ -393,7 +358,7 @@ def test_gpu_submission_uses_named_gres_and_worker_forwards_strict_cuda(harness:
 
 
 def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) -> None:
-    """The saved-run form hashes the stage's own config and gives the training CLI the stage alone, because that CLI refuses both together."""
+    """The saved-run form hashes the run's own config and gives the training CLI the run alone, because that CLI refuses both together."""
     run_dir = harness.storage / "saved run with spaces"
     run_dir.mkdir()
     config = run_dir / "config.yaml"
@@ -434,57 +399,42 @@ def test_resume_only_submission_binds_the_run_owned_config(harness: _Harness) ->
 
 
 def test_optuna_submission_preserves_arguments_and_worker_dispatch(harness: _Harness) -> None:
-    """Optuna uses the shared allocation, here a GPU one, and passes study options to its CLI."""
-    result = _submit(
-        harness,
-        *_resources("gpu"),
-        "--gres",
-        "gpu:rtx6000ada:1",
-        "optuna",
-        "config.yaml",
-        "--epochs",
-        "5",
-        "--train-dataset",
-        "synthetic_train",
-        "--n-trials",
-        "2",
-        "--revision",
-        "short-study",
-    )
+    """A study uses the shared allocation, here a GPU one; its preflight gets the options that name it, the job also the trial limit."""
+    named = ["--architecture", "uno", "--physics", "--part", "2", "--length-share", "1/4", "--train-dataset", "flow", "--drying-dataset", "dry"]
+    result = _submit(harness, *_resources("gpu"), "--gres", "gpu:rtx6000ada:1", "optuna", "config.yaml", *named, "--n-trials", "2")
     assert result.returncode == 0, result.stderr
-    assert _args(harness.preflight_capture) == [
-        "python",
-        "-m",
-        "src.experiments.cli.cli_config_preflight",
-        "optuna",
-        "/workspace/repo/config.yaml",
-        "--epochs",
-        "5",
-        "--train-dataset",
-        "synthetic_train",
-        "--revision",
-        "short-study",
-    ]
+    assert _args(harness.preflight_capture)[2:] == ["src.experiments.cli.cli_config_preflight", "optuna", "/workspace/repo/config.yaml", *named]
     assert "--gres=gpu:rtx6000ada:1" in _args(harness.sbatch_capture)
     worker_result = _run_worker(harness, gpu=True)
     assert worker_result.returncode == 0, worker_result.stderr
-    assert _args(harness.executor_capture) == [
-        "--gpu",
-        "python",
-        "-m",
-        "src.experiments.cli.cli_optuna",
-        "/workspace/repo/config.yaml",
-        "--epochs",
-        "5",
-        "--train-dataset",
-        "synthetic_train",
-        "--n-trials",
-        "2",
-        "--revision",
-        "short-study",
-        "--device",
-        "cuda",
-    ]
+    command = ["src.experiments.cli.cli_optuna", "/workspace/repo/config.yaml", *named, "--n-trials", "2", "--device", "cuda"]
+    assert _args(harness.executor_capture) == ["--gpu", "python", "-m", *command]
+
+
+def test_rate_test_submission_reads_its_config_like_train_and_runs_the_current_code(harness: _Harness) -> None:
+    """The learning-rate test shares the preflight of a training but never runs in the tree of the config's existing runs."""
+    request = ["rate-test", str(harness.repo / "config.yaml"), "--train-dataset", "synthetic_train"]
+    harness.environment["PREFLIGHT_BOUND_TREE"] = _OTHER_TREE
+    result = _submit(harness, *_resources("cpu"), *request)
+    assert result.returncode == 0, result.stderr
+    assert "(current code)" in result.stdout
+    command = ["/workspace/repo/config.yaml", *request[2:]]
+    assert _args(harness.preflight_capture)[2:] == ["src.experiments.cli.cli_config_preflight", "train", *command]
+    assert _run_worker(harness, gpu=False).returncode == 0
+    assert _args(harness.executor_capture)[2:] == ["src.experiments.cli.cli_rate_test", *command, "--device", "cpu"]
+
+    harness.sbatch_capture.unlink()
+    refused = _submit(harness, *_resources("cpu"), *request, "--seed", "2")
+    assert (refused.returncode, harness.sbatch_capture.exists()) == (2, False)
+
+
+def test_score_submission_translates_run_folders_and_leaves_the_options_to_the_command(harness: _Harness) -> None:
+    options = ["--role", "validation", "--reset-every", "4h", "--with-solver"]
+    result = _submit(harness, *_resources("cpu"), "score", str(harness.storage / "run one"), *options)
+    assert result.returncode == 0, result.stderr
+    assert _run_worker(harness, gpu=False).returncode == 0
+    command = ["src.experiments.cli.cli_score_runs", "--device", "cpu", "/workspace/storage/run one", *options]
+    assert _args(harness.executor_capture)[2:] == command
 
 
 def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _Harness) -> None:
@@ -525,6 +475,8 @@ def test_artifact_submission_preserves_arguments_and_worker_dispatch(harness: _H
     ("operation", "arguments"),
     [
         ("optuna", ["config.yaml", "--resume", "run"]),
+        ("score", ["/workspace/storage/../runtime/run"]),
+        ("score", []),
         ("artifacts", ["--task", "steady_flow", "--device", "cuda"]),
         ("artifacts", ["--run-dir", "/workspace/storage/../runtime/run"]),
         ("artifacts", ["--rebuild"]),
@@ -856,7 +808,7 @@ def test_artifacts_and_probe_always_run_the_current_code(harness: _Harness) -> N
     assert "ML_SOURCE_TRANSITION" not in _sbatch_environment(harness)
 
 
-def test_continue_with_current_code_is_rejected_outside_train_and_optuna(harness: _Harness) -> None:
+def test_continue_with_current_code_is_rejected_where_no_unit_continues(harness: _Harness) -> None:
     """Downstream operations have no bound unit to switch."""
     result = _submit(harness, *_resources("cpu"), "artifacts", "--task", "steady_flow", "--continue-with-current-code")
 

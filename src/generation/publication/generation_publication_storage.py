@@ -14,7 +14,7 @@ Responsibilities:
   - Record the stored-run water balance from the cumulative boundary masses M_v_in, M_v_out; only an accumulator off
     zero at the start or a falling M_v_out raises an advisory
   - Record one per-case QA mapping (water gap, energy closure, phi and grain-moisture extremes and the most humid cells at
-    one time of the stored float32 states, stop offset, inlet g and r) in status.json and, for transient cases, in case.h5,
+    one time of the stored float32 states, stop offset, inlet g and r, air balance gap) in status.json and, for transient cases, in case.h5,
     without a verdict or a rejection, and admit a persisted one only with exactly its profile's fields and units (validate_case_qa)
 
 Design principles:
@@ -97,9 +97,9 @@ _ENERGY_START_HOURS = 1.0
 # Relative humidity above which a cell counts as humid: the per-case QA counts these cells, the gate before the production set limits them.
 HUMID_PHI = 1.01
 # Per-case QA fields with their units (decisions 247 D2, D10, D12 (a) and energy option (b)): recorded for the report,
-# the gate and later statistics, never a reason to reject or flag a case. Steady cases carry the inlet fields only;
-# transient cases carry all of them.
-_INLET_QA_UNITS = {"inlet_g": "1/m", "inlet_g_drawn": "1/m", "inlet_ratio_r": "1"}
+# the gate and later statistics, never a reason to reject or flag a case. Every case carries the airflow fields, because
+# every template solves the airflow that its static fields hold; transient cases carry all fields.
+_INLET_QA_UNITS = {"inlet_g": "1/m", "inlet_g_drawn": "1/m", "inlet_ratio_r": "1", "air_balance_gap_percent": "%"}
 _TRANSIENT_QA_UNITS = {
     "water_balance_gap_percent": "%",
     "energy_closure_percent": "%",
@@ -763,15 +763,25 @@ def _water_balance_diagnostics(global_values: np.ndarray) -> list[validation_pol
 
 
 def _inlet_qa(case_payload: Mapping[str, Any], x_axis: np.ndarray, static_fields: np.ndarray, profile_id: str) -> dict[str, float | None]:
-    """Return the inlet generator's realised and drawn steepness g and r = min interior v / trapezoidal mean v on the inlet row y = min."""
+    """
+    Return the airflow QA fields of the static velocity v.
+
+    The inlet generator's realised and drawn steepness g, r = min interior v / trapezoidal mean v on the inlet row y = min, and the air
+    balance gap 100 |Q_top - Q_bottom| / |Q_bottom| with Q the trapezoidal integral of v over x on the last and the first row.
+    """
     boundary = case_payload["spatial_diagnostics"]["pressure_boundary"]
-    inlet_v = static_fields[profiles.static_field_names(profile_id).index("v"), 0]
+    v = static_fields[profiles.static_field_names(profile_id).index("v")]
     # The two wall nodes are excluded from the minimum only (prototype T31); a negative r means backflow. Without an
     # interior node (nx < 3) or with a zero row mean, r is undefined.
-    interior = inlet_v[1:-1]
-    mean = float(np.trapezoid(inlet_v, x_axis)) / float(x_axis[-1] - x_axis[0])
-    ratio = float(np.min(interior)) / mean if interior.size and mean != 0.0 else None
-    return {"inlet_g": float(boundary["steepness_realised"]), "inlet_g_drawn": float(boundary["steepness_drawn"]), "inlet_ratio_r": ratio}
+    interior = v[0, 1:-1]
+    inflow, outflow = (float(np.trapezoid(v[row], x_axis)) for row in (0, -1))
+    mean = inflow / float(x_axis[-1] - x_axis[0])
+    return {
+        "inlet_g": float(boundary["steepness_realised"]),
+        "inlet_g_drawn": float(boundary["steepness_drawn"]),
+        "inlet_ratio_r": float(np.min(interior)) / mean if interior.size and mean != 0.0 else None,
+        "air_balance_gap_percent": 100.0 * abs(outflow - inflow) / abs(inflow) if inflow != 0.0 else None,
+    }
 
 
 def _heat_capacity_flow(config: GenerationConfig, static_fields: np.ndarray, state: np.ndarray, x_axis: np.ndarray, y_axis: np.ndarray) -> float:

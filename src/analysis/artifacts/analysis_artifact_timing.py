@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import torch
 
-from src import common
+from src import common, learning
 
 from . import analysis_artifact_contracts as contracts
 
@@ -199,7 +199,7 @@ def warm_up_forward(
         raise TypeError(msg)
     model.eval()
     with torch.inference_mode():
-        inputs = raw_inputs.to(device)
+        inputs = learning.inference.grid.at_grid_points(raw_inputs, learning.inference.grid.training_grid(scaling)).to(device)
         normalized_inputs = scaling.encode_inputs(inputs, reference=scaling.state_reference(inputs))
         for _ in range(passes):
             synchronize_device(device)

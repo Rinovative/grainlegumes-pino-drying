@@ -230,8 +230,10 @@ oswin:
     applicability:
       moisture_basis: kg water/kg dry solids; source percent-db prefactor converted
         by 0.01
-      evidence_scope: 15-35 degC, source desorption 8.9-16.9% db; fit evaluated over
-        RH 0.30-0.80
+      evidence_scope: Modified Henderson equation of Table 1 (Kabuli, desorption, K 3.08e-4,
+        N 1.2785, C 100.7), measured at 15-35 degC and 8.9-16.9% db with a standard error of
+        0.68 points db; the fit uses the grid points of RH 0.30-0.80 inside that moisture range.
+        Wetter grain, every chickpea start included, is extrapolated.
 # Single operational drying target on a wet basis; it is a material target, not an initial-moisture support.
 target_moisture:
   target_moisture_wb: 0.135

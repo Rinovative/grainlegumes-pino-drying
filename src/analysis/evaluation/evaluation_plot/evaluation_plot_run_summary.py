@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Build provenance-backed run, runtime and architecture summary tables
-  - Build the work table of completed stages from their summaries and their artifacts' inference times, a run once or, where a
+  - Build the work table of completed runs from their summaries and their artifacts' inference times, a run once or, where a
     view names them (``runs``), once per evaluated Δt
   - Read normalized_group_macro_rmse only from validated aggregate evidence
   - Plot comparison-set-relative task and output-group diagnostics
@@ -78,14 +78,12 @@ _PARETO_ERROR_TICKS = 4
 _PARETO_PAD = 0.12  # of each axis's (transformed) range on each side, so no point sits on the frame
 _LOSS_KEY_MARKER: Final = "h"  # the Pareto's filled or open loss key: a hexagon, which no material marker (``MATERIAL_MARKERS``) is
 _MINIMUM_SCOREBOARD_MODELS = 2
-_SPATIAL_PAIR_LENGTH = 2
 _FAMILY_LABELS: Final = {spec.family: spec.label for spec in visual_semantics.ARCHITECTURES}
 _CONFIGURATION_TOKENS: Final = (  # configuration rows whose stored values are maintained tokens
     "Architecture · Channel-MLP skip",
     "Architecture · Factorization",
     "Architecture · FNO skip",
     "Architecture · Implementation",
-    "Optimization · Data loss",
     "Optimization · Optimizer",
     "Optimization · Scheduler",
     "Physics-informed loss · Derivative operator",
@@ -97,9 +95,7 @@ _VALUE_NAMES: Final[Mapping[str, Callable[[str], str]]] = {
     "material_family": display_labels.material_display_label,
     "mode": display_labels.evaluation_mode_display_label,
     **dict.fromkeys(("architecture_family", "model_kind"), lambda kind: _FAMILY_LABELS.get(kind, kind.upper())),
-    **dict.fromkeys(
-        ("budget_unit", "device", "stage", "unit_kind", "status", "time_coverage", *_CONFIGURATION_TOKENS), display_labels.token_display_label
-    ),
+    **dict.fromkeys(("budget_unit", "device", "unit_kind", "status", "time_coverage", *_CONFIGURATION_TOKENS), display_labels.token_display_label),
 }
 _CONFIGURATION_GROUPS: Final = ("Architecture", "Data", "Optimization", "Physics-informed loss", "Runtime/evidence")  # a configuration row's prefix
 _CHANNEL_FIELDS: Final = (("in_channels", "Data · Input channels"), ("out_channels", "Data · Output channels"))
@@ -340,16 +336,16 @@ def transient_inference_seconds(report: transient_timing.TransientTimingReport) 
     return float(np.mean(medians)) if medians else None
 
 
-def build_work_table(stages: Mapping[str, tuple[Mapping[str, Any], float | None]]) -> pd.DataFrame:
+def build_work_table(runs: Mapping[str, tuple[Mapping[str, Any], float | None]]) -> pd.DataFrame:
     """
-    Build one row per labelled completed stage from its summary and inference seconds per case.
+    Build one row per labelled completed run from its summary and inference seconds per case.
 
-    The rows are ``run_discovery.stage_work_row``; a value the run did not record reads
+    The rows are ``run_discovery.work_row``; a value the run did not record reads
     ``unavailable``, never zero.
     """
     rows = []
-    for label, (summary, seconds) in stages.items():
-        row = run_discovery.stage_work_row(summary, inference_seconds_per_case=seconds)
+    for label, (summary, seconds) in runs.items():
+        row = run_discovery.work_row(summary, inference_seconds_per_case=seconds)
         rows.append({"label": label, **{name: run_discovery.UNAVAILABLE if value is None else value for name, value in row.items()}})
     return pd.DataFrame.from_records(rows).set_index("label")
 
@@ -401,7 +397,7 @@ def show_work_table(table: pd.DataFrame) -> widgets.VBox:
         # Seconds are measured and every other number is a count, each read alike whether the record stored it whole or not.
         typed[column] = typed[column].map(_measured if "seconds" in str(column) else _whole_count)
     written = tables.written_table(display_table(typed), by_row=False)  # per quantity, before the transpose mixes the runs
-    return tables.styled_dataframe(written.transpose(), title="Work per stage")
+    return tables.styled_dataframe(written.transpose(), title="Work per run")
 
 
 def _whole_count(value: object) -> object:
@@ -541,8 +537,6 @@ def _config_mapping(value: object, *, label: str) -> Mapping[str, Any]:
 def _compact_value(value: object) -> object:
     """Format curated sequence values compactly without dumping raw config nodes."""
     if isinstance(value, (list, tuple)):
-        if value and all(isinstance(item, (list, tuple)) and len(item) == _SPATIAL_PAIR_LENGTH for item in value):
-            return " → ".join(f"{float(item[0]):g}x{float(item[1]):g}" for item in value)
         return " x ".join(str(item) for item in value)
     return value
 
@@ -606,7 +600,9 @@ def architecture_items(architecture: Mapping[str, Any]) -> list[tuple[str, objec
         "fno_skip": "FNO skip",
         "channel_mlp_skip": "Channel-MLP skip",
         "mode_ratio": "U-NO mode ratio",
-        "uno_scalings": "U-NO resolution schedule",
+        "halvings": "Halvings of the grid",
+        "middle_layers": "Layers on the coarsest grid",
+        "end_layers": "Own-grid layers at both ends",
         "domain_padding": "Domain padding",
         "resolution_scaling_factor": "Resolution scaling",
     }
@@ -669,14 +665,7 @@ def _add_optimization_configuration(row: dict[str, Any], config: Mapping[str, An
     if isinstance(loss, Mapping):
         data_loss = loss.get("data")
         if isinstance(data_loss, Mapping):
-            _copy_configuration_fields(
-                row,
-                data_loss,
-                (
-                    ("kind", "Optimization · Data loss"),
-                    ("weight", "Optimization · Data-loss weight"),
-                ),
-            )
+            _copy_configuration_fields(row, data_loss, (("weight", "Optimization · Data-loss weight"),))
     optimizer = config.get("optimizer")
     if isinstance(optimizer, Mapping):
         _copy_configuration_fields(
@@ -709,7 +698,7 @@ def _add_optimization_configuration(row: dict[str, Any], config: Mapping[str, An
             row,
             training,
             (
-                ("budget_epochs", "Optimization · Budget epochs"),
+                ("length", "Optimization · Training length"),
                 ("units_per_update", "Optimization · Units per update"),
             ),
         )

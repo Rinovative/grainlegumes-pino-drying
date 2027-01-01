@@ -68,7 +68,6 @@ def test_every_record_holds_snapshots_and_read_only_maps_detached_from_the_plain
             scaling_state=document,
             completed_run_config=document,
             completed_run_summary=document,
-            physical_split=document,
         ),
         eda_tables.EDAMetadata(
             task_id="task",
@@ -95,7 +94,7 @@ def test_every_record_holds_snapshots_and_read_only_maps_detached_from_the_plain
             held.extend(
                 (type(record).__name__, field.name, item) for item in (value if isinstance(value, tuple) else (value,)) if isinstance(item, Mapping)
             )
-    assert len(held) == 23  # every document and typed map field set above, the one unavailable-horizon entry included
+    assert len(held) == 22  # every document and typed map field set above, the one unavailable-horizon entry included
     for record_name, field_name, mapping in held:
         assert "degC" not in mapping.values(), (record_name, field_name)
         with pytest.raises(TypeError):

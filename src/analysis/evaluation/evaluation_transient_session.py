@@ -14,10 +14,11 @@ Responsibilities:
   - Expose bounded case and dataset views; a case's shown label is its generation case number (``case 48``)
   - Resolve the series styles of the comparison once over all loaded frames, for every transient view
   - Score the frames of one Dataset role evaluated at different model steps on the physical times they share, at the origins
-    and horizons every step evaluates: every table, ranking, case row and matched-compute summary reduces their samples joined
-    there, cumulative errors included; a record of any mode without a shared time after its origin, or without its counterpart
-    in every frame that can hold one, is an unavailable case row with its reason and leaves its summary without field errors for
-    that reason, and every view of field errors, ranking and matched-compute summary that would read it refuses
+    and horizons every step evaluates: every table, ranking and case row reduces their samples joined there, cumulative
+    errors included; a record of any mode without a shared time after its origin, or without its counterpart in every frame
+    that can hold one, is an unavailable case row with its reason and leaves its summary without field errors for that reason,
+    and every view of field errors and ranking that would read it refuses
+  - Average state errors over the cases that have one: a case that ends before one model step is counted as unavailable
   - Take the errors and case counts of pipeline condition D from its own evidence, and score its drying time beside B's
   - Report such frames' pipeline evidence with C and D unavailable and B/A on the shared times, since both persist only at the native
     step, while the time to target, its status, the practical measures of both sides and the count of invalid states stay those of
@@ -65,6 +66,7 @@ from src.analysis.presentation import analysis_display_labels as display_labels
 from src.analysis.ui import analysis_ui_time as time_ui
 
 from . import evaluation_prediction_validity as validity_contract
+from . import evaluation_scores as scores
 from . import evaluation_tables as tables
 from . import evaluation_transient_artifact as sequence_artifact
 from . import evaluation_transient_comparison as comparison
@@ -93,6 +95,7 @@ _SUMMARY_METRIC_COLUMNS = (
     "bulk_moisture_negative_water_count",
 )
 _STATE_COUNTS = ("invalid_state_count", "expected_state_count")  # of a predicted course on the reference times, summed over cases
+_MOISTURE_VALUES = ("cases", "invalid_cases", "mean_error", "share_within", "final_q95")  # of ``evaluation_scores.summarize_cases``
 _ORIGIN_PLUS_TRANSITION_COUNT = 2
 # Why a record of frames scored across steps has no row values: the frames share no physical time after its origin.
 _NO_COMMON_TIME_REASON = "no_common_time_after_origin"
@@ -142,9 +145,8 @@ class TransientSessionSummary:
     target_time_error_count: int
     target_time_error_mean: float | None
     target_time_error_mae: float | None
-    # Full rollouts with a moisture error of the wet end and the mean of its absolute values in points of wet-basis moisture.
-    wet_tail_error_count: int
-    wet_tail_error_points_mae: float | None
+    # The values of the run score over the moisture errors of the full rollouts (``evaluation_scores.summarize_cases``), empty without one.
+    moisture: Mapping[str, Any]
     # States of the full rollouts on the reference times that are invalid or missing, and all states expected there.
     invalid_state_count: int
     expected_state_count: int
@@ -187,9 +189,9 @@ class _ReducedRecord:
     target: Mapping[str, Any]
     origin_time: float
     elapsed_physical_time: float
-    # ``None`` for a record of frames scored across steps without a common time after its origin.
+    # ``None`` for a record without a state after its origin that every frame it is scored with has.
     metric_statistics: Mapping[str, Mapping[str, object]] | None
-    # Why a record of frames scored across steps is a gap without row values; ``None`` for a scored record.
+    # Why a record has no state errors: a gap across steps, or a case that ends before one step; ``None`` for a scored record.
     unavailable_reason: str | None = None
     # The frames without the counterpart of a ``_COUNTERPART_MISSING_REASON`` gap.
     missing_frames: tuple[str, ...] = ()
@@ -304,7 +306,7 @@ def _drying_outcomes(records: Sequence[Any]) -> dict[str, Any]:
 
     A gap across steps counts as every other record: only its field errors lack common times. A time error needs two reached targets, a
     gap error two final gaps at one time, also of a prediction that turned non-finite after them. Only full rollouts hold a moisture
-    error of the wet end and a course, whose invalid and expected states are summed over the cases.
+    error and a course, whose invalid and expected states are summed over the cases.
     """
     targets = [_require_mapping(_record_value(record, "target"), label="record target") for record in records]
 
@@ -321,7 +323,11 @@ def _drying_outcomes(records: Sequence[Any]) -> dict[str, Any]:
         return np.asarray([target.get(f"{side}_reached") if target.get(f"{side}_available") is True else None for target in targets], dtype=object)
 
     gaps = pairs("final_gap")
-    tails = [abs(tail) for target in targets if (tail := target.get("wet_tail_error_points")) is not None]
+    judged = [
+        {**error, **{f"{side}_drying_time_h": target[f"{side}_time_to_target"] for side in ("reference", "predicted")}}
+        for target in targets
+        if (error := target.get("moisture_error")) is not None
+    ]
     courses = [course for target in targets if (course := target.get("predicted_course")) is not None]
     time_errors = [predicted - reference for predicted, reference in pairs("time_to_target") if None not in (predicted, reference)]
     gap_errors = [
@@ -335,8 +341,7 @@ def _drying_outcomes(records: Sequence[Any]) -> dict[str, Any]:
         "target_time_error_count": len(time_errors),
         "target_time_error_mean": mean(time_errors),
         "target_time_error_mae": mean([abs(error) for error in time_errors]),
-        "wet_tail_error_count": len(tails),
-        "wet_tail_error_points_mae": mean(tails),
+        "moisture": scores.summarize_cases(pd.DataFrame(judged)) if judged else {},
         **{name: sum(course[name] for course in courses) for name in _STATE_COUNTS},
         "target_gap_count": len(gap_errors),
         "predicted_final_target_gap_mean": mean([predicted for predicted, _reference in gaps if predicted is not None]),
@@ -360,13 +365,13 @@ def _drying_columns(record: Any) -> dict[str, float | str | None]:
     lacks, as a target it did not reach, is ``None`` there and in the difference, and ``<side>_target_status`` names why with its
     time ``<side>_target_status_h``. All are the stored ones of the frame's own steps up to each side's own end, also past the
     reference and in a comparison across steps. ``predicted_outside_bounds_h`` is the first time of the prediction outside the
-    physical bounds, ``wet_tail_error_points`` the moisture error of the wet end at the last time compared with the reference.
+    physical bounds, ``moisture_error_<name>`` the case row of the run score, taken at every full hour of the reference at any step.
     """
     target = _require_mapping(_record_value(record, "target"), label="record target")
     measures = target.get("measures") or {}
     sides = [{"time_to_target": target[f"{side}_time_to_target"], **(measures.get(side) or {})} for side in ("reference", "predicted")]
     columns: dict[str, float | str | None] = {"predicted_outside_bounds_h": target["predicted_course"]["outside_bounds_time"]}
-    columns["wet_tail_error_points"] = target["wet_tail_error_points"]
+    columns |= {f"moisture_error_{name}": value for name, value in target["moisture_error"].items()}
     for side in ("reference", "predicted"):
         columns[f"{side}_target_status"], columns[f"{side}_target_status_h"] = sequence_artifact.target_status(target, side)
     for name in ("time_to_target", *domain.drying_measures.MEASURES):
@@ -444,7 +449,8 @@ def _summary_row(summary: TransientSessionSummary) -> dict[str, Any]:
         "target_time_error_count": summary.target_time_error_count,
         "target_time_error_mean": summary.target_time_error_mean,
         "target_time_error_mae": summary.target_time_error_mae,
-        **{name: getattr(summary, name) for name in ("wet_tail_error_count", "wet_tail_error_points_mae", *_STATE_COUNTS)},
+        **{f"moisture_{name}": summary.moisture.get(name) for name in _MOISTURE_VALUES},
+        **{name: getattr(summary, name) for name in _STATE_COUNTS},
         "invalid_state_share": summary.invalid_state_count / summary.expected_state_count if summary.expected_state_count else None,
         "target_gap_count": summary.target_gap_count,
         "predicted_final_target_gap_mean": summary.predicted_final_target_gap_mean,
@@ -508,7 +514,7 @@ class TransientEvaluationSession:
 
     Notes
     -----
-    The session keeps each table apart from its sequence source: inventory, steps, lineage,
+    The session keeps each table apart from its sequence source: inventory, steps,
     channels and grids read the array-free summaries, and arrays are opened only where a record
     or a case is requested. :meth:`close` closes each index once and drops every source; a computation
     over the frames of a closed session raises ``RuntimeError`` instead of returning an empty result.
@@ -760,7 +766,6 @@ class TransientEvaluationSession:
                 return {}
             run = run_value if isinstance(run_value, Mapping) else {}
             identity = _record_identity(index[0])
-            lineage = identity.get("stage_identity")
             identity_value = provenance.get("identity_sha256")
             artifact_identity = (
                 identity_value if isinstance(identity_value, str) and identity_value else common.serialization.canonical_json_sha256(provenance)
@@ -778,7 +783,6 @@ class TransientEvaluationSession:
                 "run_name": run.get("name"),
                 "model_kind": identity.get("model_kind"),
                 "time_step_h": _identity_step(identity),
-                "stage_identity": MappingProxyType(dict(lineage)) if isinstance(lineage, Mapping) else None,
                 "evaluation_config_identity": identity.get("evaluation_config_identity"),
             }
         provenance = index.provenance
@@ -787,7 +791,6 @@ class TransientEvaluationSession:
         dataset = dataset_value if isinstance(dataset_value, Mapping) else {}
         run = run_value if isinstance(run_value, Mapping) else {}
         identity = _record_identity(index.summaries[0])
-        lineage = identity.get("stage_identity")
         return {
             "dataset_role": self.dataset_role(frame_name),
             "dataset_name": index.dataset_name,
@@ -801,7 +804,6 @@ class TransientEvaluationSession:
             "run_name": run.get("name"),
             "model_kind": identity.get("model_kind"),
             "time_step_h": _identity_step(identity),
-            "stage_identity": MappingProxyType(dict(lineage)) if isinstance(lineage, Mapping) else None,
             "evaluation_config_identity": identity.get("evaluation_config_identity"),
         }
 
@@ -1158,8 +1160,10 @@ class TransientEvaluationSession:
         Each case enters with its physical field statistics summed over its
         cumulative full rollout, as its material summary holds them; the errors
         average equally over the cases of a material and over the materials, as
-        checkpoint selection does. A frame with any unavailable case returns NaN
-        everywhere, so partial evidence never ranks; an unavailable relative norm is NaN.
+        checkpoint selection does. A frame with any incomplete rollout returns NaN
+        everywhere, so partial evidence never ranks; a case that ends before one
+        step has no state error to enter, nor has a material of such cases alone;
+        an unavailable relative norm is NaN.
         A full rollout without a common time after its origin refuses, naming it.
         """
         self._require_open()
@@ -1167,7 +1171,10 @@ class TransientEvaluationSession:
         materials = [
             summary
             for summary in self.summaries(modes=("autonomous_full",))
-            if summary.frame == frame_name and summary.requested_horizon == "full" and summary.scope == "cumulative"
+            if summary.frame == frame_name
+            and summary.requested_horizon == "full"
+            and summary.scope == "cumulative"
+            and summary.metric_support.get("unavailable_reason") != sequence_artifact.CASE_BEFORE_ONE_STEP
         ]
         self._refuse_gaps(("autonomous_full",))
         if not materials or any(summary.field_metrics is None for summary in materials):
@@ -1258,8 +1265,9 @@ class TransientEvaluationSession:
         return tables.RelativeNormCurve(curve, tables.RelativeNormCurveMetadata(members=members, phase_label=phase_label))
 
     def _refuse_gaps(self, modes: Collection[str]) -> None:
-        """Refuse the field errors of these modes while one of their records is a gap across steps, naming every gap."""
-        gaps = {name: [gap for gap in records if gap.mode in modes] for name, records in self._gaps.items()}
+        """Refuse the field errors of these modes while one of their records is a gap across steps, not a case too short for a step; name each."""
+        short = sequence_artifact.CASE_BEFORE_ONE_STEP
+        gaps = {name: [gap for gap in records if gap.mode in modes and gap.unavailable_reason != short] for name, records in self._gaps.items()}
         if any(gaps.values()):
             named = "; ".join(
                 f"{name!r}: "
@@ -1273,7 +1281,7 @@ class TransientEvaluationSession:
             )
             msg = (
                 "Frames of one Dataset role evaluated at different steps hold records without a shared physical time after their "
-                f"origin or without their counterpart in every frame ({named}); no view of field errors, ranking or matched-compute table reduces "
+                f"origin or without their counterpart in every frame ({named}); no view of field errors or ranking reduces "
                 "an incomplete population. The summaries and case rows show them unavailable."
             )
             raise ValueError(msg)
@@ -1413,7 +1421,7 @@ def _join_case(records_by_frame: Mapping[str, Sequence[Any]], steps: Mapping[str
     errors are taken over the common samples alone; one without a common later sample, of whatever mode, is a gap that holds no
     statistics. Every other compared record needs its counterpart, of its mode and horizon at its origin, in each other frame
     that can hold one: every frame, but for a one-step record, whose horizon is its frame's step, only the frames at that step.
-    Without one it is a gap that names the frames lacking it.
+    Without one it is a gap that names the frames lacking it. A case that ends before one step of a frame has no state error in any.
     """
     chains = {
         name: np.asarray(_record_value(record, "physical_times"), dtype=np.float64)[1:]
@@ -1433,6 +1441,9 @@ def _join_case(records_by_frame: Mapping[str, Sequence[Any]], steps: Mapping[str
                 reduced = _reduced_record(record, np.concatenate(([0], 1 + np.flatnonzero(_matched(times[1:], shared)))))
                 joined[name].append(reduced)
                 origins.setdefault((name, reduced.mode, reduced.requested_horizon), []).append(reduced.origin_time)
+    if any(not times.size for times in chains.values()):
+        short = sequence_artifact.CASE_BEFORE_ONE_STEP
+        return {name: tuple(replace(record, unavailable_reason=short) for record in records) for name, records in joined.items()}
     held = {key: np.sort(values) for key, values in origins.items()}
     tolerance = domain.time_axis.TIME_TOLERANCE_H
     for name, reduced_records in joined.items():
@@ -1454,28 +1465,27 @@ def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedR
     Reduce one record's states, or only its ``samples`` (its origin first), to the statistics every summary reads.
 
     The result holds no state array. ``samples`` select a record joined across steps: without a later state, of a record
-    without a common time after its origin, they give a gap that holds no statistics and no final gap. The final gap and, of a full
-    rollout, the moisture error of the wet end, which are compared with the reference, are read at the last common time and need
-    only a finite predicted state there; time to target, status, measures and the count of invalid states stay the persisted ones
-    of the record's own steps, so a comparison never cuts them off.
+    without a common time after its origin, they give a gap that holds no statistics and no final gap, as does a chain of the initial
+    state alone. The final gap is read at the last common time and needs only a finite predicted state there; time to target, status,
+    moisture error, measures and the count of invalid states stay the persisted ones of the record's own steps, so a comparison
+    never cuts them off.
     """
     times = np.asarray(_record_value(record, "physical_times"), dtype=np.float64)
     prediction = np.asarray(_record_value(record, "predicted_states"), dtype=np.float32)
     reference = np.asarray(_record_value(record, "reference_states"), dtype=np.float32)
     target = _require_mapping(_record_value(record, "target"), label="record target")
-    gap = samples is not None and samples.size < _ORIGIN_PLUS_TRANSITION_COUNT
+    reason = sequence_artifact.CASE_BEFORE_ONE_STEP if times.size < _ORIGIN_PLUS_TRANSITION_COUNT else None
     if samples is not None:
         times, prediction, reference = times[samples], prediction[samples], reference[samples]
-        final_gap = tail = None
-        if not gap and np.isfinite(prediction[-1]).all():
-            static, limit = _static_conditioning(record, grid_shape=prediction.shape[-2:]), float(target["limit"])
+        reason = reason or (_NO_COMMON_TIME_REASON if samples.size < _ORIGIN_PLUS_TRANSITION_COUNT else None)
+        final_gap = None
+        if reason is None and np.isfinite(prediction[-1]).all():
+            static = _static_conditioning(record, grid_shape=prediction.shape[-2:])
             scalars = np.asarray(_record_value(record, "scalar_conditioning"), dtype=np.float64)
             wet = rollout.wet_fraction_series(prediction[-1:], static=static, scalars=scalars, target_wet_basis=float(target["target_moisture_wb"]))
-            final_gap = float(wet[0]) - limit
-            if target["predicted_course"] is not None:
-                tail = rollout.wet_tail_error_points(reference[-1], prediction[-1], static=static, scalars=scalars, limit=limit)
+            final_gap = float(wet[0]) - float(target["limit"])
         final_time = None if final_gap is None else float(times[-1])
-        target = {**target, "predicted_final_gap": final_gap, "predicted_final_time": final_time, "wet_tail_error_points": tail}
+        target = {**target, "predicted_final_gap": final_gap, "predicted_final_time": final_time}
     return _ReducedRecord(
         mode=str(_record_value(record, "mode")),
         case_id=str(_record_value(record, "case_id")),
@@ -1485,8 +1495,8 @@ def _reduced_record(record: Any, samples: np.ndarray | None = None) -> _ReducedR
         target=target,
         origin_time=float(times[0]),
         elapsed_physical_time=float(times[-1] - times[0]),
-        metric_statistics=None if gap else _state_statistics(record, prediction, reference),
-        unavailable_reason=_NO_COMMON_TIME_REASON if gap else None,
+        metric_statistics=None if reason else _state_statistics(record, prediction, reference),
+        unavailable_reason=reason,
     )
 
 
@@ -1614,16 +1624,18 @@ def _summarize_group(
     Merge the sufficient statistics of one exact material/mode/horizon/scope group of array-free records.
 
     The drying outcomes are those of every record (:func:`_drying_outcomes`). A gap across steps has no field errors, so its group has
-    none either, for the reason of the gap, and its case is unavailable, counted once with the ``unavailable_cases`` of the horizon; a
-    group without records has none because no record reaches its horizon.
+    none either, for the reason of the gap, and its case is unavailable, counted once with the ``unavailable_cases`` of the horizon. A
+    case that ends before one step is counted there too, and the errors are those of the group's other cases, if it has any; a group
+    without records has none because no record reaches its horizon.
     """
     if {_material_family(record) for record in records} - {material_family}:
         msg = "Transient summary group mixes material identities."
         raise ValueError(msg)
-    reasons = [getattr(record, "unavailable_reason", None) for record in records]
-    reason = next(filter(None, reasons), None if records else "no_records_at_horizon")
-    scored = [record for record, gap in zip(records, reasons, strict=True) if gap is None]
-    missing = {record.case_id for record, gap in zip(records, reasons, strict=True) if gap is not None}
+    scored = [record for record in records if record.unavailable_reason is None]
+    missing = {record.case_id for record in records if record.unavailable_reason is not None}
+    short = sequence_artifact.CASE_BEFORE_ONE_STEP
+    gaps = (record.unavailable_reason for record in records if record.unavailable_reason not in {None, short})
+    reason = next(gaps, None if scored else short if records else "no_records_at_horizon")
     case_states: dict[str, list[Mapping[str, object]]] = {}
     support = dict.fromkeys(("required", "computed", "finite"), 0)
     plausibility = _empty_plausibility()

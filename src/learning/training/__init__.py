@@ -2,8 +2,8 @@
 Budget-driven training, optimization, and persistence services.
 
 Provides:
-- adapter: task-owned training-step, evaluation-view and optimizer-work contracts
-- budget: stage budgets in units or supervised transitions and their validation points
+- adapter: task-owned training-step and evaluation-view contracts
+- budget: training budgets in units or supervised transitions and their validation points
 - checkpoint: atomic checkpoint and continuation-state persistence
 - history: durable completed-epoch training history of both tasks
 - loop: training and evaluation execution

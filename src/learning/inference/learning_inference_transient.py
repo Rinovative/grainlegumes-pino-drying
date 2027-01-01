@@ -6,7 +6,8 @@ Responsibilities:
   - Validate explicit physical request evidence of one model step once, each row one chain
   - Admit a request's step as a trained or an explicitly untrained step of the run and record both in every result
   - Apply the admitted airflow-source policy without mutating caller tensors
-  - Execute stateless or recurrent model calls and return physical reconstructed states with factual timing
+  - Execute stateless or recurrent model calls at the points of the context's grid alone and return the physical states,
+    restored to the full canonical grid of the request, with factual timing
   - Build the hidden state of recurrent models over reference prefixes for warm one-step and rolling-origin diagnostics
   - Carry an already loaded steady airflow model on the context's device, under the transient run's numerics
 
@@ -16,7 +17,9 @@ Design principles:
   - Tensorizer and scaling artifacts remain authoritative for channel assembly and reconstruction
   - A recurrent request starts with no hidden state and carries it only within that request, unless the caller passes one
     built over the earlier part of the same trajectory
-  - Model timing excludes request validation, transfer, tensorization, scaling, and reconstruction
+  - The grid of the prediction belongs to the context, the training grid unless the context was built for another stride
+  - Fed-back and hidden states stay at the points of that grid; a rollout that continues a restored state reads back exactly them
+  - Model timing excludes request validation, transfer, tensorization, scaling, reconstruction and restoration
 
 This module does NOT:
   - Load Dataset packages, resolve saved splits, or refit scaling state
@@ -40,7 +43,11 @@ from src.learning.transient import learning_transient_rollout as rollout
 from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec, steps_end_at, times_agree
 from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
 
+from . import learning_inference_grid as inference_grid
+
 if TYPE_CHECKING:
+    from src.datasets.contracts.dataset_contracts_grid import SpatialRepresentation
+
     from .learning_inference import SteadyModelContext
 
 _MODEL_CHANGED_REMEDY = "evaluate it with the model code it was trained with or train a new run with --revision <label>"
@@ -52,7 +59,11 @@ _STEP_MODES = ("trained_step", "untrained_step")
 
 @dataclass(frozen=True, slots=True)
 class TransientInferenceContext:
-    """Hold one completed-run transient model, its trained model steps in hours, and its admitted preprocessing evidence."""
+    """
+    Hold one completed-run transient model, its trained model steps in hours, and its admitted preprocessing evidence.
+
+    ``stride`` is that of the grid it predicts on, ``None`` the one of its training.
+    """
 
     model: nn.Module
     tensorizer: TransientTensorizer
@@ -60,21 +71,29 @@ class TransientInferenceContext:
     device: torch.device
     model_kind: rollout.ModelKind
     precision: Literal["float32"]
-    training_spatial_shape: tuple[int, int]
-    evaluation_spatial_shape: tuple[int, int]
-    architecture_spatial_compatibility: Mapping[str, Any]
-    scaling_spatial_compatibility: Mapping[str, Any]
     trained_steps_h: tuple[float, ...]
     airflow_model: SteadyModelContext | None = None
+    stride: int | None = None
+
+    @property
+    def grid(self) -> SpatialRepresentation:
+        """Return the grid on which the network runs, as a view of the full canonical grid of requests and results."""
+        return inference_grid.prediction_grid(self.scaling, self.stride)
 
 
 @dataclass(frozen=True, slots=True)
 class TransientPreparedRequest:
-    """Hold one transient request of one model step on its inference device, as :func:`prepare_transient_request` admitted it."""
+    """
+    Hold one transient request of one model step on its inference device, as :func:`prepare_transient_request` admitted it.
+
+    ``state`` is on the full canonical grid, ``static`` holds the grid points the network reads. ``dry_density`` is the full-grid dry bulk
+    density ``[B,1,1,Y,X]`` that restores the grain water of a coarser grid, ``None`` on the full one.
+    """
 
     context: TransientInferenceContext
     state: torch.Tensor
     static: torch.Tensor
+    dry_density: torch.Tensor | None
     boundary: torch.Tensor
     scalars: torch.Tensor
     t_n: torch.Tensor
@@ -146,6 +165,8 @@ _STATE_CHANNEL_COUNT = 4
 _BOUNDARY_CHANNEL_COUNT = len(datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.step_boundary_conditioning)
 _SCALAR_CHANNEL_COUNT = len(datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.scalar_conditioning)
 _BOUNDARY_BATCH_RANK = 3
+_WATER_START = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state].index("w_surf")  # w_int follows it
+_DENSITY_INDEX = [field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.static_spatial_conditioning].index("rho_bu_dry")
 
 
 def _place_model_float32(model: nn.Module, *, device: torch.device) -> nn.Module:
@@ -214,25 +235,25 @@ def build_transient_inference_context(
     *,
     completed: Mapping[str, Any],
     device: str | torch.device = "cpu",
-    evaluation_spatial_shape: tuple[int, int] | None = None,
     airflow_model: SteadyModelContext | None = None,
+    checkpoint: Literal["best", "last"] = "best",
+    stride: int | None = None,
 ) -> TransientInferenceContext:
     """
-    Build one inference context from already admitted completed-run evidence.
+    Build one inference context from already admitted completed-run evidence, with the weights of its best or last checkpoint.
 
     The caller retains ownership of completed-run admission. This construction
-    checks that the requested grid holds the model's modes, that the weights are of
-    the running model code and that the scaling belongs to the run's tensorizer.
+    checks that the weights are of the running model code and that the scaling
+    belongs to the run's tensorizer.
     An ``airflow_model`` (a steady run that predicts the airflow of condition C) is
     loaded before this call, so the transient run's numerics set here also govern
-    its forwards; it must sit on the context's device.
+    its forwards; it must sit on the context's device. The network predicts on
+    every ``stride``-th node as :func:`learning_inference_grid.admit_stride`
+    admitted it, for ``None`` on its training grid.
     """
     config = completed.get("config")
     if not isinstance(config, Mapping) or config.get("task") != "transient_drying":
         msg = "Transient inference requires admitted completed transient_drying evidence."
-        raise RuntimeError(msg)
-    if experiments.run.is_trial_config(config):
-        msg = "Transient inference is unavailable for an Optuna trial: trials keep no checkpoints. Train the selected configuration as a normal run."
         raise RuntimeError(msg)
     # Loading the weights continues the trained computation, so the recorded model code must be the running one.
     common.code_identity.require_current_implementation(
@@ -248,14 +269,6 @@ def build_transient_inference_context(
         msg = f"Airflow model of run {airflow_model.run_name} is on {airflow_model.device}, not on the transient device {resolved_device}."
         raise ValueError(msg)
     scaling = scaling.to(resolved_device)
-    training_shape = scaling.spatial_shape
-    requested_shape = training_shape if evaluation_spatial_shape is None else evaluation_spatial_shape
-    scaling_compatibility = scaling.assess_spatial_compatibility(requested_shape)
-    architecture_compatibility = model_factory.assess_transient_model_spatial_compatibility(
-        config,
-        training_shape=training_shape,
-        evaluation_shape=requested_shape,
-    )
     spec = TransientTensorizerSpec.from_mapping(
         {"model_inputs": config["model_inputs"], "temporal_conditioning": config["temporal"]["temporal_conditioning"]}
     )
@@ -266,7 +279,7 @@ def build_transient_inference_context(
     experiments.run.configure_numerics(bool(config["run"]["deterministic"]))
     model_config = config["model"]
     model = model_factory.build_model(dict(config), device=resolved_device)
-    model.load_state_dict(completed["best_checkpoint"]["model_state_dict"], strict=True)
+    model.load_state_dict(completed[f"{checkpoint}_checkpoint"]["model_state_dict"], strict=True)
     model = _place_model_float32(model, device=resolved_device)
     model.eval()
     return TransientInferenceContext(
@@ -276,12 +289,9 @@ def build_transient_inference_context(
         device=resolved_device,
         model_kind=model_config["kind"],
         precision="float32",
-        training_spatial_shape=training_shape,
-        evaluation_spatial_shape=requested_shape,
-        architecture_spatial_compatibility=architecture_compatibility,
-        scaling_spatial_compatibility=scaling_compatibility,
         trained_steps_h=trained_steps_h,
         airflow_model=airflow_model,
+        stride=stride,
     )
 
 
@@ -343,7 +353,7 @@ def _validate_request(
         msg = "Transient inference state must have non-empty B, Y, and X axes."
         raise ValueError(msg)
     if (height, width) != spatial_shape:
-        msg = "Transient inference state spatial shape must match the admitted Evaluation grid."
+        msg = "Transient inference state spatial shape must match the run's full canonical grid."
         raise ValueError(msg)
     if static.shape != (batch_size, 7, height, width):
         msg = "Transient inference static must have shape [B,7,Y,X]."
@@ -394,11 +404,12 @@ def _owned_runtime_inputs(
     dt: torch.Tensor,
     external_airflow: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Place validated request data on the context device and put an external airflow in place of the static one."""
+    """Place validated request data on the context device, static fields at its grid points and an external airflow in place of theirs."""
+    static = inference_grid.at_grid_points(static, context.grid)
     runtime_values = tuple(value.to(device=context.device, dtype=torch.float32) for value in (state, static, boundary, scalars, t_n, t_next, dt))
     runtime_state, runtime_static, runtime_boundary, runtime_scalars, runtime_t_n, runtime_t_next, runtime_dt = runtime_values
     if external_airflow is not None:
-        runtime_airflow = external_airflow.to(
+        runtime_airflow = inference_grid.at_grid_points(external_airflow, context.grid).to(
             device=context.device,
             dtype=torch.float32,
         )
@@ -428,7 +439,8 @@ def prepare_transient_request(
     A request runs one model step, declared as the float64 ``step_h`` the caller configured:
     every ``dt`` agrees with it within the time tolerance plus the float rounding of both,
     ``t_n + dt`` ends at ``t_next`` within it plus the rounding of the float operands, and
-    each row is one chain whose joints agree within the tolerance alone.
+    each row is one chain whose joints agree within the tolerance alone. ``state``, ``static``
+    and ``external_airflow`` come on the full canonical grid, whatever the grid of the prediction.
     ``step_mode="trained_step"`` requires ``step_h`` to be one of the context's trained
     steps within the tolerance, ``"untrained_step"`` requires it to be none of them; the
     step and its mode are recorded in the prepared request and every result's timing.
@@ -451,7 +463,7 @@ def prepare_transient_request(
         step_h=step_h,
         external_airflow=external_airflow,
         airflow_source=airflow_source,
-        spatial_shape=context.evaluation_spatial_shape,
+        spatial_shape=context.grid.source_shape,
         horizon=context.scaling.regular_horizon,
     )
     resolved_mode = _admit_step(context, step, step_mode)
@@ -468,10 +480,12 @@ def prepare_transient_request(
     )
     owned = tuple(value.clone() for value in values)
     runtime_state, runtime_static, runtime_boundary, runtime_scalars, runtime_t_n, runtime_t_next, runtime_dt = owned
+    coarse = context.grid.spatial_stride > 1
     return TransientPreparedRequest(
         context=context,
         state=runtime_state,
         static=runtime_static,
+        dry_density=static[:, _DENSITY_INDEX, None, None].to(context.device, copy=True) if coarse else None,
         boundary=runtime_boundary,
         scalars=runtime_scalars,
         t_n=runtime_t_n,
@@ -590,6 +604,38 @@ def _timing(*, seconds: float, request: TransientPreparedRequest, mode: Literal[
     )
 
 
+def _restored_chain(
+    request: TransientPreparedRequest, states: torch.Tensor, outputs: torch.Tensor, increments: torch.Tensor, *, currents: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Return next states, raw outputs and decoded increments ``[B,L,4,Y,X]`` of the context's grid points on the full grid.
+
+    States are bilinear between the grid points, their grain water per dry mass; the raw outputs are bilinear as they are. ``currents``
+    holds the full-grid states the first steps start from; every later step starts from the restored state before it. The increment
+    between the grid points leads from that state to the restored next one, and in the output form ``increment`` that state is, as at the
+    grid points, the float32 sum of both, so states and increments agree at every cell however large a diverged value is.
+    """
+    context, grid = request.context, request.context.grid
+    if grid.spatial_stride == 1:
+        return states, outputs, increments
+    air, water = states[:, :, :_WATER_START], states[:, :, _WATER_START:]
+    restored = (inference_grid.restore_full_grid(air, grid), inference_grid.restore_full_grid(water, grid, density=request.dry_density))
+    full_states = torch.cat(restored, dim=2)
+    full_increments = torch.empty_like(full_states)
+    for index in range(states.shape[1]):
+        current = currents[:, index] if index < currents.shape[1] else full_states[:, index - 1]
+        full_increments[:, index] = full_states[:, index] - current
+        if context.tensorizer.output == "increment":
+            full_states[:, index] = current + full_increments[:, index]
+            inference_grid.at_grid_points(full_states[:, index], grid).copy_(states[:, index])
+    inference_grid.at_grid_points(full_increments, grid).copy_(increments)
+    full_outputs = inference_grid.restore_full_grid(outputs, grid)
+    if context.device.type == "cuda":
+        # A caller's wall clock around the rollout then contains the restoration, which no later step waits for.
+        torch.cuda.synchronize(context.device)
+    return full_states, full_outputs, full_increments
+
+
 def teacher_forced_prepared_transient_diagnostic(
     context: TransientInferenceContext,
     request: TransientPreparedRequest,
@@ -642,15 +688,14 @@ def teacher_forced_prepared_transient_diagnostic(
     if positions and not model_factory.carries_hidden_state(context.model_kind):
         msg = "Stateless transient models expose no hidden state."
         raise ValueError(msg)
-    next_states = reference_states.new_empty(expected_shape)
-    scaled_deltas = reference_states.new_empty(expected_shape)
-    decoded_deltas = reference_states.new_empty(expected_shape)
+    grid_states = inference_grid.at_grid_points(reference_states, context.grid)
+    next_states, scaled_deltas, decoded_deltas = (torch.empty_like(grid_states) for _ in range(3))
     hidden: object | None = None
     captured: dict[int, object | None] = {0: None} if 0 in positions else {}
     timer = _ModelCallTimer(context.device)
     with torch.inference_mode():
         for index in range(request.length):
-            current = reference_states[:, index]
+            current = grid_states[:, index]
             step_input = context.tensorizer.assemble_step(
                 current,
                 request.static,
@@ -673,6 +718,7 @@ def teacher_forced_prepared_transient_diagnostic(
             next_states[:, index].copy_(next_state)
             if index + 1 in positions:
                 captured[index + 1] = hidden
+        next_states, scaled_deltas, decoded_deltas = _restored_chain(request, next_states, scaled_deltas, decoded_deltas, currents=reference_states)
     step_seconds = timer.call_seconds()
     return TransientTeacherForcedResult(
         next_states=next_states,
@@ -705,7 +751,7 @@ def rollout_prepared_transient_autonomous_diagnostic(
         result = rollout.autonomous_rollout(
             context.model,
             context.tensorizer,
-            state=request.state,
+            state=inference_grid.at_grid_points(request.state, context.grid),
             static=request.static,
             boundary=request.boundary,
             scalars=request.scalars,
@@ -715,12 +761,15 @@ def rollout_prepared_transient_autonomous_diagnostic(
             initial_hidden=initial_hidden,
             model_call=timer.measure,
         )
+        states, scaled_deltas, decoded_deltas = _restored_chain(
+            request, result.physical_prediction, result.scaled_delta, result.decoded_delta, currents=request.state.unsqueeze(1)
+        )
     return TransientRolloutResult(
-        states=result.physical_prediction,
-        scaled_deltas=result.scaled_delta,
+        states=states,
+        scaled_deltas=scaled_deltas,
         output_form=context.tensorizer.output,
         timing=_timing(seconds=timer.finish(), request=request, mode="autonomous_rollout", calls=int(result.prediction_available.any(0).sum())),
-        decoded_deltas=result.decoded_delta,
+        decoded_deltas=decoded_deltas,
         prediction_available=result.prediction_available,
         final_hidden=result.final_hidden,
     )

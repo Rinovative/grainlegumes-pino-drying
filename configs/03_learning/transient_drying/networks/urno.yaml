@@ -1,0 +1,30 @@
+# Role: the U-RNO of transient_drying, a complete supervised experiment; states only what differs from base.yaml and the U-RNO defaults. Edit: freely; the run folder's name follows the values.
+
+model:
+  kind: urno  # Architecture family: the U-NO with gated memory on the layers that stay on its coarsest grid (here the 3rd to 5th of 7).
+  params:
+    modes_x: 102  # Fourier modes retained along the x axis, 1.6 times as many as along y, as the bed is 1.6 times as long there; the U-NO's value.
+    modes_y: 64  # Fourier modes retained along the y axis; the U-NO's value.
+    hidden_channels: 32  # Width of the hidden feature representation and of each hidden state.
+    halvings: 2  # Layers that halve the grid on both axes, 1 or 2; as many double it back.
+    middle_layers: 3  # Layers that stay on the coarsest grid, 1 or more; all of them are recurrent, no other layer is.
+    end_layers: false  # true adds one layer each on the own grid before the first halving and after the last doubling.
+    mode_ratio: 0.5  # Fraction of the outer modes that all layers but the first and the last keep, the recurrent ones included.
+    memory: carried  # erased starts every step from the learned initial state, in training and in prediction, to tell what the memory brings.
+
+optimizer:
+  lr: 5.3e-4  # Initial learning rate.
+
+training:
+  units_per_update: 1  # k, whole trajectories per optimizer update (about 100 transitions), as for the RNO.
+  memory_batch: 1  # Whole trajectories computed at once in the normal part, of any length; a value above k has no effect. On the full grid each takes 12 GiB for the network alone, measured with two instead of three recurrent layers and 64 modes along both axes.
+  rollout:
+    memory_batch: 1  # Whole trajectories computed at once in the rollout part.
+
+temporal:
+  sampling:
+    mode: trajectory  # Trains on whole trajectories cut into consecutive windows in temporal order, the last a shorter rest window.
+    rollout_length_h: 32  # Memory window of the normal part in hours; the hidden states carry across windows of one chain while gradients stop at each boundary.
+
+task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
+base: ../base.yaml  # Shared task settings; every value set in this file overrides them.

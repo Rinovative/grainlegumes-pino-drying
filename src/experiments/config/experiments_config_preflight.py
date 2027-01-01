@@ -1,11 +1,11 @@
-"""Classify and validate executable experiment, saved-resume, and Optuna configs.
+"""Classify and validate executable experiment, saved-resume and search configs.
 
 Responsibilities:
   - Identify workflow families from strict root-schema ownership
-  - Resolve single-stage, matched-comparison, and Optuna configurations through their owners
+  - Resolve experiments and studies through their owners
   - Validate an exact run-owned resolved config without applying authored overrides
   - Return typed task, run-label, and source-path summaries
-  - Report the existing run leaves the requested job may write and the frozen source tree its unit last ran in
+  - Report the existing run directories of the requested unit and the frozen source tree it last ran in
   - Reject a config of the other workflow with the command that runs it
 
 Design principles:
@@ -13,12 +13,11 @@ Design principles:
   - Semantic admission delegates to the maintained configuration and study loaders
   - Inspection allocates no GPU, scheduler, run, or study state
   - Source-tree discovery reads saved summaries only after the workflow is admitted
-  - Only leaves the job may write bind a tree: completed matched stages and unselected stages are read-only prerequisites
   - Saved-config resume checks structure only; the scientific implementation that runs it is known once the binding is
 
 This module does NOT:
   - Submit the suggested commands or execute training and optimization
-  - Define model, loss, temporal, or matched-budget semantics
+  - Define model, loss, temporal, or budget semantics
 """
 
 from __future__ import annotations
@@ -31,14 +30,12 @@ from src import common, experiments
 
 from . import experiments_config_loader as loader
 from . import experiments_config_naming as config_naming
-from . import experiments_config_transient_plan as transient_plan
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 EXPERIMENT_FAMILY = "experiment"
 OPTUNA_FAMILY = "optuna"
-_MATCHED_STAGES: tuple[transient_plan.MatchedStageName, ...] = ("a0", "b", "a1")
 _WORKFLOW_FAMILY = {"train": EXPERIMENT_FAMILY, "optuna": OPTUNA_FAMILY}
 
 
@@ -46,10 +43,8 @@ _WORKFLOW_FAMILY = {"train": EXPERIMENT_FAMILY, "optuna": OPTUNA_FAMILY}
 class ConfigPreflight:
     """Describe one strictly validated executable config without runtime allocation.
 
-    ``unit_run_dirs`` are the existing run leaves the request would write into: a
-    steady run or the one resumed stage, or the selected stages of a matched plan.
-    ``completed_leaves_read_only`` marks matched plans, whose completed stages are
-    read-only prerequisites. ``unit_study_dir`` is an Optuna study's directory.
+    ``unit_run_dirs`` are the existing run directories of the request: the one run it
+    names, or a study's trials. ``unit_study_dir`` is a study's directory.
     ``bound_source_tree`` is the ``<commit12>-<fingerprint12>`` tree the unit last
     ran in and is set by :func:`validate_workflow` only.
     """
@@ -60,7 +55,6 @@ class ConfigPreflight:
     source_path: Path
     canonical_path: str
     unit_run_dirs: tuple[Path, ...] = ()
-    completed_leaves_read_only: bool = False
     unit_study_dir: Path | None = None
     bound_source_tree: str | None = None
 
@@ -75,24 +69,20 @@ def _canonical_config_path(path: Path) -> str:
         return str(source)
 
 
-def _classify_root(raw: dict[str, object]) -> str:
+def _classify_root(raw: Mapping[str, object]) -> str:
     """Classify strict schema ownership from parsed root keys, never path names."""
-    from src.experiments.tuning import experiments_tuning_optuna as optuna  # noqa: PLC0415
+    from src.experiments.tuning import experiments_tuning_space as spaces  # noqa: PLC0415
 
-    keys = set(raw)
-    experiment_keys = keys.intersection(loader.EXPERIMENT_ROOT_KEYS)
-    optuna_keys = keys.intersection(optuna.OPTUNA_ROOT_KEYS)
-    if experiment_keys and optuna_keys:
-        msg = (
-            "Configuration root mixes normal experiment and Optuna wrapper sections. "
-            f"Experiment-owned={sorted(experiment_keys)}, optuna-owned={sorted(optuna_keys)}."
-        )
+    experiment_keys = loader.EXPERIMENT_ROOT_KEYS.intersection(raw)
+    search_keys = set(spaces.FILE_KEYS).intersection(raw)
+    if experiment_keys and search_keys:
+        msg = f"Configuration root mixes experiment and search sections. Experiment={sorted(experiment_keys)}, search={sorted(search_keys)}."
         raise loader.ConfigError(msg)
-    if optuna_keys:
+    if search_keys:
         return OPTUNA_FAMILY
     if experiment_keys:
         return EXPERIMENT_FAMILY
-    msg = f"Configuration family could not be identified from strict root ownership. Found root keys: {sorted(keys)}."
+    msg = f"Configuration family could not be identified from strict root ownership. Found root keys: {sorted(raw)}."
     raise loader.ConfigError(msg)
 
 
@@ -119,156 +109,72 @@ def _saved_resume_config_path(source: Path, resume: Path | str | None) -> Path |
     return saved_config
 
 
-def _selected_stages(train_stages: tuple[str, ...] | None) -> tuple[transient_plan.MatchedStageName, ...]:
-    """Return the selected matched stages in operational order; ``None`` selects all."""
-    if train_stages is None:
-        return _MATCHED_STAGES
-    if not train_stages or len(set(train_stages)) != len(train_stages) or not set(train_stages) <= set(_MATCHED_STAGES):
-        msg = "--train-stages requires distinct a0,b,a1 tokens in a comma-separated list."
-        raise loader.ConfigError(msg)
-    return tuple(name for name in _MATCHED_STAGES if name in train_stages)
-
-
-def inspect_config(
-    path: Path | str,
+def _inspect_experiment(
+    source: Path,
     *,
-    epochs: int | None = None,
+    length: int | None = None,
     train_dataset: str | None = None,
-    rollout_length_h: float | None = None,
-    lr_scale: float | None = None,
     revision: str | None = None,
     seed: int | None = None,
     resume: Path | str | None = None,
-    train_stages: tuple[str, ...] | None = None,
 ) -> ConfigPreflight:
-    """Classify and validate one executable config without allocating runtime state.
-
-    An exact ``resume/config.yaml`` source is admitted as saved effective state;
-    authored semantic overrides are rejected for that path, and only its structure
-    is validated because the implementation that will run it is chosen afterwards.
-    ``train_stages`` selects the matched stages whose leaves the job may write.
-    """
-    source = Path(path).expanduser()
+    """Validate one experiment, or the saved config of the run ``resume`` names, which takes no override."""
     raw = loader.load_authored_config(source)
-    family = _classify_root(raw)
-    unit_run_dirs: tuple[Path, ...]
-    completed_leaves_read_only = False
-    unit_study_dir: Path | None = None
-    if family == EXPERIMENT_FAMILY:
-        saved_resume_config = _saved_resume_config_path(source, resume) if resume is not None else None
-        resolved: Mapping[str, Any]
-        if saved_resume_config is not None and resume is not None:
-            if any(value is not None for value in (epochs, train_dataset, rollout_length_h, lr_scale, revision, seed)):
-                msg = "Saved-effective resume config does not accept semantic overrides; resume the saved config unchanged."
-                raise loader.ConfigError(msg)
-            raw = loader.validate_resolved_config(raw, verify_layout_identity=False)
-            stage = common.paths.matched_stage(raw["run"]["layout"]["stage"])
-            if train_stages is not None and train_stages != (stage,):
-                msg = "Saved-effective resume selects only its exact saved stage."
-                raise loader.ConfigError(msg)
-            if stage != "single":
-                common.paths.resolve_config_output_root(raw, Path(resume).expanduser().absolute())
-            resolved = raw
-            unit_run_dirs = (saved_resume_config.parent,)
-        else:
-            raw = loader.apply_training_overrides(
-                raw,
-                epochs=epochs,
-                train_dataset=train_dataset,
-                rollout_length_h=rollout_length_h,
-                lr_scale=lr_scale,
-                revision=revision,
-                seed=seed,
-            )
-            config_source = config_naming.config_source_from_path(source)
-            if transient_plan.is_matched_a1_b_config(raw):
-                plan = transient_plan.resolve_matched_a1_b_plan(raw, source=config_source)
-                resolved = plan.a0
-                unit_run_dirs = experiments.source_binding.existing_train_run_dirs(plan.stage(name) for name in _selected_stages(train_stages))
-                completed_leaves_read_only = True
-            else:
-                if train_stages is not None:
-                    msg = "--train-stages applies only to explicit matched_a1_b plans."
-                    raise loader.ConfigError(msg)
-                resolved = loader.resolve_config(raw, source=config_source)
-                unit_run_dirs = experiments.source_binding.existing_train_run_dirs((resolved,))
+    saved_resume_config = _saved_resume_config_path(source, resume)
+    resolved: Mapping[str, Any]
+    if saved_resume_config is not None:
+        if any(value is not None for value in (length, train_dataset, revision, seed)):
+            msg = "Saved-effective resume config does not accept semantic overrides; resume the saved config unchanged."
+            raise loader.ConfigError(msg)
+        resolved = loader.validate_resolved_config(raw, verify_layout_identity=False)
+        unit_run_dirs: tuple[Path, ...] = (saved_resume_config.parent,)
     else:
-        if resume is not None:
-            msg = "--resume applies only to the train workflow."
-            raise loader.ConfigError(msg)
-        if seed is not None:
-            msg = "--seed applies only to the train workflow."
-            raise loader.ConfigError(msg)
-        if any(value is not None for value in (rollout_length_h, lr_scale)):
-            raise loader.ConfigError(loader.MATCHED_TRAINING_FLAGS_MESSAGE)
-        if train_stages is not None:
-            msg = "--train-stages applies only to the train workflow."
-            raise loader.ConfigError(msg)
-        from src.experiments.tuning import experiments_tuning_optuna as optuna  # noqa: PLC0415
-
-        resolved = optuna.load_optuna_study_config(source, epochs=epochs, train_dataset=train_dataset, revision=revision).base_config
-        unit_run_dirs = experiments.source_binding.existing_study_run_dirs(resolved)
-        unit_study_dir = experiments.source_binding.study_dir(resolved)
+        raw = loader.apply_training_overrides(raw, length=length, train_dataset=train_dataset, revision=revision, seed=seed)
+        resolved = loader.resolve_config(raw, source=config_naming.config_source_from_path(source))
+        run_dir = common.paths.resolve_config_run_dir(resolved)
+        unit_run_dirs = (run_dir,) if run_dir.is_dir() else ()
     return ConfigPreflight(
-        family=family,
-        task=resolved["task"],
-        run_label=resolved["run"]["name"],
-        source_path=source.resolve(),
-        canonical_path=_canonical_config_path(source),
-        unit_run_dirs=unit_run_dirs,
-        completed_leaves_read_only=completed_leaves_read_only,
-        unit_study_dir=unit_study_dir,
+        EXPERIMENT_FAMILY, resolved["task"], resolved["run"]["name"], source.resolve(), _canonical_config_path(source), unit_run_dirs
     )
 
 
-def validate_workflow(
-    path: Path | str,
-    *,
-    requested_workflow: str,
-    epochs: int | None = None,
-    train_dataset: str | None = None,
-    rollout_length_h: float | None = None,
-    lr_scale: float | None = None,
-    revision: str | None = None,
-    seed: int | None = None,
-    resume: Path | str | None = None,
-    train_stages: tuple[str, ...] | None = None,
-) -> ConfigPreflight:
-    """Strictly validate one config and reject workflow-family mismatches.
+def _inspect_study(source: Path, **options: Any) -> ConfigPreflight:
+    """Validate the study that a search file and the options of ``load_study`` name."""
+    from src.experiments.tuning import experiments_tuning_study as studies  # noqa: PLC0415
 
-    ``resume`` is train-only and selects saved-effective validation only when
-    ``path`` is exactly the run directory's ``config.yaml``. ``train_stages`` is
-    train-only and selects the matched stages the job trains. The result lists the
-    leaves the job may write (completed matched stages are read-only and dropped)
-    and names the frozen source tree their newest Slurm session ran in (``None``
-    for a new unit).
+    study = studies.load_study(source, **options)
+    trials = experiments.source_binding.existing_study_run_dirs(study.folder)
+    return ConfigPreflight(OPTUNA_FAMILY, study.space.task, study.name, source.resolve(), _canonical_config_path(source), trials, study.folder)
+
+
+def validate_workflow(path: Path | str, *, requested_workflow: str, **options: Any) -> ConfigPreflight:
+    """
+    Strictly validate one config without allocating runtime state and reject workflow-family mismatches.
+
+    Parameters
+    ----------
+    path : Path | str
+        An experiment config, a search file, or the ``config.yaml`` of the run directory given as ``resume``, which is admitted as
+        saved effective state: only its structure is validated, because the implementation that will run it is chosen afterwards.
+    requested_workflow : str
+        ``train`` or ``optuna``.
+    **options : Any
+        For ``train`` ``length``, ``train_dataset``, ``revision``, ``seed`` and ``resume``; for ``optuna`` those of ``load_study``.
+
+    Returns
+    -------
+    ConfigPreflight
+        The summary, with the frozen source tree the unit's newest Slurm session ran in (``None`` for a new unit).
+
     """
     if requested_workflow not in _WORKFLOW_FAMILY:
         msg = f"Unsupported config workflow preflight: {requested_workflow!r}."
         raise ValueError(msg)
-    if resume is not None and requested_workflow != "train":
-        msg = "--resume applies only to the train workflow."
-        raise ValueError(msg)
-    result = inspect_config(
-        path,
-        epochs=epochs,
-        train_dataset=train_dataset,
-        rollout_length_h=rollout_length_h,
-        lr_scale=lr_scale,
-        revision=revision,
-        seed=seed,
-        resume=resume,
-        train_stages=train_stages,
-    )
-    if result.family != _WORKFLOW_FAMILY[requested_workflow]:
-        workflow = "optuna" if result.family == OPTUNA_FAMILY else "train"
-        msg = f"This config belongs to another workflow; run ./scripts/slurm_ml.sh RESOURCE_OPTIONS {workflow} '{result.canonical_path}'."
+    source = Path(path).expanduser()
+    family = _classify_root(loader.load_yaml(source))
+    if family != _WORKFLOW_FAMILY[requested_workflow]:
+        workflow = "optuna" if family == OPTUNA_FAMILY else "train"
+        msg = f"This config belongs to another workflow; run ./scripts/slurm_ml.sh RESOURCE_OPTIONS {workflow} '{_canonical_config_path(source)}'."
         raise loader.ConfigError(msg)
-    writable = result.unit_run_dirs
-    if result.completed_leaves_read_only:
-        writable = experiments.source_binding.unfinished_run_dirs(writable)
-    return replace(
-        result,
-        unit_run_dirs=writable,
-        bound_source_tree=experiments.source_binding.bound_source_tree_id(writable, study=result.unit_study_dir),
-    )
+    result = _inspect_study(source, **options) if family == OPTUNA_FAMILY else _inspect_experiment(source, **options)
+    return replace(result, bound_source_tree=experiments.source_binding.bound_source_tree_id(result.unit_run_dirs, study=result.unit_study_dir))

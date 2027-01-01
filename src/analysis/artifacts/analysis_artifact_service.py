@@ -300,13 +300,9 @@ def _progress_reporter(
     output_root: Path,
 ) -> artifact_performance.ArtifactProgressReporter:
     """Build and start the one progress reporter both tasks share from admitted run metadata."""
-    config = completed.get("config")
-    training = config.get("training") if isinstance(config, Mapping) else None
-    raw_stage = training.get("comparison_arm") or training.get("stage") if isinstance(training, Mapping) else None
     reporter = artifact_performance.ArtifactProgressReporter(
         task=task,
         run=str(completed.get("scientific_run_name") or "run"),
-        stage_label=str(raw_stage or "run"),
         checkpoint_label="best",
         device=device_resolution.device,
         dtype=contracts.INFERENCE_PRECISION,

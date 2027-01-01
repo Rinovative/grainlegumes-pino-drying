@@ -2,14 +2,14 @@
 schema_kind: dataset_plan
 task: transient_drying
 materials:  # Plan order = name order. Counts per design kind, each a power of two; an OOD material draws from its own test design. parameter_ood case i is the twin of test point i mod test: that case with one unit of the registry, taken in turn, outside its range.
-  lentil: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
-  chickpea: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
-  kidney_bean: {role: id, train: 128, validation: 16, test: 32, parameter_ood: 128}
-  field_pea: {role: ood, test: 32}
-  rapeseed: {role: ood, test: 32}
-  sunflower_seed: {role: ood, test: 32}
+  lentil: {role: id, train: 512, validation: 128, test: 128, parameter_ood: 128}
+  chickpea: {role: id, train: 512, validation: 128, test: 128, parameter_ood: 128}
+  kidney_bean: {role: id, train: 512, validation: 128, test: 128, parameter_ood: 128}
+  field_pea: {role: ood, test: 128}
+  rapeseed: {role: ood, test: 128}
+  sunflower_seed: {role: ood, test: 128}
 generation:
-  seed_base: 9200  # Generation root of the transient task; every design seed derives from it, the material and the design kind.
+  seed_base: 2000  # Root of the drying production set alone; every design seed derives from it, the material and the design kind.
   minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml

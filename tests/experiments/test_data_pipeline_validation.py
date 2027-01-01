@@ -248,8 +248,8 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "coarse_shares": {"stride_2": 1.0},
             "flow_reference": "pressure",
-            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
@@ -258,10 +258,12 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
     }
     loaders = experiments.config.loader.create_dataloaders_from_config(
         config,
-        seed_plan=experiments.run.build_seed_plan(9, stage=None),
+        seed_plan=experiments.run.build_seed_plan(9),
         split_persist_callback=persist,
     )
     assert events == ["persist", "fit"]
+    loaders["train"].batch_sampler.begin_epoch(0)
+    assert {grid for _, _, grid in loaders["train"].batch_sampler.order} == {2}  # the configured coarse share reaches the Train sampler
     # A training run gets Train and validation loaders only; ID-test and OOD stay membership in the saved split.
     assert {"train", "eval", "scaling_artifact"}.issubset(loaders)
     assert not set(loaders).intersection(_HELD_OUT_ROLES)
@@ -269,7 +271,7 @@ def test_steady_experiment_persists_dataset_partition_before_fitting(
     # The held-out loaders exist only on an explicit request.
     held_out = experiments.config.loader.create_dataloaders_from_config(
         config,
-        seed_plan=experiments.run.build_seed_plan(9, stage=None),
+        seed_plan=experiments.run.build_seed_plan(9),
         split_indices=loaders["split_indices"],
         scaling_artifact=loaders["scaling_artifact"],
         held_out_loaders=True,
@@ -312,8 +314,8 @@ def test_dataloader_workers_never_exceed_the_cpus_available_to_the_process(
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "coarse_shares": None,
             "flow_reference": "pressure",
-            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "training": {"units_per_update": 2, "memory_batch": 2},
@@ -321,7 +323,7 @@ def test_dataloader_workers_never_exceed_the_cpus_available_to_the_process(
         "producer": _PRODUCER,
     }
 
-    experiments.config.loader.create_dataloaders_from_config(config, seed_plan=experiments.run.build_seed_plan(9, stage=None))
+    experiments.config.loader.create_dataloaders_from_config(config, seed_plan=experiments.run.build_seed_plan(9))
 
     assert seen["num_workers"] == effective
     capped = f"data workers {effective} of {configured} configured ({available} CPUs)"
@@ -348,24 +350,33 @@ def test_transient_training_factory_opens_only_the_training_dataset_and_builds_n
         train_subset=None,
         tensorizer=tensorizer_spec(),
         train_sampling=datasets.contracts.transient.TransientSamplingSpec(mode="one_step_transition"),
-        time_steps_h=(1.0,),
+        time_steps_h=(1.0, 2.0),
         loader_settings=datasets.runtime.factory.LoaderSettings(batch_size=1, num_workers=0),
         units_per_update=2,
         memory_batch=1,
+        coarse_shares={2: 1.0},
+        time_step_shares={1.0: 1e-9, 2.0: 1 - 1e-9},
         model_sha256="a" * 64,
         storage_root=str(transient_package["root"]),
     )
     _close_dataset(loaders.train.dataset)
     _close_dataset(loaders.evaluation.dataset)
+    sampler: Any = loaders.train.batch_sampler
+    sampler.begin_epoch(0)
+    assert {grid for _, _, grid in sampler.order} == {2}
+    assert {key[0] for group in sampler.groups(1000) for key in group.keys} == {2.0}  # the 1 h items practically never take part
 
     assert set(opened) == {transient_package["train_dataset"]}
     assert not {field.name for field in dataclasses.fields(loaders)}.intersection(_HELD_OUT_ROLES)
     assert loaders.split["roles"]["id_test"]["case_ids"] == transient_package["case_partition"]["id_test"]
 
 
-def test_transient_training_gets_no_held_out_loader(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A transient run gets Train and validation loaders only; a request for held-out loaders is refused before loading data."""
-    config = configs.resolve(configs.transient_stage_a_only_config())
+def test_transient_training_gets_one_scaling_for_both_parts_and_no_held_out_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient run gets a Train loader per part, the second under the scaling of the first, and validation; held-out loaders are refused."""
+    raw = configs.transient_config()
+    raw["training"]["units_per_update"] = 16  # one rollout window of 4 h at the step 0.25 h
+    raw["data"].update(spatial_stride=2, coarse_shares={"stride_5": 0.5}, time_steps_h=[1, 0.25], time_step_shares={"dt_1": 0.7, "dt_0p25": 0.3})
+    config = configs.resolve(raw)
     seed_plan = {"loader": 1, "worker": 2}
     monkeypatch.setattr(
         datasets.runtime.transient_training,
@@ -379,14 +390,22 @@ def test_transient_training_gets_no_held_out_loader(monkeypatch: pytest.MonkeyPa
         train="train",
         evaluation="validation",
         scaling="scaling",
-        scaling_artifact={},
+        scaling_artifact={"fitted": True},
         split={},
         spatial_view={},
     )
-    monkeypatch.setattr(datasets.runtime.transient_training, "create_transient_training_loaders", lambda **_kwargs: built)
+    requests: list[dict[str, Any]] = []
+    monkeypatch.setattr(datasets.runtime.transient_training, "create_transient_training_loaders", lambda **kwargs: requests.append(kwargs) or built)
     loaders = experiments.config.loader.create_dataloaders_from_config(config, seed_plan=seed_plan)
+    normal, rollout = requests
+    for requested in requests:
+        assert (requested["spatial_stride"], requested["coarse_shares"]) == (2, {5: 0.5})
+        assert requested["time_step_shares"] == {0.25: 0.3, 1.0: 0.7}
+    assert (normal["train_sampling"].mode, normal["memory_batch"], normal["scaling_artifact"]) == ("one_step_transition", 2, None)
+    assert rollout["train_sampling"].as_dict() == {"mode": "rollout_window", "rollout_length_h": 4.0}
+    assert (rollout["memory_batch"], rollout["scaling_artifact"]) == (1, {"fitted": True})
 
-    assert (loaders["train"], loaders["eval"]) == ("train", "validation")
+    assert (loaders["train"], loaders["rollout"], loaders["eval"]) == ("train", "train", "validation")
     assert not set(loaders).intersection(_HELD_OUT_ROLES)
 
 
@@ -422,6 +441,7 @@ def test_a_saved_transient_scaling_of_another_dataset_or_train_membership_is_ref
             "material_ood_datasets": [],
             "train_subset": None,
             "spatial_stride": 1,
+            "coarse_shares": None,
             "mirror": False,
         },
         "model_inputs": model_inputs(),

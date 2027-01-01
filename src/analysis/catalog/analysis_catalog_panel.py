@@ -24,7 +24,9 @@ from src.analysis.ui import analysis_ui_notebook as ui_notebook
 from . import analysis_catalog_checks as checks
 from . import analysis_catalog_entries as entries
 from . import analysis_catalog_evaluation as evaluation
+from . import analysis_catalog_heating as heating
 from . import analysis_catalog_inputs as inputs
+from . import analysis_catalog_overview as overview
 from . import analysis_catalog_transient as transient
 
 if TYPE_CHECKING:
@@ -41,7 +43,7 @@ def plot_entries() -> tuple[entries.CatalogPlot, ...]:
         If two entries share a key.
 
     """
-    collected = (*inputs.ENTRIES, *checks.ENTRIES, *evaluation.ENTRIES, *transient.ENTRIES)
+    collected = (*inputs.ENTRIES, *checks.ENTRIES, *evaluation.ENTRIES, *heating.ENTRIES, *overview.ENTRIES, *transient.ENTRIES)
     keys = [entry.key for entry in collected]
     duplicates = sorted({key for key in keys if keys.count(key) > 1})
     if duplicates:

@@ -3,6 +3,7 @@
 Responsibilities:
   - Create one case workspace beneath the scratch root
   - Copy one admitted raw case.json, or one explicit generated bundle's, and render its verified stored inputs into the COMSOL CSV files
+  - Render the changed inputs of a replay with the identities they produce
   - Copy a digest-verified COMSOL model
   - Preserve cleanup boundaries when preparation fails
 
@@ -17,11 +18,12 @@ This module does NOT:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src import common
 from src.generation.cases import generation_cases_case as case_service
@@ -32,7 +34,7 @@ from . import generation_runtime_comsol as comsol_service
 from . import generation_runtime_workspace as workspace_service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from src.generation.cases import generation_cases_admission as admission_service
 
@@ -211,6 +213,44 @@ def prepare_bundle_work_directory(
         identity = case_service.measure_input_store(directory)
         bundle = _materialize_bundle(case_id, directory, work_directory, store_identity=identity)
         return bundle, bundle.case_input_id, directory
+
+    return _prepare_work_directory(config, materialize, storage_root=storage_root, work_root=work_root)
+
+
+def prepare_replay_work_directory(
+    config: config_contract.GenerationConfig,
+    reference: admission_service.InputCaseReference,
+    inputs: case_service.StoredCaseInputs,
+    schedule_diagnostics: Mapping[str, Any],
+    *,
+    storage_root: Path | str | None = None,
+    work_root: Path | str | None = None,
+) -> PreparedCase:
+    """
+    Prepare a fresh case directory from the inputs a replay derived from one admitted case.
+
+    The workspace holds the case.json of ``reference`` with the given ``schedule_diagnostics`` and the file and case
+    identities of the rendered ``inputs``; unchanged inputs therefore keep every identity of the stored case.
+    """
+
+    def materialize(work_directory: Path, _storage: Path) -> tuple[case_service.CaseBundle, str, Path]:
+        payload = reference.case_payload()
+        rendered = case_service.render_input_files(inputs, payload["input_contract"])
+        payload["schedule_diagnostics"] = dict(schedule_diagnostics)
+        payload["input_files"] = {name: {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)} for name, data in rendered.items()}
+        payload["case_input_id"] = case_service.compute_case_input_id(payload)
+        payload["simulation_case_id"] = case_service.compute_simulation_case_id(payload)
+        common.serialization.atomic_write_json(work_directory / "case.json", payload)
+        for name, data in rendered.items():
+            common.serialization.atomic_write_bytes(work_directory / name, data)
+        bundle = case_service.CaseBundle(
+            directory=work_directory,
+            case_id=reference.case_id,
+            case_input_id=payload["case_input_id"],
+            simulation_case_id=payload["simulation_case_id"],
+            case_payload=payload,
+        )
+        return bundle, reference.source_id, reference.case_directory.resolve()
 
     return _prepare_work_directory(config, materialize, storage_root=storage_root, work_root=work_root)
 

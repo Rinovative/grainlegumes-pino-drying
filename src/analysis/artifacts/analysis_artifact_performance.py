@@ -116,7 +116,6 @@ class ArtifactProgressReporter:
 
     task: str
     run: str
-    stage_label: str
     checkpoint_label: str
     device: torch.device
     dtype: str
@@ -144,7 +143,7 @@ class ArtifactProgressReporter:
     def startup(self) -> None:
         """Print one bounded startup line without exact manifests."""
         self._print(
-            f"artifacts {self.run} | {self.task} {self.stage_label} ({self.checkpoint_label}) | {self.device} {self.dtype}"
+            f"artifacts {self.run} | {self.task} ({self.checkpoint_label}) | {self.device} {self.dtype}"
             f" | {self.total_cases} cases | {split_label(self.split)} | out {console.display_path(self.output_root)}"
         )
 

@@ -22,10 +22,10 @@ Responsibilities:
   - Name an evaluated model step in the one form every view, table and export shows (``evaluated_step_label``)
   - Plot per-field relative norms over physical time or the drying phase, one curve per dataset choice and frame, with their
     supported case counts in a strip under each norm and an x where a non-finite prediction voids a field
-  - Present target, matched-compute (one panel per mode and horizon), pipeline-degradation (one panel per selected run in
-    its colour on one shared value scale, C's and D's reason in words, the drying time of B and D under their bars, each distinct
-    note line once, runs without evidence named), and timing evidence; duration ratios as a point at the median of the paired
-    per-case ratios with their 10th to 90th percentile as whisker, the ratio of summed durations in the note
+  - Present target, pipeline-degradation (one panel per selected run in its colour on one shared value scale, C's and D's
+    reason in words, the drying time of B and D under their bars, each distinct note line once, runs without evidence named),
+    and timing evidence; duration ratios as a point at the median of the paired per-case ratios with their 10th to 90th
+    percentile as whisker, the ratio of summed durations in the note
   - Name the values an error-vs-magnitude trend leaves out (non-finite, or water with no wet-basis value) and the negative water it
     keeps, one line per run in the legend's order, wrapped to the panel width
 
@@ -57,12 +57,12 @@ Design principles:
   - Cases whose ends differ (exactly compared) share the last window as hours before their own end; the windows only select
     stored times
   - Over the drying phase every view pools by ``time_ui.phase_cohort`` (reference and prediction on the reference's τ) and
-    names its cohort label; a case of the error over time without a time after its origin is refused, never dropped
+    names its cohort label; a case that ends before one model step has no state error, and the note of an error view counts it
   - A duration ratio is drawn on its log scale only when its median and percentiles are positive and finite
   - A title names the compared runs (``models``); a compared run a view cannot draw stays named, and the view's note or panel says why
   - Endpoint and cumulative reductions remain visually and semantically distinct
   - The material marker tells a run's materials apart where colour and hatch do not (bars, box medians, horizon and
-    relative-norm lines, target, matched-budget and runtime points); grouped views list a run's series together in the dataset
+    relative-norm lines, target and runtime points); grouped views list a run's series together in the dataset
     selector's order (role group, then material)
   - A spread (standard-deviation map, 10th-90th band) needs two cases: with fewer it is masked or not drawn, never shown as zero;
     series whose references alone (whatever their predictions mask) in a window rest on the same cases at every stored time,
@@ -161,8 +161,7 @@ _WHISKER: Final = {"linewidth": 1.2}  # a prediction's 10th-90th whisker; a refe
 _WHISKER_KEY_PT = 10.0  # height of a whisker key's stroke
 _FLAT_WHISKER_PT = 6.0  # height of the stroke a zero-width whisker shows, taller than its curve is wide, so it shows across it
 _WHISKER_ROOM_PT = 5.0  # a time window's frame beyond its first and last time: half a reference whisker (1.6 pt) plus a clear gap
-_CONDITION_COLUMNS = 4  # panels per row of the matched-budget facets, one per mode and horizon
-_STAGE_LABELS: Final = {
+_BAR_LABELS: Final = {
     "B/A": "B vs A\ndrying surrogate",
     "C/A": "C vs A\ncomplete pipeline",
     "C/B": "C vs B\nairflow substitution",
@@ -170,10 +169,10 @@ _STAGE_LABELS: Final = {
     "D/A accurate": "D vs A\nclassical, accurate",
 }
 _PIPELINE_CONDITIONS = (
-    "Pipeline conditions, not training stages: A COMSOL airflow and drying, B drying surrogate on COMSOL airflow, "
+    "Pipeline conditions: A COMSOL airflow and drying, B drying surrogate on COMSOL airflow, "
     "C drying surrogate on predicted airflow, D classical solver for airflow and drying (fast and accurate setting)"
 )
-_STAGE_BAR_WIDTH = 0.4
+_BAR_WIDTH = 0.4
 _NEUTRAL_COLOUR = "0.55"
 _GROUPED_PANEL_IN = (8.0, 4.2)  # one channel comparison of bars or boxes per frame and material
 _TARGET_COLOUR = "0.35"
@@ -1080,24 +1079,28 @@ def _trajectory_values(
     return times, reference_values, prediction_values
 
 
-def _record_end_hours(records: Sequence[Any], *, exclude_origin: bool) -> np.ndarray:
+def _short_cases_note(count: int) -> str | None:
+    """Return the note that counts the cases without a state error, ``None`` without one."""
+    return f"{count} case{'' if count == 1 else 's'} without a state error: shorter than one model step" if count else None
+
+
+def _with_state_errors(frame: pd.DataFrame) -> tuple[pd.DataFrame, str | None]:
+    """Return the case rows that have state errors and the note that counts the complete rollouts without one."""
+    short = frame.get("unavailable_reason", pd.Series("", index=frame.index)).eq(artifact.CASE_BEFORE_ONE_STEP)
+    return frame.loc[~short], _short_cases_note(int((short & frame["scope"].eq("cumulative")).sum()) if short.any() else 0)
+
+
+def _record_end_hours(records: Sequence[Any]) -> np.ndarray:
     """
     Return the end of every record: its last stored time, at most one interval before its exact stop.
 
     The last stored time, not the exact stop, keeps the offsets before the end on the shared time grid, so cases still aggregate. The
-    stored times are validated by the shared time owner; with ``exclude_origin`` every record must hold a time after its origin, so
-    none silently leaves the cohort.
+    stored times are validated by the shared time owner.
     """
-    admitted = tuple(records)
-    if not admitted:
+    if not records:
         msg = "Transient trajectory summaries require at least one record."
         raise ValueError(msg)
-    grids = [time_ui.validated_times(_value(record, "physical_times")) for record in admitted]
-    short = [str(_value(record, "case_id")) for record, grid in zip(admitted, grids, strict=True) if len(grid) < _MINIMUM_TRAJECTORY_TIMES]
-    if exclude_origin and short:
-        msg = f"Transient records of cases {short} hold no stored time after its origin; a case is refused, not dropped from the cohort."
-        raise ValueError(msg)
-    return np.asarray([grid[-1] for grid in grids], dtype=np.float64)
+    return np.asarray([time_ui.validated_times(_value(record, "physical_times"))[-1] for record in records], dtype=np.float64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1166,16 +1169,14 @@ def _aggregate_exact_time_errors(rows: Sequence[tuple[np.ndarray, np.ndarray]], 
     return _ExactTimeSummary(times, central, lower, upper, count, invalid)
 
 
-def _shared_windows(
-    admitted: Mapping[str, tuple[Any, ...]], *, exclude_origin: bool, phase: bool
-) -> tuple[tuple[time_ui.TimeWindow, ...], dict[str, np.ndarray]]:
+def _shared_windows(admitted: Mapping[str, tuple[Any, ...]], *, phase: bool) -> tuple[tuple[time_ui.TimeWindow, ...], dict[str, np.ndarray]]:
     """
     Return the time windows of all contexts and the final hour of every record, per context.
 
     ``phase`` gives the one drying-phase window; otherwise cases whose ends (last stored times) are equal share the clock, and
     as soon as any two ends differ at all, as in the Dataset EDA, the last window counts hours before each case's own end.
     """
-    ends = {label: _record_end_hours(records, exclude_origin=exclude_origin) for label, records in admitted.items()}
+    ends = {label: _record_end_hours(records) for label, records in admitted.items()}
     if phase:
         return (time_ui.PHASE_WINDOW,), ends
     longest = max(float(values.max()) for values in ends.values())
@@ -1193,18 +1194,9 @@ def _window_rows(window: time_ui.TimeWindow, rows: Sequence[tuple[np.ndarray, np
 
 
 def _phase_cohort(records: Sequence[Any]) -> time_ui.PhaseCohort:
-    """
-    Return the phase cohort of records over all their stored times, each classified by its reference completion.
-
-    A reached record without a time after its origin, which the cohort counts out, is refused: a rollout record always holds one.
-    """
+    """Return the phase cohort of records over all their stored times, each classified by its reference completion."""
     completion: list[time_ui.Completion] = [transient_session.reference_completion(record) for record in records]
-    cohort = time_ui.phase_cohort([_value(record, "physical_times") for record in records], completion)
-    if cohort.origin_only:
-        short = [str(_value(record, "case_id")) for case, record in enumerate(records) if completion[case] == "reached" and case not in cohort.cases]
-        msg = f"Reached records of cases {short} end at their origin, so they have no drying phase τ = t / t_end; a case is refused, not left out."
-        raise ValueError(msg)
-    return cohort
+    return time_ui.phase_cohort([_value(record, "physical_times") for record in records], completion)
 
 
 def _phase_rows(cohort: time_ui.PhaseCohort, rows: Sequence[tuple[np.ndarray, np.ndarray]]) -> list[tuple[np.ndarray, np.ndarray]]:
@@ -1508,7 +1500,7 @@ def plot_state_trajectory_summary(
     styles = _record_styles(admitted, styles)
     datasets = {label: _dataset_label(_dataset_key(records)) for label, records in admitted.items()}
     runs = _series_runs(datasets)
-    windows, ends = _shared_windows(admitted, exclude_origin=False, phase=phase)
+    windows, ends = _shared_windows(admitted, phase=phase)
     cohorts = {label: _phase_cohort(records) for label, records in admitted.items()} if phase else {}
     shown_cases = [record for label, records in admitted.items() for case, record in enumerate(records) if not phase or case in cohorts[label].cases]
     figure, axes = _window_figure(windows, [height for _field in fields for height in (1.0, _HALF_ROW)] + [_HALF_ROW])
@@ -1652,7 +1644,7 @@ def plot_error_over_physical_time(
     (``_whisker_positions``, ``_draw_band``) span the 10th to 90th quantile of the per-case RMSEs, under one key. With
     ``time_axis="phase"`` the contexts pool by ``time_ui.phase_cohort`` over all stored states, the origin included, and the cases
     are reduced per phase point as per exact time; the note names each context's cohort label. A record without a time after its
-    origin raises ``ValueError``, in phase mode only a reached one, which the phase cohort would count out.
+    origin has no error: the note counts it, and over the phase its cohort label.
     """
     phase = time_ui.is_phase(time_axis)
     fields = tuple(field for field in _selected_fields(state_fields) if field in artifact.STATE_ORDER)
@@ -1661,7 +1653,7 @@ def plot_error_over_physical_time(
         msg = "Error-over-time series require stored fields and matching scaling contexts."
         raise ValueError(msg)
     styles = _record_styles(admitted, styles)
-    windows, ends = _shared_windows(admitted, exclude_origin=not phase, phase=phase)
+    windows, ends = _shared_windows(admitted, phase=phase)
     count_symbol = _count_symbol(windows)
     cohorts: dict[str, time_ui.PhaseCohort] = {}
     figure, axes = _window_figure(windows, [*([1.0] * len(fields)), _HALF_ROW])
@@ -1702,7 +1694,8 @@ def plot_error_over_physical_time(
         title = ("Error over drying phase" if phase else "Error over physical time") + plot_layout.models_suffix(models)
         datasets = {label: _dataset_label(_dataset_key(records)) for label, records in admitted.items()}
         cohort_texts = {label: (datasets[label], cohort.label()) for label, cohort in cohorts.items()}
-        note = plot_layout.series_note(styles, reduction, scope, _cohort_note(cohort_texts))
+        short = _short_cases_note(sum(len(_value(record, "physical_times")) == 1 for records in admitted.values() for record in records))
+        note = plot_layout.series_note(styles, reduction, scope, short, _cohort_note(cohort_texts))
         keys = {"Per-case RMSE 10th-90th": _whisker_key()} if banded else None
         return _finish_window_figure(figure, axes, windows, title, note=note, runs=_series_runs(datasets), keys=keys)
     except Exception:
@@ -2216,8 +2209,9 @@ def plot_error_distributions(
     Where a run spans several materials, its boxes share colour and hatch, so each median carries its material's marker, as does
     its legend key. ``run_labels`` name the run of each frame in the series labels (``_summary_series``). ``value_axis`` is the
     value-axis mode of ``plot_layout.value_axis`` over the series; a box or point above a limited axis is an arrow at its edge
-    with its largest value (``plot_layout.mark_beyond``).
+    with its largest value (``plot_layout.mark_beyond``). The note counts the cases without a state error.
     """
+    case_frame, short = _with_state_errors(case_frame)
     selected = _full_autonomous_cumulative(case_frame)
     fields = tuple(field for field in _selected_fields(state_fields) if field in artifact.STATE_ORDER)
     if not fields:
@@ -2278,7 +2272,7 @@ def plot_error_distributions(
         figure,
         axes,
         "Full-rollout case error distributions" + plot_layout.models_suffix(models),
-        note=plot_layout.series_note(styles, moisture_display.density_basis_note(fields), shown.note),
+        note=plot_layout.series_note(styles, moisture_display.density_basis_note(fields), shown.note, short),
     )
     labels, legend_groups = _run_entries(handles, list(groups), _summary_runs(groups))
     figure_layout.add_legend(figure, axes, handles, labels, groups=legend_groups)
@@ -2881,100 +2875,6 @@ def plot_target_time(
     return figure
 
 
-def plot_training_performance_vs_compute(
-    performance: evaluation_tables.MatchedPerformanceTable,
-    *,
-    lineage: comparison.LineageComparison,
-    styles: series.SeriesStyles | None = None,
-    run_labels: Mapping[str, str] | None = None,
-    models: Sequence[str] = (),
-) -> Figure:
-    """
-    Plot the admitted A0/B/A1 arms with a result at their actual committed transitions, one panel per mode and horizon.
-
-    A B or A1 without an eligible checkpoint has no rows; the note names its status, budget progress and eligible points, so A0
-    alone still plots. The arms are one lineage evaluated on its ID artifacts: a point takes its material's marker and, with
-    ``styles`` (the session's, by frame name) and rows of several runs (``frame``), its run's colour, else its material's colour.
-    A thin grey connector joins A0 to each later arm of a material, never two arms at the same budget. The legend names each run
-    once (by ``run_labels``, else the frame) beside a key of the material markers (``_run_material_legend``); a single run's points
-    are named by material. The x axis is each arm's committed post-handoff transitions as persisted, and the title ends with ``models``.
-    """
-    unavailable = [arm for arm in (lineage.b, lineage.a1) if not isinstance(arm, comparison.TrainingArmEvidence)]
-    required = {
-        "comparison_arm",
-        "material_family",
-        "optimizer_device_compute",
-        "normalized_drying_group_macro_rmse",
-        "checkpoint_role",
-        "mode",
-        "requested_horizon",
-        "scope",
-    }
-    rows = performance.rows
-    if not required.issubset(rows):
-        msg = "Matched-compute plot requires arm, compute, metric, checkpoint, mode, horizon, and scope."
-        raise ValueError(msg)
-    arms = set(rows["comparison_arm"])
-    if arms != {"A0", "A1", "B"}.difference(arm.arm for arm in unavailable):
-        msg = "Matched-compute plot requires rows for exactly the A0/A1/B arms that have a result."
-        raise ValueError(msg)
-    matched_rows = rows["comparison_arm"].isin(("A1", "B"))
-    clocks = set(rows.loc[matched_rows, "compute_clock"]) if "compute_clock" in rows else set()
-    if matched_rows.any() and clocks != {"supervised_transitions"}:
-        msg = "Matched A1/B plot requires persisted committed supervised transitions for every arm with a result."
-        raise ValueError(msg)
-    selected = rows.loc[rows["scope"] == "cumulative"].copy()
-    if selected.empty:
-        msg = "Matched-compute plot requires cumulative Evaluation evidence."
-        raise ValueError(msg)
-    spent, error = ("training_compute" if "training_compute" in selected else "optimizer_device_compute"), "normalized_drying_group_macro_rmse"
-    modes = list(dict.fromkeys(selected["mode"]))
-    conditions = sorted(  # by mode, then horizon ascending with «full» last, as every view orders them
-        dict.fromkeys(zip(selected["mode"], selected["requested_horizon"], strict=True)),
-        key=lambda item: (modes.index(item[0]), horizon_order(item[1])),
-    )
-    columns = min(len(conditions), _CONDITION_COLUMNS)
-    figure, axes = figure_layout.panel_figure(math.ceil(len(conditions) / columns), columns, panel_in=(4.2, 3.4))
-    run_styles = styles if styles is not None and "frame" in selected and len(set(selected["frame"])) > 1 else None
-    materials = sorted(set(selected["material_family"]), key=lambda material: dataset_order(material, "id"))  # the arms are ID artifacts
-    single = series.resolve_styles([series.SeriesEntity(material, "", False, "id", (material,), "lineage") for material in materials])
-    points: dict[str, tuple[str, str, str, Any]] = {}
-    for index, (mode, horizon) in enumerate(conditions):
-        axis = axes.flat[index]
-        for material in materials:
-            group = selected.loc[(selected["mode"] == mode) & (selected["requested_horizon"] == horizon) & (selected["material_family"] == material)]
-            if group["comparison_arm"].duplicated().any():
-                msg = "Matched-compute series requires at most one value per arm, material, mode, and horizon."
-                raise ValueError(msg)
-            arms = group.set_index("comparison_arm")
-            for later in arms.index.intersection(["A1", "B"]) if "A0" in arms.index else ():  # lineage A0 to each later arm, never A1 to B
-                if arms.loc["A0", spent] != arms.loc[later, spent]:  # arms at the same budget stay unjoined
-                    axis.plot(arms.loc[["A0", later], spent], arms.loc[["A0", later], error], color=_NEUTRAL_COLOUR, linewidth=0.8, zorder=1)
-            for frame, row in arms.iterrows() if run_styles is None else arms.set_index("frame").iterrows():
-                run = _material_label(material) if run_styles is None else (run_labels or {}).get(str(frame), str(frame))
-                colour = single[material].color if run_styles is None else run_styles[str(frame)].color
-                axis.scatter(row[spent], row[error], color=colour, marker=_material_marker(material), zorder=3)
-                points[run if run_styles is None else f"{run} · {_material_label(material)}"] = (run, material, "id", colour)
-        mode_label = display_labels.evaluation_mode_display_label(str(mode))
-        figure_layout.set_panel_title(axis, mode_label if mode != "rolling_origin" else f"{mode_label}, horizon {_horizon_text(horizon)}")
-        if index + columns >= len(conditions):  # the lowest panel of its column
-            axis.set_xlabel(f"Committed post-handoff supervised transitions [{field_labels.display_unit('1')}]")
-        axis.grid(alpha=0.25)
-    for axis in axes.flat[len(conditions) :]:
-        axis.set_visible(False)
-    figure_layout.label_rows_once(axes, f"{display_labels.qualified_label('Cumulative', _OBJECTIVE_LABEL)} [{field_labels.display_unit('1')}]")
-    status = [
-        f"{arm.arm}: {display_labels.token_display_label(arm.training_status)} at {100.0 * arm.budget_progress:.0f} % of its budget, "
-        f"{arm.eligible_points} eligible points, no result"
-        for arm in unavailable
-    ]
-    title = "Shared-A0 performance vs committed budget" + plot_layout.models_suffix(models)
-    note = "\n".join(status) if run_styles is None else plot_layout.series_note(run_styles, *status)
-    figure_layout.set_figure_title(figure, axes, title, note=note or None)
-    _run_material_legend(figure, axes, points)
-    return figure
-
-
 def unavailable_reason_text(reason: str | None) -> str:
     """Return the display text of a recorded unavailability reason: each ``;``-separated identifier token in words, recorded prose as written."""
     parts = [part.strip() for part in (reason or "").split(";") if part.strip()]
@@ -3002,15 +2902,15 @@ def plot_pipeline_degradation(
     """
     Plot the errors of B, C and D against A and of C against B as narrow bars, one panel per evidence, titled by ``labels``.
 
-    A to D are the pipeline conditions, not the training stages: the note defines them, names the scope (the complete
-    autonomous rollouts of the ``role`` cases, cumulative, reduced as checkpoint selection does) and each evidence's upstream
-    airflow error, that an available C reduces its errors over the paired cases, an unavailable C with its reason as display
-    text, and the cases of D (:func:`classical_state_text`), each distinct line once (without names where every
-    panel shares it). A panel's bars take its series style of ``styles``, colour and role hatch (plain grey without), so the
-    stages are named only by their tick labels, which beside D also give the drying-time error of B and D with its cases; only a
-    stage with a value is a bar, so an unavailable stage has neither bar nor key. All panels share one value scale, so their
-    heights compare. ``unavailable`` names each selected run without evidence and why, so every compared run stays named. The y
-    axis names the metric by its shared display label; the title ends with ``models``.
+    A to D are the pipeline conditions: the note defines them, names the scope (the complete autonomous rollouts of the
+    ``role`` cases, cumulative, reduced as checkpoint selection does) and each evidence's upstream airflow error, that an
+    available C reduces its errors over the paired cases, an unavailable C with its reason as display text, and the cases
+    of D (:func:`classical_state_text`), each distinct line once (without names where every panel shares it). A panel's bars
+    take its series style of ``styles``, colour and role hatch (plain grey without), so the bars are named only by their tick
+    labels, which beside D also give the drying-time error of B and D with its cases; only a comparison with a value is a bar,
+    so an unavailable one has neither bar nor key. All panels share one value scale, so their heights compare. ``unavailable``
+    names each selected run without evidence and why, so every compared run stays named. The y axis names the metric by its
+    shared display label; the title ends with ``models``.
     """
     values = tuple(evidence)
     if not values:
@@ -3027,12 +2927,12 @@ def plot_pipeline_degradation(
     for number, (axis, item) in enumerate(zip(axes[:, 0], values, strict=True), start=1):
         heights = {"B/A": item.drying_surrogate_error, "C/A": item.complete_pipeline_error, "C/B": item.airflow_substitution_discrepancy}
         heights |= {f"D/A {name}": entry["error"] for name, entry in item.classical.items()}
-        drawn = [stage for stage, height in heights.items() if height is not None]
-        times = {stage: f"\ndrying time off by\n{layout.significant(hours)} h (n = {n})" for stage, (hours, n) in item.drying_time_errors.items()}
+        drawn = [pair for pair, height in heights.items() if height is not None]
+        times = {pair: f"\ndrying time off by\n{layout.significant(hours)} h (n = {n})" for pair, (hours, n) in item.drying_time_errors.items()}
         look = {"color": styles[number - 1].color, "hatch": styles[number - 1].hatch} if styles else {"color": _NEUTRAL_COLOUR}
-        axis.bar(range(len(drawn)), [heights[stage] for stage in drawn], width=_STAGE_BAR_WIDTH, edgecolor="0.2", **look)
-        axis.set_xticks(range(len(drawn)), [_STAGE_LABELS[stage] + times.get(stage, "") for stage in drawn])
-        axis.set_xlim(-0.75, len(drawn) - 0.25)  # a narrow bar with room beside it, however few stages have a value
+        axis.bar(range(len(drawn)), [heights[pair] for pair in drawn], width=_BAR_WIDTH, edgecolor="0.2", **look)
+        axis.set_xticks(range(len(drawn)), [_BAR_LABELS[pair] + times.get(pair, "") for pair in drawn])
+        axis.set_xlim(-0.75, len(drawn) - 0.25)  # a narrow bar with room beside it, however few pairs have a value
         axis.set_ylabel(f"{display_labels.evaluation_protocol_display_label(item.metric_id)} [{field_labels.display_unit('1')}]")
         if labels:
             figure_layout.set_panel_title(axis, labels[number - 1])
@@ -3156,7 +3056,7 @@ def plot_accuracy_runtime_comparison(
     point takes the material's marker. The style is resolved per frame and material, so a single run's points take their
     material colours and several runs' their run shades; the legend names a run whose series share one shade once, over all its
     roles, beside a key of the material markers (``_run_material_legend``). The note counts each frame's paired cases by run and
-    role and names a frame without any, which has no point.
+    role, names a frame without any, which has no point, and counts the cases without a state error.
     """
     labels = {
         "prepared_wall": "Prepared rollout request wall, warmed median [s]",
@@ -3166,6 +3066,7 @@ def plot_accuracy_runtime_comparison(
     if measure not in labels or "frame" not in accuracy:
         msg = "Accuracy/runtime comparison requires a named clock and frame identity."
         raise ValueError(msg)
+    accuracy, short = _with_state_errors(accuracy)
     frames = {frame_name: accuracy.loc[accuracy["frame"] == frame_name] for frame_name in reports}
     runs = {frame_name: (run_labels or {}).get(frame_name, frame_name) for frame_name in reports}
     several = len(set(runs.values())) > 1
@@ -3216,7 +3117,7 @@ def plot_accuracy_runtime_comparison(
         axis.text(0.5, 0.5, "No paired saved accuracy/runtime evidence", transform=axis.transAxes, ha="center")
     axis.grid(alpha=0.25)
     figure_layout.set_figure_title(
-        figure, axes, "Accuracy vs measured runtime" + plot_layout.models_suffix(models), note=plot_layout.series_note(styles, "\n".join(notices))
+        figure, axes, "Accuracy vs measured runtime" + plot_layout.models_suffix(models), note=plot_layout.series_note(styles, *notices, short)
     )
     _run_material_legend(figure, axes, points)
     return figure

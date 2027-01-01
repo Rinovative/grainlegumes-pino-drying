@@ -7,6 +7,8 @@ Responsibilities:
   - Check that a selection takes each physical input and simulation once
   - Check that each design kind is pooled on its own and the roles follow the design kinds of the ordered membership alone
   - Check that twins are taken only with the complete test and twin designs, less the slots without a further test point
+  - Check that a run halves the validation cases of each material into the choosing and the confirming cases, and that
+    training validates the first of the choosing cases alone
   - Check that a transient Dataset is read from its PT shards only, while the source HDF5 reader stays an explicit opt-in
 
 Design principles:
@@ -24,6 +26,7 @@ import shutil
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from support import synthetic_task
 
 from src import datasets
 from src.datasets.contracts import dataset_contracts_partition as partition
@@ -33,7 +36,10 @@ from src.datasets.runtime.dataset_runtime_transient import TransientPhysicalData
 from src.generation.cases.generation_cases_sampling import DESIGN_RECIPE
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    from src.domain.tasks.domain_task_spec import TaskSpec
 
 _ORIGINAL_POSITIONS = (1, 2, 3, 4, 5)
 _FAILED_POSITION = 2
@@ -177,6 +183,48 @@ def test_each_design_kind_is_pooled_alone_and_roles_follow_the_kinds(monkeypatch
     first = roles(rows)
     assert (first["train"], first["id_test"]) == (["case_0001", "case_0003", "case_0004", "case_0005"], ["case_0006", "case_0007"])
     assert roles(rows[::-1]) == first
+
+
+def test_the_first_half_of_each_materials_validation_cases_chooses_and_the_rest_confirm() -> None:
+    """Halved per material in stored order, an odd count giving the extra case to the choosing half and a single case all of it."""
+    materials = {"l": "lentil", "c": "chickpea", "p": "pea"}
+    cases = ["l1", "c1", "c2", "l2", "p1", "c3", "l3", "c4"]
+    choosing, confirming = partition.validation_halves({"validation": cases}, material_by_case={case: materials[case[0]] for case in cases})
+    assert (choosing, confirming) == (("l1", "c1", "c2", "l2", "p1"), ("c3", "l3", "c4"))
+
+
+def test_checkpoints_are_chosen_on_the_first_16_cases_per_material_of_the_choosing_half() -> None:
+    """40 lentil cases have 20 choosing ones, of which training validates 16; the material with fewer gives all of its half."""
+    cases = [f"{material}{number:02d}" for number in range(40) for material in ("l", "c") if material == "l" or number < 6]
+    materials = {case: {"l": "lentil", "c": "chickpea"}[case[0]] for case in cases}
+    expected = tuple(case for case in cases if int(case[1:]) < {"l": 16, "c": 3}[case[0]])
+    assert partition.checkpoint_cases({"validation": cases}, material_by_case=materials) == expected
+
+
+def test_the_steady_validation_loader_reads_the_checkpoint_cases_and_the_split_keeps_the_whole_half(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steady_task: TaskSpec, training_dataset_payload_factory: Callable[..., dict[str, Any]]
+) -> None:
+    """Of two choosing cases one is validated during training at a limit of one; the saved split names both, which the run's scores read."""
+    monkeypatch.setattr(partition, "CHECKPOINT_CASES_PER_MATERIAL", 1)
+    monkeypatch.setattr(synthetic_task, "_synthetic_design_kinds", lambda _count, **_role: ["train", *["validation"] * 4, "test"])
+    cases = [f"case_{number:04d}" for number in range(6)]
+    synthetic_task.save_steady_package(tmp_path / "02_datasets", training_dataset_payload_factory(sample_ids=cases, material_role="id"))
+    _train, loaders, _scaling, split, _artifact = datasets.runtime.training.create_dataloaders(
+        train_dataset_id="tiny",
+        material_ood_dataset_ids=(),
+        train_subset=None,
+        flow_reference="pressure",
+        task=steady_task,
+        model_sha256="a" * 64,
+        storage_root=tmp_path,
+        units_per_update=1,
+        memory_batch=1,
+        evaluation_batch_size=4,
+    )
+    validation: Any = loaders["eval"]
+    full = split["dataset_identity"]["train"]["case_ids"]
+    assert split["roles"]["validation"]["case_ids"] == full[1:3]
+    assert list(validation.dataset.indices) == [1]
 
 
 @pytest.mark.parametrize("part", [{"test": 1, "parameter_ood": 1}, {"test": 2, "parameter_ood": 1}, {"parameter_ood": 2}])

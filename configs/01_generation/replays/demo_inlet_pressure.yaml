@@ -1,0 +1,10 @@
+# Role: replays of four demo ID-test cases with 5 % less inlet pressure, 4 runs. Edit: cases and variants; docs/03_generation.md «Replays».
+source: lentil-32-8-8+chickpea-32-8-8-32+kidney-bean-16__ref-param-ext__sobol3-seed-2100
+runs:
+  - cases:  # The first two ID-test cases of each training material.
+      - lentil/case_0041
+      - lentil/case_0042
+      - chickpea/case_0041
+      - chickpea/case_0042
+    variants:
+      pressure_minus_5pct: {inlet_pressure_factor: 0.95}

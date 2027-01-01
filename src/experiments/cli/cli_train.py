@@ -1,14 +1,14 @@
 """Parse training CLI arguments and delegate to the reusable run service.
 
 Responsibilities:
-  - Parse config, resume, device, budget, dataset, seed, matched-plan, revision, and stage arguments
+  - Parse config, resume, device, length, dataset, seed, and revision arguments
   - Report the training result and that training publishes no evaluation artifacts
   - Report a refusal by the run lifecycle with its reason alone and any other failure with its sanitized traceback
   - Return a non-zero process result for training failures
 
 Design principles:
   - Parser and dispatch code stays thin and import-light
-  - Options are never abbreviated: a retired option such as ``--rollout-length`` is refused, never read as its successor
+  - Options are never abbreviated: an option such as ``--rev`` is refused, never read as a longer one
   - Runtime overrides are forwarded without semantic reinterpretation
   - Training never evaluates a held-out role; ID test and OOD come only from the separate artifact command
   - Material lifecycle failures remain visible to shell and scheduler callers
@@ -24,7 +24,6 @@ import argparse
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from . import cli_device
 
@@ -46,9 +45,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cli_device.add_device_argument(parser, default=None, help_prefix="Override run.device")
     parser.add_argument(
-        "--epochs",
+        "--length",
         type=int,
-        help="Set the single-stage epoch budget, or A0's in a matched plan; it names the run, so another budget is another run",
+        help=(
+            "Set training.length in cases (steady) or supervised transitions (drying, both parts together);"
+            " it names the run, so another length is another run"
+        ),
     )
     parser.add_argument(
         "--train-dataset",
@@ -60,51 +62,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Replicate seed replacing run.seed; the run lands in its own seed-N leaf and derives its seed plan from N",
     )
     parser.add_argument(
-        "--rollout-length-h",
-        type=float,
-        help="Matched plan: Stage-B rollout window length and stride in hours, a whole multiple of every model step",
-    )
-    parser.add_argument(
-        "--lr-scale",
-        type=float,
-        help="Matched plan: continuation learning-rate factor for both B and A1 (paired sweep)",
-    )
-    parser.add_argument(
         "--revision",
         help="Label of a deliberately separate output location for otherwise identical science (stored as run.revision)",
     )
-    parser.add_argument("--train-stages", help="Matched mode only: all or a comma-separated subset of a0,b,a1")
     return parser
-
-
-def _parse_stage_selection(value: str | None) -> tuple[str, ...] | None:
-    """Reject duplicates and return canonical stage order independent of text order; ``all`` and no value select every stage."""
-    if value is None or value == "all":
-        return None
-    tokens = value.split(",")
-    if not tokens or any(token not in {"a0", "b", "a1"} for token in tokens) or len(tokens) != len(set(tokens)):
-        msg = "--train-stages requires distinct a0,b,a1 tokens in a comma-separated list."
-        raise ValueError(msg)
-    return tuple(name for name in ("a0", "b", "a1") if name in tokens)
-
-
-def _end_status(result: dict[str, Any]) -> str:
-    """Return one stage's end status, naming the budget share at which a diverged stage ended."""
-    if result["status"] != "diverged":
-        return str(result["status"])
-    budget_progress = float((result.get("training_outcome") or {})["budget_progress"])
-    return f"diverged at {100.0 * budget_progress:.1f} % of the budget"
-
-
-def _phase_seconds(outcome: dict[str, Any]) -> dict[str, float]:
-    """Sum the training duration parts over the trained stages of one outcome."""
-    stages = outcome.get("stage_outcomes")
-    results = [stage["result"] for stage in stages.values()] if isinstance(stages, dict) else [outcome["result"]]
-    totals: dict[str, float] = {}
-    for result in results:
-        for name, seconds in result.get("phase_seconds", {}).items():
-            totals[name] = totals.get(name, 0.0) + seconds
-    return totals
 
 
 def _print_training_failure(error: Exception) -> None:
@@ -132,8 +93,8 @@ def main(argv: list[str] | None = None) -> int:
     Returns
     -------
     int
-        ``0`` after completed training, ``2`` without a result or with an unrun
-        selected stage, ``1`` for a caught training failure, and ``130`` when interrupted.
+        ``0`` after completed training, ``2`` without a result, ``1`` for a
+        caught training failure, and ``130`` when interrupted.
 
     Notes
     -----
@@ -155,10 +116,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from src.experiments import experiments_run  # noqa: PLC0415
 
-        train_stages = _parse_stage_selection(args.train_stages)
-        if args.epochs is not None and args.epochs < 1:
-            msg = "--epochs must be positive."
-            raise ValueError(msg)  # noqa: TRY301 -- thin CLI boundary translates argument-contract failures to process status
         if args.seed is not None and args.seed < 0:
             msg = "--seed must be a non-negative integer."
             raise ValueError(msg)  # noqa: TRY301 -- thin CLI boundary translates argument-contract failures to process status
@@ -167,12 +124,9 @@ def main(argv: list[str] | None = None) -> int:
             args.config_path,
             resume=args.resume,
             device=args.device,
-            train_stages=train_stages,
-            epochs=args.epochs,
+            length=args.length,
             train_dataset=args.train_dataset,
             seed=args.seed,
-            rollout_length_h=args.rollout_length_h,
-            lr_scale=args.lr_scale,
             revision=args.revision,
         )
     except KeyboardInterrupt:
@@ -187,28 +141,17 @@ def main(argv: list[str] | None = None) -> int:
     result = outcome["result"]
     run_dir = outcome["run_dir"]
     outcome_record = result.get("training_outcome") or {}
-    # The terminal stage decides the exit code, matched or not: 2 without a result (no eligible checkpoint),
-    # and 2 when a matched plan stopped before a selected stage (an A0 without an eligible checkpoint).
-    exit_code = 2 if result.get("best_epoch") is None or outcome.get("unrun_stages") else 0
     if result.get("best_epoch") is None:
         best = f" | unsuccessful: no eligible checkpoint ({outcome_record.get('eligible_points', 0)} eligible validation points)"
     else:
         best = f" | best epoch {result['best_epoch']} | best metric {result['best_metric']:.3e}"
     if result["status"] == "diverged":
-        best += f" | {_end_status(result)}"
+        best += f" | diverged at {100.0 * float(outcome_record['budget_progress']):.1f} % of the budget"
     print(f"Training status: {result['status']}{best} | run {console.display_path(run_dir)}")
-    stage_runs = outcome.get("stage_runs")
-    stage_outcomes = outcome.get("stage_outcomes") or {}
-    if isinstance(stage_runs, dict):
-        for name, stage_dir in stage_runs.items():
-            display_name = name.upper() if "stage_outcomes" not in outcome else name
-            # The status line names only the last stage; each trained stage names its own end, so a diverged A0 stays visible.
-            end = f" | {_end_status(stage_outcomes[name]['result'])}" if name in stage_outcomes else ""
-            print(f"Stage {display_name} run directory: {console.display_path(stage_dir)}{end}")
-    # Training never evaluates a held-out role; the stage-6 release of ID test and OOD is the explicit artifact command.
-    durations = console.duration_summary(time.monotonic() - started, _phase_seconds(outcome))
+    # Training never evaluates a held-out role; the release of ID test and OOD is the explicit artifact command.
+    durations = console.duration_summary(time.monotonic() - started, result.get("phase_seconds", {}))
     print(f"Post-training artifacts: none, ID-test and OOD are evaluated only by cli_build_artifacts | {durations}")
-    return exit_code
+    return 2 if result.get("best_epoch") is None else 0
 
 
 if __name__ == "__main__":

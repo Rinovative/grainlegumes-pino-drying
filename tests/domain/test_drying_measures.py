@@ -6,6 +6,7 @@ Responsibilities:
   - Check damp-air hours, mean and longest, of two unequal cells, one at exactly the humidity limit, up to an end between two states
   - Check dry-air exposure and moisture gap of two unequal cells, one at exactly the humidity limit, up to an end between two states
   - Check that a field linear in time gives one result at every state interval, also without a crossing
+  - Check the used share of the lag phase before mould grows, and the energies up to many hours against those up to each
 
 Design principles:
   - Expected values are worked out by hand in the comments, never with the functions under test
@@ -125,6 +126,25 @@ def test_a_heater_pulse_between_two_states_counts_because_heat_and_fan_follow_th
         result = measures.case_measures(_states([0.0] * len(hours), [0.5] * len(hours)), np.asarray(hours), plan, end_h=2.0)
         assert result["heat_kwh"] == pytest.approx(1.1267, rel=1e-3)
         assert result["fan_kwh"] == pytest.approx(0.05)
+
+
+def test_the_energy_up_to_many_hours_is_that_of_each_hour_alone() -> None:
+    """The ends lie on nodes, between them, and before, at and after the crossings where the heater starts and stops."""
+    case = _conditions([0.0, 1.0, 2.0, 4.0], [288.15, 298.15, 288.15, 303.15])
+    ends, energy = np.array([0.0, 0.3, 0.8, 1.0, 1.6, 2.0, 3.7, 4.0]), measures.energy_curve(case)
+    np.testing.assert_allclose(energy(ends), [sum(measures.plan_energy(case, end)) for end in ends], rtol=1e-12, atol=1e-12)
+    assert energy(3.7) == energy(ends)[-2]
+
+
+def test_the_used_lag_phase_grows_with_warmth_and_humidity_from_the_damp_limit_on() -> None:
+    """
+    At 20 °C, ln d is 3.3756 at 80 % and 0.2059 at 100 %, the most a humidity counts: 29.24 and 1.2286 days.
+
+    The integral ends at 3 h, between two states; air at 69 % uses nothing.
+    """
+    humidity = np.array([[[0.8, 1.2, 0.69]]] * 3)
+    used = measures.mould_lag_used(np.full(humidity.shape, 293.15), humidity, np.array([0.0, 2.0, 4.0]), 3.0)
+    assert used[0].tolist() == pytest.approx([3.0 / (24.0 * 29.24), 3.0 / (24.0 * 1.2286), 0.0], rel=1e-3)
 
 
 def test_damp_air_hours_are_the_dry_mass_mean_and_the_longest_cell_above_the_limit_up_to_the_end() -> None:

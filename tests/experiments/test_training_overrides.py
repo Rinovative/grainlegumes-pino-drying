@@ -1,14 +1,12 @@
 """Protect command-line training overrides applied to authored configurations.
 
 Responsibilities:
-  - Check which budget a matched plan, a stage-A-only A0, and a steady run receive from --epochs
-  - Check that B rollout window and continuation scale reach exactly their stages
-  - Check that matched-only overrides are rejected for every other configuration kind
-  - Check that a non-positive epoch budget and a negative replicate seed are refused
+  - Check that --length replaces the authored length of either task alone
+  - Check that a negative replicate seed is refused
 
 Design principles:
   - Overrides copy the authored request and the result must still resolve through its loader
-  - Overrides only bind values; the matched plan resolver rejects invalid ones before any run identity exists
+  - Overrides only bind values; the resolver rejects invalid ones before any run identity exists
 
 This module does NOT:
   - Parse command-line text or dispatch training
@@ -23,143 +21,23 @@ from typing import Any
 import pytest
 from support import configs
 
-from src import datasets
 from src.experiments.config import experiments_config_loader as loader
 
-_EPOCHS = 6
-_MATCHED_ONLY = ({"rollout_length_h": 4.0}, {"lr_scale": 0.5})
 
-
-def test_matched_epochs_override_sets_the_one_k_of_a0_and_b() -> None:
-    """--epochs binds A0's K, which also sizes B (K x N transitions); A1 matches B's receipt, and B/A1 settings stay."""
-    raw = configs.transient_matched_config()
-    before = copy.deepcopy(raw)
-
-    changed = loader.apply_training_overrides(raw, epochs=_EPOCHS)
-    plan = configs.resolve_plan(changed)
-
-    assert raw == before
-    assert changed["training"]["a0"]["budget_epochs"] == _EPOCHS
-    assert changed["training"]["b"] == raw["training"]["b"]
-    assert changed["training"]["a1"] == raw["training"]["a1"]
-    assert plan.a0["training"]["budget_epochs"] == _EPOCHS
-    assert {config["run"]["layout"]["budget_epochs"] for config in plan.stages} == {_EPOCHS}
-    assert {config["training"]["stage_schedule"]["a0_budget_epochs"] for config in (plan.b, plan.a1)} == {_EPOCHS}
-
-
-def test_stage_a_only_epochs_override_keeps_schedule_budget_equal_to_the_run_budget() -> None:
-    """The schedule's and the run's budget_epochs are one budget, so the override must move both."""
-    raw = configs.transient_stage_a_only_config()
-
-    changed = loader.apply_training_overrides(raw, epochs=_EPOCHS)
-    resolved = configs.resolve(changed)
-
-    assert changed["training"]["budget_epochs"] == changed["training"]["stage_schedule"]["budget_epochs"] == _EPOCHS
-    assert raw["training"]["budget_epochs"] == raw["training"]["stage_schedule"]["budget_epochs"] != _EPOCHS
-    assert resolved["training"]["budget_epochs"] == resolved["training"]["stage_schedule"]["budget_epochs"] == _EPOCHS
-
-
-def test_steady_epochs_override_changes_only_the_epoch_budget() -> None:
-    """Preserve every scientific section of a single-stage request."""
-    raw = configs.direct_config()
-    before = copy.deepcopy(raw)
-
-    changed = loader.apply_training_overrides(raw, epochs=2)
-
-    assert raw == before
-    assert changed["training"]["budget_epochs"] == 2
-    assert {key: value for key, value in changed.items() if key != "training"} == {key: value for key, value in raw.items() if key != "training"}
-
-
-def test_epochs_must_be_positive_and_the_seed_non_negative() -> None:
-    """Reject a non-positive budget and a negative replicate seed before any layout or seed plan derives from it."""
-    with pytest.raises(loader.ConfigError, match="--epochs must be a positive integer"):
-        loader.apply_epoch_budget(configs.transient_matched_config(), 0)
-    with pytest.raises(loader.ConfigError, match="--seed must be a non-negative integer"):
-        loader.apply_training_overrides(configs.direct_config(), seed=-1)
-
-
-def test_lr_scale_override_sets_both_continuations() -> None:
-    """B and A1 share one factor so a paired sweep compares equal learning-rate starts."""
-    raw = configs.transient_matched_config()
-
-    changed = loader.apply_training_overrides(raw, lr_scale=0.5)
-    plan = configs.resolve_plan(changed)
-
-    assert changed["training"]["b"]["lr_scale"] == changed["training"]["a1"]["lr_scale"] == pytest.approx(0.5)
-    assert raw["training"]["b"]["lr_scale"] == raw["training"]["a1"]["lr_scale"] == pytest.approx(1.0)
-    assert plan.b["training"]["matched_a1_b"]["lr_scale"] == plan.a1["training"]["matched_a1_b"]["lr_scale"] == pytest.approx(0.5)
-    assert plan.a0["training"]["matched_a1_b"]["lr_scale"] is None
-
-
-@pytest.mark.parametrize(
-    ("model_kind", "rollout_length_h", "sampling", "lengths", "fractions"),
-    [
-        ("fno", 2, {"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 2.0, "window_offset_h": 0.0}, [2.0], [0.0]),
-        (
-            "fno",
-            8,
-            {"mode": "rollout_window", "rollout_length_h": 8.0, "window_stride_h": 8.0, "window_offset_h": 0.0},
-            [2.0, 4.0, 8.0],
-            [0.0, 1 / 3, 2 / 3],
-        ),
-        ("rno", 2, {"mode": "trajectory", "rollout_length_h": 2.0}, [2.0], [0.0]),
-    ],
-)
-def test_rollout_length_override_resizes_the_b_window_and_truncates_its_curriculum(
-    model_kind: str,
-    rollout_length_h: float,
-    sampling: dict[str, Any],
-    lengths: list[float],
-    fractions: list[float],
-) -> None:
-    """B follows the requested horizon in hours; curriculum lengths stay within it and keep even milestone spacing."""
-    raw = configs.transient_matched_config(model_kind=model_kind)
-    before = copy.deepcopy(raw)
-
-    changed = loader.apply_training_overrides(raw, rollout_length_h=rollout_length_h)
-    plan = configs.resolve_plan(changed)
-
-    b = changed["training"]["b"]
-    assert raw == before
-    assert b["sampling"] == sampling
-    assert b["curriculum"]["lengths_h"] == lengths
-    assert b["curriculum"]["milestone_fractions"] == pytest.approx(fractions)
-    assert changed["training"]["a0"] == raw["training"]["a0"]
-    assert plan.b["temporal"]["sampling"] == sampling
-    assert plan.a1["temporal"]["sampling"] == plan.a0["temporal"]["sampling"]
-
-
-def test_fractional_rollout_override_must_be_whole_calls_of_every_step() -> None:
-    """Half an hour is two calls of a quarter-hour step and is refused for a 0.75 h step, rather than rounded."""
-    quarter = configs.transient_matched_config()
-    quarter["data"]["time_steps_h"] = [0.25]
-    uneven = configs.transient_matched_config()
-    uneven["data"]["time_steps_h"] = [0.75]
-
-    plan = configs.resolve_plan(loader.apply_training_overrides(quarter, rollout_length_h=0.5))
-
-    assert plan.b["temporal"]["sampling"]["rollout_length_h"] == pytest.approx(0.5)
-    assert datasets.contracts.transient.TransientSamplingSpec.from_mapping(plan.b["temporal"]["sampling"]).counts(0.25).rollout_length == 2
-    with pytest.raises(loader.ConfigError, match=r"not a whole multiple of the step 0\.75 h"):
-        configs.resolve_plan(loader.apply_training_overrides(uneven, rollout_length_h=0.5))
-    for hours in (0.0, float("nan")):
-        with pytest.raises(loader.ConfigError, match="positive finite duration in hours"):
-            loader.apply_training_overrides(quarter, rollout_length_h=hours)
-
-
-@pytest.mark.parametrize(
-    "raw_factory",
-    [configs.transient_stage_a_only_config, configs.direct_config],
-    ids=["stage-a-only", "steady-single-stage"],
-)
-@pytest.mark.parametrize("override", _MATCHED_ONLY, ids=["rollout-length", "lr-scale"])
-def test_matched_only_overrides_are_rejected_for_other_configurations(raw_factory: Any, override: dict[str, Any]) -> None:
-    """B window and continuation scale have no meaning without a matched plan."""
+@pytest.mark.parametrize("raw_factory", [configs.transient_config, configs.direct_config], ids=["drying", "steady"])
+def test_the_length_override_replaces_only_the_authored_length(raw_factory: Any) -> None:
+    """--length binds the whole training length, of a drying the one its normal share splits; everything else stays."""
     raw = raw_factory()
     before = copy.deepcopy(raw)
 
-    with pytest.raises(loader.ConfigError, match="require a transient matched_a1_b plan"):
-        loader.apply_training_overrides(raw, **override)
+    changed = loader.apply_training_overrides(raw, length=20)
 
     assert raw == before
+    assert changed == {**raw, "training": {**raw["training"], "length": 20}}
+    assert configs.resolve(changed)["training"]["length"] == 20
+
+
+def test_a_negative_replicate_seed_is_refused() -> None:
+    """Reject it before any layout or seed plan derives from it."""
+    with pytest.raises(loader.ConfigError, match="--seed must be a non-negative integer"):
+        loader.apply_training_overrides(configs.direct_config(), seed=-1)

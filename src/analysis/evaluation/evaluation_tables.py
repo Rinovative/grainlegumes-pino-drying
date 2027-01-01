@@ -1,7 +1,7 @@
 """Own the typed metadata records of evaluation tables and the transient runtime envelope.
 
 Responsibilities:
-  - Declare the steady, transient, relative-norm-curve and matched-performance records that travel beside evaluation rows
+  - Declare the steady, transient and relative-norm-curve records that travel beside evaluation rows
   - Name each evaluation table as the shared pair of rows and its record
   - Declare the runtime envelope that holds a transient table next to its sequence access
 
@@ -77,7 +77,6 @@ class TransientEvaluationMetadata:
     artifact_root: str | None = None
     completed_run_config: Mapping[str, Any] | None = None
     completed_run_summary: Mapping[str, Any] | None = None
-    physical_split: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Hold the documents as read-only snapshots, whoever builds the record."""
@@ -89,7 +88,6 @@ class TransientEvaluationMetadata:
                 "scaling_state",
                 "completed_run_config",
                 "completed_run_summary",
-                "physical_split",
             ),
         )
 
@@ -102,18 +100,9 @@ class RelativeNormCurveMetadata:
     phase_label: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class MatchedPerformanceMetadata:
-    """Primary and optional separate comparison labels projected from the admitted lineage comparison."""
-
-    primary_comparison: str
-    separate_comparison: str | None = None
-
-
 SteadyTable = tables.AnalysisTable[SteadyEvaluationMetadata]
 TransientTable = tables.AnalysisTable[TransientEvaluationMetadata]
 RelativeNormCurve = tables.AnalysisTable[RelativeNormCurveMetadata]
-MatchedPerformanceTable = tables.AnalysisTable[MatchedPerformanceMetadata]
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@
 Responsibilities:
   - Check that pairs come from the Dataset manifest and the ID-test role alone, that every twin without a usable pair is counted
     with its reason, and the numbers of a group with and without pairs
+  - Check the table of a network and the solver per unit: shares, paired differences, twins that never dry and the design's distance
   - Check that every eligible OOD unit of both profiles belongs to exactly one of the five groups
   - Check that a case without a value keeps its row and its recorded reason, also in a comparison of steps, and that a
     republished Dataset is refused
@@ -21,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import matplotlib.pyplot as plt
@@ -33,6 +35,7 @@ from src import analysis, common, datasets, generation
 from src.analysis.evaluation import evaluation_ood as ood
 from src.analysis.evaluation import evaluation_panel as panel
 from src.analysis.evaluation import evaluation_prediction_validity as validity_contract
+from src.analysis.evaluation import evaluation_scores as scores
 from src.analysis.evaluation import evaluation_transient_session as session_module
 from tests.support.steady_evaluation import edited, steady_frame
 from tests.support.transient_evaluation import production_frame, sequence_record
@@ -92,9 +95,73 @@ def test_twins_pair_by_the_manifest_and_every_unusable_one_is_counted_with_its_r
     counts = ["Pairs", "Twin invalid, partner valid", "Without a pair"]
     assert list(summary.loc[("lentil", "Bed"), counts]) == [1, 1, 4]
     assert list(summary.loc[("chickpea", "Kinetics"), counts]) == [1, 0, 0]
-    # The recorded reasons are those of the missing errors, so a missing time to target does not take them over.
-    hours = ood.twin_pairs(manifest, tested.assign(hours=math.nan), moved.assign(hours=1.0), "hours")
-    assert set(hours["reason"]) == {ood.PARTNER_MISSING}
+    # A missing time has the reason its case holds, whatever the error of the case, and not that of the error.
+    unreached, lost = ood.TARGET_NOT_REACHED, ood.TARGET_LOST
+    known = tested.assign(hours=[1.0, math.nan, math.nan], hours_reason=np.array([None, lost, unreached], dtype=object))
+    own = moved.assign(hours=math.nan, hours_reason=np.array([unreached, *[None] * 3, lost, None, None], dtype=object))
+    ends, late = ood.twin_pairs(manifest, known, own, "hours")["reason"].tolist(), "Prediction lost before the target"
+    missing = [ood.PARTNER_MISSING, f"{ood.PARTNER_MISSING}: {late}", ood.PARTNER_MISSING]
+    assert ends == [f"{unreached} by the twin", *missing, f"{ood.TWIN_INVALID}: {late}", "twin not evaluated", f"{unreached} by the partner"]
+    # A lost prediction stays lost beside a reference that does not reach the target either.
+    sides = {"reference_target_status": ["not_reached", "not_reached"], "predicted_target_status": ["nonfinite", "reached"]}
+    assert ood._hours_reasons(pd.DataFrame(sides)).tolist() == [lost, unreached]
+
+
+def _write_score(path: Path, role: str, final: dict[str, tuple[float, float | None]], materials: tuple[str, ...], **identity: Any) -> None:
+    """
+    Write a score of a network with the ``final`` error and drying time per case, beside a solver with 0.1 points and 10 h everywhere.
+
+    A drying time of ``None`` is a target not reached, NaN a prediction lost before it.
+    """
+    rows = []
+    for (case, (error, hours)), material in zip(final.items(), materials, strict=True):
+        status = "not_reached" if hours is None else "nonfinite" if math.isnan(hours) else "reached"
+        network = {"valid": math.isfinite(error), "mean": 1.0, "final": error if math.isfinite(error) else 9.0, "predicted_drying_time_h": hours}
+        solver = {"valid": True, "mean": 0.1, "final": 0.1, "predicted_drying_time_h": 10.0}
+        ends = {"reference_drying_time_h": 10.0, "reference_target_status": "reached"}
+        network, solver = network | ends | {"predicted_target_status": status}, solver | ends | {"predicted_target_status": "reached"}
+        sides = {f"{prefix}{key}": value for prefix, side in (("", network), ("solver_", solver)) for key, value in side.items()}
+        rows.append({"case_id": case, "material": material, **sides})
+    source = {"dataset_id": "data", "dataset_digest": "digest"} | identity
+    scores.write_run_score(path, {"identity": {"role": role, "cases": {"datasets": [source]}}}, pd.DataFrame(rows), {})
+
+
+def test_a_score_with_the_solver_gives_per_unit_both_methods_and_their_differences_to_the_partners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    One twin errs by 0.6 points more than its partner, one is invalid, one never dries and one is lost after a valid reference.
+
+    Without the ID-test score no twin has a pair, and the one that never dries is counted all the same.
+    """
+    twins = [f"lentil-case_001{number}" for number in range(1, 5)]
+    entries = [_entry(f"case_001{number}", base="case_0001", unit="kappa_mean") for number in range(1, 5)]
+    manifest = _manifest(_entry("case_0001"), *entries, id_test=("lentil-case_0001",), parameter_ood=tuple(twins))
+    monkeypatch.setattr(ood, "_manifest", lambda *_identity: manifest)
+    moved = tmp_path / "data__parameter_ood__solver.json"
+    final = ((0.8, 13.0), (math.nan, math.nan), (0.4, None), (0.6, math.nan))
+    _write_score(moved, "parameter_ood", dict(zip(twins, final, strict=True)), ("lentil",) * 4)
+    (row,) = ood.score_units(moved).to_dict("records")
+    assert (row["Network: pairs [points]"], row[f"Network: {ood.TARGET_NOT_REACHED}"]) == (0, 1)
+    partner = tmp_path / "data__id_test__solver.json"
+    _write_score(partner, "id_test", {"lentil-case_0001": (0.2, 11.0)}, ("lentil",))
+    (row,) = ood.score_units(moved).to_dict("records")
+    assert (row["Cases"], row["Network: share within"], row["Network: q95 [points]"]) == (4, 0.25, math.inf)
+    assert (row["Network: pairs [points]"], row["Network: twin - partner [points]"]) == (3, pytest.approx(0.4))
+    assert (row["Network: pairs [h]"], row["Network: twin - partner [h]"], row[f"Network: {ood.TARGET_NOT_REACHED}"]) == (1, 2.0, 1)
+    assert (row["Solver: share within"], row["Solver: pairs [points]"], row["Solver: twin - partner [points]"]) == (1.0, 4, 0.0)
+    _write_score(partner, "id_test", {"lentil-case_0001": (0.2, 11.0)}, ("lentil",), dataset_digest="other")
+    with pytest.raises(ValueError, match="no ID-test score"):
+        ood.score_units(moved)
+
+    plan = common.paths.get_project_root() / "configs/02_datasets/transient_drying/lentil_chickpea__ood_kidney_bean.yaml"
+    distance = pd.DataFrame({"Mean": [2.0], "Mean, permeability and porosity": [1.5]}, index=["Kidney bean"])
+    monkeypatch.setattr(ood.material_distance, "plan_material_distances", {plan: SimpleNamespace(summary=distance)}.__getitem__)
+    foreign = tmp_path / "data__material_ood__solver.json"
+    name = datasets.dataset_plan.load_dataset_plan(plan)["name"]
+    _write_score(foreign, "material_ood", {"a": (0.2, 10.0), "b": (0.7, 10.0)}, ("kidney_bean",) * 2, dataset_id=name)
+    (row,) = ood.score_units(foreign).to_dict("records")
+    assert (row["Material"], row["Network: share within"], row["Distance to Train"]) == ("Kidney bean", 0.5, 2.0)
 
 
 def test_the_summary_gives_the_median_and_the_range_and_neither_without_a_pair() -> None:
@@ -154,15 +221,19 @@ def test_the_steady_error_of_a_case_is_its_own_objective_and_a_nonfinite_predict
     assert cases["reason"]["case-b"] == "full_prediction_support_contains_nonfinite_values"
 
 
-def test_the_time_to_target_has_an_error_only_where_both_sides_reach_it(tmp_path: Path) -> None:
-    reached = sequence_record("autonomous_full", "full", case_id="reached")
-    reached.target.update(reference_reached=True, reference_time_to_target=3.0)
-    records = (reached, sequence_record("autonomous_full", "full", case_id="censored"))
+def test_the_time_to_target_has_an_error_only_where_both_sides_reach_it_and_else_the_reason(tmp_path: Path) -> None:
+    """The prediction lost after the end of its reference keeps the finite error of the case."""
+    reached, lost = (sequence_record("autonomous_full", "full", case_id=name) for name in ("reached", "lost"))
+    for record in (reached, lost):
+        record.target.update(reference_reached=True, reference_time_to_target=3.0)
+    lost.target.update(predicted_available=False, predicted_reached=False, predicted_time_to_target=None)
+    records = (reached, sequence_record("autonomous_full", "full", case_id="censored"), lost)
     session = session_module.TransientEvaluationSession({"ID": production_frame(records, artifact_root=str(tmp_path / "artifact"))})
     cases = ood.transient_cases(session, "ID")
     assert cases["error"].notna().all()
     assert cases["hours"]["reached"] == 2.0  # predicted after 1 h, reached after 3 h
     assert math.isnan(cases["hours"]["censored"])
+    assert cases["hours_reason"].dropna().to_dict() == {"censored": ood.TARGET_NOT_REACHED, "lost": ood.TARGET_LOST}
     session.close()
 
 

@@ -101,8 +101,8 @@ def _draw_time_series_03() -> object:
     return plots.plot_sorption_residuals({"case 1": pd.DataFrame(rows)})
 
 
-def _history(stage: str, *, start_epoch: int = 0, pipeline: str = "a0") -> discovery.StageHistory:
-    """Return a four-epoch history validated twice per epoch at 10 steps per epoch."""
+def _history() -> discovery.TrainingHistory:
+    """Return a four-epoch history of 10 steps per epoch, validated inside every epoch, whose rollout part begins after the second."""
     epochs = tuple({"epoch": float(epoch), "global_step": 10.0 * epoch, "train/loss_total": 1.0 / epoch} for epoch in range(1, 5))
     validations = tuple(
         {
@@ -114,30 +114,26 @@ def _history(stage: str, *, start_epoch: int = 0, pipeline: str = "a0") -> disco
         }
         for epoch in range(1, 5)
     )
-    return discovery.StageHistory(
-        run_name=f"{pipeline}-{stage}",
-        stage=stage,
+    return discovery.TrainingHistory(
+        run_name="run",
         model_family="fno",
-        pipeline=pipeline,
-        start_epoch=start_epoch,
         objective_id="rmse",
         objective_direction="minimize",
         selected_point=40,
         epochs=epochs,
         validations=validations,
+        rollout_start=2.0,
     )
 
 
 def _draw_time_series_08() -> object:
-    histories = {"A0": _history("A0"), "B": _history("B", start_epoch=2)}
-    return training.plot_training_curves(histories)
+    return training.plot_training_curves({"FNO": _history()})
 
 
 def _draw_time_series_09() -> object:
-    trials = [(0, "completed", 0.5, 0.5), (1, "pruned", 0.9, 0.5), (2, "completed", 0.4, 0.4), (3, "diverged", None, 0.4), (4, "completed", 0.3, 0.3)]
-    counts = {status: sum(trial[1] == status for trial in trials) for status in {trial[1] for trial in trials}}
+    trials = [(0, "scored", 0.5, 0.5), (1, "scored", 0.9, 0.5), (2, "scored", 0.4, 0.4), (3, "diverged", None, 0.4), (4, "scored", 0.3, 0.3)]
     return training.plot_study_curve(
-        discovery.StudySummary("study", "rmse", "minimize", counts, tuple(discovery.StudyTrial(*trial) for trial in trials))
+        discovery.StudySummary("study", {"scored": 4, "diverged": 1}, tuple(discovery.StudyTrial(*trial) for trial in trials), 0.49)
     )
 
 
@@ -148,17 +144,6 @@ def _draw_line_relationship_01() -> object:
 
 def _draw_line_relationship_02() -> object:
     return plots.plot_derivative_difference(steady.compare_derivatives(_reference()))
-
-
-def _draw_line_relationship_05() -> object:
-    rows = [
-        (material, architecture, size, seed, scale * factor * jitter / size**0.5)
-        for material, scale in (("lentil", 1.0), ("chickpea", 1.5))
-        for architecture, factor in (("fno", 1.0), ("pi-fno", 0.7))
-        for size in (16, 32, 64)
-        for seed, jitter in ((1, 0.9), (2, 1.1))
-    ]
-    return training.plot_learning_curve(pd.DataFrame(rows, columns=list(training.LEARNING_CURVE_COLUMNS)), error_label="Relative L2 [-]")
 
 
 def _draw_line_relationship_06() -> object:
@@ -208,10 +193,12 @@ def _draw_spectral_04() -> object:
 
 def _draw_table_03() -> object:
     crops = pd.MultiIndex.from_product([("fc", "fd"), (0, 1, 2)], names=["backend", "crop"])
-    shares = pd.DataFrame([[0.5, 0.1, 0.05, 0.005, 1e-3, 9e-4]], index=["case 1"], columns=crops)
-    modes = pd.MultiIndex.from_product([("48 x 48", "64 x 64"), (0.0, 0.05, 0.1)], names=["modes", "padding"])
+    grids = pd.MultiIndex.from_product([[*sources.TRAINING_GRIDS], ["case 1"]], names=["stride", "case"])
+    shares = pd.DataFrame([[0.5, 0.1, 0.05, 0.005, 1e-3, 9e-4]] * len(grids), index=grids, columns=crops)
+    modes = pd.MultiIndex.from_product([("30 x 48", "40 x 64"), (0.0, 0.06, 0.1)], names=["modes", "padding"])
     approximation = pd.DataFrame([[0.09, 0.02, 0.02, 0.08, 0.006, 0.007]], index=["case 1"], columns=modes)
-    return summary.steady_decisions(shares=shares, approximation=approximation, solver=pd.DataFrame({"mirror": [1e-13]}), walls=(None, 0.98, 0.0))
+    solver = pd.DataFrame({"mirror": 1e-13}, index=grids).reset_index()
+    return summary.steady_decisions(shares=shares, approximation=approximation, solver=solver, walls=(None, 0.98, 0.0))
 
 
 def _draw_table_04() -> object:
@@ -236,7 +223,6 @@ ENTRIES: Final[tuple[CatalogPlot, ...]] = (
     CatalogPlot(
         "line-relationship_02", "Derivative difference by boundary band", (f"{_PLOTS}.plot_derivative_difference",), _draw_line_relationship_02
     ),
-    CatalogPlot("line-relationship_05", "Learning curve", (f"{_TRAINING}.plot_learning_curve",), _draw_line_relationship_05),
     CatalogPlot("line-relationship_06", "Break-even", (f"{_TRAINING}.plot_break_even",), _draw_line_relationship_06),
     CatalogPlot("line-relationship_07", "Measured profile with solution and range", (f"{_PLOTS}.plot_measured_column",), _draw_line_relationship_07),
     CatalogPlot("scatter-parity_02", "Reference residual terms", (f"{_PLOTS}.plot_reference_terms",), _draw_scatter_parity_02),

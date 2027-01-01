@@ -78,8 +78,8 @@ def test_unique_labels_keep_unique_bases_and_pick_facets_in_order() -> None:
 
 
 def test_unique_labels_show_only_tokens_that_differ_even_in_the_middle() -> None:
-    first = "exp/fno_h64__lr-1__seed-9__ep-2__k-4__sch-cosine__b-a1__rollout-4"
-    second = "exp/fno_h64__lr-1__seed-9__ep-2__k-4__sch-cosine__rev-wandb-pages__b-a1__rollout-4"
+    first = "exp/fno_h64__lr-1__seed-9__n-2__k-4__sch-cosine__b-a1__horizon-4"
+    second = "exp/fno_h64__lr-1__seed-9__n-2__k-4__sch-cosine__rev-wandb-pages__b-a1__horizon-4"
     labels = display_labels.unique_display_labels(["m", "m"], [(first,), (second,)])
     assert labels[1] == "m · rev-wandb-pages"
     labels = display_labels.unique_display_labels(["m", "m"], [("exp/a__seed-1__x",), ("exp/a__seed-2__x",)])

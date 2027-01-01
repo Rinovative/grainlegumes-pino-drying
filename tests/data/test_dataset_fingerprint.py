@@ -110,7 +110,6 @@ def _loaders(root: Path, task: domain.tasks.spec.TaskSpec, train: str, additiona
         storage_root=root,
         train_subset=None,
         flow_reference="pressure",
-        inlet_pressure="inlet_row",
         units_per_update=2,
         memory_batch=2,
         evaluation_batch_size=2,

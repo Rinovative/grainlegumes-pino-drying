@@ -35,9 +35,9 @@ from src import datasets, domain
 from src.domain.physics import domain_physics_transient_drying as drying
 from src.learning.models import learning_models_factory as model_factory
 from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec, material_inputs, times_agree
-from src.learning.transient.learning_transient_rollout import autonomous_rollout, self_fed_rollout
+from src.learning.transient.learning_transient_rollout import autonomous_rollout, self_fed_rollout, teacher_forced_rollout
 from src.learning.transient.learning_transient_scaling import fit_transient_scaling
-from src.learning.transient.learning_transient_tensorizer import TransientTensorizer
+from src.learning.transient.learning_transient_tensorizer import AdmittedScaling, TransientTensorizer
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -141,6 +141,19 @@ def _batch(rollout_length: int = 1, *, dt: float = 1.0, start_h: float = 0.0) ->
     return _chain_batch(start_h + torch.arange(rollout_length + 1, dtype=torch.float64).reshape(1, -1) * dt)
 
 
+def _fed(tensorizer: TransientTensorizer, raw: dict[str, Any]) -> torch.Tensor:
+    """Return the inputs ``[L, C, Y, X]`` that teacher forcing feeds a stateless network over the one chain of ``raw``."""
+    seen: list[torch.Tensor] = []
+
+    class _Record(torch.nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            seen.append(value)
+            return torch.zeros_like(value[:, :4])
+
+    teacher_forced_rollout(_Record(), tensorizer.tensorize(raw), tensorizer, model_kind="fno")
+    return seen[0]
+
+
 @pytest.mark.parametrize(
     ("temporal", "tail"),
     [("none", ("dt",)), ("normalized_current_time", ("dt", "normalized_current_time"))],
@@ -177,14 +190,14 @@ def test_every_combination_of_model_inputs_trains_one_self_fed_step(pressure: bo
     raw["static"] = torch.linspace(1.0, 600.0, 7).view(1, 7, 1, 1).expand(1, 7, 12, 12)
     tensorizer = TransientTensorizer(spec, transient_scaling(view, state_std=100.0, **changes))
     batch = tensorizer.tensorize(raw)
-    base = TransientTensorizer(tensorizer_spec(), transient_scaling(view, state_std=100.0)).tensorize(raw)
+    fed, base = _fed(tensorizer, raw), _fed(TransientTensorizer(tensorizer_spec(), transient_scaling(view, state_std=100.0)), raw)
     base_names = tensorizer_spec().model_channel_names
     for position, name in enumerate(spec.model_channel_names):
         if name in base_names:
-            assert torch.equal(batch.sequence_input[:, :, position], base.sequence_input[:, :, base_names.index(name)]), name
+            assert torch.equal(fed[:, position], base[:, base_names.index(name)]), name
     assert torch.equal(batch.static, raw["static"])
 
-    config = configs.resolve(configs.transient_stage_a_only_config() | {"model_inputs": changes})
+    config = configs.resolve(configs.transient_config() | {"model_inputs": changes})
     assert config["model"]["params"]["in_channels"] == len(fields) + 1
     model = model_factory.build_model(config, device=torch.device("cpu"))
     rollout = self_fed_rollout(model, batch, tensorizer, model_kind="fno")
@@ -195,19 +208,15 @@ def test_every_combination_of_model_inputs_trains_one_self_fed_step(pressure: bo
 
 @pytest.mark.parametrize("dt", [0.25, 1.0])
 def test_tensorizer_feeds_dt_in_hours_unscaled_to_every_assembled_step(dt: float) -> None:
-    """One-step and teacher-forced inputs carry the item's step in hours, unscaled, in the dt channel."""
+    """Teacher-forced inputs carry the item's step in hours, unscaled, in the dt channel, beside the stored state and time of each transition."""
     artifact = _artifact()
-    tensorizer = TransientTensorizer(_spec(), artifact)
-    one_step = tensorizer.tensorize(_batch(dt=dt))
-    rollout = tensorizer.tensorize(_batch(3, dt=dt))
-    index = _spec().model_channel_names.index("dt")
+    raw = _batch(3, dt=dt)
+    fed = _fed(TransientTensorizer(_spec(), artifact), raw)
 
-    assert one_step.step_input.shape == (1, len(_BASE_FIELDS) + 2, 2, 2)
-    assert rollout.sequence_input.shape == (1, 3, len(_BASE_FIELDS) + 2, 2, 2)
-    assert torch.equal(rollout.sequence_input[:, :, index], torch.full((1, 3, 2, 2), dt))
-    assert torch.equal(one_step.step_input[:, index], torch.full((1, 2, 2), dt))
-    assert torch.equal(rollout.sequence_input[:, 1, 0:4], artifact.encode_state(rollout.next_state[:, 0]))
-    torch.testing.assert_close(rollout.sequence_input[:, 2, -1], torch.full((1, 2, 2), 2.0 * dt / artifact.regular_horizon))
+    assert fed.shape == (3, len(_BASE_FIELDS) + 2, 2, 2)
+    assert torch.equal(fed[:, _spec().model_channel_names.index("dt")], torch.full((3, 2, 2), dt))
+    assert torch.equal(fed[1:2, 0:4], artifact.encode_state(raw["next_state"][:, 0]))
+    torch.testing.assert_close(fed[2, -1], torch.full((2, 2), 2.0 * dt / artifact.regular_horizon))
 
 
 @pytest.mark.parametrize(("step", "sums_exact"), [(0.1, False), (0.25, True)])
@@ -269,11 +278,11 @@ def test_endpoints_and_step_means_remain_independent_features() -> None:
     """Each boundary field moves only its own channel."""
     tensorizer = TransientTensorizer(_spec(), _artifact())
     names = _spec().model_channel_names
-    base_input = tensorizer.tensorize(_batch()).step_input
+    base_input = _fed(tensorizer, _batch())
     for field in ("T_in_bc_t_n", "T_in_bc_t_n_plus_1", "T_in_bc_step_mean", "omega_in_bc_step_mean"):
         changed = _batch()
         changed["boundary"][0, 0, _BOUNDARY.index(field)] += 2.0
-        changed_input = tensorizer.tensorize(changed).step_input
+        changed_input = _fed(tensorizer, changed)
         moved = {name for position, name in enumerate(names) if not torch.equal(base_input[:, position], changed_input[:, position])}
         assert moved == {field}
 
@@ -405,8 +414,8 @@ def test_a_stored_scalar_outside_the_domain_of_its_transform_is_refused() -> Non
     """A non-positive rate has no logarithm and is refused, never floored."""
     raw = _batch()
     raw["scalars"][0, 0] = 0.0
-    with pytest.raises(ValueError, match="transformed scalar conditioning"):
-        TransientTensorizer(_spec(), _artifact()).tensorize(raw)
+    with pytest.raises(ValueError, match="transformed scalars"):
+        TransientTensorizer(_spec(), AdmittedScaling.of(_artifact())).tensorize(raw)
 
 
 def _equilibrium_tensorizer() -> tuple[TransientTensorizer, list[int]]:
@@ -458,7 +467,7 @@ def test_self_fed_gradient_reaches_an_earlier_state_only_through_the_state_chann
     raw = _batch(3)
     temperature, phi = (293.15, 293.15, 293.15, -1.0e38), (1.0e-6, 0.998, 0.9995, 0.999)
     raw["state"] = torch.tensor([temperature, phi, (90.0,) * 4, (95.0,) * 4]).view(1, 4, 2, 2)
-    batch = tensorizer.tensorize(raw)
+    batch, first_input = tensorizer.tensorize(raw), _fed(tensorizer, raw)[:1]
 
     class _HoldState(torch.nn.Module):
         def __init__(self) -> None:
@@ -466,7 +475,7 @@ def test_self_fed_gradient_reaches_an_earlier_state_only_through_the_state_chann
             self.offset = torch.nn.Parameter(torch.zeros(2, 2))
 
         def forward(self, value: torch.Tensor) -> torch.Tensor:
-            change = value - batch.step_input
+            change = value - first_input
             step = self.offset + 0.5 * change[:, _PHI_INDEX] + change[:, positions].sum(dim=1)
             still = torch.zeros_like(step)
             return torch.stack((still, step, still, still), dim=1)
@@ -568,7 +577,7 @@ def test_zero_delta_reconstruction_is_exact_and_differentiable() -> None:
     current = _batch()["state"].clone().requires_grad_(True)
     scaled_delta = torch.zeros_like(current, requires_grad=True)
 
-    physical = tensorizer.reconstruct_next_state(current, scaled_delta)
+    physical, _ = tensorizer.reconstruct_next_state_diagnostic(current, scaled_delta)
     assert torch.equal(physical, current)
     physical.sum().backward()
     assert current.grad is not None

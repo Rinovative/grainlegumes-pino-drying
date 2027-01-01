@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check that sampling durations convert to model-call counts per step and refuse partial steps
-  - Check the exact sampling keys per mode
+  - Check the exact sampling keys per mode and the consecutive windows of a chain
   - Check boundary rows against the schedule at both endpoints and its exact step mean
   - Check that a stored case has a regular clock its schedule covers, a complete later exact stop and contract shapes
 
@@ -23,41 +23,40 @@ from src.datasets.contracts import dataset_contracts_transient as contract
 
 
 def test_rollout_window_hours_convert_per_model_step() -> None:
-    """The same hours give four times the calls at 15 min as at 1 h."""
-    authored = {"mode": "rollout_window", "rollout_length_h": 8, "window_stride_h": 8.0, "window_offset_h": 0}
-    spec = contract.TransientSamplingSpec.from_mapping(authored)
-    assert spec.as_dict() == {"mode": "rollout_window", "rollout_length_h": 8.0, "window_stride_h": 8.0, "window_offset_h": 0.0}
-    assert spec.counts(1.0) == contract.TransientWindowCounts(rollout_length=8, window_stride=8, window_offset=0)
-    assert spec.counts(0.25) == contract.TransientWindowCounts(rollout_length=32, window_stride=32, window_offset=0)
-    assert spec.windows(40, 0.25) == ((0, 32), (8, 32))
-    with pytest.raises(ValueError, match="non-negative duration"):
-        contract.TransientSamplingSpec.from_mapping({**authored, "window_offset_h": -1.0})
+    """The same hours give four times the calls at 15 min as at 1 h, and one call at a step longer than the window."""
+    spec = contract.TransientSamplingSpec.from_mapping({"mode": "rollout_window", "rollout_length_h": 2})
+    assert spec.as_dict() == {"mode": "rollout_window", "rollout_length_h": 2.0}
+    assert [spec.window_calls(step) for step in (0.25, 1.0, 4.0)] == [8, 2, 1]
+
+
+def test_consecutive_windows_cover_a_chain_once_with_a_shorter_rest() -> None:
+    """Every transition lies in exactly one window; a chain shorter than the window forms one."""
+    assert contract.consecutive_windows(70, window=32) == ((0, 32), (32, 32), (64, 6))
+    assert contract.consecutive_windows(20, window=32) == ((0, 20),)
 
 
 def test_trajectory_and_one_step_keys() -> None:
-    """Trajectory sampling takes only an optional rollout length; one-step sampling takes none."""
-    assert contract.TransientSamplingSpec.from_mapping({"mode": "trajectory", "rollout_length_h": 2}).counts(0.5).rollout_length == 4
-    assert contract.EVALUATION_SAMPLING.counts(1.0) == contract.TransientWindowCounts(None, None, None)
-    with pytest.raises(ValueError, match="Transient sampling keys must be exactly"):
+    """Trajectory sampling takes an optional rollout length, a rollout window needs one and one-step sampling takes none."""
+    assert contract.TransientSamplingSpec.from_mapping({"mode": "trajectory", "rollout_length_h": 2}).window_calls(0.5) == 4
+    assert contract.EVALUATION_SAMPLING.window_calls(1.0) is None
+    with pytest.raises(ValueError, match="accepts mode and rollout_length_h only"):
         contract.TransientSamplingSpec.from_mapping({"mode": "trajectory", "rollout_length": 2})
-    with pytest.raises(ValueError, match="does not accept rollout window settings"):
-        contract.TransientSamplingSpec(mode="one_step_transition", rollout_length_h=2.0)
-    with pytest.raises(ValueError, match="requires rollout_length_h, window_stride_h and window_offset_h"):
-        contract.TransientSamplingSpec(mode="rollout_window", rollout_length_h=2.0)
+    for mode, length in (("one_step_transition", 2.0), ("rollout_window", None)):
+        with pytest.raises(ValueError, match="rollout_length_h is required by rollout_window"):
+            contract.TransientSamplingSpec.from_mapping({"mode": mode, "rollout_length_h": length})
 
 
 @pytest.mark.parametrize(
     ("authored", "match"),
     [
-        ({"mode": "trajectory", "rollout_length_h": 1.5}, "not a whole multiple"),
+        ({"mode": "rollout_window", "rollout_length_h": 1.5}, "not a whole multiple"),
         ({"mode": "trajectory", "rollout_length_h": 1.0}, "fewer than two model steps"),
-        ({"mode": "rollout_window", "rollout_length_h": 2.0, "window_stride_h": 4e-7, "window_offset_h": 0.0}, "shorter than the model step"),
     ],
 )
-def test_counts_refuse_partial_steps_short_rollouts_and_sub_step_strides(authored: dict[str, object], match: str) -> None:
-    """A duration that is not whole steps, a one-call rollout, or a stride below one step fail closed at a one-hour step."""
+def test_window_calls_refuse_partial_steps_and_a_one_call_memory_window(authored: dict[str, object], match: str) -> None:
+    """A window that is not whole steps or a memory window of one call fails closed at a one-hour step."""
     with pytest.raises(ValueError, match=match):
-        contract.TransientSamplingSpec.from_mapping(authored).counts(1.0)
+        contract.TransientSamplingSpec.from_mapping(authored).window_calls(1.0)
 
 
 def test_boundary_rows_hold_endpoints_ambient_and_exact_step_mean() -> None:

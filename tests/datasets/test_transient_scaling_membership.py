@@ -7,7 +7,7 @@ Responsibilities:
   - Require an identity-bound scaler cache hit to restore the identical fitted evidence for another model-step list
     and sampling, since scaling is step-independent
   - Fit a ``train_subset`` run on its Train prefix only and record the subset in the split
-  - Fit the increment deviation of A0's start-state noise on the Train cases only
+  - Fit the increment deviation of the start-state noise on the Train cases only
 
 Design principles:
   - Each held-out case moves every checked group's mean away from the Train-only value, so fitting any group on another
@@ -16,7 +16,7 @@ Design principles:
     call scaler code
 
 This module does NOT:
-  - Train models, judge physical accuracy, or cover scaler cache identity drift and restored-scaler handoff
+  - Train models, judge physical accuracy, or cover scaler cache identity drift and restored scalers
 """
 
 from __future__ import annotations

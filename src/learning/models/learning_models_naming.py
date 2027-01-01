@@ -1,14 +1,14 @@
 """Derive human architecture names from model configuration metadata.
 
 Responsibilities:
-  - Describe Fourier modes, hidden width, depth, domain padding and UNO spatial schedules
+  - Describe Fourier modes, hidden width, depth, domain padding and U shapes
   - Name every model parameter that deviates from its model-owned default
   - Reuse model-owned defaults without importing or constructing neural networks
   - Provide the one label for configuration filenames, run navigation and model views
 
 Design principles:
   - Labels describe architecture; exact saved identities detect scientific collisions
-  - Dataset membership, training seeds, losses and stages remain separate attributes
+  - Dataset membership, training seeds and losses remain separate attributes
   - Formatting is deterministic and never changes caller-owned configuration
 
 This module does NOT:
@@ -39,10 +39,10 @@ def architecture_label(config: Mapping[str, Any]) -> str:
     -------
     str
         Filename-safe kind, Fourier-mode, width, depth and domain-padding descriptor
-        (``_p0p1``; no padding is ``_p0``), plus the UNO and U-RNO scaling schedule and mode ratio
-        and one ``__<key>-<value>`` token per other parameter that differs from the
-        model default. UNO ratios are displayed to three decimals; full parameters
-        and exact identities remain in the saved config.
+        (``_p0p1``; no padding is ``_p0``), plus one ``__<key>-<value>`` token per other parameter
+        that differs from the model default. The UNO and U-RNO name their halvings and middle layers
+        instead of the depth (``_u2-3``, with end layers ``_u2-3-e``) and add their mode ratio to
+        three decimals; full parameters and exact identities remain in the saved config.
 
     """
     model = config["model"]
@@ -52,18 +52,17 @@ def architecture_label(config: Mapping[str, Any]) -> str:
     # Y before X for every kind, as the FNO and RNO n_modes order the grid axes.
     modes = (params["modes_y"], params["modes_x"]) if kind in factory.UNO_SCHEDULE_KINDS else params["n_modes"]
     number, text = common.names.number_token, common.names.text_token
-    label = f"{kind}_m{number(modes[0])}x{number(modes[1])}_h{number(params['hidden_channels'])}_l{number(params['n_layers'])}"
+    label = f"{kind}_m{number(modes[0])}x{number(modes[1])}_h{number(params['hidden_channels'])}"
+    if kind in factory.UNO_SCHEDULE_KINDS:
+        label += f"_u{number(params['halvings'])}-{number(params['middle_layers'])}{'-e' if params['end_layers'] else ''}"
+    else:
+        label += f"_l{number(params['n_layers'])}"
     padding = params["domain_padding"]
     label += f"_p{number(0 if padding is None else padding)}"  # a boolean or non-scalar padding raises ValueError
     named = set(_POSITIONAL_PARAMS)
     if kind in factory.UNO_SCHEDULE_KINDS:
-        scales = factory.resolve_uno_scalings(params["n_layers"], params.get("uno_scalings"))
-        tokens = []
-        for y, x in scales:  # one scaling per grid axis, y before x like the modes
-            a, b = (number(v).replace("p", "") for v in (y, x))  # 0.5, the only factor with a decimal, reads 05
-            tokens.append(a if y == x else f"{a}x{b}")
-        label += "_s" + "-".join(tokens) + "_r" + number(params.get("mode_ratio", 0.5), precision=3)
-        named.update({"uno_scalings", "mode_ratio"})
+        label += "_r" + number(params.get("mode_ratio", 0.5), precision=3)
+        named.update({"halvings", "middle_layers", "end_layers", "mode_ratio"})
     if kind == "rno":
         # The RNO accepts only the tanh candidate, so the value names no alternative.
         named.add("candidate_activation")

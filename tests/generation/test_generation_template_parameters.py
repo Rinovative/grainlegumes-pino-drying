@@ -6,7 +6,7 @@ Responsibilities:
   - Check that the configured humidity clip is the one the template writes out
 
 Design principles:
-  - Read dmodel.xml from the .mph zip with the standard library; no COMSOL and no unit library
+  - Read the parameters through the template contract; no COMSOL and no unit library
   - Convert only the few non-SI spellings the template uses, each explicitly
 
 This module does NOT:
@@ -15,7 +15,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import html
 import math
 import re
 import zipfile
@@ -26,6 +25,7 @@ import yaml
 
 from src import generation
 from src.generation.contracts import generation_contracts_profiles as profiles
+from src.generation.contracts import generation_contracts_templates as templates
 from src.generation.runtime import generation_runtime_comsol as comsol_service
 
 if TYPE_CHECKING:
@@ -39,19 +39,13 @@ _TO_SI: dict[str, tuple[str, Callable[[float], float]]] = {
     "°C": ("K", lambda value: value + 273.15),
     "mm": ("m", lambda value: value * 1.0e-3),
 }
-_EXPRESSION = re.compile(r'<expressions T="31" name="([^"]+)" expr="([^"]*)"')
 _QUANTITY = re.compile(r"([-+0-9.eE]+)(?:\[([^\]]+)\])?")
 
 
 def _template_parameters() -> dict[str, str]:
-    """Return the unescaped expression of every global parameter of the configured transient template."""
+    """Return the expression of every global parameter of the configured transient template."""
     template = yaml.safe_load(_PROFILE.read_text(encoding="utf-8"))["template"]
-    with zipfile.ZipFile(_REPOSITORY / template) as archive:
-        dmodel = archive.read("dmodel.xml").decode("utf-8")
-    # The global parameter table is the expression list of <ModelParam tag="param"> before its parameter-group list.
-    start = dmodel.index('<ModelParam tag="param"')
-    block = dmodel[start : dmodel.index("<ModelParamGroupList", start)]
-    return {name: html.unescape(expression) for name, expression in _EXPRESSION.findall(block)}
+    return templates.read_template_parameters(templates.resolve_template_identity(template, repository_root=_REPOSITORY))
 
 
 def test_every_passed_parameter_is_a_global_parameter_of_the_template() -> None:

@@ -1,10 +1,9 @@
 """Protect read-only persisted Evaluation run discovery.
 
 Responsibilities:
-  - Check persisted run catalogs, task-aware workspace dispatch, stage lineage, and comparison
-    admission
-  - Check that an unfinished or broken A1, the recorded one or one with its own k, is an issue of its own leaf alone
-  - Check the stage-history read after run admission and the study-summary read
+  - Check persisted run catalogs, task-aware workspace dispatch, and comparison admission
+  - Check that an unfinished or broken drying run is an issue of its own leaf alone, and that a run states its rollout part
+  - Check the training-history read after run admission, with the start of the rollout part, and the study-summary read
   - Check that a transient run is one catalog entry per evaluated step whose step and mode reach the single and comparison
     loads, and that runs evaluated at different steps of one Evaluation configuration pass the compatibility check
   - Check that one run compared at two steps is named by each Δt once, in its label and in the label the panel shows, and
@@ -30,12 +29,11 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import ipywidgets as widgets
 import pytest
 import yaml
-from support import configs
 from support.synthetic_task import synthetic_split_payload
 
 from src import analysis, common
@@ -43,18 +41,10 @@ from src.analysis.artifacts import analysis_artifact_contracts as artifact_contr
 from src.analysis.evaluation import evaluation_run_discovery as discovery
 from src.analysis.evaluation import evaluation_selection as selection
 from src.analysis.evaluation import evaluation_workspace as workspace
-from src.experiments import experiments_run_identity as identity
-from src.learning.training import learning_training_history as training_history
+from src.learning.training import learning_training_history as epoch_history
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
-
-
-@pytest.fixture(autouse=True)
-def _metadata_config_admission(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use compact saved metadata while retaining exact parent content checks."""
-    monkeypatch.setattr(identity.config_loader, "validate_resolved_config", lambda config: config)
-    monkeypatch.setattr(identity.training_checkpoint, "config_digest", identity.resolved_config_digest)
+    from collections.abc import Iterator, Mapping
 
 
 @pytest.fixture
@@ -83,9 +73,7 @@ def _write_run(
     run_name: str | None = None,
     status: str = "completed",
     updated_at: str = "2026-01-01T00:00:00+00:00",
-    stage: str | None = None,
-    comparison_arm: str | None = None,
-    branch_id: str | None = None,
+    normal_share: float = 1.0,
     artifact: bool = False,
     evaluation: dict[str, Any] | None = None,
     family: str | None = None,
@@ -94,11 +82,9 @@ def _write_run(
     split: bool = True,
     physics: bool | None = False,
     model_kind: str | None = "fno",
-    a0_run_name: str | None = None,
     time_steps_h: list[float] | None = None,
 ) -> Path:
     """Write one compact persisted leaf; its saved split holds the ID Dataset plus one additional OOD part unless ``split`` is false."""
-    stage_id = comparison_arm if comparison_arm in {"a0", "b", "a1"} else "a0" if stage == "a" else "b" if stage == "b" else "single"
     layout = {
         "task": task,
         "dataset": "dataset-id",
@@ -107,14 +93,10 @@ def _write_run(
         "model_label": "fno_m2x2_h4_l1",
         "seed": seed,
         "revision": None,
-        "budget_epochs": 3,
+        "length": 12,
         "units_per_update": 2,
         "schedule": "cosine",
-        "stage": stage_id,
-        "pair": f"pair-{(branch_id or 'b' * 16)[:4]}" if stage_id in {"b", "a1"} else None,
         "trial": trial,
-        "a0_id": "a" * 16,
-        "branch_id": (branch_id or "b" * 16) if stage_id in {"b", "a1"} else None,
     }
     run_dir = common.paths.resolve_config_run_dir({"run": {"layout": layout}, "paths": {"output_root": str(root)}})
     run_dir.mkdir(parents=True)
@@ -138,14 +120,8 @@ def _write_run(
         config["loss"] = {"physics": {"enabled": physics}}
     if evaluation is not None:
         config["evaluation"] = evaluation
-    if stage is not None or comparison_arm is not None or a0_run_name is not None:
-        config["training"] = {}
-        if stage is not None:
-            config["training"]["stage"] = stage
-        if comparison_arm is not None:
-            config["training"]["comparison_arm"] = comparison_arm
-        if a0_run_name is not None:
-            config["training"]["teacher_handoff"] = {"source_run_name": a0_run_name}
+    if task == "transient_drying":
+        config["training"] = {"length": 12, "normal_share": normal_share, "rollout": {"length_h": 32}}
     (run_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     (run_dir / "summary.json").write_text(
         json.dumps(
@@ -157,8 +133,6 @@ def _write_run(
                 "effective_config_digest": "e" * 64,
                 "best_checkpoint_sha256": hashlib.sha256(b"best").hexdigest(),
                 "config_sha256": common.serialization.file_sha256(run_dir / "config.yaml"),
-                "checkpoint_identity": {"effective_config_digest": identity.resolved_config_digest(config)},
-                "run_identity": {"resolved_config_sha256": identity.resolved_config_digest(config)},
             }
         ),
         encoding="utf-8",
@@ -184,52 +158,6 @@ def _write_run(
             }
             (artifact_root / "artifact_provenance.json").write_text(json.dumps(marker), encoding="utf-8")
     return run_dir
-
-
-def _write_parent(
-    root: Path,
-    *,
-    label: str,
-    children: dict[str, Path],
-) -> str:
-    """Write one exact matched A0/B/A1 branch parent while leaving shared A0 unowned."""
-    branch_config = yaml.safe_load((children["stage_b"] / "config.yaml").read_text())
-    layout = branch_config["run"]["layout"]
-    child_records: dict[str, dict[str, str]] = {}
-    for role, child_path in children.items():
-        config = yaml.safe_load((child_path / "config.yaml").read_text())
-        child_records[role] = {
-            "run_name": config["run"]["name"],
-            "path": "../a0" if role == "stage_a0" else role.removeprefix("stage_"),
-            "semantic_config_sha256": identity.resolved_config_digest(config),
-        }
-    payload = {
-        "schema_kind": identity.EXPERIMENT_RECORD_SCHEMA_KIND,
-        "topology": "a0_to_b_and_a1",
-        "task": "transient_drying",
-        "parent_label": label,
-        "layout": layout,
-        "seed": 17,
-        "authored_config": {"path": "synthetic.yaml", "basename": "synthetic.yaml", "sha256": "a" * 64},
-        "dataset_identity": identity.dataset_identity_evidence(branch_config),
-        "children": child_records,
-        "handoff": {
-            "source_run_name": child_records["stage_a0"]["run_name"],
-            "target_run_names": [child_records[role]["run_name"] for role in children if role != "stage_a0"],
-            "initialization": "a0_best_full_common_fresh_controller",
-        },
-    }
-    record = {
-        **payload,
-        "parent_identity_sha256": common.serialization.canonical_json_sha256(
-            {key: value for key, value in payload.items() if key not in {"authored_config", "source_repository"}}
-        ),
-        "source_repository": {"commit": None, "dirty": None},
-    }
-    path = identity.experiment_record_path(record, output_root=root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record), encoding="utf-8")
-    return record["parent_identity_sha256"]
 
 
 # What each task's prepared view offers the shared selection.
@@ -273,44 +201,22 @@ def _recorded_loads(monkeypatch: pytest.MonkeyPatch, workflow: type[Any] = _Load
     return loads
 
 
-def test_discovers_branch_and_shared_a0_with_exact_identity(tmp_path: Path) -> None:
-    """Admit shared A0 independently and bind branch children, with their stages and the A0 they name, to their exact parent."""
-    stage_a, stage_b, stage_a1 = (
-        _write_run(
-            tmp_path,
-            leaf=f"storage-{arm}",
-            family="shared",
-            run_name=f"scientific-{arm}",
-            comparison_arm=arm,
-            a0_run_name=None if arm == "a0" else "scientific-a0",
-        )
-        for arm in ("a0", "b", "a1")
-    )
-    legacy = _write_run(tmp_path, leaf="opaque-legacy", task="steady_flow", run_name="exact-steady")
-    parent_identity = _write_parent(
-        tmp_path,
-        label="concise-parent",
-        children={"stage_a0": stage_a, "stage_b": stage_b, "stage_a1": stage_a1},
-    )
+def test_a_run_is_one_entry_with_its_saved_rollout_part(tmp_path: Path) -> None:
+    """A drying run is listed once like a flow run, with the rollout its config states; a flow run has none."""
+    paths = {
+        "half": _write_run(tmp_path, leaf="half", normal_share=0.5),
+        "plain": _write_run(tmp_path, leaf="plain"),
+        "steady": _write_run(tmp_path, leaf="steady", task="steady_flow"),
+    }
 
     catalog = discovery.discover_evaluation_runs(tmp_path)
 
     assert catalog.issues == ()
-    assert {run.run_name: (run.stage, run.a0_run_name, run.parent_identity_sha256) for run in catalog.runs} == {
-        "scientific-a0": ("A0", None, None),
-        "scientific-b": ("B", "scientific-a0", parent_identity),
-        "scientific-a1": ("A1", "scientific-a0", parent_identity),
-        "exact-steady": (None, None, None),
+    assert {run.run_dir: run.rollout for run in catalog.runs} == {
+        paths["half"].resolve(): "rollout 50 %, 32 h",
+        paths["plain"].resolve(): "no rollout",
+        paths["steady"].resolve(): None,
     }
-    assert len(catalog.groups) == len({"branch-parent", "shared-a0", "independent-run"})
-    grouped = next(group for group in catalog.groups if group.identity_sha256 == parent_identity)
-    assert {item.run_name for item in grouped.children} == {"scientific-b", "scientific-a1"}
-    legacy_record = next(item for item in catalog.runs if item.run_name == "exact-steady")
-    assert legacy_record.run_dir == legacy.resolve()
-    assert legacy_record.parent_identity_sha256 is None
-    assert legacy_record.dataset_id == "dataset-id"
-    assert legacy_record.identity_format == "independent"
-    assert len(next(group for group in catalog.groups if legacy_record in group.children).children) == 1
 
 
 def test_failed_runs_remain_visible_and_artifacts_report_missing_or_available(
@@ -389,7 +295,7 @@ def test_selection_state_synchronizes_cross_experiment_task_and_artifact_coordin
     changes: list[frozenset[str]] = []
     state.observe(lambda _before, _after, changed: changes.append(changed))
 
-    state.select_catalog_runs((str(first.resolve()), str(second.resolve())))  # the catalog keys of runs without an evaluated step
+    state.select_runs((str(first.resolve()), str(second.resolve())))  # the catalog keys of runs without an evaluated step
     state.select_scope("single")
     state.bind_capabilities(
         selection.EvaluationViewCapabilities(
@@ -403,7 +309,6 @@ def test_selection_state_synchronizes_cross_experiment_task_and_artifact_coordin
     )
 
     assert state.selection.task == "transient_drying"
-    assert len(state.selection.experiment_identities) == 2
     assert state.selection.run_dirs == (first.resolve(), second.resolve())
     assert state.selection.scope == "single"
     assert state.selection.case_id == "case-a"
@@ -413,10 +318,9 @@ def test_selection_state_synchronizes_cross_experiment_task_and_artifact_coordin
     with pytest.raises(ValueError, match="unavailable"):
         state.select_physical_time(2.0)
 
-    steady_group = next(group for group in catalog.groups if any(run.run_dir == steady.resolve() for run in group.children))
     state.select_artifact_role("material_ood")
-    state.select_experiment(steady_group.identity_sha256)
-    assert state.selection.artifact_role == "id"  # an experiment of another task starts at its ID role
+    state.select_runs((str(steady.resolve()),))
+    assert state.selection.artifact_role == "id"  # a run of another task starts at its ID role
     state.bind_capabilities(
         selection.EvaluationViewCapabilities(
             task="steady_flow",
@@ -429,7 +333,9 @@ def test_selection_state_synchronizes_cross_experiment_task_and_artifact_coordin
     assert state.selection.horizon is None
 
 
-def test_a_stage_is_generating_only_under_an_active_writer_and_never_hides_a_ready_artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_staged_artifact_is_generating_only_under_an_active_writer_and_never_hides_a_ready_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Without a complete artifact a private stage is generating or, once its writer is gone, invalid; a complete one stays ready beside it."""
     staged = _write_run(tmp_path, leaf="staged")
     complete = _write_run(tmp_path, leaf="complete", artifact=True)
@@ -501,139 +407,15 @@ def test_workspace_discovers_once_and_renders_missing_artifacts_without_inferenc
     assert loads == []  # a missing artifact triggers neither loading nor inference
 
 
-def test_comparison_workspace_admits_exact_a0_a1_b_stage_semantics(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Let the workflow validate one exact three-arm transient comparison."""
-    experiments_root = tmp_path / "03_experiments"
-    arms = {
-        arm: _write_run(experiments_root, leaf=arm, family="three-arm", run_name=f"scientific-{arm}", comparison_arm=arm, artifact=True)
-        for arm in ("a0", "a1", "b")
-    }
-    _write_parent(experiments_root, label="three-arm-parent", children={f"stage_{arm}": arms[arm] for arm in ("a0", "b", "a1")})
-    loads = _recorded_loads(monkeypatch)
-    prepared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=experiments_root)
-    controller = prepared._controller
-    assert controller is not None
-
-    run_dirs = tuple(path.resolve() for path in arms.values())
-    controller.runs.select([str(path) for path in run_dirs])
-
-    assert tuple(loads[-1].run_dirs) == run_dirs
-    assert prepared.selection_state is not None
-    assert prepared.selection_state.selection.run_dirs == run_dirs
-    assert controller.view.status.level == "normal"
-    prepared.close()
-
-
-def test_two_matched_branches_share_one_independent_a0_without_parent_conflicts(tmp_path: Path) -> None:
-    """Keep two matched A1/B budgets as distinct branches from the exact shared A0."""
-    experiments_root = tmp_path / "03_experiments"
-    experiment = "shared-budget-comparison"
-    stage_a0 = _write_run(
-        experiments_root,
-        leaf="a0",
-        family=experiment,
-        run_name="shared-a0",
-        comparison_arm="a0",
-    )
-    branches = {
-        token: {
-            arm: _write_run(
-                experiments_root,
-                leaf=f"{token}-{arm}",
-                family=experiment,
-                run_name=f"{token}-branch-{arm}",
-                comparison_arm=arm,
-                branch_id=branch_id,
-            )
-            for arm in ("b", "a1")
-        }
-        for token, branch_id in (("first", "1" * 16), ("second", "2" * 16))
-    }
-    parents = {
-        token: _write_parent(
-            experiments_root,
-            label=f"{token}-branch-parent",
-            children={"stage_a0": stage_a0, "stage_b": runs["b"], "stage_a1": runs["a1"]},
-        )
-        for token, runs in branches.items()
-    }
-
-    catalog = discovery.discover_evaluation_runs(experiments_root)
-
-    assert catalog.issues == ()
-    by_name = {run.run_name: run for run in catalog.runs}
-    assert by_name["shared-a0"].stage == "A0"
-    assert by_name["shared-a0"].parent_identity_sha256 is None
-    for token, parent in parents.items():
-        assert by_name[f"{token}-branch-b"].parent_identity_sha256 == parent
-        assert by_name[f"{token}-branch-a1"].stage == "A1"
-        assert by_name[f"{token}-branch-a1"].parent_identity_sha256 == parent
-    assert parents["first"] != parents["second"]
-
-
-def _write_plan_with_two_a1(root: Path) -> dict[str, Path]:
-    """Write one finished plan below its parent record, beside its A1 a second one with its own k; return the leaves by layout stage."""
-    raw = configs.transient_matched_config()
-    plan = configs.resolve_plan(raw, output_root=root)
-    raw["training"]["a1"]["units_per_update"] = 8
-    own_a1 = configs.resolve_plan(raw, output_root=root).a1
-    source = configs.write_yaml(root / "plan.yaml", raw)
-    record = identity.build_transient_experiment_record(plan.a0, plan.b, stage_a1=plan.a1, config_path=source)
-    identity.admit_fresh_transient_experiment_record(record, output_root=root)
-    leaves: dict[str, Path] = {}
-    for config in (*plan.stages, own_a1):
-        run_dir = common.paths.resolve_config_run_dir(config).resolve()
-        config_path = configs.write_yaml(run_dir / "config.yaml", config)
-        summary = {
-            "task": config["task"],
-            "run_name": config["run"]["name"],
-            "status": "completed",
-            "config_sha256": common.serialization.file_sha256(config_path),
-            "checkpoint_identity": {"effective_config_digest": identity.resolved_config_digest(config)},
-        }
-        common.serialization.atomic_write_json(run_dir / "summary.json", summary)
-        leaves[config["run"]["layout"]["stage"]] = run_dir
-    return leaves
-
-
-def _change_saved_config(leaf: Path, section: str, block: str, key: str, value: object) -> None:
-    """Replace one value in the saved config of a leaf."""
-    config = yaml.safe_load((leaf / "config.yaml").read_text(encoding="utf-8"))
-    config[section][block][key] = value
-    configs.write_yaml(leaf / "config.yaml", config)
-
-
-@pytest.mark.parametrize(
-    ("stage", "damage", "reason"),
-    [
-        ("a1", lambda leaf: (leaf / "summary.json").unlink(), "summary not found"),
-        ("a1k-8", lambda leaf: (leaf / "summary.json").write_text("{", encoding="utf-8"), "invalid JSON"),
-        ("a1", lambda leaf: _change_saved_config(leaf, "training", "matched_a1_b", "lr_scale", 0.5), "ValueError"),
-        ("a1k-8", lambda leaf: _change_saved_config(leaf, "training", "matched_a1_b", "lr_scale", 0.5), "ValueError"),
-        ("a1", lambda leaf: _change_saved_config(leaf, "model", "params", "n_modes", []), "invalid run candidate"),
-    ],
-    ids=["no-summary", "own-k-unreadable-summary", "other-science", "own-k-other-science", "incomplete-config"],
-)
-def test_an_unfinished_or_broken_a1_is_an_issue_of_its_own_leaf_and_hides_no_finished_sibling(
-    tmp_path: Path, stage: str, damage: Callable[[Path], object], reason: str
-) -> None:
-    """An A1 its parent record refuses drops out alone, whether it shares the pair's k or trains its own: A0, B and the other A1 stay."""
-    leaves = _write_plan_with_two_a1(tmp_path)
-    complete = discovery.discover_evaluation_runs(tmp_path)
-    assert (complete.issues, {run.run_dir for run in complete.runs}) == ((), set(leaves.values()))
-    damage(leaves[stage])
+def test_a_broken_run_is_an_issue_of_its_own_leaf_and_hides_no_other(tmp_path: Path) -> None:
+    """A run with an unreadable summary drops out alone, named by its folder; the finished one beside it stays."""
+    finished, broken = (_write_run(tmp_path, leaf=name).resolve() for name in ("finished", "broken"))
+    (broken / "summary.json").write_text("{", encoding="utf-8")
 
     catalog = discovery.discover_evaluation_runs(tmp_path)
 
-    siblings = {run_dir for name, run_dir in leaves.items() if name != stage}
-    assert {run.run_dir for run in catalog.runs} == siblings
-    assert {run.run_dir for run in catalog.runs if run.parent_identity_sha256 is not None} == siblings - {leaves["a0"]}
-    ((path, refusal),) = ((issue.path, issue.reason) for issue in catalog.issues)
-    assert path == leaves[stage]
-    assert reason in refusal
+    assert [run.run_dir for run in catalog.runs] == [finished]
+    assert [issue.path for issue in catalog.issues] == [broken]
 
 
 def test_single_workspace_switches_transient_steady_transient_without_state_leakage(
@@ -929,8 +711,8 @@ def test_evaluation_notebooks_execute_without_hardcoded_run_lists(
     monkeypatch.setattr(IPython.display, "display", lambda _value: None)
     repository_root = Path(__file__).resolve().parents[2]
     for relative in (
-        "notebooks/05_eval_single_model.ipynb",
         "notebooks/06_eval_comparison_models.ipynb",
+        "notebooks/07_eval_single_model.ipynb",
     ):
         notebook = json.loads((repository_root / relative).read_text(encoding="utf-8"))
         source = "\n".join("".join(cell.get("source", ())) for cell in notebook["cells"] if cell["cell_type"] == "code")
@@ -964,7 +746,7 @@ def test_optuna_trials_are_skipped_by_recorded_layout(tmp_path: Path) -> None:
     removed = _write_run(experiments_root, leaf="trial-removed", trial="0008__fno_m2x2_h4_l1__lr-2em3")
     (removed / "best_checkpoint.pt").unlink()
     normal = _write_run(experiments_root, leaf="normal")
-    study_root = common.paths.resolve_study_dir("transient_drying", "dataset-id", "fno_study", 3, output_root=experiments_root)
+    study_root = common.paths.resolve_study_dir("transient_drying", "dataset-id", "fno_study", output_root=experiments_root)
     assert kept.parent == removed.parent == study_root / "trials"
 
     from_experiments = discovery.discover_evaluation_runs(experiments_root)
@@ -1001,7 +783,7 @@ def _labels_of(runs: Any) -> dict[str, str]:
 
 
 def _label_run(
-    stage: str | None,
+    rollout: str | None,
     *,
     family: str | None = "fno",
     seed: int | None = 9,
@@ -1012,9 +794,8 @@ def _label_run(
     return SimpleNamespace(
         model_family=family,
         model_label="fno_m2x2_h4_l1",
-        stage=stage,
+        rollout=rollout,
         seed=seed,
-        pair_label=None,
         config_label=None,
         dataset_id=None,
         run_name=run_name or Path(run_dir).name,
@@ -1024,29 +805,29 @@ def _label_run(
     )
 
 
-def test_run_label_names_architecture_stage_and_seed_and_omits_an_absent_stage() -> None:
-    """The label reads architecture, stage, seed; a steady run has no stage part."""
-    runs = (_label_run("B"), _label_run("A1", run_dir="/x/b"), _label_run(None, family="pi-uno", run_dir="/x/c"))
-    assert workspace._run_labels(runs) == ("FNO · B · seed 9", "FNO · A1 · seed 9", "PI-U-NO · seed 9")
+def test_run_label_names_architecture_rollout_and_seed() -> None:
+    """The label reads architecture, rollout, seed; a steady run has no rollout part."""
+    runs = (_label_run("rollout 50 %, 32 h"), _label_run("no rollout", run_dir="/x/b"), _label_run(None, family="pi-uno", run_dir="/x/c"))
+    assert workspace._run_labels(runs) == ("FNO · rollout 50 %, 32 h · seed 9", "FNO · no rollout · seed 9", "PI-U-NO · seed 9")
 
 
 def test_run_labels_stay_unique_and_compact_when_no_saved_facet_separates_the_runs() -> None:
     """Runs no saved facet tells apart get a short digest of their directory, never their full run name or path."""
-    name = "architecture_comparison__fno_m64x64_h32_l7__lr-5p3em4"
-    runs = (_label_run("B", run_dir="/x/a/b", run_name=name), _label_run("B", run_dir="/x/b/a", run_name=name))
+    name = "comparison__fno_m64x64_h32_l7__lr-5p3em4"
+    runs = (_label_run("no rollout", run_dir="/x/a/b", run_name=name), _label_run("no rollout", run_dir="/x/b/a", run_name=name))
     labels = workspace._run_labels(runs)
     assert len(set(labels)) == 2
     for label in labels:
-        assert label.startswith("FNO · B · seed 9 · ")
+        assert label.startswith("FNO · no rollout · seed 9 · ")
         assert "fno_m64x64" not in label
         assert "/x/" not in label
-        assert len(label) <= len("FNO · B · seed 9 · ") + 24
+        assert len(label) <= len("FNO · no rollout · seed 9 · ") + 24
 
 
 def test_one_run_compared_at_two_steps_is_named_by_each_delta_t_once_never_by_its_artifact_folder() -> None:
     """One run selected at 0.25 h and at 1 h: the comparison labels and the labels the panel shows name each Δt once, no ``dt-`` folder."""
     steps = [discovery.artifact_plan.EvaluationStep(step, "trained_step") for step in (0.25, 1.0)]
-    runs: tuple[Any, ...] = tuple(SimpleNamespace(**{**vars(_label_run("B")), "evaluation_step": step, "key": f"/x/a@{step}"}) for step in steps)
+    runs: tuple[Any, ...] = tuple(SimpleNamespace(**{**vars(_label_run(None)), "evaluation_step": step, "key": f"/x/a@{step}"}) for step in steps)
     labels = workspace._run_labels(runs, compared=True)
     panel = analysis.evaluation.panel
     shown = panel._step_runs(
@@ -1110,7 +891,7 @@ def test_model_family_comes_from_the_saved_config_and_an_incomplete_config_keeps
     Resolve the plain and physics-informed family of the saved config.
 
     A config without its loss or model block, or with an unregistered model, lists the run with an issue, its action disabled
-    and, where no model label resolves, the run name as label.
+    and, where no model label resolves, the run name as model label.
     """
     plain = _write_run(tmp_path, leaf="plain", artifact=True, physics=False)
     informed = _write_run(tmp_path, leaf="informed", artifact=True, physics=True)
@@ -1131,7 +912,7 @@ def test_model_family_comes_from_the_saved_config_and_an_incomplete_config_keeps
     assert {issue.path for issue in catalog.issues} == {path.resolve() for path in (incomplete, missing, unregistered)}
     for path, name in ((missing, "scientific-no-model"), (unregistered, "scientific-odd-model")):
         run = by_dir[path.resolve()]
-        assert run.model_label == run.label == name
+        assert run.model_label == name
         assert any(issue.startswith("Model label unavailable:") for issue in run.metadata_issues)
         assert not run.action_enabled
     assert by_dir[missing.resolve()].model_family is None
@@ -1151,7 +932,7 @@ def test_colliding_model_labels_are_distinct_at_actual_controller_handoff(tmp_pa
     for path, label in zip(selected, labels, strict=True):
         assert path.relative_to(tmp_path).parts[2].split("-")[0] in label
         assert "seed 17" not in label  # both runs share it: it stands in the subtitle, in no label
-    assert subtitles[-1] == "FNO · seed 17"
+    assert subtitles[-1] == "FNO · no rollout · seed 17"
     controller = prepared._controller
     assert controller is not None
     listed_names = tuple(str(box.description) for box in controller.runs.boxes.values())
@@ -1208,7 +989,7 @@ def test_custom_run_names_replace_the_labels_of_a_comparison_and_a_single_run(tm
     monkeypatch.setattr(analysis.evaluation.panel, "set_figure_subtitle", lambda _panel, subtitle: subtitles.append(subtitle))
     prepared = workspace.prepare_model_comparison_evaluation_workspace(experiments_root=experiments, run_names={keys[first]: "Baseline "})
     assert dict(zip(loads[-1].run_dirs, loads[-1].labels, strict=True)) == {first: "Baseline", second: "seed 18"}
-    assert subtitles[-1] == "FNO"  # the seeds differ and the labels name them: no run key
+    assert subtitles[-1] == "FNO · no rollout"  # the seeds differ and the labels name them: no run key
     controller = prepared._controller
     assert controller is not None
     assert f"Baseline: {controller._run_by_key(str(first)).run_name} <code>{keys[first]}</code></li>" in controller._details
@@ -1263,30 +1044,10 @@ def test_labels_come_from_the_whole_catalog_so_an_unselected_run_still_separates
     assert controller is not None
     for key in tuple(controller.runs.boxes):
         controller.runs.select([key])
-        assert loads[-1].label.startswith("FNO · seed 17 · ")
+        assert loads[-1].label.startswith("FNO · no rollout · seed 17 · ")
         assert controller.runs.header.summary.endswith(loads[-1].label)
     assert len({load.label for load in loads}) == 2
     prepared.close()
-
-
-def test_a_b_or_a1_run_stands_below_its_listed_a0_and_an_orphan_stands_unindented(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The selector lists each run by its short label, a run under the A0 its saved teacher handoff names; an orphan keeps its place."""
-    for leaf, name, a0 in (("a", "u__a0", None), ("b", "u__b-a1__b", "u__a0"), ("c", "z__b-a1__a1", "missing__a0")):
-        _write_run(tmp_path, leaf=leaf, run_name=name, a0_run_name=a0)
-    catalog = discovery.discover_evaluation_runs(tmp_path)
-    assert catalog.issues == ()
-    runs = tuple(sorted(catalog.runs, key=lambda run: run.run_name))
-    assert [run.a0_run_name for run in runs] == [None, "u__a0", "missing__a0"]
-    monkeypatch.setattr(workspace._EvaluationWorkspaceController, "_render", lambda _self: None)
-    controller = workspace._EvaluationWorkspaceController(
-        replace(catalog, runs=runs), kind="single", title="t", keys=workspace._run_keys(runs, tmp_path), names={}
-    )
-    listed = [str(box.description) for box in controller.runs.boxes.values()]
-    assert listed == [controller._labels[run.key] for run in runs]  # the full run names stay in the details
-    assert not {run.run_name for run in runs} & set(listed)
-    rows = [row for row in cast("widgets.Box", controller.runs.body).children if isinstance(row, widgets.HBox)]
-    margins = [next(row.layout.margin for row in rows if row.children == (box,)) for box in controller.runs.boxes.values()]
-    assert margins == [None, "0 0 0 24px", None]
 
 
 def test_relocated_current_single_bundle_stays_discoverable(tmp_path: Path) -> None:
@@ -1308,13 +1069,16 @@ _HISTORY_CHECKPOINT = "c" * 64  # the selected checkpoint digest the fake lease 
 _VALIDATIONS = ((1, 5, 4.0, 0.5, False), (1, 10, 10.0, None, True), (2, 20, 20.0, 0.3, True))
 
 
-def _admitted_history_run(
-    run_dir: Path, monkeypatch: pytest.MonkeyPatch, *, task: str = "steady_flow", summary: dict[str, Any] | None = None
-) -> None:
-    """Write a two-epoch history with the real writer and admit the run through a fake lease that yields its checkpoint evidence."""
+def _admitted_history_run(run_dir: Path, monkeypatch: pytest.MonkeyPatch, *, normal_share: float | None = None) -> None:
+    """
+    Write a two-epoch history with the real writer and admit the run through a fake lease that yields its checkpoint evidence.
+
+    A ``normal_share`` makes it a drying run of 20 supervised transitions, 10 in each epoch.
+    """
+    task = "steady_flow" if normal_share is None else "transient_drying"
     run_dir.mkdir()
     binding = {"task": task, "run_name": "run", "checkpoint_identity": _HISTORY_IDENTITY}
-    writer = training_history.make_epoch_state_callback(run_dir, **binding)
+    writer = epoch_history.make_epoch_state_callback(run_dir, **binding)
     for epoch, point, step, value, ends_epoch in _VALIDATIONS:
         validation = {
             "global_step": step,
@@ -1322,7 +1086,8 @@ def _admitted_history_run(
             "validation/eligible": float(value is not None),
             **({} if value is None else {"id/rmse": value}),
         }
-        writer(epoch, {"global_step": step, "train/loss_total": 1.0 / epoch} if ends_epoch else None, validation)
+        record = {"global_step": step, "train/loss_total": 1.0 / epoch, "budget/supervised_transitions": 10.0 * epoch}
+        writer(epoch, record if ends_epoch else None, validation, True)
     last = {
         "completed_epoch": 2,
         "objective_history": [
@@ -1332,13 +1097,19 @@ def _admitted_history_run(
     }
     admitted = {
         "run_dir": run_dir,
-        "config": {"task": task, "run": {"name": "run"}, "model": {"kind": "fno"}, "loss": {"physics": {"enabled": True}}},
-        "summary": {"task": task, **(summary or {})},
+        "config": {
+            "task": task,
+            "run": {"name": "run"},
+            "model": {"kind": "fno"},
+            "loss": {"physics": {"enabled": True}},
+            "training": {"length": 20, "normal_share": normal_share},
+        },
+        "summary": {"task": task},
         "checkpoint_identity": _HISTORY_IDENTITY,
         "selected_checkpoint_sha256": _HISTORY_CHECKPOINT,
         "best_checkpoint": {"best_epoch": 2, "best_metric": 0.3},
         "last_checkpoint": last,
-        "history": json.loads(training_history.history_path(run_dir).read_text(encoding="utf-8")),
+        "history": json.loads(epoch_history.history_path(run_dir).read_text(encoding="utf-8")),
     }
 
     @contextmanager
@@ -1349,68 +1120,70 @@ def _admitted_history_run(
     monkeypatch.setattr(discovery.experiments.run, "saved_artifact_run_lease", lease)
 
 
-def test_steady_stage_history_is_read_after_admission_with_its_selected_point(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A steady run's history comes back in order, at epoch 0, with the validation point of its best checkpoint."""
+def test_a_training_history_is_read_after_admission_with_its_selected_point(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run's history comes back in order with the validation point of its best checkpoint."""
     run_dir = tmp_path / "steady"
     _admitted_history_run(run_dir, monkeypatch)
 
-    history = discovery.stage_history(run_dir, expected_checkpoint_sha256=_HISTORY_CHECKPOINT)
+    history = discovery.training_history(run_dir, expected_checkpoint_sha256=_HISTORY_CHECKPOINT)
 
-    assert isinstance(history, discovery.StageHistory)
-    assert (history.stage, history.pipeline, history.start_epoch, history.model_family) == ("steady", "run", 0, "pi-fno")
+    assert (history.run_name, history.rollout_start, history.model_family) == ("run", None, "pi-fno")
     assert (history.objective_id, history.objective_direction, history.selected_point) == ("rmse", "minimize", 20)
     assert [record["validation/point"] for record in history.validations] == [5.0, 10.0, 20.0]
     assert [record["epoch"] for record in history.epochs] == [1.0, 2.0]
 
 
-def test_handoff_stage_history_starts_at_its_a0_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A B or A1 stage belongs to its A0's pipeline and starts at the A0 handoff epoch."""
-    run_dir = tmp_path / "b"
-    summary = {"terminal_controller": {"arm": "B"}, "teacher_handoff": {"source_run_name": "a0-run", "best_epoch": 7}}
-    _admitted_history_run(run_dir, monkeypatch, task="transient_drying", summary=summary)
+@pytest.mark.parametrize(("normal_share", "start"), [(0.5, 1.0), (1.0, None)], ids=["rollout", "no-rollout"])
+def test_the_rollout_part_starts_where_the_normal_share_of_the_length_is_committed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, normal_share: float, start: float | None
+) -> None:
+    """10 of 20 transitions end with the first epoch; a training without a rollout has no start."""
+    run_dir = tmp_path / "drying"
+    _admitted_history_run(run_dir, monkeypatch, normal_share=normal_share)
 
-    history = discovery.stage_history(run_dir, expected_checkpoint_sha256=_HISTORY_CHECKPOINT)
-
-    assert isinstance(history, discovery.StageHistory)
-    assert (history.stage, history.pipeline, history.start_epoch) == ("B", "a0-run", 7)
+    assert discovery.training_history(run_dir, expected_checkpoint_sha256=_HISTORY_CHECKPOINT).rollout_start == start
 
 
-def test_a_stage_history_of_another_checkpoint_than_expected_raises_with_both_digests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_training_history_of_another_checkpoint_than_expected_raises_with_both_digests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The admitted run's selected checkpoint digest, read under the lease, must be the expected one; a mismatch is a refusal."""
     run_dir = tmp_path / "replaced"
     _admitted_history_run(run_dir, monkeypatch)
 
     with pytest.raises(RuntimeError, match=rf"{'e' * 64}.*{_HISTORY_CHECKPOINT}|{_HISTORY_CHECKPOINT}.*{'e' * 64}"):
-        discovery.stage_history(run_dir, expected_checkpoint_sha256="e" * 64)
+        discovery.training_history(run_dir, expected_checkpoint_sha256="e" * 64)
 
 
 def _study_payload() -> dict[str, Any]:
-    """Return a minimal study summary: one completed, one pruned and one failed trial."""
+    """Return a minimal study summary: one scored, one diverged and one failed trial."""
+    prediction = {"stride": 2, "step_h": None, "mean_error": 0.2, "final_q95": 0.7, "full_error": 0.6}
+    prediction |= {"seconds": 0.02, "two_core_seconds": 1.5, "gpu": "card"}
     trials = [
-        {"number": 0, "status": "completed", "value": 0.4, "best_objective_so_far": 0.4},
-        {"number": 1, "status": "pruned", "value": None, "best_objective_so_far": 0.4},
-        {"number": 2, "status": "failed", "value": None, "best_objective_so_far": 0.4},
+        {"number": 0, "status": "scored", "value": 0.02, "best_objective_so_far": 0.02, "params": {"width": 32}, "run_name": "study__trial-0000"}
+        | {"start": True, "predictions": [{**prediction, "stride": 1}, prediction], "chosen": 1},
+        {"number": 1, "status": "diverged", "value": None, "best_objective_so_far": 0.02},
+        {"number": 2, "status": "failed", "value": None, "best_objective_so_far": 0.02},
     ]
-    return {
-        "study_name": "study",
-        "objective": {"id": "rmse", "direction": "minimize"},
-        "trial_counts": {"completed": 1, "pruned": 1, "failed": 1, "diverged": 0},
-        "trials": trials,
-    }
+    counts = {"scored": 1, "diverged": 1, "failed": 1}
+    return {"study_name": "study", "trial_counts": counts, "trials": trials, "error_limit_points": 0.65}
 
 
 def test_study_summary_reads_the_drawn_keys(tmp_path: Path) -> None:
-    """The reader returns the trials in order with the direction and the counts the summary records."""
+    """The reader returns the trials in order with the counts the summary records, and the scored predictions where they are."""
     path = tmp_path / "study_summary.json"
     path.write_text(json.dumps(_study_payload()), encoding="utf-8")
     summary = discovery.read_study_summary(path)
     assert [(trial.number, trial.status, trial.value) for trial in summary.trials] == [
-        (0, "completed", 0.4),
-        (1, "pruned", None),
+        (0, "scored", 0.02),
+        (1, "diverged", None),
         (2, "failed", None),
     ]
-    assert summary.direction == "minimize"
-    assert summary.trial_counts == {"completed": 1, "pruned": 1, "failed": 1, "diverged": 0}
+    assert summary.trial_counts == {"scored": 1, "diverged": 1, "failed": 1}
+    first, second = summary.trials[:2]
+    assert (first.params, first.run_name, first.start) == ({"width": 32}, "study__trial-0000", True)
+    assert [own.stride for own in first.predictions] == [1, 2]
+    assert first.chosen == discovery.TrialPrediction(2, None, 0.2, 0.7, 0.6, 0.02, 1.5, "card")
+    assert (second.params, second.predictions, second.chosen) == ({}, (), None)
+    assert summary.error_limit_points == 0.65
 
 
 def test_study_summary_without_a_drawn_trial_key_is_refused(tmp_path: Path) -> None:

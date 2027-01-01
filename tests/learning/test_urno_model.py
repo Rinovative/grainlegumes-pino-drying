@@ -1,28 +1,29 @@
-"""Exercise the U-RNO: U-NO layers around gated memory on the coarsest grid.
+"""Exercise the U shapes of the U-NO and the U-RNO and the gated memory on the coarsest grid.
 
 Responsibilities:
-  - Check which layers are recurrent, the parameter count and the state shapes for both admitted depths
-  - Check that the forward pass around the memory is neuraloperator's own U-NO pass
-  - Check step-wise carry, reset, truncation and boundedness of the hidden states through the production step
-  - Check that schedules without a bottleneck, foreign parameters, missing hidden states or
-    ones of another shape and the steady task are refused
+  - Check the modes, grids, horizontal skips and recurrent layers of all twelve shapes on the built networks
+  - Check the parameter count and the state shapes of the memory
+  - Check that the forward pass around the layers is neuraloperator's own U-NO pass where every halving is exact
+  - Check truncation and boundedness of the hidden states through the production step
+  - Check that missing hidden states or ones of another shape and the steady task are refused
 
 Design principles:
   - Real modules at tiny widths; the production grid enters only the shape admission, never a forward pass
 
 This module does NOT:
-  - Train models. The transient lifecycle tests run the U-RNO through A0, B and A1
+  - Train models. The transient lifecycle tests run the U-RNO through both training parts
 """
 
 from typing import Any
 
 import pytest
 import torch
+from neuralop.models import UNO
 from support import configs
 
 from src import experiments
 from src.learning.models import learning_models_factory as factory
-from src.learning.models import learning_models_urno as urno
+from src.learning.models import learning_models_rno_cell as rno_cell
 from src.learning.transient import learning_transient_rollout as rollout
 
 _FULL_GRID = (251, 401)
@@ -31,7 +32,8 @@ _CHANNELS = {"in_channels": 3, "out_channels": 4}
 
 def _params(**overrides: Any) -> dict[str, Any]:
     """Return compact valid parameters, the same mapping for the U-NO and the U-RNO."""
-    return {"modes_x": 8, "modes_y": 8, "hidden_channels": 4, "n_layers": 5, "positional_embedding": None, "domain_padding": 0.1, **overrides}
+    shape = {"halvings": 1, "middle_layers": 2, "end_layers": False}
+    return {"modes_x": 8, "modes_y": 8, "hidden_channels": 4, "positional_embedding": None, "domain_padding": 0.1, **shape, **overrides}
 
 
 def _build(**overrides: Any) -> Any:
@@ -45,62 +47,76 @@ def _count(module: torch.nn.Module) -> int:
     return sum(parameter.numel() for parameter in module.parameters())
 
 
-@pytest.mark.parametrize(("n_layers", "recurrent", "coarse"), [(5, (2, 3), (19, 24)), (7, (3, 4), (10, 12))])
-def test_memory_sits_on_the_layers_that_stay_on_the_coarsest_grid(n_layers: int, recurrent: tuple[int, ...], coarse: tuple[int, int]) -> None:
-    """Both depths admit the full grid; each recurrent layer holds one state at its own grid and width, the others stay U-NO layers."""
-    params = _params(n_layers=n_layers)
-    factory.validate_transient_model_spatial_shape({"task": "transient_drying", "model": {"kind": "urno", "params": params}}, _FULL_GRID)
-    model = _build(n_layers=n_layers)
+@pytest.mark.parametrize("end_layers", [False, True])
+@pytest.mark.parametrize("middle_layers", [1, 2, 4])
+@pytest.mark.parametrize("halvings", [1, 2])
+@pytest.mark.parametrize("kind", ["uno", "urno"])
+def test_every_shape_joins_equal_grids_and_remembers_in_its_middle_layers_alone(
+    kind: str, halvings: int, middle_layers: int, end_layers: bool
+) -> None:
+    """
+    Every skip leaves its layer on the grid and in the width its reader gets, also where halving 45 or 50 nodes twice rounds.
+
+    The first and the last layer train the outer modes, all others the inner ones; exactly the middle layers of a U-RNO are
+    recurrent, and all their gates read and write one width.
+    """
+    shape = {"halvings": halvings, "middle_layers": middle_layers, "end_layers": end_layers}
+    builder = factory.resolve_model_kind(kind).builder
+    model: Any = builder(**_CHANNELS, **_params(**shape, hidden_channels=2, modes_y=10, modes_x=12, domain_padding=None))
+    network = getattr(model, "network", model)
+    depth, first = 2 * halvings + middle_layers + 2 * end_layers, halvings + end_layers
+    middle = set(range(first, first + middle_layers))
+    assert len(network.fno_blocks) == depth
+    assert {i for i, block in enumerate(network.fno_blocks) if isinstance(block, rno_cell.SequenceRNOBlock)} == (middle if kind == "urno" else set())
+    for index, block in enumerate(network.fno_blocks):
+        gates = [*block.cell.input_gates, *block.cell.hidden_gates] if kind == "urno" and index in middle else [block]
+        width, modes = 2 if index < first + middle_layers else 4, (10, 7) if index in {0, depth - 1} else (5, 4)
+        assert {tuple(gate.convs[0].weight.shape) for gate in gates} == {(width, 2, *modes)}
+
+    read: dict[int, Any] = {}
+    given: dict[int, Any] = {}
+    for index, block in enumerate(network.fno_blocks):
+        block.register_forward_pre_hook(lambda _, args, index=index: read.update({index: args[0].shape[-2:]}))
+    for source, skip in network.horizontal_skips.items():
+        skip.register_forward_hook(lambda _, __, output, source=int(source): given.update({source: output.shape[-2:]}))
+    for grid in ((45, 50), (48, 64)):
+        x = torch.randn(1, 3, *grid)
+        with torch.no_grad():
+            assert (model(x.unsqueeze(1))[:, 0] if kind == "urno" else model(x)).shape == (1, 4, *grid)
+        coarsest = tuple(factory.level_grids(grid, halvings)[-1])
+        assert {read[index] for index in middle} == {coarsest}
+        assert {depth - 1 - source: size for source, size in given.items()} == {index: read[index] for index in range(first + middle_layers, depth)}
+
+
+@pytest.mark.parametrize(
+    ("halvings", "middle_layers", "recurrent", "coarse"),
+    [(1, 2, (1, 2), (18, 24)), (2, 3, (2, 3, 4), (9, 12))],
+)
+def test_each_middle_layer_holds_one_state_on_its_grid(
+    halvings: int, middle_layers: int, recurrent: tuple[int, ...], coarse: tuple[int, int]
+) -> None:
+    """The full grid admits both shapes; six gates of the layer's own size, three biases and one initial state replace each recurrent layer."""
+    params = _params(halvings=halvings, middle_layers=middle_layers)
+    factory.validate_model_spatial_shape({"task": "transient_drying", "model": {"kind": "urno", "params": params}}, _FULL_GRID)
+    model = _build(halvings=halvings, middle_layers=middle_layers)
     uno = factory.build_uno(**_CHANNELS, **params)
-    bottleneck, decoder = (_count(uno.fno_blocks[index]) for index in recurrent)
 
     assert model.recurrent_layers == recurrent
-    # Three input gates of the layer's own size and three hidden gates of the plain width replace each layer, plus three gate
-    # biases and one initial state; the second recurrent layer also reads the horizontal skip, so only its input gates are wider.
-    assert _count(model) - _count(uno) == (2 * bottleneck + 3 * bottleneck + 4) + (2 * decoder + 3 * bottleneck + 4)
+    assert _count(model) - _count(uno) == sum(5 * _count(uno.fno_blocks[index]) + 4 for index in recurrent)
     prediction, hidden = rollout.predict_step(model, torch.randn(2, 3, 32, 40), model_kind="urno", hidden=None)
     assert prediction.shape == (2, 4, 32, 40)
     assert isinstance(hidden, list)
-    assert [state.shape for state in hidden] == [(2, 4, *coarse)] * 2
+    assert [state.shape for state in hidden] == [(2, 4, *coarse)] * middle_layers
 
 
-def test_the_pass_around_the_memory_is_the_library_uno_pass() -> None:
-    """Without recurrent layers the wrapper reproduces neuraloperator's U-NO exactly, odd grid sizes and padding included."""
+def test_the_pass_is_the_library_uno_pass_where_every_halving_is_exact() -> None:
+    """32 x 40 nodes halve twice without rounding, so neuraloperator's own pass, which leaves out the activations, equals ours without them."""
     torch.manual_seed(0)
-    network = factory.build_uno(**_CHANNELS, **_params(n_layers=7)).eval()
-    x = torch.randn(2, 3, 35, 41)
+    network: Any = factory.build_uno(**_CHANNELS, **_params(halvings=2, end_layers=True, domain_padding=None)).eval()
+    x = torch.randn(2, 3, 32, 40)
     with torch.no_grad():
-        expected = network(x)
-        actual = urno.URNO(network, recurrent_layers=())(x.unsqueeze(1))
-    assert torch.equal(actual, expected)
-
-
-def test_step_wise_carry_equals_the_pass_over_the_whole_sequence() -> None:
-    """The production step, detached after every step, reaches the prediction and states of one sequence pass; a reset repeats it."""
-    model = _build()
-    sequence = torch.randn(2, 4, 3, 16, 20)
-
-    def stepped() -> tuple[torch.Tensor, Any]:
-        prediction, hidden = torch.empty(0), None
-        for step in range(sequence.shape[1]):
-            prediction, hidden = rollout.predict_step(model, sequence[:, step], model_kind="urno", hidden=hidden)
-            hidden = rollout.detach_hidden(hidden)
-        return prediction, hidden
-
-    with torch.no_grad():
-        full, full_hidden = model(sequence, return_hidden_states=True, keep_states_padded=True)
-        prediction, hidden = stepped()
-        again, _ = stepped()
-        cold, _ = rollout.predict_step(model, sequence[:, -1], model_kind="urno", hidden=None)
-        zero, _ = rollout.predict_step(model, sequence[:, -1], model_kind="urno", hidden=[torch.zeros_like(state) for state in hidden])
-
-    torch.testing.assert_close(prediction, full)
-    for carried, expected in zip(hidden, full_hidden, strict=True):
-        torch.testing.assert_close(carried, expected)
-    assert torch.equal(again, prediction)
-    # The carried state changes the output against both a fresh sequence and a zero state.
-    assert not torch.allclose(cold, prediction)
-    assert not torch.allclose(zero, prediction)
+        prediction = network(x, lambda index, value, grid: network.fno_blocks[index](value, output_shape=grid))
+        torch.testing.assert_close(prediction, UNO.forward(network, x))
 
 
 def test_a_detached_state_stops_the_gradient_at_the_window_boundary() -> None:
@@ -145,24 +161,8 @@ def test_the_hidden_state_interface_refuses_what_it_cannot_represent() -> None:
         # A missing state would restart its layer, and one case, channel or grid row could broadcast into the batch; each layer refuses its own.
         for wrong in (None, state[:1], state[:, :1], state[:, :, :1]):
             supplied = [*states[:layer], wrong, *states[layer + 1 :]]
-            with pytest.raises(ValueError, match=r"must have shape \(2, 4, 10, 12\)"):
+            with pytest.raises(ValueError, match=r"must have shape \(2, 4, 9, 12\)"):
                 model(sequence, init_hidden_states=supplied, keep_states_padded=True)
-
-
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"uno_scalings": [[1, 1]] * 5}, "schedule that coarsens"),
-        ({"uno_scalings": [[1, 1], [0.5, 0.5], [2, 2], [1, 1], [1, 1]]}, "schedule that coarsens"),
-        ({"n_layers": 6}, "exactly 5 or 7 layers"),
-        ({"candidate_activation": "tanh"}, "unknown key"),
-    ],
-    ids=["never-coarsens", "only-passes-the-coarsest-grid", "depth", "foreign-parameter"],
-)
-def test_invalid_schedules_and_parameters_are_refused(overrides: dict[str, Any], message: str) -> None:
-    """The recurrent layers follow from the schedule alone, so a schedule without a bottleneck names no U-RNO."""
-    with pytest.raises(ValueError, match=message):
-        factory.validate_model_params("urno", _params(**overrides), require_channels=False, operator_dimensionality=2)
 
 
 def test_only_the_recurrent_kinds_carry_a_hidden_state_and_steady_flow_refuses_them() -> None:

@@ -17,7 +17,7 @@ Design principles:
 
 This module does NOT:
   - Prove that a classification is scientifically right; the projection owners declare it
-  - Test the Dataset, checkpoint, Generation or Optuna lifecycles that consume the digests
+  - Test the Dataset, checkpoint, Generation or study lifecycles that consume the digests
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from support import import_closure
 
 from src import common, datasets, domain, generation, learning
 from src.analysis.artifacts import analysis_artifact_contracts as artifact_contracts
-from src.experiments.tuning import experiments_tuning_optuna as optuna_runtime
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -43,7 +42,6 @@ _PER_TASK_TABLES: dict[str, Mapping[str, CodeProjection]] = {
     "dataset_conversion": datasets.packages.reproduction.DATASET_CONVERSION_PROJECTIONS,
     "model": learning.training.checkpoint.MODEL_PROJECTIONS,
     "training": learning.training.checkpoint.TRAINING_PROJECTIONS,
-    "hpo": optuna_runtime.HPO_PROJECTIONS,
     "analysis": artifact_contracts.ANALYSIS_PROJECTIONS,
 }
 _DECLARED: tuple[CodeProjection, ...] = (
@@ -52,7 +50,7 @@ _DECLARED: tuple[CodeProjection, ...] = (
     *(projection for table in _PER_TASK_TABLES.values() for projection in table.values()),
 )
 _PROJECTIONS: dict[str, CodeProjection] = {projection.name: projection for projection in _DECLARED}
-# Declared projections that decide no Generation, Dataset, model, training, study or analysis identity.
+# Declared projections that decide no Generation, Dataset, model, training or analysis identity.
 _OUTSIDE_THE_SWEEP = {
     "neuraloperator": "digest of the installed third-party neuraloperator package, not of src",
 }
@@ -88,7 +86,7 @@ def _declared_projection_names() -> set[str]:
 
 
 def test_all_declared_projections_are_covered() -> None:
-    """Cover generation input and source, and the Dataset view, model, training, study and analysis projection of each task.
+    """Cover generation input and source, and the Dataset view, model, training and analysis projection of each task.
 
     The sweep must equal every projection the source declares, apart from the reasoned exceptions, so dropping one from
     the tables above or declaring a new one without sweeping it fails here; every projection keeps its own name.
@@ -288,15 +286,12 @@ def test_composition_includes_the_included_members_in_members_and_digest(tmp_pat
 
 
 @pytest.mark.parametrize("task_id", sorted(learning.training.checkpoint.TRAINING_PROJECTIONS))
-def test_a_model_change_invalidates_training_and_a_training_change_the_study_of_its_task(task_id: str) -> None:
-    """The training projection includes the model projection of its task and the study projection the training one, never the other way round."""
+def test_a_model_change_invalidates_the_training_of_its_task(task_id: str) -> None:
+    """The training projection includes the model projection of its task, never the other way round."""
     model = learning.training.checkpoint.MODEL_PROJECTIONS[task_id]
     training = learning.training.checkpoint.TRAINING_PROJECTIONS[task_id]
-    study = optuna_runtime.HPO_PROJECTIONS[task_id]
-    assert (training.includes, study.includes) == ((model,), (training,))
+    assert training.includes == (model,)
     assert set(model.members()) < set(training.members())
-    tuning = {f"experiments/tuning/{name}.py" for name in ("__init__", "experiments_tuning_optuna", "experiments_tuning_search_space")}
-    assert set(study.members()) - set(training.members()) == tuning
 
 
 def test_owners_compute_identities_from_their_declared_projections() -> None:
@@ -305,7 +300,6 @@ def test_owners_compute_identities_from_their_declared_projections() -> None:
     for task_id, projection in checkpoint.TRAINING_PROJECTIONS.items():
         assert checkpoint.scientific_implementation_digest(task_id) == projection.sha256()
         assert checkpoint.model_implementation_digest(task_id) == checkpoint.MODEL_PROJECTIONS[task_id].sha256()
-        assert optuna_runtime._hpo_implementation_sha256(task_id) == optuna_runtime.HPO_PROJECTIONS[task_id].sha256()
         assert artifact_contracts.analysis_producer(task_id) == {"analysis_sha256": artifact_contracts.ANALYSIS_PROJECTIONS[task_id].sha256()}
     for view, projection in datasets.packages.reproduction.DATASET_CONVERSION_PROJECTIONS.items():
         assert datasets.packages.reproduction.conversion_implementation_sha256(view) == projection.sha256()
@@ -325,7 +319,7 @@ def test_generation_source_identity_includes_input_code_but_input_identity_exclu
 
 
 def test_time_axis_rules_bind_every_identity_that_reads_transient_times() -> None:
-    """An edit of the shared time-axis rules moves Generation, transient conversion, model, training, study and analysis identities."""
+    """An edit of the shared time-axis rules moves Generation, transient conversion, model, training and analysis identities."""
     time_axis = "domain/domain_time_axis.py"
     source = generation.contracts.source
     projections = (
@@ -361,7 +355,7 @@ def test_analysis_projection_includes_the_model_projections_it_predicts_with(tas
         ("transient_drying", "learning/transient/learning_transient_rollout.py", {"model", "training", "analysis"}),
         ("transient_drying", "learning/losses/learning_losses_transient.py", {"training"}),
         ("transient_drying", "analysis/evaluation/evaluation_transient_metrics.py", {"analysis"}),
-        ("transient_drying", "learning/transient/learning_transient_curriculum.py", {"training"}),
+        ("transient_drying", "learning/transient/learning_transient_start_noise.py", {"training"}),
         ("transient_drying", "analysis/artifacts/analysis_artifact_generation.py", set()),
         ("transient_drying", "analysis/artifacts/analysis_artifact_transient.py", {"analysis"}),
         ("transient_drying", "domain/tasks/domain_task_steady_flow.py", {"analysis"}),

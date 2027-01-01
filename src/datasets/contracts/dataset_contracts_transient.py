@@ -4,7 +4,7 @@ Responsibilities:
   - Select Dataset-owned conditioning fields from Generation storage descriptors
   - Declare ordered state, temporal, boundary, scalar, next-state, inlet-schedule, and archive fields
   - Validate explicit sampling specifications in physical hours and convert them per model step
-  - Own the rollout-window placement shared by Dataset items and trajectory windows
+  - Own the calls of a rollout window and the consecutive window placement, which Dataset items and the trainer share
   - Own the step-independent stored case handed from storage readers to the runtime
   - Own the step boundary rows derived from a case's piecewise-linear inlet schedule
   - Build a stored case's completion record on its stored axis
@@ -60,45 +60,22 @@ TRANSIENT_SAMPLE_MODES: Final[tuple[TransientSampleMode, ...]] = (
 INLET_SCHEDULE_PRIMITIVES: Final = ("T_in_bc", "omega_in_bc")
 # What every Dataset admission path tells the owner of a Dataset published under another schema or contract.
 REPUBLISH_GUIDANCE: Final = "republish the Dataset from its admitted Sources."
-_MINIMUM_ROLLOUT_CALLS: Final = 2
+_MINIMUM_MEMORY_CALLS: Final = 2
 
 
-def _require_window_integers(**values: tuple[int, int]) -> None:
-    """Reject a window count, length, stride, or offset that is not an integer at its minimum."""
-    for label, (value, minimum) in values.items():
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            message = f"{label} must be an integer >= {minimum}."
-            raise ValueError(message)
-
-
-def rollout_windows(transition_count: int, *, rollout_length: int, window_stride: int, window_offset: int) -> tuple[tuple[int, int], ...]:
+def horizon_calls(horizon_h: float, step_h: float) -> int:
     """
-    Return the ``(start, length)`` of every rollout window of one chain, the last aligned to its end.
-
-    Windows of ``rollout_length`` calls start at ``window_offset + k * window_stride``. When these
-    stop short of the final transition, one more window ending exactly at the chain end is added,
-    so every chain's last transitions are covered; it overlaps its predecessor and counts those
-    transitions twice. A chain with no placed window, such as one shorter than ``rollout_length``,
-    forms one window over its last ``min(rollout_length, count)`` transitions, so every chain
-    keeps at least one window. All values are counts of model calls on one chain.
+    Return the model calls of one rollout horizon at one model step: one for a step longer than the horizon.
 
     Raises
     ------
     ValueError
-        If a count, length, stride, or offset is not a valid integer.
+        If a step within the horizon does not divide it.
 
     """
-    _require_window_integers(
-        transition_count=(transition_count, 1),
-        rollout_length=(rollout_length, 1),
-        window_stride=(window_stride, 1),
-        window_offset=(window_offset, 0),
-    )
-    final_start = transition_count - rollout_length
-    windows = [(start, rollout_length) for start in range(window_offset, final_start + 1, window_stride)]
-    if not windows or windows[-1][0] < final_start:
-        windows.append((max(0, final_start), min(rollout_length, transition_count)))
-    return tuple(windows)
+    if domain.time_axis.positive_hours(step_h, label="model step") > horizon_h:
+        return 1
+    return domain.time_axis.steps_in(horizon_h, step_h, label="rollout horizon")
 
 
 def consecutive_windows(transition_count: int, *, window: int) -> tuple[tuple[int, int], ...]:
@@ -115,7 +92,10 @@ def consecutive_windows(transition_count: int, *, window: int) -> tuple[tuple[in
         If the count or window length is not a positive integer.
 
     """
-    _require_window_integers(transition_count=(transition_count, 1), window=(window, 1))
+    for label, value in (("transition_count", transition_count), ("window", window)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            message = f"{label} must be a positive integer."
+            raise ValueError(message)
     return tuple((start, min(window, transition_count - start)) for start in range(0, transition_count, window))
 
 
@@ -149,47 +129,21 @@ class TransientTemporalContract:
         return next(iter(units))
 
 
-def _optional_hours(value: object, *, label: str, minimum_exclusive: bool) -> float | None:
-    """Return one optional finite duration in hours, positive or non-negative as requested."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
-        message = f"{label} must be a finite duration in hours, got {value!r}."
-        raise ValueError(message)
-    hours = float(value)
-    if hours < 0.0 or (minimum_exclusive and hours == 0.0):
-        bound = "positive" if minimum_exclusive else "non-negative"
-        message = f"{label} must be a {bound} duration in hours, got {value!r}."
-        raise ValueError(message)
-    return hours
-
-
-@dataclass(frozen=True, slots=True)
-class TransientWindowCounts:
-    """Hold the model-call counts of one sampling at one model step."""
-
-    rollout_length: int | None
-    window_stride: int | None
-    window_offset: int | None
-
-
 @dataclass(frozen=True, slots=True)
 class TransientSamplingSpec:
     """
     Select one explicit deterministic transient sample materialization in physical hours.
 
-    ``one_step_transition`` yields single pairs. ``rollout_window`` yields windows of
-    ``rollout_length_h`` placed by :func:`rollout_windows` along each chain, one shorter
-    window for a chain below that length. ``trajectory`` yields each complete chain as one
-    item. Its optional ``rollout_length_h`` is the length of the windows a recurrent trainer
-    cuts from it; evaluation of whole trajectories sets none. Every duration is converted to
-    model calls with :meth:`counts` for one model step, which must divide it.
+    ``one_step_transition`` yields single pairs. ``rollout_window`` yields the consecutive
+    windows of ``rollout_length_h`` along each chain, the last one a shorter rest window.
+    ``trajectory`` yields each complete chain as one item. Its optional ``rollout_length_h``
+    is the memory window a recurrent trainer cuts from it; whole trajectories without one
+    serve evaluation and the recurrent rollout part. :meth:`window_calls` converts the
+    length to model calls at one model step.
     """
 
     mode: TransientSampleMode
     rollout_length_h: float | None = None
-    window_stride_h: float | None = None
-    window_offset_h: float | None = None
 
     def __post_init__(self) -> None:
         """Reject implicit, irrelevant, or invalid window settings."""
@@ -197,24 +151,13 @@ class TransientSamplingSpec:
             available = ", ".join(TRANSIENT_SAMPLE_MODES)
             message = f"Unknown transient sample mode {self.mode!r}. Available modes: {available}."
             raise ValueError(message)
-        window_values = (self.rollout_length_h, self.window_stride_h, self.window_offset_h)
-        if self.mode == "one_step_transition":
-            if any(value is not None for value in window_values):
-                message = "one_step_transition does not accept rollout window settings."
-                raise ValueError(message)
-            return
-        if self.mode == "trajectory":
-            if self.window_stride_h is not None or self.window_offset_h is not None:
-                message = "trajectory sampling places its windows itself and accepts only rollout_length_h."
-                raise ValueError(message)
-            object.__setattr__(self, "rollout_length_h", _optional_hours(self.rollout_length_h, label="rollout_length_h", minimum_exclusive=True))
-            return
-        if any(value is None for value in window_values):
-            message = "rollout_window requires rollout_length_h, window_stride_h and window_offset_h."
+        if (self.rollout_length_h is None and self.mode == "rollout_window") or (
+            self.rollout_length_h is not None and self.mode == "one_step_transition"
+        ):
+            message = "rollout_length_h is required by rollout_window sampling, optional for trajectories and refused for one-step pairs."
             raise ValueError(message)
-        object.__setattr__(self, "rollout_length_h", _optional_hours(self.rollout_length_h, label="rollout_length_h", minimum_exclusive=True))
-        object.__setattr__(self, "window_stride_h", _optional_hours(self.window_stride_h, label="window_stride_h", minimum_exclusive=True))
-        object.__setattr__(self, "window_offset_h", _optional_hours(self.window_offset_h, label="window_offset_h", minimum_exclusive=False))
+        if self.rollout_length_h is not None:
+            object.__setattr__(self, "rollout_length_h", domain.time_axis.positive_hours(self.rollout_length_h, label="rollout_length_h"))
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> TransientSamplingSpec:
@@ -227,70 +170,37 @@ class TransientSamplingSpec:
             available = ", ".join(TRANSIENT_SAMPLE_MODES)
             message = f"Unknown transient sample mode {mode!r}. Available modes: {available}."
             raise ValueError(message)
-        admitted = (
-            ({"mode"},)
-            if mode == "one_step_transition"
-            else ({"mode"}, {"mode", "rollout_length_h"})
-            if mode == "trajectory"
-            else ({"mode", "rollout_length_h", "window_stride_h", "window_offset_h"},)
-        )
-        if set(value) not in admitted:
-            message = f"Transient sampling keys must be exactly one of {[sorted(keys) for keys in admitted]} for mode {mode!r}."
+        if set(value) - {"mode", "rollout_length_h"}:
+            message = f"Transient sampling accepts mode and rollout_length_h only, got {sorted(value)}."
             raise ValueError(message)
-        return cls(
-            mode=cast("TransientSampleMode", mode),
-            rollout_length_h=value.get("rollout_length_h"),
-            window_stride_h=value.get("window_stride_h"),
-            window_offset_h=value.get("window_offset_h"),
-        )
+        return cls(mode=cast("TransientSampleMode", mode), rollout_length_h=value.get("rollout_length_h"))
 
-    def counts(self, step_h: float) -> TransientWindowCounts:
+    def window_calls(self, step_h: float) -> int | None:
         """
-        Return the model-call counts of this sampling at one model step.
+        Return the model calls of one window at one model step, ``None`` without a window length.
+
+        A rollout window follows :func:`horizon_calls`; a memory window covers at least two calls.
 
         Raises
         ------
         ValueError
-            If a duration is not a whole multiple of ``step_h`` or a rollout length covers
-            fewer than two model calls.
+            If the length is not a whole multiple of ``step_h`` or a memory window covers fewer
+            than two model calls.
 
         """
-        domain.time_axis.positive_hours(step_h, label="model step")
-        rollout = None if self.rollout_length_h is None else domain.time_axis.steps_in(self.rollout_length_h, step_h, label="rollout_length_h")
-        if rollout is not None and rollout < _MINIMUM_ROLLOUT_CALLS:
+        if self.rollout_length_h is None:
+            return None
+        if self.mode == "rollout_window":
+            return horizon_calls(self.rollout_length_h, step_h)
+        calls = domain.time_axis.steps_in(self.rollout_length_h, step_h, label="rollout_length_h")
+        if calls < _MINIMUM_MEMORY_CALLS:
             message = f"rollout_length_h of {self.rollout_length_h} h covers fewer than two model steps of {step_h} h."
             raise ValueError(message)
-        stride = None if self.window_stride_h is None else domain.time_axis.steps_in(self.window_stride_h, step_h, label="window_stride_h")
-        if stride is not None and stride < 1:
-            message = f"window_stride_h of {self.window_stride_h} h is shorter than the model step {step_h} h."
-            raise ValueError(message)
-        offset = None if self.window_offset_h is None else domain.time_axis.steps_in(self.window_offset_h, step_h, label="window_offset_h")
-        return TransientWindowCounts(rollout_length=rollout, window_stride=stride, window_offset=offset)
-
-    def windows(self, transition_count: int, step_h: float) -> tuple[tuple[int, int], ...]:
-        """Return the end-aligned ``(start, length)`` windows this sampling places in one chain at one step."""
-        counts = self.counts(step_h)
-        if counts.rollout_length is None:
-            message = "One-step and whole-trajectory sampling place no rollout windows."
-            raise ValueError(message)
-        stride = counts.rollout_length if counts.window_stride is None else counts.window_stride
-        offset = 0 if counts.window_offset is None else counts.window_offset
-        return rollout_windows(transition_count, rollout_length=counts.rollout_length, window_stride=stride, window_offset=offset)
+        return calls
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the exact explicit sampling choice."""
-        payload: dict[str, Any] = {"mode": self.mode}
-        if self.mode == "trajectory" and self.rollout_length_h is not None:
-            payload["rollout_length_h"] = self.rollout_length_h
-        if self.mode == "rollout_window":
-            payload.update(
-                {
-                    "rollout_length_h": self.rollout_length_h,
-                    "window_stride_h": self.window_stride_h,
-                    "window_offset_h": self.window_offset_h,
-                }
-            )
-        return payload
+        return {"mode": self.mode, **({} if self.rollout_length_h is None else {"rollout_length_h": self.rollout_length_h})}
 
 
 # Every loader evaluates whole trajectories; split admission binds persisted evaluation sampling to this one value.

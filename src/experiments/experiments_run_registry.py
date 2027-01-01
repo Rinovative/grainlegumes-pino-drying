@@ -1,16 +1,17 @@
 """Bind every experiment identity to exactly one run directory.
 
 Responsibilities:
-  - Derive the registry scope, digest and kind of a resolved experiment config
+  - Derive the registry scope and digest of a resolved experiment config
   - Reject a fresh start whose identity already owns another existing directory
   - Report that duplicate as an identical experiment with both directories
 
 Design principles:
   - The shared identity registry owns entries, locking and stale replacement
-  - The config loader's allocation digest (epoch-free except for A0 and Optuna trials) decides identity; names and paths never do
+  - The config loader's allocation digest decides identity; names and paths never do
   - A ``--revision`` label is presentation, so it never makes an identical experiment new
 
 This module does NOT:
+  - Bind trials, whose draws their study counts and repeats
   - Allocate, train, resume or validate runs. ``experiments.run`` owns the lifecycle
   - Move or delete run directories, or decide which differences may continue a run
 """
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
-_KINDS = frozenset({"run", "trial"})
+_KIND = "run"
 
 
 class IdenticalExperimentError(FileExistsError):
@@ -46,12 +47,7 @@ class IdenticalExperimentError(FileExistsError):
 
 def _registry(config: Mapping[str, Any]) -> common.identity_registry.IdentityRegistry:
     """Scope the registry to the config's resolved output root."""
-    return common.identity_registry.IdentityRegistry(config["paths"]["output_root"], _KINDS)
-
-
-def _kind(config: Mapping[str, Any]) -> str:
-    """Classify a resolved config as an ordinary run or an Optuna trial."""
-    return "trial" if config["run"]["layout"]["trial"] is not None else "run"
+    return common.identity_registry.IdentityRegistry(config["paths"]["output_root"], frozenset({_KIND}))
 
 
 def _conflict(existing: Path, requested: Path) -> IdenticalExperimentError:
@@ -73,7 +69,7 @@ def ensure_bound(config: Mapping[str, Any], run_dir: Path | str) -> None:
         If another existing directory already owns the identity.
 
     """
-    _registry(config).ensure_bound(config_loader.allocation_digest(config), run_dir, kind=_kind(config), conflict=_conflict)
+    _registry(config).ensure_bound(config_loader.allocation_digest(config), run_dir, kind=_KIND, conflict=_conflict)
 
 
 def reserve(config: Mapping[str, Any], run_dir: Path | str) -> AbstractContextManager[None]:
@@ -87,4 +83,4 @@ def reserve(config: Mapping[str, Any], run_dir: Path | str) -> AbstractContextMa
         If ``run_dir`` lies outside the config's output root.
 
     """
-    return _registry(config).reserve(config_loader.allocation_digest(config), run_dir, kind=_kind(config), conflict=_conflict)
+    return _registry(config).reserve(config_loader.allocation_digest(config), run_dir, kind=_KIND, conflict=_conflict)

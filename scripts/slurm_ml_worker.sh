@@ -39,7 +39,7 @@ sif_sha="$(sha256sum -- "${sif_path}")"
 sif_sha="${sif_sha%% *}"
 
 # A config below storage lies outside the verified tree, so its bytes are compared with the submitted ones.
-if [[ "${operation}" == train || "${operation}" == optuna ]]; then
+if [[ "${operation}" == train || "${operation}" == rate-test || "${operation}" == optuna ]]; then
   config="$1"
   [[ "${config}" != --resume ]] || config="$2/config.yaml"
   if [[ "${config}" == /workspace/repo/* ]]; then
@@ -104,6 +104,12 @@ container_args=()
 [[ "${mode}" == gpu ]] && container_args+=(--gpu)
 if [[ "${operation}" == train ]]; then
   exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_train "$@"
+fi
+if [[ "${operation}" == rate-test ]]; then
+  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_rate_test "$@"
+fi
+if [[ "${operation}" == score ]]; then
+  exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_score_runs "$@"
 fi
 if [[ "${operation}" == optuna ]]; then
   exec "${executor}" "${container_args[@]}" python -m src.experiments.cli.cli_optuna "$@"

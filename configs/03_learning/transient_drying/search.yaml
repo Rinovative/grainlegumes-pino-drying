@@ -1,0 +1,125 @@
+# Role: the one search space of transient_drying: every range of the pilot, of both parts of the search and of the edge rule. Edit: freely; a range must hold the value of networks/<kind>.yaml.
+# A range is {low, high, step} for whole numbers, {low, high} for real ones, both with log: true on a log scale, or {values: [...]} for either-or choices.
+# edge: fixed marks both bounds as justified for sure, fixed_low or fixed_high one of them; beyond any other bound the edge rule trains one more value.
+# Every number is a proposal until the demo has shown memory and time.
+
+reference_length: 1280000  # Supervised transitions of a whole training on the half grid.
+
+grid_cost:  # Seconds per transition on grid 1, 2, 5, 10 and 25 relative to grid 2; 25 has no range, the edge rule tries it. Provisional and equal for all; the demo measures them.
+  fno: {1: 3.2, 2: 1.0, 5: 0.3, 10: 0.2, 25: 0.2}
+  uno: {1: 3.2, 2: 1.0, 5: 0.3, 10: 0.2, 25: 0.2}
+  rno: {1: 3.2, 2: 1.0, 5: 0.3, 10: 0.2, 25: 0.2}
+  urno: {1: 3.2, 2: 1.0, 5: 0.3, 10: 0.2, 25: 0.2}
+
+trials:  # Per study: one architecture, with or without physics loss.
+  length_share: 0.125  # Share of the whole length one trial trains. At 1/4, 1/2 and 1 part_1 is 80, 40 and 20 and part_2 20, 10 and 5, so a study costs the same.
+  part_1: 160  # Trials over the ranges of part 1.
+  start_share: 0.2  # Share of part 1 that both studies of an architecture start with, evenly spread; a power of two (32) spreads best.
+  part_2: 40  # Trials over the ranges of part 2.
+  part_2_networks: 10  # Best networks of part 1 that part 2 starts from.
+
+pilot:  # Trainings before the search, per architecture. cli_next_trainings reads this block, ladder and seeds; none of them is part of a study.
+  lengths: [0.125, 0.25, 0.5, 1, 2]  # Shares of the whole length the maintained network trains; at the shortest also with further seeds and learning rates.
+  lr_factors: [0.32, 3.2]  # Further learning rates of the maintained network, relative to its own.
+  networks: 12  # Networks drawn from the ranges of part 1, each trained short and in full; a U-NO or U-RNO takes each of its 12 shapes once.
+  faster: 8  # Of these, how many come from the half that is estimated to predict faster.
+
+ladder:  # Full trainings after the search, per study.
+  networks: 16  # Most networks trained in full.
+  drop_above: 1.1  # A network whose first seed misses the limit by more than this factor trains no second one.
+
+seeds:  # The tens digit is the step, and no seed stands in two of them: a result that chose a network would flatter it in the next step.
+  pilot: [12, 13]  # Of the maintained network in the pilot, after run.seed of base.yaml (11), the one of all drawn networks and of every trial.
+  choosing: [21, 22]  # Of the full trainings that choose; the mean over all of them must hold the limit.
+  comparison: [31, 32, 33, 34, 35]  # Of the winners' final trainings and of everything after them; only the mean over all of them decides.
+
+judgement:  # A trial counts by the error it is expected to have after a whole training: its own error divided by exp(sum of the terms below). All 0 until the pilot fits them, so the short error counts as it is.
+  limit_points: 0.49  # Moisture points the error after a whole training may reach.
+  measure: final_q95  # Error that is judged: final_q95, the 95 % quantile of the cases at the end of drying, or mean_error over all cases and hours.
+  constant: 0.0
+  per_log_seconds: 0.0  # Times the natural logarithm of the seconds of the prediction.
+  physics: 0.0  # Added when the network trains with physics loss.
+  rollout: 0.0  # Added when it trains with a rollout part.
+  fno: 0.0
+  uno: 0.0
+  rno: 0.0
+  urno: 0.0
+
+card_seconds:  # Seconds of a prediction on another card relative to the RTX 6000 Ada, by which its seconds are divided. Measured on 68 networks on 31.12.2026.
+  V100: {fno: 2.6, uno: 3.0, rno: 2.3, urno: 3.0}
+
+plateau: {factor: 0.5, patience: 0}  # What scheduler reduce_on_plateau adds: halve at the first of the 10 validation points without a better error.
+
+part_1:
+  common:
+    lr: {low: 1.0e-4, high: 1.0e-2, log: true}  # Initial learning rate.
+    grid_1: {low: 0, high: 4, step: 1}  # Weight of every stored grid in the transitions, normalised; all 0 means all equal, a grid too coarse for the modes counts 0.
+    grid_2: {low: 0, high: 4, step: 1}  # Every 2nd point.
+    grid_5: {low: 0, high: 4, step: 1}  # Every 5th point.
+    grid_10: {low: 0, high: 4, step: 1}  # Every 10th point; whether a coarser grid still pays is open, so its bound is not fixed.
+    step_1: {low: 0, high: 4, step: 1}  # Weight of the 1 h step in the transitions, normalised; all 0 means all equal.
+    step_2: {low: 0, high: 4, step: 1}  # 2 h.
+    step_4: {low: 0, high: 4, step: 1}  # 4 h.
+    step_8: {low: 0, high: 4, step: 1, edge: fixed}  # 8 h; beyond it even a perfect network loses too much between two steps.
+    rollout_share: {low: 0, high: 6, step: 1, edge: fixed_low}  # Eighths of the length trained self-fed; 0 has no rollout part.
+    rollout_length: {low: 2, high: 12, step: 1}  # Self-fed window in units of 8 h: 16 to 96 h.
+    heat_on: {values: [true, false]}  # Every term of the physics loss on or off; all off means all on.
+    heat_weight: {low: 0.01, high: 100.0, log: true}  # Factor on the weight physics.yaml states, here and for the other terms.
+    surface_water_on: {values: [true, false]}
+    surface_water_weight: {low: 0.01, high: 100.0, log: true}
+    internal_water_on: {values: [true, false]}
+    internal_water_weight: {low: 0.01, high: 100.0, log: true}
+    boundary_on: {values: [true, false]}
+    boundary_weight: {low: 0.01, high: 100.0, log: true}
+  fno:
+    width: {low: 16, high: 96, step: 8}  # Hidden channels.
+    modes: {low: 6, high: 64, step: 1, log: true}  # Fourier modes m along the 0.75 m; 1.6 m across the 1.2 m, the same wavelengths.
+    layers: {low: 2, high: 6, step: 1}  # Fourier layers.
+    update: {low: 3, high: 7, step: 1}  # Exponent: 8 to 128 transitions per update, with a rollout part at least one whole window.
+  uno:
+    width: {low: 16, high: 64, step: 8}  # Hidden channels.
+    modes: {low: 6, high: 64, step: 1, log: true}  # As for the FNO.
+    halvings: {low: 1, high: 2, step: 1, edge: fixed}  # A third halving makes the prediction slower (measured).
+    middle_layers: {low: 1, high: 3, step: 1, edge: fixed_low}  # Layers on the coarsest grid.
+    end_layers: {values: [false, true]}  # One layer each on the own grid at entrance and exit.
+    update: {low: 3, high: 7, step: 1}  # As for the FNO.
+  rno:
+    width: {low: 8, high: 32, step: 8}  # Hidden channels and width of every hidden state.
+    modes: {low: 6, high: 32, step: 1, log: true}  # As for the FNO.
+    layers: {low: 1, high: 3, step: 1, edge: fixed_low}  # Recurrent layers.
+    update: {low: 0, high: 4, step: 1, edge: fixed_low}  # Exponent: 1 to 16 whole trajectories per update.
+    memory_window: {low: 2, high: 6, step: 1}  # Exponent: 4 to 64 h trained with one gradient, at least two of the longest trained steps.
+  urno:
+    width: {low: 8, high: 32, step: 8}  # As for the RNO.
+    modes: {low: 6, high: 64, step: 1, log: true}  # As for the FNO.
+    halvings: {low: 1, high: 2, step: 1, edge: fixed}  # As for the U-NO.
+    middle_layers: {low: 1, high: 3, step: 1, edge: fixed_low}  # Layers on the coarsest grid, all of them recurrent.
+    end_layers: {values: [false, true]}  # As for the U-NO.
+    update: {low: 0, high: 4, step: 1, edge: fixed_low}  # As for the RNO.
+    memory_window: {low: 2, high: 6, step: 1}  # As for the RNO.
+
+part_2:  # A proposal, settled before part 2 starts.
+  common:
+    scheduler: {values: [cosine, reduce_on_plateau]}  # Course of the learning rate.
+    weight_decay: {low: 1.0e-6, high: 1.0e-2, log: true}  # AdamW weight decay.
+    weight_average: {values: [null, 0.99, 0.999]}  # Decay of the averaged weights; null keeps none.
+    channel_mlp_expansion: {low: 0.25, high: 2.0, log: true}  # Inner width of every Fourier block relative to the width.
+    physics_warmup: {low: 0.0, high: 0.5, edge: fixed_low}  # Share of the length over which the physics weights ramp up.
+    start_state_noise: {low: 0.0, high: 0.3, edge: fixed_low}  # Noise on the start states, in standard deviations of the change per step.
+    rollout_lr_scale: {low: 0.1, high: 3.0, log: true}  # Start rate of the rollout part relative to lr.
+    kinetics: {values: [drawn, rates]}  # The drying kinetics as drawn scalars or as the two rates of the equations.
+    pressure: {values: [true, false]}  # Whether the network sees the pressure field.
+    equilibrium_distance: {values: [false, true]}  # Whether it sees the distance of the surface water to equilibrium.
+    output: {values: [increment, state]}  # Whether it predicts the change or the next state.
+  fno: {}
+  uno:
+    mode_ratio: {low: 0.25, high: 0.7}  # Share of the outer modes the inner layers keep.
+  rno: {}
+  urno:
+    mode_ratio: {low: 0.25, high: 0.7}  # As for the U-NO.
+
+fixed:  # Technical values no search touches, as in networks/<kind>.yaml.
+  fno: {training: {memory_batch: 16, rollout: {memory_batch: 1}}}  # Transitions and rollout windows computed at once; memory only.
+  uno: {training: {memory_batch: 16, rollout: {memory_batch: 2}}}
+  rno: {model: {params: {candidate_activation: tanh, memory: carried}}, training: {memory_batch: 1, rollout: {memory_batch: 1}}, temporal: {sampling: {mode: trajectory}}}  # Whole trajectories.
+  urno: {model: {params: {memory: carried}}, training: {memory_batch: 1, rollout: {memory_batch: 1}}, temporal: {sampling: {mode: trajectory}}}

@@ -7,7 +7,7 @@ Responsibilities:
     state follows from the transfer conditions and not from the inlet values
   - Check that coarsening keeps dry mass and water, and that the water leaving the bed is the water it loses
   - Check that a mirrored case gives the mirrored solution of an asymmetric case
-  - Check the coarse axis averages and the refused options
+  - Check the coarse axis averages, that no air flows back through inlet or outlet, and the refused options
 
 Design principles:
   - Small synthetic beds with asymmetric fields; no published cases
@@ -375,11 +375,33 @@ def test_a_prescribed_inlet_value_does_not_reach_the_manufactured_solution(monke
     assert np.log2(coarse / fine)[:2].max() < 0.5
 
 
-def test_solvers_refuse_backflow_unknown_options_partial_steps_and_strides_that_do_not_fit() -> None:
+def test_air_that_would_flow_back_is_stopped_at_its_face_and_a_wet_bed_in_warm_air_is_solved() -> None:
+    """
+    A pocket of reversed air at each end closes faces in its corner alone; the remaining flow has no sources and dries the bed.
+
+    The first step moves the still air of the pocket across the bend at the clip of the isotherm, where unlimited updates cycle.
+    """
+    problem = _drying_problem(9, inlet=(315.0, 0.009))
+    v = problem.static["v"].copy()
+    v[:4, -4:] *= 0.1
+    v[0, -3:], v[-1, :3] = -0.5, -0.5
+    T, phi = np.full_like(v, 288.0), np.full_like(v, 0.95)
+    water, _, _ = domain.moisture.equilibrium_water_fields(phi, T, problem.static["rho_bu_dry"], a_osw=12.0, b_osw=-0.05, c_osw=0.35)
+    wet = dataclasses.replace(problem, static={**problem.static, "v": v}, initial=np.stack([T, phi, water, water]))
+    solver = drying.VolumeSolver(wet, stride=1)
+    inflow, outflow = solver.inflow.reshape(solver.shape)[0], solver.outflow.reshape(solver.shape)[-1]
+    assert [np.flatnonzero(flux == 0.0).tolist() for flux in (inflow, outflow)] == [[14, 15, 16], [1, 2]]
+    assert min(inflow.min(), outflow.min()) == 0.0
+    np.testing.assert_allclose(solver.advection @ np.ones(solver.volume.size), solver.inflow, atol=1e-12)  # as much leaves a volume as enters it
+    solution = drying.solve_drying(wet, end_h=2.0)
+    assert 0.0 <= solution.balance_gap < 1e-3
+
+
+def test_solvers_refuse_reversed_air_unknown_options_partial_steps_and_strides_that_do_not_fit() -> None:
     """Reversed air, an unknown scheme, an output interval of no whole number of steps, and a stride that does not fit both axes are refused."""
     problem = _drying_problem(9)
     reversed_air = dataclasses.replace(problem, static={**problem.static, "v": -problem.static["v"]})
-    with pytest.raises(ValueError, match="Backflow"):
+    with pytest.raises(ValueError, match="No air passes"):
         drying.solve_drying(reversed_air, end_h=1.0, stride=2)
     with pytest.raises(ValueError, match="Unknown time scheme"):
         drying.solve_drying(problem, end_h=1.0, scheme="euler")  # type: ignore[arg-type]

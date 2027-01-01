@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Check disabled/offline/online lifecycle, resume identity, redaction, and history
-  - Check project, group, job type, name, tags and logged key set of steady, transient and Optuna sessions
+  - Check project, group, job type, name, tags and logged key set of steady, transient and trial sessions
   - Check that the terminal values, the committed training work included, reach the run config and no run summary
   - Check the silent SDK and where its local state lives, including the failed-finish preservation
 
@@ -15,14 +15,12 @@ This module does NOT:
 
 from __future__ import annotations
 
-import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-import optuna
 import pytest
 import torch
-from support import configs, optuna_trials
+from support import configs
 from support.synthetic_task import synthetic_split_payload
 
 from src import experiments
@@ -120,7 +118,7 @@ def _resolved_config(
     *,
     mode: str = "online",
     workflow: str = "train",
-    epochs: int = 3,
+    length: int = 6,
     physics_enabled: bool = False,
 ) -> dict[str, Any]:
     raw = configs.direct_config(
@@ -128,20 +126,19 @@ def _resolved_config(
         wandb_mode=mode,
         workflow=workflow,
     )
-    raw["training"]["budget_epochs"] = epochs
+    raw["training"]["length"] = length
     return configs.resolve(raw)
 
 
 def _current_transient_config(*, mode: str = "online") -> dict[str, Any]:
-    """Return one current transient child with exact Dataset ID selections."""
+    """Return one resolved drying run with exact Dataset ID selections."""
     train_id = "synthetic_transient_train"
     ood_id = "synthetic_transient_evaluation"
-    raw = configs.transient_matched_config()
+    raw = configs.transient_config()
     raw["data"]["train_dataset"] = train_id
     raw["data"]["material_ood_datasets"] = [ood_id]
     raw["tracking"]["wandb"]["mode"] = mode
-    plan = configs.resolve_plan(raw)
-    config = copy.deepcopy(dict(plan.a0))
+    config = configs.resolve(raw)
     config["run"]["device"] = "cuda"
     return config
 
@@ -497,7 +494,6 @@ def test_transient_semantic_payload_states_split_scaling_and_both_config_digests
         device_metadata={"resolved_device": "cpu", "pytorch_version": torch.__version__},
         duration_contract=experiments.run.RUN_DURATION_CONTRACT,
         transient_scaling={"semantic_digest": "1" * 64, "train_case_count": 2},
-        transient_handoff={"source_run_name": "a0", "compatibility_digest": "2" * 64},
     )
     assert payload["data"]["configured_identity"]["train_dataset"] == config["data"]["train_dataset"]
     assert payload["data"]["split"]["roles"]["validation"] == split["roles"]["validation"]
@@ -568,7 +564,7 @@ def test_current_transient_session_projects_curated_history_and_config_group(
     layout = config["run"]["layout"]
     assert initialization["project"] == experiments.config.defaults.WANDB_TASK_PROJECTS["transient_drying"]
     assert initialization["group"] == f"{layout['family']}/{layout['config_name']}"
-    assert initialization["job_type"] == "stage_a0"
+    assert initialization["job_type"] == "train"
     assert initialization["name"] == config["run"]["name"]
     assert initialization["tags"] == ["fno"]
     assert initialization["id"] == session.run_id
@@ -711,60 +707,25 @@ def test_a_failed_config_update_still_closes_the_sdk_run(tmp_path: Path, monkeyp
     assert fake.runs[0].exit_codes == [0]
 
 
-def _trial_config(tmp_path: Path, *, trial_number: int, epochs: int, revision: str | None = None) -> dict[str, Any]:
-    """Return one prepared steady Optuna trial config of an artificial study with online tracking."""
-    payload = configs.optuna_config()
-    payload["experiment"]["data"]["train_dataset"] = "synthetic_train"
-    payload["experiment"]["tracking"]["wandb"]["mode"] = "online"
-    path = configs.write_yaml(tmp_path / "synthetic-study.yaml", payload)
-    study = optuna_trials.with_configured_identities(experiments.tuning.optuna.load_optuna_study_config(path, epochs=epochs, revision=revision))
-    # Optuna's trial number is a read-only property, which the driver's protocol states as an attribute.
-    trial = cast("Any", optuna.trial.FixedTrial({"hidden_channels": 8, "learning_rate": 1.0e-3}, number=trial_number))
-    return experiments.tuning.optuna._prepare_trial_config(study, trial, sampler_seed=0, search_signature="signature")[0]
-
-
-def test_optuna_trials_group_by_study_directory_and_log_the_report_and_best_value(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep studies of different budgets and revisions in separate groups with unique trial names and exact Optuna series."""
+def test_the_trials_of_a_study_share_its_group_and_keep_their_draw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A trial is named by study, revision and number, and its terminal values hold what it drew."""
     fake = _FakeWandb()
     _patch_wandb(monkeypatch, fake)
-    studies = ((2, None, "synthetic-study__ep-2"), (5, None, "synthetic-study__ep-5"), (6, "fix", "synthetic-study__ep-6__rev-fix"))
-    sessions = [
-        tracking.initialize_wandb(
-            _trial_config(tmp_path, trial_number=3, epochs=epochs, revision=revision),
-            run_dir=tmp_path / f"ep{epochs}",
-            semantic_config={"tuning": {"trial_number": 3}},
-        )
-        for epochs, revision, _study_dir in studies
-    ]
+    raw = configs.direct_config(workflow="optuna_trial")
+    raw["tracking"]["wandb"]["mode"] = "online"
+    loader, name = experiments.config.loader, "fno_part-1_share-1-8"
+    source = experiments.config.naming.ConfigSource("steady_flow", "optuna", name)
+    drawn = {"study_name": name, "trial_number": 3, "sampled_parameters": {"channels": 8}}
+    for revision in (None, "fix"):
+        config = loader.resolve_config(loader.apply_training_overrides(raw, revision=revision), source=source, trial=3)
+        session = tracking.initialize_wandb(config, run_dir=tmp_path / str(revision), semantic_config={"tuning": drawn})
+        session.finish(status="completed", result={"training_outcome": {"status": "diverged"}})
 
-    for (_epochs, _revision, study_dir), initialization in zip(studies, fake.initializations, strict=True):
-        assert initialization["group"] == f"optuna/{study_dir}"
-        assert initialization["job_type"] == "optuna_trial"
-        assert initialization["name"] == f"{study_dir}__trial-0003"
-        assert initialization["tags"] == ["fno", "optuna"]
-    assert len({initialization["name"] for initialization in fake.initializations}) == len(studies)
-
-    sessions[0].log_event(
-        1, {"id/normalized_group_macro_rmse": 0.5, "optuna/best_objective": 0.4, "validation/point": 1.0, "budget/supervised_transitions": 2.0}
-    )
-    payload, _step = fake.runs[0].logs[-1]
-    assert payload["Validation/11-objective"] == 0.5
-    assert payload["Optuna/best_objective"] == 0.4
-    summaries = {name: options["summary"] for name, options in fake.runs[0].metric_definitions if "summary" in options}
-    assert summaries["Optuna/best_objective"] is None  # SDK default: the summary keeps the history's last value
-    assert summaries["Validation/11-objective"] == "none"
-
-    sessions[0].finish(status="completed", result={"best_metric": 0.4, "training_outcome": {"status": "completed"}})
-    terminal = fake.runs[0].config["result"]
-    assert terminal["Optuna/trial_number"] == 3
-    assert "Optuna/best_objective" not in terminal  # only the history aggregate defines it
-    # A run that completed with a checkpoint selected before its divergence is a pruned trial of its study.
-    sessions[1].finish(status="completed", result={"best_metric": 0.4, "training_outcome": {"status": "diverged"}})
-    terminals = [run.config["result"] for run in fake.runs[:2]]
-    assert [(values["Optuna/state"], values["Optuna/pruned"]) for values in terminals] == [("completed", False), ("diverged", True)]
+    for study, initialization in zip((name, f"{name}__rev-fix"), fake.initializations, strict=True):
+        assert (initialization["group"], initialization["job_type"]) == (f"optuna/{study}", "optuna_trial")
+        assert (initialization["name"], initialization["tags"]) == (f"{study}__trial-0003", ["fno", "optuna"])
+    terminal = fake.runs[1].config["result"]
+    assert (terminal["run/outcome"], terminal["tuning/sampled_parameters"]) == ("diverged", {"channels": 8})
 
 
 def test_model_parameter_counts_ignore_device_and_dtype() -> None:

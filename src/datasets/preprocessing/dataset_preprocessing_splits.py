@@ -9,8 +9,10 @@ Responsibilities:
   - Construct identity-preserving ordered combinations of evaluation Datasets
 
 Design principles:
-  - Train, validation and ID-test follow the Dataset-owned fixed case partition in its recorded order
+  - Train, validation, confirmation and ID-test follow the Dataset-owned fixed case partition in its recorded order
   - Train is the whole Train role or, with ``train_subset`` N, the first N Train cases per ID material in that order
+  - Validation and confirmation are the choosing and confirming halves of the partition's validation cases; confirmation
+    is held out like the test roles
   - Every OOD Evaluation source keeps its own Dataset identity, case membership and assignment; ``material_ood`` holds
     the material-OOD cases of the training Dataset and of every configured material-OOD Dataset, ``parameter_ood`` only
     the training Dataset's parameter-OOD cases; an empty role has no parts
@@ -28,8 +30,8 @@ Notes:
   Persisted payload (``split_indices.pt``):
     ``schema_kind``, ``task``, ``task_contract_digest``, ``train_subset``, ``case_partition``,
     ``case_partition_digest``, ``dataset_identity`` (``train`` and the ordered ``material_ood`` and ``parameter_ood``
-    lists), ``roles`` (``train``, ``validation``, ``id_test``, ``material_ood.parts`` and ``parameter_ood.parts``, each
-    with ordered ``case_ids`` and a ``membership_digest``), ``evaluation_assignments`` (per OOD role, one per part) and
+    lists), ``roles`` (``train``, ``validation``, ``confirmation``, ``id_test``, ``material_ood.parts`` and
+    ``parameter_ood.parts``, each with ordered ``case_ids`` and a ``membership_digest``), ``evaluation_assignments`` (per OOD role, one per part) and
     ``extension`` (``None`` for steady flow; the transient tensorizer selection, Train and evaluation sampling and
     spatial view).
   A Dataset identity is the manifest binding (``dataset_id``, ``dataset_digest``, ``channel_contract_digest``,
@@ -64,9 +66,11 @@ if TYPE_CHECKING:
 
 
 SPLIT_SCHEMA_KIND: Final = "experiment_case_split"
-SplitRole = Literal["train", "validation", "id_test", "material_ood", "parameter_ood"]
+SplitRole = Literal["train", "validation", "confirmation", "id_test", "material_ood", "parameter_ood"]
 OodRole = Literal["material_ood", "parameter_ood"]
-ID_SPLIT_ROLES: tuple[SplitRole, ...] = ("train", "validation", "id_test")
+ID_SPLIT_ROLES: tuple[SplitRole, ...] = ("train", "validation", "confirmation", "id_test")
+# The fixed-partition roles behind them: the partition's validation cases hold both halves.
+_PARTITION_ID_ROLES: Final = ("train", "validation", "id_test")
 OOD_SPLIT_ROLES: tuple[OodRole, ...] = ("material_ood", "parameter_ood")
 _SPLIT_KEYS: Final = frozenset(
     {
@@ -131,6 +135,7 @@ class SplitContract:
     case_partition_digest: str
     train: SplitRoleEvidence
     validation: SplitRoleEvidence
+    confirmation: SplitRoleEvidence
     id_test: SplitRoleEvidence
     material_ood: tuple[SplitRoleEvidence, ...]
     parameter_ood: tuple[SplitRoleEvidence, ...]
@@ -327,7 +332,8 @@ def require_source_identity(
         The saved split part's Dataset identity.
     role
         The saved split role of the part; its partition entry is the role itself, except the material-OOD (``ood``)
-        cases for a material-OOD part and the run's Train subset for a Train part.
+        cases for a material-OOD part, the run's Train subset for a Train part and one half of the validation cases
+        for a validation or confirmation part.
     case_ids
         The saved ordered case membership of the part.
     train_subset
@@ -357,6 +363,9 @@ def require_source_identity(
         except ValueError:
             selected = None
         consistent = selected == tuple(case_ids)
+    elif role in ("validation", "confirmation"):
+        halves = partition_contract.validation_halves(partition, material_by_case=binding.materials)
+        consistent = halves[role == "confirmation"] == tuple(case_ids)
     else:
         consistent = partition.get(role) == list(case_ids)
     if not consistent:
@@ -380,7 +389,7 @@ def reject_role_leakage(
         (the family-holdout rule does not apply to ``parameter_ood``, which holds ID materials by design).
 
     """
-    roles: list[tuple[str, identity.ManifestBinding, Sequence[str]]] = [(role, train, case_partition[role]) for role in ID_SPLIT_ROLES]
+    roles: list[tuple[str, identity.ManifestBinding, Sequence[str]]] = [(role, train, case_partition[role]) for role in _PARTITION_ID_ROLES]
     misplaced = [case_id for _role, _binding, case_ids in roles for case_id in case_ids if train.design_kinds[case_id] == "parameter_ood"]
     if misplaced:
         msg = f"Experiment Train, validation or ID-test holds parameter-OOD cases {misplaced[:3]}."
@@ -460,9 +469,12 @@ def build_split(
     def membership(role: str, dataset: Mapping[str, Any], case_ids: Sequence[str]) -> dict[str, Any]:
         return {"case_ids": list(case_ids), "membership_digest": membership_digest(role, dataset, case_ids)}
 
+    choosing, confirming = partition_contract.validation_halves(case_partition, material_by_case=material_by_case)
     members = {
-        **{role: case_partition[role] for role in ID_SPLIT_ROLES},
         "train": partition_contract.train_subset_cases(case_partition, material_by_case=material_by_case, train_subset=train_subset),
+        "validation": choosing,
+        "confirmation": confirming,
+        "id_test": case_partition["id_test"],
     }
     ood_identities: dict[str, Any] = {role: [dict(dataset) for dataset, _, _ in ood_parts.get(role, ())] for role in OOD_SPLIT_ROLES}
     id_memberships: dict[str, Any] = {role: membership(role, train_dataset, members[role]) for role in ID_SPLIT_ROLES}
@@ -568,7 +580,7 @@ def admit_split(value: Mapping[str, Any]) -> SplitContract:
         If the schema, the task or channel contract, the partition or a membership disagrees with the current contract.
 
     """
-    if set(value) != _SPLIT_KEYS or value["schema_kind"] != SPLIT_SCHEMA_KIND:
+    if set(value) != _SPLIT_KEYS or value["schema_kind"] != SPLIT_SCHEMA_KIND or set(value["roles"]) != {*ID_SPLIT_ROLES, *OOD_SPLIT_ROLES}:
         msg = f"split_indices.pt does not match the current {SPLIT_SCHEMA_KIND!r} schema."
         raise ValueError(msg)
     value = copy.deepcopy(dict(value))
@@ -583,11 +595,15 @@ def admit_split(value: Mapping[str, Any]) -> SplitContract:
     evidence = {role: _admit_part(value["roles"][role], role=role, dataset=train_dataset, task=task, label=role) for role in ID_SPLIT_ROLES}
     partition_contract.require_disjoint_roles(partition)
     saved_train = set(evidence["train"].case_ids)
-    # Without per-case materials only order and containment of a Train subset are checkable here; the training rebuild and every
-    # reopen (require_source_identity with the saved train_subset) bind it exactly against the Dataset's materials.
+    choosing = set(evidence["validation"].case_ids)
+    # Without per-case materials only order and containment of a Train subset and of the validation halves (together the whole
+    # validation role, each case once) are checkable here; the training rebuild and every reopen (require_source_identity) bind
+    # them exactly against the Dataset's materials.
     expected = {
-        **{role: list(partition[role]) for role in ID_SPLIT_ROLES},
         "train": [case_id for case_id in partition["train"] if train_subset is None or case_id in saved_train],
+        "validation": [case_id for case_id in partition["validation"] if case_id in choosing],
+        "confirmation": [case_id for case_id in partition["validation"] if case_id not in choosing],
+        "id_test": list(partition["id_test"]),
     }
     for role in ID_SPLIT_ROLES:
         if list(evidence[role].case_ids) != expected[role]:
@@ -601,6 +617,7 @@ def admit_split(value: Mapping[str, Any]) -> SplitContract:
         case_partition_digest=value["case_partition_digest"],
         train=evidence["train"],
         validation=evidence["validation"],
+        confirmation=evidence["confirmation"],
         id_test=evidence["id_test"],
         material_ood=_admit_ood_role(value, role="material_ood", train_dataset=train_dataset, partition=partition),
         parameter_ood=_admit_ood_role(value, role="parameter_ood", train_dataset=train_dataset, partition=partition),

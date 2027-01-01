@@ -2,9 +2,10 @@
 
 Responsibilities:
   - Resolve verified steady package runtimes for training and evaluation Datasets
-  - Bind Train (or its ``train_subset``), validation and ID-test to the Dataset-owned fixed case partition, material OOD to
-    the declared OOD cases of the training and material-OOD Datasets and parameter OOD to the training Dataset's
-    parameter-OOD cases
+  - Bind Train (or its ``train_subset``), validation, confirmation and ID-test to the Dataset-owned fixed case partition,
+    material OOD to the declared OOD cases of the training and material-OOD Datasets and parameter OOD to the training
+    Dataset's parameter-OOD cases; validation and confirmation are the two halves of its validation cases, the validation
+    loader reads the first cases per material of its half, and no loader reads confirmation
   - Report the startup phases both tasks share and obtain Train-only scaling through the shared scaling service
   - Serve every role in the configured endpoint-preserving grid view and refuse an OOD source on another grid view or
     coordinate grid
@@ -130,7 +131,6 @@ def create_dataloaders(
     material_ood_dataset_ids: Sequence[str],
     train_subset: int | None,
     flow_reference: str,
-    inlet_pressure: str,
     task: TaskSpec,
     model_sha256: str,
     storage_root: Path | str | None = None,
@@ -149,6 +149,7 @@ def create_dataloaders(
     startup_callback: scaling.StartupCallback | None = None,
     held_out_loaders: bool = False,
     mirror: bool = False,
+    coarse_shares: Mapping[int, float] | None = None,
 ) -> tuple[DataLoader[Any], dict[str, DataLoader[Any] | None], normalization.TrainScaling, dict[str, Any], dict[str, Any]]:
     """
     Create steady-flow loaders from the Dataset-owned fixed case partition.
@@ -163,8 +164,6 @@ def create_dataloaders(
         ``data.train_subset``: ``None`` trains on every Train case, N on the first N per ID material; scalers fit on it.
     flow_reference : str
         ``data.flow_reference``: the per-case reference the scaling divides the flow by, bound by its identity.
-    inlet_pressure : str
-        ``data.inlet_pressure``: the inlet form of the network's input, bound the same way; the loaders keep the Dataset's field.
     task : TaskSpec
         Authoritative task contract.
     model_sha256 : str
@@ -206,11 +205,15 @@ def create_dataloaders(
     mirror : bool, optional
         ``data.mirror``: the unit sampler marks half of the drawn Train cases for a left-right reflection, which the
         training loop applies; evaluation loaders and the scaling fit never see it.
+    coarse_shares : Mapping[int, float] | None, optional
+        ``data.coarse_shares`` by stride: the unit sampler draws the cases that the Train loader reads on coarser grids;
+        every other loader and the scaling fit keep the ``spatial_stride`` view.
 
     Returns
     -------
     tuple[DataLoader, dict[str, DataLoader | None], TrainScaling, dict[str, Any], dict[str, Any]]
-        A train loader driven by a ``UnitSampler`` of cases, the ``eval`` (validation) loader and, when requested, the
+        A train loader driven by a ``UnitSampler`` of cases, the ``eval`` loader of the validation cases that checkpoints are
+        chosen on (:func:`~src.datasets.contracts.dataset_contracts_partition.checkpoint_cases`) and, when requested, the
         ``id_test``, ``material_ood`` and ``parameter_ood`` loaders (``None`` for an empty OOD part), the admitted
         scaling, the split payload and the scaling artifact.
 
@@ -285,8 +288,8 @@ def create_dataloaders(
     if split_indices is None and split_persist_callback is not None:
         split_persist_callback(split_info)
 
-    train_set = Subset(full_train, list(split_contract.train.index_values))
-    preprocessing = normalization.preprocessing_spec(task.id, spatial_view=spatial_view, flow_reference=flow_reference, inlet_pressure=inlet_pressure)
+    train_set = steady.SteadyDatasetSelection(full_train, split_contract.train.index_values, selector="train")
+    preprocessing = normalization.preprocessing_spec(task.id, spatial_view=spatial_view, flow_reference=flow_reference)
     scaling_identity = scaling.scaling_identity(split_contract, preprocessing)
 
     def fit() -> dict[str, Any]:
@@ -317,8 +320,9 @@ def create_dataloaders(
         units_per_update=units_per_update,
         memory_batch=memory_batch,
         seed=loader_seed,
-        full_set_units=len(fixed["train"]),
         mirror=mirror,
+        grid=spatial_stride,
+        coarse_shares=coarse_shares,
     )
     train_loader = runtime_factory.make_data_loader(
         train_set,
@@ -328,9 +332,9 @@ def create_dataloaders(
         worker_init_fn=worker_init,
     )
     evaluation_settings = runtime_factory.LoaderSettings(batch_size=evaluation_batch_size)
-    evaluation_loaders: dict[str, DataLoader[Any] | None] = {
-        "eval": runtime_factory.make_data_loader(Subset(full_train, list(split_contract.validation.index_values)), evaluation_settings),
-    }
+    checkpoint_cases = partition_contract.checkpoint_cases(fixed, material_by_case=binding.materials)
+    checkpoint_set = Subset(full_train, splits.role_positions(full_train.identity, checkpoint_cases, label="validation"))
+    evaluation_loaders: dict[str, DataLoader[Any] | None] = {"eval": runtime_factory.make_data_loader(checkpoint_set, evaluation_settings)}
     if held_out_loaders:
         evaluation_loaders["id_test"] = runtime_factory.make_data_loader(
             Subset(full_train, list(split_contract.id_test.index_values)), evaluation_settings

@@ -2,10 +2,10 @@
 
 Responsibilities:
   - Check exact resumed state and history, also inside an epoch, and finalization without training
-  - Check the wall-time cadence of last, checkpoint roles, payload kinds and keys, and that a failed write keeps the pair
+  - Check the wall-time cadence of last, checkpoint roles and keys, and that a failed write keeps the pair
   - Check validation cadence, objective selection, and that no held-out role is evaluated in training
   - Check that a validation point and the best take the better of the current and the averaged weights
-  - Check that the warm-up position follows the committed passes in fractions of a pass, also across a resume
+  - Check that a run commits exactly its length and that the warm-up position follows it, also across a resume
   - Check that a divergence ends the run with its best checkpoint and keeps its last committed training values
   - Check that a resume is admitted only in the producing environment and container, while reading admits a
     native and a container checkpoint alike, and that any other identity difference is the run's error
@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 import torch
 from support import run_state
+from support.synthetic_task import UnitItems
 from torch import nn
 from torch.optim.sgd import SGD
 from torch.utils.data import DataLoader, Dataset
@@ -45,7 +46,7 @@ _CPU = torch.device("cpu")
 _CONTINUATION_KEYS = frozenset(
     {
         "next_epoch",
-        "optimizer_state_dict",
+        "training_part",
         "scheduler_state_dict",
         "python_rng_state",
         "numpy_rng_state",
@@ -114,34 +115,32 @@ class _StatefulLoss(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.register_buffer("epoch_index", torch.tensor(-1.0, dtype=torch.float64))
+        self.register_buffer("progress", torch.tensor(-1.0, dtype=torch.float64))
 
-    def set_epoch(self, epoch_index: float) -> None:
-        """Persist the completed training epochs, in fractions of an epoch, in module state."""
-        self.epoch_index.fill_(epoch_index)
+    def set_progress(self, progress: float) -> None:
+        """Persist the committed budget fraction in module state."""
+        self.progress.fill_(progress)
 
-    def unit_components(self, pred: torch.Tensor, *, x: torch.Tensor, y: torch.Tensor, reference: object = None) -> dict[str, torch.Tensor]:
+    def unit_components(self, pred: torch.Tensor, *, y: torch.Tensor, **_evidence: object) -> dict[str, torch.Tensor]:
         """Return every case's mean squared error."""
-        del x, reference
         return {"total": (pred - y).square().flatten(1).mean(dim=1)}
 
-    def telemetry_state(self, *, epoch: float | None = None) -> dict[str, float]:
+    def telemetry_state(self) -> dict[str, float]:
         """Return term weights that grow with the warm-up position."""
-        position = float(self.epoch_index.item()) if epoch is None else epoch
-        return {f"weight_{term}": position / 10.0 for term in self.physics_terms}
+        return {f"weight_{term}": float(self.progress.item()) for term in self.physics_terms}
 
 
 class _DivergingLoss(_StatefulLoss):
-    """Return a non-finite loss from the given warm-up position on (set_epoch counts from zero)."""
+    """Return a non-finite loss from the given committed budget fraction on."""
 
-    def __init__(self, diverge_at_epoch: float, value: float = math.nan) -> None:
+    def __init__(self, diverge_at: float, value: float = math.nan) -> None:
         super().__init__()
-        self.diverge_at_epoch, self.value = diverge_at_epoch, value
+        self.diverge_at, self.value = diverge_at, value
 
-    def unit_components(self, pred: torch.Tensor, *, x: torch.Tensor, y: torch.Tensor, reference: object = None) -> dict[str, torch.Tensor]:
+    def unit_components(self, pred: torch.Tensor, *, y: torch.Tensor, **_evidence: object) -> dict[str, torch.Tensor]:
         """Return the MSE until the divergence, then the non-finite value on the prediction graph."""
-        components = super().unit_components(pred, x=x, y=y, reference=reference)
-        if float(self.epoch_index.item()) >= self.diverge_at_epoch:
+        components = super().unit_components(pred, y=y)
+        if float(self.progress.item()) >= self.diverge_at:
             return {"total": components["total"] + self.value}
         return components
 
@@ -173,20 +172,20 @@ def _config(epochs: int, *, direction: str = "minimize") -> dict[str, Any]:
     return {
         "task": "steady_flow",
         "run": {"device": "cpu"},
-        "training": {"budget_epochs": epochs},
+        "training": {"length": 12 * epochs},
         "evaluation": {"objective": objective},
         "tracking": {"wandb": {"monitor": {"enabled": False, "max_cases": 1}}},
     }
 
 
-def _budget(epochs: int, cases: int = 12) -> learning.training.budget.StageBudget:
+def _budget(epochs: int) -> learning.training.budget.TrainingBudget:
     """
-    Return a budget of ``epochs`` passes over the full set of ``cases`` cases.
+    Return a budget of ``epochs`` times the twelve cases.
 
-    With one update of all twelve cases per epoch every epoch end crosses at least one of the 20 validation
+    With one update of all twelve cases per epoch each of at most ten epoch ends crosses at least one of the 10 validation
     points and validates exactly once, and the global step equals the epoch.
     """
-    return learning.training.budget.StageBudget(unit="units", total=learning.training.budget.passes_budget(epochs, cases))
+    return learning.training.budget.TrainingBudget(unit="units", total=12 * epochs)
 
 
 def _identity(*, direction: str = "minimize") -> dict[str, Any]:
@@ -215,7 +214,6 @@ def _components(
     dropout: float = 0.2,
     units_per_update: int = 12,
     memory_batch: int = 4,
-    full_set_units: int | None = None,
 ) -> dict[str, Any]:
     """Return seeded stateful parts of the loop by their argument names; the unit sampler updates once per epoch by default."""
     experiments.run.seed_process(seed, device=_CPU)
@@ -227,7 +225,6 @@ def _components(
         units_per_update=units_per_update,
         memory_batch=memory_batch,
         seed=seed + 1,
-        full_set_units=full_set_units,
     )
     model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Dropout(dropout), nn.Linear(8, 2))
     optimizer = SGD(model.parameters(), lr=0.05, momentum=0.8)
@@ -236,7 +233,7 @@ def _components(
         "optimizer": optimizer,
         "scheduler": learning.training.optim.CosineSchedule(optimizer, start_rate=0.05),
         "train_loss": _StatefulLoss() if loss is None else loss,
-        "train_loader": DataLoader(dataset, batch_sampler=sampler),
+        "train_loader": DataLoader(UnitItems(dataset), batch_sampler=sampler),
         "eval_loader": DataLoader(dataset, batch_size=4, shuffle=False),
     }
 
@@ -254,8 +251,10 @@ def _train(
         "checkpoint_identity": _identity(),
         "budget": _budget(epochs),
     }
-    train = run_state.resume_training if resume else learning.training.loop.train_loop
-    return train(**{**arguments, **components, **options})
+    arguments |= {**components, **options}
+    loader, scheduler = arguments.pop("train_loader"), arguments.pop("scheduler")
+    arguments["parts"] = (learning.training.loop.TrainingPart("normal", 0, arguments["budget"].total, loader, scheduler),)
+    return (run_state.resume_training if resume else learning.training.loop.train_loop)(**arguments)
 
 
 def _saved(run_dir: Path, role: str) -> dict[str, Any]:
@@ -264,21 +263,21 @@ def _saved(run_dir: Path, role: str) -> dict[str, Any]:
 
 
 def _capture(components: dict[str, Any]) -> dict[str, Any]:
-    """Return a last checkpoint of untrained components after one committed sampler epoch."""
+    """Return a last checkpoint of untrained components after one committed update group."""
     sampler = components["train_loader"].batch_sampler
     sampler.begin_epoch(0)
-    sampler.advance(12)
+    sampler.advance(sampler.groups(12)[0])
     return learning.training.checkpoint.make_checkpoint(
         role="last",
-        payload_kind="full",
         identity=_identity(),
         completed_epoch=1,
+        epoch_ended=True,
         global_step=0,
         best_metric=None,
         best_epoch=None,
         objective_history=[],
         runtime_device=_CPU,
-        training_work={"optimizer_steps": 0, "gradient_predictions": 0, "units": 0, "update_distinct_cases": 0},
+        training_work=dict.fromkeys(learning.training.checkpoint.TRAINING_WORK_KEYS, 0),
         budget=_budget(4),
         loss=components["train_loss"],
         **{name: components[name] for name in ("model", "optimizer", "scheduler", "train_loader")},
@@ -450,7 +449,7 @@ def test_caller_owned_attempt_work_holds_the_work_of_the_newest_last_when_an_eve
         # Epoch 2 brings no new best, so only epoch 1 has a last checkpoint when the run stops.
         _train(tmp_path, _components(151), epochs=4, objectives=[0.5, 0.6], event_callback=_stopping_at(2), attempt_work=work, budget=budget)
 
-    assert work.at_start == {"optimizer_steps": 0, "gradient_predictions": 0, "units": 0, "update_distinct_cases": 0, "train_seconds": 0.0}
+    assert work.at_start == {**dict.fromkeys(learning.training.checkpoint.TRAINING_WORK_KEYS, 0), "train_seconds": 0.0}
     last, durable = _saved(tmp_path, "last"), work.durable
     assert durable == {**last["training_work"], "train_seconds": last["budget_state_dict"]["train_seconds"]}
     # One epoch of one twelve-case group is committed; the second was computed and a resume trains it again.
@@ -550,28 +549,28 @@ def _completed_history(run_dir: Path, *, epochs: int, points: list[int]) -> dict
 
 def test_a_resume_inside_an_epoch_keeps_one_history_record_per_validation_point_and_epoch(tmp_path: Path) -> None:
     """
-    A new best at point 6 publishes ``last`` inside epoch 1 after its second validation; the run stops after point 10.
+    A new best at point 3 publishes ``last`` inside epoch 1 after its second validation; the run stops after point 5.
 
-    Point 10 and epoch 1 are recorded ahead of that ``last``: the resume truncates them, trains them again and
+    Point 5 and epoch 1 are recorded ahead of that ``last``: the resume truncates them, trains them again and
     records every point, also those inside an epoch, and every epoch once.
     """
     with pytest.raises(_StopRunError):
         _history_loop(tmp_path, [3.0, 2.0, 2.5], event_callback=_stopping_at(3))
     saved = _saved(tmp_path, "last")
     points = [entry["point"] for entry in saved["objective_history"]]
-    assert (points, saved["next_epoch"], learning.training.checkpoint.recorded_history_epochs(saved)) == ([3, 6], 1, 0)
-    _completed_history(tmp_path, epochs=1, points=[3, 6, 10])
+    assert (points, saved["next_epoch"], learning.training.checkpoint.recorded_history_epochs(saved)) == ([1, 3], 1, 0)
+    _completed_history(tmp_path, epochs=1, points=[1, 3, 5])
 
     result = _history_loop(tmp_path, [2.5, 2.4, 2.3, 2.2], resume=True)
 
     history = _completed_history(tmp_path, epochs=2, points=[entry["point"] for entry in result["objective_history"]])
     assert [(record["validation/point"], record["epoch"]) for record in history["validations"]] == [
+        (1.0, 1.0),
         (3.0, 1.0),
-        (6.0, 1.0),
-        (10.0, 1.0),
-        (13.0, 2.0),
-        (16.0, 2.0),
-        (20.0, 2.0),
+        (5.0, 1.0),
+        (6.0, 2.0),
+        (8.0, 2.0),
+        (10.0, 2.0),
     ]
     assert [(record["epoch"], "validation/point" in record) for record in history["epochs"]] == [(1.0, False), (2.0, False)]
 
@@ -579,7 +578,7 @@ def test_a_resume_inside_an_epoch_keeps_one_history_record_per_validation_point_
 @pytest.mark.parametrize("resume", [False, True], ids=("in-one-attempt", "after-a-resume-at-that-validation"))
 def test_a_divergence_right_after_a_validation_inside_the_epoch_records_the_last_committed_training(tmp_path: Path, resume: bool) -> None:
     """
-    The first of an epoch's three groups reaches point 3 and validates, the next one diverges.
+    The first of an epoch's three groups reaches point 1 and validates, the next one diverges.
 
     With ``resume`` the first attempt stops after that validation published ``last`` and the resumed one diverges in
     its first group. Either way the stretch after the validation commits no group, so the epoch record repeats the
@@ -588,29 +587,67 @@ def test_a_divergence_right_after_a_validation_inside_the_epoch_records_the_last
     if resume:
         with pytest.raises(_StopRunError):
             _history_loop(tmp_path, [0.5], event_callback=_stopping_at(1))
-    result = _history_loop(tmp_path, [0.5], resume=resume, train_loss=_DivergingLoss(diverge_at_epoch=0.3))
+    result = _history_loop(tmp_path, [0.5], resume=resume, train_loss=_DivergingLoss(diverge_at=0.1))
 
     assert result["status"] == "diverged"
     last = _saved(tmp_path, "last")
     epochs = learning.training.checkpoint.recorded_history_epochs(last)
     recorded = _completed_history(tmp_path, epochs=epochs, points=[entry["point"] for entry in last["objective_history"]])
     ((epoch_record,), (validation,)) = recorded["epochs"], recorded["validations"]
-    assert validation["validation/point"] == 3.0
+    assert validation["validation/point"] == 1.0
     assert epoch_record["global_step"] == validation["global_step"] == 1.0
     assert epoch_record["train/loss_total"] == validation["train/loss_total"]
     assert epoch_record["train/updates"] == validation["train/updates"] == 1.0
 
 
-def test_an_epoch_end_that_trained_after_a_validation_inside_the_epoch_keeps_its_own_training(tmp_path: Path) -> None:
-    """A twelve-epoch budget validates point 1 after the second group; the third group ends epoch 1 with its own training values."""
+def test_an_epoch_end_that_trained_after_a_validation_inside_the_epoch_keeps_its_own_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A six-epoch budget validates point 1 after the second group; the third group ends epoch 1 with its own training values."""
+    monkeypatch.setattr(learning.training.loop, "LAST_CHECKPOINT_INTERVAL_SECONDS", 0.0)
     with pytest.raises(_StopRunError):
-        _history_loop(tmp_path, [0.5], epochs=12, event_callback=_stopping_at(3))
+        _history_loop(tmp_path, [0.5], epochs=6, event_callback=_stopping_at(3))
 
     persisted = json.loads(learning.training.history.history_path(tmp_path).read_text(encoding="utf-8"))
     ((epoch_record,), (validation,)) = persisted["epochs"], persisted["validations"]
     assert (validation["validation/point"], validation["global_step"], epoch_record["global_step"]) == (1.0, 2.0, 3.0)
     assert (validation["train/updates"], epoch_record["train/updates"]) == (2.0, 1.0)
     assert epoch_record["train/loss_total"] != validation["train/loss_total"]
+
+
+@pytest.mark.parametrize("trial", [False, True], ids=("run", "trial"))
+def test_the_history_is_written_for_points_lasts_and_the_end_never_for_an_ordinary_epoch_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trial: bool
+) -> None:
+    """
+    Groups 3 and 6 end epochs without a point, group 4 reaches point 1 and group 7, the first of epoch 3, diverges.
+
+    Epoch 2 stays in memory until that end, which records nothing of its own: the file then holds it before the terminal
+    ``last`` that counts it, and for a trial, which writes no ``last``, as well.
+    """
+    order: list[Any] = []
+    write, publish = common.serialization.atomic_write_json, learning.training.checkpoint.save_checkpoints
+
+    def record_write(path: Path, payload: dict[str, Any]) -> None:
+        order.append((len(payload["epochs"]), len(payload["validations"])))
+        write(path, payload)
+
+    def record_publication(*publications: Any) -> None:
+        order.append([payload["checkpoint_role"] for payload, _path in publications])
+        publish(*publications)
+
+    monkeypatch.setattr(common.serialization, "atomic_write_json", record_write)
+    monkeypatch.setattr(learning.training.checkpoint, "save_checkpoints", record_publication)
+    config = _config(12) | ({"run": {"device": "cpu", "layout": {"trial": "0001__a"}}} if trial else {})
+    options: dict[str, Any] = {"config": config, "train_loss": _DivergingLoss(diverge_at=24 / 144)}
+    result = _history_loop(tmp_path, [0.5], epochs=12, event_callback=lambda step, _values: order.append(step), **options)
+
+    assert result["status"] == "diverged"
+    if trial:
+        assert order == [3, (1, 1), ["best"], 4, 6, (2, 1)]
+    else:
+        assert order == [(1, 0), ["last"], 3, (1, 1), ["best", "last"], 4, 6, (2, 1), ["last"]]
+        assert learning.training.checkpoint.recorded_history_epochs(_saved(tmp_path, "last")) == 2
 
 
 def test_failed_last_write_of_a_new_best_epoch_keeps_the_previous_best_and_last_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -674,29 +711,27 @@ def test_resume_at_the_final_epoch_boundary_finalizes_without_training(tmp_path:
     _assert_nested_equal(resumed["model"].state_dict(), saved["model_state_dict"])
 
 
-def test_best_and_last_are_admitted_only_with_their_role_payload_kind_and_keys(tmp_path: Path) -> None:
-    """A steady best keeps no continuation state; another role, kind, schema or key set is refused."""
+def test_best_and_last_are_admitted_only_with_their_role_and_keys(tmp_path: Path) -> None:
+    """A steady best keeps no continuation or optimizer state; another role, schema or key set is refused."""
     _train(tmp_path, _components(31), epochs=3)
     best, last = _saved(tmp_path, "best"), _saved(tmp_path, "last")
 
-    def validate(payload: dict[str, Any], role: Any, kind: Any) -> dict[str, Any]:
-        return learning.training.checkpoint.validate_checkpoint(
-            payload, expected_identity=_identity(), expected_role=role, payload_kind=kind, scheduler_expected=True, require_best=True
-        )
+    def validate(payload: dict[str, Any], role: Any) -> dict[str, Any]:
+        return learning.training.checkpoint.validate_checkpoint(payload, expected_identity=_identity(), expected_role=role, require_best=True)
 
-    assert _CONTINUATION_KEYS.isdisjoint(validate(best, "best", "evaluation"))
-    assert validate(last, "last", "full")["completed_epoch"] == 3
+    assert _CONTINUATION_KEYS.isdisjoint(validate(best, "best"))
+    assert best["optimizer_state_dict"] is None
+    assert validate(last, "last")["completed_epoch"] == 3
     assert _CONTINUATION_KEYS.issubset(last)
     refused = (
-        (last, "best", "full", "role mismatch"),
-        (best, "best", "full", "payload_kind mismatch"),
-        ({**best, "schema_kind": "other_payload"}, "best", "evaluation", "unsupported checkpoint schema_kind"),
-        ({key: value for key, value in best.items() if key != "loss_state_dict"}, "best", "evaluation", r"Missing keys: \['loss_state_dict'\]"),
-        ({**best, "optimizer_state_dict": {}}, "best", "evaluation", r"Unknown keys: \['optimizer_state_dict'\]"),
+        (last, "role mismatch"),
+        ({**best, "schema_kind": "other_payload"}, "unsupported checkpoint schema_kind"),
+        ({key: value for key, value in best.items() if key != "loss_state_dict"}, r"Missing keys: \['loss_state_dict'\]"),
+        ({**best, "next_epoch": 1}, r"Unknown keys: \['next_epoch'\]"),
     )
-    for payload, role, kind, match in refused:
+    for payload, match in refused:
         with pytest.raises(ValueError, match=match):
-            validate(payload, role, kind)
+            validate(payload, "best")
 
 
 def test_the_training_identity_binds_the_held_out_evaluation_gate() -> None:
@@ -737,7 +772,7 @@ def test_a_resume_under_another_identity_is_refused_before_the_runtime_changes(
     assert isinstance(refused.value, learning.training.checkpoint.ResumeEnvironmentError) == (field not in payload["identity"])
     _assert_nested_equal(before, components["model"].state_dict())
 
-    reading: dict[str, Any] = {"expected_role": "last", "payload_kind": "full", "scheduler_expected": True, "require_best": False}
+    reading: dict[str, Any] = {"expected_role": "last", "require_best": False}
     if readable:
         learning.training.checkpoint.validate_checkpoint(payload, expected_identity=identities[1], **reading)
     else:
@@ -752,7 +787,8 @@ def test_non_finite_training_loss_precedes_backward() -> None:
     before = copy.deepcopy((model.state_dict(), optimizer.state_dict()))
     loader.batch_sampler.begin_epoch(0)
     budget, steady = _budget(4), learning.training.loop._SteadyUnits(None, _CPU)
-    result = learning.training.loop.train_update_groups(model, loader, optimizer, _DivergingLoss(0.0, math.inf), _CPU, steady, budget=budget)
+    part = learning.training.loop.TrainingPart("normal", 0, budget.total, loader)
+    result = learning.training.loop.train_update_groups(model, part, optimizer, _DivergingLoss(0.0, math.inf), _CPU, steady, budget=budget)
 
     assert "non-finite before backward" in str(result["divergence"])
     assert (result["optimizer_steps"], budget.units) == (0.0, 0)
@@ -797,7 +833,7 @@ def test_divergence_ends_the_run_at_its_budget_fraction_with_the_best_eligible_c
     point it has none and is reported unsuccessful by its missing best.
     """
     objectives = [0.5, 0.4] if eligible else [math.nan] * 2
-    result = _train(tmp_path, _components(17, loss=_DivergingLoss(diverge_at_epoch=2)), epochs=4, objectives=objectives)
+    result = _train(tmp_path, _components(17, loss=_DivergingLoss(diverge_at=0.5)), epochs=4, objectives=objectives)
 
     outcome = result["training_outcome"]
     assert result["status"] == "diverged"
@@ -838,7 +874,7 @@ def test_objective_direction_and_strict_ties_control_the_best(direction: str, ob
 
 def test_groups_that_cross_several_points_validate_once_on_the_validation_membership_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Train a one-epoch budget in four groups of three units, so every group crosses five of the 20 points.
+    Train a one-epoch budget in four groups of three units, so every group crosses two or three of the 10 points.
 
     Each group ends with one validation and one physics monitor at the last point it crossed, after the safe ``last``
     publication; the crossed points before it are recorded as skipped. Both read the validation loader, and no event
@@ -867,51 +903,56 @@ def test_groups_that_cross_several_points_validate_once_on_the_validation_member
     monkeypatch.setattr(learning.training.loop, "evaluate_physics_monitor", record_physics)
     result = _train(tmp_path, components, epochs=1, config=config, event_callback=capture)
 
-    assert [(values["validation/point"], values["epoch"]) for values in observed] == [(5.0, 1.0), (10.0, 1.0), (15.0, 1.0), (20.0, 1.0)]
+    assert [(values["validation/point"], values["epoch"]) for values in observed] == [(2.0, 1.0), (5.0, 1.0), (7.0, 1.0), (10.0, 1.0)]
     assert all("id/mse" in values and "train/loss_total" in values for values in observed)
     assert [values["physics/id/flux_balance_mse"] for values in observed] == [2.0, 4.0, 6.0, 8.0]
     assert all(loader is components["eval_loader"] for loader in loaders)
     assert not [key for values in observed for key in values if any(role in key for role in _HELD_OUT_ROLES)]
-    assert [(entry["point"], entry["epoch"]) for entry in result["objective_history"]] == [(5, 1), (10, 1), (15, 1), (20, 1)]
-    assert result["budget"]["skipped_points"] == [point for point in range(1, 20) if point % 5 != 0]
+    assert [(entry["point"], entry["epoch"]) for entry in result["objective_history"]] == [(2, 1), (5, 1), (7, 1), (10, 1)]
+    assert result["budget"]["skipped_points"] == [1, 3, 4, 6, 8, 9]
 
 
-def _subset_run(run_dir: Path, positions: list[float], *, loss: _StatefulLoss | None = None, stop_after: int | None = None, **options: Any) -> Any:
-    """Train 12 Train cases of an 18-case full set for two full-set passes in groups of six, recording the warm-up position per event."""
-    components = _components(23, loss=loss, units_per_update=6, memory_batch=3, full_set_units=18)
+def _odd_length_run(
+    run_dir: Path, positions: list[float], *, loss: _StatefulLoss | None = None, stop_after: int | None = None, **options: Any
+) -> Any:
+    """Train the twelve cases for a length of 27 in groups of five, recording the warm-up position per event."""
+    components = _components(23, loss=loss, units_per_update=5, memory_batch=3)
 
     def record(_epoch: int, _values: dict[str, float]) -> None:
-        positions.append(float(components["train_loss"].epoch_index.item()))
+        positions.append(float(components["train_loss"].progress.item()))
         if len(positions) == stop_after:
             raise _StopRunError
 
-    return _train(run_dir, components, epochs=2, budget=_budget(2, cases=18), event_callback=record, **options)
+    budget = learning.training.budget.TrainingBudget(unit="units", total=27)
+    return _train(run_dir, components, epochs=3, budget=budget, event_callback=record, **options)
 
 
-def test_warmup_follows_the_full_set_passes_in_fractions_across_a_mid_epoch_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Set the loss warm-up per group from the committed fraction of full-set passes; a resume inside a subset epoch applies the same positions."""
+def test_a_steady_run_commits_exactly_its_length_and_its_warmup_follows_it_across_a_mid_epoch_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the length cuts a group, to the two cases left; a resume inside an epoch that began with a rest applies the same positions."""
     uninterrupted: list[float] = []
-    _subset_run(tmp_path / "full", uninterrupted)
-    # Six groups of six units start at 0, 6, ..., 30 committed units of the 18-case full set, not of the 12-case subset epoch.
-    assert uninterrupted == [units / 18 for units in range(0, 36, 6)]
+    result = _odd_length_run(tmp_path / "full", uninterrupted)
+    assert (result["budget"]["units"], result["training_work"]["optimizer_steps"]) == (27, 6)
+    assert uninterrupted == [cases / 27 for cases in (0, 5, 10, 15, 20, 25)]
 
     monkeypatch.setattr(learning.training.loop, "LAST_CHECKPOINT_INTERVAL_SECONDS", 0.0)
     resumed: list[float] = []
     with pytest.raises(_StopRunError):
-        _subset_run(tmp_path / "resumed", resumed, stop_after=3)
-    _subset_run(tmp_path / "resumed", resumed, resume=True)
+        _odd_length_run(tmp_path / "resumed", resumed, stop_after=3)
+    _odd_length_run(tmp_path / "resumed", resumed, resume=True)
 
     assert resumed == uninterrupted
 
 
-def test_divergence_at_a_warmup_boundary_keeps_the_committed_position(tmp_path: Path) -> None:
-    """Keep the warm-up position of the last committed group when the group that starts the second full-set pass diverges."""
+def test_divergence_keeps_the_warmup_position_of_the_last_committed_group(tmp_path: Path) -> None:
+    """Keep the warm-up position of the last committed group when the next group diverges."""
     positions: list[float] = []
-    # The fourth group starts at 18 committed units, position 1, and diverges there; the third started at 12.
-    result = _subset_run(tmp_path, positions, loss=_DivergingLoss(diverge_at_epoch=1))
+    # The fourth group starts at 15 committed cases and diverges there; the third started at 10.
+    result = _odd_length_run(tmp_path, positions, loss=_DivergingLoss(diverge_at=15 / 27))
 
     assert result["training_outcome"]["status"] == "diverged"
-    assert float(_saved(tmp_path, "last")["loss_state_dict"]["epoch_index"]) == positions[-1] == 12 / 18
+    assert float(_saved(tmp_path, "last")["loss_state_dict"]["progress"]) == positions[-1] == 10 / 27
 
 
 def test_validation_bound_evidence_survives_checkpoint_resume_and_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

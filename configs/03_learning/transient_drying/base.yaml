@@ -1,31 +1,25 @@
-# Role: shared defaults of every transient_drying matched A0 -> {B, A1} experiment. Edit: rarely; a config that sets a value overrides it.
-# The code holds no default for what this file states; configs/README.md lists every key a config chain must state. The Optuna A0 studies under optuna/ inherit it too and tune its A0 alone.
+# Role: shared defaults of every transient_drying experiment and study. Edit: rarely; a config that sets a value overrides it.
+# The code holds no default for what this file states; configs/README.md lists every key a config chain must state.
 
 training:
-  mode: matched_a1_b  # A0 -> {B, A1}: B self-feeds rollouts, A1 stays teacher-forced; both start from A0's selected checkpoint. Every stage validates at each 1/20 of its budget; ID test and OOD are never evaluated in training, only by the separate artifact step.
-  units_per_update: 16  # k, units per optimizer update in every stage: FNO and UNO one transition in A0 and A1 and one rollout window in B; the RNO and U-RNO one whole trajectory (their configs set 4). Every Train case counts equally per epoch.
-  weight_average: null  # Decay in (0, 1) of an exponential average of the weights in every stage, validated beside the current ones at every point; the better of the two becomes the best checkpoint. null keeps none.
-  # Each experiment states training.a0/b/a1.memory_batch, the units computed at once per stage (no default here).
-  a0:
-    budget_epochs: 100  # K, one value for every architecture: A0 trains K passes over the full Train set in seen units, B K x N supervised transitions (N the full Train set's transitions over every model step); the best validation checkpoint is handed to B and A1, and an A0 study trains a fraction of it. --epochs overrides it and names another run (seed-N__ep-E__k-k__sch-S).
-    start_state_noise: 0  # Strength of smooth random fields added to the start states A0 is fed, in Train standard deviations of each channel's one-step increment; the target stays the true next state. 0 adds none; B and A1 never perturb.
-  b:
-    lr_scale: 1.0  # B restarts its own schedule at lr_scale times A0's start rate and inherits A0's checkpoint state (model, loss, Adam moments and step counters, random-number state; docs/08) but never its scheduler, budget or adapter state. B stops after the group that crosses K x N supervised transitions; there is no epoch cap.
-    sampling:
-      rollout_length_h: 32  # Hours of each sampled rollout window (32 model calls at a 1 h step); a shorter chain forms one window over its whole length.
-    curriculum:
-      lengths_h: [2, 4, 8, 16, 32]  # Self-fed rollout horizons in hours, drawn per window and capped at a shorter window; they must fit rollout_length_h and be whole multiples of every model step.
-      milestone_fractions: [0.0, 0.2, 0.4, 0.6, 0.8]  # Fractions of the stage budget at which curriculum lengths advance.
-  a1:  # Teacher-forced continuation with A0's sampling, from the same A0 checkpoint for exactly B's committed supervised transitions (B's receipt), on B's GPU type.
-    lr_scale: 1.0  # A1 restarts its own schedule at lr_scale times A0's start rate; keep equal to B's unless a sweep selected otherwise.
-    units_per_update: null  # A1's own k; null shares training.units_per_update. With one-step transitions, supervised_transitions / optimizer_steps of the finished B's receipt estimates the k for as many updates as B (B's k times the calls per window does so only at B's full horizon); whether they are equal is read from the recorded optimizer steps of both runs.
+  length: 1280000  # Supervised transitions of the whole training, the same for every architecture, Train set and step list; the run commits exactly this many. It is validated at each tenth of it and at the end of the normal part; ID test and OOD are never evaluated in training, only by the separate artifact step. --length replaces it.
+  normal_share: 0.5  # Share in (0, 1] of the length that the normal part trains teacher-forced; the rollout part trains the rest self-fed, from the best state of the normal part. The share of the length must be whole; 1 trains without a rollout part.
+  units_per_update: 32  # k, units per optimizer update in both parts: FNO and U-NO supervised transitions, the RNO and U-RNO whole trajectories (their configs set 1). An update closes with the item that reaches k, never cutting a window; with a rollout part k covers at least one whole window at the smallest model step for the FNO and U-NO. Every Train case counts equally per epoch.
+  weight_average: null  # Decay in (0, 1) of an exponential average of the weights, validated beside the current ones at every point; the better of the two becomes the best checkpoint. null keeps none.
+  start_state_noise: 0.0  # Strength of smooth random fields added to the start states of the normal part, in Train standard deviations of each channel's one-step increment; the target stays the true next state. 0 adds none; the rollout part never perturbs.
+  rollout:
+    length_h: 32  # Self-fed window in hours, a whole multiple of every model step. Every chain is cut into consecutive windows of this length, the last a shorter rest window, each started from its reference state.
+    lr_scale: 1.0  # The rollout part starts its own schedule at lr_scale times optimizer.lr.
+  # Each experiment states training.memory_batch and training.rollout.memory_batch: the transitions, windows or trajectories computed at once in the normal and in the rollout part (no default here).
 
 data:
   train_dataset: null  # Exact built Dataset ID; null needs --train-dataset.
   train_subset: null  # null trains on every Train case; a power of two N trains on the first N Train cases per ID material (learning curve).
-  evaluation_batch_size: 2  # Whole trajectories per evaluation batch; memory only, metrics accumulate over the whole role.
+  evaluation_batch_size: 8  # Whole trajectories of one model step per validation batch, longest first; shorter ones are padded at their end, which no value sees. Memory and speed only: metrics accumulate over the whole role; keep at most 8 on the full grid with 32 GB.
   time_steps_h: [1.0]  # Model steps in hours the run trains on (one value, or several for multi-step training); each must be a whole multiple of the Dataset's stored interval, and every duration in hours a whole multiple of each step.
-  spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 only for the stride comparison, and a stride that does not tile the grid is refused.
+  time_step_shares: null  # Share of every step of time_steps_h in the supervised transitions, for example {dt_1: 0.2, dt_4: 0.8} for the steps [1, 4] (0.25 h is dt_0p25); shares lie in (0, 1) and sum to 1, and a step without a share is left out of time_steps_h. Each epoch draws anew which items take part; validation, checkpoint selection and the scaling fit keep every step. null trains every item of every step once per epoch, about equally many transitions per step; the only choice with one step.
+  spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 the half grid of 126 x 201 points, and a stride that does not tile the grid is refused.
+  coarse_shares: null  # Shares of the Train items (one-step pair, window or whole trajectory), drawn anew each epoch, that train on coarser grids, for example {stride_2: 0.5, stride_5: 0.2} for every 2nd and 5th stored node, each item on one grid; the rest, the scaling fit, validation and checkpoint selection keep spatial_stride. Strides are stored ones (2, 5, 10, 25) above spatial_stride that tile the grid, shares lie in (0, 1] and sum to at most 1. null trains every item on spatial_stride.
   mirror: true  # Reflect each drawn Train unit left to right with probability one half (u changes sign), a window or trajectory as one, exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
   num_workers: 0  # Main-process loading; the loader benchmark measured 905 items/s with 0 workers against 33-37 with 2-4.
@@ -36,25 +30,24 @@ optimizer:
   weight_decay: 1.0e-4  # AdamW decoupled weight-decay coefficient.
 
 scheduler:
-  kind: cosine  # Half cosine from the stage's start rate to 0 over each stage's budget fraction, without warm-up, restart or floor.
+  kind: cosine  # Half cosine from the start rate to 0 over each training part, without warm-up, restart or floor.
 
 loss:
   data:
-    kind: mse  # Group-weighted error of the reconstructed Train-scaled states (T 1/3, phi 1/3, w_surf 1/6, w_int 1/6); h1 adds squared spatial-gradient errors with length scale 1 m.
-    weight: 1.0  # Multiplier on the supervised data-loss term.
+    weight: 1.0  # Multiplier on the group-weighted MSE of the reconstructed Train-scaled states (T 1/3, phi 1/3, w_surf 1/6, w_int 1/6).
   physics:
     enabled: false  # Enable the physics residual and boundary loss terms.
 
 evaluation:
   objective:
-    id: normalized_drying_group_macro_rmse  # Metric that compares trials and checkpoints and is the study objective.
+    id: normalized_drying_group_macro_rmse  # Metric that compares checkpoints.
 
 model:
   output: increment  # What the network predicts per model step: increment (the change of the state, scaled without the mean and added to the current state) or state (the next state itself, in the scaling of the state inputs); loss, bound, rollout and metrics see the next state either way.
   nonnegative_water: false  # true sets negative w_surf and w_int to zero wherever a next state is formed: loss, self-fed training, validation, rollout and inference.
   params:
     positional_embedding: null  # No positional embedding: x and y are explicit input channels, and an embedding grid would give one physical point different coordinates at different strides.
-    domain_padding: 0.1  # Symmetric zero padding of 10 % per side of the lifted field; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
+    domain_padding: 0.06  # Zero padding of on average 6 % of the bed length per side: a periodic box 12 % longer than the bed, 280 x 448 nodes on the full and 140 x 224 on the half grid; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
     norm: null  # Normalization inside every Fourier block; null trains without one, group_norm normalizes each case over all channels and points together (one group).
     channel_mlp_expansion: 0.5  # Width of the channel MLP in every Fourier block, relative to hidden_channels.
 
@@ -66,9 +59,11 @@ model_inputs:  # Which fields the network sees; the Dataset, the physics loss an
 temporal:
   temporal_conditioning:
     kind: none  # Whether normalized current time is appended as an input channel; none adds no time channel.
+  sampling:
+    mode: one_step_transition  # Items of the normal part: single transitions; the RNO and U-RNO configs set whole trajectories and their memory window.
 
 run:
-  seed: 9  # Base seed for derived data-loader, initialization, and training randomness.
+  seed: 11  # Base seed for derived data-loader, initialization, and training randomness.
   deterministic: false  # Request deterministic kernels where supported; may reduce performance or reject unsupported operations.
   device: cuda  # Requested compute device; auto selects an available supported device.
 

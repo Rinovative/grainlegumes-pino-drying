@@ -1,9 +1,10 @@
 """
-Search-space contracts and Optuna-study orchestration.
+Search of the fastest network of an architecture.
 
 Provides:
-- optuna: study lifecycle and trial orchestration
-- search_space: YAML search-space parsing and trial overrides
+- space: the one search space of a task and the config of a draw from it
+- steps: the trainings that come next between the studies, from the pilot to the comparison
+- study: one study over a search space, its trials and its summary
 """
 
 from __future__ import annotations
@@ -12,14 +13,16 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from . import experiments_tuning_optuna as optuna
-    from . import experiments_tuning_search_space as search_space
+    from . import experiments_tuning_space as space
+    from . import experiments_tuning_steps as steps
+    from . import experiments_tuning_study as study
 
 _MODULES = {
-    "optuna": "experiments_tuning_optuna",
-    "search_space": "experiments_tuning_search_space",
+    "space": "experiments_tuning_space",
+    "steps": "experiments_tuning_steps",
+    "study": "experiments_tuning_study",
 }
-__all__ = ["optuna", "search_space"]
+__all__ = ["space", "steps", "study"]
 
 
 def __getattr__(name: str) -> object:

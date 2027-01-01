@@ -9,7 +9,7 @@ Responsibilities:
 Design principles:
   - Named loss components remain stable across supervised and physics-enabled runs
   - Normalized predictions are converted to physical views explicitly and once
-  - Warmup is a function of the committed passes over the full Train set alone, in fractions of a pass
+  - Warmup is a function of the committed fraction of the training budget alone
 
 This module does NOT:
   - Define equations, derivatives, residuals, or boundaries. ``domain`` owns them
@@ -29,6 +29,8 @@ from src import domain
 from .learning_losses_state import StateErrorLoss, StateScaling
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from .learning_losses_warmup import LinearWarmup
 
 
@@ -52,7 +54,8 @@ class SemanticComposedLoss(nn.Module):
     the sum of ``data``, ``momentum``, ``continuity``, and ``boundary``. The
     physics terms are dimensionless domain diagnostics, each with its own
     schedule. Disabled physics components remain present as scalar zeros,
-    giving supervised and physics-informed training one stable interface.
+    giving supervised and physics-informed training one stable interface. A
+    term whose weight is zero is such a zero and costs no evaluation.
 
     Parameters
     ----------
@@ -125,7 +128,7 @@ class SemanticComposedLoss(nn.Module):
         self.grid_spacing = grid_spacing
         self._physics_evaluator = domain.physics.brinkman.resolve_physics_evaluator(physics_kind)
         self.scaling: PhysicalScaling | None = None
-        self.register_buffer("current_epoch", torch.zeros((), dtype=torch.float64), persistent=True)
+        self.register_buffer("progress", torch.zeros((), dtype=torch.float64), persistent=True)
 
     @property
     def physics_terms(self) -> tuple[str, ...]:
@@ -152,36 +155,36 @@ class SemanticComposedLoss(nn.Module):
         self.data_loss.set_scaling(scaling)
         self.scaling = scaling
 
-    def set_epoch(self, epoch: float) -> None:
+    def set_progress(self, progress: float) -> None:
         """
-        Set the persistent warmup position: the committed passes over the full Train set, in fractions of a pass.
+        Set the persistent warmup position: the committed fraction of the training budget.
 
         The scalar buffer is checkpointed with the loss module. Booleans and
         negative or non-finite positions raise ``ValueError``.
         """
-        if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not 0 <= epoch < float("inf"):
-            msg = f"epoch must be a finite non-negative number, got {epoch!r}."
+        if isinstance(progress, bool) or not isinstance(progress, (int, float)) or not 0 <= progress < float("inf"):
+            msg = f"progress must be a finite non-negative number, got {progress!r}."
             raise ValueError(msg)
-        self.current_epoch.fill_(epoch)
+        self.progress.fill_(progress)
 
-    def _position(self, epoch: float | None) -> float:
+    def _position(self, progress: float | None) -> float:
         """Return the explicit or checkpointed warmup position."""
-        return float(self.current_epoch.item()) if epoch is None else epoch
+        return float(self.progress.item()) if progress is None else progress
 
-    def component_weights(self, *, epoch: float | None = None) -> dict[str, float]:
+    def component_weights(self, *, progress: float | None = None) -> dict[str, float]:
         """
         Return explicit weights for every named non-total component.
 
-        ``epoch`` overrides the checkpointed warmup position for this query.
+        ``progress`` overrides the checkpointed warmup position for this query.
         Disabled physics keeps its stable component keys with zero weights.
         """
-        position = self._position(epoch)
+        position = self._position(progress)
         weights = {"data": self.data_weight}
         for term in self.physics_terms:
             weights[term] = self.schedules[term].value(position) if self.physics_enabled else 0.0
         return weights
 
-    def telemetry_state(self, *, epoch: float | None = None) -> dict[str, float]:
+    def telemetry_state(self, *, progress: float | None = None) -> dict[str, float]:
         """
         Return applied physics weights and warmup fractions at one warmup position.
 
@@ -189,7 +192,7 @@ class SemanticComposedLoss(nn.Module):
         """
         if not self.physics_enabled:
             return {}
-        position = self._position(epoch)
+        position = self._position(progress)
         telemetry: dict[str, float] = {}
         for term in self.physics_terms:
             telemetry[f"weight_{term}"] = self.schedules[term].value(position)
@@ -202,6 +205,8 @@ class SemanticComposedLoss(nn.Module):
         *,
         x: Tensor,
         reference: Tensor | None = None,
+        terms: Collection[str] | None = None,
+        spacing_factor: float = 1.0,
     ) -> domain.physics.brinkman.BrinkmanDiagnostics:
         """
         Evaluate domain-owned physics on the physical views of normalized model tensors.
@@ -214,6 +219,10 @@ class SemanticComposedLoss(nn.Module):
             Normalized model inputs.
         reference : torch.Tensor or None, optional
             Per-case reference (``state_reference`` of the scaling) the batch was encoded with; the steady scaling requires it.
+        terms : Collection[str] or None, optional
+            Physics terms to evaluate; ``None`` evaluates all of them.
+        spacing_factor : float, optional
+            Node spacing of the tensors as a multiple of ``grid_spacing``.
 
         Returns
         -------
@@ -234,7 +243,8 @@ class SemanticComposedLoss(nn.Module):
             derivatives=self.derivatives,
             boundary=self.boundary,
             interior_crop=self.interior_crop,
-            grid_spacing=self.grid_spacing,
+            grid_spacing=None if self.grid_spacing is None else (spacing_factor * self.grid_spacing[0], spacing_factor * self.grid_spacing[1]),
+            terms=terms,
         )
 
     def unit_components(
@@ -243,8 +253,9 @@ class SemanticComposedLoss(nn.Module):
         *,
         x: Tensor | None,
         y: Tensor,
-        epoch: float | None = None,
+        progress: float | None = None,
         reference: Tensor | None = None,
+        spacing_factor: float = 1.0,
     ) -> dict[str, Tensor]:
         """
         Compute named weighted loss components for every case of a batch.
@@ -259,8 +270,10 @@ class SemanticComposedLoss(nn.Module):
             Normalized supervised target tensor.
         reference : torch.Tensor or None, optional
             Per-case reference of the batch's encoding, used only to decode for the physics terms.
-        epoch : float or None, optional
-            Explicit warmup position in passes. Defaults to ``current_epoch``.
+        progress : float or None, optional
+            Explicit warmup position as a budget fraction. Defaults to the checkpointed one.
+        spacing_factor : float, optional
+            Node spacing of the batch, as for :meth:`compute_physics_diagnostics`; only the physics terms use it.
 
         Returns
         -------
@@ -275,26 +288,25 @@ class SemanticComposedLoss(nn.Module):
         if pred.shape != y.shape:
             msg = f"Prediction and target shapes must match, got {tuple(pred.shape)} and {tuple(y.shape)}."
             raise ValueError(msg)
-        weights = self.component_weights(epoch=epoch)
+        weights = self.component_weights(progress=progress)
         data_terms, data_shares = self.data_loss.unit_contributions_with_shares(pred, y)
         components = {"data": weights["data"] * torch.stack(list(data_terms.values())).sum(dim=0)}
         # Informational parts of the data loss: they are not added to the total.
         components |= {f"data_{name}": weights["data"] * value for name, value in data_terms.items()}
         components |= {f"data_{field}": weights["data"] * share for shares in data_shares.values() for field, share in shares.items()}
         units = pred.shape[0]
-        terms = dict.fromkeys(self.physics_terms, pred.new_zeros(units))
+        values = dict.fromkeys(self.physics_terms, pred.new_zeros(units))
         if self.physics_enabled:
             if x is None:
                 msg = "Physics-informed loss requires the normalized input tensor x."
                 raise ValueError(msg)
-            diagnostics = self.compute_physics_diagnostics(pred, x=x, reference=reference)
-            terms = {
-                "momentum": diagnostics.momentum_mse.expand(units),
-                "continuity": diagnostics.continuity_mse.expand(units),
-                "boundary": diagnostics.boundary_mse.expand(units),
-            }
+            # As in the drying loss, a term whose weight is zero at this warm-up position is not evaluated.
+            active = tuple(term for term in self.physics_terms if weights[term] > 0.0)
+            if active:
+                diagnostics = self.compute_physics_diagnostics(pred, x=x, reference=reference, terms=active, spacing_factor=spacing_factor)
+                values |= {term: getattr(diagnostics, f"{term}_mse").expand(units) for term in active}
         for term in self.physics_terms:
-            components[term] = weights[term] * terms[term]
+            components[term] = weights[term] * values[term]
         total = components["data"] + components["momentum"] + components["continuity"] + components["boundary"]
         return {"total": total, **components}
 
@@ -304,11 +316,11 @@ class SemanticComposedLoss(nn.Module):
         y: Tensor | None = None,
         *,
         x: Tensor | None = None,
-        epoch: float | None = None,
+        progress: float | None = None,
         reference: Tensor | None = None,
     ) -> Tensor:
         """Return the scalar total averaged over the batch; ``y`` is mandatory and physics also needs ``x`` and ``reference``."""
         if y is None:
             msg = "SemanticComposedLoss requires a target tensor y."
             raise ValueError(msg)
-        return self.unit_components(pred, x=x, y=y, epoch=epoch, reference=reference)["total"].mean()
+        return self.unit_components(pred, x=x, y=y, progress=progress, reference=reference)["total"].mean()

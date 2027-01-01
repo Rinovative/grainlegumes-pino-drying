@@ -1,11 +1,12 @@
 """Protect the one optimizer-update path that both tasks train through.
 
 Responsibilities:
-  - Check that each update weights its unit losses by case and averages them over the planned k,
-    the last group of an epoch over its actual unit count, independent of the memory split
+  - Check that each update weights its unit losses by case and divides them by the planned k, also where it holds more units
+    or fewer, independent of the memory split
   - Check one optimizer step per group, the per-update telemetry and the training work counts
-  - Check that a validation point stops mid-epoch after the crossing group and the epoch resumes at the next group
-  - Check that a non-finite gradient under a finite loss, of a real or a complex weight, ends the stage before its step
+  - Check that a part's last update is cut to the work left in it and that every stretch closes its loader's iterator
+  - Check that a validation point stops after the crossing group and training goes on at the next group
+  - Check that a non-finite gradient under a finite loss, of a real or a complex weight, ends the training before its step
   - Check that the training duration spans loads and steps, and that the optimisation clock leaves out loader waits
 
 Design principles:
@@ -47,8 +48,8 @@ class _Units(Dataset[dict[str, torch.Tensor]]):
     def __len__(self) -> int:
         return len(_VALUES)
 
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        return {"value": torch.tensor(_VALUES[index], dtype=torch.float64)}
+    def __getitem__(self, pair: tuple[int, int]) -> dict[str, torch.Tensor]:  # type: ignore[override]
+        return {"value": torch.tensor(_VALUES[pair[0]], dtype=torch.float64)}
 
 
 class _Scalar(nn.Module):
@@ -65,8 +66,8 @@ class _ScalarTask:
     def __init__(self) -> None:
         self.groups: list[tuple[int, ...]] = []
 
-    def begin_group(self, group: units.UnitGroup, *, progress: float) -> None:
-        del progress
+    def begin_group(self, group: units.UnitGroup, *, self_fed: bool) -> None:
+        del self_fed
         self.groups.append(group.items)
 
     def unit_losses(self, model: nn.Module, raw_batch: Any, loss: nn.Module, *, positions: tuple[int, ...]) -> Iterator[adapter_contract.UnitLosses]:
@@ -90,12 +91,24 @@ class _RecordingSGD(SGD):
         return super().step(closure)
 
 
+class _ClosingLoader(DataLoader[Any]):
+    """Record that the consumer closed the loader's iterator, which ends the read-ahead of a Train loader."""
+
+    closed = 0
+
+    def __iter__(self) -> Any:
+        try:
+            yield from super().__iter__()
+        finally:
+            self.closed += 1
+
+
 class _SlowUnits(_Units):
     """Wait in the loader before every unit, so the optimisation clock must leave the wait out."""
 
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+    def __getitem__(self, pair: tuple[int, int]) -> dict[str, torch.Tensor]:  # type: ignore[override]
         time.sleep(_LOADER_WAIT_SECONDS)
-        return super().__getitem__(index)
+        return super().__getitem__(pair)
 
 
 _LOADER_WAIT_SECONDS = 0.05
@@ -104,86 +117,99 @@ _LOADER_WAIT_SECONDS = 0.05
 def _train(
     memory_batch: int,
     *,
-    budget: training_budget.StageBudget | None = None,
+    budget: training_budget.TrainingBudget | None = None,
     dataset: Dataset[dict[str, torch.Tensor]] | None = None,
     task: _ScalarTask | None = None,
     dtype: torch.dtype = torch.float64,
 ) -> tuple[units.UnitSampler, _RecordingSGD, dict[str, float], _ScalarTask]:
-    """Run one epoch of three-unit updates of a ``dtype`` weight and return the sampler, the recorded steps, the telemetry and the task."""
-    sampler = units.UnitSampler(
-        unit_kind="window", cases=_CASES, keys=None, units_per_update=3, memory_batch=memory_batch, seed=4, full_set_transitions=len(_CASES)
-    )
+    """
+    Run an epoch of three-unit updates of a ``dtype`` weight and return the sampler, the recorded steps, the telemetry and the task.
+
+    By default the part is one pass of four units long, so its second update holds the one unit left.
+    """
+    sampler = units.UnitSampler(unit_kind="case", cases=_CASES, keys=None, units_per_update=3, memory_batch=memory_batch, seed=4)
     sampler.begin_epoch(0)
     model = _Scalar(dtype)
     optimizer = _RecordingSGD(model.parameters())
     task = task or _ScalarTask()
-    values = loop.train_update_groups(
-        model,
-        DataLoader(dataset or _Units(), batch_sampler=sampler),
-        optimizer,
-        nn.Identity(),
-        torch.device("cpu"),
-        task,
-        budget=budget or training_budget.StageBudget(unit="units", total=1000),
-    )
+    budget = budget or training_budget.TrainingBudget(unit="units", total=1000)
+    loader = _ClosingLoader(dataset or _Units(), batch_sampler=sampler)
+    part = loop.TrainingPart("normal", 0, min(4, budget.total), loader)
+    values = loop.train_update_groups(model, part, optimizer, nn.Identity(), torch.device("cpu"), task, budget=budget)
+    assert loader.closed == 1  # at the epoch's end, a validation point and a divergence alike
     return sampler, optimizer, values, task
 
 
-def test_an_update_averages_case_weighted_unit_losses_over_the_planned_k() -> None:
+def test_an_update_divides_case_weighted_unit_losses_by_the_planned_k() -> None:
     """
     Train two updates of three planned units, the last one holding the remaining unit.
 
-    A full group divides by k = 3, not by the sum of its weights; the last group divides by
-    its one unit. The memory split changes nothing, and each group is one optimizer step.
+    Both divide by k = 3, not by the sum of their weights or units, so every unit counts the same in the training.
+    The memory split changes nothing, and each group is one optimizer step.
     """
-    sampler, optimizer, values, task = _train(3)
-    expected = [sum(_WEIGHTS[item] * _VALUES[item] for item in group) / len(group) for group in task.groups]
+    _sampler, optimizer, values, task = _train(3)
+    expected = [sum(_WEIGHTS[item] * _VALUES[item] for item in group) / 3 for group in task.groups]
 
     assert [len(group) for group in task.groups] == [3, 1]
     assert optimizer.gradients == pytest.approx(expected, rel=1e-12)
     assert _train(1)[1].gradients == pytest.approx(expected, rel=1e-12)
-    assert sampler.epoch_complete
     assert values["train/loss_total"] == pytest.approx(sum(w * v for w, v in zip(_WEIGHTS, _VALUES, strict=True)) / 4, rel=1e-12)
     distinct = sum(len({_CASES[item] for item in group}) for group in task.groups)
-    assert (values["train/updates"], values["train/units_per_update"], values["train/last_group_units"]) == (2.0, 2.0, 1.0)
+    assert (values["train/updates"], values["train/units_per_update"]) == (2.0, 2.0)
     assert values["train/distinct_cases_per_update"] == distinct / 2
     assert values["train/supervised_transitions_per_update"] == 4.0
     assert values["train/forward_transitions"] == 12.0
     assert (values["optimizer_steps"], values["gradient_predictions"], values["units"], values["update_distinct_cases"]) == (2.0, 8.0, 4.0, distinct)
 
 
-def test_a_validation_point_stops_mid_epoch_after_the_crossing_group_and_the_epoch_resumes_at_the_next_group() -> None:
+def test_a_validation_point_stops_after_the_crossing_group_and_training_goes_on_at_the_next_group() -> None:
     """
-    With a budget of 20 units every unit is one validation point.
+    With a budget of 10 units every unit is one validation point.
 
-    The first group of three crosses points 1 to 3, so it stops the epoch after one step; one validation
-    there records points 1 and 2 as skipped. The next call trains only the remaining unit, which crosses
-    point 4, and completes the epoch.
+    The first group of three crosses points 1 to 3, so it stops the stretch after one step; one validation
+    there records points 1 and 2 as skipped. The next call trains only the unit left in the part of four, which crosses
+    point 4.
     """
-    budget = training_budget.StageBudget(unit="units", total=20)
+    budget = training_budget.TrainingBudget(unit="units", total=10)
     sampler, _optimizer, values, task = _train(2, budget=budget)
 
     assert values["optimizer_steps"] == 1.0
-    assert (budget.units, budget.reached_point, sampler.cursor) == (3, 3, 3)
+    assert (budget.units, budget.reached_point, sampler.committed) == (3, 3, 1)
     assert budget.validation_due
-    assert not sampler.epoch_complete
     assert budget.record_validation() == 3
     assert budget.skipped_points == [1, 2]
 
     model = _Scalar()
-    rest = loop.train_update_groups(
-        model,
-        DataLoader(_Units(), batch_sampler=sampler),
-        SGD(model.parameters(), lr=0.0),
-        nn.Identity(),
-        torch.device("cpu"),
-        task,
-        budget=budget,
-    )
+    part = loop.TrainingPart("normal", 0, 4, DataLoader(_Units(), batch_sampler=sampler))
+    rest = loop.train_update_groups(model, part, SGD(model.parameters(), lr=0.0), nn.Identity(), torch.device("cpu"), task, budget=budget)
     assert rest["train/updates"] == 1.0
-    assert task.groups[-1] == (sampler.permutation[3],)
-    assert sampler.epoch_complete
+    assert task.groups[-1] == (sampler.order[3][0],)
     assert (budget.units, budget.reached_point) == (4, 4)
+
+
+class _EqualUnits(_Units):
+    """Give every item the loss one."""
+
+    def __getitem__(self, pair: tuple[int, int]) -> dict[str, torch.Tensor]:  # type: ignore[override]
+        return {"value": torch.ones((), dtype=torch.float64)}
+
+
+def test_a_transition_counts_the_same_in_an_update_that_a_long_window_overfills() -> None:
+    """Windows of 1 and 8 transitions with k = 2 make updates of 2 to 9 units; summed over the training each transition adds 1 / k."""
+    lengths = (1, 1, 1, 8)
+    sampler = units.UnitSampler(unit_kind="transition", cases=(0,) * 4, keys=None, units_per_update=2, memory_batch=4, seed=1, transitions=lengths)
+    model, budget = _Scalar(), training_budget.TrainingBudget(unit="units", total=22)
+    optimizer, sizes = _RecordingSGD(model.parameters()), []
+    part = loop.TrainingPart("normal", 0, budget.total, DataLoader(_EqualUnits(), batch_sampler=sampler))
+    while not budget.complete:
+        sampler.begin_epoch(sampler.epoch + 1)
+        while not budget.complete and sampler.groups(budget.remaining):
+            values = loop.train_update_groups(model, part, optimizer, nn.Identity(), torch.device("cpu"), _ScalarTask(), budget=budget)
+            sizes.append(values["train/units_per_update"])
+            if budget.validation_due:
+                budget.record_validation()
+    assert len(set(sizes)) > 1
+    assert sum(optimizer.gradients) == pytest.approx(22 / 2)
 
 
 class _RootTask(_ScalarTask):
@@ -197,15 +223,15 @@ class _RootTask(_ScalarTask):
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.complex128], ids=["real", "complex"])
-def test_a_non_finite_gradient_ends_the_stage_like_a_non_finite_loss(dtype: torch.dtype) -> None:
+def test_a_non_finite_gradient_ends_the_training_like_a_non_finite_loss(dtype: torch.dtype) -> None:
     """The loss passes its own check, but its gradient would destroy the weights: no step, no committed unit, the message as divergence."""
-    budget = training_budget.StageBudget(unit="units", total=1000)
+    budget = training_budget.TrainingBudget(unit="units", total=1000)
     sampler, optimizer, values, _task = _train(2, budget=budget, task=_RootTask(), dtype=dtype)
 
     assert "gradients are non-finite" in str(values["divergence"])
     assert (optimizer.gradients, optimizer.param_groups[0]["params"][0].item()) == ([], 1.0)
     assert optimizer.param_groups[0]["params"][0].grad is None
-    assert (values["optimizer_steps"], budget.units, sampler.cursor) == (0.0, 0, 0)
+    assert (values["optimizer_steps"], budget.units, sampler.committed) == (0.0, 0, 0)
 
 
 @pytest.mark.parametrize("value", [math.nan, -math.inf])
@@ -247,7 +273,7 @@ def test_the_training_duration_spans_the_first_load_and_the_last_step_and_gives_
 
 def test_the_optimisation_clock_leaves_out_loader_waits() -> None:
     """A loader that sleeps before every unit adds its wait to the wall time but not to the budget's train_seconds."""
-    budget = training_budget.StageBudget(unit="units", total=1000)
+    budget = training_budget.TrainingBudget(unit="units", total=1000)
     started = time.perf_counter()
     _train(1, budget=budget, dataset=_SlowUnits())
     wall = time.perf_counter() - started

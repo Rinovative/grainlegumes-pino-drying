@@ -1,18 +1,18 @@
-"""Track one training stage's budget, its committed work and its validation points.
+"""Track one training's budget, its committed work and its validation points.
 
 Responsibilities:
-  - Hold a stage budget in seen units (steady, A0) or in supervised transitions (B, A1)
-  - Convert a budget in passes over the full Train set into its count, independently of units_per_update
+  - Build a training's budget from its config: seen cases (steady) or supervised transitions (drying), and for a drying
+    training with a rollout part the work at which its normal part ends
   - Sum every committed optimizer group's units, supervised transitions and optimisation seconds
-  - Derive the completed budget fraction that drives the learning-rate schedule and the curriculum, and the overrun
-  - Mark the validation points at j/20 of the budget, for a matched A1 at B's recorded validations, and record points a
+  - Derive the work left and the completed budget fraction that drives the physics warm-up
+  - Mark the validation points at every tenth of the budget and at the end of the normal part, and record points a
     group crossed without its own validation
-  - Validate a replayed validation schedule, the one rule for an A1 budget and for B's receipt
   - Persist and restore the exact budget state
 
 Design principles:
+  - A training commits exactly its budget: a group beyond the work left is an error, never an overrun
   - Progress counts only committed optimizer groups, so a resume restores it exactly
-  - Point j is due once the committed spend reaches j/20 of the budget (point 20 is the budget end), or B's count at j in a replay
+  - A point is due once the committed spend reaches it; points are numbered in order from 1, the last one is the budget end
   - Both budget units are exact integers, so every threshold is an exact integer comparison
   - Optimisation seconds are measured and reported, never budgeted: hardware and node load change no step count
   - One validation covers every point the last group crossed; the others are plan deviations, never validated again
@@ -25,15 +25,14 @@ This module does NOT:
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 BudgetUnit = Literal["units", "supervised_transitions"]
-VALIDATION_POINTS: Final = 20
-# One replayed validation: its point and the committed supervised transitions at it.
-_REPLAY_ENTRY: Final = 2
-_STATE_KEYS: Final = frozenset({"unit", "total", "units", "supervised_transitions", "train_seconds", "validated_point", "skipped_points"})
+VALIDATION_POINTS: Final = 10
+_STATE_KEYS: Final = frozenset({"unit", "total", "switch", "units", "supervised_transitions", "train_seconds", "validated_point", "skipped_points"})
 
 
 def _positive_int(value: object, *, label: str) -> int:
@@ -60,79 +59,43 @@ def _finite_nonnegative(value: object, *, label: str) -> float:
     return float(value)
 
 
-def validate_replay(replay: object, *, total: int) -> None:
-    """Require a replayed schedule of ``[point, count]`` entries with strictly ascending points (1 to 20) and counts up to ``total``."""
-    entries = replay if isinstance(replay, list) and all(isinstance(entry, list) and len(entry) == _REPLAY_ENTRY for entry in replay) else None
-    values = [value for entry in entries or () for value in entry]
-    points, counts = values[::2], values[1::2]
-    if (
-        entries is None
-        or any(isinstance(value, bool) or not isinstance(value, int) for value in values)
-        or points != sorted(set(points))
-        or counts != sorted(set(counts))
-        or not all(1 <= point <= VALIDATION_POINTS for point in points)
-        or not all(1 <= count <= total for count in counts)
-    ):
-        msg = f"Budget replay must list [point, committed transitions] with ascending points 1 to 20 and positive counts, got {replay!r}."
-        raise ValueError(msg)
-
-
-def passes_budget(budget_epochs: int, full_set_count: int) -> int:
-    """
-    Return a budget of ``budget_epochs`` passes over the full Train set in that set's count.
-
-    ``full_set_count`` is the full Train role's units (steady, A0) or supervised
-    transitions N (B: K x N), counted by the runtime over every model step a transient
-    run trains on. A Train subset (learning curve) passes the full set's
-    count, so it trains as long as a full run; the number never depends on ``units_per_update``.
-    """
-    return _positive_int(budget_epochs, label="budget_epochs") * _positive_int(full_set_count, label="full_set_count")
-
-
 @dataclass(slots=True)
-class StageBudget:
+class TrainingBudget:
     """
-    Account one stage's committed work against its budget.
+    Account one training's committed work against its budget.
 
-    ``total`` is the budget in ``unit``: an integer number of seen units or of supervised
-    transitions. ``units``, ``supervised_transitions`` and ``train_seconds`` are the committed
-    totals of this stage; the seconds are only reported. ``validated_point`` is the last
+    ``total`` is the budget in ``unit``: an integer number of seen units (steady cases) or of
+    supervised transitions. ``switch`` is the committed work at which the normal part ends and the
+    rollout part starts, ``None`` for a training of one part. ``units``, ``supervised_transitions`` and
+    ``train_seconds`` are the committed totals; the seconds are only reported. ``validated_point`` is the last
     validation point (0 before the first); ``skipped_points`` are crossed points whose group
-    also crossed a later point and so were validated together with it. ``replay``, set only for
-    a matched A1, is B's validation schedule from its receipt, ``[point, committed transitions]``
-    per validation B ran: A1 reaches point j once it committed B's transitions of point j and
-    no other point, so it validates once per B validation, at its first group end at or after
-    B's count; a group that reaches two of them validates once and skips the earlier point.
-    Example: B validated ``[[2, 5], [5, 10]]`` and diverged at 12; A1 in groups of 2 validates
-    point 2 at 6 and point 5 at 10, and ends at 12 without a validation.
+    also crossed a later point and so were validated together with it.
     """
 
     unit: BudgetUnit
     total: int
+    switch: int | None = None
     units: int = 0
     supervised_transitions: int = 0
     train_seconds: float = 0.0
     validated_point: int = 0
     skipped_points: list[int] = field(default_factory=list)
-    replay: list[list[int]] | None = None
 
     def __post_init__(self) -> None:
         """Reject an inconsistent budget state."""
-        if self.unit == "units":
-            _positive_int(self.total, label="Unit budget total")
-        elif self.unit == "supervised_transitions":
-            # A state may hold zero transitions, complete from the start: the persisted budget of an A1 matched to a B that
-            # diverged before its first group. Which total a stage may hold is admitted against its configured target
-            # (experiments.run), positive everywhere except that A1.
-            _nonnegative_int(self.total, label="Supervised-transition budget total")
-        else:
+        if self.unit not in {"units", "supervised_transitions"}:
             msg = f"Budget unit must be 'units' or 'supervised_transitions', got {self.unit!r}."
             raise ValueError(msg)
-        if self.replay is not None:
-            validate_replay(self.replay, total=self.total)
+        _positive_int(self.total, label="Budget total")
+        if self.switch is not None and _positive_int(self.switch, label="Budget switch") >= self.total:
+            msg = f"Budget switch {self.switch} must lie before the budget total {self.total}."
+            raise ValueError(msg)
         _nonnegative_int(self.units, label="Budget units")
         _nonnegative_int(self.supervised_transitions, label="Budget supervised_transitions")
         _finite_nonnegative(self.train_seconds, label="Budget train_seconds")
+        if self.spent > self.total:
+            msg = f"Budget holds {self.spent} committed {self.unit}, more than its total {self.total}."
+            raise ValueError(msg)
         if isinstance(self.validated_point, bool) or not isinstance(self.validated_point, int) or not 0 <= self.validated_point <= self.reached_point:
             msg = "Budget validated_point must lie between 0 and the reached point."
             raise ValueError(msg)
@@ -151,36 +114,30 @@ class StageBudget:
         return self.units if self.unit == "units" else self.supervised_transitions
 
     @property
-    def overrun(self) -> int:
-        """Return the committed work beyond the budget in its unit (negative while the budget is not spent)."""
-        return self.spent - self.total
+    def remaining(self) -> int:
+        """Return the work left in the budget's unit, zero once the budget is complete."""
+        return self.total - self.spent
 
     @property
     def complete(self) -> bool:
-        """Return whether the committed work reached the budget (validation point 20 unless the points replay B's)."""
-        return self.spent >= self.total
+        """Return whether the committed work is the whole budget (the last validation point)."""
+        return self.remaining == 0
 
     @property
     def progress(self) -> float:
-        """Return the completed budget fraction p, clipped at 1 and exactly 1 once the budget is complete."""
-        return 1.0 if self.complete else min(1.0, self.spent / self.total)
+        """Return the completed budget fraction p, exactly 1 once the budget is complete."""
+        return self.spent / self.total
+
+    @property
+    def points(self) -> tuple[int, ...]:
+        """Return the committed work of every validation point: each tenth of the total, rounded up, and the switch where it is none of them."""
+        regular = [-(-point * self.total // VALIDATION_POINTS) for point in range(1, VALIDATION_POINTS + 1)]
+        return tuple(regular if self.switch is None or self.switch in regular else sorted([*regular, self.switch]))
 
     @property
     def reached_point(self) -> int:
-        """
-        Return the number of validation thresholds the committed work reached.
-
-        Threshold j is ``j * total / 20``, the last one ``total`` itself, and every threshold,
-        completion included, is reached by the same rule (``_reaches``). With ``replay`` it is the
-        last replayed point whose count the committed work reached (0 before the first).
-        """
-        if self.replay is not None:
-            return max((point for point, count in self.replay if count <= self.spent), default=0)
-        return sum(1 for point in range(1, VALIDATION_POINTS + 1) if self._reaches(point))
-
-    def _reaches(self, point: int) -> bool:
-        """Return whether the committed spend reached validation point ``point``: ``spent * 20 >= point * total`` in integers."""
-        return self.spent * VALIDATION_POINTS >= point * self.total
+        """Return the number of the last validation point the committed work reached, 0 before the first."""
+        return bisect_right(self.points, self.spent)
 
     @property
     def validation_due(self) -> bool:
@@ -189,11 +146,14 @@ class StageBudget:
 
     def record_group(self, *, units: int, supervised_transitions: int, train_seconds: float) -> None:
         """Commit one completed optimizer group's units, supervised transitions and optimisation seconds."""
-        if self.complete:
-            msg = "No optimizer group may follow a completed stage budget."
+        _positive_int(units, label="Group units")
+        _positive_int(supervised_transitions, label="Group supervised_transitions")
+        work = units if self.unit == "units" else supervised_transitions
+        if work > self.remaining:
+            msg = f"An optimizer group of {work} {self.unit} exceeds the {self.remaining} left in the training budget."
             raise RuntimeError(msg)
-        self.units += _positive_int(units, label="Group units")
-        self.supervised_transitions += _positive_int(supervised_transitions, label="Group supervised_transitions")
+        self.units += units
+        self.supervised_transitions += supervised_transitions
         self.train_seconds += _finite_nonnegative(train_seconds, label="Group train_seconds")
 
     def record_validation(self) -> int:
@@ -211,19 +171,22 @@ class StageBudget:
         return {
             "unit": self.unit,
             "total": self.total,
+            "switch": self.switch,
             "units": self.units,
             "supervised_transitions": self.supervised_transitions,
             "train_seconds": self.train_seconds,
             "validated_point": self.validated_point,
             "skipped_points": list(self.skipped_points),
-            **({} if self.replay is None else {"replay": [list(entry) for entry in self.replay]}),
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore a state of this budget; reject another unit, total or replayed schedule."""
-        restored = StageBudget(**validate_state(state))
-        if (restored.unit, restored.total, restored.replay) != (self.unit, self.total, self.replay):
-            msg = f"Saved budget {restored.total} {restored.unit} (replay {restored.replay}) differs from this stage's {self.total} {self.unit}."
+        """Restore a state of this budget; reject another unit, total or switch."""
+        restored = TrainingBudget(**validate_state(state))
+        if (restored.unit, restored.total, restored.switch) != (self.unit, self.total, self.switch):
+            msg = (
+                f"Saved budget {restored.total} {restored.unit} with switch {restored.switch} differs from this training's "
+                f"{self.total} {self.unit} with switch {self.switch}."
+            )
             raise ValueError(msg)
         self.units = restored.units
         self.supervised_transitions = restored.supervised_transitions
@@ -232,9 +195,22 @@ class StageBudget:
         self.skipped_points = list(restored.skipped_points)
 
 
+def training_budget(config: Mapping[str, Any]) -> TrainingBudget:
+    """
+    Build a resolved run's budget, its ``training.length``: cases in a steady run, supervised transitions in a drying run.
+
+    The switch of a drying run with a rollout part is ``training.normal_share`` of the length, a whole number by its config admission.
+    """
+    training = config["training"]
+    if config["task"] != "transient_drying":
+        return TrainingBudget(unit="units", total=training["length"])
+    switch = round(training["normal_share"] * training["length"])
+    return TrainingBudget(unit="supervised_transitions", total=training["length"], switch=switch if switch < training["length"] else None)
+
+
 def validate_state(state: object) -> dict[str, Any]:
-    """Return an isolated copy of a valid budget state, ``replay`` only for a matched A1; reject a malformed one."""
-    if not isinstance(state, Mapping) or set(state) - {"replay"} != _STATE_KEYS or state.get("replay", []) is None:
-        msg = f"Budget state keys must be exactly {sorted(_STATE_KEYS)}, a matched A1's also replay."
+    """Return an isolated copy of a valid budget state; reject a malformed one."""
+    if not isinstance(state, Mapping) or set(state) != _STATE_KEYS:
+        msg = f"Budget state keys must be exactly {sorted(_STATE_KEYS)}."
         raise ValueError(msg)
-    return StageBudget(**state).state_dict()
+    return TrainingBudget(**state).state_dict()

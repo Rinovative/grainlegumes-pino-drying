@@ -47,22 +47,17 @@ _MINIMUM_PREDICTION_RANK: Final = 3
 def _prediction_array(value: Any, *, label: str) -> np.ndarray:
     """Admit one real prediction-stage array while retaining IEEE values."""
     array = np.asarray(value)
-    if (
-        array.dtype.kind != "f"
-        or array.ndim != _MINIMUM_PREDICTION_RANK + 1
-        or array.shape[1] != len(STATE_ORDER)
-        or min(array.shape[0], array.shape[-2], array.shape[-1]) < 1
-    ):
+    if array.dtype.kind != "f" or array.ndim != _MINIMUM_PREDICTION_RANK + 1 or array.shape[1] != len(STATE_ORDER) or min(array.shape[-2:]) < 1:
         message = f"{label} must be one real [L,4,Y,X] array."
         raise ValueError(message)
     return np.ascontiguousarray(array)
 
 
 def _availability(value: Any, *, length: int) -> np.ndarray:
-    """Admit one non-empty computed-prefix mask."""
+    """Admit one computed-prefix mask, empty only for a prediction without a step."""
     array = np.asarray(value)
-    if array.dtype != np.bool_ or array.shape != (length,) or not bool(array.any()):
-        message = "prediction_available must be one non-empty boolean [L] mask."
+    if array.dtype != np.bool_ or array.shape != (length,) or (length > 0 and not bool(array.any())):
+        message = "prediction_available must be one boolean [L] mask with at least one computed step."
         raise ValueError(message)
     computed = int(array.sum())
     expected = np.arange(length) < computed

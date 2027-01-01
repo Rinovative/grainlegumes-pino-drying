@@ -1,15 +1,15 @@
-"""Construct optimizers and per-stage learning-rate schedules for training.
+"""Construct optimizers and the learning-rate schedule of each training part.
 
 Responsibilities:
   - Build AdamW optimizers from resolved configs
-  - Start every stage at its own start rate: optimizer.lr, times lr_scale for B and A1
-  - Anneal the rate by a half cosine over the completed stage budget fraction
+  - Start every part at its own start rate: optimizer.lr, times lr_scale for the rollout part
+  - Anneal the rate by a half cosine over the completed fraction of the part
   - Provide the halve-on-plateau comparison variant stepped at validation points
   - Build the exponential weight average a run validates beside its current weights
 
 Design principles:
   - YAML semantics map directly to optimizer arguments
-  - A stage never inherits a schedule: each builds its own from its start rate
+  - A part never inherits a schedule: each has its own, which touches the optimizer only once its part trains
   - Backend imports occur only when the corresponding factory is called
   - Unsupported types fail fast
 
@@ -96,11 +96,11 @@ def build_optimizer(
 
 def build_weight_average(model: nn.Module, config: Mapping[str, Any]) -> AveragedModel | None:
     """
-    Return the exponential average of a stage's parameters with decay ``training.weight_average``, or ``None`` without one.
+    Return the exponential average of a run's parameters with decay ``training.weight_average``, or ``None`` without one.
 
     The average holds its own copy of the model, so the current weights and their training stay untouched. Its first
     update after an optimizer step takes that step's weights over; every later one moves it by ``1 - decay`` of the
-    difference. A continuation therefore starts its own average from its first step, never A0's.
+    difference.
     """
     from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn  # noqa: PLC0415
 
@@ -109,26 +109,26 @@ def build_weight_average(model: nn.Module, config: Mapping[str, Any]) -> Average
 
 
 def cosine_factor(progress: float) -> float:
-    """Return (1 + cos πp) / 2 for the completed budget fraction p, clipped at 1."""
+    """Return (1 + cos πp) / 2 for the completed fraction p of a training part, clipped at 1."""
     if isinstance(progress, bool) or not isinstance(progress, (int, float)) or not math.isfinite(progress) or progress < 0:
-        msg = f"Budget progress must be finite and non-negative, got {progress!r}."
+        msg = f"Part progress must be finite and non-negative, got {progress!r}."
         raise ValueError(msg)
     return (1.0 + math.cos(math.pi * min(1.0, float(progress)))) / 2.0
 
 
 class CosineSchedule:
     """
-    Anneal every rate as η(p) = η₀ · (1 + cos πp) / 2 over the stage budget fraction p.
+    Anneal every rate as η(p) = η₀ · (1 + cos πp) / 2 over the completed fraction p of a training part.
 
-    The schedule has no warm-up, no restart within a stage and no floor: it reaches 0 at
-    the budget end. It is a function of committed budget progress only, so it advances
+    The schedule has no warm-up, no restart within its part and no floor: it reaches 0 at
+    the part's end. It is a function of committed work only, so it advances
     independently of validation and a resume restores it from the budget state alone.
     """
 
     kind: Final = "cosine"
 
     def __init__(self, optimizer: Optimizer, *, start_rate: float) -> None:
-        """Bind the optimizer and the stage start rate η₀."""
+        """Bind the optimizer and the start rate η₀."""
         self.optimizer = optimizer
         self.start_rate = start_rate
 
@@ -139,7 +139,7 @@ class CosineSchedule:
             group["lr"] = rate
 
     def validated(self, metric: float) -> None:
-        """Ignore validation: the cosine depends on budget progress only."""
+        """Ignore validation: the cosine depends on the part's progress only."""
         del metric
 
     def state_dict(self) -> dict[str, Any]:
@@ -149,7 +149,7 @@ class CosineSchedule:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Accept only this schedule's own identity."""
         if dict(state) != self.state_dict():
-            msg = f"Saved learning-rate schedule {dict(state)!r} differs from this stage's {self.state_dict()!r}."
+            msg = f"Saved learning-rate schedule {dict(state)!r} differs from this part's {self.state_dict()!r}."
             raise ValueError(msg)
 
 
@@ -158,8 +158,8 @@ class PlateauSchedule:
     Halve-on-plateau comparison variant: reduce every rate after validation points without improvement.
 
     It exists only until the scheduler comparison of the research plan decides between it
-    and the cosine. It is stepped at the stage's validation points with the selection
-    objective, has no floor, and every stage starts it fresh at its own start rate.
+    and the cosine. It is stepped at its part's validation points with the selection
+    objective, has no floor, and every part starts it fresh at its own start rate.
     """
 
     kind: Final = "reduce_on_plateau"
@@ -168,13 +168,16 @@ class PlateauSchedule:
         """Bind a fresh PyTorch plateau scheduler without a floor to the optimizer."""
         from torch.optim.lr_scheduler import ReduceLROnPlateau  # noqa: PLC0415
 
+        self.optimizer = optimizer
         self.start_rate = start_rate
         # eps=0 too: PyTorch's default skips reductions smaller than 1e-8, a hidden floor.
         self._plateau = ReduceLROnPlateau(optimizer, mode=mode, factor=factor, patience=patience, min_lr=0.0, eps=0.0)
 
     def advance(self, progress: float) -> None:
-        """Ignore budget progress: the plateau variant moves only at validation points."""
-        del progress
+        """Set the start rate at the start of the part; after it the plateau variant moves only at validation points."""
+        if progress == 0:
+            for group in self.optimizer.param_groups:
+                group["lr"] = self.start_rate
 
     def validated(self, metric: float) -> None:
         """Step the plateau rule with one validation point's objective."""
@@ -185,7 +188,7 @@ class PlateauSchedule:
         return {"kind": self.kind, "start_rate": self.start_rate, "plateau": self._plateau.state_dict()}
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore the plateau bookkeeping of this stage's own schedule."""
+        """Restore the plateau bookkeeping of this part's own schedule."""
         if not isinstance(state, Mapping) or set(state) != {"kind", "start_rate", "plateau"}:
             msg = "Saved plateau schedule state must hold exactly kind, start_rate and plateau."
             raise ValueError(msg)
@@ -200,41 +203,30 @@ LearningRateSchedule = CosineSchedule | PlateauSchedule
 
 def build_scheduler(optimizer: Optimizer, config: Mapping[str, Any], *, lr_scale: float = 1.0) -> LearningRateSchedule:
     """
-    Start one stage's learning-rate schedule at its start rate.
+    Build one training part's learning-rate schedule from its start rate ``lr_scale · optimizer.lr``.
 
     Parameters
     ----------
     optimizer : Optimizer
-        Optimizer of the stage; a continuation passes it after its A0 moments and step counters were restored.
+        Optimizer of the run, whose rates stay untouched until the schedule first advances.
     config : Mapping[str, Any]
         Resolved config with ``optimizer.lr`` and ``scheduler`` (``kind: cosine``, or ``kind: reduce_on_plateau``
         with ``factor`` and ``patience``).
     lr_scale : float, optional
-        Factor on the A0 start rate ``optimizer.lr``; B and A1 pass their configured ``lr_scale``.
+        Factor on ``optimizer.lr``, ``training.rollout.lr_scale`` for the rollout part.
 
     Returns
     -------
     LearningRateSchedule
-        The stage schedule.
+        The part's schedule.
 
     Raises
     ------
     ValueError
-        If the scale is not positive and finite, the kind is unknown or the objective direction is invalid.
-
-    Notes
-    -----
-    Every parameter group is set to the start rate ``lr_scale · optimizer.lr`` first, so a
-    continuation never carries A0's scheduled rate or scheduler state. A resume then
-    restores the saved optimizer and schedule state over it.
+        If the kind is unknown or the objective direction is invalid.
 
     """
-    if isinstance(lr_scale, bool) or not isinstance(lr_scale, (int, float)) or not math.isfinite(lr_scale) or lr_scale <= 0:
-        msg = f"Continuation lr_scale must be positive and finite, got {lr_scale!r}."
-        raise ValueError(msg)
-    start_rate = float(config["optimizer"]["lr"]) * float(lr_scale)
-    for group in optimizer.param_groups:
-        group["lr"] = start_rate
+    start_rate = float(config["optimizer"]["lr"]) * lr_scale
     sched_config = config["scheduler"]
     if sched_config["kind"] == CosineSchedule.kind:
         return CosineSchedule(optimizer, start_rate=start_rate)

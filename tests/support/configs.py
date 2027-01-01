@@ -1,7 +1,7 @@
 """Build compact artificial configuration requests owned by the tests.
 
 Responsibilities:
-  - Build direct, matched transient, stage-A-only transient, steady and transient-A0 Optuna requests and write temporary YAML files
+  - Build steady and drying training requests and write temporary YAML files
   - Build a complete enabled transient physics-loss block
   - Derive the in-memory test-owned config source named like a request's model label and resolve requests with it
 
@@ -22,7 +22,6 @@ import yaml
 from src.experiments.config import experiments_config_defaults as config_defaults
 from src.experiments.config import experiments_config_loader as config_loader
 from src.experiments.config import experiments_config_naming as config_naming
-from src.experiments.config import experiments_config_transient_plan as transient_plan
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -53,7 +52,9 @@ def direct_config(
             "modes_x": 4,
             "modes_y": 5,
             "hidden_channels": 8,
-            "n_layers": 5,
+            "halvings": 1,
+            "middle_layers": 2,
+            "end_layers": False,
             "mode_ratio": 0.5,
             "positional_embedding": None,
             "domain_padding": 0.1,
@@ -98,20 +99,20 @@ def direct_config(
             "pin_memory": True,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "coarse_shares": None,
             "flow_reference": "pressure",
-            "inlet_pressure": "inlet_row",
             "mirror": False,
         },
         "model": {"kind": model_kind, "params": model_params},
         "loss": {
-            "data": {"kind": "h1", "weight": 1.0},
+            "data": {"weight": 1.0},
             "physics": physics,
         },
         "evaluation": {"objective": {"id": "normalized_group_macro_rmse"}},
         "optimizer": {"kind": "adamw", "lr": 1.0e-3, "weight_decay": 0.0, "betas": [0.9, 0.999], "second_moment_floor": 1.0e-6},
         "scheduler": {"kind": "cosine"},
         "training": {
-            "budget_epochs": 3,
+            "length": 6,
             "units_per_update": 2,
             "memory_batch": 2,
             "weight_average": None,
@@ -161,7 +162,9 @@ def _transient_model_params(model_kind: str) -> dict[str, Any]:
             "modes_x": 4,
             "modes_y": 5,
             "hidden_channels": 8,
-            "n_layers": 5,
+            "halvings": 1,
+            "middle_layers": 2,
+            "end_layers": False,
             "mode_ratio": 0.5,
             "positional_embedding": None,
             "domain_padding": 0.1,
@@ -170,8 +173,9 @@ def _transient_model_params(model_kind: str) -> dict[str, Any]:
     raise ValueError(message)
 
 
-def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> dict[str, Any]:
-    """Return the transient sections shared by the matched and stage-A-only builders."""
+def transient_config(*, model_kind: str = "fno", seed: int = 17) -> dict[str, Any]:
+    """Return a complete, artificial drying request of 24 transitions, half of them in its rollout part of 4 h windows."""
+    recurrent = model_kind in {"rno", "urno"}
     return {
         "task": "transient_drying",
         "run": {
@@ -188,13 +192,18 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
             "pin_memory": False,
             "persistent_workers": False,
             "spatial_stride": 1,
+            "coarse_shares": None,
             "mirror": False,
             "time_steps_h": [1.0],
+            "time_step_shares": None,
         },
         "model_inputs": {"pressure": True, "equilibrium_distance": False, "kinetics": "drawn"},
-        "temporal": temporal,
+        "temporal": {
+            "sampling": {"mode": "trajectory", "rollout_length_h": 4.0} if recurrent else {"mode": "one_step_transition"},
+            "temporal_conditioning": {"kind": "none"},
+        },
         "loss": {
-            "data": {"kind": "mse", "weight": 1.0},
+            "data": {"weight": 1.0},
             "physics": {"enabled": False},
         },
         "evaluation": {
@@ -217,48 +226,22 @@ def _transient_base(*, model_kind: str, seed: int, temporal: dict[str, Any]) -> 
             "nonnegative_water": False,
             "params": _transient_model_params(model_kind),
         },
+        "training": {
+            "length": 24,
+            "normal_share": 0.5,
+            "units_per_update": 4,
+            "memory_batch": 2,
+            "weight_average": None,
+            "start_state_noise": 0.0,
+            "rollout": {"length_h": 4.0, "lr_scale": 1.0, "memory_batch": 1},
+        },
     }
-
-
-def _teacher_forced_sampling(*, model_kind: str) -> dict[str, Any]:
-    """Return the A0 sampling that A1 inherits; teacher forcing draws no rollout horizon, so neither stage has a curriculum."""
-    if model_kind in {"rno", "urno"}:
-        return {"mode": "trajectory", "rollout_length_h": 4.0}
-    return {"mode": "one_step_transition"}
-
-
-def transient_matched_config(
-    *,
-    model_kind: str = "fno",
-    seed: int = 17,
-) -> dict[str, Any]:
-    """Return a compact artificial authored matched A0 -> {B, A1} plan owned by the tests."""
-    a0 = {"budget_epochs": 4, "memory_batch": 2, "start_state_noise": 0.0, "sampling": _teacher_forced_sampling(model_kind=model_kind)}
-    b_sampling: dict[str, Any] = {"mode": "rollout_window", "rollout_length_h": 4.0, "window_stride_h": 4.0, "window_offset_h": 0.0}
-    if model_kind in {"rno", "urno"}:
-        b_sampling = {"mode": "trajectory", "rollout_length_h": 4.0}
-    b = {
-        "lr_scale": 1.0,
-        "memory_batch": 1,
-        "sampling": b_sampling,
-        "curriculum": {"lengths_h": [2.0, 4.0], "milestone_fractions": [0.0, 0.5]},
-    }
-    config = _transient_base(model_kind=model_kind, seed=seed, temporal={"temporal_conditioning": {"kind": "none"}})
-    config["training"] = {
-        "mode": "matched_a1_b",
-        "units_per_update": 2,
-        "weight_average": None,
-        "a0": a0,
-        "b": b,
-        "a1": {"lr_scale": 1.0, "memory_batch": 2, "units_per_update": None},
-    }
-    return config
 
 
 def transient_physics(
     *, targets: Mapping[str, float] | None = None, warmup_share: float = 0.5, time_scheme: str = "trapezoid", start_h: float = 0.0
 ) -> dict[str, Any]:
-    """Return a complete enabled transient ``loss.physics`` block with test-owned targets (0.5 for every term unless given)."""
+    """Return a complete enabled transient ``loss.physics`` block: test-owned targets (0.5 unless given), ``start_h`` at steps 1, 2 and 4 h."""
     weights = {"heat": 0.5, "vapour": 0.5, "surface_water": 0.5, "internal_water": 0.5, "total_water": 0.5, "boundary": 0.5, **(targets or {})}
     return {
         "enabled": True,
@@ -266,76 +249,9 @@ def transient_physics(
         "interior_crop": 1,
         "time_scheme": time_scheme,
         "chi": 1,
-        "start_h": start_h,
+        "start_h": dict.fromkeys(("dt_1", "dt_2", "dt_4"), start_h),
         **{f"{term}_weight": {"target": target, "warmup": {"kind": "linear", "budget_share": warmup_share}} for term, target in weights.items()},
     }
-
-
-def transient_stage_a_only_config(
-    *,
-    model_kind: str = "fno",
-    seed: int = 17,
-) -> dict[str, Any]:
-    """Return a compact artificial single-stage A0 request, the form an Optuna study projects from its matched plan."""
-    epochs = 4
-    config = _transient_base(
-        model_kind=model_kind,
-        seed=seed,
-        temporal={"sampling": _teacher_forced_sampling(model_kind=model_kind), "temporal_conditioning": {"kind": "none"}},
-    )
-    config["training"] = {
-        "budget_epochs": epochs,
-        "stage_schedule": {"mode": "stage_a_only", "budget_unit": "units", "budget_epochs": epochs},
-        "stage": "a",
-        "comparison_arm": "a0",
-        "units_per_update": 2,
-        "memory_batch": 2,
-        "weight_average": None,
-        "start_state_noise": 0.0,
-        "teacher_handoff": None,
-    }
-    return config
-
-
-def optuna_config(
-    *,
-    model_kind: str = "fno",
-    physics_enabled: bool = False,
-) -> dict[str, Any]:
-    """Return a compact artificial Optuna request with explicit search semantics; its trials train the whole budget K."""
-    study: dict[str, Any] = {"seed": 29, "n_trials": 2, "budget_fraction": 1.0, "n_warmup_steps": 1}
-    experiment = direct_config(
-        model_kind=model_kind,
-        physics_enabled=physics_enabled,
-        workflow="optuna_trial",
-    )
-    return {
-        "study": study,
-        "experiment": experiment,
-        "search_space": {
-            "model.params.hidden_channels": {
-                "name": "hidden_channels",
-                "kind": "categorical",
-                "values": [8, 12],
-            },
-            "optimizer.lr": {
-                "name": "learning_rate",
-                "kind": "float",
-                "low": 1.0e-4,
-                "high": 1.0e-2,
-                "log": True,
-            },
-        },
-    }
-
-
-def optuna_transient_a0_config(*, model_kind: str = "fno") -> dict[str, Any]:
-    """Return a compact artificial transient A0 Optuna request: a study over a matched plan."""
-    request = optuna_config()
-    request["experiment"] = transient_matched_config(model_kind=model_kind)
-    request["experiment"]["data"]["material_ood_datasets"] = []
-    request["experiment"]["tracking"]["wandb"]["workflow"] = "optuna_trial"
-    return request
 
 
 def source_for(raw: Mapping[str, Any]) -> config_naming.ConfigSource:
@@ -361,11 +277,6 @@ def resolve(raw: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 def resolve_file(path: Path) -> dict[str, Any]:
     """Load and resolve one experiment YAML under the source its path names."""
     return config_loader.resolve_config(config_loader.load_authored_config(path), source=config_naming.config_source_from_path(path))
-
-
-def resolve_plan(raw: Mapping[str, Any], **kwargs: Any) -> transient_plan.MatchedA1BPlan:
-    """Resolve a test matched plan under its test-family source."""
-    return transient_plan.resolve_matched_a1_b_plan(raw, source=source_for(raw), **kwargs)
 
 
 def write_config(directory: Path, payload: Mapping[str, Any], *, canonical_root: Path | None = None, family: str = TEST_FAMILY) -> Path:

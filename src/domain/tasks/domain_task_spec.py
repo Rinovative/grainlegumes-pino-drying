@@ -402,8 +402,6 @@ class TaskSpec:
         Axes used to fit per-channel normalization.
     preprocessing : PreprocessingSpec
         Task-owned preprocessing assumptions.
-    data_losses : tuple[str, ...]
-        Allowed semantic data-loss kinds.
     default_metrics : tuple[MetricSpec, ...]
         Default semantic evaluation metrics. Declaration order has no model-selection meaning.
     physics : PhysicsSpec
@@ -448,7 +446,6 @@ class TaskSpec:
     operator_axes: tuple[int, ...]
     normalization_axes: tuple[int, ...]
     preprocessing: PreprocessingSpec
-    data_losses: tuple[str, ...]
     default_metrics: tuple[MetricSpec, ...]
     physics: PhysicsSpec
     output_groups: tuple[OutputGroupSpec, ...] = ()
@@ -679,7 +676,6 @@ class TaskSpec:
             "normalization_axes": list(self.normalization_axes),
             "operator_dimensionality": self.operator_dimensionality,
             "preprocessing": self.preprocessing.as_dict(),
-            "data_losses": list(self.data_losses),
             "default_metrics": [metric.as_dict(all_fields=self.metric_names) for metric in self.default_metrics],
             "physics": self.physics.as_dict(),
         }

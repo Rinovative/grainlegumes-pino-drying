@@ -6,6 +6,7 @@ Responsibilities:
   - Rebuild exact float64 Cartesian coordinates from float32 Dataset grids
   - Read transient stored cases (regular states on the stored clock and the inlet schedule)
     through the canonical HDF5 runtime, independent of any model step
+  - Give a case at the training points of each grid of the plan and tabulate one check on all of them
   - Read COMSOL global balance series and case constants from admitted sources
   - Read the wall condition from the COMSOL template the sources record, where the repository still has it
   - Give the reason of the Dataset readers when they refuse a Dataset
@@ -13,10 +14,11 @@ Responsibilities:
 
 Design principles:
   - The published manifest owns membership, the Dataset runtimes own conversion and source admission
-  - Only Train or validation membership is admitted, filtered before any case limit
+  - Only Train or validation membership (of the validation cases the choosing half) is admitted, filtered before any case limit
   - Drying cases are selected from the manifest first, so no Source file of another case is opened
   - The Dataset runtime hashes every selected Source file at admission; the balances are read from the files it admitted
   - Field and unit order of every persisted array is checked, never assumed
+  - The training points are those of the grid contract, taken as in training, so a check on them runs on an ordinary case
 
 This module does NOT:
   - Build, publish, repair, or delete Datasets, sources, artifacts, or configurations
@@ -29,16 +31,17 @@ from __future__ import annotations
 import json
 import zipfile
 from collections import Counter
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 from xml.etree import ElementTree as ET
 
 import h5py
 import numpy as np
+import pandas as pd
 import torch
 
-from src import common, datasets, domain, experiments, generation
+from src import common, datasets, domain, experiments, generation, learning
 from src.domain.physics import domain_physics_transient_drying as drying
 
 if TYPE_CHECKING:
@@ -50,6 +53,8 @@ Membership = Literal["train", "validation"]
 MEMBERSHIPS: Final[tuple[str, ...]] = get_args(Membership)
 _STEADY_TASK_ID: Final = "steady_flow"
 _TRANSIENT_TASK_ID: Final = "transient_drying"
+# The strides of the four grids the plan trains on, with the names the tables give them.
+TRAINING_GRIDS: Final = {1: "full grid", 2: "half grid", 5: "fifth grid", 10: "tenth grid"}
 _COORDINATE_ULP_TOLERANCE = 1.0
 # The fixed values of the drying equations and the wet dry-mass fraction that ends a case, all recorded positive.
 _FIXED_VALUES = (*(item.name for item in fields(drying.DryingFixedValues)), "f_wet_dm_max")
@@ -64,20 +69,17 @@ class MaintainedConfig:
     ----------
     name : str
         Path relative to the task configuration directory.
-    kind : {"experiment", "optuna"}
-        Authored experiment or Optuna study.
+    kind : {"network", "physics"}
+        Network file or the task's physics loss.
     config : dict[str, Any]
         Authored values merged over the task defaults; run-time values such as
         Dataset identities stay unresolved.
-    search_space : dict[str, Any]
-        The study search space; empty for experiments.
 
     """
 
     name: str
     kind: str
     config: dict[str, Any]
-    search_space: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +209,27 @@ class TransientReferenceCase:
     template_sha256: str
 
 
+def at_stride[Case: (SteadyReference, TransientReferenceCase)](case: Case, stride: int) -> Case:
+    """Return a case as a run on the training grid of ``stride`` sees it: every field and coordinate at its training points, unsmoothed."""
+
+    def thin(field: Tensor) -> Tensor:
+        """Return the training points of one full-grid field by the grid contract, which refuses a stride that drops an edge."""
+        grid = datasets.contracts.grid.resolve_spatial_representation((field.shape[-2], field.shape[-1]), stride)
+        return learning.inference.grid.at_grid_points(field, grid)
+
+    if isinstance(case, SteadyReference):
+        return replace(case, inputs=thin(case.inputs), outputs=thin(case.outputs))
+    states, static = ({name: thin(torch.from_numpy(field)).numpy() for name, field in fields.items()} for fields in (case.states, case.static))
+    return replace(case, states=states, static=static)
+
+
+def on_training_grids[Case: (SteadyReference, TransientReferenceCase)](
+    cases: Sequence[Case], measure: Callable[[Case], pd.DataFrame]
+) -> pd.DataFrame:
+    """Return the table ``measure`` makes of every case on each of :data:`TRAINING_GRIDS`, whose ``stride`` is the outer index level."""
+    return pd.concat({stride: pd.concat([measure(at_stride(case, stride)) for case in cases]) for stride in TRAINING_GRIDS}, names=["stride"])
+
+
 def uniform_float64_coordinate(coordinate: Tensor, *, axis: int) -> Tensor:
     """
     Rebuild an exact uniform float64 coordinate grid from a float32 grid.
@@ -269,7 +292,7 @@ def select_membership_cases(
     partition : Mapping[str, Any] or None
         The Dataset manifest's ``case_partition``.
     membership : str
-        ``"train"`` or ``"validation"``; ID-test and OOD roles are refused.
+        ``"train"`` or ``"validation"`` (its choosing half); ID-test and OOD roles are refused.
     dataset_id : str
         Dataset identifier for error messages.
     max_cases : int, optional
@@ -294,10 +317,13 @@ def select_membership_cases(
         msg = "max_cases must be positive when given."
         raise ValueError(msg)
     cases = None if partition is None else partition.get(membership)
-    if not cases:
+    if partition is None or not cases:
         msg = f"Dataset {dataset_id!r} has no {membership} membership in its case partition."
         raise ValueError(msg)
     case_ids = tuple(str(case) for case in cases)
+    if membership == "validation":  # the choosing half alone, as every run reads it
+        materials = {case_id: case_id.split("__")[0] for case_id in case_ids}
+        case_ids = datasets.contracts.partition.validation_halves(partition, material_by_case=materials)[0]
     seen: Counter[str] = Counter()
     turns: list[tuple[int, int]] = []
     for position, case_id in enumerate(case_ids):
@@ -362,29 +388,26 @@ def maintained_base_config(task: str) -> dict[str, Any]:
 
 def iter_maintained_configs(task: str, *, config_root: Path | str | None = None) -> Iterator[MaintainedConfig]:
     """
-    Yield every maintained experiment and Optuna study of one task, merged over the task defaults.
+    Yield every network and the physics loss of one task, merged over the task defaults.
 
     Notes
     -----
-    Experiments are merged with their task base through the authoritative
+    Each file is merged with its task base through the authoritative
     authored-config loader and then over the task defaults with the loader's
     merge; run-time values such as Dataset identities are not resolved.
 
     """
     loader = experiments.config.loader
     root = _learning_config_root(task, config_root)
-    for path in sorted(root.rglob("*.yaml")):
-        if path.name == loader.AUTHORED_BASE_FILENAME:
-            continue
-        raw = loader.load_yaml(path)
-        is_study = "experiment" in raw
-        authored = loader.apply_authored_base(raw["experiment"] if is_study else raw, origin=path)
-        yield MaintainedConfig(
-            name=str(path.relative_to(root)),
-            kind="optuna" if is_study else "experiment",
-            config=loader.deep_merge(experiments.config.defaults.get_task_defaults(task), authored),
-            search_space=dict(raw.get("search_space", {})),
-        )
+    physics = {"task": task, loader.AUTHORED_BASE_KEY: loader.AUTHORED_BASE_FILENAME}
+    for kind, pattern, shared in (("network", "networks/*.yaml", {}), ("physics", "physics.yaml", physics)):
+        for path in sorted(root.glob(pattern)):
+            authored = loader.load_yaml(path) | shared
+            yield MaintainedConfig(
+                name=str(path.relative_to(root)),
+                kind=kind,
+                config=loader.deep_merge(experiments.config.defaults.get_task_defaults(task), loader.apply_authored_base(authored, origin=path)),
+            )
 
 
 def load_steady_reference(

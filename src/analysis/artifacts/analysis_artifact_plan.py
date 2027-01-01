@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Project the admitted split of a completed run into its held-out roles (ID test and the non-empty material-OOD and
-    parameter-OOD roles) and its validation role
+    parameter-OOD roles) and its validation role, the choosing half of the Dataset's validation cases
   - Keep every OOD Evaluation source in split order with its identity, ordered cases, membership digest and assignment
   - Name each role's artifact Dataset and folder and project its shared provenance block
   - Re-admit each role member's Generation source case through its saved Dataset manifest selector
@@ -14,7 +14,6 @@ Design principles:
   - Both tasks share one role plan; task readers only open and check the parts it names
   - An empty OOD role is not planned, so it gets no folder, artifact or metric
   - The validation role is no held-out role: it is read only when named, never as part of a run's held-out roles
-  - Optuna trials are refused before any role is planned
   - A member without exactly one admitted Generation source is refused, never skipped
   - The run's resolved ``data.time_steps_h`` alone decides whether a step is trained; a step is never relabelled
 
@@ -33,9 +32,8 @@ from typing import Any, Literal
 
 from src import common, datasets, domain, generation
 
-from . import analysis_artifact_contracts as contracts
-
-ArtifactSplit = Literal["eval", "material_ood", "parameter_ood", "validation"]
+# ``confirmation`` is in no tuple below: no artifact is built of it, only run scores and heating plans read it, under the validation role.
+ArtifactSplit = Literal["eval", "material_ood", "parameter_ood", "validation", "confirmation"]
 ArtifactDatasetRole = Literal["id", "material_ood", "parameter_ood", "validation"]
 StepMode = Literal["trained_step", "untrained_step"]
 STEP_MODES: tuple[StepMode, ...] = ("trained_step", "untrained_step")
@@ -45,7 +43,7 @@ STEP_FOLDER_PATTERN = re.compile(r"dt-[0-9a-z]+h(-untrained)?")
 ARTIFACT_SPLITS: tuple[ArtifactSplit, ...] = ("eval", "material_ood", "parameter_ood", "validation")
 HELD_OUT_DATASET_ROLES: tuple[ArtifactDatasetRole, ...] = ("id", "material_ood", "parameter_ood")
 ARTIFACT_DATASET_ROLES: tuple[ArtifactDatasetRole, ...] = (*HELD_OUT_DATASET_ROLES, "validation")
-_SOURCE_SELECTOR_KEYS = (
+SOURCE_SELECTOR_KEYS = (
     "campaign_name",
     "campaign_digest",
     "material_family",
@@ -57,7 +55,9 @@ _SOURCE_SELECTOR_KEYS = (
 
 
 def dataset_role_of(split: ArtifactSplit) -> ArtifactDatasetRole:
-    """Return the Dataset role of one artifact split: ``id`` for ``eval``, the split itself otherwise."""
+    """Return the Dataset role of one artifact split: ``id`` for ``eval``, ``validation`` for ``confirmation``, the split itself otherwise."""
+    if split == "confirmation":
+        return "validation"
     return "id" if split == "eval" else split
 
 
@@ -272,7 +272,7 @@ def generation_case_sources(role: ArtifactRolePlan, *, task: str, storage_root: 
             source = entry["source"]
             admitted = generation.publication.catalog.resolve_raw_case_reference(
                 task,
-                {key: source[key] for key in _SOURCE_SELECTOR_KEYS},
+                {key: source[key] for key in SOURCE_SELECTOR_KEYS},
                 storage_root=storage_root,
             )
             if admitted.source_identity != source or admitted.design_provenance != entry["design"]:
@@ -305,8 +305,8 @@ def artifact_plan_from_completed(completed: Mapping[str, Any], *, run_dir: Path 
     Raises
     ------
     TypeError, ValueError
-        If the run is an Optuna trial or its evidence is not shaped like an admitted run (config-to-split agreement
-        belongs to that admission), a steady run names a step, or a transient run trained at several steps names none.
+        If the evidence is not shaped like an admitted run (config-to-split agreement belongs to that admission), a
+        steady run names a step, or a transient run trained at several steps names none.
 
     """
     config = completed.get("config")
@@ -318,7 +318,6 @@ def artifact_plan_from_completed(completed: Mapping[str, Any], *, run_dir: Path 
     if not isinstance(run, Mapping) or not isinstance(run.get("name"), str):
         msg = "Completed-run config lacks its scientific run name."
         raise TypeError(msg)
-    contracts.refuse_optuna_trial(config, label=f"Run {run['name']}")
     split = datasets.preprocessing.splits.admit_split(raw_split)
     step: EvaluationStep | None = None
     if split.task == "transient_drying":

@@ -2,17 +2,20 @@
 
 Responsibilities:
   - Pack complete stored cases into soft-target immutable PyTorch shards inside a staged Dataset folder
-  - Record every shard's file name and SHA-256 and every case's place in one receipt, whose digest the manifest binds
-  - Read the receipt only from the bytes the manifest binds, and a shard only from the bytes the receipt binds
+  - Store every spatial field also on the coarser grids of ``STORED_STRIDES`` that tile the full grid
+  - Record every shard's file name, SHA-256, size and modification time and every case's place in one receipt, whose
+    digest the manifest binds
+  - Read the receipt only from the bytes the manifest binds, and a shard only as the file the receipt records
   - Turn one shard case payload into a ``StoredTransientCase`` in a spatial view
 
 Design principles:
   - Canonical HDF5 remains authoritative and sufficient for exact reconstruction
+  - A stored view is an exact copy of the strided full grid, so reading it or cutting it out gives the same values
   - One case belongs to exactly one shard and exact-stop data remains diagnostic
   - A shard stores every regular state, its time, and the inlet-schedule nodes; it fixes no model step
   - Scientific Dataset identity is independent of derived packing policy
-  - Every case is checked once, as the stored case the writer reads from its Source; readers check digests only
-  - A process hashes each shard once; a forked child inherits the result
+  - Every case is checked once, as the stored case the writer reads from its Source; readers check files only
+  - A shard is hashed when it is written; a process hashes it again, once, only when size or modification time changed
 
 This module does NOT:
   - Lock, stage or publish Dataset folders; the Dataset publisher owns that step
@@ -24,15 +27,17 @@ Notes:
     ``transient_shard_directory()`` resolves the Dataset-specific
     ``02_datasets/transient_drying/<dataset>/transient_pt_shards/`` directory, which contains ``receipt.json`` and
     numbered ``shard_00000.pt`` payloads.
-    The receipt names the case index it was built from (``index_digest``), lists ``filename`` and ``sha256`` of the
-    ``shards``, and its ``case_locator`` maps each package case ID to its ``shard_index`` and ``case_position``.
+    The receipt names the case index it was built from (``index_digest``), lists ``filename``, ``sha256``, ``size``
+    (bytes) and ``modified_ns`` (modification time in ns) of the ``shards``, and its ``case_locator`` maps each package
+    case ID to its ``shard_index`` and ``case_position``.
   Shard payload:
     ``cases`` lists the case payloads of the shard in Dataset order.
   Case payload:
     ``states`` float32 ``[S, 4, Y, X]``, ``state_time`` float64 ``[S]``, ``static`` float32 ``[7, Y, X]``,
     ``scalars`` float32 ``[9]``,``T_amb`` float, ``schedule_nodes`` float64 ``[K, 3]`` (``t``, ``T_in_bc``,
     ``omega_in_bc``), ``exact_stop_time`` and ``exact_stop_state`` (float32 ``[4, Y, X]``) or both ``None``,
-    ``case_index``, ``case_record`` and ``field_order`` (``dynamic``, ``static``, ``scalars``, ``inlet_schedule``).
+    ``views`` (stride to ``states``, ``static`` and ``exact_stop_state`` on every stride-th node), ``case_index``,
+    ``case_record`` and ``field_order`` (``dynamic``, ``static``, ``scalars``, ``inlet_schedule``).
 
 """
 
@@ -60,10 +65,12 @@ from . import dataset_packages_trajectory as trajectory
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-TRANSIENT_PT_RECEIPT_SCHEMA_KIND: Final = "transient_dataset_case_pt_shard_receipt"
+TRANSIENT_PT_RECEIPT_SCHEMA_KIND: Final = "transient_dataset_case_view_pt_shard_receipt"
 TRANSIENT_PT_SHARD_DIRECTORY: Final = "transient_pt_shards"
 TRANSIENT_PT_RECEIPT_FILENAME: Final = "receipt.json"
 _TASK: Final = "transient_drying"
+# The case fields with a grid, which every stored view repeats.
+_SPATIAL_FIELDS: Final = ("states", "static", "exact_stop_state")
 _TRANSIENT_TENSOR_RANK: Final = 4
 _STATIC_TENSOR_RANK: Final = 3
 _SCHEDULE_TENSOR_RANK: Final = 2
@@ -117,19 +124,51 @@ def _case_payload(path: Path, case_index: int, case: Mapping[str, Any]) -> dict[
     with h5py.File(path, "r") as handle:
         stored = trajectory.read_stored_transient_case(handle, path, str(case["package_case_id"]))
     nodes = np.column_stack((stored.schedule.times_h, stored.schedule.values))
+    full = {
+        "states": torch.from_numpy(stored.states),
+        "static": torch.from_numpy(stored.static),
+        "exact_stop_state": (None if stored.exact_stop_state is None else torch.from_numpy(stored.exact_stop_state)),
+    }
     return {
         "case_index": case_index,
         "case_record": dict(case),
         "field_order": _field_order(),
-        "states": torch.from_numpy(stored.states),
+        **full,
+        "views": {
+            stride: {name: None if value is None else value.contiguous() for name, value in _strided_fields(full, stride).items()}
+            for stride in grid_contract.stored_view_shapes((stored.states.shape[2], stored.states.shape[3]))
+        },
         "state_time": torch.from_numpy(stored.state_time),
-        "static": torch.from_numpy(stored.static),
         "scalars": torch.from_numpy(stored.scalars),
         "T_amb": float(stored.T_amb),
         "schedule_nodes": torch.from_numpy(np.ascontiguousarray(nodes)),
         "exact_stop_time": stored.exact_stop_time,
-        "exact_stop_state": (None if stored.exact_stop_state is None else torch.from_numpy(stored.exact_stop_state)),
     }
+
+
+def _strided_fields(case_payload: Mapping[str, Any], stride: int) -> dict[str, torch.Tensor | None]:
+    """Return every spatial field of one case on each ``stride``-th node of its full grid, sharing memory with it."""
+    return {name: None if case_payload[name] is None else case_payload[name][..., ::stride, ::stride] for name in _SPATIAL_FIELDS}
+
+
+def spatial_fields(case_payload: Mapping[str, Any], spatial_stride: int) -> Mapping[str, Any]:
+    """
+    Return ``states``, ``static`` and ``exact_stop_state`` of one shard case on every ``spatial_stride``-th node.
+
+    A stored view is returned as it is, contiguous in the file; every other stride is cut out of the full grid.
+
+    Raises
+    ------
+    ValueError
+        If the stride does not tile the stored grid, so a physical boundary would be lost.
+
+    """
+    view = case_payload["views"].get(spatial_stride)
+    if view is not None:
+        return view
+    rows, columns = case_payload["states"].shape[2:]
+    grid_contract.resolve_spatial_view((int(rows), int(columns)), spatial_stride)
+    return _strided_fields(case_payload, spatial_stride)
 
 
 def stored_case_from_shard(case_payload: Mapping[str, Any], *, spatial_stride: int = 1) -> transient_contract.StoredTransientCase:
@@ -141,7 +180,7 @@ def stored_case_from_shard(case_payload: Mapping[str, Any], *, spatial_stride: i
     case_payload : Mapping[str, Any]
         One case of a shard read by :func:`load_transient_shard_payload`.
     spatial_stride : int, optional
-        Exact stride; states, static fields, and the exact-stop state are read at ``[..., ::s, ::s]``.
+        Exact stride; states, static fields, and the exact-stop state are read by :func:`spatial_fields`.
 
     Returns
     -------
@@ -154,23 +193,21 @@ def stored_case_from_shard(case_payload: Mapping[str, Any], *, spatial_stride: i
         If the stride does not tile the stored grid or the payload violates the stored-case contract.
 
     """
-    stride = grid_contract.validate_spatial_stride(spatial_stride)
-    states = case_payload["states"]
-    grid_contract.resolve_spatial_view((int(states.shape[2]), int(states.shape[3])), stride)
+    fields = spatial_fields(case_payload, spatial_stride)
     record = case_payload["case_record"]
     nodes = case_payload["schedule_nodes"].numpy()
-    exact_state = case_payload["exact_stop_state"]
+    exact_state = fields["exact_stop_state"]
     return transient_contract.StoredTransientCase(
         package_case_id=str(record["package_case_id"]),
-        states=np.ascontiguousarray(states[:, :, ::stride, ::stride].numpy()),
+        states=np.ascontiguousarray(fields["states"].numpy()),
         state_time=np.array(case_payload["state_time"].numpy(), dtype=np.float64),
         stored_interval_h=float(record["stored_interval_h"]),
-        static=np.ascontiguousarray(case_payload["static"][:, ::stride, ::stride].numpy()),
+        static=np.ascontiguousarray(fields["static"].numpy()),
         scalars=np.array(case_payload["scalars"].numpy(), dtype=np.float32),
         T_amb=float(case_payload["T_amb"]),
         schedule=domain.time_axis.PiecewiseLinearSchedule(nodes[:, 0], nodes[:, 1:]),
         exact_stop_time=case_payload["exact_stop_time"],
-        exact_stop_state=None if exact_state is None else np.ascontiguousarray(exact_state[:, ::stride, ::stride].numpy()),
+        exact_stop_state=None if exact_state is None else np.ascontiguousarray(exact_state.numpy()),
     )
 
 
@@ -192,7 +229,9 @@ def _planned_case_tensor_bytes(path: Path, case: Mapping[str, Any]) -> int:
         ):
             message = f"Transient shard source shapes disagree with its index or the stored-case contract: {path}."
             raise TransientShardContractError(message)
-        grid_values = int(transient.shape[2]) * int(transient.shape[3])
+        full_grid = (int(transient.shape[2]), int(transient.shape[3]))
+        # Every spatial field is stored on the full grid and on each coarser view.
+        grid_values = sum(rows * columns for rows, columns in (full_grid, *grid_contract.stored_view_shapes(full_grid).values()))
         schedule_values = int(schedule.shape[0]) * int(schedule.shape[1])
     float32_bytes = 4
     float64_bytes = 8
@@ -269,14 +308,17 @@ def write_transient_shards(
     case_sizes = [_planned_case_tensor_bytes(path, case) for path, case in zip(source_paths, cases, strict=True)]
     shard_directory = directory / TRANSIENT_PT_SHARD_DIRECTORY
     shard_directory.mkdir()
-    shards: list[dict[str, str]] = []
+    shards: list[dict[str, Any]] = []
     locator: dict[str, dict[str, int]] = {}
     for shard_index, group in enumerate(_plan_case_groups(case_sizes, target_shard_bytes=target_shard_bytes)):
         path = shard_directory / f"shard_{shard_index:05d}.pt"
         common.serialization.atomic_torch_save(
             {"cases": [_case_payload(source_paths[case_index], case_index, cases[case_index]) for case_index in group]}, path
         )
-        shards.append({"filename": path.name, "sha256": common.serialization.file_sha256(path)})
+        # Moving the staged folder into place keeps size and modification time, which readers admit the shard by.
+        written = path.stat()
+        record = {"filename": path.name, "sha256": common.serialization.file_sha256(path)}
+        shards.append({**record, "size": written.st_size, "modified_ns": written.st_mtime_ns})
         for case_position, case_index in enumerate(group):
             locator[str(cases[case_index]["package_case_id"])] = {"shard_index": shard_index, "case_position": case_position}
     receipt_path = shard_directory / TRANSIENT_PT_RECEIPT_FILENAME
@@ -334,7 +376,10 @@ def load_transient_shard_payload(
     receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Load one memory-mapped shard whose bytes hash to the digest the receipt records.
+    Load one memory-mapped shard that is the file the receipt records.
+
+    Size and modification time of the receipt admit the shard without reading it; a shard that was copied without its
+    time or touched is hashed once per process against the recorded digest instead.
 
     Parameters
     ----------
@@ -355,7 +400,7 @@ def load_transient_shard_payload(
     Raises
     ------
     TransientShardContractError
-        If the shard bytes changed after publication.
+        If size or modification time differ from the receipt and the bytes do not hash to its digest.
     FileNotFoundError
         If the shard file is missing.
 
@@ -364,8 +409,9 @@ def load_transient_shard_payload(
         receipt = load_transient_shard_receipt(dataset_id, storage_root=storage_root)
     record = receipt["shards"][shard_index]
     path = transient_shard_directory(dataset_id, storage_root=storage_root) / record["filename"]
-    observed = path.stat()
-    if not _file_matches(path, (observed.st_size, observed.st_mtime_ns), record["sha256"]):
+    status = path.stat()
+    observed = (status.st_size, status.st_mtime_ns)
+    if observed != (record["size"], record["modified_ns"]) and not _file_matches(path, observed, record["sha256"]):
         message = f"Transient PT shard changed after immutable publication: {path}."
         raise TransientShardContractError(message)
     return torch.load(path, map_location="cpu", weights_only=True, mmap=True)

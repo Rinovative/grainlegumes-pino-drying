@@ -22,12 +22,11 @@ from __future__ import annotations
 
 import math
 import multiprocessing
-import os
 from concurrent.futures import ProcessPoolExecutor
 from functools import cache
 from itertools import islice
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -42,27 +41,17 @@ if TYPE_CHECKING:
     from src.datasets.contracts.dataset_contracts_transient import StoredTransientCase
     from src.domain.physics.domain_physics_transient_drying import DryingFixedValues
 
-# The thread counts of OpenMP, which PyTorch follows, and of the BLAS libraries of PyTorch, NumPy and SciPy.
-_ONE_THREAD: Final[Mapping[str, str]] = dict.fromkeys(("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"), "1")
-_FAILURES: Final = (RuntimeError, ValueError)  # no convergence or a singular matrix; backflow, a stride off the grid or a non-finite result
-
 
 @cache
 def one_core_worker() -> ProcessPoolExecutor:
     """Return the one process of a build that runs :func:`solve_case`, started with one thread per numerical library; ours keep their threads."""
     worker = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
-    inherited = {name: os.environ[name] for name in _ONE_THREAD if name in os.environ}
-    os.environ.update(_ONE_THREAD)
-    try:
+    with classical_solvers.workers.worker_environment():
         worker.submit(int)  # the first task starts the process, which takes over the environment of this moment
-    finally:
-        for name in _ONE_THREAD:
-            del os.environ[name]
-        os.environ.update(inherited)
     return worker
 
 
-def _finite(values: np.ndarray) -> np.ndarray:
+def require_finite(values: np.ndarray) -> np.ndarray:
     """Return the result of a solver, refused where it is not finite."""
     if not np.isfinite(values).all():
         message = "The solver returned non-finite values."
@@ -70,13 +59,13 @@ def _finite(values: np.ndarray) -> np.ndarray:
     return values
 
 
-def _drying_states(problem: classical_solvers.drying.DryingProblem, times: np.ndarray, *, stride: int, step_h: float) -> Iterator[np.ndarray]:
+def drying_states(problem: classical_solvers.drying.DryingProblem, times: np.ndarray, *, stride: int, step_h: float) -> Iterator[np.ndarray]:
     """Yield the states on the stored grid at the evaluated times after the start, each solved only when it is taken."""
     step = times[-1] / (len(times) - 1)
     parts = max(1, math.ceil(step / step_h - domain.time_axis.TIME_TOLERANCE_H))
     solver = classical_solvers.drying.VolumeSolver(problem, stride=stride)
     for state, _flows in islice(solver.run(solver.start(), end_h=times[-1], step_h=step / parts), parts - 1, None, parts):
-        yield _finite(solver.fine(state))
+        yield require_finite(solver.fine(state))
 
 
 def solve_case(
@@ -121,8 +110,8 @@ def solve_case(
     limit, fields = rule["target_fraction_limit"], dict(zip(sequence_artifact.STATIC_ORDER, start.static.astype(np.float64), strict=True))
     began = perf_counter()
     try:
-        fields["p"], fields["u"], fields["v"] = _finite(classical_solvers.flow.solve_flow(flow_problem))
-    except _FAILURES as error:
+        fields["p"], fields["u"], fields["v"] = require_finite(classical_solvers.flow.solve_flow(flow_problem))
+    except classical_solvers.workers.SOLVER_FAILURES as error:
         return {name: {"reason": f"airflow_solve_failed: {error}", "target": None} for name in settings}, {}, {}
     flow_seconds = perf_counter() - began
     x, y = fields.pop("x")[0], fields.pop("y")[:, 0]
@@ -134,17 +123,17 @@ def solve_case(
     for name, setting in settings.items():
         began = perf_counter()
         try:
-            steps = _drying_states(problem, times, **setting)
+            steps = drying_states(problem, times, **setting)
             course = [start.states[0], *islice(steps, calls)]
             clock = flow_seconds + perf_counter() - began
             wet = rollout.wet_fraction_series(np.stack(course), **bed)
             while wet.min() > limit and (state := next(steps, None)) is not None:
                 course.append(state)
                 wet = rollout.wet_fraction_series(state[None], **bed)
-        except _FAILURES as error:
+        except classical_solvers.workers.SOLVER_FAILURES as error:
             evidence[name] = {"reason": f"drying_solve_failed: {error}", "target": None}
             continue
         target = rollout.predicted_target_evidence(np.stack(course), times[: len(course)], **bed, target_fraction_limit=limit)
         evidence[name] = {"reason": None, "target": {**target, "limit": limit}}
-        states[name], seconds[name] = np.stack(course[1 : calls + 1]), clock
+        states[name], seconds[name] = np.stack(course)[1 : calls + 1], clock
     return evidence, states, seconds

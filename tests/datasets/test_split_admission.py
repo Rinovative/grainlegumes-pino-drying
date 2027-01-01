@@ -6,7 +6,8 @@ Responsibilities:
   - Check that material and parameter OOD stay separate parts of one split, an empty role adding none
   - Check that persisted splits refuse repeated or altered training-Dataset parts, a case in two roles, another task
     contract and another Dataset channel contract
-  - Check that a reopened part must match the current manifest's fixed partition and its saved Train subset
+  - Check that a reopened part must match the current manifest's fixed partition, its saved Train subset and its half of
+    the validation cases, and that a persisted case in both halves is refused
 
 Design principles:
   - Manifest bindings and splits are synthetic and test-owned; no package or tensor is read
@@ -25,6 +26,7 @@ from support.synthetic_task import synthetic_split_payload
 
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_partition as partition_contract
+from src.datasets.contracts import dataset_contracts_views as views
 from src.datasets.preprocessing import dataset_preprocessing_splits as splits
 
 _TRAIN_PARTITION = {"train": ["t1"], "validation": ["t2"], "id_test": ["t3"]}
@@ -95,7 +97,7 @@ def test_material_and_parameter_ood_are_separate_parts_of_one_split() -> None:
         "material_ood": ["material_ood", "material_ood"],
         "parameter_ood": ["parameter_ood"],
     }
-    assert set(split.membership_digests()) == {"train", "validation", "id_test", "material_ood", "parameter_ood"}
+    assert set(split.membership_digests()) == {"train", "validation", "confirmation", "id_test", "material_ood", "parameter_ood"}
     material_only = splits.admit_split(synthetic_split_payload("steady_flow", material_ood=material[:1]))
     assert material_only.ood_roles == ("material_ood",)
     assert material_only.ood_parts("parameter_ood") == ()
@@ -107,7 +109,10 @@ _TRAIN_ROLE = ["l1", "l2", "l3", "c1", "c2", "c3"]
 @pytest.mark.parametrize(
     ("role", "train_subset", "case_ids", "admitted"),
     [
-        ("validation", None, ["v1"], True),
+        ("validation", None, ["v1", "v2"], True),
+        ("validation", None, ["v1", "v3"], False),
+        ("confirmation", None, ["v3"], True),
+        ("confirmation", None, ["v2"], False),
         ("validation", None, ["l1"], False),
         ("material_ood", None, ["o1", "o2"], False),
         ("train", None, _TRAIN_ROLE, True),
@@ -120,17 +125,22 @@ _TRAIN_ROLE = ["l1", "l2", "l3", "c1", "c2", "c3"]
 def test_a_reopened_part_must_be_exactly_its_role_of_the_fixed_partition(
     role: splits.SplitRole, train_subset: int | None, case_ids: list[str], admitted: bool
 ) -> None:
-    """The saved membership equals the current role in order; Train equals the first ``train_subset`` cases per ID material, null its whole role."""
+    """
+    The saved membership equals the current role in order; Train equals the first ``train_subset`` cases per ID material, null its whole role.
+
+    Validation and confirmation equal their half of the validation cases, not merely some part of them.
+    """
     partition = {
         "material_roles": {"lentil": "id", "chickpea": "id", "pea": "ood"},
         "train": _TRAIN_ROLE,
-        "validation": ["v1"],
+        "validation": ["v1", "v2", "v3"],
         "id_test": [],
         "parameter_ood": [],
         "ood": ["o1"],
     }
     families = {"l": "lentil", "c": "chickpea", "v": "lentil", "o": "pea"}
-    binding = _binding("train_data", {case_id: (families[case_id[0]], f"s{case_id}") for case_id in (*_TRAIN_ROLE, "v1", "o1")}, partition)
+    cases = (*_TRAIN_ROLE, "v1", "v2", "v3", "o1")
+    binding = _binding("train_data", {case_id: (families[case_id[0]], f"s{case_id}") for case_id in cases}, partition)
     payload_identity = {"fingerprint": "f" * 64, "spatial_shape": [8, 8]}
     runtime = types.SimpleNamespace(manifest_binding=binding, payload_identity=payload_identity)
     expected = splits.split_dataset_identity(binding, payload_identity)
@@ -139,6 +149,41 @@ def test_a_reopened_part_must_be_exactly_its_role_of_the_fixed_partition(
         return
     with pytest.raises(RuntimeError, match="contradicts the Dataset's fixed partition"):
         splits.require_source_identity(runtime, expected, role=role, case_ids=case_ids, train_subset=train_subset)
+
+
+def test_a_split_holds_the_validation_halves_apart_and_refuses_a_saved_case_in_both() -> None:
+    """A built split puts each validation case into one half; a saved split whose halves overlap, digests included, is refused."""
+    partition = {
+        "material_roles": {"lentil": "id"},
+        "train": ["t1"],
+        "validation": ["v1", "v2", "v3"],
+        "id_test": ["e1"],
+        "parameter_ood": [],
+        "ood": [],
+    }
+    cases = ["t1", "v1", "v2", "v3", "e1"]
+    train = {"dataset_id": "train_data", "dataset_digest": "d" * 64, "channel_contract_digest": views.get_view("steady_flow").contract_digest}
+    split = splits.build_split(
+        task="steady_flow",
+        train_dataset={**train, "case_ids": cases},
+        case_partition=partition,
+        train_subset=None,
+        material_by_case=dict.fromkeys(cases, "lentil"),
+        ood_parts={},
+        extension=None,
+    )
+    assert (split.validation.case_ids, split.confirmation.case_ids) == (("v1", "v2"), ("v3",))
+
+    payload = split.as_payload()
+    shared = ["v2", "v3"]
+    digest = splits.membership_digest("confirmation", payload["dataset_identity"]["train"], shared)
+    payload["roles"]["confirmation"] = {"case_ids": shared, "membership_digest": digest}
+    with pytest.raises(ValueError, match="confirmation membership disagrees"):
+        splits.admit_split(payload)
+    # A split saved before the halves lacks the role; the readers of old runs expect a ValueError.
+    del payload["roles"]["confirmation"]
+    with pytest.raises(ValueError, match="current 'experiment_case_split' schema"):
+        splits.admit_split(payload)
 
 
 def test_split_admission_refuses_repeated_parts_and_an_altered_training_part() -> None:

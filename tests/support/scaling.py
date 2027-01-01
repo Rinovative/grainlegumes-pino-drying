@@ -56,12 +56,11 @@ def _scaling(
     tensorizer: dict[str, Any] | None = None,
     horizon: float | None = None,
     flow_reference: str = "pressure",
-    inlet_pressure: str = "inlet_row",
 ) -> datasets.preprocessing.normalization.TrainScaling:
     """Return one scaling with constant (encoded and physical) state statistics and zero-mean unit statistics elsewhere."""
     normalization = datasets.preprocessing.normalization
-    steady = {"flow_reference": flow_reference, "inlet_pressure": inlet_pressure} if task_id == normalization.STEADY_TASK else {}
-    preprocessing = normalization.preprocessing_spec(task_id, spatial_view=view, tensorizer=tensorizer, **steady)
+    steady = flow_reference if task_id == normalization.STEADY_TASK else None
+    preprocessing = normalization.preprocessing_spec(task_id, spatial_view=view, tensorizer=tensorizer, flow_reference=steady)
     groups = {}
     for name, names in normalization.expected_groups(task_id, preprocessing).items():
         mean, std = (state_mean, state_std) if name in {"state", "physical_state"} else (0.0, 1.0)
@@ -86,7 +85,6 @@ def steady_scaling(
     state_std: float = 1.0,
     membership_digest: str = "a" * 64,
     flow_reference: str = "pressure",
-    inlet_pressure: str = "inlet_row",
 ) -> datasets.preprocessing.normalization.TrainScaling:
     """Return a steady scaling with constant state statistics and zero-mean unit static statistics."""
     return _scaling(
@@ -97,15 +95,14 @@ def steady_scaling(
         membership_digest=membership_digest,
         dataset_identity={"dataset_id": "synthetic"},
         flow_reference=flow_reference,
-        inlet_pressure=inlet_pressure,
     )
 
 
 def steady_inputs(batch: int, shape: tuple[int, int], *, inlet_pressure: float = 1.0) -> torch.Tensor:
-    """Return physical steady inputs ``[B, C, Y, X]`` on a unit coordinate grid with constant ``p_in_bc``, so P is ``inlet_pressure``."""
+    """Return physical steady inputs ``[B, C, Y, X]`` on a unit coordinate grid with a uniform inlet, so P is ``inlet_pressure``."""
     task = domain.tasks.registry.get_task(datasets.preprocessing.normalization.STEADY_TASK)
     y, x = torch.meshgrid(torch.linspace(0.0, 1.0, shape[0]), torch.linspace(0.0, 1.0, shape[1]), indexing="ij")
-    fields = {"x": x, "y": y, "p_in_bc": torch.full(shape, inlet_pressure)}
+    fields = {"x": x, "y": y, "p_in_bc": torch.where(y == 0.0, inlet_pressure, 0.0)}
     case = torch.stack([fields.get(name, torch.zeros(shape)) for name in task.input_names])
     return case.expand(batch, -1, -1, -1).clone()
 

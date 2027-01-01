@@ -1,9 +1,10 @@
 """Protect the transient case index and PT shards from their Sources to their readers.
 
 Responsibilities:
-  - Refuse a receipt the manifest does not bind and a shard whose bytes the receipt does not bind
+  - Refuse a receipt the manifest does not bind and a shard whose bytes the receipt does not bind, and hash a shard only
+    when its size or modification time left the receipt
   - Refuse, through the public Dataset factory, a republished case index that locates another Source than the manifest
-  - Check that the published shards hold every stored case of their Sources, also in a strided spatial view
+  - Check that the published shards hold every stored case of their Sources, also in a stored and in a cut-out strided view
   - Refuse a receipt of another schema and an index or manifest of another transient contract with the instruction to republish
   - Publish and read back a Source whose exact stop follows a single regular state or a quarter-hour tail off the hourly knots
   - Refuse to publish a Source with a short schedule or an irregular clock
@@ -20,6 +21,7 @@ This module does NOT:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -32,6 +34,7 @@ from support.transient_package import assert_same_stored_case, read_source_case
 
 from src import common, domain, generation
 from src.analysis.component_checks import component_checks_sources as component_sources
+from src.datasets.contracts import dataset_contracts_grid as grid_contract
 from src.datasets.contracts.dataset_contracts_transient import TransientSamplingSpec
 from src.datasets.packages import dataset_packages_generated_batch as generated_batch
 from src.datasets.packages import dataset_packages_manifest as package_manifest
@@ -69,11 +72,22 @@ def test_receipt_the_manifest_does_not_bind_is_refused(transient_package: dict[s
         owner.load_transient_shard_receipt(dataset_id, storage_root=root)
 
 
-def test_shard_with_changed_bytes_is_refused_also_after_an_earlier_load(transient_package: dict[str, Any]) -> None:
-    """A shard admitted once in this process is hashed again after a write of the same size and refused."""
+def test_a_shard_is_hashed_only_when_size_or_time_changed_and_refused_with_changed_bytes(
+    transient_package: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorded size and time admit a shard unread; a touched shard passes by its bytes, and a write of the same size is refused."""
     dataset_id, root = transient_package["train_dataset"], transient_package["root"]
-    owner.load_transient_shard_payload(dataset_id, 0, storage_root=root)
     path = owner.transient_shard_directory(dataset_id, storage_root=root) / "shard_00000.pt"
+    receipt = owner.load_transient_shard_receipt(dataset_id, storage_root=root)
+    hashed: list[Path] = []
+    digest = common.serialization.file_sha256
+    monkeypatch.setattr(common.serialization, "file_sha256", lambda file: (hashed.append(file), digest(file))[1])
+    owner.load_transient_shard_payload(dataset_id, 0, storage_root=root, receipt=receipt)
+    assert hashed == []
+    os.utime(path)
+    for _ in range(2):
+        owner.load_transient_shard_payload(dataset_id, 0, storage_root=root, receipt=receipt)
+    assert hashed == [path]
     raw = path.read_bytes()
     common.serialization.atomic_write_bytes(path, raw[:-1] + bytes([raw[-1] ^ 1]))
     with pytest.raises(owner.TransientShardContractError, match="changed after immutable publication"):
@@ -119,12 +133,15 @@ def test_published_shards_hold_every_stored_case_of_their_sources(transient_pack
     assert np.any(first.schedule.times_h % 1.0 != 0.0)
     assert first.exact_stop_time is not None
     assert index["cases"][0]["irregular_stop_time"] == first.exact_stop_time > first.state_time[-1]
-    ny, nx = first.states.shape[2:]
-    stride = next(value for value in range(2, min(ny, nx)) if (ny - 1) % value == 0 == (nx - 1) % value)
-    assert_same_stored_case(
-        owner.stored_case_from_shard(payloads[first.package_case_id], spatial_stride=stride),
-        read_source_case(root, index, 0, spatial_stride=stride),
-    )
+    # The writer stores the views of this function: all four strides on the production grid, on 16 x 16 nodes only 5, while 3 is cut out.
+    assert grid_contract.stored_view_shapes((251, 401)) == {2: (126, 201), 5: (51, 81), 10: (26, 41), 25: (11, 17)}
+    payload = payloads[first.package_case_id]
+    assert set(payload["views"]) == {5}
+    for stride in (3, 5):
+        assert_same_stored_case(owner.stored_case_from_shard(payload, spatial_stride=stride), read_source_case(root, index, 0, spatial_stride=stride))
+    stored = [value for fields in (payload, *payload["views"].values()) for value in fields.values() if isinstance(value, torch.Tensor)]
+    source = root / index["cases"][0]["source_relative_path"]
+    assert owner._planned_case_tensor_bytes(source, index["cases"][0]) == sum(tensor.nbytes for tensor in stored)
 
 
 def test_index_and_manifest_of_another_contract_name_republication(transient_package: dict[str, Any], tmp_path: Path) -> None:

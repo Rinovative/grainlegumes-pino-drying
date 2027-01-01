@@ -181,7 +181,6 @@ TRANSIENT_DRYING = TaskSpec(
         ReferenceFloorSpec("w_surf", 0.1),
         ReferenceFloorSpec("w_int", 0.1),
     ),
-    data_losses=("mse", "h1"),
     default_metrics=(
         MetricSpec(
             id="normalized_drying_group_macro_rmse",

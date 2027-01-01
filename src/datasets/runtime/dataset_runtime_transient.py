@@ -6,14 +6,14 @@ Responsibilities:
   - Expand the pairs, offset chains, and rollout windows of every selected case and step into item references
   - Materialize one-step pairs, rollout windows, or whole chains with boundary rows from each case's inlet schedule
   - Read one selected stored case whole, and iterate the selected cases once each for the Train scaling fit
-  - Count the pairs and items of every model step for work budgets and loader evidence
-  - Apply one validated boundary-preserving spatial view to every spatial field
+  - Apply one validated boundary-preserving spatial view to every spatial field, for a single shard item also another one
+  - Collate whole trajectories of one model step to the longest one, with each row's own transition count
   - Own process-local shard mappings
 
 Design principles:
   - One expansion of pairs and chains feeds both the canonical HDF5 and the PT-shard backend
   - Every stored regular state is a pair origin; windows and trajectories never cross offset chains
-  - No view loses a requested step silently, and zero-offset trajectories lose no selected case at a step
+  - No view loses a requested step; a case shorter than a step takes no part at it, and the view counts such cases
   - The exact stop is stored evidence only: never a pair end, window state, or trajectory state
   - Every item carries the stored next states it ends at, never a reconstruction from increments
   - Time differences come from float64 stored times before the float32 conversion
@@ -29,8 +29,8 @@ Notes:
     A runtime opened with ``time_steps_h`` is model-facing: its items follow ``sampling`` at every
     step. Without steps it reads stored cases only and refuses item access. Each step must be a
     whole multiple of the Dataset's stored interval and turn every sampling duration into whole
-    model calls. A model-facing view needs at least one item at every step; the zero-offset view
-    needs a transition of every selected case at every step.
+    model calls. A model-facing view needs at least one item at every step; ``short_cases`` counts per
+    step the selected cases that end before one transition of it.
   Item references:
     A reference holds the case, the model step and its stride on the stored clock, the chain offset,
     and the stored positions of its states: two for a one-step pair, ``L + 1`` for ``L`` model calls
@@ -45,7 +45,6 @@ Notes:
 from __future__ import annotations
 
 import os
-from collections import Counter
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -54,7 +53,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, cast
 import h5py
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, default_collate
 
 from src import common, domain
 from src.datasets.contracts import dataset_contracts_grid as grid_contract
@@ -182,7 +181,7 @@ def validate_view(
     steps = None if time_steps_h is None else validate_time_steps(time_steps_h)
     for step in steps or ():
         # Every duration must be whole calls at every step, also where no chain or window placement reads it.
-        sampling.counts(step)
+        sampling.window_calls(step)
     if chain_view not in CHAIN_VIEWS:
         message = f"chain_view must be one of {list(CHAIN_VIEWS)}, got {chain_view!r}."
         raise ValueError(message)
@@ -210,7 +209,7 @@ def expand_item_references(
     stored_interval_h : float
         The Dataset's stored interval in hours.
     sampling : TransientSamplingSpec
-        One-step pairs at every start, whole chains, or rollout windows placed along each chain.
+        One-step pairs at every start, whole chains, or consecutive rollout windows along each chain.
     time_steps_h : Sequence[float]
         Model steps in hours, each a whole multiple of ``stored_interval_h``.
     chain_view : {"every_offset", "zero_offset"}
@@ -235,14 +234,15 @@ def expand_item_references(
                 )
                 continue
             chains = clock.chains(step)
+            calls = sampling.window_calls(step)
             for chain in chains[:1] if chain_view == "zero_offset" else chains:
                 positions = tuple(int(position) for position in chain)
-                if sampling.mode == "trajectory":
+                if sampling.mode == "trajectory" or calls is None:
                     references.append(TransientItemReference(case_index, step, stride, positions[0], positions))
                     continue
                 references.extend(
                     TransientItemReference(case_index, step, stride, positions[0], positions[start : start + length + 1])
-                    for start, length in sampling.windows(len(positions) - 1, step)
+                    for start, length in transient_contract.consecutive_windows(len(positions) - 1, window=calls)
                 )
     return tuple(references)
 
@@ -313,13 +313,13 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
                 message = "Transient case selection must hold package case IDs of this Dataset."
                 raise ValueError(message)
             self._case_indices = tuple(sorted(index_of[case_id] for case_id in case_ids))
-        self._strides: dict[float, int] = {}
         self._item_references: tuple[TransientItemReference, ...] = ()
+        self.short_cases: dict[float, int] = {}
         if self.time_steps_h is None:
             return
         for step in self.time_steps_h:
             try:
-                self._strides[step] = domain.time_axis.step_stride(step, self.stored_interval_h)
+                domain.time_axis.step_stride(step, self.stored_interval_h)
             except ValueError as error:
                 interval = self.stored_interval_h
                 message = f"Model step {step} h is not a whole multiple of the stored interval {interval} h of Dataset {self.dataset_id!r}."
@@ -335,27 +335,14 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
 
     def _require_step_coverage(self) -> None:
         """
-        Refuse a model-facing view that silently loses a requested step.
+        Refuse a model-facing view that loses a requested step, and count per step the selected cases too short for it.
 
-        Zero-offset trajectories need a transition of every selected case at every step, since validation and
-        evaluation average over cases per step; every other view needs at least one item at every step.
+        A case takes part at every step it has a transition of, so a case that dries within one long step trains and is
+        validated at the shorter ones alone.
         """
         covered: dict[float, set[int]] = {step: set() for step in self._require_steps()}
         for reference in self._item_references:
             covered[reference.time_step_h].add(reference.case_index)
-        if self.chain_view == "zero_offset":
-            short = {
-                step: [case_id for case_index, case_id in zip(self._case_indices, self.stored_case_ids, strict=True) if case_index not in cases]
-                for step, cases in covered.items()
-            }
-            described = "; ".join(f"{step} h: {case_ids}" for step, case_ids in short.items() if case_ids)
-            if described:
-                message = (
-                    f"Zero-offset trajectories of Dataset {self.dataset_id!r} need a transition of every selected case at every model step; "
-                    f"cases shorter than a step: {described}."
-                )
-                raise ValueError(message)
-            return
         empty = [step for step, cases in covered.items() if not cases]
         if empty:
             message = (
@@ -363,6 +350,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
                 f"at the model steps {empty} h; every model step needs at least one."
             )
             raise ValueError(message)
+        self.short_cases = {step: len(self._case_indices) - len(cases) for step, cases in covered.items() if len(cases) < len(self._case_indices)}
 
     @property
     def dataset_id(self) -> str:
@@ -459,18 +447,8 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         return tuple(reference.case_index for reference in self.item_references)
 
     def item_unit_keys(self) -> tuple[tuple[float, int], ...]:
-        """Return the ``(time_step_h, transition_count)`` key of every item; only equal keys share a microbatch."""
+        """Return the ``(time_step_h, transition_count)`` key of every item, by which microbatches form."""
         return tuple((reference.time_step_h, reference.transitions) for reference in self.item_references)
-
-    def pair_counts(self) -> dict[float, int]:
-        """Return the pairs ``(case, step, start)`` of the selected cases per model step, independent of sampling."""
-        steps = self._require_steps()
-        return {step: sum(max(self._state_count(case_index) - self._strides[step], 0) for case_index in self._case_indices) for step in steps}
-
-    def unit_counts(self) -> dict[float, int]:
-        """Return the items of the view per model step."""
-        counts = Counter(reference.time_step_h for reference in self.item_references)
-        return {step: counts[step] for step in self._require_steps()}
 
     def close(self) -> None:
         """Release process-local runtime resources; the HDF5 runtime holds none between reads."""
@@ -533,6 +511,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         positions = list(reference.positions)
         return self._materialize_item(
             reference,
+            spatial_stride=self.spatial_stride,
             states=stored.states[positions],
             static=stored.static,
             scalars=stored.scalars,
@@ -546,6 +525,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         self,
         reference: TransientItemReference,
         *,
+        spatial_stride: int,
         states: Any,
         static: Any,
         scalars: Any,
@@ -555,7 +535,7 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
         source_label: Path,
         validate_values: bool = True,
     ) -> TransientItem:
-        """Build one backend-independent TransientItem from the states at its stored positions.
+        """Build one backend-independent TransientItem from the states at its stored positions on every ``spatial_stride``-th canonical node.
 
         The ``static`` and ``scalars`` tensors may share memory with the process-local shard cache
         (copying would slow loading); consumers must treat them as read-only and never modify them in place.
@@ -581,7 +561,6 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
             return tensor[0] if one_step else tensor
 
         case = self.payload["cases"][reference.case_index]
-        spatial_representation = self.spatial_representation()
         item: TransientItem = {
             "state": sequence[0],
             "static": tensors["static conditioning"],
@@ -612,9 +591,9 @@ class TransientPhysicalDataset(Dataset[TransientItem]):
                 "stored_state_count": int(case["stored_state_count"]),
                 "has_exact_stop_state": case["irregular_stop_time"] is not None,
                 "t_stop_exact": float(case["t_stop_exact"]),
-                "spatial_stride": self.spatial_stride,
-                "canonical_spatial_shape": spatial_representation.source_shape,
-                "effective_spatial_shape": spatial_representation.represented_shape,
+                "spatial_stride": spatial_stride,
+                "canonical_spatial_shape": self.spatial_view()[0],
+                "effective_spatial_shape": (int(sequence.shape[-2]), int(sequence.shape[-1])),
             },
         }
         return item
@@ -669,7 +648,7 @@ class TransientPTShardDataset(TransientPhysicalDataset):
             self._process_id = process_id
 
     def _load_shard(self, shard_index: int) -> dict[str, Any]:
-        """Return one digest-verified shard, keeping it mapped for the life of the process."""
+        """Return one shard admitted by its receipt, keeping it mapped for the life of the process."""
         self._ensure_process()
         cached = self._shard_cache.get(shard_index)
         if cached is not None:
@@ -754,20 +733,26 @@ class TransientPTShardDataset(TransientPhysicalDataset):
                 if progress_callback is not None:
                     progress_callback(completed, len(sequence))
 
-    def __getitem__(self, index: int) -> TransientItem:
-        """Materialize one item from exactly one whole-case shard at its stored positions."""
+    def __getitem__(self, index: int | tuple[int, int]) -> TransientItem:
+        """
+        Materialize one item from exactly one whole-case shard at its stored positions.
+
+        ``(index, stride)`` reads the item from the view of that stride of the canonical grid instead of the runtime's own.
+        """
+        index, stride = index if isinstance(index, tuple) else (index, self.spatial_stride)
         reference = self.item_references[index]
         case_payload = self._shard_case(reference.case_index)
         positions = list(reference.positions)
-        stride = self.spatial_stride
+        fields = transient_shards.spatial_fields(case_payload, stride)
         nodes = case_payload["schedule_nodes"].numpy()
         source_label = transient_shards.transient_shard_directory(self.dataset_id, storage_root=self.source_root) / str(
             self._shard_receipt["shards"][self._shard_index(reference.case_index)]["filename"]
         )
         return self._materialize_item(
             reference,
-            states=case_payload["states"][positions, :, ::stride, ::stride],
-            static=case_payload["static"][:, ::stride, ::stride],
+            spatial_stride=stride,
+            states=fields["states"][positions],
+            static=fields["static"],
             scalars=case_payload["scalars"],
             times=case_payload["state_time"][positions].numpy(),
             schedule=domain.time_axis.PiecewiseLinearSchedule(nodes[:, 0], nodes[:, 1:]),
@@ -822,3 +807,37 @@ def select_transient_cases(
     replacement.manifest_binding = dataset.manifest_binding
     dataset.close()
     return replacement
+
+
+def _repeat_last(values: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Stack ``[L_i, ...]`` tensors to ``[B, max L_i, ...]``, repeating the last entry of every shorter one."""
+    result = values[0].new_empty((len(values), max(map(len, values)), *values[0].shape[1:]))
+    for row, value in enumerate(values):
+        result[row, : len(value)] = value
+        result[row, len(value) :] = value[-1]
+    return result
+
+
+def collate_trajectories(batch: list[TransientItem]) -> dict[str, Any]:
+    """
+    Collate whole trajectories of one model step, padding the shorter ones at their end to the longest.
+
+    ``transitions`` ``[B]`` counts every row's own transitions. The entries after them continue the row's clock and
+    repeat its last state and boundary values: admissible model inputs of one chain, but no evidence.
+    """
+    stacked = default_collate([{key: value for key, value in item.items() if key not in {"next_state", "boundary", "time"}} for item in batch])
+    time = {name: _repeat_last([cast("Mapping[str, torch.Tensor]", item["time"])[name] for item in batch]) for name in ("t_n", "t_n_plus_1", "dt")}
+    transitions = torch.tensor([len(item["next_state"]) for item in batch])
+    # Float64 times from the row's own end, so a padded step is rounded once like a stored one.
+    calls_after_end = torch.arange(1, time["dt"].shape[1] + 1) - transitions[:, None]
+    end = time["t_n_plus_1"][:, -1:].double()
+    step = torch.tensor([item["metadata"]["time_step_h"] for item in batch], dtype=torch.float64)[:, None]
+    for name, calls in (("t_n", calls_after_end - 1), ("t_n_plus_1", calls_after_end)):
+        time[name] = torch.where(calls_after_end > 0, (end + calls * step).to(time[name].dtype), time[name])
+    return {
+        **stacked,
+        "next_state": _repeat_last([item["next_state"] for item in batch]),
+        "boundary": _repeat_last([item["boundary"] for item in batch]),
+        "time": time,
+        "transitions": transitions,
+    }

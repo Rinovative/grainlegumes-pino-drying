@@ -104,7 +104,7 @@ def test_the_best_validation_is_the_last_recorded_new_best(tmp_path: Path) -> No
     """The final metrics of a run are the recorded values of its best point, not of a later or an earlier best one."""
     write_event = history.make_epoch_state_callback(tmp_path, **_BINDING)
     for point, new_best in ((5.0, 1.0), (10.0, 1.0), (15.0, 0.0)):
-        write_event(1, None, {"validation/point": point, "checkpoint/new_best": new_best, "id/mse": 1.0 / point})
+        write_event(1, None, {"validation/point": point, "checkpoint/new_best": new_best, "id/mse": 1.0 / point}, True)
 
     assert history.best_validation(tmp_path) == {"epoch": 1.0, "validation/point": 10.0, "checkpoint/new_best": 1.0, "id/mse": 0.1}
 
@@ -112,10 +112,10 @@ def test_the_best_validation_is_the_last_recorded_new_best(tmp_path: Path) -> No
 def test_live_callback_classifies_nonfinite_metric_as_numerical_failure_without_persisting(tmp_path: Path) -> None:
     """Raise FloatingPointError for a non-finite live metric and keep the file of the event before it."""
     write_event = history.make_epoch_state_callback(tmp_path, **_BINDING)
-    write_event(1, {"global_step": 4.0, "loss": 0.5}, {"global_step": 4.0, "validation/point": 5.0, "id/physical/p_rmse": 0.1})
+    write_event(1, {"global_step": 4.0, "loss": 0.5}, {"global_step": 4.0, "validation/point": 5.0, "id/physical/p_rmse": 0.1}, True)
 
     with pytest.raises(FloatingPointError, match=r"id/physical/p_rmse.*epoch 2"):
-        write_event(2, {"global_step": 8.0, "loss": 0.4}, {"global_step": 8.0, "validation/point": 10.0, "id/physical/p_rmse": float("inf")})
+        write_event(2, {"global_step": 8.0, "loss": 0.4}, {"global_step": 8.0, "validation/point": 10.0, "id/physical/p_rmse": float("inf")}, True)
 
     persisted = json.loads(history.history_path(tmp_path).read_text(encoding="utf-8"))
     assert (len(persisted["epochs"]), len(persisted["validations"])) == (1, 1)

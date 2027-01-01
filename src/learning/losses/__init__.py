@@ -3,7 +3,7 @@
 Provides:
 - factory: semantic training-loss construction
 - pino: physics-informed loss composition
-- state: group-weighted MSE or absolute H1 state loss of both tasks
+- state: group-weighted MSE state loss of both tasks
 - transient: transient drying loss composition
 """
 

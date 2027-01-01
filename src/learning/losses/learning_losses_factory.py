@@ -1,18 +1,14 @@
 """Build semantic supervised and physics-informed loss compositions.
 
 Responsibilities:
-  - Resolve the semantic data-loss identifiers shared by both tasks
-  - Own the physics term names of both tasks and the admitted transient time schemes
-  - Build the task's group-weighted state loss with its error terms and, for H1, its physical grid
+  - Own the physics term names of both tasks, the admitted transient time schemes and the config keys of model steps
+  - Build the task's group-weighted state loss with its error terms
   - Build one named composition interface for supervised and physics training
-  - Own the rule whether a stage's physics weights ramp over their warm-up and how many passes its budget share is, for
-    the loss and its startup report
 
 Design principles:
   - Resolved semantic identifiers select implementations without exposing class names
   - Construction is explicit and task-aware; the loss follows the device of its arguments
   - One state-loss definition and one config shape serve both tasks
-  - B and A1 continue A0's training, so their physics weights apply their targets without a warm-up
 
 This module does NOT:
   - Define task contracts, error terms or the steady physics choices. ``domain.tasks`` owns them
@@ -23,9 +19,10 @@ This module does NOT:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+import math
+from typing import TYPE_CHECKING, Any
 
-from src import domain
+from src import common, domain
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -35,22 +32,27 @@ if TYPE_CHECKING:
     from . import learning_losses_transient as transient
     from . import learning_losses_warmup as warmup
 
-DATA_LOSS_KINDS: tuple[str, ...] = ("h1", "mse")
 # The physics terms of each task in name order (config weights ``<term>_weight``) and the admitted transient time discretizations.
 STEADY_PHYSICS_TERMS: tuple[str, ...] = ("momentum", "continuity", "boundary")
 TRANSIENT_PHYSICS_TERMS: tuple[str, ...] = ("heat", "vapour", "surface_water", "internal_water", "total_water", "boundary")
 TRANSIENT_TIME_SCHEMES: tuple[str, ...] = ("trapezoid", "backward_euler")
 
 
-def resolve_data_loss_kind(kind: str) -> str:
-    """Return an exact semantic data-loss identifier or raise naming the admitted ones."""
-    if kind not in DATA_LOSS_KINDS:
-        msg = f"Unknown loss identifier {kind!r}. Available losses: {', '.join(DATA_LOSS_KINDS)}."
-        raise ValueError(msg)
-    return kind
+def model_step_name(step: float) -> str:
+    """Return the config key of a model step in hours: ``dt_`` and the number token run names use, such as ``dt_0p25``."""
+    return f"dt_{common.names.number_token(step)}"
 
 
-def build_data_loss(task: domain.tasks.spec.TaskSpec, kind: str, *, grid_spacing: Sequence[float] | None = None) -> state.StateErrorLoss:
+def model_step_hours(name: object) -> float | None:
+    """Return the model step in hours that a :func:`model_step_name` key states, ``None`` for any other key."""
+    try:
+        step = float(str(name).removeprefix("dt_").replace("p", ".").replace("em", "e-"))
+    except ValueError:
+        return None
+    return step if 0.0 < step < math.inf and model_step_name(step) == name else None
+
+
+def build_data_loss(task: domain.tasks.spec.TaskSpec) -> state.StateErrorLoss:
     """
     Build the group-weighted state loss of one task.
 
@@ -58,10 +60,6 @@ def build_data_loss(task: domain.tasks.spec.TaskSpec, kind: str, *, grid_spacing
     ----------
     task : domain.tasks.spec.TaskSpec
         Task whose error terms weight the state fields in metric-field order.
-    kind : str
-        ``"mse"`` or ``"h1"``.
-    grid_spacing : Sequence[float] | None, optional
-        Physical grid spacing in metres, rows then columns; required for ``"h1"``.
 
     Returns
     -------
@@ -71,23 +69,7 @@ def build_data_loss(task: domain.tasks.spec.TaskSpec, kind: str, *, grid_spacing
     """
     from . import learning_losses_state as state  # noqa: PLC0415
 
-    return state.StateErrorLoss(
-        kind=cast("state.StateLossKind", resolve_data_loss_kind(kind)),
-        terms=task.error_terms,
-        fields=task.metric_names,
-        grid_spacing=grid_spacing,
-    )
-
-
-def physics_warmup_epochs(config: Mapping[str, Any], name: str) -> float:
-    """
-    Return the warm-up of one physics weight in passes over the full Train set: its share of the stage budget.
-
-    Transient B and A1 continue A0, whose weights have ramped already, so they have none and start at the target.
-    """
-    if config["task"] == "transient_drying" and config["training"]["teacher_handoff"] is not None:
-        return 0.0
-    return float(config["loss"]["physics"][name]["warmup"]["budget_share"]) * int(config["training"]["budget_epochs"])
+    return state.StateErrorLoss(terms=task.error_terms, fields=task.metric_names)
 
 
 def _resolved_weight(config: dict[str, Any], name: str) -> warmup.LinearWarmup:
@@ -96,8 +78,7 @@ def _resolved_weight(config: dict[str, Any], name: str) -> warmup.LinearWarmup:
 
     Missing mappings, unknown warmup kinds, and malformed scalar values fail at
     the semantic weight name instead of silently producing a schedule. The
-    returned object owns non-negative target and epoch validation. A stage that
-    continues A0 applies its target at once.
+    returned object owns non-negative target and share validation.
     """
     from . import learning_losses_warmup as warmup  # noqa: PLC0415
 
@@ -112,7 +93,7 @@ def _resolved_weight(config: dict[str, Any], name: str) -> warmup.LinearWarmup:
     if schedule.get("kind") != "linear":
         msg = f"Unknown warmup identifier {schedule.get('kind')!r}. Expected 'linear'."
         raise ValueError(msg)
-    return warmup.LinearWarmup(target=float(weight["target"]), epochs=physics_warmup_epochs(config, name))
+    return warmup.LinearWarmup(target=float(weight["target"]), budget_share=float(schedule["budget_share"]))
 
 
 def build_training_loss(
@@ -137,7 +118,7 @@ def build_training_loss(
         Fully resolved task, loss, and physics configuration.
     grid_spacing : Sequence[float] | None, optional
         Physical grid spacing in metres, rows then columns, checked by the caller;
-        required when the data loss is ``h1`` and for physics.
+        required for physics.
     fixed_values : Mapping[str, Any] | None, optional
         Resolved ``scientific_fixed_values`` of the training Dataset's Sources; required for transient physics.
 
@@ -168,7 +149,7 @@ def build_training_loss(
     if not isinstance(data_config, dict) or not isinstance(physics_config, dict):
         msg = "Resolved loss config must contain data and physics mappings."
         raise TypeError(msg)
-    data_loss = build_data_loss(task, str(data_config["kind"]), grid_spacing=grid_spacing)
+    data_loss = build_data_loss(task)
 
     if task.id == "transient_drying":
         from src.domain.physics import domain_physics_transient_drying as drying  # noqa: PLC0415
@@ -189,7 +170,7 @@ def build_training_loss(
             interior_crop=int(physics_config["interior_crop"]),
             time_scheme=str(physics_config["time_scheme"]),
             chi=int(physics_config["chi"]),
-            start_h=float(physics_config["start_h"]),
+            start_h={model_step_hours(name) or math.nan: hour for name, hour in physics_config["start_h"].items()},  # the loss refuses NaN
             weights={term: _resolved_weight(config, f"{term}_weight") for term in TRANSIENT_PHYSICS_TERMS},
         )
 

@@ -26,7 +26,7 @@ RUN_DEFAULTS: dict[str, Any] = {"revision": None}
 PHYSICS_LOSS_DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "derivatives": {"kind": "physical"},
-    "interior_crop": 2,
+    "interior_crop": 0,
     "momentum_weight": {
         "target": 1.0,
         "warmup": {"kind": "linear", "budget_share": 1 / 12},
@@ -79,13 +79,7 @@ def get_task_defaults(task_id: str) -> dict[str, Any]:
         return {
             "run": dict(RUN_DEFAULTS),
             "data": {"pin_memory": True},
-            "temporal": {"sampling": {"mode": "one_step_transition"}},
             "optimizer": {"betas": [0.9, 0.999], "second_moment_floor": 1.0e-6},
-            "training": {
-                "stage": "a",
-                "comparison_arm": "a0",
-                "teacher_handoff": None,
-            },
         }
     return {
         "run": dict(RUN_DEFAULTS),

@@ -1,8 +1,8 @@
 """Own synchronized Evaluation notebook selection state.
 
 Responsibilities:
-  - Retain selected experiments, child runs with the evaluated step of each, artifact role, and analysis scope; a child is
-    selected by its catalog key, so one run at two steps is two selectable children
+  - Retain the selected runs with the evaluated step of each, artifact role, and analysis scope; a run is selected by its
+    catalog key, so one run at two steps is two selectable entries
   - Retain the chosen datasets, their pooling per role, and the focus dataset of single-choice views
   - Bind exact artifact channels, cases, physical times, protocols, and horizons
   - Notify dependent views with the precise fields changed
@@ -65,7 +65,6 @@ class EvaluationSelection:
     """Store one immutable synchronized notebook selection."""
 
     task: str
-    experiment_identities: tuple[str, ...]
     run_dirs: tuple[Path, ...]
     artifact_role: ArtifactRole
     scope: EvaluationScope
@@ -89,23 +88,21 @@ class EvaluationSelectionState:
         *,
         comparison: bool,
     ) -> None:
-        """Select the first deterministic experiment without loading artifacts."""
+        """Select the first run of the catalog without loading artifacts."""
         if not isinstance(catalog, run_discovery.EvaluationRunCatalog):
             message = "Evaluation selection requires an EvaluationRunCatalog."
             raise TypeError(message)
-        if not catalog.groups:
-            message = "Evaluation selection requires at least one discovered experiment."
+        if not catalog.runs:
+            message = "Evaluation selection requires at least one discovered run."
             raise ValueError(message)
-        group = catalog.groups[0]
-        selected_children = group.children if comparison else group.children[:1]
+        first = catalog.runs[0]
         self._catalog = catalog
         self._comparison = comparison
         self._capabilities: EvaluationViewCapabilities | None = None
         self._observers: list[SelectionObserver] = []
         self._selection = EvaluationSelection(
-            task=group.task,
-            experiment_identities=(group.identity_sha256,),
-            run_dirs=tuple(child.run_dir for child in selected_children),
+            task=first.task,
+            run_dirs=(first.run_dir,),
             artifact_role="id",
             scope="aggregate",
             channels=(),
@@ -113,7 +110,7 @@ class EvaluationSelectionState:
             physical_time=None,
             protocol=None,
             horizon=None,
-            evaluation_steps=tuple(child.evaluation_step for child in selected_children),
+            evaluation_steps=(first.evaluation_step,),
         )
 
     @property
@@ -149,91 +146,37 @@ class EvaluationSelectionState:
         if callback in self._observers:
             self._observers.remove(callback)
 
-    def group(self) -> run_discovery.EvaluationRunGroup:
-        """Return the exact selected experiment group."""
-        if len(self._selection.experiment_identities) != 1:
-            message = "The current comparison selection spans multiple experiments."
-            raise RuntimeError(message)
-        identity = self._selection.experiment_identities[0]
-        for group in self._catalog.groups:
-            if group.identity_sha256 == identity:
-                return group
-        message = "Selected Evaluation experiment is absent from its catalog."
-        raise RuntimeError(message)
-
-    def select_experiment(
-        self,
-        identity_sha256: str,
-        *,
-        keys: Sequence[str] | None = None,
-    ) -> None:
-        """Select one persisted experiment and one or more exact children by their catalog keys."""
-        matching = tuple(group for group in self._catalog.groups if group.identity_sha256 == identity_sha256)
-        if len(matching) != 1:
-            message = f"Unknown Evaluation experiment identity {identity_sha256!r}."
-            raise KeyError(message)
-        group = matching[0]
-        available = {child.key: child for child in group.children}
-        if keys is not None and any(key not in available for key in keys):
-            message = "Selected Evaluation children must belong to one exact experiment."
-            raise ValueError(message)
-        selected = (group.children if self._comparison else group.children[:1]) if keys is None else tuple(available[key] for key in keys)
-        if not selected:
-            message = "Selected Evaluation children must belong to one exact experiment."
-            raise ValueError(message)
-        if not self._comparison and len(selected) != 1:
-            message = "Single-model Evaluation selects exactly one child run."
-            raise ValueError(message)
-        self._capabilities = None
-        self._install(
-            replace(
-                self._selection,
-                task=group.task,
-                artifact_role=("id" if group.task != self._selection.task else self._selection.artifact_role),
-                experiment_identities=(group.identity_sha256,),
-                run_dirs=tuple(child.run_dir for child in selected),
-                channels=(),
-                case_id=None,
-                physical_time=None,
-                protocol=None,
-                horizon=None,
-                evaluation_steps=tuple(child.evaluation_step for child in selected),
-            )
-        )
-
-    def select_catalog_runs(self, keys: Sequence[str]) -> None:
-        """Select compatible exact runs, each at its evaluated step, across one or more catalog experiments by their catalog keys."""
-        if not self._comparison:
-            message = "Cross-experiment run selection is comparison-only."
-            raise RuntimeError(message)
+    def select_runs(self, keys: Sequence[str]) -> None:
+        """Select exact runs of one task, each at its evaluated step, by their catalog keys; a single-model state takes one."""
         selected = tuple(keys)
         if not selected or len(selected) != len(set(selected)):
-            message = "Comparison runs must be a unique non-empty catalog-key sequence."
+            message = "Selected runs must be a unique non-empty catalog-key sequence."
             raise ValueError(message)
-        by_key = {child.key: (group, child) for group in self._catalog.groups for child in group.children}
+        if not self._comparison and len(selected) != 1:
+            message = "Single-model Evaluation selects exactly one run."
+            raise ValueError(message)
+        by_key = {run.key: run for run in self._catalog.runs}
         if any(key not in by_key for key in selected):
-            message = "Comparison runs must all belong to the current discovery catalog."
+            message = "Selected runs must all belong to the current discovery catalog."
             raise ValueError(message)
-        groups_and_runs = tuple(by_key[key] for key in selected)
-        tasks = {child.task for _group, child in groups_and_runs}
-        if len(tasks) != 1:
+        runs = tuple(by_key[key] for key in selected)
+        task = runs[0].task
+        if any(run.task != task for run in runs):
             message = "Comparison runs must share one persisted task."
             raise ValueError(message)
-        identities = tuple(dict.fromkeys(group.identity_sha256 for group, _child in groups_and_runs))
         self._capabilities = None
         self._install(
             replace(
                 self._selection,
-                task=next(iter(tasks)),
-                artifact_role=("id" if next(iter(tasks)) != self._selection.task else self._selection.artifact_role),
-                experiment_identities=identities,
-                run_dirs=tuple(child.run_dir for _group, child in groups_and_runs),
+                task=task,
+                artifact_role=("id" if task != self._selection.task else self._selection.artifact_role),
+                run_dirs=tuple(run.run_dir for run in runs),
                 channels=(),
                 case_id=None,
                 physical_time=None,
                 protocol=None,
                 horizon=None,
-                evaluation_steps=tuple(child.evaluation_step for _group, child in groups_and_runs),
+                evaluation_steps=tuple(run.evaluation_step for run in runs),
             )
         )
 
@@ -370,7 +313,6 @@ class EvaluationSelectionState:
             field
             for field in (
                 "task",
-                "experiment_identities",
                 "run_dirs",
                 "evaluation_steps",
                 "artifact_role",

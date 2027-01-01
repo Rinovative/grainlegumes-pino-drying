@@ -4,7 +4,7 @@ Strict experiment defaults and YAML configuration services.
 Provides:
 - defaults: canonical experiment defaults
 - loader: YAML admission, resolution, and semantic validation
-- naming: config sources, model labels, pair keys, trial leaves, and run names
+- naming: config sources, model labels, config names, trial leaves, and run names
 - preflight: resolved configuration and runtime-device preflight
 """
 

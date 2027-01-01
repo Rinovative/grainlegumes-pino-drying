@@ -3,8 +3,8 @@
 Responsibilities:
   - Allocate fresh run leaves exclusively and transition explicit statuses
   - Derive stable labeled seeds and set the process numerics (TF32, cuDNN autotuning, determinism) in one place early
-  - Derive each stage's budget: steady and A0 in seen units, B in K x N supervised transitions, A1 in B's receipt
-  - Admit every B and A1 attempt only on its pair's one GPU model
+  - Build model, loss, task adapter and optimizer of a config on its loaders, for a run and for the learning-rate test, and the
+    normal and rollout part a run trains one after the other
   - Persist immutable run inputs and mutable lifecycle outputs atomically
   - Record every attempt in runtime_sessions: device, driver, precision, and at its end its seconds and committed work
   - Derive the run's total and attempted seconds from its attempts and refuse to continue an earlier attempt schema
@@ -13,22 +13,19 @@ Responsibilities:
   - Continue an unfinished run, interrupted or failed, when a start names it, its full saved identity and training code
     match and its source binding admits the job; report a finished one after the finished-run admission
   - Restart in place, by its own start command, such a run without a checkpoint; ``--resume`` refuses it
-  - Refuse handing an A0 to B or A1 when its recorded training code is not current
-  - Publish B's budget receipt before B's finished status and hand it to A1 by its digest, parent and A0 handoff
   - Record in every finished summary the digests of the files its readers admit, and admit a finished run by them and
     by its rebuilt checkpoint identity
-  - Free a finished Optuna trial's checkpoints with its terminal summary and validate such a trial without them
-  - Merge caller-owned terminal status and evidence into the one terminal summary of every run and trial
+  - Admit a completed trial, which writes no last checkpoint, for its scoring by its best one
 
 Design principles:
   - A start that names an existing run continues it only when its saved science matches; anything else is refused
   - A finished run is never extended: budget, k and schedule belong to its identity and name
   - KeyboardInterrupt and SystemExit end as interrupted, any other error as failed; both continue from their last
-    checkpoint, an Optuna trial never. A failure to record a failure never replaces the primary error
+    checkpoint, a trial never. A failure to record a failure never replaces the primary error
   - The writer checks what a run records; a reader checks the digests and that the run answers its request
   - A run last executed by a Slurm job in one source tree is continued only in that tree unless the job switched explicitly
   - Config, split, and normalizer artifacts are immutable after fresh creation
-  - Best and last checkpoints have distinct enforced lifecycle roles and config-derived payload kinds
+  - Best and last checkpoints have distinct enforced lifecycle roles
   - Generic orchestration consumes task/config interfaces without field names
 
 This module does NOT:
@@ -44,11 +41,11 @@ import json
 import math
 import os
 import random
-import shutil
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -59,19 +56,16 @@ import torch
 from src import common, datasets, domain, learning
 from src.common.common_random import derive_subseed
 from src.learning.transient import learning_transient_adapter as transient_adapter
-from src.learning.transient import learning_transient_handoff as transient_handoff
 from src.learning.transient import learning_transient_start_noise as transient_start_noise
 from src.learning.transient.learning_transient_contracts import TransientTensorizerSpec
 
 from . import experiments_console as console
-from . import experiments_matched_budget as matched_budget
 from . import experiments_run_identity as run_identity
 from . import experiments_run_registry as run_registry
 from . import experiments_tracking as tracking
 from . import experiments_wandb_schema as wandb_schema
 from .config import experiments_config_loader as config_loader
 from .config import experiments_config_naming as config_naming
-from .config import experiments_config_transient_plan as transient_plan
 
 RUN_DURATION_CONTRACT: dict[str, Any] = {
     "clock": "cumulative_wall_seconds",
@@ -93,30 +87,15 @@ RUN_DURATION_CONTRACT: dict[str, Any] = {
 }
 # The end entry of one attempt (runtime_sessions[].attempt); its start entry holds the same keys, all null.
 _ATTEMPT_KEYS = frozenset({"ended_at", "elapsed_seconds", "train_seconds", "work_at_start", "work_at_end"})
-RUN_STATUSES = frozenset(
-    {
-        "initializing",
-        "running",
-        "completed",
-        "pruned",
-        "nonfinite_pruned",
-        "oom_pruned",
-        "failed",
-        "interrupted",
-        "unsuccessful",
-    }
-)
-_TERMINAL_RUN_STATUSES = RUN_STATUSES.difference({"initializing", "running"})
 # A failure may end a run before or after it starts running; only training reaches completed or unsuccessful.
-_FINISHED_RUN_STATUSES = frozenset({"completed", "unsuccessful"})
-_FAILURE_RUN_STATUSES = _TERMINAL_RUN_STATUSES.difference(_FINISHED_RUN_STATUSES)
-_PRUNED_RUN_STATUSES = frozenset({"pruned", "nonfinite_pruned", "oom_pruned"})
-# What the same command continues from the last checkpoint, or restarts without one; an Optuna trial never.
+FINISHED_RUN_STATUSES = frozenset({"completed", "unsuccessful"})
+_FAILURE_RUN_STATUSES = frozenset({"failed", "interrupted"})
+# What the same command continues from the last checkpoint, or restarts without one; a trial never.
 _UNFINISHED_RUN_STATUSES = frozenset({"running", "interrupted", "failed"})
 _TRANSITIONS: dict[str | None, frozenset[str]] = {
     None: frozenset({"initializing"}),
     "initializing": frozenset({"running", *_FAILURE_RUN_STATUSES}),
-    "running": frozenset({"running", *_TERMINAL_RUN_STATUSES}),
+    "running": frozenset({"running", *FINISHED_RUN_STATUSES, *_FAILURE_RUN_STATUSES}),
     "interrupted": frozenset({"running", "failed"}),
     # Its last checkpoint is intact, so its command continues it; the failure stays in the status history.
     "failed": frozenset({"running"}),
@@ -124,22 +103,13 @@ _TRANSITIONS: dict[str | None, frozenset[str]] = {
     "completed": frozenset(),
     # Training ended without an eligible checkpoint; repeating it would repeat the same outcome.
     "unsuccessful": frozenset(),
-    "pruned": frozenset(),
-    "nonfinite_pruned": frozenset(),
-    "oom_pruned": frozenset(),
 }
-# Every run's component seeds; only Stage B draws rollout horizons, so only B's plan adds the curriculum seed, and only an
-# A0 with start-state noise adds the noise seed.
+# Every run's component seeds; only a run with start-state noise adds the noise seed.
 _SEED_LABELS = ("process", "model_init", "loader", "worker")
-_SELF_FED_STAGE = "b"
-_CURRICULUM_SEED_LABEL = "curriculum_b"
-_START_NOISE_SEED_LABEL = "start_state_noise_a0"
+_START_NOISE_SEED_LABEL = "start_state_noise"
 _MISSING = object()
 _MAX_CONFIG_DIFFERENCES = 12
 _TRAINING_CONTINUATION_REMEDY = "finish it in its bound source tree or start a new run with --revision <label>"
-# Caller facts merged into a terminal summary: called with the result before the completed transition (a raise
-# fails the run) and with the error on the guarded failure path, always before a trial's best checkpoint goes.
-TerminalEvidence = Callable[[str, Mapping[str, Any] | BaseException], Mapping[str, Any]]
 
 
 class RunLifecycleError(RuntimeError):
@@ -215,20 +185,15 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def build_seed_plan(seed: int, *, stage: str | None, start_noise: bool = False) -> dict[str, int]:
+def build_seed_plan(seed: int, *, start_noise: bool = False) -> dict[str, int]:
     """
-    Return the stable labeled seed plan of one run seed and its transient stage (``None`` for steady runs).
+    Return the stable labeled seed plan of one run seed.
 
     Derivation is order-independent and covers process, model initialization,
-    loader order and workers; Stage B, the only stage that draws rollout horizons,
-    adds its curriculum seed, and a run with ``start_noise`` its noise seed. A cryptographic-prefix collision among the labels
-    raises ``RuntimeError``.
+    loader order and workers; a run with ``start_noise`` adds its noise seed. A
+    cryptographic-prefix collision among the labels raises ``RuntimeError``.
     """
-    labels = (
-        *_SEED_LABELS,
-        *((_CURRICULUM_SEED_LABEL,) if stage == _SELF_FED_STAGE else ()),
-        *((_START_NOISE_SEED_LABEL,) if start_noise else ()),
-    )
+    labels = (*_SEED_LABELS, *((_START_NOISE_SEED_LABEL,) if start_noise else ()))
     plan = {label: derive_subseed(seed, label) for label in labels}
     if len(set(plan.values())) != len(plan):
         msg = "Stable labeled seed derivation produced a collision."
@@ -259,7 +224,7 @@ def configure_numerics(deterministic: bool) -> None:
     Set every process numeric control in this one place: TF32, cuDNN autotuning and the deterministic policy.
 
     Matrix products and cuDNN convolutions both compute in float32 (no TF32), and cuDNN does not
-    autotune its kernels. Measured on an RTX A6000 for FNO, U-NO and RNO in stages A0 and B, this costs
+    autotune its kernels. Measured on an RTX A6000 for FNO, U-NO and RNO in the normal and the rollout part, this costs
     at most about 7 % time per unit against TF32 convolutions with autotuning. ``run.deterministic``
     additionally requests deterministic algorithms and sets the cuBLAS workspace environment contract.
     The attempt's precision records the result. It performs no device selection and rejects
@@ -285,15 +250,15 @@ def configure_reproducibility(
     """
     Apply reproducibility policy and seed the concrete process runtime.
 
-    The resolved ``run`` section and the stage produce a stable labeled seed plan, then
-    the process numerics (:func:`configure_numerics`) and the ``process`` stream are applied.
-    The full plan is returned for model, loader, worker, and curriculum owners.
+    The resolved ``run`` section produces a stable labeled seed plan, then the process
+    numerics (:func:`configure_numerics`) and the ``process`` stream are applied. The full
+    plan is returned for model, loader, worker, and start-state noise owners.
     """
     run = config.get("run")
     if not isinstance(run, Mapping):
         msg = "Resolved config must contain a run mapping."
         raise TypeError(msg)
-    seed_plan = build_seed_plan(int(run["seed"]), stage=_stage(config), start_noise=_uses_start_noise(config))
+    seed_plan = build_seed_plan(int(run["seed"]), start_noise=_uses_start_noise(config))
     configure_numerics(bool(run["deterministic"]))
     seed_process(seed_plan["process"], device=device)
     return seed_plan
@@ -519,7 +484,7 @@ def _ended_attempt_updates(
     *,
     started: float,
     work: learning.training.loop.AttemptWork,
-    budget: learning.training.budget.StageBudget | None,
+    budget: learning.training.budget.TrainingBudget | None,
 ) -> dict[str, Any]:
     """
     Return the summary updates that publish one attempt's end entry and the totals of all attempts.
@@ -657,15 +622,9 @@ def read_run_summary(run_dir: Path | str) -> dict[str, Any]:
 
 
 def is_trial_config(config: Mapping[str, Any]) -> bool:
-    """Return whether a config's recorded run layout names an Optuna trial."""
+    """Return whether a config's recorded run layout names a trial of a study."""
     layout = (config.get("run") or {}).get("layout") or {}
     return layout.get("trial") is not None
-
-
-def _is_trial_run(run_dir: Path | str) -> bool:
-    """Return whether the run's saved config records an Optuna trial layout; a run without a saved config is none."""
-    config_path = common.paths.resolve_run_config_path(run_dir)
-    return config_path.is_file() and is_trial_config(config_loader.load_yaml(config_path))
 
 
 def _transition_run_status_locked(
@@ -673,7 +632,6 @@ def _transition_run_status_locked(
     status: str,
     *,
     updates: Mapping[str, Any] | None = None,
-    keep_trial_best: bool = False,
     anew: bool = False,
 ) -> dict[str, Any]:
     """
@@ -687,8 +645,6 @@ def _transition_run_status_locked(
         Target lifecycle status.
     updates : Mapping[str, Any] | None, optional
         Additional JSON-safe summary fields.
-    keep_trial_best : bool, optional
-        Keep a trial's best checkpoint at its terminal status, because its evidence was not recorded.
     anew : bool, optional
         Start the state machine anew, as in a fresh leaf, and keep of a restarted leaf's summary only its status history.
 
@@ -727,9 +683,6 @@ def _transition_run_status_locked(
     }
     payload.setdefault("created_at", now)
     common.serialization.atomic_write_json(summary_path, payload)
-    if status in _TERMINAL_RUN_STATUSES and not keep_trial_best and _is_trial_run(run_dir):
-        # Trials are never resumed and write no last; the summary keeps the best checkpoint's digest.
-        common.paths.resolve_best_checkpoint_file(run_dir).unlink(missing_ok=True)
     return payload
 
 
@@ -738,18 +691,16 @@ def transition_run_status(
     status: str,
     *,
     updates: Mapping[str, Any] | None = None,
-    keep_trial_best: bool = False,
 ) -> dict[str, Any]:
     """
     Publish one allowed summary-state transition under the writer lease.
 
     ``updates`` are merged with status history and timestamps through
     atomic JSON replacement. Unknown or forbidden transitions raise
-    ``RunLifecycleError`` without changing the summary. A trial's terminal
-    status deletes its best checkpoint unless ``keep_trial_best`` is set.
+    ``RunLifecycleError`` without changing the summary.
     """
     with run_writer_lease(run_dir):
-        return _transition_run_status_locked(run_dir, status, updates=updates, keep_trial_best=keep_trial_best)
+        return _transition_run_status_locked(run_dir, status, updates=updates)
 
 
 def _read_saved_data_artifacts(run_dir: Path | str) -> tuple[datasets.preprocessing.splits.SplitContract, dict[str, Any]]:
@@ -780,8 +731,8 @@ def _validate_saved_data_contract(
     training Dataset when that holds fixed OOD cases, and its parameter-OOD part is the training Dataset exactly when
     that holds fixed parameter-OOD cases; its Train subset is ``data.train_subset``.
     The scaling artifact must carry the scaling identity derived from that split, the configured grid stride and
-    ``data.flow_reference`` and ``data.inlet_pressure`` or, for the transient task, the tensorizer. The admitted Train
-    scaling is returned for resume, inference, or artifact consumers; a normalizer of an earlier format is refused.
+    ``data.flow_reference`` or, for the transient task, the tensorizer. The admitted Train scaling is returned for
+    resume, inference, or artifact consumers; a normalizer of an earlier format is refused.
     """
     task = config_loader.validate_resolved_task_contract(config)
     if split.task != task.id:
@@ -824,9 +775,7 @@ def _validate_saved_data_contract(
             shape = split.train.dataset["spatial_shape"]
             canonical = (int(shape[0]), int(shape[1]))
             view = datasets.contracts.grid.resolve_spatial_representation(canonical, config["data"]["spatial_stride"]).view_evidence()
-            preprocessing = datasets.preprocessing.normalization.preprocessing_spec(
-                task.id, spatial_view=view, flow_reference=data["flow_reference"], inlet_pressure=data["inlet_pressure"]
-            )
+            preprocessing = datasets.preprocessing.normalization.preprocessing_spec(task.id, spatial_view=view, flow_reference=data["flow_reference"])
         identity = datasets.preprocessing.scaling.scaling_identity(split, preprocessing)
         state = datasets.preprocessing.scaling.admit_scaling_artifact(normalizer_artifact, identity=identity)
         return datasets.preprocessing.normalization.TrainScaling.from_state_dict(state)
@@ -858,7 +807,7 @@ def validate_resume_config(
     interruption and never extended; another budget is another run. The requested
     derived ``run.name`` may differ from the saved name; the saved name remains
     authoritative for that run bundle. ``run.device``, resolved paths and
-    ``training.memory_batch`` are execution settings handled separately.
+    the memory batches are execution settings handled separately.
     """
     identity = learning.training.checkpoint.effective_config_identity_payload
     differences = _different_fields(identity(requested_config), identity(saved_config))
@@ -912,24 +861,24 @@ def _prepare_fresh_run_locked(
     *,
     run_dir: Path | str | None = None,
     summary_extra: Mapping[str, Any] | None = None,
-    terminal_status_resolver: Callable[[BaseException], str] | None = None,
 ) -> Path:
     """
     Allocate a fresh leaf and publish its initial summary/config under a lease.
 
     This internal variant requires its caller to own the destination writer
     lease. If initialization fails after allocation, it best-effort publishes a
-    terminal failure while preserving the original exception.
+    terminal failure while preserving the original exception. A trial owns no
+    experiment: its study may repeat a draw, and a run may train the same one.
     """
     destination = Path(run_dir) if run_dir is not None else common.paths.resolve_config_run_dir(config)
-    with run_registry.reserve(config, destination):
+    with nullcontext() if is_trial_config(config) else run_registry.reserve(config, destination):
         allocated = allocate_run_directory(destination)
     try:
         transition_run_status(allocated, "initializing", updates=_initial_summary(config, summary_extra))
         config_loader.save_yaml(dict(config), common.paths.resolve_run_config_path(allocated))
     except BaseException as error:
         if common.paths.resolve_run_summary_path(allocated).is_file():
-            _mark_failure(allocated, error, status=_failure_status(error, terminal_status_resolver))
+            _mark_failure(allocated, error, status=_failure_status(error))
         raise
     return allocated
 
@@ -939,7 +888,6 @@ def prepare_fresh_run(
     *,
     run_dir: Path | str | None = None,
     summary_extra: Mapping[str, Any] | None = None,
-    terminal_status_resolver: Callable[[BaseException], str] | None = None,
 ) -> Path:
     """
     Allocate and initialize a fresh run while holding its writer lease.
@@ -953,8 +901,6 @@ def prepare_fresh_run(
         output root.
     summary_extra : Mapping[str, Any] | None, optional
         Additional caller-owned lifecycle facts for the initial summary.
-    terminal_status_resolver : Callable[[BaseException], str] | None, optional
-        Caller-owned failure classifier, as for :func:`execute_prepared_run`.
 
     Returns
     -------
@@ -982,109 +928,12 @@ def prepare_fresh_run(
     """
     destination = Path(run_dir) if run_dir is not None else common.paths.resolve_config_run_dir(config)
     with run_writer_lease(destination):
-        return _prepare_fresh_run_locked(
-            config,
-            run_dir=destination,
-            summary_extra=summary_extra,
-            terminal_status_resolver=terminal_status_resolver,
-        )
-
-
-# Controller evidence that completed transient summaries mirror from the last checkpoint.
-_TERMINAL_CONTROLLER_KEYS: tuple[str, ...] = (
-    "arm",
-    "stage",
-    "post_handoff_optimizer_steps",
-    "processed_target_transitions",
-    "forward_transitions",
-    "validation_seconds",
-    "peak_cuda_memory_bytes",
-    "best_within_budget_metric",
-    "best_within_budget_epoch",
-    "matched_receipt_sha256",
-)
-# Curriculum evidence that only a Stage B, the one stage that draws rollout horizons, records.
-_TERMINAL_CURRICULUM_KEYS = ("active_stage", "max_horizon_h", "draw_index")
-
-
-def _terminal_adapter_evidence(adapter: transient_adapter.TransientTrainingAdapter) -> dict[str, Any]:
-    """Return the terminal controller values and, for a Stage B, its terminal curriculum."""
-    controller = adapter.controller_state()
-    curriculum = adapter.curriculum_state
-    return {
-        "terminal_controller": {key: controller[key] for key in _TERMINAL_CONTROLLER_KEYS},
-        **({} if curriculum is None else {"terminal_curriculum": {key: getattr(curriculum, key) for key in _TERMINAL_CURRICULUM_KEYS}}),
-    }
+        return _prepare_fresh_run_locked(config, run_dir=destination, summary_extra=summary_extra)
 
 
 def _uses_start_noise(config: Mapping[str, Any]) -> bool:
-    """Return whether a resolved run perturbs its start states; only a transient A0 states ``training.start_state_noise``."""
+    """Return whether a resolved run perturbs its start states; only a drying run states ``training.start_state_noise``."""
     return config["training"].get("start_state_noise", 0.0) > 0.0
-
-
-def _stage(config: Mapping[str, Any]) -> str | None:
-    """Return a transient config's stage, ``a`` or ``b``; a steady config has none."""
-    return config["training"].get("stage")
-
-
-def _stage_budget(
-    config: Mapping[str, Any],
-    *,
-    training_units: Mapping[str, Any],
-    matched_receipt: Mapping[str, Any] | None,
-) -> learning.training.budget.StageBudget:
-    """
-    Build one stage's budget, its unit, total and replayed validations, from its resolved config.
-
-    ``training_units`` is the stage's unit evidence (:func:`learning.training.loop.unit_evidence`).
-    Steady runs and A0 train ``budget_epochs`` passes of the full Train set, counted in seen
-    units, so a Train subset gets the full set's number. B trains K x N supervised transitions,
-    K A0's budget epochs and N the full Train set's transitions over every model step of
-    ``data.time_steps_h`` (the runtime's count), and A1 exactly the supervised
-    transitions of B's receipt and replays its validations; no other stage replays any. Only that
-    receipt can hold zero (a B that diverged in its first group), so a zero total is admitted for
-    its A1 and nowhere else. B's transitions count pairs of B's model steps, so A1 consumes only a
-    receipt of its own ``data.time_steps_h``, and as B's companion only one of its own ``model_inputs``.
-    A1 may count those transitions in updates of its own k, so its unit evidence must carry its configured one.
-    """
-    protocol = config["training"].get("matched_a1_b")
-    role = None if protocol is None else protocol["role"]
-    if role == "a1":
-        if matched_receipt is None:
-            msg = "A matched A1 requires B's supervised-transition receipt."
-            raise RunLifecycleError(msg)
-        if list(matched_receipt["time_steps_h"]) != list(config["data"]["time_steps_h"]):
-            msg = (
-                f"B's receipt counts supervised transitions at the model steps {matched_receipt['time_steps_h']} h, "
-                f"but A1 trains data.time_steps_h {config['data']['time_steps_h']} h; an A1 replays only a B of its own steps."
-            )
-            raise RunLifecycleError(msg)
-        admit = domain.tasks.transient_drying.ModelInputs.from_mapping
-        b_inputs, a1_inputs = admit(matched_receipt["model_inputs"]), admit(config["model_inputs"])
-        if b_inputs != a1_inputs:
-            msg = (
-                f"B's receipt names the network inputs {b_inputs.as_dict()}, but A1 trains {a1_inputs.as_dict()}; "
-                "an A1 replays only a B of its own inputs."
-            )
-            raise RunLifecycleError(msg)
-        if training_units.get("units_per_update") != config["training"]["units_per_update"]:
-            msg = (
-                f"A1 spends B's receipt in updates of {training_units.get('units_per_update')} units, "
-                f"but its config states training.units_per_update {config['training']['units_per_update']}."
-            )
-            raise RunLifecycleError(msg)
-        return learning.training.budget.StageBudget(
-            unit="supervised_transitions",
-            total=int(matched_receipt["supervised_transitions"]),
-            replay=[list(entry) for entry in matched_receipt["b_validations"]],
-        )
-    unit: learning.training.budget.BudgetUnit = "supervised_transitions" if role == "b" else "units"
-    count = training_units.get(f"full_set_{'transitions' if role == 'b' else 'units'}")
-    if isinstance(count, bool) or not isinstance(count, int):
-        msg = f"A {unit} budget requires the stage's full Train set count."
-        raise RunLifecycleError(msg)
-    epochs = config["training"]["stage_schedule"]["a0_budget_epochs"] if role == "b" else config["training"]["budget_epochs"]
-    return learning.training.budget.StageBudget(unit=unit, total=learning.training.budget.passes_budget(int(epochs), count))
 
 
 def _finished_file_digests(run_dir: Path) -> dict[str, str | None]:
@@ -1106,81 +955,20 @@ def _terminal_budget_evidence(budget: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _end_run(
-    run_dir: Path,
-    status: Literal["completed", "unsuccessful"],
-    updates: Mapping[str, Any],
-    *,
-    config: Mapping[str, Any],
-    budget: learning.training.budget.StageBudget,
-    b_receipt_binding: Mapping[str, str] | None,
-) -> None:
-    """Publish a finished status and, for a matched B, right before it the budget receipt its A1 trains on."""
-    if b_receipt_binding is not None:
-        history = learning.training.history.history_path(run_dir)
-        # A B that diverged in its first optimizer group wrote no history.
-        validations = json.loads(history.read_text(encoding="utf-8"))["validations"] if history.is_file() else []
-        receipt = matched_budget.build_b_receipt(
-            parent_identity_sha256=b_receipt_binding["parent_identity_sha256"],
-            a0_handoff_sha256=b_receipt_binding["a0_handoff_sha256"],
-            b_config=config,
-            b_summary=updates,
-            budget=budget,
-            validations=validations,
-        )
-        matched_budget.publish_b_receipt(run_dir, receipt)
-    transition_run_status(run_dir, status, updates=updates)
+def _failure_status(error: BaseException) -> str:
+    """Return ``interrupted`` for an interrupt and ``failed`` for any other error."""
+    return "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
 
 
-def _failure_status(error: BaseException, resolver: Callable[[BaseException], str] | None) -> str:
-    """
-    Return ``interrupted`` for an interrupt, otherwise the resolver's admitted status or, without one, ``failed``.
-
-    An Optuna trial's resolver decides every other end, because its study records the same status.
-    """
-    if isinstance(error, (KeyboardInterrupt, SystemExit)):
-        return "interrupted"
-    if resolver is None:
-        return "failed"
-    try:
-        status = resolver(error)
-    except BaseException as secondary:  # noqa: BLE001 -- a broken classifier, even an interrupt in it, must not replace the run's own failure
-        error.add_note(f"Terminal status resolution failed: {type(secondary).__name__}: {secondary}")
-        return "failed"
-    if status not in _FAILURE_RUN_STATUSES:
-        error.add_note(f"Terminal status resolver returned unsupported status {status!r}.")
-        return "failed"
-    return status
-
-
-def _mark_failure(
-    run_dir: Path,
-    error: BaseException,
-    *,
-    status: str,
-    updates: Mapping[str, Any] | None = None,
-    terminal_evidence: TerminalEvidence | None = None,
-) -> None:
+def _mark_failure(run_dir: Path, error: BaseException, *, status: str, updates: Mapping[str, Any] | None = None) -> None:
     """
     Publish a terminal failure status on the one guarded path that never replaces the primary error.
 
-    Caller evidence is merged before the transition, so it is bound before a
-    trial's best checkpoint is deleted. When collecting it fails, the status is
-    still published, the best checkpoint is kept and ``terminal_evidence_error``
-    names the failure. A failure, including an interrupt, to collect the
-    evidence or to publish the status is attached to ``error`` as a note.
+    A failure, including an interrupt, to publish the status is attached to ``error`` as a note.
     """
     payload = {"error_type": type(error).__name__, "error": str(error), "ended_at": _utc_now(), **dict(updates or {})}
-    evidence_lost = False
-    if terminal_evidence is not None:
-        try:
-            payload.update(terminal_evidence(status, error))
-        except BaseException as secondary:  # noqa: BLE001 -- see docstring
-            evidence_lost = True
-            reason = payload["terminal_evidence_error"] = f"{type(secondary).__name__}: {console.sanitized_exception_message(secondary)}"
-            error.add_note(f"Terminal evidence for status {status!r} was not recorded, so the best checkpoint is kept: {reason}")
     try:
-        transition_run_status(run_dir, status, updates=payload, keep_trial_best=evidence_lost)
+        transition_run_status(run_dir, status, updates=payload)
     except BaseException as secondary:  # noqa: BLE001 -- see docstring
         error.add_note(f"Terminal status {status!r} was not published: {type(secondary).__name__}: {secondary}")
 
@@ -1233,8 +1021,6 @@ def _admit_resume_checkpoints(
         common.paths.resolve_last_checkpoint_file(run_dir),
         expected_identity=identity,
         expected_role="last",
-        payload_kind="full",
-        scheduler_expected=True,
         require_best=False,
         adapter_expected=adapter_expected,
         resume=True,
@@ -1246,13 +1032,7 @@ def _admit_resume_checkpoints(
             raise RunLifecycleError(msg)
     else:
         best = checkpoint.load_checkpoint(
-            best_path,
-            expected_identity=identity,
-            expected_role="best",
-            payload_kind=checkpoint.best_payload_kind(config),
-            scheduler_expected=True,
-            require_best=True,
-            adapter_expected=adapter_expected,
+            best_path, expected_identity=identity, expected_role="best", require_best=True, adapter_expected=adapter_expected
         )
         if any(best[key] != last[key] for key in ("best_metric", "best_epoch", "best_weights")):
             msg = "Resume run best and last checkpoints disagree about selected objective state."
@@ -1261,7 +1041,112 @@ def _admit_resume_checkpoints(
     return last
 
 
-def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
+@dataclass(frozen=True, slots=True)
+class TrainingComponents:
+    """
+    Hold what one training is made of beside its data.
+
+    ``adapter`` is the transient task adapter, ``loop_scaling`` the steady Train scaling on the device; exactly one is set.
+    """
+
+    model: torch.nn.Module
+    train_loss: Any
+    adapter: transient_adapter.TransientTrainingAdapter | None
+    loop_scaling: Any | None
+    optimizer: torch.optim.optimizer.Optimizer
+    grid_spacing: tuple[float, float]
+
+
+def validate_training_grids(config: Mapping[str, Any], spatial_shape: tuple[int, int]) -> None:
+    """
+    Refuse a model whose Fourier modes, in the padded box, exceed one of the grids the run trains on.
+
+    ``spatial_shape`` is the run's grid; ``data.coarse_shares`` adds the coarser ones, of which each must tile the stored grid.
+    """
+    data = config["data"]
+    shapes = datasets.contracts.grid.training_shapes(spatial_shape, spatial_stride=data["spatial_stride"], coarse_shares=data["coarse_shares"])
+    for shape in shapes:
+        try:
+            learning.models.factory.validate_model_spatial_shape(config, shape)
+        except ValueError as error:
+            msg = f"The model does not fit the training grid {shape}: {error}"
+            raise ValueError(msg) from error
+
+
+def build_training_components(
+    config: dict[str, Any],
+    dataloaders: Mapping[str, Any],
+    *,
+    seed_plan: Mapping[str, int],
+    device: torch.device,
+    startup_callback: Callable[[str, Mapping[str, Any]], None],
+) -> TrainingComponents:
+    """
+    Seed the model initialization and build model, loss, task adapter and optimizer of a resolved config on its loaders.
+
+    A run and the learning-rate test both train what this returns. ``startup_callback`` receives the model phases.
+    """
+    train_scaling = dataloaders["scaling"]
+    is_transient = config["task"] == "transient_drying"
+    seed_process(seed_plan["model_init"], device=device)
+    model_started = time.perf_counter()
+    startup_callback("model_build_start", {"model_kind": config["model"]["kind"]})
+    validate_training_grids(config, train_scaling.spatial_shape)
+    model = learning.models.factory.build_model(config, device=device)
+    startup_callback("model_cuda_ready", {"device": str(device), "seconds": time.perf_counter() - model_started})
+    # The relative H1 metrics and the physics losses of both tasks differentiate on the Train grid.
+    grid_spacing = _grid_spacing(config, dataloaders["train"])
+    # The transient residuals use the fixed values the training Dataset's Sources were simulated with.
+    fixed_values = (
+        datasets.packages.reproduction.dataset_scientific_fixed_values(
+            config["task"], config["data"]["train_dataset"], storage_root=config_loader.dataset_storage_root(config)
+        )
+        if is_transient and config["loss"]["physics"]["enabled"]
+        else None
+    )
+    train_loss = learning.losses.factory.build_training_loss(config, grid_spacing=grid_spacing, fixed_values=fixed_values)
+    device_scaling = train_scaling.to(device)
+    # The data loss weights vector terms by the Train scales, and the steady physics loss rebuilds physical views with exactly them.
+    train_loss.set_scaling(device_scaling)
+    adapter = None
+    if is_transient:
+        start_noise = None
+        if _uses_start_noise(config):
+            start_noise = transient_start_noise.StartStateNoise(
+                strength=float(config["training"]["start_state_noise"]),
+                increment_std=transient_start_noise.fit_increment_std(
+                    dataloaders["train"].dataset.iter_stored_cases(), time_steps_h=config["data"]["time_steps_h"]
+                ),
+                seed=seed_plan[_START_NOISE_SEED_LABEL],
+            )
+        adapter = transient_adapter.build_transient_training_adapter(config, scaling=train_scaling, device=device, start_noise=start_noise)
+    return TrainingComponents(
+        model=model,
+        train_loss=train_loss,
+        adapter=adapter,
+        loop_scaling=None if is_transient else device_scaling,
+        optimizer=learning.training.optim.build_optimizer(model, config),
+        grid_spacing=grid_spacing,
+    )
+
+
+def build_training_parts(
+    config: Mapping[str, Any],
+    dataloaders: Mapping[str, Any],
+    budget: learning.training.budget.TrainingBudget,
+    optimizer: torch.optim.optimizer.Optimizer,
+) -> tuple[learning.training.loop.TrainingPart, ...]:
+    """Return the parts a run trains one after the other: the normal one and, where its budget has a switch, the rollout one."""
+    build_scheduler, part = learning.training.optim.build_scheduler, learning.training.loop.TrainingPart
+    end = budget.total if budget.switch is None else budget.switch
+    normal = part("normal", 0, end, dataloaders["train"], build_scheduler(optimizer, config))
+    if budget.switch is None:
+        return (normal,)
+    schedule = build_scheduler(optimizer, config, lr_scale=config["training"]["rollout"]["lr_scale"])
+    return normal, part("rollout", end, budget.total, dataloaders["rollout"], schedule)
+
+
+def _execute_prepared_run_locked(  # noqa: C901, PLR0915
     config: dict[str, Any],
     *,
     run_dir: Path,
@@ -1269,13 +1154,8 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
     saved_split_indices: dict[str, Any] | None = None,
     restored_scaling_artifact: Mapping[str, Any] | None = None,
     saved_last: dict[str, Any] | None = None,
-    event_callback: Callable[[int, dict[str, float]], None] | None = None,
     summary_extra: Mapping[str, Any] | None = None,
     device_resolution: learning.device.DeviceResolution,
-    terminal_status_resolver: Callable[[BaseException], str] | None = None,
-    terminal_evidence: TerminalEvidence | None = None,
-    matched_receipt: Mapping[str, Any] | None = None,
-    b_receipt_binding: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Build and execute one fresh or continued run in an allocated leaf.
@@ -1288,19 +1168,16 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
     A continuation (``saved_last``, its admitted last checkpoint) requires the
     identical admitted scaling and unchanged membership, and builds its runtime and
     restores its last checkpoint in full before its first write, the running status,
-    so one that ends there leaves the run unchanged. A matched B publishes its budget
-    receipt, bound to ``b_receipt_binding``, right before its finished status; a fresh
-    matched A1 publishes its own copy of the ``matched_receipt`` it trains on. The
-    helper owns status transitions, factories, checkpoint execution, terminal digests,
-    observer finalization, and the guarded failure publication, while its caller
-    retains the exclusive writer lease.
+    so one that ends there leaves the run unchanged. The helper owns status transitions,
+    factories, checkpoint execution, terminal digests, observer finalization, and the
+    guarded failure publication, while its caller retains the exclusive writer lease.
     """
     attempt_started = time.monotonic()
     start_time = datetime.now(UTC)
     operational_timing: dict[str, Any] = {"scope": "current_attempt"}
     # Filled by the training loop at its start and at every durable state, so an exceptional end still publishes the committed work.
     attempt_work = learning.training.loop.AttemptWork()
-    budget: learning.training.budget.StageBudget | None = None
+    budget: learning.training.budget.TrainingBudget | None = None
     started = False
     runtime_session_id = uuid.uuid4().hex
     tracker: tracking.WandbSession | None = None
@@ -1323,7 +1200,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         if names_log_owner and saved_last is None:
             common.paths.record_job_log_owner(run_dir)
         device = _validated_runtime_device(config, device_resolution)
-        seed_plan = build_seed_plan(int(config["run"]["seed"]), stage=_stage(config), start_noise=_uses_start_noise(config))
+        seed_plan = build_seed_plan(int(config["run"]["seed"]), start_noise=_uses_start_noise(config))
 
         def start_attempt() -> None:
             """Publish the running status with the attempt's start entry, the attempt's first change to the run."""
@@ -1352,30 +1229,6 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         is_transient = config["task"] == "transient_drying"
         console_reporter.startup(resolved_device=str(device))
         console_reporter.startup_phase("data_setup_start", {"spatial_stride": config["data"]["spatial_stride"]})
-        handoff_manifest: dict[str, Any] | None = None
-        handoff_directory: Path | None = None
-        handoff_scaling = restored_scaling_artifact
-        if is_transient and config["training"]["teacher_handoff"] is not None:
-            if saved_last is None:
-                source_name = str(config["training"]["teacher_handoff"]["source_run_name"])
-                source_config = copy.deepcopy(dict(config))
-                source_config["run"]["layout"].update({"stage": "a0", "branch_id": None, "pair": None})
-                source_dir = common.paths.resolve_config_run_dir(source_config)
-                source_completed = validate_completed_run(source_dir)
-                handoff_directory = source_dir / transient_handoff.HANDOFF_DIRECTORY
-                handoff_manifest = transient_handoff.validate_stage_a_handoff(
-                    handoff_directory, target_config=config, expected_source_run_name=source_name
-                )
-                handoff_scaling = datasets.preprocessing.scaling.read_scaling_artifact(handoff_directory / "normalizer.pt")
-                if handoff_manifest["checkpoint_identity"] != source_completed["checkpoint_identity"]:
-                    message = "Teacher handoff checkpoint identity disagrees with its completed source run."
-                    raise RunLifecycleError(message)  # noqa: TRY301
-            else:
-                handoff_manifest = transient_handoff.validate_local_teacher_handoff(
-                    run_dir / "teacher_handoff_manifest.json",
-                    local_normalizer_path=common.paths.resolve_normalizer_path(run_dir),
-                    target_config=config,
-                )
 
         def persist_split(resolved: Mapping[str, Any]) -> None:
             """Save exact Experiment membership before any scaler is fitted."""
@@ -1384,7 +1237,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         dataloaders = config_loader.create_dataloaders_from_config(
             config,
             split_indices=saved_split_indices,
-            scaling_artifact=handoff_scaling,
+            scaling_artifact=restored_scaling_artifact,
             seed_plan=seed_plan,
             startup_callback=console_reporter.startup_phase,
             split_persist_callback=persist_split if saved_last is None else None,
@@ -1392,99 +1245,31 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         train_scaling = dataloaders["scaling"]
         split_indices = dataloaders["split_indices"]
 
-        if saved_last is None and handoff_directory is not None:
-            if handoff_manifest is None:
-                message = "Teacher handoff directory requires one validated manifest."
-                raise RunLifecycleError(message)  # noqa: TRY301
-            normalizer_path = common.paths.resolve_normalizer_path(run_dir)
-            temporary_normalizer = normalizer_path.with_name(f".{normalizer_path.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                shutil.copyfile(handoff_directory / "normalizer.pt", temporary_normalizer)
-                temporary_normalizer.replace(normalizer_path)
-            finally:
-                temporary_normalizer.unlink(missing_ok=True)
-            common.serialization.atomic_write_json(run_dir / "teacher_handoff_manifest.json", handoff_manifest)
-        elif saved_last is None:
+        if saved_last is None:
             common.serialization.atomic_torch_save(dataloaders["scaling_artifact"], common.paths.resolve_normalizer_path(run_dir))
 
-        seed_process(seed_plan["model_init"], device=device)
-        model_started = time.perf_counter()
-        console_reporter.startup_phase("model_build_start", {"model_kind": config["model"]["kind"]})
-        if is_transient or config["model"]["kind"] in learning.models.factory.UNO_SCHEDULE_KINDS:
-            learning.models.factory.validate_transient_model_spatial_shape(config, train_scaling.spatial_shape)
-        model = learning.models.factory.build_model(config, device=device)
-        console_reporter.startup_phase("model_cuda_ready", {"device": str(device), "seconds": time.perf_counter() - model_started})
-        # The relative H1 metrics of both tasks, the steady physics and the H1 data loss differentiate on the Train grid.
-        grid_spacing = _grid_spacing(config, dataloaders["train"])
-        # The transient residuals use the fixed values the training Dataset's Sources were simulated with.
-        fixed_values = (
-            datasets.packages.reproduction.dataset_scientific_fixed_values(
-                config["task"], config["data"]["train_dataset"], storage_root=config_loader.dataset_storage_root(config)
-            )
-            if is_transient and config["loss"]["physics"]["enabled"]
-            else None
+        components = build_training_components(
+            config, dataloaders, seed_plan=seed_plan, device=device, startup_callback=console_reporter.startup_phase
         )
-        train_loss = learning.losses.factory.build_training_loss(config, grid_spacing=grid_spacing, fixed_values=fixed_values)
-        device_scaling = train_scaling.to(device)
-        # The data loss weights vector terms by the Train scales, and the steady physics loss rebuilds physical views with exactly them.
-        train_loss.set_scaling(device_scaling)
-        adapter = None
-        loop_scaling = None
-        if is_transient:
-            teacher_identity = None
-            if handoff_manifest is not None:
-                teacher_identity = transient_adapter.TeacherHandoffIdentity(
-                    source_run_name=handoff_manifest["source_run_name"],
-                    source_checkpoint_sha256=handoff_manifest["files"]["checkpoint"]["sha256"],
-                    source_scaling_sha256=handoff_manifest["files"]["scaling"]["sha256"],
-                    task_contract_sha256=handoff_manifest["task_contract_digest"],
-                    tensorizer_sha256=handoff_manifest["tensorizer_digest"],
-                    model_kind=handoff_manifest["model_kind"],
-                )
-            start_noise = None
-            if _uses_start_noise(config):
-                start_noise = transient_start_noise.StartStateNoise(
-                    strength=float(config["training"]["start_state_noise"]),
-                    increment_std=transient_start_noise.fit_increment_std(
-                        dataloaders["train"].dataset.iter_stored_cases(), time_steps_h=config["data"]["time_steps_h"]
-                    ),
-                    seed=seed_plan[_START_NOISE_SEED_LABEL],
-                )
-            adapter = transient_adapter.build_transient_training_adapter(
-                config,
-                scaling=train_scaling,
-                device=device,
-                curriculum_seed=seed_plan.get(_CURRICULUM_SEED_LABEL),
-                teacher_handoff=teacher_identity,
-                matched_receipt_sha256=(str(matched_receipt["receipt_sha256"]) if matched_receipt is not None else None),
-                start_noise=start_noise,
-            )
-        else:
-            loop_scaling = device_scaling
+        model, train_loss, adapter, optimizer = components.model, components.train_loss, components.adapter, components.optimizer
         eval_metrics = learning.metrics.metrics.build_evaluation_metrics(
             config,
             device=device,
             output_scales=train_scaling.physical_state.scale,
-            grid_spacing=grid_spacing,
+            grid_spacing=components.grid_spacing,
         )
-        optimizer = learning.training.optim.build_optimizer(model, config)
         weight_average = learning.training.optim.build_weight_average(model, config)
-        # B and A1 restart their own schedule at lr_scale times A0's start rate.
-        continuation = config["training"].get("matched_a1_b") if is_transient else None
-        lr_scale = 1.0 if continuation is None or continuation["role"] == "a0" else float(continuation["lr_scale"])
         identity = learning.training.checkpoint.build_checkpoint_identity(
             config,
             split_indices,
             normalizer_sha256=common.serialization.file_sha256(common.paths.resolve_normalizer_path(run_dir)),
             persisted_config=persisted_config,
         )
-        train_sampler = learning.training.loop.train_unit_sampler(dataloaders["train"])
-        budget = _stage_budget(config, training_units=learning.training.loop.unit_evidence(train_sampler), matched_receipt=matched_receipt)
+        budget = learning.training.budget.training_budget(config)
+        parts = build_training_parts(config, dataloaders, budget, optimizer)
 
-        scheduler: learning.training.optim.LearningRateSchedule | None = None
         if saved_last is not None:
-            # A continuation restores no teacher handoff, so its schedule exists before the restore that loads its state.
-            scheduler = learning.training.optim.build_scheduler(optimizer, config, lr_scale=lr_scale)
+            continued = next(part for part in parts if part.name == saved_last["training_part"])
             # A last checkpoint whose model, optimizer, schedule, strict loss, adapter, budget, sampler or RNG state does not
             # restore ends the continuation before the attempt's first write.
             learning.training.checkpoint.restore_checkpoint(
@@ -1492,21 +1277,17 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 expected_identity=identity,
                 model=model,
                 optimizer=optimizer,
-                scheduler=scheduler,
+                scheduler=continued.scheduler,
                 loss=train_loss,
-                train_loader=dataloaders["train"],
+                train_loader=continued.loader,
                 budget=budget,
                 adapter=adapter,
-                adapter_expected=adapter is not None,
                 weight_average=weight_average,
             )
             start_attempt()
             # Named only now: the job's logs linked into a refused continuation would change it.
             if names_log_owner:
                 common.paths.record_job_log_owner(run_dir)
-        elif matched_receipt is not None:
-            # A1's own copy; a continuation's restored adapter state already names the receipt it trains on.
-            matched_budget.publish_b_receipt(run_dir, matched_receipt)
         _update_runtime_session_locked(run_dir, runtime_session_id, learning.training.loop.attempt_precision(model), field="precision")
         # Both tasks keep the history: a resume reconciles it to the records its restored last checkpoint counts.
         initial_history = learning.training.history.reconcile_history(run_dir, **_history_binding(config, identity, saved_last))
@@ -1553,7 +1334,6 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 device_metadata=device_resolution.as_dict(),
                 duration_contract=RUN_DURATION_CONTRACT,
                 transient_scaling=transient_scaling_payload,
-                transient_handoff=handoff_manifest,
                 tuning_context=(dict(summary_extra) if summary_extra and "study_name" in summary_extra else None),
             )
 
@@ -1569,47 +1349,20 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             state_updater=state_updater,
         )
 
-        if handoff_manifest is not None and handoff_directory is not None:
-            # Only an is_teacher_handoff_source A0 publishes a handoff, so its linked best is full.
-            teacher_payload = learning.training.checkpoint.load_checkpoint(
-                handoff_directory / "best_checkpoint.pt",
-                expected_identity=handoff_manifest["checkpoint_identity"],
-                expected_role="best",
-                payload_kind="full",
-                scheduler_expected=False,
-                require_best=True,
-                adapter_expected=True,
-            )
-            learning.training.checkpoint.restore_handoff_checkpoint(
-                teacher_payload,
-                expected_source_identity=handoff_manifest["checkpoint_identity"],
-                model=model,
-                optimizer=optimizer,
-                loss=train_loss,
-                train_loader=dataloaders["train"],
-            )
-        if saved_last is None:
-            # Built after the handoff, so a continuation keeps A0's moments and step counters but not its rate.
-            scheduler = learning.training.optim.build_scheduler(optimizer, config, lr_scale=lr_scale)
-        console_reporter.startup_phase("training_start", {"updates_per_epoch": train_sampler.updates_per_epoch})
+        console_reporter.startup_phase("training_start", {"updates_per_epoch": parts[0].sampler.updates_per_epoch})
         result = learning.training.loop.train_loop(
             config=config,
             device=device,
             model=model,
             optimizer=optimizer,
-            train_loader=dataloaders["train"],
+            parts=parts,
             eval_loader=dataloaders["eval"],
             train_loss=train_loss,
             eval_metrics=eval_metrics,
-            scaling=loop_scaling,
-            scheduler=scheduler,
+            scaling=components.loop_scaling,
             save_dir=run_dir,
             resume_from=saved_last,
-            event_callback=tracking.combine_event_callbacks(
-                console_reporter.event,
-                event_callback,
-                tracking.event_callback(tracker),
-            ),
+            event_callback=tracking.combine_event_callbacks(console_reporter.event, tracking.event_callback(tracker)),
             checkpoint_identity=identity,
             adapter=adapter,
             epoch_state_callback=history_callback,
@@ -1621,19 +1374,16 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         result["operational_timing"] = operational_timing
         if result["best_epoch"] is None:
             # A run without an eligible checkpoint (diverged or no eligible point) ends unsuccessful, never resumed.
-            # The same terminal evidence as a completed transient run, so admission binds it to the last checkpoint.
-            terminal: dict[str, Any] = {"terminal_controller": None} if adapter is None else _terminal_adapter_evidence(adapter)
             last_file = common.paths.resolve_last_checkpoint_file(run_dir)
             terminal_updates = {
                 "checkpoint_identity": copy.deepcopy(identity),
                 "completed_epoch": result["completed_epoch"],
                 "global_step": result["global_step"],
                 "training_work": dict(result["training_work"]),
-                "training_units": learning.training.loop.unit_evidence(train_sampler),
+                "training_units": dict(result["training_units"]),
                 "best_epoch": result["best_epoch"],
                 "best_metric": result["best_metric"],
                 "terminal_epoch": result["terminal_epoch"],
-                **terminal,
                 "training_outcome": copy.deepcopy(result["training_outcome"]),
                 **_terminal_budget_evidence(result["budget"]),
                 "operational_timing": copy.deepcopy(operational_timing),
@@ -1642,10 +1392,9 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 "ended_at": datetime.now(UTC).isoformat(),
                 "error": None,
                 "error_type": None,
-                "teacher_handoff": handoff_manifest,
                 **_ended_attempt_updates(run_dir, runtime_session_id, started=attempt_started, work=attempt_work, budget=budget),
             }
-            _end_run(run_dir, "unsuccessful", terminal_updates, config=config, budget=budget, b_receipt_binding=b_receipt_binding)
+            transition_run_status(run_dir, "unsuccessful", updates=terminal_updates)
             tracking_status = "unsuccessful"
             tracking_result = result
             return result
@@ -1656,35 +1405,13 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
         result["selected_metrics"] = {
             key: value for source, value in best_validation.items() if (key := wandb_schema.selected_summary_key(source)) is not None
         }
-        caller_evidence = dict(terminal_evidence("completed", result)) if terminal_evidence is not None else {}
-        published_handoff: dict[str, Any] | None = None
-        # Only a matched-plan A0 is ever continued by B/A1; stage-A-only trials never branch.
-        if learning.training.checkpoint.is_teacher_handoff_source(config):
-            tensorizer_digest = common.serialization.canonical_json_sha256(dataloaders["tensorizer"].as_dict())
-            published_handoff = transient_handoff.publish_stage_a_handoff(
-                run_dir,
-                source_run_name=str(config["run"]["name"]),
-                checkpoint_identity=identity,
-                best_epoch=int(result["best_epoch"]),
-                global_step=int(result["global_step"]),
-                scaling_semantic_digest=train_scaling.digest,
-                task_contract_digest=str(config["task_contract"]["digest"]),
-                tensorizer_digest=tensorizer_digest,
-                model_kind=str(config["model"]["kind"]),
-                device=device_resolution.as_dict(),
-                config=config,
-            )
         end_time = datetime.now(UTC)
         result["phase_seconds"] = console_reporter.final(result, total_wall_seconds=time.monotonic() - attempt_started)
         transient_completion_evidence: dict[str, Any] = {}
-        if is_transient:
-            if adapter is None or transient_scaling_payload is None:
-                message = "Transient completion requires adapter and scaling evidence."
-                raise AssertionError(message)  # noqa: TRY301
+        if transient_scaling_payload is not None:
             transient_completion_evidence = {
                 "transient_scaling": copy.deepcopy(dict(transient_scaling_payload)),
                 "spatial_view": copy.deepcopy(dict(dataloaders["spatial_view"])),
-                **_terminal_adapter_evidence(adapter),
             }
         # A trial writes no last checkpoint, so its summary names none.
         last_checkpoint_evidence = (
@@ -1711,36 +1438,28 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             "completed_epoch": result["completed_epoch"],
             "global_step": result["global_step"],
             "training_work": dict(result["training_work"]),
-            "training_units": learning.training.loop.unit_evidence(train_sampler),
+            "training_units": dict(result["training_units"]),
             "best_checkpoint": "best_checkpoint.pt",
             **_finished_file_digests(run_dir),
             "best_checkpoint_sha256": common.serialization.file_sha256(common.paths.resolve_best_checkpoint_file(run_dir)),
             **last_checkpoint_evidence,
-            # The producer identity binds the history; a trial without checkpoints is admitted against it in any environment.
+            # The producer identity binds the history, and saved artifacts are read against it in any environment.
             "checkpoint_identity": copy.deepcopy(identity),
             "effective_config_digest": identity["effective_config_digest"],
             "operational_timing": copy.deepcopy(operational_timing),
             "ended_at": end_time.isoformat(),
             "error": None,
             "error_type": None,
-            "teacher_handoff": handoff_manifest,
-            "teacher_handoff_manifest_sha256": (
-                common.serialization.file_sha256(run_dir / "teacher_handoff_manifest.json")
-                if (run_dir / "teacher_handoff_manifest.json").is_file()
-                else None
-            ),
-            "stage_a_handoff": published_handoff,
             **transient_completion_evidence,
             **dict(summary_extra or {}),
-            **caller_evidence,
             **_terminal_budget_evidence(result["budget"]),
             **_ended_attempt_updates(run_dir, runtime_session_id, started=attempt_started, work=attempt_work, budget=budget),
         }
-        _end_run(run_dir, "completed", completed_updates, config=config, budget=budget, b_receipt_binding=b_receipt_binding)
+        transition_run_status(run_dir, "completed", updates=completed_updates)
         tracking_status = "completed"
         tracking_result = result
     except BaseException as error:
-        tracking_status, tracking_error = _failure_status(error, terminal_status_resolver), error
+        tracking_status, tracking_error = _failure_status(error), error
         if saved_last is not None and not started:
             # A continuation that ends before its attempt started changes nothing in the run.
             console_reporter.failure(error, status=tracking_status)
@@ -1763,7 +1482,6 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
             run_dir,
             error,
             status=tracking_status,
-            terminal_evidence=terminal_evidence,
             updates={
                 "started_at": start_time.isoformat(),
                 **ended,
@@ -1772,9 +1490,7 @@ def _execute_prepared_run_locked(  # noqa: C901, PLR0912, PLR0915
                 **({"training_work": {key: durable[key] for key in sorted(learning.training.checkpoint.TRAINING_WORK_KEYS)}} if durable else {}),
             },
         )
-        if tracking_status not in _PRUNED_RUN_STATUSES:
-            # A pruned trial is a normal outcome that its study reports in one line.
-            console_reporter.failure(error, status=tracking_status)
+        console_reporter.failure(error, status=tracking_status)
         raise
     finally:
         if tracker is not None:
@@ -1794,11 +1510,8 @@ def execute_prepared_run(
     config: dict[str, Any],
     *,
     run_dir: Path,
-    event_callback: Callable[[int, dict[str, float]], None] | None = None,
     summary_extra: Mapping[str, Any] | None = None,
     device_resolution: learning.device.DeviceResolution,
-    terminal_status_resolver: Callable[[BaseException], str] | None = None,
-    terminal_evidence: TerminalEvidence | None = None,
 ) -> dict[str, Any]:
     """
     Execute a prepared fresh run under its exclusive writer lease.
@@ -1809,22 +1522,10 @@ def execute_prepared_run(
         Fully resolved config that the prepared run leaf saved as its identity.
     run_dir : pathlib.Path
         Already initialized run leaf whose lifecycle this call exclusively owns.
-    event_callback : Callable[[int, dict[str, float]], None] | None, optional
-        Local authoritative callback invoked with the global step after every
-        training event (validation point, epoch end, budget end), before the
-        optional tracking observer. Validation keys appear at validation points.
     summary_extra : Mapping[str, Any] | None, optional
         Caller-owned facts merged into lifecycle publications.
     device_resolution : learning.device.DeviceResolution
         Concrete service-resolved device and serializable runtime metadata.
-    terminal_status_resolver : Callable[[BaseException], str] | None, optional
-        Caller-owned classifier for failures that are not interrupts. A raise or
-        a status outside the admitted failure statuses publishes ``failed``.
-    terminal_evidence : TerminalEvidence | None, optional
-        Caller-owned facts merged into the terminal summary. Called with
-        ``("completed", result)`` before the completed transition, where a raise
-        fails the run, and with ``(status, error)`` on the failure path, where a
-        raise becomes a note on the error.
 
     Returns
     -------
@@ -1850,7 +1551,7 @@ def execute_prepared_run(
     failure after that is one console warning and never ends the run.
 
     This is a lower-level service for callers that already prepared lifecycle
-    state, an Optuna trial. Normal CLI/notebook launches should prefer
+    state, a trial of a study. Normal CLI/notebook launches should prefer
     :func:`run_experiment`, the only path that continues a run: its admission
     reads the saved config, split and normalizer from the run itself.
 
@@ -1859,11 +1560,8 @@ def execute_prepared_run(
         return _execute_prepared_run_locked(
             config,
             run_dir=run_dir,
-            event_callback=event_callback,
             summary_extra=summary_extra,
             device_resolution=device_resolution,
-            terminal_status_resolver=terminal_status_resolver,
-            terminal_evidence=terminal_evidence,
         )
 
 
@@ -1958,7 +1656,7 @@ def validate_completed_run(run_dir: Path | str) -> dict[str, Any]:
     """
     Validate and return the completed/loadable run contract.
 
-    The run's files must have the digests its terminal summary recorded, and both
+    The run's files must have the digests its terminal summary recorded, and its
     checkpoints the identity its saved config, split and normalizer rebuild. The
     values in the summary are the writer's and are not compared again. This is the
     common gate used by inference and normal artifact generation.
@@ -1983,9 +1681,9 @@ def validate_completed_run(run_dir: Path | str) -> dict[str, Any]:
     -----
     Validation is read-only and loads checkpoints on CPU. It does not acquire a
     writer lease, initialize a runtime device, or repair incompatible artifacts.
-    A finished Optuna trial (its saved config records ``run.layout.trial``) deletes
-    its checkpoints with its final state; it is accepted without them, in any
-    numerical environment, and returns no checkpoint payloads or checkpoint identity.
+    A trial (its saved config records ``run.layout.trial``) never writes a last
+    checkpoint, so its ``last_checkpoint`` is ``None``; its study deletes the best
+    one after the scoring, and from then on the trial is refused here.
 
     """
     return _validate_completed_run(run_dir, purpose="execution")
@@ -2004,7 +1702,7 @@ def validate_finished_run(run_dir: Path | str) -> dict[str, Any]:
         return validate_completed_run(path)
     _require_recorded_digests(path, summary)
     last = common.paths.resolve_last_checkpoint_file(path)
-    # An Optuna trial and a stage that committed no optimizer group have no last checkpoint.
+    # A run that committed no optimizer group has no last checkpoint.
     if summary["last_checkpoint_sha256"] != (common.serialization.cached_file_sha256(last) if last.is_file() else None):
         msg = f"Unsuccessful run last checkpoint digest mismatch: {path}"
         raise RunLifecycleError(msg)
@@ -2027,8 +1725,8 @@ def _validate_completed_run(
     """
     Admit a completed run by its recorded digests and rebuilt identity, for execution or saved artifact reading.
 
-    Saved artifact reading and a trial, which has no checkpoint to load, take the numerical environment from the
-    summary's recorded identity, the rest of which the saved config, split and normalizer must rebuild.
+    Saved artifact reading takes the numerical environment from the summary's recorded identity, the rest of which the
+    saved config, split and normalizer must rebuild.
     """
     path = Path(run_dir)
     _require_completed_status(path)
@@ -2036,9 +1734,9 @@ def _validate_completed_run(
         "best": common.paths.resolve_best_checkpoint_file(path),
         "last": common.paths.resolve_last_checkpoint_file(path),
     }
-    # A finished Optuna trial writes no last checkpoint and deletes its best.
-    trial = _is_trial_run(path)
-    missing = tuple(item for item in common.paths.missing_current_run_files(path) if not (trial and item in checkpoints.values()))
+    missing = list(common.paths.missing_current_run_files(path))
+    if checkpoints["last"] in missing and common.paths.resolve_run_config_path(path) not in missing and is_trial_config(_saved_config(path)):
+        missing.remove(checkpoints.pop("last"))  # a trial never resumes and writes none
     if missing:
         names = ", ".join(item.name for item in missing)
         msg = f"Run is incomplete and not loadable: {path}. Missing: {names}."
@@ -2051,24 +1749,12 @@ def _validate_completed_run(
     normalizer_state = _validate_saved_data_contract(config, split, normalizer_artifact)
     checkpoint = learning.training.checkpoint
     identity = checkpoint.build_checkpoint_identity(config, split_indices, normalizer_sha256=summary["normalizer_sha256"], persisted_config=config)
-    if trial or purpose == "saved_artifacts":
+    if purpose == "saved_artifacts":
         recorded = summary["checkpoint_identity"]
         identity["numerical_environment"] = recorded["numerical_environment"]
         if recorded != identity:
             msg = f"Completed run summary checkpoint identity disagrees with its saved config, split and normalizer: {path}"
             raise RunLifecycleError(msg)
-    result = {
-        "run_dir": path,
-        "summary": summary,
-        "config": config,
-        "split_indices": split_indices,
-        "scientific_run_name": str(config["run"]["name"]),
-        "storage_alias": path.name,
-        "effective_config_digest": identity["effective_config_digest"],
-        "history": json.loads(learning.training.history.history_path(path).read_text(encoding="utf-8")),
-    }
-    if trial:
-        return result
     payloads: dict[str, dict[str, Any]] = {}
     for role, file in checkpoints.items():
         # Checkpoints are deserialized with full pickle support, so the recorded digest is compared before the load.
@@ -2079,38 +1765,43 @@ def _validate_completed_run(
             file,
             expected_identity=identity,
             expected_role=role,
-            payload_kind=checkpoint.best_payload_kind(config) if role == "best" else "full",
-            scheduler_expected=True,
             require_best=True,
             adapter_expected=config["task"] == "transient_drying",
         )
     return {
-        **result,
+        "run_dir": path,
+        "summary": summary,
+        "config": config,
+        "split_indices": split_indices,
+        "scientific_run_name": str(config["run"]["name"]),
+        "storage_alias": path.name,
+        "effective_config_digest": identity["effective_config_digest"],
+        "history": json.loads(learning.training.history.history_path(path).read_text(encoding="utf-8")),
         "normalizer_state": normalizer_state.state_dict(),
         "normalizer_sha256": summary["normalizer_sha256"],
         "checkpoint_identity": identity,
         "best_checkpoint": payloads["best"],
-        "last_checkpoint": payloads["last"],
+        "last_checkpoint": payloads.get("last"),
         "selected_checkpoint_role": "best",
         "selected_checkpoint_epoch": int(payloads["best"]["best_epoch"]),
         "selected_checkpoint_sha256": summary["best_checkpoint_sha256"],
     }
 
 
-def _resume_runtime_config(saved_config: Mapping[str, Any], requested: Mapping[str, Any], *, run_dir: Path) -> dict[str, Any]:
+def _resume_runtime_config(saved_config: Mapping[str, Any], requested: Mapping[str, Any]) -> dict[str, Any]:
     """Return the saved config with the runtime-only values a resume may take from the request."""
     runtime_config = copy.deepcopy(dict(saved_config))
-    if saved_config["run"]["layout"]["stage"] != "single":
-        runtime_config["paths"]["output_root"] = str(common.paths.resolve_config_output_root(saved_config, run_dir))
     runtime_config["run"]["device"] = requested["run"]["device"]
     # Execution only (outside identity): the attempt splits its updates as requested; the summary records it.
     runtime_config["training"]["memory_batch"] = requested["training"]["memory_batch"]
+    if "rollout" in runtime_config["training"]:
+        runtime_config["training"]["rollout"]["memory_batch"] = requested["training"]["rollout"]["memory_batch"]
     return runtime_config
 
 
 def _finished_run_outcome(run_dir: Path, requested: Mapping[str, Any]) -> dict[str, Any] | None:
     """Return the saved outcome of a finished run the request names again, after its admission, and ``None`` for any other leaf."""
-    if not common.paths.resolve_run_summary_path(run_dir).is_file() or read_run_summary(run_dir).get("status") not in _FINISHED_RUN_STATUSES:
+    if not common.paths.resolve_run_summary_path(run_dir).is_file() or read_run_summary(run_dir).get("status") not in FINISHED_RUN_STATUSES:
         return None
     _require_same_run(requested, _saved_config(run_dir), unit=f"Run {run_dir}")
     summary = validate_finished_run(run_dir)["summary"]
@@ -2131,14 +1822,7 @@ def _finished_run_outcome(run_dir: Path, requested: Mapping[str, Any]) -> dict[s
     }
 
 
-def _admit_continuation_locked(
-    run_dir: Path,
-    requested: Mapping[str, Any],
-    *,
-    restart: bool,
-    device_resolution: learning.device.DeviceResolution,
-    matched_receipt: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
+def _admit_continuation_locked(run_dir: Path, requested: Mapping[str, Any], *, restart: bool) -> dict[str, Any] | None:
     """
     Admit an existing unfinished run read-only under its writer lease and return its attempt's arguments.
 
@@ -2159,7 +1843,7 @@ def _admit_continuation_locked(
         raise RunLifecycleError(msg)
     summary = read_run_summary(run_dir)
     status = summary.get("status")
-    if status in _FINISHED_RUN_STATUSES:
+    if status in FINISHED_RUN_STATUSES:
         msg = f"A finished run, also one that diverged before its budget end, is never extended; another budget is another run: {run_dir}"
         raise RunLifecycleError(msg)
     if status not in _UNFINISHED_RUN_STATUSES:
@@ -2172,14 +1856,10 @@ def _admit_continuation_locked(
     if not committed:
         if restart:
             return None
-        msg = (
-            f"Run {run_dir} ended before its first checkpoint, so it has none to continue from; "
-            "its start command (train CONFIG, or its plan for a matched stage) restarts it."
-        )
+        msg = f"Run {run_dir} ended before its first checkpoint, so it has none to continue from; its start command (train CONFIG) restarts it."
         raise RunLifecycleError(msg)
     _require_attempt_history(summary, run_dir)
-    _require_pair_device(requested, device_resolution, sessions=summary["runtime_sessions"], matched_receipt=matched_receipt)
-    runtime_config = _resume_runtime_config(saved_config, requested, run_dir=run_dir)
+    runtime_config = _resume_runtime_config(saved_config, requested)
     split, normalizer_artifact = _read_saved_data_artifacts(run_dir)
     split_indices = split.as_payload()
     _validate_saved_data_contract(saved_config, split, normalizer_artifact)
@@ -2210,8 +1890,6 @@ def _restart_leaf_locked(run_dir: Path, config: Mapping[str, Any], *, summary_ex
         paths.RUN_SPLIT_INDICES_FILENAME,
         paths.RUN_NORMALIZER_FILENAME,
         learning.training.history.history_path(run_dir).name,
-        "teacher_handoff_manifest.json",
-        matched_budget.RECEIPT_NAME,
     }
     folders = {paths.JOB_LOGS_DIRNAME, "wandb"}
     stale: list[Path] = []
@@ -2231,14 +1909,21 @@ def _restart_leaf_locked(run_dir: Path, config: Mapping[str, Any], *, summary_ex
     console.run_admission_event("replaced", previous_status=previous_status, run_dir=str(run_dir))
 
 
+def _fit_memory(config: dict[str, Any], device: torch.device) -> None:
+    """Halve the memory batches of ``config`` until the training fits the card, and refuse one of which a single item does not fit."""
+    # The memory module imports this one.
+    from . import experiments_run_memory as memory  # noqa: PLC0415
+
+    if not memory.fit_memory(config, device):
+        msg = "A single item of this training does not fit the card; train it on a larger one."
+        raise RunLifecycleError(msg)
+
+
 def _run_resolved_experiment(
     requested: dict[str, Any],
     *,
     config_path: Path | str,
     resume: Path | None = None,
-    device_resolution: learning.device.DeviceResolution | None = None,
-    matched_receipt: Mapping[str, Any] | None = None,
-    b_receipt_binding: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Train a resolved experiment in its leaf: start it, continue it, restart it, or report its finished outcome.
@@ -2249,17 +1934,11 @@ def _run_resolved_experiment(
     Parameters
     ----------
     requested : dict[str, Any]
-        Fully resolved configuration of one run or matched stage.
+        Fully resolved configuration of one run.
     config_path : pathlib.Path | str
         Semantic request source recorded in a fresh run's identity evidence.
     resume : pathlib.Path | None, optional
         Existing run directory explicitly continued from ``last_checkpoint.pt``. ``None`` starts the leaf the config names.
-    device_resolution : learning.device.DeviceResolution | None, optional
-        Pre-resolved concrete device shared by a higher-level sequencer when supplied.
-    matched_receipt : Mapping[str, Any] | None, optional
-        B's budget receipt, which a matched A1 trains on.
-    b_receipt_binding : Mapping[str, str] | None, optional
-        Parent identity and A0 handoff digest that a matched B's receipt names.
 
     Returns
     -------
@@ -2278,8 +1957,7 @@ def _run_resolved_experiment(
         If another writer holds the run, or the existing run cannot be continued by this request.
 
     """
-    if device_resolution is None:
-        device_resolution = learning.device.resolve_device(requested["run"]["device"], path="run.device")
+    device_resolution = learning.device.resolve_device(requested["run"]["device"], path="run.device")
     if resume is None:
         run_dir = common.paths.resolve_config_run_dir(requested).resolve()
         finished = _finished_run_outcome(run_dir, requested)
@@ -2291,67 +1969,27 @@ def _run_resolved_experiment(
             msg = f"Resume run directory not found: {run_dir}"
             raise FileNotFoundError(msg)
     with run_writer_lease(run_dir):
+        if device_resolution.device.type == "cuda":
+            _fit_memory(requested, device_resolution.device)
         attempt: dict[str, Any] | None = None
         exists = run_dir.exists()
         if exists:
-            attempt = _admit_continuation_locked(
-                run_dir, requested, restart=resume is None, device_resolution=device_resolution, matched_receipt=matched_receipt
-            )
+            attempt = _admit_continuation_locked(run_dir, requested, restart=resume is None)
             if resume is None:
                 run_registry.ensure_bound(requested, run_dir)
         if attempt is None:
-            _require_pair_device(requested, device_resolution, sessions=None, matched_receipt=matched_receipt)
             summary_extra = {"run_identity": run_identity.run_identity_evidence(requested, config_path=config_path)}
             if exists:
                 _restart_leaf_locked(run_dir, requested, summary_extra=summary_extra)
             else:
                 _prepare_fresh_run_locked(requested, run_dir=run_dir, summary_extra=summary_extra)
             attempt = {"config": requested, "persisted_config": requested, "summary_extra": summary_extra}
-        result = _execute_prepared_run_locked(
-            **attempt,
-            run_dir=run_dir,
-            device_resolution=device_resolution,
-            matched_receipt=matched_receipt,
-            b_receipt_binding=b_receipt_binding,
-        )
+        result = _execute_prepared_run_locked(**attempt, run_dir=run_dir, device_resolution=device_resolution)
     return {"run_dir": run_dir, "result": result, "device_resolution": device_resolution, "task": str(requested["task"])}
 
 
-def _require_pair_device(
-    config: Mapping[str, Any],
-    resolution: learning.device.DeviceResolution,
-    *,
-    sessions: list[Any] | None,
-    matched_receipt: Mapping[str, Any] | None,
-) -> None:
-    """
-    Admit a B or A1 attempt only on its pair's one GPU model, before the attempt changes the run.
-
-    The reported B/A1 time ratio compares one GPU model: A1 trains on its B receipt's device,
-    a resumed B on its earlier attempts' one model. A0 and Optuna trials bind no device, because
-    budgets count supervised transitions, not seconds. Example: B ran on an RTX 6000 Ada, so its A1
-    is refused on an RTX A6000 and admitted on any RTX 6000 Ada. A fresh or restarted B, which has no
-    earlier attempt to match, passes ``sessions=None``.
-    """
-    protocol = config["training"].get("matched_a1_b")
-    role = None if protocol is None else protocol["role"]
-    if role == "a1":
-        if matched_receipt is None:
-            msg = "A matched A1 requires B's supervised-transition receipt."
-            raise RunLifecycleError(msg)
-        expected = dict(matched_receipt["device"])
-    elif role == "b" and sessions is not None:
-        expected = matched_budget.pair_device(sessions)
-    else:
-        return
-    current = transient_handoff.device_evidence(resolution.as_dict())
-    if current != expected:
-        msg = f"A B/A1 pair trains on one GPU model, {expected}; this {role} attempt resolved {current}. Run it on that GPU type."
-        raise RunLifecycleError(msg)
-
-
 def _apply_device_override(raw: dict[str, Any], device: str | None) -> None:
-    """Apply one CLI device policy before authored-plan or single-run resolution."""
+    """Apply one CLI device policy before the config is resolved."""
     if device is None:
         return
     run = raw.get("run")
@@ -2372,151 +2010,16 @@ def _with_output_root(config: Mapping[str, Any], output_root: Path | str | None)
     return resolved
 
 
-def _validate_reusable_stage_a(
-    run_dir: Path,
-    *,
-    requested_a: Mapping[str, Any],
-    requested_b: Mapping[str, Any],
-) -> None:
-    """
-    Admit a completed A leaf only when its training code is current and config and immutable handoff match the plan.
-
-    A diverged A0 with its best eligible checkpoint is completed and branches like one at its budget end;
-    an A0 without an eligible checkpoint is ``unsuccessful`` and refused by :func:`validate_completed_run`.
-    """
-    _require_same_run(requested_a, validate_completed_run(run_dir)["config"], unit=f"A0 {run_dir}")
-    transient_handoff.validate_stage_a_handoff(
-        run_dir / transient_handoff.HANDOFF_DIRECTORY,
-        target_config=requested_b,
-        expected_source_run_name=str(requested_a["run"]["name"]),
-    )
-
-
-def _admit_stage_prerequisites(
-    stage: str,
-    dirs: Mapping[str, Path],
-    *,
-    record: Mapping[str, Any],
-    a0_config: Mapping[str, Any],
-    b_config: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Admit what a matched stage builds on and return what it hands to its run: what B's receipt binds, and for A1 that receipt."""
-    if stage == "a0":
-        return {}
-    _validate_reusable_stage_a(dirs["a0"], requested_a=a0_config, requested_b=b_config)
-    binding = {
-        "parent_identity_sha256": record["parent_identity_sha256"],
-        "a0_handoff_sha256": common.serialization.file_sha256(dirs["a0"] / transient_handoff.HANDOFF_DIRECTORY / "manifest.json"),
-    }
-    if stage == "b":
-        return {"b_receipt_binding": binding}
-    started = common.paths.resolve_run_summary_path(dirs["b"]).is_file()
-    status = read_run_summary(dirs["b"]).get("status") if started else "not started"
-    if status not in _FINISHED_RUN_STATUSES:
-        msg = f"A1 trains the transitions of a finished B, but B has status {status!r}; run its plan with --train-stages b first: {dirs['b']}"
-        raise RunLifecycleError(msg)
-    receipt = matched_budget.load_b_receipt(dirs["b"] / matched_budget.RECEIPT_NAME, **binding, b_run_name=b_config["run"]["name"])
-    return {"matched_receipt": receipt}
-
-
-def _run_transient_matched_plan(
-    raw: dict[str, Any],
-    *,
-    config_path: Path | str,
-    output_root: Path | str | None,
-    train_stages: tuple[str, ...],
-) -> dict[str, Any]:
-    """Run selected A0, B, A1 leaves in order with exact prerequisite admission."""
-    plan = transient_plan.resolve_matched_a1_b_plan(
-        raw,
-        source=config_naming.config_source_from_path(config_path),
-        output_root=output_root,
-    )
-    configs = {name: _with_output_root(plan.stage(name), output_root) for name in ("a0", "b", "a1")}
-    dirs = {name: common.paths.resolve_config_run_dir(config) for name, config in configs.items()}
-    selected = set(train_stages)
-    if not selected or selected.difference(dirs) or len(selected) != len(train_stages):
-        msg = "--train-stages must select one or more distinct a0,b,a1 stages."
-        raise ValueError(msg)
-    device_resolution = learning.device.resolve_device(configs["a0"]["run"]["device"], path="run.device")
-    record = run_identity.build_transient_experiment_record(configs["a0"], configs["b"], stage_a1=configs["a1"], config_path=config_path)
-    # An incompatible existing leaf ends the plan before any stage trains.
-    for name, run_dir in dirs.items():
-        if common.paths.resolve_run_config_path(run_dir).is_file():
-            _require_same_run(configs[name], _saved_config(run_dir), unit=f"Matched stage {name} {run_dir}")
-
-    outcomes: dict[str, dict[str, Any]] = {}
-    for name in ("a0", "b", "a1"):
-        if name not in selected:
-            continue
-        inputs = _admit_stage_prerequisites(name, dirs, record=record, a0_config=configs["a0"], b_config=configs["b"])
-        record_path = run_identity.admit_fresh_transient_experiment_record(record, output_root=configs["a0"]["paths"]["output_root"])
-        outcomes[name] = _run_resolved_experiment(configs[name], config_path=config_path, device_resolution=device_resolution, **inputs)
-        if name == "a0" and outcomes[name]["result"]["best_epoch"] is None:
-            # Only an A0 without an eligible checkpoint is no branch point; a diverged A0 branches from its best eligible one.
-            break
-
-    last_name = next(reversed(outcomes))
-    return {
-        **outcomes[last_name],
-        "stage_runs": dirs,
-        "stage_outcomes": outcomes,
-        "experiment_record": record_path,
-        "training_status": outcomes[last_name]["result"]["status"],
-        # Selected stages a stopped plan never started: the requested comparison was not trained.
-        "unrun_stages": tuple(name for name in ("a0", "b", "a1") if name in selected and name not in outcomes),
-    }
-
-
-def _run_saved_effective_resume(
-    config_path: Path | str,
-    *,
-    resume: Path | str,
-    device: str | None,
-    train_stages: tuple[str, ...] | None,
-) -> dict[str, Any]:
-    """Continue one saved run, or one stage of a matched plan by its parent record, exactly from its own saved config."""
+def _run_saved_effective_resume(config_path: Path | str, *, resume: Path | str, device: str | None) -> dict[str, Any]:
+    """Continue one saved run exactly from its own saved config."""
     run_dir = Path(resume).expanduser().resolve()
     requested = _saved_config(run_dir)
     if is_trial_config(requested):
-        msg = f"Optuna trials are not resumed: {run_dir}. Reopen the study instead; interrupted trials restart as fresh trials."
+        msg = f"Trials are not resumed: {run_dir}. Start their study again instead; it repeats an interrupted draw as a new trial."
         raise RunLifecycleError(msg)
-    # A single run's explicit run_dir stays authoritative after a rename. A stage locates its shared A0 and its pair's
-    # record from its own place in the layout.
-    actual_root = Path(requested["paths"]["output_root"])
-    if requested["run"]["layout"]["stage"] != "single":
-        actual_root = common.paths.resolve_config_output_root(requested, run_dir)
-        requested["paths"]["output_root"] = str(actual_root)
+    # The explicit run_dir stays authoritative after a rename.
     _apply_device_override(requested, device)
-    arm = requested["training"].get("comparison_arm")
-    stage = common.paths.matched_stage(str(requested["run"]["layout"]["stage"]))
-    if train_stages is not None and train_stages != (stage,):
-        msg = "Saved-effective resume selects only its exact saved stage."
-        raise ValueError(msg)
-    stage_runs: dict[str, Path] = {stage: run_dir}
-    inputs: dict[str, Any] = {}
-    if arm in {"b", "a1"}:
-        marker = common.paths.resolve_config_branch_dir(requested, output_root=actual_root) / common.paths.EXPERIMENT_RECORD_FILENAME
-        record = run_identity.load_readonly_transient_experiment_record(marker, experiments_root=actual_root)["record"]
-        stage_runs = {
-            key.removeprefix("stage_"): run_identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=actual_root)
-            for key, child in run_identity.experiment_children(record, requested).items()
-        }
-        if stage_runs[arm] != run_dir:
-            msg = "Saved stage does not identify its immutable parent child."
-            raise RunLifecycleError(msg)
-        inputs = _admit_stage_prerequisites(
-            arm,
-            stage_runs,
-            record=record,
-            a0_config=_saved_config(stage_runs["a0"]),
-            b_config=_saved_config(stage_runs["b"]),
-        )
-    outcome = _run_resolved_experiment(requested, config_path=config_path, resume=run_dir, **inputs)
-    if arm is not None:
-        outcome["stage_runs"] = stage_runs
-        outcome["stage_outcomes"] = {stage: dict(outcome)}
-    return outcome
+    return _run_resolved_experiment(requested, config_path=config_path, resume=run_dir)
 
 
 def run_experiment(
@@ -2525,37 +2028,28 @@ def run_experiment(
     resume: Path | str | None = None,
     device: str | None = None,
     output_root: Path | str | None = None,
-    train_stages: tuple[str, ...] | None = None,
-    epochs: int | None = None,
+    length: int | None = None,
     train_dataset: str | None = None,
-    rollout_length_h: float | None = None,
-    lr_scale: float | None = None,
     revision: str | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
     """
-    Resolve and execute one single-stage experiment or authored matched A0/B/A1 plan.
+    Resolve and execute one experiment.
 
     Parameters
     ----------
     config_path : Path | str
-        Authored single-stage experiment YAML or strict transient matched plan YAML.
+        Authored experiment YAML.
     resume : Path | str | None, optional
-        Explicit existing leaf to resume. Matched plans admit only a selected derived leaf.
+        Explicit existing leaf to resume.
     device : str | None, optional
-        Device-policy override applied before configuration or plan resolution.
+        Device-policy override applied before configuration resolution.
     output_root : Path | str | None, optional
-        Fresh output root shared by all derived plan stages.
-    train_stages : tuple[str, ...] | None, optional
-        Selected matched stage leaves, or all stages by default.
-    epochs : int | None, optional
-        Single-stage epoch budget, or A0's epoch budget K in a matched plan, which also sets B's K x N transitions.
+        Fresh output root.
+    length : int | None, optional
+        Training length replacing ``training.length``: cases in a steady run, supervised transitions in a drying run.
     train_dataset : str | None, optional
         Exact Dataset ID bound before scientific configuration resolution.
-    rollout_length_h : float | None, optional
-        Matched Stage-B rollout window length and stride override in hours, a whole multiple of every model step.
-    lr_scale : float | None, optional
-        Continuation learning-rate factor applied to both B and A1 for a paired sweep.
     revision : str | None, optional
         Label of a deliberately separate output location (``run.revision``) for otherwise identical science.
     seed : int | None, optional
@@ -2564,14 +2058,14 @@ def run_experiment(
     Returns
     -------
     dict[str, Any]
-        Final single-run outcome or the last executed matched stage's outcome.
+        The run's directory, training result, task and device resolution.
 
     Raises
     ------
     RunLifecycleError
         If an existing run cannot be continued by this request, or another process writes it.
     ValueError
-        If an override contradicts a saved-config resume, or ``train_stages`` a single-stage config.
+        If an override contradicts a saved-config resume.
     config_loader.ConfigError
         If YAML or an override violates the semantic experiment schema.
 
@@ -2579,10 +2073,10 @@ def run_experiment(
     if resume is not None and Path(config_path).expanduser().resolve(strict=False) == common.paths.resolve_run_config_path(
         Path(resume).expanduser()
     ).resolve(strict=False):
-        if any(value is not None for value in (epochs, train_dataset, rollout_length_h, lr_scale, revision, seed, output_root)):
+        if any(value is not None for value in (length, train_dataset, revision, seed, output_root)):
             msg = "Saved-effective resume cannot override scientific settings or the output root; it continues its saved config exactly."
             raise ValueError(msg)
-        return _run_saved_effective_resume(config_path, resume=resume, device=device, train_stages=train_stages)
+        return _run_saved_effective_resume(config_path, resume=resume, device=device)
     if resume is not None:
         msg = (
             "--resume continues a saved run from its own saved config only. For an authored config, "
@@ -2590,24 +2084,8 @@ def run_experiment(
         )
         raise ValueError(msg)
     raw_requested = config_loader.apply_training_overrides(
-        config_loader.load_authored_config(config_path),
-        epochs=epochs,
-        train_dataset=train_dataset,
-        rollout_length_h=rollout_length_h,
-        lr_scale=lr_scale,
-        revision=revision,
-        seed=seed,
+        config_loader.load_authored_config(config_path), length=length, train_dataset=train_dataset, revision=revision, seed=seed
     )
     _apply_device_override(raw_requested, device)
-    if transient_plan.is_matched_a1_b_config(raw_requested):
-        return _run_transient_matched_plan(
-            raw_requested,
-            config_path=config_path,
-            output_root=output_root,
-            train_stages=train_stages or ("a0", "b", "a1"),
-        )
-    if train_stages is not None:
-        msg = "--train-stages applies only to explicit matched_a1_b plans."
-        raise ValueError(msg)
     requested = config_loader.resolve_config(raw_requested, source=config_naming.config_source_from_path(config_path))
     return _run_resolved_experiment(_with_output_root(requested, output_root), config_path=config_path)

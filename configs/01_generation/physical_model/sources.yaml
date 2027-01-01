@@ -60,6 +60,7 @@ sources:
   canonical_locator: https://doi.org/10.13031/aea.12460
   alternate_locators:
   - https://www.ars.usda.gov/research/publications/publication/?seqNo115=341302
+  - https://uknowledge.uky.edu/bae_facpub/215
   source_type: journal_article
 - source_key: chickpea_drying
   citation: Cavalcanti-Mata, M. E. R. M., Duarte, M. E. M., Lira, V. V., de Oliveira,

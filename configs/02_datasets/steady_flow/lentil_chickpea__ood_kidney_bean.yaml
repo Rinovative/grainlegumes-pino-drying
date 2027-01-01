@@ -6,7 +6,7 @@ materials:  # Plan order = name order. Counts per design kind, each a power of t
   chickpea: {role: id, train: 512, validation: 64, test: 128, parameter_ood: 32}
   kidney_bean: {role: ood, test: 128}
 generation:
-  seed_base: 9360  # Root of the reduced and smoke plans, apart from the production root 9300, so no production case is seen early; every design seed derives from it, the material and the design kind.
+  seed_base: 1100  # Root of this plan alone, so no case of another plan is seen early; every design seed derives from it, the material and the design kind.
   minimum_success_rate: 0.9  # Per material: stop replacing once the one-sided 95 % upper bound of the success rate falls below this value.
   sources_config: configs/01_generation/physical_model/sources.yaml
   registry_config: configs/01_generation/physical_model/registry.yaml

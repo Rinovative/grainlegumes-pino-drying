@@ -3,7 +3,7 @@
 Responsibilities:
   - Check the summary «k of n selected» for single and multiple choice, observer counts, and single-choice exclusivity
   - Check the architecture grouping and the disabled «Missing metadata» group of the run selector
-  - Check the single-choice run header «Run: <name>», which closes on a pick, and the indent of derived runs
+  - Check the single-choice run header «Run: <name>», which closes on a pick
   - Check the dataset groups, the unavailable group, and the enabled, disabled, and absent pooling switch
 
 Design principles:
@@ -99,31 +99,15 @@ def test_runs_group_by_architecture_and_missing_metadata_stays_disabled() -> Non
 
 
 def test_run_header_names_the_selected_run_for_a_single_choice_and_counts_for_a_multiple_choice() -> None:
-    runs = [selectors.RunOption("FNO · A0 · seed 9", "fno", "a"), selectors.RunOption("FNO · B · seed 9", "fno", "b")]
+    runs = [selectors.RunOption("FNO · seed 9", "fno", "a"), selectors.RunOption("FNO · seed 10", "fno", "b")]
     single = selectors.RunSelector(runs, multiple=False, selected=["a"])
-    assert single.header.summary == "Run: FNO · A0 · seed 9"
+    assert single.header.summary == "Run: FNO · seed 9"
     single.boxes["b"].value = True
-    assert single.header.summary == "Run: FNO · B · seed 9"
+    assert single.header.summary == "Run: FNO · seed 10"
     single.select(["a"])
-    assert single.header.summary == "Run: FNO · A0 · seed 9"
-    assert selectors.RunSelector(runs, multiple=False).header.summary == "Run: FNO · A0 · seed 9"
+    assert single.header.summary == "Run: FNO · seed 9"
+    assert selectors.RunSelector(runs, multiple=False).header.summary == "Run: FNO · seed 10"  # the first in name order
     assert selectors.RunSelector(runs, multiple=True, selected=["a", "b"]).header.summary == "Runs: 2 of 2 selected"
-
-
-def test_a_run_with_a_listed_parent_stands_indented_directly_below_it_and_an_orphan_stands_unindented() -> None:
-    runs = [
-        selectors.RunOption("fno__a0", "fno", "a0"),
-        selectors.RunOption("fno__a0x", "fno", "x"),
-        selectors.RunOption("fno__b-a1__long_suffix__a1", "fno", "a1", parent="a0"),
-        selectors.RunOption("fno__b-a1__long_suffix__b", "fno", "b", parent="a0"),
-        selectors.RunOption("fno__z", "fno", "orphan", parent="missing"),
-    ]
-    selector = selectors.RunSelector(runs, multiple=False)
-    rows = [row for row in cast("widgets.Box", selector.body).children if isinstance(row, widgets.HBox)]
-    margin = {key: next(row.layout.margin for row in rows if row.children == (box,)) for key, box in selector.boxes.items()}
-    assert list(selector.boxes) == ["a0", "a1", "b", "x", "orphan"]
-    indent = f"0 0 0 {selectors._INDENT_PX}px"
-    assert margin == {"a0": None, "a1": indent, "b": indent, "x": None, "orphan": None}
 
 
 def test_close_on_pick_closes_a_single_choice_before_its_observers_run() -> None:

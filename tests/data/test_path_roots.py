@@ -22,35 +22,23 @@ import pytest
 
 from src import common
 
-_PAIR = "b-a1__rollout-8__lrs-1"
-_BUDGET = 40
-_SEED_GROUP = f"seed-9__ep-{_BUDGET}__k-16__sch-cosine"
+_LENGTH = 40
+_SEED_GROUP = f"seed-9__n-{_LENGTH}__k-16__sch-cosine"
 
 
-def _config(
-    output_root: Path,
-    *,
-    stage: str = "a0",
-    branch_id: str | None = None,
-    pair: str | None = None,
-    **layout_update: Any,
-) -> dict[str, Any]:
+def _config(output_root: Path, **layout_update: Any) -> dict[str, Any]:
     layout = {
         "task": "transient_drying",
         "dataset": "lentil-train1",
-        "family": "architecture_comparison",
+        "family": "comparison",
         "config_name": "fno_m12x12_h8_l2",
         "model_label": "fno_m12x12_h8_l2",
         "seed": 9,
         "revision": None,
-        "budget_epochs": _BUDGET,
+        "length": _LENGTH,
         "units_per_update": 16,
         "schedule": "cosine",
-        "stage": stage,
-        "pair": pair,
         "trial": None,
-        "a0_id": "a" * 16,
-        "branch_id": branch_id,
     }
     return {
         "run": {"layout": {**layout, **layout_update}},
@@ -146,58 +134,35 @@ def test_dataset_build_locks_are_qualified_by_task_and_bounded_for_long_names(tm
     assert len(steady.name.encode()) <= 255
 
 
-def test_run_layout_shares_a0_group_and_separates_pairs(tmp_path: Path) -> None:
-    """A0 is shared by the seed group, named by its budget, k and schedule, while every B/A1 pair owns its directory."""
-    output_root = tmp_path / "03_experiments"
-    branch = "b" * 16
-    group = output_root / f"transient_drying/lentil-train1/architecture_comparison/fno_m12x12_h8_l2/{_SEED_GROUP}"
-    other_pair = "b-a1__rollout-8__lrs-0p5"
-
-    def run_dir(stage: str, pair: str | None = None) -> Path:
-        return common.paths.resolve_config_run_dir(_config(output_root, stage=stage, pair=pair, branch_id=None if pair is None else branch))
-
-    assert common.paths.resolve_config_experiment_dir(_config(output_root)) == group
-    assert run_dir("a0") == group / "a0"
-    assert run_dir("b", _PAIR) == group / _PAIR / "b"
-    assert run_dir("a1", _PAIR) == group / _PAIR / "a1"
-    assert run_dir("a1k-512", _PAIR) == group / _PAIR / "a1k-512"  # an A1 with its own k, beside the same B
-    assert run_dir("b", other_pair) == group / other_pair / "b"
-    assert common.paths.resolve_config_branch_dir(_config(output_root, stage="b", pair=_PAIR, branch_id=branch)) == group / _PAIR
-    assert not group.exists()
-
-
-def test_single_run_revision_and_explicit_output_root_override(tmp_path: Path) -> None:
-    """A single-stage run is its seed directory, a revision suffixes it last, and an explicit root takes precedence."""
+def test_run_revision_and_explicit_output_root_override(tmp_path: Path) -> None:
+    """A run is its seed directory, a revision suffixes it last, and an explicit root takes precedence."""
     configured_root = tmp_path / "configured"
     explicit_root = tmp_path / "explicit"
-    config = _config(configured_root, stage="single")
-    seed_dir = f"transient_drying/lentil-train1/architecture_comparison/fno_m12x12_h8_l2/{_SEED_GROUP}"
+    config = _config(configured_root)
+    seed_dir = f"transient_drying/lentil-train1/comparison/fno_m12x12_h8_l2/{_SEED_GROUP}"
 
     assert common.paths.resolve_config_run_dir(config) == configured_root / seed_dir
     assert common.paths.resolve_config_run_dir(config, output_root=explicit_root) == explicit_root / seed_dir
-    revised = _config(configured_root, stage="single", revision="fixed-loss")
+    revised = _config(configured_root, revision="fixed-loss")
     assert common.paths.resolve_config_run_dir(revised) == configured_root / f"{seed_dir}__rev-fixed-loss"
 
 
-@pytest.mark.parametrize("change", [{"budget_epochs": 80}, {"units_per_update": 4}, {"schedule": "reduce-on-plateau"}])
-def test_a_steady_run_with_another_budget_k_or_schedule_is_another_run(tmp_path: Path, change: dict[str, Any]) -> None:
-    """Budget, k and schedule name every run, a steady one included, so another value never lands in the same directory."""
-    steady = {"task": "steady_flow", "stage": "single"}
-
-    assert common.paths.resolve_config_run_dir(_config(tmp_path, **steady)).name == _SEED_GROUP
-    assert common.paths.resolve_config_run_dir(_config(tmp_path, **steady, **change)).name != _SEED_GROUP
+@pytest.mark.parametrize("change", [{"length": 80}, {"units_per_update": 4}, {"schedule": "reduce-on-plateau"}])
+def test_a_run_with_another_length_k_or_schedule_is_another_run(tmp_path: Path, change: dict[str, Any]) -> None:
+    """Length, k and schedule name every run, so another value never lands in the same directory."""
+    assert common.paths.resolve_config_run_dir(_config(tmp_path)).name == _SEED_GROUP
+    assert common.paths.resolve_config_run_dir(_config(tmp_path, **change)).name != _SEED_GROUP
 
 
 def test_trial_layout_and_study_directory_follow_the_dataset_and_revision(tmp_path: Path) -> None:
-    """Trials live in their study directory, named by the study's epoch budget and followed by its revision suffix."""
-    trial = "0007__fno_m12x12_h8_l2__lr-1em3"
-    config = _config(tmp_path, stage="single", family="optuna", config_name="fno_search", trial=trial, revision="long")
-    study = tmp_path / f"transient_drying/lentil-train1/optuna/fno_search__ep-{_BUDGET}__rev-long"
+    """Trials live in the directory of their study, whatever their length, and its revision suffixes the name."""
+    trial = "0007__fno_m12x12_h8_l2"
+    config = _config(tmp_path, family="optuna", config_name="fno_part-1_share-1-8", trial=trial, revision="long")
+    study = tmp_path / "transient_drying/lentil-train1/optuna/fno_part-1_share-1-8__rev-long"
 
-    assert common.paths.resolve_study_dir("transient_drying", "lentil-train1", "fno_search", _BUDGET, "long", output_root=tmp_path) == study
-    unrevised = common.paths.resolve_study_dir("transient_drying", "lentil-train1", "fno_search", _BUDGET, output_root=tmp_path)
-    assert unrevised == study.with_name(f"fno_search__ep-{_BUDGET}")
-    assert common.paths.resolve_study_dir("transient_drying", "lentil-train1", "fno_search", _BUDGET + 1, output_root=tmp_path) != unrevised
+    assert common.paths.resolve_study_dir("transient_drying", "lentil-train1", "fno_part-1_share-1-8", "long", output_root=tmp_path) == study
+    unrevised = common.paths.resolve_study_dir("transient_drying", "lentil-train1", "fno_part-1_share-1-8", output_root=tmp_path)
+    assert unrevised == study.with_name("fno_part-1_share-1-8")
     assert common.paths.resolve_config_run_dir(config) == study / "trials" / trial
     assert common.paths.resolve_config_output_root(config, study / "trials" / trial) == tmp_path
 
@@ -218,14 +183,11 @@ def test_dataset_and_generation_resolvers_reject_unsafe_names(tmp_path: Path, na
     ("layout_update", "message"),
     [
         ({"family": "../escape"}, "single non-empty path component"),
-        ({"a0_id": "A" * 16}, "lowercase 16-character content identity"),
-        ({"stage": "b", "pair": _PAIR}, "Only B and A1 carry a pair and a branch identity"),
-        ({"stage": "a1k-0"}, "must be a0, b, a1, a1k-<k> or single"),
-        ({"family": "optuna"}, "Only single-stage runs of family 'optuna'"),
-        ({"budget_epochs": 0}, "positive integer"),
+        ({"family": "optuna"}, "family 'optuna'"),
+        ({"length": 0}, "positive integer"),
     ],
 )
-def test_run_layout_rejects_invalid_identity_and_stage_combinations(
+def test_run_layout_rejects_an_invalid_identity(
     tmp_path: Path,
     layout_update: dict[str, Any],
     message: str,
@@ -239,7 +201,7 @@ def test_run_layout_rejects_invalid_identity_and_stage_combinations(
 
 
 def test_run_layout_requires_the_exact_contract_keys(tmp_path: Path) -> None:
-    """Extra or missing layout fields cannot silently alter saved-run identity; an earlier layout without its schedule is refused."""
+    """Extra or missing layout fields cannot silently alter saved-run identity."""
     missing, extra = _config(tmp_path), _config(tmp_path, dataset_id="unused")
     missing["run"]["layout"].pop("schedule")
     for config in (missing, extra):
@@ -265,19 +227,10 @@ def test_run_layout_requires_resolved_output_root() -> None:
         common.paths.resolve_config_run_dir(config)
 
 
-def test_physical_layout_root_locates_pair_records_and_refuses_another_layout(tmp_path: Path) -> None:
-    """Declared suffixes locate actual roots without assuming a fixed parent depth."""
-    root = tmp_path / "experiments" / "elsewhere"
-    config = _config(root, stage="b", branch_id="b" * 16, pair=_PAIR)
-    run_dir = common.paths.resolve_config_run_dir(config)
-    run_dir.mkdir(parents=True)
-    assert common.paths.resolve_config_output_root(config, run_dir) == root
-    marker = run_dir.parent / "experiment.json"
-    marker.write_text("{}")
-    assert common.paths.resolve_experiment_record_root(marker, config["run"]["layout"], experiments_root=tmp_path / "experiments") == root
-    shared_a0 = marker.parent / ".." / "a0"
-    a0_config = _config(root)
-    shared_a0.resolve().mkdir(parents=True)
-    assert common.paths.resolve_config_output_root(a0_config, shared_a0) == root
-    with pytest.raises(ValueError, match=r"layout|suffix"):
-        common.paths.resolve_config_output_root(config, root / "unrelated" / "b")
+def test_physical_layout_root_is_recovered_and_another_layout_refused(tmp_path: Path) -> None:
+    """The declared suffix locates the actual root, wherever the run lies, without assuming a fixed parent depth."""
+    config, moved = _config(tmp_path / "saved"), tmp_path / "elsewhere"
+    run_dir = common.paths.resolve_config_run_dir(config, output_root=moved)
+    assert common.paths.resolve_config_output_root(config, run_dir) == moved
+    with pytest.raises(ValueError, match="contradicts its declared layout"):
+        common.paths.resolve_config_output_root(config, run_dir.with_name("unrelated"))

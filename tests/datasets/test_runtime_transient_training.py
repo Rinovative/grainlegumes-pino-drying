@@ -4,12 +4,14 @@ Responsibilities:
   - Check that the persisted Dataset contract names the tensors a runtime item carries
   - Check pairs at every origin, disjoint complete offset chains, chain-bound windows, boundary rows, and the absence
     of the regular tail and the exact stop as transitions on a quarter-hour Dataset viewed at 0.25, 0.5 and 1 h
-  - Check N over several steps, unique sample ids, step-homogeneous microbatches, and per-step loader evidence
-  - Check refused steps, sampling durations and views, refused views that lose a validation case or every Train unit
-    at a step, zero-offset validation trajectories, the step-independent stored-case view, and view-preserving case
+  - Check the pairs of several steps, unique sample ids, step-homogeneous microbatches, and the units each sampling counts
+  - Check refused steps, sampling durations and views, refused views that lose a case or every Train unit at a
+    step, zero-offset validation trajectories, the step-independent stored-case view, and view-preserving case
     selection
   - Check that HDF5 and PT-shard runtimes materialize the same items and stored cases from one published hourly
-    package and from one published quarter-hour package at two steps on a strided grid
+    package and from one published quarter-hour package at two steps on a strided grid, and that an item on every n-th
+    node is that of the coarser view
+  - Check that the Train loader reads ahead in order in one thread that ends with the iteration
   - Check design-kind partitions, Train subsets, spatial views, loaders, and the step-independent opening of
     material-OOD Datasets after their declared assignments
 
@@ -31,6 +33,7 @@ import dataclasses
 import hashlib
 import os
 import pickle
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -41,15 +44,16 @@ import yaml
 from support import generation_fixtures
 from support.generation_fixtures import successful_source_case
 from support.scaling import tensorizer_spec
+from support.synthetic_task import UnitItems
 from support.transient_package import assert_same_stored_case, patch_dataset_producer_evidence, read_source_case
-from torch.utils.data import TensorDataset
+from torch.utils.data import Dataset
 
 from src import common, domain, generation
 from src.datasets.contracts import dataset_contracts_identity as identity
 from src.datasets.contracts import dataset_contracts_partition as partition
 from src.datasets.contracts import dataset_contracts_transient as transient_contract
 from src.datasets.contracts import dataset_contracts_views as views
-from src.datasets.contracts.dataset_contracts_transient import EVALUATION_SAMPLING, TransientSamplingSpec, consecutive_windows, rollout_windows
+from src.datasets.contracts.dataset_contracts_transient import EVALUATION_SAMPLING, TransientSamplingSpec
 from src.datasets.packages import dataset_packages_builder as builder
 from src.datasets.packages import dataset_packages_selection as selection
 from src.datasets.packages import dataset_packages_trajectory as trajectory
@@ -83,11 +87,11 @@ _SCHEDULE = np.asarray([[0.0, 290.0, 0.010], [0.5, 320.0, 0.012], [1.0, 330.0, 0
 _T_AMB = 293.0
 # Case "a" holds 0 to 2.5 h and an exact stop at 2.6 h; case "b" ends regularly at 2 h.
 _STORED = {"a": (11, 2.6), "b": (9, None)}
-# In-memory Datasets by ID: stored interval and cases. "roles" holds one quarter-hour case per ID role and "hourly"
-# one held-out case on another stored clock, for the training-loader assembly.
+# In-memory Datasets by ID: stored interval and cases. "roles" holds one quarter-hour case per ID role, four for validation
+# and a test case too short for any step, and "hourly" one held-out case on another stored clock, for the training-loader assembly.
 _DATASETS: dict[str, tuple[float, dict[str, tuple[int, float | None]]]] = {
     "quarter": (_INTERVAL, _STORED),
-    "roles": (_INTERVAL, {"t": (9, None), "v": (9, None), "s": (9, None)}),
+    "roles": (_INTERVAL, {**dict.fromkeys(("t", "v0", "v1", "v2", "v3"), (9, None)), "s": (1, None)}),
     "hourly": (1.0, {"w": (3, None)}),
 }
 _ONE_STEP = TransientSamplingSpec(mode="one_step_transition")
@@ -116,6 +120,7 @@ def _case_payload(case_index: int, record: dict[str, Any]) -> dict[str, Any]:
         "case_index": case_index,
         "case_record": copy.deepcopy(record),
         "states": states,
+        "views": {},
         "state_time": torch.arange(count, dtype=torch.float64) * record["stored_interval_h"],
         "static": torch.zeros(7, 3, 3),
         "scalars": torch.zeros(9),
@@ -285,8 +290,7 @@ def test_pairs_start_at_every_stored_state_and_never_reach_the_tail_or_the_exact
     dataset = quarter_hour(time_steps_h=(step,))
     stride = round(step / _INTERVAL)
     counts = {case_index: _STORED[case_id][0] for case_index, case_id in enumerate(_STORED)}
-    assert dataset.pair_counts() == {step: sum(count - stride for count in counts.values())}
-    assert len(dataset) == dataset.unit_counts()[step] == dataset.pair_counts()[step]
+    assert len(dataset) == sum(count - stride for count in counts.values())
     for case_index, count in counts.items():
         starts = [reference.positions[0] for reference in dataset.item_references if reference.case_index == case_index]
         assert starts == list(range(count - stride))
@@ -308,7 +312,7 @@ def test_pairs_start_at_every_stored_state_and_never_reach_the_tail_or_the_exact
 
 
 def test_chains_are_disjoint_and_complete_and_windows_never_cross_them(quarter_hour: Callable[..., transient.TransientPTShardDataset]) -> None:
-    """At 1 h case a forms four offset chains; their pairs are exactly the one-step pairs, and every window stays on one chain."""
+    """At 1 h case a forms four offset chains; chains and windows hold the one-step pairs once each, and every window stays on one chain."""
     one_step = set(_pairs(quarter_hour(time_steps_h=(1.0,))))
     trajectories = quarter_hour(TransientSamplingSpec(mode="trajectory"), time_steps_h=(1.0,))
     chained = _pairs(trajectories)
@@ -323,62 +327,44 @@ def test_chains_are_disjoint_and_complete_and_windows_never_cross_them(quarter_h
     assert item["boundary"].shape == (2, 7)
     assert item["time"]["dt"].tolist() == [1.0, 1.0]
 
-    sampling = TransientSamplingSpec(mode="rollout_window", rollout_length_h=1.0, window_stride_h=0.5, window_offset_h=0.0)
+    sampling = TransientSamplingSpec(mode="rollout_window", rollout_length_h=1.0)
     for step in (0.25, 0.5):
         windows = quarter_hour(sampling, time_steps_h=(step,))
         stride = round(step / _INTERVAL)
         for reference in windows.item_references:
             assert all(later - earlier == stride for earlier, later in zip(reference.positions, reference.positions[1:], strict=False))
             assert reference.positions[0] % stride == reference.chain_offset
-        assert set(_pairs(windows)) == set(_pairs(quarter_hour(time_steps_h=(step,))))
+        assert sorted(_pairs(windows)) == sorted(_pairs(quarter_hour(time_steps_h=(step,))))
         sample_ids = [windows._sample_id(reference) for reference in windows.item_references]
         assert len(sample_ids) == len(set(sample_ids))
 
 
-def test_window_kernels_end_align_and_keep_short_chains() -> None:
-    """End-aligned B windows overlap their predecessor at the chain end; a chain shorter than the window forms one window."""
-    assert rollout_windows(168, rollout_length=32, window_stride=32, window_offset=0) == (
-        (0, 32), (32, 32), (64, 32), (96, 32), (128, 32), (136, 32),
-    )  # fmt: skip
-    assert rollout_windows(20, rollout_length=32, window_stride=32, window_offset=0) == ((0, 20),)
-    assert consecutive_windows(70, window=32) == ((0, 32), (32, 32), (64, 6))
-
-
-def test_a_multi_step_view_sums_pairs_over_steps_and_keeps_microbatches_on_one_step(
+def test_a_multi_step_view_holds_the_pairs_of_every_step_and_keeps_microbatches_on_one_step(
     quarter_hour: Callable[..., transient.TransientPTShardDataset],
 ) -> None:
     """
-    N of a 0.25 h and 1 h run is the pairs of both steps; sample ids stay unique across steps and offsets.
+    A 0.25 h and 1 h view holds the pairs of both steps; sample ids stay unique across steps and offsets.
 
-    Whole chains of both steps share one sampler, whose microbatches hold one ``(step, calls)`` key; a
-    Train subset keeps the full role's N, and the loader evidence names pairs and units per step.
+    One sampler counts whole chains of both steps as single units and rollout windows in transitions; a
+    microbatch holds chains of one step, longest first.
     """
     one_step = quarter_hour(time_steps_h=(0.25, 1.0))
-    assert one_step.pair_counts() == {0.25: 10 + 8, 1.0: 7 + 5}
-    assert len(one_step) == 30
+    assert len(one_step) == (10 + 8) + (7 + 5)
     sample_ids = [one_step._sample_id(reference) for reference in one_step.item_references]
     assert len(set(sample_ids)) == len(sample_ids)
 
     sampling = TransientSamplingSpec(mode="trajectory", rollout_length_h=2.0)
     chains = quarter_hour(sampling, time_steps_h=(0.25, 1.0))
-    sampler = training._unit_sampler(chains, full_set=chains, units_per_update=8, memory_batch=4, seed=0)
-    assert (sampler.full_set_units, sampler.full_set_transitions) == (len(chains), 30)
+    sampler = training._unit_sampler(chains, units_per_update=8, memory_batch=4, seed=0)
+    assert (sampler.unit_kind, sampler.size) == ("trajectory", len(chains))
     assert set(chains.item_unit_keys()) == {(0.25, 10), (0.25, 8), (1.0, 2), (1.0, 1)}
     sampler.begin_epoch(0)
-    for group in sampler.groups():
-        assert all(len({group.keys[position] for position in batch}) == 1 for batch in group.microbatches)
-    subset = transient.select_transient_cases(quarter_hour(sampling, time_steps_h=(0.25, 1.0)), ("b",))
-    assert training._unit_sampler(subset, full_set=chains, units_per_update=1, memory_batch=1, seed=0).full_set_transitions == 30
-    evidence = training._temporal_view(subset, chains)
-    assert evidence["time_steps_h"] == [0.25, 1.0]
-    assert evidence["steps"][1] == {
-        "time_step_h": 1.0,
-        "stride": 4,
-        "train_pairs": 5,
-        "train_units": 4,
-        "full_train_pairs": 12,
-        "full_train_units": 8,
-    }
+    planned = [[(group.keys[p][0], group.lengths[p]) for p in batch] for group in sampler.groups(30) for batch in group.microbatches]  # type: ignore[index]
+    assert all(len({step for step, _ in batch}) == 1 and batch == sorted(batch, reverse=True) for batch in planned)
+    assert max(len(set(batch)) for batch in planned) > 1  # chains of different length share a microbatch
+    windows = quarter_hour(TransientSamplingSpec(mode="rollout_window", rollout_length_h=2.0), time_steps_h=(0.25, 1.0))
+    counted = training._unit_sampler(windows, units_per_update=8, memory_batch=4, seed=0)
+    assert (counted.unit_kind, counted.size) == ("transition", 30)
 
 
 def test_validation_views_hold_one_zero_offset_trajectory_per_case_and_step(quarter_hour: Callable[..., transient.TransientPTShardDataset]) -> None:
@@ -390,22 +376,20 @@ def test_validation_views_hold_one_zero_offset_trajectory_per_case_and_step(quar
         for step in (0.25, 0.5, 1.0)
     ]
     assert {reference.chain_offset for reference in validation.item_references} == {0}
-    assert training._batch_keys(validation) == validation.item_unit_keys()
 
 
-def test_views_refuse_a_step_that_drops_a_validation_case_or_every_train_unit(quarter_hour: Callable[..., transient.TransientPTShardDataset]) -> None:
+def test_a_case_takes_part_at_the_steps_that_fit_into_it(quarter_hour: Callable[..., transient.TransientPTShardDataset]) -> None:
     """
-    Case b ends at 2 h, so a 2.5 h step holds no transition of it, and no view loses it silently.
+    Case b ends at 2 h, so a 2.5 h step holds no transition of it: b takes part at 0.25 h alone, and the view counts it.
 
-    A zero-offset view needs every selected case at every step, else b would drop out of the 2.5 h validation
-    metric; a Train view of b alone has no unit at 2.5 h. Both refusals name the cases and steps, while a Train
-    view of both cases keeps the 2.5 h unit of case a.
+    A view whose cases all end before a step is refused, else that step would silently miss from training or validation.
     """
-    with pytest.raises(ValueError, match=r"cases shorter than a step: 2\.5 h: \['b'\]"):
-        quarter_hour(EVALUATION_SAMPLING, time_steps_h=(0.25, 2.5), chain_view="zero_offset")
+    for sampling, chain_view in ((_ONE_STEP, "every_offset"), (EVALUATION_SAMPLING, "zero_offset")):
+        view = quarter_hour(sampling, time_steps_h=(0.25, 2.5), chain_view=chain_view)
+        assert {(reference.case_index, reference.time_step_h) for reference in view.item_references} == {(0, 0.25), (0, 2.5), (1, 0.25)}
+        assert view.short_cases == {2.5: 1}
     with pytest.raises(ValueError, match=r"cases \['b'\] of Dataset 'quarter' form no one_step_transition item at the model steps \[2\.5\] h"):
         quarter_hour(time_steps_h=(0.25, 2.5), case_ids=("b",))
-    assert quarter_hour(time_steps_h=(0.25, 2.5)).unit_counts() == {0.25: 18, 2.5: 1}
 
 
 @pytest.mark.parametrize(
@@ -559,6 +543,30 @@ def test_hdf5_and_pt_runtimes_serve_the_same_items_and_stored_cases(
             view.close()
 
 
+def test_an_item_asked_for_on_a_coarser_grid_is_the_item_of_that_grids_view(transient_package: dict[str, Any]) -> None:
+    """Grid 5 gives the item of the view at stride 5, from the full grid and from one it is no multiple of; 2 does not tile the 16 x 16 grid."""
+
+    def view(stride: int) -> transient.TransientPTShardDataset:
+        request = factory.DatasetRequest(
+            dataset_id=transient_package["train_dataset"],
+            dataset_view="transient_drying",
+            transient_sampling=_ONE_STEP,
+            storage_root=transient_package["root"],
+            spatial_stride=stride,
+            time_steps_h=(1.0,),
+        )
+        return cast("transient.TransientPTShardDataset", factory.create_dataset(request))
+
+    for stride in (1, 3):
+        observed, expected = view(stride)[(1, 5)], view(5)[1]
+        assert observed["metadata"] == expected["metadata"]
+        assert expected["state"].shape[1:] == (4, 4)
+        for key in ("state", "next_state", "static"):
+            assert torch.equal(observed[key], expected[key])
+    with pytest.raises(ValueError, match="does not tile"):
+        view(1)[(0, 2)]
+
+
 def test_partition_follows_the_design_kinds_in_source_order() -> None:
     """Each case's role is its material role and design kind; Train keeps source order; validation rebuilds and compares."""
     value = partition.build_fixed_partition(tuple(_CASES), material_by_case=_MATERIALS, design_kind_by_case=_KINDS, material_roles=_ROLES)
@@ -636,13 +644,60 @@ def test_boundary_preserving_spatial_view_resolves_canonical_grid() -> None:
 
 
 def test_transient_loader_workers_preserve_order_and_runtime_flags() -> None:
-    """A loader with one persistent worker keeps the item order and the configured runtime flags."""
+    """A loader with one persistent worker keeps the sampler's item order and the configured runtime flags."""
     settings = training.factory.LoaderSettings(batch_size=2, num_workers=1, pin_memory=True, persistent_workers=True)
-    loader = training._loader(TensorDataset(torch.arange(6)), settings, batches=None, loader_seed=11, worker_seed=12)
+    sampler = training.units.UnitSampler(unit_kind="transition", cases=range(6), keys=None, units_per_update=2, memory_batch=2, seed=0)
+    sampler.begin_epoch(0)
+    sampler.groups(6)
+    loader = training._loader(cast("Any", UnitItems(range(6))), settings, sampler=sampler, loader_seed=11, worker_seed=12)
 
-    assert torch.cat([batch[0] for batch in loader]).tolist() == list(range(6))
+    assert torch.cat(list(loader)).tolist() == [item for item, _, _ in sampler.order]
     assert (loader.num_workers, loader.pin_memory, loader.persistent_workers) == (1, True, True)
     cast("Any", loader._iterator)._shutdown_workers()
+
+
+class _TracedItems(Dataset[int]):
+    """Return the index of each pair, note it with the loading thread, and fail at the index ``bad``."""
+
+    def __init__(self, bad: int = -1) -> None:
+        self.bad = bad
+        self.loaded: list[tuple[int, str]] = []
+
+    def __getitem__(self, pair: tuple[int, int]) -> int:
+        index, _grid = pair
+        self.loaded.append((index, threading.current_thread().name))
+        if index == self.bad:
+            message = "damaged item"
+            raise OSError(message)
+        return index
+
+
+def test_the_train_loader_reads_ahead_in_order_and_leaves_neither_a_thread_nor_a_moved_sampler() -> None:
+    """Batches load in one background thread in the sampler's order, a damaged item fails at its own batch, and stopping early ends the thread."""
+    sampler = training.units.UnitSampler(unit_kind="case", cases=range(8), keys=None, units_per_update=1, memory_batch=1, seed=0)
+    sampler.begin_epoch(0)
+    sampler.groups(8)
+    state, order = sampler.state_dict(), [item for item, _, _ in sampler.order]
+
+    def threads() -> set[str]:
+        return {thread.name for thread in threading.enumerate()} & {name for _, name in items.loaded}
+
+    items = _TracedItems()
+    iterator = cast("Any", iter(factory.make_data_loader(items, factory.LoaderSettings(), batches=sampler)))
+    assert int(next(iterator)) == order[0]
+    assert len(threads()) == 1
+    assert threading.current_thread().name not in threads()
+    iterator.close()
+    assert not threads()
+    assert [index for index, _ in items.loaded] == order[: len(items.loaded)]
+    assert len(items.loaded) <= 1 + factory._READ_AHEAD_BATCHES
+    assert sampler.state_dict() == state
+
+    items, received = _TracedItems(bad=order[4]), []
+    with pytest.raises(OSError, match="damaged item"):
+        received.extend(int(batch) for batch in factory.make_data_loader(items, factory.LoaderSettings(), batches=sampler))
+    assert received == order[:4]
+    assert not threads()
 
 
 def _binding(dataset_id: str, kinds: dict[str, str], materials: dict[str, str], roles: dict[str, str]) -> identity.ManifestBinding:
@@ -668,11 +723,14 @@ def test_material_ood_datasets_open_step_independently_after_their_assignments(
     An hourly material-OOD Dataset gives its split, leakage and grid evidence to a quarter-hour run.
 
     The OOD Dataset opens after the declared assignments as a stored-case view without steps, so its own stored clock
-    never gates the run; the Train Dataset opens at the run's steps once for Train items and once on its validation
-    cases for zero-offset trajectories. The split is resolved with the OOD part before any loader exists.
+    never gates the run. The Train Dataset opens without steps for its roles, so the test case that ends before the step
+    does not gate the run either, and at the run's steps once on the Train cases and once on the checkpoint cases (here one
+    of the two choosing ones) for zero-offset trajectories. The split, resolved before any loader exists, names the whole half.
     """
+    monkeypatch.setattr(partition, "CHECKPOINT_CASES_PER_MATERIAL", 1)
+    kinds = {"t": "train", **dict.fromkeys(("v0", "v1", "v2", "v3"), "validation"), "s": "test"}
     bindings = {
-        "roles": _binding("roles", {"t": "train", "v": "validation", "s": "test"}, dict.fromkeys(("t", "v", "s"), "lentil"), {"lentil": "id"}),
+        "roles": _binding("roles", kinds, dict.fromkeys(kinds, "lentil"), {"lentil": "id"}),
         "hourly": _binding("hourly", {"w": "test"}, {"w": "wheat"}, {"wheat": "ood"}),
     }
     events: list[tuple[Any, ...]] = []
@@ -715,8 +773,9 @@ def test_material_ood_datasets_open_step_independently_after_their_assignments(
             split_persist_callback=persist,
         )
     assert events == [
-        ("open", "roles", (0.25,), "every_offset", None),
-        ("open", "roles", (0.25,), "zero_offset", ("v",)),
+        ("open", "roles", None, "every_offset", None),
+        ("open", "roles", (0.25,), "every_offset", ("t",)),
+        ("open", "roles", (0.25,), "zero_offset", ("v0",)),
         ("assignments", "transient_drying", "roles", ("hourly",), "in-memory"),
         ("open", "hourly", None, "every_offset", None),
     ]
@@ -724,3 +783,5 @@ def test_material_ood_datasets_open_step_independently_after_their_assignments(
     assert [part["dataset_id"] for part in split["dataset_identity"]["material_ood"]] == ["hourly"]
     assert split["roles"]["material_ood"]["parts"][0]["case_ids"] == ["w"]
     assert split["roles"]["train"]["case_ids"] == ["t"]
+    assert split["roles"]["validation"]["case_ids"] == ["v0", "v1"]
+    assert split["roles"]["confirmation"]["case_ids"] == ["v2", "v3"]

@@ -5,7 +5,9 @@ Provides:
 - checks: component-check, training-inspection and training-plot entries
 - entries: the entry contract, the base types and the scratch folder of synthetic inputs
 - evaluation: steady evaluation entries
+- heating: heating plan entries
 - inputs: generation-input and Dataset EDA entries
+- overview: entries of the overview of all finished networks
 - panel: entry collection, lookup and the catalog panel
 - transient: transient evaluation and transient Dataset EDA entries
 
@@ -23,7 +25,9 @@ if TYPE_CHECKING:
     from . import analysis_catalog_checks as checks
     from . import analysis_catalog_entries as entries
     from . import analysis_catalog_evaluation as evaluation
+    from . import analysis_catalog_heating as heating
     from . import analysis_catalog_inputs as inputs
+    from . import analysis_catalog_overview as overview
     from . import analysis_catalog_panel as panel
     from . import analysis_catalog_transient as transient
 
@@ -31,11 +35,13 @@ _MODULES = {
     "checks": "analysis_catalog_checks",
     "entries": "analysis_catalog_entries",
     "evaluation": "analysis_catalog_evaluation",
+    "heating": "analysis_catalog_heating",
     "inputs": "analysis_catalog_inputs",
+    "overview": "analysis_catalog_overview",
     "panel": "analysis_catalog_panel",
     "transient": "analysis_catalog_transient",
 }
-__all__ = ["checks", "entries", "evaluation", "inputs", "panel", "transient"]
+__all__ = ["checks", "entries", "evaluation", "heating", "inputs", "overview", "panel", "transient"]
 
 
 def __getattr__(name: str) -> object:

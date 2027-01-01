@@ -1,4 +1,4 @@
-"""Perturb the teacher-forced start states of transient A0 training with smooth random fields.
+"""Perturb the teacher-forced start states of the normal part of a drying training with smooth random fields.
 
 Responsibilities:
   - Fit the Train standard deviation of every state channel's one-step increment at each trained model step
@@ -7,12 +7,12 @@ Responsibilities:
   - Keep the perturbed relative humidity and water inside their physical bounds
 
 Design principles:
-  - A unit's fields depend only on its own seed, so the memory microbatch split cannot change them
+  - A unit's fields depend only on its own seed and length, so the memory microbatch split and its padding cannot change them
   - Only what the model is fed is perturbed; the targets stay the stored next states, so the model learns to correct
   - The fit sees the selected Train cases only, each with equal weight
 
 This module does NOT:
-  - Perturb validation, inference, B or A1
+  - Perturb validation, inference or the rollout part
   - Assemble model inputs or compute losses
 """
 
@@ -83,12 +83,12 @@ def _smooth_fields(amplitudes: torch.Tensor, *, height: int, width: int) -> torc
 
 class StartStateNoise:
     """
-    Own the start-state perturbation of one A0 stage and its random stream, which the training adapter saves.
+    Own the start-state perturbation of one training and its random stream, which the training adapter saves.
 
     Parameters
     ----------
     strength : float
-        ``training.a0.start_state_noise``, the positive factor on the increment deviation.
+        ``training.start_state_noise``, the positive factor on the increment deviation.
     increment_std : Mapping[float, Sequence[float]]
         Result of :func:`fit_increment_std` for the run's Train cases and model steps.
     seed : int
@@ -106,7 +106,7 @@ class StartStateNoise:
         """Return the field seeds of one update group's units in group order."""
         return tuple(torch.randint(_SEED_LIMIT, (units,), generator=self.generator).tolist())
 
-    def perturb(self, states: torch.Tensor, *, seeds: Sequence[int], step_h: float) -> torch.Tensor:
+    def perturb(self, states: torch.Tensor, *, lengths: Sequence[int], seeds: Sequence[int], steps_h: Sequence[float]) -> torch.Tensor:
         """
         Return the perturbed start states of whole units.
 
@@ -114,10 +114,12 @@ class StartStateNoise:
         ----------
         states : torch.Tensor
             Stored start states ``[U, L, 4, Y, X]``; every transition gets its own four fields.
+        lengths : Sequence[int]
+            Transitions of every unit, the longest ``L``. The states after them are padding and get an arbitrary field.
         seeds : Sequence[int]
             One drawn seed per unit.
-        step_h : float
-            The units' model step in hours.
+        steps_h : Sequence[float]
+            Model step of every unit in hours.
 
         Returns
         -------
@@ -125,10 +127,14 @@ class StartStateNoise:
             New tensor with ``phi`` in [0, 1] and non-negative ``w_surf`` and ``w_int``.
 
         """
-        length, channels, height, width = states.shape[1:]
-        shape = (length, channels, _MODES, _MODES)
-        amplitudes = torch.stack([torch.randn(shape, generator=torch.Generator().manual_seed(seed)) for seed in seeds]).to(states)
-        deviation = states.new_tensor(self.increment_std[step_h]).view(-1, 1, 1)
+        channels, height, width = states.shape[2:]
+        # A unit draws exactly its own length: torch's last normals of a draw depend on the size of the whole draw.
+        drawn = [
+            torch.randn((length, channels, _MODES, _MODES), generator=torch.Generator().manual_seed(seed))
+            for length, seed in zip(lengths, seeds, strict=True)
+        ]
+        amplitudes = torch.nn.utils.rnn.pad_sequence(drawn, batch_first=True, padding_value=1.0).to(states)
+        deviation = states.new_tensor([self.increment_std[step] for step in steps_h]).view(-1, 1, channels, 1, 1)
         noise = self.strength * deviation * _smooth_fields(amplitudes, height=height, width=width)
         temperature, phi, water = (states + noise).split((1, 1, 2), dim=2)
         return torch.cat((temperature, phi.clamp(*_PHI_BOUNDS), water.clamp_min(0.0)), dim=2)

@@ -2,16 +2,15 @@
 
 Responsibilities:
   - Define the current checkpoint schema and run-identity binding
-  - Capture model, optimizer, schedule, loss, RNG, unit sampler, stage budget, and optional adapter and weight-average state
-  - Name the weights a best checkpoint holds, the current or the averaged ones
-  - Decide from the admitted config whether a run's best keeps the full training state
-  - Keep schedule state out of a teacher handoff source, so a continuation inherits only optimizer state
-  - Validate a checkpoint's kind, role, key set and identity before mutating runtime objects
+  - Capture model, optimizer, schedule, loss, RNG, unit sampler, training budget, and optional adapter and weight-average state
+  - Name the weights a best checkpoint holds, the current or the averaged ones, and the training part a last one continues
+  - Restore the best state of a drying run's normal part, from which its rollout part starts
+  - Validate a checkpoint's role, key set and identity before mutating runtime objects
   - Admit a checkpoint only in the numerical environment it was produced in, a continuation source in its SIF too
     (native only natively) while reading admits a native and a container checkpoint alike, and refuse another
     environment as an environment error when every other identity field matches
   - Carry the committed training-work counts across resume
-  - Record a stage's divergence in its terminal last checkpoint, so a resume finalizes it instead of training on
+  - Record a run's divergence in its terminal last checkpoint, so a resume finalizes it instead of training on
   - Publish best and last checkpoints through atomic replacement, a new best together with its last; a failed write
     before their renames keeps the previous pair and stays an ``OSError``, also one torch hides in its archive writer
   - Declare the per-task model projection and the training projection that includes it
@@ -19,8 +18,8 @@ Responsibilities:
 
 Design principles:
   - ``last_checkpoint.pt`` is the only continuation source and always carries the full state
-  - ``best_checkpoint.pt`` is the inference and artifact source; it carries the full state only
-    as the matched-A0 teacher handoff source and evaluation state otherwise
+  - ``best_checkpoint.pt`` is the inference and artifact source; it carries optimizer state only where a rollout part may
+    start from it
   - Resume continues at the saved update-group boundary, an epoch end or inside an epoch
   - :func:`make_checkpoint` alone writes the content; a reader checks what binds it to the run, not each value again
   - Missing, extra, or mismatched state fails closed before runtime restoration; a failed restore ends the attempt
@@ -34,6 +33,7 @@ This module does NOT:
 from __future__ import annotations
 
 import copy
+import functools
 import importlib.util
 import json
 import math
@@ -51,17 +51,16 @@ from torch import nn
 
 from src import common, datasets
 
-from . import learning_training_budget as budget_state
-
 if TYPE_CHECKING:
     from torch.optim.optimizer import Optimizer
     from torch.optim.swa_utils import AveragedModel
     from torch.utils.data import DataLoader
 
-    from .learning_training_budget import StageBudget
+    from .learning_training_budget import TrainingBudget
 
 CheckpointRole = Literal["best", "last"]
-CheckpointPayloadKind = Literal["full", "evaluation"]
+# The teacher-forced start of a training, the whole of a steady one, and a drying training's self-fed rest.
+PartName = Literal["normal", "rollout"]
 CHECKPOINT_SCHEMA_KIND = "experiment_training_checkpoint_v2"
 _SHA256_LENGTH: Final = 64
 _CHECKPOINT_IDENTITY_KEYS: Final = frozenset(
@@ -122,10 +121,10 @@ _CONFIG_SEMANTIC_ROOT_KEYS: Final = frozenset(
 _CONFIG_PROVENANCE_ROOT_KEYS: Final = frozenset({"paths", "tracking"})
 _RUN_SEMANTIC_KEYS: Final = frozenset({"seed", "deterministic"})
 _RUN_PROVENANCE_KEYS: Final = frozenset({"device", "name", "revision", "layout"})
-_DATA_SEMANTIC_KEYS: Final = frozenset({"train_dataset", "train_subset", "material_ood_datasets", "spatial_stride", "mirror"})
-# A steady run also learns relative to its flow reference and from its inlet form, a transient one on its model steps: another value, another run.
-_STEADY_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"flow_reference", "inlet_pressure"}
-_TRANSIENT_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"time_steps_h"}
+_DATA_SEMANTIC_KEYS: Final = frozenset({"train_dataset", "train_subset", "material_ood_datasets", "spatial_stride", "coarse_shares", "mirror"})
+# A steady run also learns relative to its flow reference, a transient one on its model steps in their shares: another value, another run.
+_STEADY_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"flow_reference"}
+_TRANSIENT_DATA_SEMANTIC_KEYS: Final = _DATA_SEMANTIC_KEYS | {"time_steps_h", "time_step_shares"}
 # Evaluation accumulates sufficient statistics over the whole role, so its batch size changes no selected value.
 _DATA_EXECUTION_KEYS: Final = frozenset({"evaluation_batch_size", "num_workers", "pin_memory", "persistent_workers"})
 PRODUCER_KEYS: Final = frozenset({"training_sha256", "model_sha256"})
@@ -143,6 +142,7 @@ _MODEL_FILES: Final = (
     "generation/contracts/generation_contracts_registry.py",
     "generation/contracts/generation_contracts_vocabulary.py",
     "learning/models/learning_models_factory.py",
+    "learning/models/learning_models_padding.py",
     "learning/models/learning_models_spectral.py",
 )
 _MODEL_EXEMPTIONS: Final = {
@@ -209,7 +209,7 @@ _TRAINING_EXEMPTIONS: Final = {
     "datasets/packages/dataset_packages_selection.py": "Dataset membership is bound by the Dataset content identity",
     "experiments/config/experiments_config_defaults.py": "config defaults act through the resolved-config identity",
     "experiments/config/experiments_config_naming.py": "naming acts through the resolved-config identity",
-    "experiments/config/experiments_config_transient_plan.py": "matched-plan config acts through the resolved-config identity",
+    "experiments/experiments_run_memory.py": "room on the card; it halves the memory batch, which splits an update and decides no result",
     "generation/cases/generation_cases_config.py": "Generation config reaches training only through Dataset content",
     "generation/contracts/generation_contracts_source.py": "producer provenance capture, not training computation",
     "learning/learning_device.py": "device choice; the numerical environment is bound separately",
@@ -223,7 +223,6 @@ TRAINING_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
         excluded_markers=("transient",),
         exemptions={
             **_TRAINING_EXEMPTIONS,
-            "experiments/experiments_matched_budget.py": "transient matched-budget protocol, reached through the run module dispatch",
             "learning/learning_temporal.py": "transient time-conditioning contract, reached through the loader's transient config validation",
             "domain/domain_time_axis.py": "transient model-step tolerance, reached through the loader's config validation and the loop's step check",
             "domain/domain_moisture.py": "transient recorded laws, reached through the fixed-value reader of the transient physics loss",
@@ -239,7 +238,6 @@ TRAINING_PROJECTIONS: Final[dict[str, common.code_identity.CodeProjection]] = {
             "domain/physics/domain_physics_contracts.py",
             "domain/physics/domain_physics_derivatives.py",
             "domain/physics/domain_physics_transient_drying.py",
-            "experiments/experiments_matched_budget.py",
         ),
         excluded_markers=("steady", "_pino"),
         exemptions={**_TRAINING_EXEMPTIONS, "domain/physics/domain_physics_brinkman.py": _STEADY_REFERENCE_EXEMPTION},
@@ -251,10 +249,10 @@ _CHECKPOINT_KEYS = frozenset(
     {
         "schema_kind",
         "checkpoint_role",
-        "payload_kind",
         "identity",
         "completed_epoch",
         "next_epoch",
+        "training_part",
         "global_step",
         "model_state_dict",
         "optimizer_state_dict",
@@ -275,15 +273,16 @@ _CHECKPOINT_KEYS = frozenset(
         "weight_average_state_dict",
     }
 )
-# Committed optimizer groups, supervised predictions with a gradient, units, and distinct cases summed over updates.
-TRAINING_WORK_KEYS: Final = frozenset({"optimizer_steps", "gradient_predictions", "units", "update_distinct_cases"})
-# Only a full payload continues optimization. An evaluation payload keeps the remaining keys:
-# completed_epoch and global_step are then the epoch (possibly a budget-ended partial one) and
-# the optimizer step at which its best was evaluated, never a continuation boundary.
+# Committed optimizer groups, supervised predictions with a gradient, these with the gradient-free warm-up predictions of a
+# recurrent rollout, units, and distinct cases summed over updates.
+TRAINING_WORK_KEYS: Final = frozenset({"optimizer_steps", "gradient_predictions", "forward_transitions", "units", "update_distinct_cases"})
+# Only a last checkpoint continues a run. A best keeps the remaining keys:
+# completed_epoch and global_step are then the epoch (possibly a partial one) and
+# the optimizer step at which it was evaluated, never a continuation boundary.
 _CONTINUATION_KEYS: Final = frozenset(
     {
         "next_epoch",
-        "optimizer_state_dict",
+        "training_part",
         "scheduler_state_dict",
         "python_rng_state",
         "numpy_rng_state",
@@ -319,6 +318,7 @@ def _selected_config_mapping(
     return {key: copy.deepcopy(value[key]) for key in sorted(semantic_keys)}
 
 
+@functools.cache  # the running code never changes, and one process resolves many configs
 def scientific_implementation_digest(task_id: str) -> str:
     """Bind the declared task-owned training implementation, excluding presentation.
 
@@ -345,6 +345,7 @@ def scientific_implementation_digest(task_id: str) -> str:
     return projection.sha256()
 
 
+@functools.cache
 def model_implementation_digest(task_id: str) -> str:
     """Bind the code that turns persisted weights and fitted scaling into predictions of one task.
 
@@ -372,10 +373,9 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
     The implementation identity is the config's recorded ``producer`` evidence, never
     the running code, so a persisted config keeps its identity under later code changes.
     The budget, k and the schedule belong to it, so a resume continues exactly this
-    identity and another budget is another run. A matched B or A1 also binds the
-    ``a0_id`` of the A0 it starts from. Execution settings that change no
-    selected value (loader workers, evaluation batch, ``training.memory_batch``) stay
-    outside it, so a resume may change them.
+    identity and another budget is another run. Execution settings that change no
+    selected value (loader workers, evaluation batch, the memory batches of both training parts) stay
+    outside it, so a resume may change them, and so does ``training.rollout`` of a training without a rollout part.
     """
     keys = set(config)
     if keys == {"task", "temporal"}:
@@ -415,11 +415,10 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
     training = copy.deepcopy(dict(_required_mapping(config["training"], label="config training")))
     # The memory split of an update changes only floating-point rounding, so it is execution, not science.
     training.pop("memory_batch", None)
-    if is_transient and training.get("stage") == "a" and training.get("comparison_arm") == "a0":
-        # A0 optimization is independent of which self-fed/teacher-forced branch follows it.
-        training.pop("stage_schedule", None)
-        training.pop("matched_a1_b", None)
-        training.pop("teacher_handoff", None)
+    if is_transient:
+        training["rollout"].pop("memory_batch", None)
+        if training["normal_share"] == 1:
+            del training["rollout"]
     payload = {
         "identity_contract_sha256": TRAINING_IDENTITY_CONTRACT_DIGEST,
         "task": copy.deepcopy(config["task"]),
@@ -437,10 +436,6 @@ def effective_config_identity_payload(config: Mapping[str, Any]) -> dict[str, An
     if is_transient:
         payload["model_inputs"] = copy.deepcopy(config["model_inputs"])
         payload["temporal"] = copy.deepcopy(config["temporal"])
-        layout = _required_mapping(config["run"], label="config run").get("layout")
-        if isinstance(layout, Mapping) and common.paths.matched_stage(str(layout.get("stage"))) in {"b", "a1"}:
-            # A continuation is only the same run when it starts from the same A0 lineage.
-            payload["a0_id"] = layout["a0_id"]
     return payload
 
 
@@ -470,7 +465,7 @@ def validate_checkpoint_identity(value: Any, *, label: str) -> dict[str, Any]:
     Admit one dependency-scoped checkpoint identity of the maintained contract and return an isolated copy.
 
     :func:`build_checkpoint_identity` builds its values and every reader compares them with the identity it expects; only
-    a checkpoint-free trial's reader takes the numerical environment from the record, so its keys are checked here.
+    the reader of saved artifacts takes the numerical environment from the record, so its keys are checked here.
 
     Raises
     ------
@@ -577,7 +572,7 @@ def build_checkpoint_identity(
 
 
 def _unit_sampler(train_loader: DataLoader[Any]) -> datasets.runtime.units.UnitSampler:
-    """Return the resumable unit sampler whose order, position and generator a full checkpoint carries."""
+    """Return the resumable unit sampler whose order, position and generator a last checkpoint carries."""
     sampler = getattr(train_loader, "batch_sampler", None)
     if not isinstance(sampler, datasets.runtime.units.UnitSampler):
         msg = "Exact resume requires a training DataLoader driven by a UnitSampler."
@@ -630,32 +625,12 @@ def _set_cuda_rng_states(states: list[torch.Tensor], devices: tuple[torch.device
         torch.cuda.set_rng_state(state, device=device)
 
 
-def is_teacher_handoff_source(config: Mapping[str, Any]) -> bool:
-    """
-    Return whether an admitted run's best checkpoint is the teacher handoff source.
-
-    Exactly the transient A0 of a ``matched_a1_b`` schedule publishes its best for
-    B/A1 continuation, so only its best keeps the full training state. Steady runs,
-    B, A1, and stage-A-only A0 never branch. The decision reads the admitted
-    configuration, never a checkpoint payload.
-    """
-    if config["task"] != "transient_drying":
-        return False
-    training = config["training"]
-    return bool(training["comparison_arm"] == "a0" and training["stage_schedule"]["mode"] == "matched_a1_b")
-
-
-def best_payload_kind(config: Mapping[str, Any]) -> CheckpointPayloadKind:
-    """Return the payload kind every best checkpoint of one admitted run must carry."""
-    return "full" if is_teacher_handoff_source(config) else "evaluation"
-
-
 def make_checkpoint(
     *,
     role: CheckpointRole,
-    payload_kind: CheckpointPayloadKind,
     identity: Mapping[str, Any],
     completed_epoch: int,
+    epoch_ended: bool,
     global_step: int,
     model: nn.Module,
     optimizer: Optimizer,
@@ -667,29 +642,28 @@ def make_checkpoint(
     train_loader: DataLoader[Any],
     runtime_device: torch.device,
     training_work: Mapping[str, int],
-    budget: StageBudget,
+    budget: TrainingBudget,
+    training_part: PartName = "normal",
     adapter: Any | None = None,
     divergence: str | None = None,
     best_weights: str | None = None,
     weight_average: AveragedModel | None = None,
 ) -> dict[str, Any]:
     """
-    Capture a full continuation or an evaluation-only checkpoint payload.
+    Capture a last checkpoint, which continues the run, or a best one, which is evaluated.
 
     Parameters
     ----------
     role : {"best", "last"}
-        Enforced checkpoint lifecycle role.
-    payload_kind : {"full", "evaluation"}
-        ``"full"`` for every last checkpoint and the best of
-        :func:`is_teacher_handoff_source` runs; ``"evaluation"`` omits optimizer,
-        schedule, RNG, unit sampler and ``next_epoch``. Only a last checkpoint
-        carries schedule state: a full best is a teacher handoff source, whose
-        continuation starts its own schedule.
+        Enforced checkpoint lifecycle role. A best omits what only a continuation needs: schedule, RNG, unit sampler,
+        part and ``next_epoch``. Its optimizer state is ``None`` unless it belongs to the normal part of a training
+        with a rollout part, which starts from it.
     identity : Mapping[str, Any]
         Immutable run identity from :func:`build_checkpoint_identity`.
     completed_epoch : int
         Positive one-based epoch in which the checkpoint is captured, fully or at a committed group inside it.
+    epoch_ended : bool
+        Whether that epoch has ended and its history record was written; otherwise ``next_epoch`` is that same epoch.
     global_step : int
         Number of completed optimizer steps.
     model, optimizer, scheduler, loss : Any
@@ -701,25 +675,26 @@ def make_checkpoint(
     objective_history : list[dict[str, Any]]
         Ordered finite evaluation history, one entry per validation point.
     train_loader : DataLoader
-        Loader whose unit sampler's epoch order, committed position and generator continue training;
-        a position inside its epoch makes ``next_epoch`` that same epoch.
+        Loader of the part in training, whose unit sampler's epoch order, committed position and generator continue it.
     runtime_device : torch.device
         Active concrete execution device. CUDA RNG is captured only for this device and
         any CUDA devices that actually own model parameters or buffers.
     training_work : Mapping[str, int]
         Committed :data:`TRAINING_WORK_KEYS` counts of this run so far.
-    budget : StageBudget
-        The stage budget with its committed units, optimisation seconds and validation points.
+    budget : TrainingBudget
+        The training budget with its committed units, optimisation seconds and validation points.
+    training_part : {"normal", "rollout"}, optional
+        The part in training, whose loader and schedule the checkpoint belongs to.
     adapter : Any | None, optional
         Task-owned batch and continuation-state adapter; mutually exclusive with a loop scaling where accepted.
     divergence : str | None, optional
-        The non-finite training loss that ended the stage; only the terminal last checkpoint of a
-        diverged stage carries it, so a resume finalizes the stage instead of training on.
+        The non-finite training loss that ended the run; only the terminal last checkpoint of a
+        diverged run carries it, so a resume finalizes the run instead of training on.
     best_weights : str | None, optional
         The weights that own ``best_metric``, ``"current"`` or ``"averaged"``; a best checkpoint's ``model`` holds exactly
         these. Defaults to the current weights when ``best_metric`` is present.
     weight_average : torch.optim.swa_utils.AveragedModel | None, optional
-        The stage's weight average, which only a last checkpoint carries: a continuation of a best starts its own.
+        The run's weight average, which only a last checkpoint carries.
 
     Returns
     -------
@@ -729,9 +704,6 @@ def make_checkpoint(
     """
     if role not in {"best", "last"}:
         msg = f"Unknown checkpoint role {role!r}."
-        raise ValueError(msg)
-    if payload_kind not in {"full", "evaluation"} or (role == "last" and payload_kind != "full"):
-        msg = f"Checkpoint payload kind {payload_kind!r} is invalid for role {role!r}; a last checkpoint is always full."
         raise ValueError(msg)
     if completed_epoch <= 0:
         msg = f"completed_epoch must be positive, got {completed_epoch}."
@@ -755,11 +727,11 @@ def make_checkpoint(
     payload: dict[str, Any] = {
         "schema_kind": CHECKPOINT_SCHEMA_KIND,
         "checkpoint_role": role,
-        "payload_kind": payload_kind,
         "identity": copy.deepcopy(dict(identity)),
         "completed_epoch": completed_epoch,
         "global_step": global_step,
         "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict() if role == "last" or (training_part == "normal" and budget.switch is not None) else None,
         "loss_state_dict": loss.state_dict(),
         "best_metric": None if best_metric is None else float(best_metric),
         "best_epoch": best_epoch,
@@ -768,55 +740,32 @@ def make_checkpoint(
         "training_work": dict(training_work),
         "budget_state_dict": budget.state_dict(),
     }
-    if payload_kind == "full":
-        sampler = _unit_sampler(train_loader)
+    if role == "last":
         active_cuda_devices = _active_cuda_devices(model, runtime_device=runtime_device)
         payload |= {
             "divergence": divergence,
             "weight_average_state_dict": None if weight_average is None else weight_average.state_dict(),
-            "next_epoch": completed_epoch + (1 if sampler.epoch_complete else 0),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict() if scheduler is not None and role == "last" else None,
+            "next_epoch": completed_epoch + (1 if epoch_ended else 0),
+            "training_part": training_part,
+            "scheduler_state_dict": None if scheduler is None else scheduler.state_dict(),
             "python_rng_state": random.getstate(),
             "numpy_rng_state": np.random.get_state(),  # noqa: NPY002 -- exact process-global RNG state
             "torch_cpu_rng_state": torch.get_rng_state(),
             "torch_cuda_rng_states": _capture_cuda_rng_states(active_cuda_devices),
-            "train_sampler_state_dict": sampler.state_dict(),
+            "train_sampler_state_dict": _unit_sampler(train_loader).state_dict(),
         }
     if adapter is not None:
         payload["adapter_state_dict"] = copy.deepcopy(adapter.state_dict())
     return payload
 
 
-def _partial_epoch(payload: Mapping[str, Any]) -> bool:
-    """Return whether a full checkpoint stops inside its epoch's unit order."""
-    state = payload["train_sampler_state_dict"]
-    return bool(state["cursor"] != state["size"])
-
-
-def records_completed_budget(payload: Mapping[str, Any]) -> bool:
-    """
-    Return whether a validated checkpoint records a completed stage budget.
-
-    A completed budget is terminal: such a checkpoint finalizes its run and
-    never continues optimization.
-    """
-    state = budget_state.validate_state(payload["budget_state_dict"])
-    return budget_state.StageBudget(**state).complete
-
-
 def recorded_history_epochs(payload: Mapping[str, Any]) -> int:
     """
     Return how many epoch history records precede one validated last checkpoint.
 
-    An operational partial epoch publishes its checkpoint before any history
-    record; a terminal epoch, ended by its budget or a divergence, records its
-    history before its checkpoints.
+    An epoch that ended wrote its record before the checkpoint; one still in training has none.
     """
-    completed_epoch = int(payload["completed_epoch"])
-    if _partial_epoch(payload) and payload["divergence"] is None and not records_completed_budget(payload):
-        return completed_epoch - 1
-    return completed_epoch
+    return int(payload["next_epoch"]) - 1
 
 
 def validate_checkpoint(
@@ -824,14 +773,13 @@ def validate_checkpoint(
     *,
     expected_identity: Mapping[str, Any],
     expected_role: CheckpointRole,
-    payload_kind: CheckpointPayloadKind,
-    scheduler_expected: bool,
     require_best: bool,
+    scheduler_expected: bool = True,
     adapter_expected: bool = False,
     resume: bool = False,
 ) -> dict[str, Any]:
     """
-    Require a checkpoint to be the expected run's, in kind, role, key set and identity, before any state is restored.
+    Require a checkpoint to be the expected run's, in role, key set and identity, before any state is restored.
 
     :func:`make_checkpoint` alone writes these payloads, so their values are not checked again.
 
@@ -843,14 +791,10 @@ def validate_checkpoint(
         Exact task/config/dataset/split/objective identity for the current run.
     expected_role : {"best", "last"}
         Required lifecycle role.
-    payload_kind : {"full", "evaluation"}
-        Required payload kind derived from the admitted config: ``"full"`` for
-        every last checkpoint, :func:`best_payload_kind` for a best checkpoint.
-    scheduler_expected : bool
-        Whether scheduler state must be present.
     require_best : bool
         Whether finite best-objective state is mandatory.
-
+    scheduler_expected : bool, optional
+        Whether a last checkpoint must hold schedule state; a best never does.
     adapter_expected : bool, optional
         Require task-owned adapter continuation evidence in the checkpoint.
     resume : bool, optional
@@ -869,7 +813,7 @@ def validate_checkpoint(
     TypeError
         If the identity is no mapping.
     ValueError
-        If schema, identity, role, payload kind, key set, or the presence of a schedule
+        If schema, identity, role, key set, or the presence of a schedule
         or best objective contradicts the expected run contract.
     ResumeEnvironmentError
         A ``ValueError`` if a checkpoint that matches every other identity field was
@@ -891,18 +835,12 @@ def validate_checkpoint(
     if payload.get("checkpoint_role") != expected_role:
         msg = f"Checkpoint role mismatch: expected {expected_role!r}, got {payload.get('checkpoint_role')!r}."
         raise ValueError(msg)
-    if payload_kind not in {"full", "evaluation"} or (expected_role == "last" and payload_kind != "full"):
-        msg = f"Expected checkpoint payload kind {payload_kind!r} is invalid for role {expected_role!r}; a last checkpoint is always full."
-        raise ValueError(msg)
-    if payload.get("payload_kind") != payload_kind:
-        msg = f"Checkpoint payload_kind mismatch: expected {payload_kind!r}, got {payload.get('payload_kind')!r}."
-        raise ValueError(msg)
-    full = payload_kind == "full"
-    expected_keys = (_CHECKPOINT_KEYS if full else _CHECKPOINT_KEYS - _CONTINUATION_KEYS) | ({"adapter_state_dict"} if adapter_expected else set())
+    last = expected_role == "last"
+    expected_keys = (_CHECKPOINT_KEYS if last else _CHECKPOINT_KEYS - _CONTINUATION_KEYS) | ({"adapter_state_dict"} if adapter_expected else set())
     missing = sorted(expected_keys.difference(payload))
     unknown = sorted(set(payload).difference(expected_keys))
     if missing or unknown:
-        msg = f"Checkpoint {payload_kind} payload keys mismatch. Missing keys: {missing}. Unknown keys: {unknown}."
+        msg = f"Checkpoint {expected_role} payload keys mismatch. Missing keys: {missing}. Unknown keys: {unknown}."
         raise ValueError(msg)
     identity = validate_checkpoint_identity(payload["identity"], label="identity")
     expected = copy.deepcopy(dict(expected_identity))
@@ -923,8 +861,7 @@ def validate_checkpoint(
         msg = f"{use} requires the producing numerical environment, which differs in {differing}; {rule}."
         raise ResumeEnvironmentError(msg)
 
-    # A full best is a teacher handoff source: its continuation starts its own schedule, so it carries none.
-    if full and (scheduler_expected and expected_role == "last") != (payload["scheduler_state_dict"] is not None):
+    if last and scheduler_expected != (payload["scheduler_state_dict"] is not None):
         msg = "Checkpoint schedule state is absent or present inconsistently with the resolved config and role."
         raise ValueError(msg)
     if require_best and payload["best_metric"] is None:
@@ -999,9 +936,8 @@ def load_checkpoint(
     *,
     expected_identity: Mapping[str, Any],
     expected_role: CheckpointRole,
-    payload_kind: CheckpointPayloadKind,
-    scheduler_expected: bool,
     require_best: bool,
+    scheduler_expected: bool = True,
     adapter_expected: bool = False,
     resume: bool = False,
 ) -> dict[str, Any]:
@@ -1016,13 +952,10 @@ def load_checkpoint(
         Exact task/config/dataset/split/objective identity.
     expected_role : {"best", "last"}
         Required lifecycle role.
-    payload_kind : {"full", "evaluation"}
-        Required payload kind; see :func:`validate_checkpoint`.
-    scheduler_expected : bool
-        Whether scheduler state is required.
     require_best : bool
         Whether finite selected-best state must already exist.
-
+    scheduler_expected : bool, optional
+        Whether a last checkpoint must hold schedule state.
     adapter_expected : bool, optional
         Require task-owned adapter continuation evidence in the checkpoint.
     resume : bool, optional
@@ -1049,16 +982,15 @@ def load_checkpoint(
         torch.load(checkpoint_path, map_location="cpu", weights_only=False),
         expected_identity=expected_identity,
         expected_role=expected_role,
-        payload_kind=payload_kind,
-        scheduler_expected=scheduler_expected,
         require_best=require_best,
+        scheduler_expected=scheduler_expected,
         adapter_expected=adapter_expected,
         resume=resume,
     )
 
 
 def restore_rng_states(payload: Mapping[str, Any], model: nn.Module) -> None:
-    """Set the process-global Python, NumPy and Torch CPU streams and those of the model's CUDA devices to a full checkpoint's."""
+    """Set the process-global Python, NumPy and Torch CPU streams and those of the model's CUDA devices to a last checkpoint's."""
     active_cuda_devices = _active_cuda_devices(model)
     cuda_states = payload["torch_cuda_rng_states"]
     if active_cuda_devices and cuda_states and len(cuda_states) != len(active_cuda_devices):
@@ -1080,10 +1012,8 @@ def restore_checkpoint(
     scheduler: Any | None,
     loss: nn.Module,
     train_loader: DataLoader[Any],
-    budget: StageBudget | None,
+    budget: TrainingBudget,
     adapter: Any | None = None,
-    adapter_expected: bool = False,
-    continue_sampler_generator: bool = False,
     weight_average: AveragedModel | None = None,
 ) -> None:
     """
@@ -1099,20 +1029,13 @@ def restore_checkpoint(
     expected_identity : Mapping[str, Any]
         Immutable identity required by the current resumed run.
     model, optimizer, scheduler, loss : Any
-        Current runtime components whose state may be replaced.
+        Current runtime components whose state may be replaced; the schedule is that of the checkpoint's ``training_part``.
     train_loader : DataLoader
-        Loader whose unit sampler receives the saved epoch order, position and generator.
-    budget : StageBudget | None
-        The resumed stage's budget, which receives the saved progress; ``None`` for a
-        teacher handoff, whose target starts its own budget.
-
+        Loader of that part, whose unit sampler receives the saved epoch order, position and generator.
+    budget : TrainingBudget
+        The run's budget, which receives the saved progress.
     adapter : Any | None, optional
         Task-owned batch and continuation-state adapter; mutually exclusive with a loop scaling where accepted.
-    adapter_expected : bool, optional
-        Require task-owned adapter continuation evidence in the checkpoint.
-    continue_sampler_generator : bool, optional
-        Adopt only the saved sampler generator at a fresh epoch, for a teacher handoff whose
-        target trains on its own units.
     weight_average : torch.optim.swa_utils.AveragedModel | None, optional
         The run's weight average, which receives the saved one; the run identity binds that both have one or none has.
 
@@ -1132,82 +1055,32 @@ def restore_checkpoint(
         payload,
         expected_identity=expected_identity,
         expected_role="last",
-        payload_kind="full",
-        scheduler_expected=scheduler is not None,
         require_best=False,
-        adapter_expected=adapter_expected,
+        scheduler_expected=scheduler is not None,
+        adapter_expected=adapter is not None,
         resume=True,
     )
-    if adapter_expected and adapter is None:
-        msg = "Transient checkpoint restoration requires an adapter."
-        raise ValueError(msg)
     sampler = _unit_sampler(train_loader)
-    sampler_state = checkpoint["train_sampler_state_dict"]
 
-    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    restore_optimized_state(checkpoint, model=model, optimizer=optimizer, loss=loss)
     if scheduler is not None:
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-    loss.load_state_dict(checkpoint["loss_state_dict"], strict=True)
-    if adapter_expected and adapter is not None:
-        adapter.load_state_dict(dict(checkpoint["adapter_state_dict"]))
-    if budget is not None:
-        budget.load_state_dict(checkpoint["budget_state_dict"])
+    if adapter is not None:
+        adapter.load_state_dict(checkpoint["adapter_state_dict"])
+    budget.load_state_dict(checkpoint["budget_state_dict"])
     if weight_average is not None:
         # A neuraloperator model adds a metadata entry to its state that only the model itself can load.
         weight_average.load_state_dict({name: value for name, value in checkpoint["weight_average_state_dict"].items() if name != "_metadata"})
-    if continue_sampler_generator:
-        sampler.continue_generator(sampler_state)
-    else:
-        sampler.load_state_dict(sampler_state)
+    sampler.load_state_dict(checkpoint["train_sampler_state_dict"])
     restore_rng_states(checkpoint, model)
 
 
-def restore_handoff_checkpoint(
-    payload: Mapping[str, Any],
-    *,
-    expected_source_identity: Mapping[str, Any],
-    model: nn.Module,
-    optimizer: Optimizer,
-    loss: nn.Module,
-    train_loader: DataLoader[Any],
-) -> None:
+def restore_optimized_state(payload: Mapping[str, Any], *, model: nn.Module, optimizer: Optimizer, loss: nn.Module) -> None:
     """
-    Restore the common state from an immutable transient teacher best checkpoint.
+    Set the weights, the Adam moments and step counters and the loss state to those of a validated checkpoint.
 
-    The source is the best of an :func:`is_teacher_handoff_source` run, so it must
-    be a full payload without schedule state; a source with schedule state is
-    rejected. The target inherits the model, loss and optimizer state (AdamW moments
-    and step counters) and builds its own schedule, budget and weight average; the model
-    is the one the best holds, the averaged weights when they validated better. The source adapter
-    state is required and validated but deliberately not applied: the target arm owns
-    a fresh controller and curriculum. The target's unit sampler continues only the
-    source's generator stream at a fresh epoch, because the target trains on its own units.
+    A rollout part starts with exactly these of its run's best checkpoint; budget, generators and schedule are its own.
     """
-    runtime_source_identity = copy.deepcopy(dict(expected_source_identity))
-    runtime_source_identity["numerical_environment"] = numerical_environment_identity()
-    common_payload = validate_checkpoint(
-        payload,
-        expected_identity=runtime_source_identity,
-        expected_role="best",
-        payload_kind="full",
-        scheduler_expected=False,
-        require_best=True,
-        adapter_expected=True,
-        resume=True,
-    )
-    common_payload.pop("adapter_state_dict")
-    common_payload["checkpoint_role"] = "last"
-    restore_checkpoint(
-        common_payload,
-        expected_identity=runtime_source_identity,
-        model=model,
-        optimizer=optimizer,
-        scheduler=None,
-        loss=loss,
-        train_loader=train_loader,
-        budget=None,
-        adapter=None,
-        adapter_expected=False,
-        continue_sampler_generator=True,
-    )
+    model.load_state_dict(payload["model_state_dict"], strict=True)
+    optimizer.load_state_dict(payload["optimizer_state_dict"])
+    loss.load_state_dict(payload["loss_state_dict"], strict=True)

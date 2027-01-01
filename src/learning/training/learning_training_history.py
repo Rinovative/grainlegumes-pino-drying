@@ -2,13 +2,14 @@
 
 Responsibilities:
   - Bind epoch and validation records to one task, run, and checkpoint identity
-  - Publish ordered finite metric records through one atomic JSON replacement per training event; raise
-    FloatingPointError for a non-finite live metric before it is written
+  - Keep ordered finite metric records in memory and publish all of them through one atomic JSON replacement when the
+    training loop asks for it; raise FloatingPointError for a non-finite live metric before it is written
   - Truncate the records after a restored last checkpoint; reject a history behind it or with other points
   - Return the recorded validation of the best checkpoint, the source of a run's final metrics
 
 Design principles:
-  - History is evidence written before the last-checkpoint publication of its event
+  - History is evidence written before every last-checkpoint publication, so the file always holds at least the records the
+    last checkpoint counts; an ordinary epoch end alone writes nothing, because a write replaces the whole file
   - The writer checks the content; a reader checks the identity and that the records are those the checkpoint counts
   - A validation record holds its event's complete values, so every validation point appears exactly once,
     also inside an epoch; an epoch record holds its event's training values, or, for an epoch end that committed
@@ -80,7 +81,7 @@ def validate_resume_history(
     """
     Read durable history and validate it against one restored last checkpoint without writing.
 
-    Every event writes its records before its last checkpoint, so the history holds at least
+    The records are written before every last checkpoint, so the history holds at least
     the epochs and validation points the checkpoint counts. A run at ``global_step`` 0 may
     have no history yet.
 
@@ -128,7 +129,7 @@ def reconcile_history(
     """
     Validate durable history against one restored last checkpoint and truncate the records ahead of it.
 
-    History is written at every event while ``last`` follows a wall-time cadence, so the
+    History is written at every validation point while ``last`` follows a wall-time cadence, so the
     events after the checkpoint are trained again; their records, which
     :func:`validate_resume_history` admitted, are truncated atomically here, the one writer
     of that truncation.
@@ -162,9 +163,9 @@ def make_epoch_state_callback(
     run_name: str,
     checkpoint_identity: Mapping[str, Any],
     initial_history: Mapping[str, Any] | None = None,
-) -> Callable[[int, dict[str, float] | None, dict[str, float] | None], None]:
+) -> Callable[[int, dict[str, float] | None, dict[str, float] | None, bool], None]:
     """
-    Build the writer of one event's validation and epoch records, replacing the file once per event before its last checkpoint.
+    Build the recorder of one event's validation and epoch records, which replaces the file for an event that must be durable.
 
     An epoch end at the step of an earlier event's validation in its epoch committed no update since (a divergence in
     its first group, also right after a resume at that validation): its epoch record takes that validation's training
@@ -175,8 +176,8 @@ def make_epoch_state_callback(
         history.update({key: list(initial_history[key]) for key in ("epochs", "validations")})
     path = history_path(run_dir)
 
-    def write_event(epoch: int, training: dict[str, float] | None, validation: dict[str, float] | None) -> None:
-        """Append one event's records before its last-checkpoint publication."""
+    def record_event(epoch: int, training: dict[str, float] | None, validation: dict[str, float] | None, durable: bool) -> None:
+        """Append one event's records; a ``durable`` event writes them with all records kept since the last write."""
         if validation is not None:
             history["validations"].append(_admit_scalars({**validation, "epoch": epoch}))
         if training is not None:
@@ -184,6 +185,7 @@ def make_epoch_state_callback(
             if validation is None and last is not None and (last["epoch"], last[_STEP_KEY]) == (epoch, training.get(_STEP_KEY)):
                 training = {**training, **{key: value for key, value in last.items() if key.startswith(_TRAINING_PREFIXES)}}
             history["epochs"].append(_admit_scalars({**training, "epoch": epoch}))
-        common.serialization.atomic_write_json(path, history)
+        if durable:
+            common.serialization.atomic_write_json(path, history)
 
-    return write_event
+    return record_event

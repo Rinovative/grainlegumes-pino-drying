@@ -132,7 +132,7 @@ def sequence_record(
         "predicted_final_gap": -0.1,
         "predicted_final_time": float(length - 1),
         "predicted_course": course if full_reference else None,
-        "wet_tail_error_points": 0.5 if full_reference else None,
+        "moisture_error": dict(zip(artifact.MOISTURE_ERROR, (True, None, 0.5, 0.5, 0.5), strict=True)) if full_reference else None,
         "reference_evidence_scope": ("canonical_completed_case" if full_reference else "unavailable_partial_interval"),
         "reference_available": full_reference,
         "reference_unavailable_reason": (None if full_reference else "canonical_completed_case_target_unavailable_for_partial_interval"),
@@ -188,7 +188,7 @@ def production_frame(
     dataset_name: str = "transient_dataset",
     dataset_role: str = "id",
 ) -> evaluation_tables.TransientEvaluationInput:
-    """Return a sequence input with complete run, Dataset, timing, and lineage provenance, its root and the completed run's summary."""
+    """Return a sequence input with complete run, Dataset and timing provenance, its root and the completed run's summary."""
     data = sequence_frame(records)
     report = timing.build_transient_timing_report(
         (
@@ -244,32 +244,9 @@ def production_frame(
                 "case": {"dataset_materialization_seconds": 0.005},
             },
         },
-        "lineage": {
-            "stage_identity": {"stage": "b", "comparison_arm": "b"},
-            "training_strategy": "rollout",
-            "matched_compute_manifest": {
-                "planned": None,
-                "actual": {"arm": "B", "stage": "stage_b_self_fed"},
-                "training_outcome": {"status": "completed", "budget_progress": 1.0, "eligible_points": 1, "divergence": None},
-                "budget": {
-                    "unit": "supervised_transitions",
-                    "total": 8,
-                    "units": 4,
-                    "supervised_transitions": 8,
-                    "train_seconds": 1.0,
-                    "validated_point": 20,
-                    "skipped_points": [],
-                },
-            },
-        },
     }
-    # The loader attaches the completed run's summary; this one records only the run and its arm.
-    summary = {
-        "task": "transient_drying",
-        "run_name": "transient-fixture",
-        "ended_at": "2026-11-11T00:00:00+00:00",
-        "terminal_controller": {"arm": "B"},
-    }
+    # The loader attaches the completed run's summary; this one records only the run.
+    summary = {"task": "transient_drying", "run_name": "transient-fixture", "ended_at": "2026-11-11T00:00:00+00:00"}
     metadata = replace(
         data.table.metadata,
         artifact_root=artifact_root,
@@ -503,48 +480,6 @@ def _draw_time_series_06() -> object:
     return plots.plot_horizon_error(summary.loc[~lacking], styles=evaluation.series_styles(), steps=steps)
 
 
-def _draw_time_series_07() -> object:
-    """Draw the matched-compute training performance of the A0, A1 and B arms of two materials, whose lineage admits all three arms."""
-    arms = {
-        name: comparison.TrainingArmEvidence(
-            arm=name,
-            parent_id="parent",
-            architecture_id="fno",
-            dataset_id="dataset",
-            split_id="split",
-            model_inputs_id="inputs",
-            scaling_id="scaling",
-            boundary_representation_id="boundary",
-            strategy="rollout",
-            planned_post_handoff_compute=compute,
-            actual_post_handoff_compute=compute,
-            safe_boundary_overrun=0.0,
-        )
-        for name, compute in (("A0", 0.0), ("A1", 8.0), ("B", 8.0))
-    }
-    rows = [
-        {
-            "comparison_arm": name,
-            "material_family": material,
-            "optimizer_device_compute": arms[name].actual_post_handoff_compute,
-            "training_compute": arms[name].actual_post_handoff_compute,
-            "compute_clock": "supervised_transitions",
-            "normalized_drying_group_macro_rmse": error * scale,
-            "checkpoint_role": "best",
-            "mode": "autonomous_full",
-            "requested_horizon": "full",
-            "scope": "cumulative",
-        }
-        for material, scale in (("lentil", 1.0), ("chickpea", 1.4))
-        for name, error in (("A0", 0.30), ("A1", 0.22), ("B", 0.16))
-    ]
-    lineage = comparison.LineageComparison(
-        a0=arms["A0"], a1=arms["A1"], b=arms["B"], primary_comparison="B versus A1 at matched compute", separate_comparison="A0 as the shared handoff"
-    )
-    labels = evaluation_tables.MatchedPerformanceMetadata(lineage.primary_comparison, lineage.separate_comparison)
-    return plots.plot_training_performance_vs_compute(evaluation_tables.MatchedPerformanceTable(pd.DataFrame(rows), labels), lineage=lineage)
-
-
 def _draw_scatter_parity_06() -> object:
     """Draw predicted against reference channel values of both runs at one exact time."""
     return plots.plot_predicted_vs_reference_channels(_records(), state_fields=_FIELDS, physical_time=_STEP_HOURS, styles=_session().series_styles())
@@ -615,9 +550,6 @@ ENTRIES: Final[tuple[CatalogPlot, ...]] = (
     CatalogPlot("time-series_04", "Reference and predicted trajectories", (f"{_EVALUATION}.plot_state_trajectory_summary",), _draw_time_series_04),
     CatalogPlot("time-series_05", "Error over drying phase", (f"{_EVALUATION}.plot_error_over_physical_time",), _draw_time_series_05),
     CatalogPlot("time-series_06", "Horizon error", (f"{_EVALUATION}.plot_horizon_error",), _draw_time_series_06),
-    CatalogPlot(
-        "time-series_07", "Training performance over compute", (f"{_EVALUATION}.plot_training_performance_vs_compute",), _draw_time_series_07
-    ),
     CatalogPlot(
         "scatter-parity_06", "Predicted versus reference channels", (f"{_EVALUATION}.plot_predicted_vs_reference_channels",), _draw_scatter_parity_06
     ),

@@ -3,7 +3,7 @@
 Responsibilities:
   - Exercise compact CPU training, completed bundles, relocation, resume, and ID/additional artifacts
   - Compare an interrupted and resumed physics-informed run with mirroring and averaged weights with an uninterrupted one
-  - Exercise one real Optuna trial whose study signature equals the dry run's and whose trial validates unpatched
+  - Read a trial, which has no last checkpoint, for its scoring and refuse artifacts of it
 
 Design principles:
   - Synthetic lifecycle evidence binds exact persisted identities before model forward
@@ -32,7 +32,7 @@ import pandas as pd
 import pytest
 import torch
 from neuralop.models import FNO
-from support import configs, optuna_trials, run_state
+from support import configs, run_state
 from support.synthetic_task import build_synthetic_selection_provenance, save_steady_package
 
 from src import analysis, common, datasets, domain, experiments, learning
@@ -218,9 +218,9 @@ def _tiny_config(*, dataset_root: Path, output_root: Path, **representation: str
     return config
 
 
-def _tiny_request(*, workflow: str = "train") -> dict[str, Any]:
+def _tiny_request() -> dict[str, Any]:
     """Return the request of the smallest one-epoch CPU FNO experiment on the ID and named OOD Datasets."""
-    raw = configs.direct_config(model_kind="fno", physics_enabled=False, workflow=workflow)
+    raw = configs.direct_config(model_kind="fno", physics_enabled=False)
     raw["run"].update(seed=23, device="cpu")
     raw["data"].update(
         train_dataset=_ID_DATASET,
@@ -234,10 +234,10 @@ def _tiny_request(*, workflow: str = "train") -> dict[str, Any]:
         "kind": "fno",
         "params": {"n_modes": [2, 2], "hidden_channels": 4, "n_layers": 1, "positional_embedding": None, "domain_padding": 0.1},
     }
-    raw["loss"]["data"].update(kind="mse", weight=1.0)
+    raw["loss"]["data"].update(weight=1.0)
     raw["loss"]["physics"] = {"enabled": False}
     raw["optimizer"].update(kind="adamw", lr=1.0e-3, weight_decay=0.0)
-    raw["training"]["budget_epochs"] = 1
+    raw["training"]["length"] = 2  # both Train cases once
     raw["tracking"]["wandb"]["mode"] = "disabled"
     return raw
 
@@ -335,13 +335,13 @@ def completed_lifecycle(tmp_path_factory: pytest.TempPathFactory) -> CompletedLi
     environment = pytest.MonkeyPatch()
     environment.delenv("WANDB_API_KEY", raising=False)
     epoch_metrics: list[dict[str, float]] = []
+    environment.setattr(experiments.console.ConsoleReporter, "event", lambda _reporter, _step, metrics: epoch_metrics.append(dict(metrics)))
     try:
         # Real training seeds the process and sets Torch numerics; whichever test requests this first, later tests on the worker see none.
         with _process_state_restored():
             experiments.run.execute_prepared_run(
                 config,
                 run_dir=run_dir,
-                event_callback=lambda _step, metrics: epoch_metrics.append(dict(metrics)),
                 device_resolution=learning.device.resolve_device("cpu"),
             )
     finally:
@@ -352,13 +352,14 @@ def completed_lifecycle(tmp_path_factory: pytest.TempPathFactory) -> CompletedLi
     _make_last_checkpoint_distinct(run_dir)
     completed = experiments.run.validate_completed_run(run_dir)
     summary = completed["summary"]
-    # One epoch of one two-sample optimizer group: a budget of two units, so the group crosses all 20 points and validates once.
-    assert summary["training_work"] == {"optimizer_steps": 1, "gradient_predictions": 2, "units": 2, "update_distinct_cases": 2}
+    # One epoch of one two-sample optimizer group: a budget of two units, so the group crosses all 10 points and validates once.
+    counted = dict.fromkeys(("gradient_predictions", "forward_transitions", "units", "update_distinct_cases"), 2)
+    assert summary["training_work"] == {"optimizer_steps": 1, **counted}
     assert summary["terminal_budget"]["unit"] == "units"
     assert summary["terminal_budget"]["total"] == summary["terminal_budget"]["units"] == 2
-    assert summary["terminal_budget"]["validated_point"] == 20
-    assert summary["validation_plan_deviation"] == {"skipped_points": list(range(1, 20))}
-    assert [metrics["validation/point"] for metrics in epoch_metrics if "validation/point" in metrics] == [20.0]
+    assert summary["terminal_budget"]["validated_point"] == 10
+    assert summary["validation_plan_deviation"] == {"skipped_points": list(range(1, 10))}
+    assert [metrics["validation/point"] for metrics in epoch_metrics if "validation/point" in metrics] == [10.0]
     assert summary["runtime_device"]["requested_policy"] == "cpu"
     assert summary["runtime_device"]["resolved_device"] == "cpu"
     assert len(summary["runtime_sessions"]) == 1
@@ -470,11 +471,11 @@ def test_a_physics_informed_run_with_mirroring_and_averaged_weights_resumes_exac
     """
     A run interrupted after its second group ends with the weights, average, mirror stream and history of an uninterrupted one.
 
-    It learns relative to the permeability from the inlet pressure over the full height, the module's completed run in the base values of both.
+    It learns relative to the permeability, the module's completed run relative to the pressure.
     """
     request = _tiny_request()
-    request["data"].update(mirror=True, flow_reference="permeability", inlet_pressure="full_height")
-    request["training"].update(budget_epochs=4, units_per_update=1, weight_average=0.5)
+    request["data"].update(mirror=True, flow_reference="permeability")
+    request["training"].update(length=8, units_per_update=1, weight_average=0.5)
     request["loss"]["physics"] = configs.direct_config(physics_enabled=True)["loss"]["physics"]
     train_groups = learning.training.loop.train_update_groups
 
@@ -506,7 +507,6 @@ def test_a_physics_informed_run_with_mirroring_and_averaged_weights_resumes_exac
     for key in ("model_state_dict", "weight_average_state_dict", "train_sampler_state_dict", "best_weights", "objective_history", "loss_state_dict"):
         assert _nested_state_equal(full[key], resumed[key]), key
     assert full["global_step"] == 8
-    assert len(full["train_sampler_state_dict"]["mirrored"]) == 2
 
 
 @dataclass(frozen=True)
@@ -555,7 +555,7 @@ def test_real_steady_flow_lifecycle_and_artifacts(  # noqa: PLR0915
     """
     lifecycle = completed_lifecycle
     split = datasets.preprocessing.splits.admit_split(lifecycle.completed["split_indices"])
-    seed_plan = experiments.run.build_seed_plan(lifecycle.config["run"]["seed"], stage=None)
+    seed_plan = experiments.run.build_seed_plan(lifecycle.config["run"]["seed"])
     rebuilt = experiments.config.loader.create_dataloaders_from_config(
         lifecycle.config,
         seed_plan=seed_plan,
@@ -611,8 +611,8 @@ def test_real_steady_flow_lifecycle_and_artifacts(  # noqa: PLR0915
     objective_id = str(lifecycle.config["evaluation"]["objective"]["id"])
     train_scales = analysis.artifacts.contracts.output_scales(scaling, output_fields=task.output_names)
     # Every steady case is one equal-size sample, so the case-equal Train means are the pooled Train means.
-    input_mean, _ = scaling.input_affine()
-    fitted_inputs = [index for index, name in enumerate(task.input_names) if name not in datasets.preprocessing.normalization.STEADY_BOUNDARY_STATES]
+    input_mean = scaling.group("static").mean
+    fitted_inputs = [index for index, name in enumerate(task.input_names) if name != "p_in_bc"]  # fitted as the network sees it
     expected_input_mean = lifecycle.id_payload["inputs"][train_indices].mean(dim=(0, 2, 3))
     expected_output_mean = lifecycle.id_payload["outputs"][train_indices].mean(dim=(0, 2, 3))
     assert torch.allclose(input_mean[fitted_inputs], expected_input_mean[fitted_inputs])
@@ -906,7 +906,6 @@ def test_completed_bundle_is_portable_with_exact_relative_payload_paths(
                 copy.deepcopy(completed_lifecycle.config),
                 config_path=common.paths.resolve_run_config_path(moved),
                 resume=moved,
-                device_resolution=learning.device.resolve_device("cpu"),
             )
         assert _artifact_inventory((moved,)) == before_drift
 
@@ -987,15 +986,15 @@ def test_the_validation_artifact_builds_on_the_recorded_cases_loads_alone_and_sa
         opened.close()
 
 
-def _rewrite_as_optuna_trial(run_dir: Path) -> dict[str, Any]:
-    """Rewrite a test-owned completed copy with coherent Optuna-trial identity."""
+def _rewrite_as_trial(run_dir: Path) -> None:
+    """Rewrite a test-owned completed copy with the coherent identity of a trial, which has no last checkpoint."""
+    common.paths.resolve_last_checkpoint_file(run_dir).unlink()
     config_path = common.paths.resolve_run_config_path(run_dir)
-    config = experiments.config.loader.load_yaml(config_path)
+    config, naming = experiments.config.loader.load_yaml(config_path), experiments.config.naming
     config["tracking"]["wandb"]["workflow"] = "optuna_trial"
     config["tracking"]["wandb"].update(experiments.config.loader.derive_wandb_organization(config))
-    config["run"]["layout"].update({"family": "optuna", "config_name": "portable_fixture_study"})
-    trial = experiments.config.naming.trial_leaf(7, config, {})
-    config = experiments.config.loader.finalize_run_layout(config, trial=trial)
+    config["run"]["layout"].update({"family": "optuna", "config_name": "portable_fixture_study", "trial": naming.trial_leaf(7, config)})
+    config["run"]["name"] = naming.run_name(config["run"]["layout"])
     config = experiments.config.loader.validate_resolved_config(config)
     experiments.config.loader.save_yaml(config, config_path)
     split = torch.load(common.paths.resolve_split_indices_path(run_dir), map_location="cpu", weights_only=False)
@@ -1005,14 +1004,11 @@ def _rewrite_as_optuna_trial(run_dir: Path) -> dict[str, Any]:
         normalizer_sha256=common.serialization.file_sha256(common.paths.resolve_normalizer_path(run_dir)),
         persisted_config=config,
     )
-    for checkpoint_path in (
-        common.paths.resolve_best_checkpoint_file(run_dir),
-        common.paths.resolve_last_checkpoint_file(run_dir),
-    ):
-        payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        payload["identity"] = copy.deepcopy(identity)
-        common.serialization.atomic_torch_save(payload, checkpoint_path)
-    # The history is bound to the run name and checkpoint identity like the checkpoints.
+    checkpoint_path = common.paths.resolve_best_checkpoint_file(run_dir)
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    payload["identity"] = copy.deepcopy(identity)
+    common.serialization.atomic_torch_save(payload, checkpoint_path)
+    # The history is bound to the run name and checkpoint identity like the checkpoint.
     history_path = learning.training.history.history_path(run_dir)
     history = json.loads(history_path.read_text(encoding="utf-8"))
     history.update(run_name=config["run"]["name"], checkpoint_identity_digest=common.serialization.canonical_json_sha256(identity))
@@ -1025,85 +1021,27 @@ def _rewrite_as_optuna_trial(run_dir: Path) -> dict[str, Any]:
             "checkpoint_identity": copy.deepcopy(identity),
             "config_sha256": common.serialization.file_sha256(config_path),
             "history_sha256": common.serialization.file_sha256(history_path),
-            "best_checkpoint_sha256": common.serialization.file_sha256(common.paths.resolve_best_checkpoint_file(run_dir)),
-            "last_checkpoint_sha256": common.serialization.file_sha256(common.paths.resolve_last_checkpoint_file(run_dir)),
-            "study_name": "portable_fixture_study",
-            "trial_number": 7,
-            "sampled_parameters": {"hidden_channels": 4},
-            "overrides": {"optimizer.lr": 1.0e-3},
+            "best_checkpoint_sha256": common.serialization.file_sha256(checkpoint_path),
+            "last_checkpoint_sha256": None,
         }
     )
     common.serialization.atomic_write_json(common.paths.resolve_run_summary_path(run_dir), summary)
-    return config
 
 
-def test_completed_optuna_trial_moved_outside_its_study_stays_a_trial_without_artifacts(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-) -> None:
-    """A moved, renamed trial keeps its origin metadata and is refused by artifact planning like a transient trial."""
-    trial_dir = _copy_without_analysis(
-        completed_lifecycle.run_dir,
-        tmp_path / "study" / "trials" / "trial_000007",
-    )
-    _rewrite_as_optuna_trial(trial_dir)
-    original_summary = experiments.run.read_run_summary(trial_dir)
-    moved = tmp_path / "promoted" / "paper_trial_b"
-    moved.parent.mkdir()
-    trial_dir.rename(moved)
+def test_a_trial_is_read_for_its_scoring_and_never_builds_artifacts(completed_lifecycle: CompletedLifecycle, tmp_path: Path) -> None:
+    """A completed trial is admitted by its best checkpoint alone and refused once that is gone; no artifact is built from it, wherever it lies."""
+    trial_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "moved")
+    _rewrite_as_trial(trial_dir)
 
-    completed = experiments.run.validate_completed_run(moved)
-    for key in ("study_name", "trial_number", "sampled_parameters", "overrides"):
-        assert completed["summary"][key] == original_summary[key]
+    assert experiments.run.validate_completed_run(trial_dir)["last_checkpoint"] is None
     with pytest.raises(ValueError, match="is an Optuna trial"):
-        analysis.artifacts.service.build_artifacts(runs_root=moved, dataset_root=completed_lifecycle.dataset_root, device_policy="cpu", roles=("id",))
-    assert not common.paths.resolve_analysis_root(moved).exists()
-
-
-def test_a_finished_trial_without_checkpoints_is_admitted_in_another_numerical_environment(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A trial's history stays bound to the producer identity its summary records, not to the reading container's."""
-    trial_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "study" / "trials" / "trial_000007")
-    _rewrite_as_optuna_trial(trial_dir)
-    # A finished trial writes no last checkpoint and deletes its best; its summary keeps the best digest.
-    common.paths.resolve_last_checkpoint_file(trial_dir).unlink()
+        analysis.artifacts.service.build_artifacts(
+            runs_root=trial_dir, dataset_root=completed_lifecycle.dataset_root, device_policy="cpu", roles=("id",)
+        )
+    assert not common.paths.resolve_analysis_root(trial_dir).exists()
     common.paths.resolve_best_checkpoint_file(trial_dir).unlink()
-    environment = learning.training.checkpoint.numerical_environment_identity()
-    monkeypatch.setattr(learning.training.checkpoint, "numerical_environment_identity", lambda: {**environment, "sif_sha256": "0" * 64})
-
-    completed = experiments.run.validate_completed_run(trial_dir)
-
-    recorded = completed["summary"]["checkpoint_identity"]
-    assert recorded["numerical_environment"] == environment
-    assert completed["history"]["checkpoint_identity_digest"] == common.serialization.canonical_json_sha256(recorded)
-
-
-def test_optuna_trial_records_the_dry_run_signature_and_validates_without_patches(
-    completed_lifecycle: CompletedLifecycle,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A one-trial steady study binds the Dataset evidence of its dry run, and its trial is admitted like any completed run.
-
-    The study's experiment learns relative to the permeability, which its trial takes over.
-    """
-    monkeypatch.setenv("STORAGE_ROOT", str(completed_lifecycle.dataset_root.parent))
-    monkeypatch.delenv("WANDB_API_KEY", raising=False)
-    request = configs.optuna_config()
-    request["study"]["n_trials"] = 1
-    request["experiment"] = _tiny_request(workflow="optuna_trial")
-    request["experiment"]["data"]["flow_reference"] = "permeability"
-    request["search_space"] = {"optimizer.lr": {"name": "learning_rate", "kind": "float", "low": 1.0e-3, "high": 2.0e-3, "log": True}}
-
-    completed = optuna_trials.run_one_trial_study(request, directory=tmp_path)
-
-    # Completed-run validation admitted the saved normalizer as the steady run artifact.
-    assert completed["config"]["data"]["train_dataset"] == _ID_DATASET
-    assert completed["config"]["data"]["flow_reference"] == "permeability"
+    with pytest.raises(experiments.run.RunLifecycleError, match="not loadable"):
+        experiments.run.validate_completed_run(trial_dir)
 
 
 def test_bundle_without_best_checkpoint_is_not_evaluable(
@@ -1194,7 +1132,7 @@ def test_saved_config_resume_continues_a_renamed_interrupted_bundle(
     renamed = _interrupted_copy(completed_lifecycle, tmp_path / "renamed_resume_bundle")
     saved_name = experiments.config.loader.load_yaml(common.paths.resolve_run_config_path(renamed))["run"]["name"]
     with pytest.raises(ValueError, match="cannot override scientific"):
-        experiments.run.run_experiment(common.paths.resolve_run_config_path(renamed), resume=renamed, device="cpu", epochs=2)
+        experiments.run.run_experiment(common.paths.resolve_run_config_path(renamed), resume=renamed, device="cpu", length=4)
 
     resumed = experiments.run.run_experiment(common.paths.resolve_run_config_path(renamed), resume=renamed, device="cpu")
 
@@ -1208,9 +1146,9 @@ def test_steady_run_persists_its_completed_epoch_history(completed_lifecycle: Co
     """A completed steady run holds one record per completed epoch and per validation point."""
     history = completed_lifecycle.completed["history"]
     (epoch_record,), (validation,) = history["epochs"], history["validations"]
-    # The one epoch's terminal event validated point 20: its validation record is that event's evidence before the last publication.
+    # The one epoch's terminal event validated point 10: its validation record is that event's evidence before the last publication.
     assert validation == {key: value for key, value in completed_lifecycle.epoch_metrics[-1].items() if key != "checkpoint/last_published"}
-    assert validation["validation/point"] == 20.0
+    assert validation["validation/point"] == 10.0
     assert "train/loss_total" in epoch_record
     assert "validation/point" not in epoch_record
 
@@ -1326,9 +1264,9 @@ def test_a_completed_steady_run_is_admitted_only_with_its_recorded_history(
     """A completed steady run, like a transient one, is refused when its history is missing or has not the digest its summary records."""
     run_dir = _copy_without_analysis(completed_lifecycle.run_dir, tmp_path / "run_history")
     selected = experiments.run.validate_evaluable_run(run_dir)["selected_checkpoint_sha256"]
-    history = analysis.evaluation.run_discovery.stage_history(run_dir, expected_checkpoint_sha256=selected)
-    assert isinstance(history, analysis.evaluation.run_discovery.StageHistory)
-    assert (history.stage, history.start_epoch, history.selected_point) == ("steady", 0, 20)
+    history = analysis.evaluation.run_discovery.training_history(run_dir, expected_checkpoint_sha256=selected)
+    assert isinstance(history, analysis.evaluation.run_discovery.TrainingHistory)
+    assert (history.rollout_start, history.selected_point) == (None, 10)
     path = learning.training.history.history_path(run_dir)
     payload = json.loads(path.read_text(encoding="utf-8"))
     if change == "missing":
@@ -1379,7 +1317,7 @@ def _drop_last_ood_part(payload: dict[str, Any]) -> None:
 
 
 def _mutate_representation(run_dir: Path, dataset_root: Path, **representation: str) -> None:
-    """Put the normalizer of a completed run that differs only in its flow reference or inlet form in place of the saved one."""
+    """Put the normalizer of a completed run that differs only in its representation in place of the saved one."""
     output_root = run_dir.parent / "other_representation"
     config = _tiny_config(dataset_root=dataset_root, output_root=output_root, **representation)
     other = experiments.run.prepare_fresh_run(config, run_dir=common.paths.resolve_config_run_dir(config, output_root=output_root))
@@ -1415,7 +1353,6 @@ def _mutate_representation(run_dir: Path, dataset_root: Path, **representation: 
             "Saved scaling artifact is invalid",
         ),
         (functools.partial(_mutate_representation, flow_reference="permeability"), "Saved scaling artifact is invalid"),
-        (functools.partial(_mutate_representation, inlet_pressure="full_height"), "Saved scaling artifact is invalid"),
     ],
     ids=(
         "task",
@@ -1425,7 +1362,6 @@ def _mutate_representation(run_dir: Path, dataset_root: Path, **representation: 
         "checkpoint",
         "normalizer-of-another-train-membership",
         "normalizer-of-the-other-flow-reference",
-        "normalizer-of-the-other-inlet-form",
     ),
 )
 def test_saved_run_mismatches_are_rejected_before_forward(

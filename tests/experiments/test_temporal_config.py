@@ -3,6 +3,7 @@
 Responsibilities:
   - Check explicit temporal policies in hours and sampling/conditioning identity changes
   - Check the resolution of ``data.time_steps_h`` and the whole-multiple rule for every configured duration
+  - Check the rules of the two training parts: share, window, update size, start rate and memory batch
   - Check that the model steps bind the allocation digest, resume and the run name token
 
 Design principles:
@@ -36,9 +37,10 @@ def _temporal_config(*, sampling: dict[str, object], conditioning: str) -> dict[
     )
 
 
-def _stage_a_only(steps: list[Any]) -> dict[str, Any]:
-    """Return the compact stage-A-only request with the given model steps."""
-    raw = configs.transient_stage_a_only_config()
+def _with_steps(steps: list[Any]) -> dict[str, Any]:
+    """Return the compact drying request without a rollout part and with the given model steps."""
+    raw = configs.transient_config()
+    raw["training"]["normal_share"] = 1
     raw["data"]["time_steps_h"] = steps
     return raw
 
@@ -53,8 +55,6 @@ def test_temporal_config_requires_both_explicit_policies() -> None:
         sampling={
             "mode": "rollout_window",
             "rollout_length_h": 4,
-            "window_stride_h": 2,
-            "window_offset_h": 1,
         },
         conditioning="none",
     )
@@ -66,8 +66,6 @@ def test_temporal_config_requires_both_explicit_policies() -> None:
     assert rollout["sampling"] == {
         "mode": "rollout_window",
         "rollout_length_h": 4.0,
-        "window_stride_h": 2.0,
-        "window_offset_h": 1.0,
     }
     assert rollout["temporal_conditioning"] == {"kind": "none"}
     with pytest.raises(ValueError, match="keys must be exactly"):
@@ -102,8 +100,6 @@ def test_sampling_and_conditioning_changes_update_run_and_resume_identity() -> N
             sampling={
                 "mode": "rollout_window",
                 "rollout_length_h": 4,
-                "window_stride_h": 1,
-                "window_offset_h": 0,
             },
             conditioning="normalized_current_time",
         ),
@@ -122,7 +118,7 @@ def test_sampling_and_conditioning_changes_update_run_and_resume_identity() -> N
 
 def test_model_steps_resolve_canonical_ascending_hours() -> None:
     """An unordered list of integer and float hours resolves to distinct ascending floats."""
-    resolved = configs.resolve(_stage_a_only([1, 0.25]))
+    resolved = configs.resolve(_with_steps([1, 0.25]))
 
     assert resolved["data"]["time_steps_h"] == [0.25, 1.0]
     assert all(type(step) is float for step in resolved["data"]["time_steps_h"])
@@ -132,30 +128,66 @@ def test_model_steps_resolve_canonical_ascending_hours() -> None:
 def test_model_steps_refuse_invalid_lists(steps: Any) -> None:
     """Every malformed step list is refused by its path."""
     with pytest.raises(loader.ConfigError, match=r"data\.time_steps_h"):
-        configs.resolve(_stage_a_only(steps))
+        configs.resolve(_with_steps(steps))
 
 
-def test_durations_must_be_whole_calls_of_every_step() -> None:
-    """A sampling window or curriculum horizon that is not a whole multiple of a step is refused; whole multiples resolve."""
-    rno = configs.transient_stage_a_only_config(model_kind="rno")
+def test_a_memory_window_must_be_whole_calls_of_every_step() -> None:
+    """A window that is not a whole multiple of a step is refused with the step named."""
+    rno = configs.transient_config(model_kind="rno")
     rno["data"]["time_steps_h"] = [1.0, 1.5]
-    plan = configs.transient_matched_config()
-    plan["data"]["time_steps_h"] = [0.5, 1.0]
 
     with pytest.raises(loader.ConfigError, match=r"temporal\.sampling at the model step 1\.5 h"):
         configs.resolve(rno)
-    assert configs.resolve_plan(copy.deepcopy(plan)).b["data"]["time_steps_h"] == [0.5, 1.0]
-    # B's 8 h window is two calls of a 4 h step, but its 2 h curriculum horizon is half a call.
-    plan["data"]["time_steps_h"] = [4.0]
-    plan["training"]["b"]["sampling"] = {"mode": "rollout_window", "rollout_length_h": 8.0, "window_stride_h": 8.0, "window_offset_h": 0.0}
-    with pytest.raises(loader.ConfigError, match=r"training\.curriculum: .*not a whole multiple"):
-        configs.resolve_plan(plan)
+
+
+@pytest.mark.parametrize(("model_kind", "other"), [("urno", "fno"), ("fno", "urno")])
+def test_the_sampling_of_the_normal_part_follows_model_recurrence(model_kind: str, other: str) -> None:
+    """Recurrent models must see whole trajectories; stateless models must not."""
+    raw = configs.transient_config(model_kind=model_kind)
+    raw["temporal"]["sampling"] = configs.transient_config(model_kind=other)["temporal"]["sampling"]
+
+    with pytest.raises(loader.ConfigError, match="trajectory"):
+        configs.resolve(raw)
+
+
+@pytest.mark.parametrize(
+    ("training", "match"),
+    [
+        ({"normal_share": 0}, r"training\.normal_share must be a number in \(0, 1\]"),
+        ({"normal_share": 0.3}, r"training\.normal_share 0\.3 of the length 24 is 7\.2; the part must be whole"),
+        ({"units_per_update": 3}, r"training\.units_per_update 3 must hold one whole rollout window"),
+        ({"start_state_noise": -0.5}, r"training\.start_state_noise must be a finite non-negative"),
+        ({"rollout": {"length_h": 4.5, "lr_scale": 1.0, "memory_batch": 1}}, r"training\.rollout\.length_h.*not a whole multiple"),
+        ({"rollout": {"length_h": 4.0, "lr_scale": 0, "memory_batch": 1}}, r"training\.rollout\.lr_scale must be a positive finite"),
+        ({"rollout": {"length_h": 4.0, "lr_scale": 1.0, "memory_batch": 0}}, r"training\.rollout\.memory_batch must be a positive integer"),
+        ({"rollout": {"horizon_h": 4.0, "growing": True, "lr_scale": 1.0, "memory_batch": 1}}, r"training\.rollout must state exactly"),
+    ],
+    ids=["zero-share", "fractional-part", "update-below-a-window", "noise", "window-between-steps", "lr-scale", "memory-batch", "unknown-key"],
+)
+def test_impossible_training_parts_are_refused_before_a_run_exists(training: dict[str, Any], match: str) -> None:
+    """Every rule of the two parts has its own refusal by the path of its key."""
+    raw = configs.transient_config()
+    raw["training"].update(training)
+
+    with pytest.raises(loader.ConfigError, match=match):
+        configs.resolve(raw)
+
+
+@pytest.mark.parametrize(("model_kind", "share"), [("rno", 0.5), ("fno", 1)], ids=["trajectories-of-a-recurrent-model", "no-rollout-part"])
+def test_an_update_below_a_window_is_admitted_where_no_window_can_be_cut(model_kind: str, share: float) -> None:
+    """A recurrent update holds whole trajectories, and a training without a rollout part has no window; the saved config resolves to itself."""
+    raw = configs.transient_config(model_kind=model_kind)
+    raw["training"].update(units_per_update=1, normal_share=share)
+
+    resolved = configs.resolve(raw)
+
+    assert loader.validate_resolved_config(copy.deepcopy(resolved)) == resolved
 
 
 def test_model_steps_bind_allocation_digest_resume_and_name_token() -> None:
     """Two runs differing only in their steps are two experiments, neither resumes the other; an authored step list names its config."""
-    hourly = configs.resolve(_stage_a_only([1.0]))
-    quarter = configs.resolve(_stage_a_only([0.25, 1.0]))
+    hourly = configs.resolve(_with_steps([1.0]))
+    quarter = configs.resolve(_with_steps([0.25, 1.0]))
 
     assert loader.allocation_digest(hourly) != loader.allocation_digest(quarter)
     assert learning.training.checkpoint.config_digest(hourly) != learning.training.checkpoint.config_digest(quarter)

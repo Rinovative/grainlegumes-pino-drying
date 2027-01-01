@@ -3,11 +3,11 @@
 Responsibilities:
   - Check named per-case supervised/physics components, warmup, normalization, telemetry, and monitor
     failures
-  - Check the group-weighted state loss of both tasks, its velocity vector term, and its absolute H1
-    option in metres
+  - Check the group-weighted state loss of both tasks and its velocity vector term
   - Check that every physics term carries gradients through the normalizers to the prediction
   - Check that the physics terms do not change when a case is scaled with its inlet pressure
   - Check that a steady PI update gives the same step for any memory split of its cases
+  - Check that a case drawn on a coarser grid has the loss of a run on that grid
 
 Design principles:
   - Disabled physics has explicit zero components
@@ -25,6 +25,7 @@ import pytest
 import torch
 from support import configs
 from support.scaling import steady_scaling
+from support.synthetic_task import UnitItems
 from torch.optim.sgd import SGD
 from torch.utils.data import DataLoader
 
@@ -34,7 +35,7 @@ from src.datasets.runtime import dataset_runtime_units as units
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-_MIDPOINT_EPOCH = 2
+_MIDPOINT = 0.25
 _TASK = domain.tasks.registry.get_task("steady_flow")
 _TRANSIENT_TASK = domain.tasks.registry.get_task("transient_drying")
 _TRANSIENT_WEIGHTS = {"T": 1 / 3, "phi": 1 / 3, "w_surf": 1 / 6, "w_int": 1 / 6}
@@ -74,14 +75,16 @@ class _AffineScaling:
         return SimpleNamespace(names=_TASK.output_names, scale=self.states[:, 1])
 
 
-def _physics_loss(*, budget_epochs: int = 8, share: float = 0.5, scaling: Any = None) -> Any:
-    """Build a PI loss with crop one, distinct term targets and linear warm-ups over a share of its budget."""
+def _physics_loss(
+    *, share: float = 0.5, scaling: Any = None, switched_on: Sequence[str] = tuple(_TARGET_WEIGHTS), grid_spacing: tuple[float, float] = _GRID_SPACING
+) -> Any:
+    """Build a PI loss with crop one, distinct term targets (zero outside ``switched_on``) and linear warm-ups over a share of its budget."""
     raw: Any = configs.direct_config(physics_enabled=True)
     for term, target in _TARGET_WEIGHTS.items():
-        raw["loss"]["physics"][f"{term}_weight"] = {"target": target, "warmup": {"kind": "linear", "budget_share": share}}
-    raw["training"]["budget_epochs"] = budget_epochs
+        weight = {"target": target if term in switched_on else 0.0, "warmup": {"kind": "linear", "budget_share": share}}
+        raw["loss"]["physics"][f"{term}_weight"] = weight
     raw["loss"]["physics"]["interior_crop"] = 1
-    loss = learning.losses.factory.build_training_loss(configs.resolve(raw), grid_spacing=_GRID_SPACING)
+    loss = learning.losses.factory.build_training_loss(configs.resolve(raw), grid_spacing=grid_spacing)
     loss.set_scaling(_AffineScaling() if scaling is None else scaling)
     return loss
 
@@ -109,16 +112,16 @@ def _batch_components(loss: Any, pred: torch.Tensor, **kwargs: Any) -> dict[str,
 
 def test_physics_composition_weighting_and_linear_warmup() -> None:
     """
-    Evaluate one manufactured PI batch at warmup epochs zero, two, and four.
+    Evaluate one manufactured PI batch at the start, the middle and the end of a warm-up over half the budget.
 
     Every physics component is its applied weight times the dimensionless domain diagnostic, the components
-    sum exactly, and explicit epoch state persists for deterministic resume.
+    sum exactly, and the explicit position persists for deterministic resume.
     """
     loss = _physics_loss()
     inputs, pred, target = _manufactured_batch()
     diagnostics = loss.compute_physics_diagnostics(pred, x=inputs)
-    for epoch, fraction in ((0, 0.0), (_MIDPOINT_EPOCH, 0.5), (4, 1.0)):
-        components = _batch_components(loss, pred, x=inputs, y=target, epoch=epoch)
+    for progress, fraction in ((0.0, 0.0), (_MIDPOINT, 0.5), (0.5, 1.0)):
+        components = _batch_components(loss, pred, x=inputs, y=target, progress=progress)
         assert tuple(components) == loss.component_names
         for term, weight in _TARGET_WEIGHTS.items():
             value = getattr(diagnostics, f"{term}_mse")
@@ -126,39 +129,73 @@ def test_physics_composition_weighting_and_linear_warmup() -> None:
             assert components[term] == pytest.approx(fraction * weight * value)
         assert components["total"] == pytest.approx(components["data"] + components["momentum"] + components["continuity"] + components["boundary"])
     # A physics term is the batch mean given to every case, so its case mean is the batch value.
-    per_case = loss.unit_components(pred.expand(2, -1, -1, -1), x=inputs.expand(2, -1, -1, -1), y=target.expand(2, -1, -1, -1), epoch=4)
+    per_case = loss.unit_components(pred.expand(2, -1, -1, -1), x=inputs.expand(2, -1, -1, -1), y=target.expand(2, -1, -1, -1), progress=0.5)
     assert all(value.shape == (2,) for value in per_case.values())
     assert torch.equal(per_case["momentum"][0], per_case["momentum"][1])
-    assert loss.component_weights(epoch=2) == {"data": 1.0, **{term: 0.5 * weight for term, weight in _TARGET_WEIGHTS.items()}}
-    assert loss.telemetry_state(epoch=2) == {
+    assert loss.component_weights(progress=_MIDPOINT) == {"data": 1.0, **{term: 0.5 * weight for term, weight in _TARGET_WEIGHTS.items()}}
+    assert loss.telemetry_state(progress=_MIDPOINT) == {
         key: value for term, weight in _TARGET_WEIGHTS.items() for key, value in ((f"weight_{term}", 0.5 * weight), (f"warmup_{term}_fraction", 0.5))
     }
 
-    loss.set_epoch(_MIDPOINT_EPOCH)
-    assert loss(pred, x=inputs, y=target) == pytest.approx(_batch_components(loss, pred, x=inputs, y=target, epoch=2)["total"])
-    assert int(loss.state_dict()["current_epoch"].item()) == _MIDPOINT_EPOCH
+    loss.set_progress(_MIDPOINT)
+    assert loss(pred, x=inputs, y=target) == pytest.approx(_batch_components(loss, pred, x=inputs, y=target, progress=_MIDPOINT)["total"])
+    assert float(loss.state_dict()["progress"].item()) == _MIDPOINT
     with pytest.raises(ValueError, match="non-negative number"):
-        loss.set_epoch(-1)
+        loss.set_progress(-1)
+
+
+def _component_gradients(loss: Any, *names: str) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """Return every component of the manufactured batch after the warm-up and the gradients of the named ones at the prediction."""
+    inputs, pred, target = _manufactured_batch()
+    prediction = pred.requires_grad_(True)
+    components = _batch_components(loss, prediction, x=inputs, y=target, progress=0.5)
+    return components, {name: torch.autograd.grad(components[name], prediction, retain_graph=True)[0] for name in names}
+
+
+@pytest.mark.parametrize("term", tuple(_TARGET_WEIGHTS))
+def test_an_active_physics_term_is_bit_identical_when_the_other_terms_are_switched_off(term: str) -> None:
+    """Value and gradient of one term alone equal those beside the other two, and the finite total holds only it and the data term."""
+    beside, beside_gradients = _component_gradients(_physics_loss(), term)
+    alone, gradients = _component_gradients(_physics_loss(switched_on=(term,)), term, "data", "total")
+
+    assert torch.equal(alone[term], beside[term])
+    assert torch.equal(gradients[term], beside_gradients[term])
+    assert gradients[term].any()
+    assert all(alone[other] == 0.0 for other in _TARGET_WEIGHTS if other != term)
+    assert alone["total"] == alone["data"] + alone[term]
+    torch.testing.assert_close(gradients["total"], gradients["data"] + gradients[term])
 
 
 @pytest.mark.parametrize(
-    ("share", "budget_epochs", "ramp"),
-    [
-        (0.2, 1, {0.0: 0.0, 0.1: 0.5, 0.2: 1.0, 0.9: 1.0}),
-        (0.5, 5, {0.0: 0.0, 0.5: 0.2, 1.25: 0.5, 2.5: 1.0, 4.9: 1.0}),
-        (0.0, 5, {0.0: 1.0, 4.9: 1.0}),
-    ],
-    ids=["inside-the-first-pass", "over-2.5-passes", "without-a-ramp"],
+    ("term", "equation"),
+    [("momentum", "brinkman_momentum_residuals"), ("continuity", "cross_section_flux_balance"), ("boundary", "pressure_boundary_residuals")],
 )
-def test_a_physics_weight_ramps_in_fractions_of_a_pass_over_its_share_of_the_budget(
-    share: float, budget_epochs: int, ramp: dict[float, float]
-) -> None:
-    """The applied weight is linear in the committed passes, also between whole ones, and reaches its target at its share of the budget."""
-    loss = _physics_loss(budget_epochs=budget_epochs, share=share)
+def test_a_physics_term_with_zero_weight_is_not_evaluated(term: str, equation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither a zero target nor the start of the warm-up, where the applied weight is still zero, evaluates the equation of a term."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        msg = f"the switched-off {term} term was evaluated"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(domain.physics.brinkman, equation, refuse)
+    inputs, pred, target = _manufactured_batch()
+    others = tuple(name for name in _TARGET_WEIGHTS if name != term)
+    for loss, progress in ((_physics_loss(switched_on=others), 0.5), (_physics_loss(), 0.0)):
+        assert _batch_components(loss, pred, x=inputs, y=target, progress=progress)[term] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("share", "ramp"),
+    [(0.2, {0.0: 0.0, 0.05: 0.25, 0.1: 0.5, 0.2: 1.0, 0.9: 1.0}), (0.0, {0.0: 1.0, 0.9: 1.0})],
+    ids=["over-a-fifth", "without-a-ramp"],
+)
+def test_a_physics_weight_ramps_over_its_share_of_the_budget(share: float, ramp: dict[float, float]) -> None:
+    """The applied weight is linear in the committed budget fraction and reaches its target at its share of the budget."""
+    loss = _physics_loss(share=share)
     applied = {}
-    for passes in ramp:
-        loss.set_epoch(passes)
-        applied[passes] = loss.component_weights()["momentum"] / _TARGET_WEIGHTS["momentum"]
+    for progress in ramp:
+        loss.set_progress(progress)
+        applied[progress] = loss.component_weights()["momentum"] / _TARGET_WEIGHTS["momentum"]
 
     assert applied == pytest.approx(ramp)
 
@@ -201,7 +238,7 @@ def test_steady_data_loss_weighs_pressure_and_the_velocity_vector_by_half_and_sp
 def test_transient_state_loss_weights_temperature_humidity_and_both_moisture_compartments() -> None:
     """Temperature and humidity weigh 1/3 each and the two moisture compartments 1/6 each, with one named data component per term."""
     errors = {"T": 1.0, "phi": 2.0, "w_surf": 3.0, "w_int": 4.0}
-    data_loss = learning.losses.factory.build_data_loss(_TRANSIENT_TASK, "mse")
+    data_loss = learning.losses.factory.build_data_loss(_TRANSIENT_TASK)
     loss = learning.losses.transient.TransientStateLoss(data_loss=data_loss, data_weight=2.0)
     prediction, target = _constant_errors([errors[name] for name in _TRANSIENT_TASK.metric_names])
 
@@ -212,29 +249,6 @@ def test_transient_state_loss_weights_temperature_humidity_and_both_moisture_com
     assert components == pytest.approx({"total": sum(expected.values()), "data": sum(expected.values()), **expected})
     with pytest.raises(ValueError, match="data_weight"):
         learning.losses.transient.TransientStateLoss(data_loss=data_loss, data_weight=-1.0)
-
-
-def test_h1_adds_the_weighted_squared_gradient_error_in_metres_without_wrap() -> None:
-    """
-    Add linear errors whose physical gradients are exact on a non-square anisotropic grid.
-
-    The H1 loss exceeds the MSE loss by the weighted squared gradient in metres (length scale 1 m);
-    a periodic derivative would add the end-to-end jump, and swapped spacings change the value.
-    """
-    spacing = (0.5, 0.25)
-    rows, columns = torch.meshgrid(torch.arange(6, dtype=torch.float64), torch.arange(9, dtype=torch.float64), indexing="ij")
-    y, x = rows * spacing[0], columns * spacing[1]
-    slopes = {"T": (1.0, 0.0), "phi": (0.0, 2.0), "w_surf": (3.0, -1.0), "w_int": (0.5, 0.5)}
-    error = torch.stack([slope_y * y + slope_x * x for slope_y, slope_x in slopes.values()])[None]
-    target = torch.zeros_like(error)
-    gradient = sum(_TRANSIENT_WEIGHTS[name] * (slope_y**2 + slope_x**2) for name, (slope_y, slope_x) in slopes.items())
-
-    mse = learning.losses.factory.build_data_loss(_TRANSIENT_TASK, "mse")
-    h1 = learning.losses.factory.build_data_loss(_TRANSIENT_TASK, "h1", grid_spacing=spacing)
-
-    assert float(h1(error, target)) == pytest.approx(float(mse(error, target)) + gradient, rel=1e-12)
-    with pytest.raises(ValueError, match="two positive finite grid spacings"):
-        learning.losses.factory.build_data_loss(_TRANSIENT_TASK, "h1")
 
 
 def test_physics_terms_are_invariant_when_a_case_is_scaled_with_its_inlet_pressure() -> None:
@@ -263,26 +277,6 @@ def test_physics_terms_are_invariant_when_a_case_is_scaled_with_its_inlet_pressu
         torch.testing.assert_close(getattr(scaled, f"{term}_mse"), getattr(base, f"{term}_mse"))
 
 
-def test_the_physics_terms_do_not_depend_on_the_inlet_form_the_network_sees() -> None:
-    """The boundary term compares with the inlet profile of the Dataset in both forms, although the encoded inputs differ off the inlet row."""
-    inputs, prediction, _target = _manufactured_batch()
-    inlet = _TASK.input_names.index("p_in_bc")
-    inputs[:, inlet, 0] = torch.linspace(0.8, 1.2, inputs.shape[-1])
-    terms, encodings = [], []
-    for form in ("inlet_row", "full_height"):
-        scaling = steady_scaling((13, 11), state_mean=0.2, state_std=0.5, inlet_pressure=form)
-        reference = scaling.state_reference(inputs)
-        encodings.append(scaling.encode_inputs(inputs, reference=reference))
-        diagnostics = _physics_loss(scaling=scaling).compute_physics_diagnostics(
-            scaling.encode_state(prediction, reference=reference), x=encodings[-1], reference=reference
-        )
-        terms.append(torch.stack([getattr(diagnostics, f"{term}_mse") for term in _TARGET_WEIGHTS]))
-
-    torch.testing.assert_close(terms[1], terms[0])
-    assert terms[0][2] > 0.0
-    assert not torch.allclose(encodings[0][:, inlet, 1:], encodings[1][:, inlet, 1:])
-
-
 @pytest.mark.parametrize("term", tuple(_TARGET_WEIGHTS))
 def test_each_physics_term_backpropagates_through_the_normalizers_to_the_prediction(term: str) -> None:
     """
@@ -305,7 +299,7 @@ def test_each_physics_term_backpropagates_through_the_normalizers_to_the_predict
     direction = torch.randn(prediction.shape, generator=torch.Generator().manual_seed(11), dtype=torch.float64)
 
     def weighted_term(value: torch.Tensor) -> torch.Tensor:
-        return _batch_components(loss, value, x=inputs, y=target, epoch=4)[term]
+        return _batch_components(loss, value, x=inputs, y=target, progress=0.5)[term]
 
     (gradient,) = torch.autograd.grad(weighted_term(prediction), prediction)
     step = 1e-3
@@ -327,15 +321,15 @@ def _steady_update(memory_batch: int) -> tuple[torch.Tensor, dict[str, float]]:
     model = torch.nn.Conv2d(len(_TASK.input_names), len(_TASK.output_names), 1, bias=False, dtype=torch.float64)
     with torch.no_grad():
         model.weight.copy_(1e-6 * torch.randn(model.weight.shape, generator=torch.Generator().manual_seed(7), dtype=torch.float64))
-    # Four committed passes over the four cases end the four-epoch warm-up, so the update applies the target weights.
+    # Sixteen of twenty committed cases lie behind the warm-up over half the budget, so the update applies the target weights.
     values = learning.training.loop.train_update_groups(
         model,
-        DataLoader(samples, batch_sampler=sampler),
+        learning.training.loop.TrainingPart("normal", 0, 20, DataLoader(UnitItems(samples), batch_sampler=sampler)),
         SGD(model.parameters(), lr=1.0),
         _physics_loss(),
         torch.device("cpu"),
         learning.training.loop._SteadyUnits(None, torch.device("cpu")),
-        budget=learning.training.budget.StageBudget(unit="units", total=20, units=16, validated_point=16),
+        budget=learning.training.budget.TrainingBudget(unit="units", total=20, units=16, validated_point=8),
     )
     return model.weight.detach().clone(), values
 
@@ -357,6 +351,29 @@ def test_steady_update_gradient_does_not_depend_on_the_memory_split() -> None:
     assert (values["train/units_per_update"], values["train/distinct_cases_per_update"], values["gradient_predictions"]) == (4.0, 4.0, 4.0)
     assert values["physics/train/loss_momentum"] > 0.0
     assert values["physics/train/continuity_weight"] == _TARGET_WEIGHTS["continuity"]
+
+
+def test_a_steady_case_on_a_coarser_grid_has_the_loss_of_a_run_on_that_grid() -> None:
+    """A mirrored case on every fifth node has in a run on every second one the data and physics terms of a run on every fifth."""
+    inputs, _pred, _target = _manufactured_batch(dtype=torch.float64)
+    target = 1e-5 * torch.randn((1, len(_TASK.output_names), *inputs.shape[-2:]), generator=torch.Generator().manual_seed(5), dtype=torch.float64)
+    model = torch.nn.Conv2d(len(_TASK.input_names), len(_TASK.output_names), 1, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        model.weight.copy_(1e-6 * torch.randn(model.weight.shape, generator=torch.Generator().manual_seed(7), dtype=torch.float64))
+
+    def components(run_grid: int) -> dict[str, float]:
+        """Return the losses of the case on every fifth node, whose spacing is the manufactured one, in a run on every ``run_grid``-th."""
+        loss = _physics_loss(grid_spacing=(run_grid / 5 * _GRID_SPACING[0], run_grid / 5 * _GRID_SPACING[1]))
+        loss.set_progress(1.0)
+        task = learning.training.loop._SteadyUnits(None, torch.device("cpu"))
+        task.begin_group(units.UnitGroup((0,), (None,), (1,), 1, (1.0,), (0,), ((0,),), (True,), grids=(5,), run_grid=run_grid), self_fed=False)
+        (share,) = task.unit_losses(model, {"x": inputs, "y": target}, loss, positions=(0,))
+        return {name: float(value) for name, value in share.components.items()}
+
+    own = components(5)
+    assert components(2) == pytest.approx(own, rel=1e-10, abs=0.0)
+    # The predicted fields are linear off the inlet row, so another spacing would scale the physics terms.
+    assert min(own[name] for name in ("data", *_TARGET_WEIGHTS)) > 0.0
 
 
 class _ManufacturedMonitorModel(torch.nn.Module):

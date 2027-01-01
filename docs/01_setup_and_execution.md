@@ -26,7 +26,7 @@ Hidden `.state/` folders hold locks, staging and identity registries only, one p
 ```text
 storage/
   01_generation/
-    <task>/<campaign>/                                 lentil-32-8-8+chickpea-32-8-8-32+kidney-bean-16__ref-param-ext__sobol3-seed-9260: design sizes per material, domain, sampling, seed; `__h-<hours>` only for a horizon that deviates from the configured one
+    <task>/<campaign>/                                 lentil-32-8-8+chickpea-32-8-8-32+kidney-bean-16__ref-param-ext__sobol3-seed-2100: design sizes per material, domain, sampling, seed; `__h-<hours>` only for a horizon that deviates from the configured one
       cases.csv                                        derived one-row-per-candidate view, written when the campaign completes
       materials/<material>/case_NNNN/                  inputs/, result/ (+ evidence/); _record/ with reservation.json, decision.json, attempts/
       materials/<material>/_record/<regime>/           design manifests and resolved generation config
@@ -34,11 +34,10 @@ storage/
       _record/                                         campaign_plan.json, selected_pool.json, logs/ (hard links of the campaign's driver, node-job and helper logs), execution/ (scheduler ledger, epochs, Slurm progress, licence waits, reconciliation)
     .state/                                            locks/ (empty anchors named TASK~CAMPAIGN~...) and staging/TASK~CAMPAIGN/ of every campaign
   02_datasets/
-    <task>/<dataset>/                                  lentil-train32-val8-test8+chickpea-train32-val8-test8-pood32+kidney-bean-ood16__ref-param-ext__sobol3-seed-9260
+    <task>/<dataset>/                                  lentil-train32-val8-test8+chickpea-train32-val8-test8-pood32+kidney-bean-ood16__ref-param-ext__sobol3-seed-2100
   03_experiments/
-    <task>/<dataset>[__train-<N>]/<family>/<config_name>/seed-N__ep-E__k-k__sch-S[__rev-<label>]/   one experiment (train-N only with data.train_subset), mirroring configs/03_learning/<task>/experiments/<family>/<config_name>.yaml
-      a0/, b-a1__rollout-<L>__lrs-<X>[__<token>-<value>...]/{b,a1,a1k-<k>}/                transient stages (steady runs keep their files directly here)
-    <task>/<dataset>[__train-<N>]/optuna/<study>__ep-E[__rev-<label>]/trials/<NNNN>__<model label>__<values>/
+    <task>/<dataset>[__train-<N>]/<family>/<config_name>/seed-N__n-L__k-k__sch-S[__rev-<label>]/   one experiment (train-N only with data.train_subset); family = networks or the folder below experiments/
+    <task>/<dataset>[__train-<N>]/optuna/<study>[__rev-<label>]/trials/<NNNN>__<model label>/   study = <architecture>[_physics]_part-<1|2>_share-<share>
   04_field_tests/
     <task>/<test_id>/                                  results of the finished parameter field test: roster, members, nodes, analysis
   source_snapshots/<commit12>-<fp12>/                  exact source bytes (commit, diff, untracked files) shared by Generation, Datasets and ML
@@ -50,8 +49,8 @@ runtime/
 | --- | --- | --- |
 | Generation campaign | Plan content: materials and design sizes, domain, sampling seed | [Source storage](03_generation.md#source-storage) |
 | Dataset | Realized membership: per-material Train/validation/test counts (or `ood<n>`), domain, sampling seed | [What a Dataset contains](04_datasets.md#what-a-dataset-contains) |
-| Experiment run | Config path, Dataset, seed, optional revision; B/A1 pairs by budget, rollout, learning-rate factor and every other B/A1 setting the config sets | [Results layout](05_training.md#results-layout) |
-| Optuna study and trial | Study config name; trial number, model label and sampled values | [Optuna and tracking](05_training.md#optuna-and-tracking) |
+| Experiment run | Config path, Dataset, seed, length, units per update, schedule, optional revision | [Results layout](05_training.md#results-layout) |
+| Optuna study and trial | Architecture, physics loss, part of the search and length share; trial number and model label | [Optuna and tracking](05_training.md#optuna-and-tracking) |
 
 Same name, changed science: add `--revision LABEL` ([Revision rule](07_reproducibility_and_validation.md#revision-rule)). Identical content never exists twice: Datasets and runs are bound to their identity in `02_datasets/.state/identities/` and `03_experiments/.state/identities/`.
 
@@ -89,14 +88,15 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 | --- | --- | --- | --- |
 | Dataset (normal entry) | `../runtime/venvs/native/bin/python -m src.datasets.dataset_packages run PLAN [--dry-run]` | `01`, `02` | [Datasets](04_datasets.md#normal-workflow) |
 | Source-only campaign | `./scripts/generation run CONFIG` | `01` | [Generation](03_generation.md#campaign-driver) |
-| Training | `./scripts/slurm_ml.sh ... train CONFIG --train-dataset DATASET_ID` | `03`, `04` | [Training](05_training.md#matched-comparison-a0--b-a1) |
-| Evaluation | notebooks on a compute-node kernel | `05`, `06` | [Evaluation](06_evaluation.md) |
+| Training | `./scripts/slurm_ml.sh ... train CONFIG --train-dataset DATASET_ID` | `03`, `04` | [Training](05_training.md#one-run-in-two-parts) |
+| Learning-rate test | `./scripts/slurm_ml.sh ... rate-test CONFIG --train-dataset DATASET_ID` | none | [Learning-rate test](05_training.md#learning-rate-test) |
+| Evaluation | notebooks on a compute-node kernel | `05`, `06`, `07` | [Evaluation](06_evaluation.md) |
 
 `--dry-run` is off by default: without it `run` submits the driver job. Every `scripts/generation` command (`run`, `status`, `cancel`, `inputs`, `fail-case`, `amend-replacements`) with its options and defaults is in [Generation](03_generation.md#campaign-driver); resource defaults of `slurm_ml.sh` are in [ML jobs](#ml-jobs).
 
 ## ML jobs
 
-`scripts/slurm_ml.sh` submits training, Optuna, artifact generation and container probes to Slurm and runs them in the Apptainer image. All resource options are optional and an explicit option always wins; the command below equals `./scripts/slurm_ml.sh train CONFIG --train-dataset DATASET_ID`.
+`scripts/slurm_ml.sh` submits training, learning-rate tests, Optuna, moisture scores, artifact generation and container probes to Slurm and runs them in the Apptainer image. All resource options are optional and an explicit option always wins; the command below equals `./scripts/slurm_ml.sh train CONFIG --train-dataset DATASET_ID`.
 
 ```bash
 ./scripts/slurm_ml.sh --mode gpu --partition gpu --cpus-per-task 4 --mem 32G \
@@ -112,21 +112,23 @@ The provisioner takes no argument and installs the locked dependencies with `uv`
 | `--partition` | Slurm partition | `gpu` in GPU mode, `standard` in CPU mode |
 | `--cpus-per-task` | CPUs | 4 |
 | `--mem` | Memory (`<int>M`, `G` or `T`) | `32G` in GPU mode, `16G` in CPU mode |
-| `--time` | Wall limit `[D-]HH:MM:SS` | `04:00:00` for `train` and `optuna`, `02:00:00` for `artifacts`, `00:10:00` for `probe` |
-| `--gres gpu:TYPE:1` | GPU type `v100`, `rtxa6000` or `rtx6000ada` (GPU mode only; CPU mode refuses it); B and A1 of one pair must use one type, training refuses another | `gpu:rtx6000ada:1` in GPU mode, none in CPU mode |
-| `train`, `optuna`, `artifacts`, `probe` | Operation and its CLI arguments | required, no default |
+| `--time` | Wall limit `[D-]HH:MM:SS` | `04:00:00` for `train` and `optuna`, `02:00:00` for `artifacts`, `score` and `rate-test`, `00:10:00` for `probe` |
+| `--gres gpu:TYPE:1` | GPU type `v100`, `rtxa6000` or `rtx6000ada` (GPU mode only; CPU mode refuses it) | `gpu:rtx6000ada:1` in GPU mode, none in CPU mode |
+| `train`, `rate-test`, `optuna`, `artifacts`, `score`, `probe` | Operation and its CLI arguments | required, no default |
 | `--continue-with-current-code` | `train` and `optuna` only: continue an existing run or study with the current code instead of the code it last ran in; the code-identity checks still apply ([Training](05_training.md#continue-and-resume)) | off: the run or study continues in the code it last ran in |
 
-For `train` and `optuna` the wrapper runs the configuration preflight before submission, which refuses an unknown or invalid option; `artifacts` and `probe` have their own argument validation and no configuration preflight. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
+For `train`, `rate-test` and `optuna` the wrapper runs a preflight before submission, which refuses an unknown or invalid option (`rate-test` reads its config as `train` does, takes `--train-dataset` alone and always runs the current code); `artifacts`, `score` and `probe` have their own argument validation and no configuration preflight. Every job runs from a frozen, read-only copy of the code, `runtime/sources/COMMIT12-FINGERPRINT12/`, restored from the snapshot in `storage/source_snapshots/`; later edits in `repo/` do not reach submitted jobs ([Source snapshots and frozen trees](07_reproducibility_and_validation.md#source-snapshots-and-frozen-trees)). `probe` checks the container and the ML CLIs without opening Datasets.
 
 To run a single command inside the image, for example a preflight, use `scripts/apptainer_exec.sh [--gpu] [--] COMMAND [ARGUMENT ...]`; `COMMAND` is required. `--gpu` is off by default (CPU run); with it the call needs a Slurm GPU allocation with `CUDA_VISIBLE_DEVICES`. `PROJECT_ROOT`, `STORAGE_ROOT` and `RUNTIME_ROOT` default to the repository root and its sibling `storage/` and `runtime/`.
 
 ```bash
 ./scripts/apptainer_exec.sh python -m src.experiments.cli.cli_config_preflight train \
-  configs/03_learning/transient_drying/experiments/architecture_comparison/fno_m64x80_h64_l3_p0p1__lr-3p9em4__a0smp-one-step-transition.yaml --train-dataset DATASET_ID
+  configs/03_learning/transient_drying/networks/fno.yaml --train-dataset DATASET_ID
 ```
 
-`cli_config_preflight WORKFLOW CONFIG` (`WORKFLOW` is `train` or `optuna`, both required) takes the overrides `--epochs`, `--train-dataset`, `--rollout-length-h`, `--lr-scale`, `--revision`, `--seed`, `--resume` and `--train-stages`; none has a default, an omitted one leaves the configuration value in force. Not every override applies everywhere: `optuna` refuses `--resume`, `--seed`, `--rollout-length-h`, `--lr-scale` and `--train-stages`; `--rollout-length-h`, `--lr-scale` and `--train-stages` apply only to matched plans (the first two to transient ones); and a `--resume` of a saved stage config refuses every other override except `--train-stages` naming that same stage.
+`cli_config_preflight WORKFLOW CONFIG` (`WORKFLOW` is `train` or `optuna`, both required) takes for `train` the overrides `--length`, `--train-dataset`, `--revision`, `--seed` and `--resume`; none has a default, an omitted one leaves the configuration value in force, and a `--resume` of a saved run refuses every other override. For `optuna` it takes the options that name a study ([Optuna and tracking](05_training.md#optuna-and-tracking)).
+
+`cli_next_trainings` names the trainings that come before and after the studies, writes their configs and prints the commands to start or score them; it submits nothing and runs in the native environment ([Steps between the studies](05_training.md#steps-between-the-studies)).
 
 Online W&B tracking needs `WANDB_API_KEY` in the environment or a readable `~/wandb_key.txt`; the worker passes it into the container.
 
@@ -147,8 +149,9 @@ One notebook per step, in workflow order. Each guide names its notebooks where t
 | [`02_eda_datasets`](../notebooks/02_eda_datasets.ipynb) | [Datasets](04_datasets.md) | Completed cases and Datasets of both tasks: states, static fields, schedules, target attainment, solver timing, numbers of the gate before the production set |
 | [`03_component_checks`](../notebooks/03_component_checks.ipynb) | [Training](05_training.md) | Training-free component priors and physics checks on the COMSOL reference fields of one Train or validation membership |
 | [`04_training_pipeline`](../notebooks/04_training_pipeline.ipynb) | [Training](05_training.md) | Training configurations, data roles, objectives, stage dependencies and saved runs (inspection only) |
-| [`05_eval_single_model`](../notebooks/05_eval_single_model.ipynb) | [Evaluation](06_evaluation.md) | One saved run |
+| [`05_eval_overview`](../notebooks/05_eval_overview.ipynb) | [Evaluation](06_evaluation.md#overview-of-all-networks) | All finished runs of a track, compared by question |
 | [`06_eval_comparison_models`](../notebooks/06_eval_comparison_models.ipynb) | [Evaluation](06_evaluation.md) | Two or more compatible saved runs |
+| [`07_eval_single_model`](../notebooks/07_eval_single_model.ipynb) | [Evaluation](06_evaluation.md) | One saved run, and the heating plans of all drying runs |
 
 </details>
 

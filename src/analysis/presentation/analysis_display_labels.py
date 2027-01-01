@@ -2,6 +2,7 @@
 
 Responsibilities:
   - Humanize maintained task, material, physical domain, run role, evaluation protocol and rollout mode identifiers
+  - Name the rollout part of a drying training by its share and window
   - Hold the authoritative metadata required for one visible dataset label
   - Disambiguate colliding dataset labels with the shortest stable identity prefix
   - Make short run and Dataset labels unique with one separating facet, shortened by common affixes and a middle ellipsis
@@ -25,14 +26,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from src.analysis import generation_inputs
 
 from . import analysis_field_labels as field_labels
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
 _COLLISION_MINIMUM_SIZE = 2
 _FACET_MINIMUM_WIDTH = 24
@@ -185,6 +186,15 @@ def evaluation_mode_display_label(mode: str) -> str:
     """Return the display name of one transient evaluation mode (``autonomous_full`` reads ``Full rollout``)."""
     _require_identifier(mode, label="mode")
     return _EVALUATION_MODE_LABELS.get(mode, humanize_identifier(mode))
+
+
+def rollout_display_label(config: Mapping[str, Any]) -> str | None:
+    """Return the self-fed part of a resolved drying training (``rollout 50 %, 32 h``, or ``no rollout``), None for steady flow."""
+    if config["task"] != "transient_drying":
+        return None
+    training = config["training"]
+    share = 100.0 * (1.0 - training["normal_share"])
+    return f"rollout {share:.3g} %, {training['rollout']['length_h']:g} h" if share else "no rollout"
 
 
 def qualified_label(qualifier: str, label: str) -> str:

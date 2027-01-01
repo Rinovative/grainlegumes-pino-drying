@@ -3,7 +3,7 @@
 Responsibilities:
   - Report the run start block, one startup line, one line per training event, and one end line with epochs run, budget spent and duration parts
   - Report an interrupted or failed attempt with its reason and the one next step, the rerun of its command
-  - Report one line per finished Optuna trial plus the study start and end
+  - Report one line per ended trial plus the opening and end of a study's invocation
   - Redact secrets from messages and complete traceback chains
 
 Design principles:
@@ -104,28 +104,24 @@ def _line(text: str, *, to_stderr: bool = False) -> None:
     print(_redact_secrets(text), file=sys.stderr if to_stderr else sys.stdout, flush=True)
 
 
-def _budget_text(training: Mapping[str, Any]) -> str:
-    """Describe a stage budget: epochs of the full Train set, B's K x N or A1's receipt in supervised transitions."""
-    if "budget_epochs" in training:
-        return f"budget {training['budget_epochs']} epochs"
-    if training["matched_a1_b"]["role"] == "a1":
-        return "budget B's receipt supervised_transitions"
-    return f"budget {training['stage_schedule']['a0_budget_epochs']} x N supervised_transitions"
+def _budget_text(config: Mapping[str, Any]) -> str:
+    """Describe a run's budget: cases of a steady run, supervised transitions of a drying run and the start of its rollout part."""
+    budget = learning.training.budget.training_budget(config)
+    rollout = "" if budget.switch is None else f", rollout over {config['training']['rollout']['length_h']:g} h from {budget.switch}"
+    return f"budget {budget.total} {'cases' if budget.unit == 'units' else budget.unit}{rollout}"
 
 
 def _loss_composition(config: Mapping[str, Any]) -> str:
     """Describe the implemented active total-loss composition."""
     loss = config["loss"]
-    data = loss["data"]
-    terms = [f"{data['weight']}*{data['kind']}[train_scaled_state]"]
+    terms = [f"{loss['data']['weight']}*mse[train_scaled_state]"]
     physics = loss["physics"]
     if bool(physics["enabled"]):
         steady = (("momentum", "momentum"), ("continuity", "flux_balance"), ("boundary", "pressure_boundary"))
         transient = tuple((term, f"{term}_residual") for term in learning.losses.factory.TRANSIENT_PHYSICS_TERMS)
         for term, residual in transient if config["task"] == "transient_drying" else steady:
             weight = physics[f"{term}_weight"]
-            epochs = learning.losses.factory.physics_warmup_epochs(config, f"{term}_weight")
-            terms.append(f"{term}_weight(epoch,target={weight['target']},warmup={epochs:g})*{residual}")
+            terms.append(f"{term}_weight(progress,target={weight['target']},warmup={weight['warmup']['budget_share']:g})*{residual}")
     return "+".join(terms)
 
 
@@ -181,6 +177,8 @@ class ConsoleReporter:
         parts = [f"startup {common.console.format_duration(self._phases['training_start']['elapsed_seconds'])}"]
         if data:
             parts.append(f"data {data.get('cases')} Train cases {data.get('items')} items grid {data.get('grid')}")
+            for role, short in data.get("short_cases", {}).items():
+                parts.extend(f"{count} {role} cases shorter than the {step:g} h step" for step, count in short.items())
         if scaler:
             parts.append(f"scaler {scaler.get('state')}" + (f" (fit {common.console.format_duration(fit['seconds'])})" if fit else ""))
         if "model_cuda_ready" in self._phases:
@@ -193,6 +191,7 @@ class ConsoleReporter:
         run = self.config["run"]
         data = self.config["data"]
         training = self.config["training"]
+        memory = [training["memory_batch"], *([training["rollout"]["memory_batch"]] if training.get("normal_share", 1) < 1 else [])]
         optimizer = self.config["optimizer"]
         objective = self.config["evaluation"]["objective"]
         scheduler = self.config["scheduler"]["kind"]
@@ -204,18 +203,18 @@ class ConsoleReporter:
         )
         workers = config_loader.effective_num_workers(int(data["num_workers"]))
         _line(
-            f"data {_text(data['train_dataset'])} | k {training['units_per_update']} (memory {training['memory_batch']})"
+            f"data {_text(data['train_dataset'])} | k {training['units_per_update']} (memory {'/'.join(map(str, memory))})"
             f" | eval batch {data['evaluation_batch_size']} | workers {workers}"
         )
-        _line(f"model {model} | {optimizer['kind']} lr {_num(optimizer['lr'], digits=2)} {scheduler} | {_budget_text(training)}")
+        _line(f"model {model} | {optimizer['kind']} lr {_num(optimizer['lr'], digits=2)} {scheduler} | {_budget_text(self.config)}")
         _line(
             f"loss {_loss_composition(self.config)} | select {self.objective_id} ({objective['direction']})"
-            f" | validate at {learning.training.budget.VALIDATION_POINTS} budget points"
+            f" | validate at {len(learning.training.budget.training_budget(self.config).points)} budget points"
         )
 
     def event(self, step: int, metrics: dict[str, float]) -> None:
         """Print one line per training event (validation point, epoch or budget end) with the results that fell due."""
-        points = learning.training.budget.VALIDATION_POINTS
+        points = len(learning.training.budget.training_budget(self.config).points)
         point = f"point {int(metrics['validation/point']):>2}/{points}" if "validation/point" in metrics else " " * (7 + 2 * len(str(points)))
         parts = [
             f"epoch {int(metrics.get('epoch', 0))} step {step} {100.0 * metrics.get('budget/progress', 0.0):5.1f}% {point}",
@@ -284,51 +283,11 @@ def print_sanitized_traceback(error: BaseException) -> None:
     sys.stderr.flush()
 
 
-def print_error_notes(error: BaseException) -> None:
-    """Print the notes attached to an error whose outcome prints no traceback, with secrets redacted."""
-    for note in getattr(error, "__notes__", ()):
-        sys.stderr.write(_redact_secrets(f"note: {note}\n"))
-    sys.stderr.flush()
-
-
 def run_admission_event(status: str, **fields: object) -> None:
     """Print one stable line about how a start that names an existing run proceeds."""
     _line(f"run {status}: " + "  ".join(f"{key} {_text(value)}" for key, value in fields.items() if value is not None))
 
 
-def optuna_study_event(status: str, **fields: Any) -> None:
-    """Print the Optuna study start line or end line."""
-    if status == "started":
-        _line(
-            f"study {_text(fields['study'])} started | {fields['task']} {fields['model_family']} | {fields['sampler']}/{fields['pruner']}"
-            f" | {fields['invocation_trials']} of {fields['configured_trials']} trials,"
-            f" budget {fields['budget_epochs']} of K {fields['full_budget_epochs']} epochs"
-            f" | {fields['continuation']} | storage {_text(fields['storage'])}"
-        )
-        return
-    best = "no completed trial" if fields["best_trial"] is None else f"best trial {fields['best_trial']} {_num(fields['best_objective'])}"
-    counts = ", ".join(f"{count} {name}" for name, count in fields["trial_counts"].items() if count)
-    _line(
-        f"study {_text(fields['study'])} {status} | {fields['attempted_trials']} trials ({counts}) | {best}"
-        f" | {common.console.format_duration(fields['duration_seconds'])} (study {common.console.format_duration(fields['study_seconds'])})"
-        f" | {_text(fields['best_parameters'])} | storage {_text(fields['storage'])}"
-        + ("" if fields.get("summary_file") is None else f" | summary {fields['summary_file']}"),
-        to_stderr=status == "failed",
-    )
-
-
-def optuna_trial_event(
-    status: str,
-    *,
-    trial: int,
-    sampled: Mapping[str, Any],
-    duration_seconds: float,
-    objective: float | None = None,
-    step: int | None = None,
-) -> None:
-    """Print one line for a finished Optuna trial; pruned, diverged, ineligible and duplicate trials are normal, any other goes to stderr."""
-    state = status if step is None or status == "completed" else f"{status}@{step}"
-    _line(
-        f"trial {trial:>3}  {state}  val {_num(objective)}  {common.console.format_duration(duration_seconds)}  {_text(sampled)}",
-        to_stderr=status not in {"completed", "duplicate", "diverged", "no_eligible_checkpoint"} and not status.endswith("pruned"),
-    )
+def study_event(study: str, event: str, draws: Mapping[str, int]) -> None:
+    """Print one line on a study: what happened, an opening, an ended trial or its end, and how many of its draws stand where."""
+    _line(f"study {study} | {event} | draws: " + ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in draws.items()))

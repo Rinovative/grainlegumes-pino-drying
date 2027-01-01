@@ -94,7 +94,6 @@ def _open_training(
             material_ood_dataset_ids=(),
             train_subset=None,
             flow_reference="pressure",
-            inlet_pressure="inlet_row",
             task=domain.tasks.registry.get_task("steady_flow"),
             model_sha256=model_sha256,
             storage_root=source["storage"],
@@ -225,13 +224,28 @@ def test_manifest_states_the_counts_of_its_view_and_binds_its_identity_and_paylo
 
 
 def test_lost_dataset_is_published_again_with_the_same_bytes(source: dict[str, Any]) -> None:
-    """After its folder is lost, the same request with the same code publishes the same payload, shards and manifest."""
+    """
+    After its folder is lost, the same request with the same code publishes the same payload, shards and manifest.
+
+    Only the modification times of the new shard files, and with them the digest of their receipt, are new.
+    """
+
+    def evidence(published: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        path = Path(published["manifest_path"])
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest.pop("derived_payload_sha256") is None:
+            return manifest, {}
+        receipt = json.loads((path.parent / shards.TRANSIENT_PT_SHARD_DIRECTORY / shards.TRANSIENT_PT_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+        for shard in receipt["shards"]:
+            del shard["modified_ns"]
+        return manifest, receipt
+
     published = _publish(source)
-    manifest = Path(published["manifest_path"]).read_bytes()  # binds the payload and, for the transient view, every shard
+    first = evidence(published)
     shutil.rmtree(Path(published["manifest_path"]).parent)
     again = _publish(source)
     assert again["status"] == "complete"
-    assert Path(again["manifest_path"]).read_bytes() == manifest
+    assert evidence(again) == first
 
 
 def test_transient_reuse_admits_every_published_shard(transient_package: dict[str, Any]) -> None:

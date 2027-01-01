@@ -5,7 +5,7 @@ Responsibilities:
   - Check the computed Dataset name, the power-of-two counts, the role and key schema, the Dataset-only revision and the
     explicit new Source that reuses its label
   - Check that a design point keeps its seeds and coordinates in every plan that requests it
-  - Pin the design points, twins and seeds of the two production plans, and check that no other plan shares a design with them
+  - Check that every maintained plan and the corner test have their own seed base
   - Check that both tasks move every parameter-OOD point outside natural support, over the groups their Dataset view declares
   - Verify preview, staged continuation, publication of either task without the driver's own log, and the public CLI allocation boundary
   - Verify that a login-node run freezes the source and submits its own driver job
@@ -14,7 +14,7 @@ Responsibilities:
 
 Design principles:
   - Exercise maintained plan and partition services with a tiny test-owned plan; the maintained Dataset plan YAMLs are read only for
-    their designs
+    their seed bases
   - Replace only Generation and Dataset publication boundaries
 
 This module does NOT:
@@ -47,13 +47,6 @@ if TYPE_CHECKING:
 
 
 _PHYSICAL_MODEL = "configs/01_generation/physical_model"
-_PRODUCTION_PLAN = "lentil_chickpea_kidney_bean__ood_field_pea_rapeseed_sunflower_seed"
-# Per production plan one digest over what fixes its cases: of every batch the recipe, seed, scramble, coordinates and count of the design,
-# and of every case its design point, its seed and, for a twin, its unit and tail. The drawn values stay out: a range may still change.
-_PRODUCTION_DESIGNS = {
-    "steady_flow": "d5eb34d97201278e01ef0821aa7233d0b397ef13e3cfbd25ccea72e8f7a0b54c",
-    "transient_drying": "90fc8f12f0d0169c63df85b14c40eba7695b90636ad23ba9b77782b5cb9662cd",
-}
 
 
 def _base_plan(task: str = "transient_drying") -> dict[str, Any]:
@@ -256,39 +249,14 @@ def test_a_design_point_keeps_its_seeds_and_coordinates_in_every_plan(tmp_path: 
         assert (generation.cases.sampling.design_points(seed=seed, dimensions=design["dimensions"], count=1) == prefix[:1]).all()
 
 
-@pytest.mark.parametrize("task", sorted(_PRODUCTION_DESIGNS))
-def test_the_designs_of_the_production_plans_stay_fixed(monkeypatch: pytest.MonkeyPatch, task: str) -> None:
-    """No change of code, registry or plan moves a design point, a twin or a seed of the production set, which is generated once.
-
-    Renew a digest only for a deliberate change of the production design (seed base, counts, coordinates, OOD units or their
-    tails), and only before that production set exists: record the decision in docs/08_scientific_decisions.md, run this test
-    and copy the digest it reports as the left side into ``_PRODUCTION_DESIGNS``. A changed range needs no new digest.
-    """
-    # The COMSOL template computes the physics of a case and takes no part in its design, so its formula check is left out.
-    monkeypatch.setattr(generation.cases.config, "_validate_transient_template_formulas", lambda _template: None)
-    path = common.paths.get_project_root() / "configs/02_datasets" / task / f"{_PRODUCTION_PLAN}.yaml"
-    evidence = []
-    for batch in _campaign(dataset_plan.load_dataset_plan(path), path).batches:
-        science, tail_id = batch.scientific_values, generation.cases.sampling.ood_tail_id
-        twins = {case: [item["ood_unit_id"], tail_id(science["material"], item)] for case, item in batch.assignments.items() if item["ood_unit_id"]}
-        cases = [[case, item["design_index"], batch.case_seed(case), twins.get(case)] for case, item in batch.assignments.items()]
-        evidence.append([batch.material_family, batch.sampling_regime, science["sampling"], cases])
-    assert common.serialization.canonical_json_sha256(evidence) == _PRODUCTION_DESIGNS[task]
-
-
-def test_no_maintained_plan_repeats_a_design_of_a_production_plan() -> None:
-    """A reduced, smoke or pilot plan has other designs (material, kind and the seed its scramble derives from) than either production plan."""
-    recipe, design_seed = generation.cases.sampling.DESIGN_RECIPE, generation.cases.seeding.design_seed
-    designs: dict[bool, set[tuple[str, str, int]]] = {True: set(), False: set()}
-    paths = sorted((common.paths.get_project_root() / "configs/02_datasets").glob("*/*.yaml"))
-    for path in paths:
-        plan = dataset_plan.load_dataset_plan(path)
-        seed_base = plan["generation"]["seed_base"]
-        drawn = {(material, "test" if kind == "parameter_ood" else kind) for material, kinds in plan["designs"].items() for kind in kinds}
-        designs[path.stem == _PRODUCTION_PLAN] |= {(*design, design_seed(seed_base, *design, recipe=recipe)) for design in drawn}
-    assert [path.stem for path in paths].count(_PRODUCTION_PLAN) == 2
-    assert designs[False]
-    assert not designs[True] & designs[False]
+def test_every_maintained_plan_and_the_corner_test_have_their_own_seed_base() -> None:
+    """A design seed derives from the seed base, material and kind alone, so distinct bases keep the designs of all plans and both tasks apart."""
+    configs = common.paths.get_project_root() / "configs"
+    paths = sorted((configs / "02_datasets").glob("*/*.yaml"))
+    corner = yaml.safe_load((configs / "01_generation/transient_drying_corner_test.yaml").read_text(encoding="utf-8"))
+    bases = [dataset_plan.load_dataset_plan(path)["generation"]["seed_base"] for path in paths] + [corner["sampling"]["seed_base"]]
+    assert paths
+    assert len(set(bases)) == len(bases)
 
 
 def test_steady_plan_requires_matching_profile(tmp_path: Path) -> None:

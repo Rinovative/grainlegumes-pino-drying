@@ -1,23 +1,28 @@
 """Draw resumable groups of Train units, one group per optimizer update, for both tasks.
 
 Responsibilities:
-  - Shuffle every Train unit once per epoch with one persisted generator and, with mirroring, decide by the same generator
-    which drawn units are mirrored left to right
-  - Cut the epoch order into groups of ``units_per_update`` units, the last group of an epoch shorter, and the group
-    that reaches a stage's exact end (a matched A1's) cut there
-  - Split every group into memory microbatches of at most ``memory_batch`` units that share one collation key
-    (a transient unit's model step and model calls)
-  - Weight every unit by (mean units per Train case) / (units of its case), so every case counts equally per epoch
-  - Persist and restore the epoch order and the committed group position exactly
-  - Count the distinct cases the committed units cover, from the epoch, its order and the cursor
-  - Carry the full Train role's unit and supervised-transition counts, which a stage budget in passes counts also for a Train subset
+  - Draw every epoch's order of the Train items with one persisted generator and, by the same generator, mark which items are
+    mirrored left to right, on which grid each one trains and, with step shares, which ones take part
+  - Count each item in the units of ``units_per_update``: one case, its transitions, or one whole trajectory
+  - Collect the items grid by grid into updates of at least ``units_per_update`` units, an item always whole, and carry the
+    items that fill no update into the next epoch with their marks
+  - End a training part's last group exactly at its remaining supervised transitions
+  - Split every group into memory microbatches of at most ``memory_batch`` items of one grid and one count of model calls,
+    or of whole trajectories of one model step and grid, longest first
+  - Weight every item by its supervised transitions, so every case counts equally per epoch and a unit weighs one on average;
+    with step shares both hold for the transitions expected to take part
+  - Persist and restore the marked order and the count of committed updates exactly
+  - Count the distinct cases of the committed updates
   - Partition an item order into key-homogeneous batches for evaluation loaders
 
 Design principles:
-  - A group, its units, their weights and its microbatches are fixed before any of them is loaded,
-    so the memory split changes only floating-point rounding
-  - The cursor moves only when the caller commits a completed optimizer group
-  - The same case may appear several times in one group; no unit repeats within an epoch
+  - The updates are a pure function of the marked order, and a group, its weights and its microbatches are fixed before any of
+    them is loaded, so the memory split changes only floating-point rounding
+  - The position moves only when the caller commits a completed optimizer group
+  - An epoch is a round that closes at least one update: too few items for one draw further orders within the same epoch
+  - Step shares decide per item, not by a count per step: only that gives the exact expected share for items of any length and
+    for steps with few items, where a count would round; the size of an epoch therefore varies
+  - A part's end is the work its caller has left, never sampler state: the training budget owns it
 
 This module does NOT:
   - Load items, compute losses or step optimizers
@@ -27,40 +32,55 @@ This module does NOT:
 from __future__ import annotations
 
 import math
-from collections import Counter
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Any, Final, Literal
+from itertools import compress
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import torch
 from torch.utils.data import Sampler
 
-UnitKind = Literal["case", "transition", "window", "trajectory"]
-UNIT_KINDS: Final[tuple[UnitKind, ...]] = ("case", "transition", "window", "trajectory")
-_STATE_KEYS: Final = frozenset({"unit_kind", "size", "units_per_update", "epoch", "permutation", "cursor", "generator_state"})
+if TYPE_CHECKING:
+    from collections.abc import Hashable, Iterator, Mapping, Sequence
+
+UnitKind = Literal["case", "transition", "trajectory"]
+UNIT_KINDS: Final[tuple[UnitKind, ...]] = ("case", "transition", "trajectory")
+_STATE_KEYS: Final = frozenset({"unit_kind", "size", "units_per_update", "epoch", "order", "committed", "generator_state", "seen_cases"})
 
 
 @dataclass(frozen=True, slots=True)
 class UnitGroup:
     """
-    Describe one optimizer update before any of its units is loaded.
+    Describe one optimizer update before any of its items is loaded.
 
-    ``items`` are the Dataset indices of the update's units in drawn order; ``keys``,
-    ``weights`` and ``cases`` follow that order. ``microbatches`` hold positions into
-    ``items``; every microbatch shares one key and holds at most ``memory_batch`` units.
-    ``mirrored`` marks the units the task reflects left to right, empty without mirroring.
+    ``items`` are the Dataset indices the update draws from, in drawn order; ``keys``, ``lengths``, ``weights``, ``cases``,
+    ``mirrored`` and ``grids`` follow that order. A length is the count of transitions the update trains from the start of its
+    item, all of them except for the last item of a training part. ``size`` counts the update's units: its transitions, or its
+    cases or trajectories. The update's loss is the sum of every weight times its item's mean loss, divided by
+    ``units_per_update``. ``microbatches`` hold positions into ``items``; every microbatch holds at most ``memory_batch`` items
+    of one grid, which share their count of model calls or are whole trajectories of one model step in descending order of length.
+    ``mirrored`` marks the items the task reflects left to right, empty for none. ``grids`` holds the stride of the stored grid
+    each item trains on, empty when all train on ``run_grid``, the stride of the run.
     """
 
     items: tuple[int, ...]
     keys: tuple[Hashable, ...]
+    lengths: tuple[int, ...]
+    size: int
     weights: tuple[float, ...]
     cases: tuple[Hashable, ...]
     microbatches: tuple[tuple[int, ...], ...]
     mirrored: tuple[bool, ...] = ()
+    grids: tuple[int, ...] = ()
+    run_grid: int = 1
 
     def mirrored_rows(self, positions: Sequence[int]) -> list[int]:
-        """Return the rows of the microbatch whose units sit at ``positions`` that are mirrored."""
+        """Return the rows of the microbatch whose items sit at ``positions`` that are mirrored."""
         return [row for row, position in enumerate(positions) if self.mirrored and self.mirrored[position]]
+
+    def spacing_factor(self, positions: Sequence[int]) -> float:
+        """Return the node spacing of the microbatch whose items sit at ``positions`` as a multiple of the run's."""
+        return self.grids[positions[0]] / self.run_grid if self.grids else 1.0
 
     @property
     def distinct_cases(self) -> int:
@@ -121,38 +141,40 @@ def group_batches(order: Sequence[int], keys: Sequence[Hashable] | None, batch_s
     return [batch for _, batch in sorted(closed, key=lambda entry: entry[0])]
 
 
-class UnitSampler(Sampler[list[int]]):
+class UnitSampler(Sampler[list[Any]]):
     """
-    Yield the memory microbatches of every remaining update group of one epoch.
+    Yield the memory microbatches of the update groups planned for one epoch, every item as its Dataset index and grid.
 
     Parameters
     ----------
-    unit_kind : {"case", "transition", "window", "trajectory"}
-        What one Train item is; recorded in the persisted state.
+    unit_kind : {"case", "transition", "trajectory"}
+        What ``units_per_update`` counts; recorded in the persisted state. An item counted in transitions
+        (a one-step pair, a rollout window) holds as many units as transitions; a case or a trajectory is one unit.
     cases : Sequence[Hashable]
         Case of every Train item, in Dataset order.
     keys : Sequence[Hashable] | None
-        Collation key of every item (items of different keys never share a microbatch); ``None`` for one key.
-        A transient unit's key is ``(time_step_h, transition_count)``, so a microbatch holds one model step
-        and one effective length.
+        ``(time_step_h, transition_count)`` of every transient item, by whose step whole trajectories share a microbatch;
+        ``None`` for a task without model steps.
     units_per_update : int
-        ``training.units_per_update`` (k): units of one optimizer update.
+        ``training.units_per_update`` (k): an update closes as soon as it holds this many units.
     memory_batch : int
         ``training.memory_batch``: largest microbatch loaded at once.
     seed : int
         Seed of the generator that draws every epoch order.
-    full_set_units : int | None, optional
-        Units of the full Train role when the sampler draws from a Train subset (learning curve);
-        ``None`` when it draws from the full role. A stage budget in epochs counts these units.
-    full_set_transitions : int | None, optional
-        Supervised transitions N of the full Train role, for a transient Dataset its pairs
-        ``(case, step, start)`` over every model step before any window overlap, which a budget in
-        supervised transitions counts (B: K x N). ``None`` only where one unit is one supervised
-        prediction (a steady case, a one-step pair), so N is the full-set units; window and
-        trajectory units require it.
+    transitions : Sequence[int] | None, optional
+        Supervised transitions of every item; ``None`` for one each (a steady case, a one-step pair).
     mirror : bool, optional
-        ``data.mirror``: mark each drawn unit as mirrored with probability one half, drawn right after its
+        ``data.mirror``: mark each drawn item as mirrored with probability one half, drawn right after its
         epoch order, so the decision depends on neither ``units_per_update`` nor ``memory_batch``.
+    grid : int, optional
+        ``data.spatial_stride``: the grid of every item that no coarser one draws, as a stride of the stored grid.
+    coarse_shares : Mapping[int, float] | None, optional
+        ``data.coarse_shares`` by stride of the stored grid: each drawn item trains on that grid with that probability,
+        drawn right after the mirror decisions; ``None`` or empty draws nothing.
+    time_step_shares : Mapping[float, float] | None, optional
+        ``data.time_step_shares`` by model step, for transient keys: the expected share of every step in the supervised
+        transitions. The step whose share is largest relative to its transitions takes part in every epoch with all its items,
+        an item of another step with the probability that gives its share, drawn last; ``None`` draws nothing.
 
     """
 
@@ -165,114 +187,177 @@ class UnitSampler(Sampler[list[int]]):
         units_per_update: int,
         memory_batch: int,
         seed: int,
-        full_set_units: int | None = None,
-        full_set_transitions: int | None = None,
+        transitions: Sequence[int] | None = None,
         mirror: bool = False,
+        grid: int = 1,
+        coarse_shares: Mapping[int, float] | None = None,
+        time_step_shares: Mapping[float, float] | None = None,
     ) -> None:
-        """Bind the units, their case weights and the update grouping."""
+        """Bind the items, their case weights and the update grouping."""
         if unit_kind not in UNIT_KINDS:
             message = f"unit_kind must be one of {list(UNIT_KINDS)}, got {unit_kind!r}."
             raise ValueError(message)
         if not cases:
             message = "Unit sampling requires at least one Train unit."
             raise ValueError(message)
-        if keys is not None and len(keys) != len(cases):
-            message = "Unit keys must cover every Train unit."
+        counts = (1,) * len(cases) if transitions is None else transitions
+        self._transitions = tuple(_positive_int(count, label="item transitions") for count in counts)
+        if len(self._transitions) != len(cases) or (keys is not None and len(keys) != len(cases)):
+            message = "Unit keys and transitions must cover every Train item."
             raise ValueError(message)
         if isinstance(seed, bool) or not isinstance(seed, int):
             message = "Unit sampling seed must be an integer."
             raise TypeError(message)
         self.unit_kind: UnitKind = unit_kind
-        self.size = len(cases)
-        self.full_set_units = self.size if full_set_units is None else _positive_int(full_set_units, label="full_set_units")
-        if self.full_set_units < self.size:
-            message = "full_set_units cannot be smaller than the sampled Train units."
-            raise ValueError(message)
-        if full_set_transitions is None and unit_kind in {"window", "trajectory"}:
-            message = "A window or trajectory unit holds several transitions; the sampler needs the full Train set's full_set_transitions."
-            raise ValueError(message)
-        self.full_set_transitions = (
-            self.full_set_units if full_set_transitions is None else _positive_int(full_set_transitions, label="full_set_transitions")
-        )
+        self._counts_transitions = unit_kind == "transition"
+        self._units = self._transitions if self._counts_transitions else (1,) * len(cases)
+        self.size = sum(self._units)
         self.units_per_update = _positive_int(units_per_update, label="units_per_update")
         self.memory_batch = _positive_int(memory_batch, label="memory_batch")
         self._cases = tuple(cases)
-        self._keys = None if keys is None else tuple(keys)
-        counts = Counter(self._cases)
-        mean_units = self.size / len(counts)
-        self.weights = tuple(mean_units / counts[case] for case in self._cases)
+        self._keys = (None,) * len(cases) if keys is None else tuple(keys)
+        # The probability of every item to take part in an epoch; empty without step shares, where all do.
+        self._chances: list[float] = []
+        if time_step_shares:
+            steps = [cast("tuple[float, int]", key)[0] for key in self._keys]
+            supervised: Counter[float] = Counter()
+            for step, count in zip(steps, self._transitions, strict=True):
+                supervised[step] += count
+            rates = {step: share / supervised[step] for step, share in time_step_shares.items()}
+            highest = max(rates.values())
+            self._chances = [rates[step] / highest for step in steps]
+        # The units of an epoch and the transitions of every case in it, with step shares the expected ones.
+        chances = self._chances or (1.0,) * len(cases)
+        self._expected_units = sum(units * chance for units, chance in zip(self._units, chances, strict=True))
+        case_transitions: dict[Hashable, float] = dict.fromkeys(self._cases, 0.0)
+        for case, count, chance in zip(self._cases, self._transitions, chances, strict=True):
+            case_transitions[case] += count * chance
+        mean_units = self._expected_units / len(case_transitions)
+        self._transition_weights = {case: mean_units / count for case, count in case_transitions.items()}
         self.generator = torch.Generator().manual_seed(seed)
-        self.epoch = -1
-        self.permutation: list[int] = []
         self.mirror = mirror
-        # One decision per position of the epoch order; stays empty without mirroring, which then draws nothing.
-        self.mirrored: list[bool] = []
-        self.cursor = 0
-        # The epoch position after which the stage commits no unit (end_after); None while it ends at a group boundary.
-        self.stop: int | None = None
+        self.grid = _positive_int(grid, label="grid")
+        # Each coarser grid below its cumulative share.
+        shares = sorted((coarse_shares or {}).items())
+        self._grid_bounds = [(stride, math.fsum(share for _, share in shares[: index + 1])) for index, (stride, _) in enumerate(shares)]
+        self.epoch = -1
+        # Item, mirror decision and grid of every item of the epoch in drawn order, those the epoch before left over first.
+        self.order: list[tuple[int, bool, int]] = []
+        # The positions in the order of every update it closes, and how many of these updates are committed.
+        self._updates: list[list[int]] = []
+        self.committed = 0
+        self._seen: set[Hashable] = set()
+        self._planned: tuple[UnitGroup, ...] = ()
 
-    def end_after(self, units: int) -> None:
-        """
-        End the stage exactly ``units`` units after the cursor, inside the current epoch: the group reaching it is cut there.
+    def _draw(self) -> None:
+        """Append a new order of the items that take part, each with its marks."""
+        count = len(self._cases)
+        items = torch.randperm(count, generator=self.generator).tolist()
+        mirrored, grids, taking_part = [False] * count, [self.grid] * count, [True] * count
+        if self.mirror:
+            mirrored = (torch.rand(count, generator=self.generator) < 0.5).tolist()  # noqa: PLR2004 -- a fair coin
+        if self._grid_bounds:
+            draws = torch.rand(count, generator=self.generator, dtype=torch.float64).tolist()
+            grids = [next((stride for stride, bound in self._grid_bounds if draw < bound), self.grid) for draw in draws]
+        if self._chances:
+            draws = torch.rand(count, generator=self.generator, dtype=torch.float64).tolist()
+            taking_part = [draw < self._chances[item] for item, draw in zip(items, draws, strict=True)]
+        self.order.extend(compress(zip(items, mirrored, grids, strict=True), taking_part))
 
-        A matched A1 of transition units commits exactly B's supervised transitions; its last group,
-        cut to the remaining units, divides by its actual unit count like an epoch's last group.
-        """
-        stop = self.cursor + _positive_int(units, label="units")
-        if self.unit_kind != "transition" or not self.permutation or stop >= self.size:
-            message = "An exact stage end needs transition units and must lie inside the current epoch order."
-            raise ValueError(message)
-        self.stop = stop
+    def _close_updates(self) -> None:
+        """Collect the order grid by grid: an update closes with the item that brings its grid to k units."""
+        self._updates = []
+        waiting: defaultdict[int, list[int]] = defaultdict(list)
+        filled: Counter[int] = Counter()
+        for position, (item, _, grid) in enumerate(self.order):
+            waiting[grid].append(position)
+            filled[grid] += self._units[item]
+            if filled[grid] >= self.units_per_update:
+                self._updates.append(waiting.pop(grid))
+                del filled[grid]
+
+    def _outside(self, updates: int) -> list[int]:
+        """Return the positions of the order that its first ``updates`` updates do not hold."""
+        held = {position for update in self._updates[:updates] for position in update}
+        return [position for position in range(len(self.order)) if position not in held]
 
     def begin_epoch(self, epoch: int) -> None:
-        """Draw one new epoch order only after the previous epoch was fully committed."""
-        if epoch == self.epoch and self.permutation:
+        """Start an epoch, once every update of the one before is committed, with the items it left over and new orders until an update closes."""
+        if epoch == self.epoch and self.order:
             return
-        if epoch != self.epoch + 1 or (self.permutation and self.cursor != self.size):
-            message = "Unit sampler epoch progression conflicts with its committed cursor."
+        if epoch != self.epoch + 1 or self.committed != len(self._updates):
+            message = "Unit sampler epoch progression conflicts with its committed updates."
             raise ValueError(message)
-        self.permutation = torch.randperm(self.size, generator=self.generator).tolist()
-        if self.mirror:
-            self.mirrored = (torch.rand(self.size, generator=self.generator) < 0.5).tolist()  # noqa: PLR2004 -- a fair coin
-        self.cursor = 0
-        self.epoch = epoch
+        self.order = [self.order[position] for position in self._outside(self.committed)]
+        self.epoch, self.committed, self._updates = epoch, 0, []
+        while not self._updates:
+            self._draw()
+            self._close_updates()
 
-    @property
-    def epoch_complete(self) -> bool:
-        """Return whether every unit of the current epoch was committed."""
-        return bool(self.permutation) and self.cursor == self.size
+    def groups(self, transitions: int) -> tuple[UnitGroup, ...]:
+        """
+        Plan the uncommitted update groups of the current epoch over at most ``transitions`` supervised transitions.
 
-    def groups(self) -> tuple[UnitGroup, ...]:
-        """Return the uncommitted update groups of the current epoch in drawn order."""
-        if not self.permutation:
-            message = "Unit sampler has no epoch order; call begin_epoch first."
-            raise RuntimeError(message)
-        remaining = self.permutation[self.cursor : self.stop]
-        mirrored = self.mirrored[self.cursor : self.stop]
-        groups: list[UnitGroup] = []
-        for start in range(0, len(remaining), self.units_per_update):
-            items = tuple(remaining[start : start + self.units_per_update])
-            keys = tuple(None if self._keys is None else self._keys[item] for item in items)
-            microbatches = group_batches(range(len(items)), None if self._keys is None else keys, self.memory_batch)
-            groups.append(
-                UnitGroup(
-                    items=items,
-                    keys=keys,
-                    weights=tuple(self.weights[item] for item in items),
-                    cases=tuple(self._cases[item] for item in items),
-                    microbatches=tuple(tuple(batch) for batch in microbatches),
-                    mirrored=tuple(mirrored[start : start + self.units_per_update]),
-                )
-            )
-        return tuple(groups)
+        ``transitions`` is the work left in the training part. As soon as the items outside the whole updates that fit into it
+        cover the rest, the part's last group takes the first of them in the order, whatever their grid, and cuts the last one to
+        its first calls, so it ends exactly there. Without a group left the epoch is over and the part goes on with the next one.
+        Iteration then yields exactly the planned microbatches.
+        """
+        left = _positive_int(transitions, label="transitions")
+        planned: list[UnitGroup] = []
+        for update in self._updates[self.committed :]:
+            work = sum(self._transitions[self.order[position][0]] for position in update)
+            if work > left:
+                break
+            planned.append(self._group(update, left))
+            left -= work
+        if left:
+            last = self._group(self._outside(self.committed + len(planned)), left)
+            if sum(last.lengths) == left:
+                planned.append(last)
+        self._planned = tuple(planned)
+        return self._planned
 
-    def __iter__(self) -> Iterator[list[int]]:
-        """Yield the Dataset indices of every uncommitted microbatch, group after group."""
-        return iter([[group.items[position] for position in batch] for group in self.groups() for batch in group.microbatches])
+    def _group(self, positions: Sequence[int], transitions: int) -> UnitGroup:
+        """Return one update over the items at ``positions`` of the order, up to ``transitions`` transitions."""
+        marked: list[tuple[int, bool, int]] = []
+        lengths: list[int] = []
+        for position in positions:
+            if not transitions:
+                break
+            marked.append(self.order[position])
+            lengths.append(min(self._transitions[marked[-1][0]], transitions))
+            transitions -= lengths[-1]
+        items = tuple(item for item, _, _ in marked)
+        grids = tuple(grid for _, _, grid in marked)
+        keys = tuple(self._keys[item] for item in items)
+        cases = tuple(self._cases[item] for item in items)
+        rows: Sequence[int] = range(len(items))
+        kinds: list[Hashable] = [(self._transitions[item], length) for item, length in zip(items, lengths, strict=True)]
+        if self.unit_kind == "trajectory":
+            # Whole trajectories of one model step, whatever their length, pad each other at the end; longest first pads the least.
+            rows = sorted(rows, key=lambda row: -lengths[row])
+            kinds = [None if key is None else cast("tuple[Hashable, int]", key)[0] for key in keys]
+        return UnitGroup(
+            items=items,
+            keys=keys,
+            lengths=tuple(lengths),
+            size=sum(lengths) if self._counts_transitions else len(items),
+            weights=tuple(self._transition_weights[case] * length for case, length in zip(cases, lengths, strict=True)),
+            cases=cases,
+            microbatches=tuple(tuple(batch) for batch in group_batches(rows, tuple(zip(kinds, grids, strict=True)), self.memory_batch)),
+            mirrored=tuple(mirrored for _, mirrored, _ in marked),
+            grids=grids,
+            run_grid=self.grid,
+        )
+
+    def __iter__(self) -> Iterator[list[tuple[int, int]]]:
+        """Yield the Dataset index and grid of every item of every microbatch that :meth:`groups` planned last, group after group."""
+        return iter([[(group.items[row], group.grids[row]) for row in batch] for group in self._planned for batch in group.microbatches])
 
     def __len__(self) -> int:
-        """Return how many microbatches :meth:`__iter__` yields: those of the uncommitted groups of the current epoch."""
-        return sum(len(group.microbatches) for group in self.groups())
+        """Return how many microbatches :meth:`__iter__` yields."""
+        return sum(len(group.microbatches) for group in self._planned)
 
     @property
     def case_count(self) -> int:
@@ -280,100 +365,68 @@ class UnitSampler(Sampler[list[int]]):
         return len(set(self._cases))
 
     @property
+    def longest_item(self) -> int:
+        """Return the most supervised transitions of one item, whether or not the current epoch draws it."""
+        return max(self._transitions)
+
+    @property
     def seen_cases(self) -> int:
-        """Return how many distinct cases the committed units cover: all after a complete epoch, else those before the cursor."""
-        if self.epoch > 0 or self.epoch_complete:
-            return self.case_count
-        return len({self._cases[item] for item in self.permutation[: self.cursor]})
+        """Return how many distinct cases the committed updates cover."""
+        return len(self._seen)
 
     @property
     def updates_per_epoch(self) -> int:
-        """Return the optimizer updates of one full epoch."""
-        return math.ceil(self.size / self.units_per_update)
+        """Return the units of an epoch over k, rounded up, with step shares those of an epoch of the expected size."""
+        return math.ceil(self._expected_units / self.units_per_update)
 
-    def advance(self, units: int) -> None:
-        """Commit one completed update group of ``units`` units; only the cut group ends at the stage's stop."""
-        cursor = self.cursor + _positive_int(units, label="units")
-        end = self.size if self.stop is None else self.stop
-        if not self.permutation or cursor > end or (cursor % self.units_per_update and cursor != end):
-            message = "Unit sampler commit does not end on an update-group boundary of its epoch order."
-            raise ValueError(message)
-        self.cursor = cursor
+    def advance(self, group: UnitGroup) -> None:
+        """Commit the next planned update group, which the caller completed."""
+        self.committed += 1
+        self._seen.update(group.cases)
 
     def state_dict(self) -> dict[str, Any]:
-        """Return the exact epoch order, committed position and generator state."""
+        """Return the exact marked order, the count of committed updates and the generator state."""
         return {
             "unit_kind": self.unit_kind,
             "size": self.size,
             "units_per_update": self.units_per_update,
             "epoch": self.epoch,
-            "permutation": list(self.permutation),
-            "cursor": self.cursor,
+            "order": list(self.order),
+            "committed": self.committed,
             "generator_state": self.generator.get_state().tolist(),
-            # Only a sampler with an exact stage end (a matched A1 of transition units) carries it.
-            **({} if self.stop is None else {"stop": self.stop}),
-            **({"mirrored": list(self.mirrored)} if self.mirror else {}),
+            "seen_cases": [case for case in dict.fromkeys(self._cases) if case in self._seen],
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        """Restore a state of this unit set and grouping; reject any other."""
-        validate_state(state)
+        """
+        Restore a state of this unit set and grouping.
+
+        Raises
+        ------
+        ValueError
+            If the state follows another update rule or belongs to another unit set or ``units_per_update``.
+
+        """
+        if set(state) != _STATE_KEYS:
+            message = f"Unit sampler state keys must be exactly {sorted(_STATE_KEYS)}; a run saved under another update rule cannot be continued."
+            raise ValueError(message)
         if (state["unit_kind"], state["size"], state["units_per_update"]) != (self.unit_kind, self.size, self.units_per_update):
             message = "Saved unit sampler state belongs to another unit kind, Train unit count or units_per_update."
             raise ValueError(message)
         self.generator.set_state(torch.tensor(state["generator_state"], dtype=torch.uint8))
         self.epoch = state["epoch"]
-        self.permutation = list(state["permutation"])
-        self.mirrored = list(state.get("mirrored", ()))
-        self.cursor = state["cursor"]
-        self.stop = state.get("stop")
+        self.order = list(state["order"])
+        self.committed = state["committed"]
+        self._close_updates()
+        self._seen = set(state["seen_cases"])
 
-    def continue_generator(self, state: Mapping[str, Any]) -> None:
+    def continue_from(self, other: UnitSampler) -> None:
         """
-        Continue another stage's generator stream at a fresh epoch.
+        Go on where the sampler of another training part of the same cases stopped, also inside its epoch.
 
-        A matched continuation adopts only the generator of its teacher's state,
-        which a validation point may have selected inside an epoch; its own units,
-        order and position start anew.
+        This sampler, which drew no epoch yet, takes over the generator stream, the count of epochs and the seen cases;
+        its first own order is the next epoch.
         """
-        validate_state(state)
-        self.generator.set_state(torch.tensor(state["generator_state"], dtype=torch.uint8))
-        self.epoch = -1
-        self.permutation = []
-        self.mirrored = []
-        self.cursor = 0
-        self.stop = None
-
-
-def validate_state(state: Mapping[str, Any]) -> None:
-    """
-    Reject a malformed unit sampler state before it reaches a sampler.
-
-    Raises
-    ------
-    ValueError
-        If the keys, the order, the mirror decisions, the stop (only a transition
-        sampler's) or the cursor are invalid, or the cursor lies neither on an update-group boundary nor at the epoch
-        end or the stage's stop.
-
-    """
-    if not isinstance(state, Mapping) or set(state) - {"stop", "mirrored"} != _STATE_KEYS:
-        message = (
-            f"Unit sampler state keys must be exactly {sorted(_STATE_KEYS)}, a transition sampler's with an exact end also stop, "
-            "a mirroring sampler's also mirrored."
-        )
-        raise ValueError(message)
-    size, cursor, permutation, stop = state["size"], state["cursor"], state["permutation"], state.get("stop")
-    if (permutation and sorted(permutation) != list(range(size))) or (state["epoch"] >= 0) != bool(permutation):
-        message = "Unit sampler state order is not one permutation of its units for its epoch."
-        raise ValueError(message)
-    if "mirrored" in state and len(state["mirrored"]) != len(permutation):
-        message = "Unit sampler state must hold one mirror decision per unit of its epoch order."
-        raise ValueError(message)
-    if stop is not None and (state["unit_kind"] != "transition" or not 0 < stop < len(permutation)):
-        message = "Unit sampler state stop must be a transition sampler's position inside its epoch order."
-        raise ValueError(message)
-    end = len(permutation) if stop is None else stop
-    if not 0 <= cursor <= end or (cursor % state["units_per_update"] and cursor not in {size, stop}):
-        message = "Unit sampler state cursor does not lie on an update-group boundary."
-        raise ValueError(message)
+        self.generator.set_state(other.generator.get_state())
+        self.epoch = other.epoch
+        self._seen = set(other._seen)

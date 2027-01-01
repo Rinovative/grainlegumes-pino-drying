@@ -10,7 +10,6 @@ Responsibilities:
   - Build the unit-sampled training DataLoader over every model step and the deterministically batched validation
     DataLoader of zero-offset trajectories; ID-test and OOD stay split membership and get no loader, since only the
     separate artifact step evaluates them
-  - Count the full Train role's pairs N over all steps and record pairs and units per step as loader evidence
 
 Design principles:
   - Complete case roles are selected before pairs, chains or rollout windows expand
@@ -39,7 +38,6 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import numpy as np
 import torch
 
-from src import domain
 from src.datasets import packages
 from src.datasets.contracts import dataset_contracts_grid as grid_contract
 from src.datasets.contracts import dataset_contracts_identity as identity
@@ -57,24 +55,14 @@ from src.learning.transient.learning_transient_contracts import TransientTensori
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from torch.utils.data import DataLoader, Dataset
+    from torch.utils.data import DataLoader
 
 _TASK: Final = "transient_drying"
-_UNIT_KIND_BY_MODE: Final[dict[str, units.UnitKind]] = {
-    "one_step_transition": "transition",
-    "rollout_window": "window",
-    "trajectory": "trajectory",
-}
 
 
 @dataclass(frozen=True, slots=True)
 class TransientTrainingLoaders:
-    """
-    Return loaders and immutable evidence for one transient training run.
-
-    ``temporal_view`` records the stored interval, the model steps, and per step its stride,
-    the pairs and units of the sampled Train set and of the full Train role.
-    """
+    """Return loaders and immutable evidence for one transient training run."""
 
     train: DataLoader[Any]
     evaluation: DataLoader[Any]
@@ -82,7 +70,6 @@ class TransientTrainingLoaders:
     scaling_artifact: dict[str, Any]
     split: dict[str, Any]
     spatial_view: dict[str, int]
-    temporal_view: dict[str, Any]
 
 
 def _emit_startup(
@@ -124,90 +111,60 @@ def _split_identity(dataset: transient.TransientPhysicalDataset) -> dict[str, An
     return splits.split_dataset_identity(_binding(dataset), dataset.payload_identity)
 
 
-def _batch_keys(dataset: Dataset[Any]) -> tuple[tuple[float, int], ...] | None:
-    """Return per-item ``(time_step_h, transitions)`` keys of whole trajectories, which batches must not mix, else ``None``."""
-    if not isinstance(dataset, transient.TransientPhysicalDataset) or dataset.sampling.mode != "trajectory":
-        return None
-    return dataset.item_unit_keys()
-
-
 def _loader(
-    dataset: Dataset[Any],
+    dataset: transient.TransientPhysicalDataset,
     settings: factory.LoaderSettings,
     *,
-    batches: units.UnitSampler | list[list[int]] | None,
+    sampler: units.UnitSampler | None,
     loader_seed: int,
     worker_seed: int,
 ) -> DataLoader[Any]:
-    """Build one deterministic loader; evaluation batches never mix model steps or trajectory lengths."""
+    """Build one deterministic loader: the ``sampler``'s training microbatches, or without one evaluation batches of whole trajectories."""
     configured = factory.LoaderSettings(
         batch_size=settings.batch_size,
         num_workers=settings.num_workers,
         pin_memory=settings.pin_memory,
         persistent_workers=settings.persistent_workers if settings.num_workers else False,
     )
-    if batches is None and (keys := _batch_keys(dataset)) is not None:
-        # Whole trajectories end at their own drying stop, so only equal lengths at one model step share a batch.
-        batches = units.group_batches(range(len(keys)), keys, configured.batch_size)
-    return factory.make_data_loader(
-        dataset,
-        configured,
-        batches=batches,
-        generator=torch.Generator().manual_seed(loader_seed),
-        worker_init_fn=_worker_initializer(worker_seed),
-    )
+    arguments: dict[str, Any] = {"generator": torch.Generator().manual_seed(loader_seed), "worker_init_fn": _worker_initializer(worker_seed)}
+    if sampler is not None:
+        if sampler.unit_kind == "trajectory":
+            arguments["collate_fn"] = transient.collate_trajectories
+        return factory.make_data_loader(dataset, configured, batches=sampler, **arguments)
+    # Whole trajectories end at their own drying stop. Batches of one model step, longest first, pad the least and need the most memory first.
+    keys = dataset.item_unit_keys()
+    longest_first = sorted(range(len(keys)), key=lambda item: -keys[item][1])
+    batches = units.group_batches(longest_first, [step for step, _ in keys], configured.batch_size)
+    return factory.make_data_loader(dataset, configured, batches=batches, collate_fn=transient.collate_trajectories, **arguments)
 
 
 def _unit_sampler(
     dataset: transient.TransientPhysicalDataset,
     *,
-    full_set: transient.TransientPhysicalDataset,
     units_per_update: int,
     memory_batch: int,
     seed: int,
     mirror: bool = False,
+    grid: int = 1,
+    coarse_shares: Mapping[int, float] | None = None,
+    time_step_shares: Mapping[float, float] | None = None,
 ) -> units.UnitSampler:
-    """
-    Return the resumable sampler whose unit is one Train item: a pair, a window, or a whole chain.
-
-    ``full_set`` is the full Train role under the same view (``dataset`` itself without a Train
-    subset): its items are the full-set units, and its pairs over all model steps, each
-    ``(case, step, start)`` once before any window overlap, are the N of a budget in supervised
-    transitions.
-    """
+    """Return the resumable sampler over the Train items, counted in transitions, or in whole chains for trajectory sampling."""
+    # The adapter reads each unit's step from its key.
+    keys = dataset.item_unit_keys()
     return units.UnitSampler(
-        unit_kind=_UNIT_KIND_BY_MODE[dataset.sampling.mode],
+        unit_kind="trajectory" if dataset.sampling.mode == "trajectory" else "transition",
         cases=dataset.item_case_indices(),
-        # The adapter reads each unit's step and model calls from its key; only equal keys share a microbatch.
-        keys=dataset.item_unit_keys(),
+        keys=keys,
+        transitions=[transitions for _, transitions in keys],
         units_per_update=units_per_update,
         memory_batch=memory_batch,
         seed=seed,
-        full_set_units=len(full_set),
-        full_set_transitions=sum(full_set.pair_counts().values()),
         mirror=mirror,
+        grid=grid,
+        coarse_shares=coarse_shares,
+        time_step_shares=time_step_shares,
     )
-
-
-def _temporal_view(dataset: transient.TransientPhysicalDataset, full_set: transient.TransientPhysicalDataset) -> dict[str, Any]:
-    """Return the stored interval, model steps, and per-step pairs and units of the sampled and the full Train set."""
-    pairs, units_by_step = dataset.pair_counts(), dataset.unit_counts()
-    full_pairs, full_units = full_set.pair_counts(), full_set.unit_counts()
-    return {
-        "stored_interval_h": dataset.stored_interval_h,
-        "time_steps_h": list(dataset.time_steps_h or ()),
-        "steps": [
-            {
-                "time_step_h": step,
-                "stride": domain.time_axis.step_stride(step, dataset.stored_interval_h),
-                "train_pairs": pairs[step],
-                "train_units": units_by_step[step],
-                "full_train_pairs": full_pairs[step],
-                "full_train_units": full_units[step],
-            }
-            for step in pairs
-        ],
-    }
 
 
 def _fit_state(
@@ -250,6 +207,8 @@ def create_transient_training_loaders(
     model_sha256: str,
     time_steps_h: tuple[float, ...],
     mirror: bool = False,
+    coarse_shares: Mapping[int, float] | None = None,
+    time_step_shares: Mapping[float, float] | None = None,
     storage_root: str | None = None,
     spatial_stride: int = 1,
     loader_seed: int | None = None,
@@ -262,19 +221,25 @@ def create_transient_training_loaders(
     """
     Create experiment-role loaders and exact reusable Train-only scaling evidence.
 
-    The Train, validation, and ID-test roles use immutable Dataset cases before
+    The Train, validation, confirmation and ID-test roles use immutable Dataset cases before
     their items are expanded; Train is the whole Train role or, with ``train_subset`` N, the first N Train cases
-    per ID material, and scaling fits on exactly those stored cases, once each and independent of the steps.
+    per ID material, and scaling fits on exactly those stored cases, once each and independent of the steps. The split's
+    validation role is the choosing half of the Dataset's validation cases (``partition_contract.validation_halves``);
+    the validation loader reads its first cases per material alone (``partition_contract.checkpoint_cases``).
     Train items follow ``train_sampling`` at every step of ``time_steps_h`` (ascending hours, each a whole
     multiple of the Dataset's stored interval) along every offset chain, and a
     :class:`~src.datasets.runtime.dataset_runtime_units.UnitSampler` groups them
-    ``units_per_update`` at a time into memory microbatches of ``memory_batch`` that share one
-    ``(time_step_h, transition_count)`` key; ``loader_settings.batch_size`` is the evaluation batch.
+    into updates of at least ``units_per_update`` units and memory microbatches of ``memory_batch`` items with one count of
+    model calls, whole trajectories with one step; ``loader_settings.batch_size`` is the evaluation batch.
     With ``mirror`` (``data.mirror``) that sampler also marks half of the drawn Train units for a left-right
     reflection, which the training adapter applies; no other loader and not the scaling fit sees it.
+    With ``coarse_shares`` (``data.coarse_shares`` by stride) it also draws the units the Train loader reads on
+    coarser grids; every other loader and the scaling fit keep the ``spatial_stride`` view.
+    With ``time_step_shares`` (``data.time_step_shares`` by step) it draws anew each epoch which Train items take part, so
+    every step gets its share of the supervised transitions; validation and the scaling fit keep every step and case.
     Validation items are the zero-offset whole trajectories (``transient_contract.EVALUATION_SAMPLING``)
-    of every validation case at every step, so checkpoint selection does not depend on the training
-    sample shape. ID-test, material-OOD and parameter-OOD cases enter only the split; no loader of them
+    of those cases at every step, so checkpoint selection does not depend on the training
+    sample shape. Confirmation, ID-test, material-OOD and parameter-OOD cases enter only the split; no loader of them
     is built, and a material-OOD Dataset opens as a stored-case view without steps, only for its split
     identity and grid view. A saved split is replayed
     only when it equals the rebuilt one. A restored scaling artifact or a cache hit under the same
@@ -322,7 +287,8 @@ def create_transient_training_loaders(
             raise TypeError(msg)
         return value
 
-    full_training_dataset = dataset_for(train_dataset_id, train_sampling, time_steps_h)
+    # Opened without steps for its identity and roles alone.
+    full_training_dataset = dataset_for(train_dataset_id, train_sampling, None)
     binding = _binding(full_training_dataset)
     fixed = partition_contract.validate_training_partition(
         binding.case_partition,
@@ -332,12 +298,13 @@ def create_transient_training_loaders(
         design_kind_by_case=binding.design_kinds,
     )
     train_cases = partition_contract.train_subset_cases(fixed, material_by_case=binding.materials, train_subset=train_subset)
-    # A Train subset keeps the full Train role's unit and pair counts for its stage budget.
-    full_set = transient.select_transient_cases(full_training_dataset, fixed["train"])
-    train_dataset = full_set if train_subset is None else transient.select_transient_cases(full_set, train_cases)
-    # Validation trajectories open on the validation cases only, so a short Train or test case never gates a step.
+    train_dataset = dataset_for(train_dataset_id, train_sampling, time_steps_h, case_ids=train_cases)
     evaluation_dataset = dataset_for(
-        train_dataset_id, transient_contract.EVALUATION_SAMPLING, time_steps_h, chain_view="zero_offset", case_ids=fixed["validation"]
+        train_dataset_id,
+        transient_contract.EVALUATION_SAMPLING,
+        time_steps_h,
+        chain_view="zero_offset",
+        case_ids=partition_contract.checkpoint_cases(fixed, material_by_case=binding.materials),
     )
     material_ood_ids = tuple(material_ood_dataset_ids)
     assignments = packages.declared_evaluation_assignments(_TASK, train_dataset_id, material_ood_ids, storage_root=storage_root)
@@ -393,6 +360,7 @@ def create_transient_training_loaders(
         startup_callback,
         "dataset_resolved",
         **splits.resolved_event(split, items=len(train_dataset), grid=(spatial_view["effective_ny"], spatial_view["effective_nx"])),
+        short_cases={"Train": train_dataset.short_cases, "validation": evaluation_dataset.short_cases},
     )
     split_payload = split.as_payload()
     if saved_split is None and split_persist_callback is not None:
@@ -413,15 +381,17 @@ def create_transient_training_loaders(
     loader_started = time.perf_counter()
     sampler = _unit_sampler(
         train_dataset,
-        full_set=full_set,
         units_per_update=units_per_update,
         memory_batch=memory_batch,
         seed=resolved_loader_seed,
         mirror=mirror,
+        grid=resolved_spatial_stride,
+        coarse_shares=coarse_shares,
+        time_step_shares=time_step_shares,
     )
-    train_loader = _loader(train_dataset, loader_settings, batches=sampler, loader_seed=resolved_worker_seed, worker_seed=resolved_worker_seed)
+    train_loader = _loader(train_dataset, loader_settings, sampler=sampler, loader_seed=resolved_worker_seed, worker_seed=resolved_worker_seed)
     evaluation_loader = _loader(
-        evaluation_dataset, loader_settings, batches=None, loader_seed=resolved_loader_seed + 1, worker_seed=resolved_worker_seed + 1
+        evaluation_dataset, loader_settings, sampler=None, loader_seed=resolved_loader_seed + 1, worker_seed=resolved_worker_seed + 1
     )
     _emit_startup(startup_callback, "dataloader_ready", workers=loader_settings.num_workers, seconds=time.perf_counter() - loader_started)
     return TransientTrainingLoaders(
@@ -431,5 +401,4 @@ def create_transient_training_loaders(
         scaling_artifact=envelope,
         split=split_payload,
         spatial_view=copy.deepcopy(spatial_view),
-        temporal_view=_temporal_view(train_dataset, full_set),
     )

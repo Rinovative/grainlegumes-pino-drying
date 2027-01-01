@@ -1,10 +1,9 @@
-"""Protect the numerics and structure of the training, study, learning-curve and break-even plots.
+"""Protect the numerics and structure of the training, study and break-even plots.
 
 Responsibilities:
-  - Check validation positions on the shared epoch axis, the selected-checkpoint star
+  - Check validation positions on the epoch axis, the selected-checkpoint star and the line where the rollout part begins
   - Check that both training-curve axes are log only over a positive decade
   - Check the study counts per outcome group and the best-so-far step line
-  - Check the learning-curve median and seed range per material, architecture and train size
   - Check the break-even pairing and n* against hand values, including «never», with n* kept on its side of the integer before
     its first cheaper case and each clock in three significant digits under its own symbol and unit
 
@@ -24,13 +23,13 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import pytest
 from matplotlib.text import Text
 
 from src.analysis.evaluation import evaluation_run_discovery as discovery
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_series as series
 from src.analysis.evaluation.evaluation_plot import evaluation_plot_training as training
+from src.analysis.ui import analysis_ui_figure_layout as figure_layout
 
 
 @pytest.fixture(autouse=True)
@@ -45,14 +44,12 @@ def _values(array_like: Any) -> np.ndarray:
     return np.asarray(array_like, dtype=float)
 
 
-def _history(stage: str, *, start_epoch: int = 0, pipeline: str = "a0", last_eligible: float = 1.0) -> discovery.StageHistory:
+def _history(name: str, *, rollout_start: float | None = None, last_eligible: float = 1.0) -> discovery.TrainingHistory:
     """Return a two-epoch history of 10 steps per epoch, validated mid epoch 2 (the best) and at its end (eligible as given)."""
-    return discovery.StageHistory(
-        run_name=f"{pipeline}-{stage}",
-        stage=stage,
+    return discovery.TrainingHistory(
+        run_name=name,
         model_family="fno",
-        pipeline=pipeline,
-        start_epoch=start_epoch,
+        rollout_start=rollout_start,
         objective_id="rmse",
         objective_direction="minimize",
         selected_point=10,
@@ -64,41 +61,40 @@ def _history(stage: str, *, start_epoch: int = 0, pipeline: str = "a0", last_eli
     )
 
 
-def test_validations_sit_at_their_epoch_share_after_the_handoff() -> None:
-    """A validation 4 of 10 steps into epoch 2 of a stage starting at epoch 5 sits at 6.4; one at the epoch end at 7."""
-    np.testing.assert_allclose(training.validation_positions(_history("B", start_epoch=5)), [6.4, 7.0])
+def test_validations_sit_at_their_epoch_share() -> None:
+    """A validation 4 of 10 steps into epoch 2 sits at 1.4; one at the epoch end at 2."""
+    np.testing.assert_allclose(training.validation_positions(_history("run")), [1.4, 2.0])
 
 
-def test_training_curves_mark_the_selected_checkpoint_and_refuse_no_history() -> None:
-    """The star sits at the selected point; each stage is its own run, in its stage line style; no history is refused."""
-    histories = {"A0": _history("A0"), "B": _history("B", start_epoch=2)}
+def test_training_curves_mark_the_selected_checkpoint_and_the_rollout_part_and_refuse_no_history() -> None:
+    """The star sits at the selected point; a line in the run's colour marks where its rollout part begins, on both panels and only there."""
+    histories = {"Normal": _history("normal"), "Rollout": _history("rollout", rollout_start=1.5)}
     figure = training.plot_training_curves(histories)
 
     loss_axis, objective_axis = figure.axes[:2]
     stars = [line for line in objective_axis.get_lines() if line.get_marker() == "*"]
-    assert sorted((float(_values(line.get_xdata())[0]), float(_values(line.get_ydata())[0])) for line in stars) == [(1.4, 0.2), (3.4, 0.2)]
-    a0_loss, b_loss = loss_axis.get_lines()
-    assert a0_loss.get_color() != b_loss.get_color()  # two runs, as in the evaluation views
-    assert a0_loss.get_linestyle() != b_loss.get_linestyle()  # and two stages
-    np.testing.assert_allclose(_values(b_loss.get_xdata()), [3.0, 4.0])
+    assert [(float(_values(line.get_xdata())[0]), float(_values(line.get_ydata())[0])) for line in stars] == [(1.4, 0.2), (1.4, 0.2)]
+    normal_loss, rollout_loss = (line for line in loss_axis.get_lines() if line.get_gid() != figure_layout.REFERENCE_GID)
+    assert normal_loss.get_color() != rollout_loss.get_color()  # two runs, as in the evaluation views
+    for axis in (loss_axis, objective_axis):
+        (switch,) = [line for line in axis.get_lines() if line.get_gid() == figure_layout.REFERENCE_GID]
+        assert (list(_values(switch.get_xdata())), switch.get_color()) == ([1.5, 1.5], rollout_loss.get_color())
     assert objective_axis.get_ylabel().startswith("RMSE [-]\n")  # the shared metric label with its unit, not the raw id
 
     with pytest.raises(ValueError, match="No training history"):
         training.plot_training_curves({})
 
 
-def test_training_curves_take_the_evaluation_colour_of_each_run_and_keep_the_stage_line_style() -> None:
-    """Given comparison styles, B and A1 of one A0 take the colours the evaluation views give their runs; a missing label is refused."""
-    histories = {"B": _history("B", start_epoch=2), "A1": _history("A1", start_epoch=2)}
-    styles = series.resolve_styles([training._entity(label, "fno", label) for label in histories])
+def test_training_curves_take_the_evaluation_colour_and_line_style_of_each_run() -> None:
+    """Given comparison styles, two runs take the styles the evaluation views give them; a missing label is refused."""
+    histories = {"First": _history("first"), "Second": _history("second")}
+    styles = series.resolve_styles([training._entity(label, family, label) for label, family in (("First", "fno"), ("Second", "pi-fno"))])
     figure = training.plot_training_curves(histories, styles=styles)
 
-    b_loss, a1_loss = figure.axes[0].get_lines()
-    assert (b_loss.get_color(), a1_loss.get_color()) == (styles["B"].color, styles["A1"].color)
-    assert b_loss.get_color() != a1_loss.get_color()
-    assert b_loss.get_linestyle() != a1_loss.get_linestyle()  # each stage keeps a line style of its own
+    drawn = [(line.get_color(), line.get_linestyle()) for line in figure.axes[0].get_lines()]
+    assert drawn == [(styles[label].color, styles[label].linestyle) for label in histories]
     with pytest.raises(ValueError, match="lack the histories"):
-        training.plot_training_curves(histories, styles=series.SeriesStyles({"B": styles["B"]}))
+        training.plot_training_curves(histories, styles=series.SeriesStyles({"First": styles["First"]}))
 
 
 @pytest.mark.parametrize(
@@ -110,14 +106,14 @@ def test_both_training_curve_axes_take_one_decade_rule(values: tuple[float, floa
     """The loss and the validation axis are log only over a positive decade or more."""
     first, second = values
     history = replace(
-        _history("A0"),
+        _history("run"),
         epochs=({"epoch": 1.0, "global_step": 10.0, "train/loss_total": first}, {"epoch": 2.0, "global_step": 20.0, "train/loss_total": second}),
         validations=(
             {"epoch": 2.0, "global_step": 14.0, "validation/point": 10.0, "validation/eligible": 1.0, "id/rmse": first},
             {"epoch": 2.0, "global_step": 20.0, "validation/point": 20.0, "validation/eligible": 1.0, "id/rmse": second},
         ),
     )
-    figure = training.plot_training_curves({"A0": history})
+    figure = training.plot_training_curves({"run": history})
 
     assert [axis.get_yscale() for axis in figure.axes[:2]] == [scale, scale]
 
@@ -145,7 +141,7 @@ def test_a_break_even_note_keeps_each_crossing_on_its_side_of_the_integer_and_th
 
 def test_training_curves_draw_only_eligible_validations_and_count_the_others() -> None:
     """A finite objective at an ineligible validation is unbound evidence: it gets no point and the note counts it."""
-    figure = training.plot_training_curves({"A0": _history("A0", last_eligible=0.0)})
+    figure = training.plot_training_curves({"run": _history("run", last_eligible=0.0)})
 
     (curve,) = [line for line in figure.axes[1].get_lines() if line.get_marker() == "o"]
     np.testing.assert_allclose(_values(curve.get_xdata()), [1.4])
@@ -157,58 +153,30 @@ def _summary(trials: list[tuple[int, str, float | None, float | None]]) -> disco
     counts: dict[str, int] = {}
     for _number, status, _value, _best in trials:
         counts[status] = counts.get(status, 0) + 1
-    return discovery.StudySummary("study", "rmse", "minimize", counts, tuple(discovery.StudyTrial(*trial) for trial in trials))
+    return discovery.StudySummary("study", counts, tuple(discovery.StudyTrial(*trial) for trial in trials), 0.49)
 
 
 def test_study_counts_group_outcomes_and_the_step_line_follows_the_best_so_far() -> None:
-    """Completed and duplicate trials are finished, every pruned kind is pruned, other statuses stay apart."""
+    """An end without a value and one that is repeated are groups of their own, a trial that still runs stays apart."""
     summary = _summary(
         [
-            (0, "completed", 0.5, 0.5),
-            (1, "oom_pruned", None, 0.5),
-            (2, "duplicate", 0.4, 0.4),
-            (3, "no_eligible_checkpoint", None, 0.4),
-            (4, "diverged", None, 0.4),
-            (5, "failed", None, 0.4),
-            (6, "pruned", 0.9, 0.4),
+            (0, "scored", 0.9, None),
+            (1, "scored", 0.5, 0.5),
+            (2, "no_room", None, 0.5),
+            (3, "killed", None, 0.5),
+            (4, "scored", 0.4, 0.4),
+            (5, "diverged", None, 0.4),
+            (6, "running", None, 0.4),
         ]
     )
     grouped, other = training.study_counts(summary)
-    assert grouped == {"Finished": 2, "Pruned": 2, "Not eligible": 1, "Diverged": 1}
-    assert other == {"failed": 1}
+    assert grouped == {"Scored": 3, "Without a value": 2, "Repeated": 1}
+    assert other == {"running": 1}
 
     figure = training.plot_study_curve(summary)
     (step,) = figure.axes[0].get_lines()
-    np.testing.assert_allclose(_values(step.get_ydata()), [0.5, 0.5, 0.4, 0.4, 0.4, 0.4, 0.4])
+    np.testing.assert_allclose(_values(step.get_ydata()), [0.5, 0.5, 0.5, 0.4, 0.4, 0.4])
     assert sum(len(_values(collection.get_offsets())) for collection in figure.axes[0].collections) == 3  # trials with a value
-
-
-def _learning_frame() -> pd.DataFrame:
-    """Return two seeds of two architectures at two train sizes for lentil, and one seed of FNO for chickpea."""
-    rows = [
-        ("lentil", "fno", 32, 1, 0.4),
-        ("lentil", "fno", 32, 2, 0.2),
-        ("lentil", "fno", 64, 1, 0.1),
-        ("lentil", "fno", 64, 2, 0.3),
-        ("lentil", "pi-fno", 32, 1, 0.5),
-        ("lentil", "pi-fno", 32, 2, 0.6),
-        ("chickpea", "fno", 32, 1, 0.7),
-    ]
-    return pd.DataFrame(rows, columns=list(training.LEARNING_CURVE_COLUMNS))
-
-
-def test_learning_curve_reduces_seeds_to_median_and_range() -> None:
-    """Median, minimum and maximum over seeds per material, architecture and size; a repeated seed is refused."""
-    statistics = training.learning_curve_statistics(_learning_frame()).set_index(["material", "architecture", "train_cases_per_material"])
-    np.testing.assert_allclose(statistics.loc[("lentil", "fno", 32), ["median", "low", "high"]].to_numpy(dtype=float), [0.3, 0.2, 0.4])
-    np.testing.assert_allclose(statistics.loc[("lentil", "pi-fno", 32), ["median", "low", "high"]].to_numpy(dtype=float), [0.55, 0.5, 0.6])
-    assert statistics.loc[("chickpea", "fno", 32), "seeds"] == 1
-
-    figure = training.plot_learning_curve(_learning_frame(), error_label="Relative L2 [-]")
-    assert len([axis for axis in figure.axes if axis.get_visible() and axis.lines]) == 2  # one panel per material
-
-    with pytest.raises(ValueError, match="repeats a seed"):
-        training.learning_curve_statistics(pd.concat([_learning_frame(), _learning_frame().iloc[:1]]))
 
 
 def _entity(label: str, family: str) -> series.SeriesEntity:

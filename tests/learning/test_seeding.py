@@ -1,8 +1,7 @@
 """Protect labeled subseeds and pre-construction process reproducibility controls.
 
 Responsibilities:
-  - Check stable labeled subseeds, the stage-specific seed plan (a curriculum seed for B only), process RNGs,
-    deterministic controls, and model initialization order
+  - Check stable labeled subseeds, process RNGs, deterministic controls, and model initialization order
 
 Design principles:
   - CPU-safe fixtures test reproducibility within the current library/runtime boundary
@@ -22,37 +21,17 @@ import pytest
 import torch
 
 from src import experiments, learning
-from src.learning.transient.learning_transient_curriculum import RolloutCurriculum, RolloutCurriculumState
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize("stage", [None, "b"])
-def test_a_seed_plan_holds_distinct_labeled_subseeds_and_a_curriculum_seed_for_stage_b_alone(stage: str | None) -> None:
-    """Steady runs, A0 and A1 record the four component seeds; B adds its curriculum seed, each derived from its own label."""
-    labels = ("process", "model_init", "loader", "worker", *(("curriculum_b",) if stage == "b" else ()))
-    plan = experiments.run.build_seed_plan(19, stage=stage)
+def test_a_seed_plan_holds_distinct_labeled_subseeds() -> None:
+    """Every run records the four component seeds, each derived from its own label."""
+    plan = experiments.run.build_seed_plan(19)
 
-    assert plan == {label: experiments.run.derive_subseed(19, label) for label in labels}
+    assert plan == {label: experiments.run.derive_subseed(19, label) for label in ("process", "model_init", "loader", "worker")}
     assert len(plan) == len(set(plan.values()))
-
-
-def test_curriculum_draws_follow_the_derived_seed_of_stage_b() -> None:
-    """
-    Draw rollout lengths from the seed plan's B curriculum seed, the only stage that draws horizons.
-
-    The same run seed reproduces its draws and another run seed draws a different
-    sequence, so replicates do not share one rollout-length sequence.
-    """
-    curriculum = RolloutCurriculum(lengths_h=(2.0, 4.0, 8.0, 16.0, 32.0), milestone_fractions=(0.0, 0.2, 0.4, 0.6, 0.8))
-
-    def draws(run_seed: int) -> list[int]:
-        state = RolloutCurriculumState.create(curriculum, seed=experiments.run.build_seed_plan(run_seed, stage="b")["curriculum_b"])
-        return [horizon for horizon, _origin in state.draw(progress=1.0, windows=[(1.0, 32)] * 32)]
-
-    assert draws(19) == draws(19)
-    assert draws(19) != draws(23)
 
 
 def test_process_seed_reproduces_python_numpy_torch_and_model_init() -> None:
@@ -100,6 +79,8 @@ def test_run_numerics_keep_float32_and_follow_the_deterministic_setting(monkeypa
 class _Processor:
     """Minimal serializable scaling stand-in for construction-order testing."""
 
+    spatial_shape = (4, 4)
+
     def state_dict(self) -> dict[str, torch.Tensor]:
         """Return a small serializable state."""
         return {"value": torch.tensor(1)}
@@ -130,15 +111,15 @@ def test_model_subseed_is_applied_immediately_before_construction(
                 "direction": "minimize",
             }
         },
-        "model": {"kind": "synthetic"},
-        "data": {"spatial_stride": 1},
+        "model": {"kind": "synthetic", "params": {}},
+        "data": {"spatial_stride": 1, "coarse_shares": None},
         "paths": {"output_root": str(tmp_path)},
     }
     # The stub config has no resolved identity to register; this test only observes seeding order.
     monkeypatch.setattr(experiments.registry, "reserve", lambda *_args: nullcontext())
     run_dir = experiments.run.prepare_fresh_run(config, run_dir=tmp_path / "run")
     seed_calls: list[int] = []
-    expected = experiments.run.build_seed_plan(23, stage=None)
+    expected = experiments.run.build_seed_plan(23)
 
     def capture_seed(seed: int, *, device: torch.device) -> None:
         assert device == torch.device("cpu")

@@ -4,7 +4,7 @@ Responsibilities:
   - Check every physics term against a direct evaluation of the drying residual module, for both time schemes and chi values
     and under negative exchange (rewetting)
   - Check that a physics term differentiates through a self-fed start state and that inactive equations are never evaluated
-  - Check the interior crop and its refusal, zero-target terms, the warm-up and the continuation schedule with its startup line
+  - Check the interior crop and its refusal, zero-target terms and the warm-up
   - Check the physics start time: float32 stored times against its tolerance, transitions before it add zero and no
     gradient, also when their residual is not finite, and a zero start keeps the plain mean bit for bit
   - Check the fixed-value binding of the loss state and the stable data-only loss state
@@ -19,7 +19,7 @@ Design principles:
 
 This module does NOT:
   - Test the drying equations; ``tests/domain/test_drying_residuals.py`` owns them
-  - Run training; the transient lifecycle tests run physics-informed A0 -> {B, A1} plans
+  - Run training; the transient lifecycle tests train a physics-informed run
 """
 
 from __future__ import annotations
@@ -39,7 +39,6 @@ from src.datasets.runtime.dataset_runtime_units import UnitGroup
 from src.domain.physics import domain_physics_transient_drying as drying
 from src.experiments import experiments_console as console
 from src.learning.transient import learning_transient_adapter as adapter
-from src.learning.transient.learning_transient_rollout import TransientRollout
 from src.learning.transient.learning_transient_tensorizer import TransientBatch
 
 if TYPE_CHECKING:
@@ -64,16 +63,18 @@ _SCALARS = ("r_surf_0", "r_int_surf", "f_surf", "E_a", "A_osw", "B_osw", "C_osw"
 
 
 def _config(
-    *, targets: dict[str, float], time_scheme: str = "trapezoid", chi: int = 1, continuation: bool = False, crop: int = 1, start_h: float = 0.0
+    *, targets: dict[str, float], time_scheme: str = "trapezoid", chi: int = 1, crop: int = 1, start_h: float | dict[str, float | None] = 0.0
 ) -> dict[str, Any]:
-    """Return the resolved loss part of a physics-informed transient config with ``targets`` (others 0), warming up over half of four A0 epochs."""
-    physics = configs.transient_physics(targets={term: targets.get(term, 0.0) for term in _TERMS}, time_scheme=time_scheme, start_h=start_h)
-    physics.update(interior_crop=crop, chi=chi)
+    """Return the resolved loss part of a physics-informed transient config with ``targets`` (others 0), warming up over half of the budget.
+
+    A number as ``start_h`` is the start hour of every model step of ``_inputs``.
+    """
+    physics = configs.transient_physics(targets={term: targets.get(term, 0.0) for term in _TERMS}, time_scheme=time_scheme)
+    by_step = start_h if isinstance(start_h, dict) else dict.fromkeys(("dt_0p25", "dt_0p5", "dt_1", "dt_2"), start_h)
+    physics.update(interior_crop=crop, chi=chi, start_h=by_step)
     return {
         "task": _TASK.id,
-        "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": physics},
-        # A continuation trains transitions and states no epoch budget its warm-up share could refer to.
-        "training": {"teacher_handoff": {"source_run_name": "a0"}} if continuation else {"teacher_handoff": None, "budget_epochs": 4},
+        "loss": {"data": {"weight": 1.0}, "physics": physics},
     }
 
 
@@ -170,7 +171,7 @@ def test_every_physics_term_is_the_scaled_mean_square_of_the_module_residual(tim
     """Every term equals its weight times the residual module's scaled, cropped mean square, also under two-way sorption's rewetting."""
     targets = {term: float(index + 1) for index, term in enumerate(_TERMS)}
     loss = _loss(targets=targets, time_scheme=time_scheme, chi=chi)
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs(w_surf=w_surf)
     start, end, case = _transitions(inputs)
     exchange = [drying.evaporation_rate(state, case, drying.drying_fixed_values(_FIXED)) for state in (start, end)]
@@ -194,16 +195,24 @@ _TOLERANCE = domain.time_axis.TIME_TOLERANCE_H
         # From 100 h one float32 step (7.6e-6 h) exceeds the tolerance, so a float32 comparison would count the second case.
         (100.0, 100.0 + 0.5 * _TOLERANCE, ((True, True), (True, True))),
         (100.0, 100.0 + 3.0 * _TOLERANCE, ((False, True), (True, True))),
+        # The transitions of _inputs have the steps 0.25, 0.5, 1 and 2 h and start at 0, 1, 2 and 3 h.
+        (0.0, {"dt_0p25": 0.0, "dt_0p5": 2.0, "dt_1": 2.0, "dt_2": None}, ((True, False), (True, False))),
     ],
-    ids=["start-within-tolerance-counts", "earlier-start-adds-zero", "float32-time-within-tolerance-counts", "float32-time-earlier-adds-zero"],
+    ids=[
+        "start-within-tolerance-counts",
+        "earlier-start-adds-zero",
+        "float32-time-within-tolerance-counts",
+        "float32-time-earlier-adds-zero",
+        "every-step-by-its-own-hour",
+    ],
 )
 def test_transitions_starting_before_the_start_time_add_zero_to_every_term(
-    origin: float, start_h: float, counted: tuple[tuple[bool, ...], ...]
+    origin: float, start_h: float | dict[str, float | None], counted: tuple[tuple[bool, ...], ...]
 ) -> None:
     """A float32 stored t_n counts from t_n >= start_h minus the time tolerance; the others add zero, and each term stays the mean over all L."""
     targets = dict.fromkeys(_TERMS, 1.0)
     loss = _loss(targets=targets, start_h=start_h)
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs()
     inputs = dataclasses.replace(inputs, start_hours=inputs.start_hours + origin)
     assert inputs.start_hours.dtype == torch.float32
@@ -219,7 +228,7 @@ def test_a_zero_start_time_keeps_the_mean_over_the_transitions_bit_for_bit() -> 
     Each transition evaluated as a unit of its own gives its per-transition value, since the mean over one value is the value.
     """
     loss = _loss(targets=dict.fromkeys(_TERMS, 1.0))
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs()
     single = dataclasses.replace(
         inputs,
@@ -245,9 +254,9 @@ def test_a_non_finite_residual_of_an_uncounted_transition_reaches_neither_the_lo
     """
     every, counted = (_loss(targets=dict.fromkeys(_TERMS, 1.0), start_h=start_h) for start_h in (0.0, 1.0))
     for loss in (every, counted):
-        loss.set_epoch(2)
+        loss.set_progress(0.5)
     overflowing = _inputs()
-    overflowing.dt_hours[0, 0] = 1e-44  # a denormal interval overflows the rates of the transition at 0 h
+    overflowing.current[0, 0, 3] = 1e38  # the rate from this stored w_int overflows the residual of the transition at 0 h
     assert not bool(_components(every, overflowing)["internal_water"][0].isfinite())
 
     def total_and_gradients(inputs: learning.losses.transient.TransientPhysicsInputs) -> tuple[torch.Tensor | None, ...]:
@@ -266,10 +275,18 @@ def test_a_non_finite_residual_of_an_uncounted_transition_reaches_neither_the_lo
         torch.testing.assert_close(value, expected)
 
 
+def test_an_interval_of_a_model_step_the_loss_was_not_built_for_is_refused() -> None:
+    """A stored interval without an entry in start_h is an error, never a transition that silently counts or adds zero."""
+    loss = _loss(targets={"boundary": 1.0}, start_h={"dt_0p25": 0.0, "dt_0p5": 0.0, "dt_1": None})
+    loss.set_progress(0.5)
+    with pytest.raises(ValueError, match="no start time"):
+        _components(loss, _inputs())
+
+
 def test_a_physics_term_differentiates_through_the_self_fed_start_state() -> None:
     """The second transition's residual reaches the model's first prediction through its start state alone, never detached."""
     loss = _loss(targets={"internal_water": 1.0}, time_scheme="backward_euler")
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs(stored_current=False)
     first = inputs.prediction[:, :1].clone().requires_grad_(True)
     # The first prediction enters as the second transition's start; as the first transition's end it carries no gradient.
@@ -299,7 +316,7 @@ def test_the_loss_evaluates_only_the_equations_of_its_active_terms(monkeypatch: 
     for targets, evaluated in (({"vapour": 1.0, "surface_water": 1.0, "internal_water": 1.0, "total_water": 1.0}, False), ({"heat": 1.0}, True)):
         calls.clear()
         loss = _loss(targets=targets)
-        loss.set_epoch(2)
+        loss.set_progress(0.5)
         _components(loss, _inputs())
         assert bool(calls) is evaluated, calls
 
@@ -310,7 +327,7 @@ def test_the_interior_crop_removes_edge_cells_from_every_interior_term() -> None
     spiked.prediction[:, :, 3, :, 0] += 5.0
     for crop, changes in ((0, True), (1, False)):
         loss = _loss(targets={"internal_water": 1.0}, crop=crop)
-        loss.set_epoch(2)
+        loss.set_progress(0.5)
         before, after = (_components(loss, inputs)["internal_water"] for inputs in (reference, spiked))
         assert bool((before != after).any()) is changes
 
@@ -318,42 +335,38 @@ def test_the_interior_crop_removes_edge_cells_from_every_interior_term() -> None
 def test_a_crop_that_empties_the_grid_is_a_configuration_error_at_the_first_batch() -> None:
     """A crop the grid cannot hold is refused at once, also while the warm-up weights are zero, and never as a divergence."""
     loss = _loss(targets={"internal_water": 1.0}, crop=_SIZE // 2)
-    for epoch in (0, 2):
-        loss.set_epoch(epoch)
+    for progress in (0.0, 0.5):
+        loss.set_progress(progress)
         with pytest.raises(ValueError, match="removes the complete spatial domain"):
             _components(loss, _inputs())
 
 
-def test_zero_targets_report_zeros_and_the_warm_up_ramps_only_in_a0() -> None:
-    """Zero-target terms stay zero; A0 ramps linearly over its warm-up, a continuation stage applies the target at once, as its startup line says."""
-    a0 = _loss(targets={"boundary": 4.0, "total_water": 1.0})
-    a0.set_epoch(0.5)  # a quarter of the two warm-up epochs
-    components = _components(a0, _inputs())
-    assert a0.component_weights()["boundary"] == pytest.approx(1.0)
+def test_zero_targets_report_zeros_and_the_warm_up_ramps_linearly() -> None:
+    """Zero-target terms stay zero; the others ramp from zero over the warm-up, whose share the startup line names."""
+    loss = _loss(targets={"boundary": 4.0, "total_water": 1.0})
+    loss.set_progress(0.125)  # a quarter of the warm-up over half the budget
+    components = _components(loss, _inputs())
+    assert loss.component_weights()["boundary"] == pytest.approx(1.0)
     assert all(bool((components[term] == 0).all()) for term in ("heat", "vapour", "surface_water", "internal_water"))
     assert bool((components["boundary"] > 0).all())
-    a0.set_epoch(0)
-    assert all(bool((_components(a0, _inputs())[term] == 0).all()) for term in _TERMS)
-    continuation = _loss(targets={"boundary": 4.0}, continuation=True)
-    assert continuation.component_weights(epoch=0)["boundary"] == pytest.approx(4.0)
-    assert continuation.telemetry_state(epoch=0)["warmup_boundary_fraction"] == 1.0
-    for stage, epochs in ((False, "2"), (True, "0")):
-        rendered = console._loss_composition(_config(targets={"boundary": 4.0}, continuation=stage))
-        assert re.findall(r"warmup=(\d+)", rendered) == [epochs] * len(_TERMS)
+    loss.set_progress(0.0)
+    assert all(bool((_components(loss, _inputs())[term] == 0).all()) for term in _TERMS)
+    rendered = console._loss_composition(_config(targets={"boundary": 4.0}))
+    assert re.findall(r"warmup=([\d.]+)", rendered) == ["0.5"] * len(_TERMS)
 
 
 def test_the_loss_state_binds_the_fixed_values_and_the_data_only_state_stays_empty() -> None:
     """A saved physics loss state restores only into a loss with the same fixed values; the data-only loss keeps no state."""
     loss = _loss(targets={"boundary": 1.0})
     state = copy.deepcopy(loss.state_dict())
-    assert set(state) == {"current_epoch", "_extra_state"}
+    assert set(state) == {"progress", "_extra_state"}
     _loss(targets={"boundary": 1.0}).load_state_dict(state)
     other = learning.losses.factory.build_training_loss(
         _config(targets={"boundary": 1.0}), grid_spacing=_SPACING, fixed_values={**_FIXED, "h_fg": 2.0e6}
     )
     with pytest.raises(ValueError, match="other fixed physical values"):
         other.load_state_dict(state)
-    data_only = {"task": _TASK.id, "loss": {"data": {"kind": "mse", "weight": 1.0}, "physics": {"enabled": False}}}
+    data_only = {"task": _TASK.id, "loss": {"data": {"weight": 1.0}, "physics": {"enabled": False}}}
     assert dict(learning.losses.factory.build_training_loss(data_only).state_dict()) == {}
 
 
@@ -361,7 +374,7 @@ def test_the_loss_state_binds_the_fixed_values_and_the_data_only_state_stays_emp
 def test_a_prediction_outside_the_domain_diverges_also_before_the_start_time(start_h: float) -> None:
     """The residuals of every transition are evaluated, so a predicted state outside the equations' domain raises the loop's divergence."""
     loss = _loss(targets={"total_water": 1.0}, start_h=start_h)
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs()
     inputs.prediction[0, 0, 0] -= 250.0  # T at the end of unit 0's transition at 0 h
     with pytest.raises(FloatingPointError) as raised:
@@ -373,7 +386,7 @@ def test_a_prediction_outside_the_domain_diverges_also_before_the_start_time(sta
 def test_a_stored_start_outside_the_domain_is_refused_as_stored(time_scheme: str) -> None:
     """A stored start outside the domain is an error, also under backward Euler, where it enters only through the rates."""
     loss = _loss(targets={"internal_water": 1.0}, time_scheme=time_scheme)
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs()
     inputs.current[:, 1, 0] = 50.0  # the stored start of each unit's second transition; every predicted end stays in the domain
     with pytest.raises(ValueError, match=r"leave the domain.*state\.T within") as raised:
@@ -385,7 +398,7 @@ def test_a_stored_start_outside_the_domain_is_refused_as_stored(time_scheme: str
 def test_a_stored_zero_factor_of_the_residual_scale_is_refused_as_stored(field: str, index: int) -> None:
     """A stored r_surf_0 or rho_bu_dry of zero passes the domain checks but zeroes S_w: an error, never a divergence of valid predictions."""
     loss = _loss(targets={"total_water": 1.0})
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     inputs = _inputs()
     getattr(inputs, field)[:, index] = 0.0
     with pytest.raises(ValueError, match="positive stored r_surf_0 and mean rho_bu_dry") as raised:
@@ -394,7 +407,7 @@ def test_a_stored_zero_factor_of_the_residual_scale_is_refused_as_stored(field: 
 
 
 def _batch(states: torch.Tensor) -> TransientBatch:
-    """Return a window batch whose stored states are ``states`` ``[U, L + 1, 4, Y, X]``; model inputs are unused placeholders."""
+    """Return a window batch whose stored states are ``states`` ``[U, L + 1, 4, Y, X]``; the other fields are unused placeholders."""
     units, length = states.shape[0], states.shape[1] - 1
     times = torch.arange(length, dtype=torch.float32).expand(units, length)
     return TransientBatch(
@@ -406,8 +419,6 @@ def _batch(states: torch.Tensor) -> TransientBatch:
         t_n=times,
         t_n_plus_1=times + 1,
         dt=torch.ones(units, length),
-        step_input=torch.zeros(units, 1, _SIZE, _SIZE),
-        sequence_input=torch.zeros(units, length, 1, _SIZE, _SIZE),
     )
 
 
@@ -415,16 +426,9 @@ def test_the_adapter_hands_stored_start_states_under_teacher_forcing_and_its_own
     """Teacher forcing starts each transition from the stored state; a self-fed rollout from the window's first state, then its predictions."""
     stored = torch.rand(_UNITS, _STEPS + 1, 4, _SIZE, _SIZE)
     prediction = torch.rand(_UNITS, _STEPS, 4, _SIZE, _SIZE, requires_grad=True)
-    rollout = TransientRollout(
-        scaled_delta=prediction.detach(),
-        physical_prediction=prediction,
-        physical_target=stored[:, 1:],
-        normalized_prediction=prediction,
-        normalized_target=stored[:, 1:],
-    )
     loss = _loss(targets={"boundary": 1.0})
-    teacher = adapter._physics_inputs(loss, _batch(stored), rollout, teacher_forced=True)
-    self_fed = adapter._physics_inputs(loss, _batch(stored), rollout, teacher_forced=False)
+    teacher = adapter._physics_inputs(loss, _batch(stored), prediction, teacher_forced=True)
+    self_fed = adapter._physics_inputs(loss, _batch(stored), prediction, teacher_forced=False)
     assert teacher is not None
     assert self_fed is not None
     torch.testing.assert_close(teacher.current, stored[:, :-1])
@@ -435,15 +439,15 @@ def test_the_adapter_hands_stored_start_states_under_teacher_forcing_and_its_own
     self_fed.current[:, 1].sum().backward()
     assert prediction.grad is not None
     assert bool((prediction.grad[:, 0] == 1).all())
-    assert adapter._physics_inputs(torch.nn.Identity(), _batch(stored), rollout, teacher_forced=True) is None
+    assert adapter._physics_inputs(torch.nn.Identity(), _batch(stored), prediction, teacher_forced=True) is None
 
 
 def test_the_residuals_get_the_stored_pressure_and_drawn_kinetics_that_the_network_does_not_see(monkeypatch: pytest.MonkeyPatch) -> None:
     """With pressure off and the kinetics as rates, the adapter still hands the loss the stored ``p``, ``r_surf_0`` and ``r_int_surf``."""
     changes: dict[str, Any] = {"pressure": False, "kinetics": "rates"}
-    config = configs.resolve(configs.transient_stage_a_only_config() | {"model_inputs": model_inputs(**changes)})
+    config = configs.resolve(configs.transient_config() | {"model_inputs": model_inputs(**changes)})
     scaling = transient_scaling(spatial_view((_SIZE, _SIZE)), **changes)
-    training = adapter.build_transient_training_adapter(config, scaling=scaling, device=torch.device("cpu"), curriculum_seed=None)
+    training = adapter.build_transient_training_adapter(config, scaling=scaling, device=torch.device("cpu"))
     unseen = ("p", "r_surf_0", "r_int_surf")
     assert set(unseen).isdisjoint(training.tensorizer.spec.model_channel_names)
 
@@ -467,14 +471,22 @@ def test_the_residuals_get_the_stored_pressure_and_drawn_kinetics_that_the_netwo
 
     monkeypatch.setattr(drying, "DryingCase", recorded)
     loss = _loss(targets=dict.fromkeys(_TERMS, 1.0))
-    loss.set_epoch(2)
+    loss.set_progress(0.5)
     # A zero network predicts the stored start states, which lie inside the equations' domain.
     model = torch.nn.Conv2d(training.tensorizer.spec.in_channels, len(_TASK.output_names), kernel_size=1)
     for parameter in model.parameters():
         torch.nn.init.zeros_(parameter)
     units = tuple(range(_UNITS))
-    group = UnitGroup(items=units, keys=((1.0, _STEPS),) * _UNITS, weights=(1.0,) * _UNITS, cases=units, microbatches=(units,))
-    training.begin_group(group, progress=0.0)
+    group = UnitGroup(
+        items=units,
+        keys=((1.0, _STEPS),) * _UNITS,
+        lengths=(_STEPS,) * _UNITS,
+        size=_UNITS,
+        weights=(1.0,) * _UNITS,
+        cases=units,
+        microbatches=(units,),
+    )
+    training.begin_group(group, self_fed=False)
     list(training.unit_losses(model, raw, loss, positions=units))
 
     (case,) = evaluated

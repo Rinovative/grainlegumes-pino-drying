@@ -4,7 +4,7 @@ Responsibilities:
   - Load steady tensor payloads in authoritative TaskSpec channel order
   - Expose immutable identity-bound runtime selections without tensor copies
   - Apply exact experiment case selections to verified package samples
-  - Serve every item in the endpoint-preserving view of the configured spatial stride
+  - Serve every item in the endpoint-preserving view of the configured spatial stride or of a requested one
   - Bind the payload's embedded provenance to its admitted manifest and carry the manifest binding
 
 Design principles:
@@ -92,9 +92,9 @@ class SteadyFlowDataset(Dataset[SteadyFlowItem]):
         """Return the verified ordered steady sample count."""
         return self.identity.sample_count
 
-    def __getitem__(self, index: int) -> SteadyFlowItem:
-        """Return one task-ordered pair in the strided grid view and a defensive metadata copy."""
-        stride = self._spatial_representation.spatial_stride
+    def __getitem__(self, index: int | tuple[int, int]) -> SteadyFlowItem:
+        """Return one task-ordered pair in the strided grid view, or for ``(index, stride)`` in the view of that stride, and a metadata copy."""
+        index, stride = index if isinstance(index, tuple) else (index, self._spatial_representation.spatial_stride)
         return {
             "x": self.inputs[index][:, ::stride, ::stride],
             "y": self.outputs[index][:, ::stride, ::stride],
@@ -149,9 +149,9 @@ class SteadyDatasetSelection(Dataset[SteadyFlowItem]):
         """Return selected case count."""
         return len(self.indices)
 
-    def __getitem__(self, index: int) -> SteadyFlowItem:
-        """Return one selected source sample."""
-        return self.source[self.indices[index]]
+    def __getitem__(self, index: int | tuple[int, int]) -> SteadyFlowItem:
+        """Return one selected source sample, for ``(index, stride)`` in the view of that stride."""
+        return self.source[(self.indices[index[0]], index[1]) if isinstance(index, tuple) else self.indices[index]]
 
 
 def create_dataset(

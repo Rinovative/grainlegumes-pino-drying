@@ -1,7 +1,7 @@
 """Protect the information content and redaction of the console reporting.
 
 Responsibilities:
-  - Check the run start block, the event line, the end line, the startup line and the Optuna lines
+  - Check the run start block, the event line, the end line, the startup line and the line of a study
   - Check that every failed or interrupted run is advised the rerun of the same command
   - Check that paths are relative to the storage root and credentials never reach diagnostics
 
@@ -51,11 +51,6 @@ def _seconds(duration: str) -> int:
     return sum(int(value) * _UNIT_SECONDS[unit] for value, unit in re.findall(r"(\d+) (h|min|s)\b", duration))
 
 
-def _parameters(line: str) -> dict[str, float]:
-    """Return the ``name=value`` parameters one Optuna line shows."""
-    return {name: float(value) for name, value in re.findall(r"(\w+)=(\S+)", line)}
-
-
 def test_run_lines_carry_progress_information_with_storage_relative_paths(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -63,7 +58,6 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
 ) -> None:
     """Show start block, event lines with budget progress and point, and the end line without absolute paths."""
     reporter = _reporter(tmp_path, monkeypatch)
-    budget_epochs = reporter.config["training"]["budget_epochs"]
     reporter.startup(resolved_device="cpu")
     start_lines = capsys.readouterr().out.splitlines()
     assert len(start_lines) <= 4
@@ -71,14 +65,14 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     assert "cpu" in start_lines[0]
     assert "new run" in start_lines[0]
     assert f"seed {reporter.config['run']['seed']}" in start_lines[0]
-    assert any(f"budget {budget_epochs} epochs" in line for line in start_lines)
+    assert any(f"budget {reporter.config['training']['length']} cases" in line for line in start_lines)
 
     reporter.event(
         7,
         {
             "epoch": 2.0,
             "budget/progress": 0.5,
-            "validation/point": 10.0,
+            "validation/point": 5.0,
             "train/loss_total": 0.03215,
             "train/loss_data": 0.03215,
             f"id/{reporter.objective_id}": 0.01234,
@@ -95,14 +89,14 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     # A controlled clock: training starts 4 s after the reporter, whatever this test's own setup took.
     monkeypatch.setattr(experiments.console.time, "perf_counter", lambda: reporter._started + 4.0)
     reporter.startup_phase("training_start", {"updates_per_epoch": 1})
-    # A matched stage ends on its supervised transitions; the line shows them, not the units, against the budget.
+    # A drying run ends on its supervised transitions; the line shows them, not the units, against the budget.
     budget = {
         "unit": "supervised_transitions",
         "total": 40,
         "units": 2,
         "supervised_transitions": 42,
         "train_seconds": 9.5,
-        "validated_point": 20,
+        "validated_point": 10,
         "skipped_points": [],
     }
     reporter.final({"best_epoch": 2, "completed_epoch": 3, "best_metric": 0.01234, "budget": budget}, total_wall_seconds=125.0)
@@ -110,7 +104,7 @@ def test_run_lines_carry_progress_information_with_storage_relative_paths(
     assert _field(evaluated, r"\bepoch (\d+)") == ("2",)
     assert _field(evaluated, r"\bstep (\d+)") == ("7",)
     assert float(_field(evaluated, r"(\d+(?:\.\d+)?)\s*%")[0]) == pytest.approx(50.0)
-    assert _field(evaluated, r"\bpoint\s+(\d+)/(\d+)") == ("10", "20")
+    assert _field(evaluated, r"\bpoint\s+(\d+)/(\d+)") == ("5", "10")
     assert float(_field(evaluated, r"\bloss (\S+)")[0]) == pytest.approx(0.03215, rel=1e-3)
     assert float(_field(evaluated, r"\bval (\S+)\s+\*best\b")[0]) == pytest.approx(0.01234, rel=1e-3)
     assert float(_field(evaluated, r"\blr (\S+)")[0]) == pytest.approx(3.88e-4, rel=1e-3)
@@ -220,50 +214,10 @@ def test_console_failure_does_not_disclose_secrets(
     assert "Traceback" not in captured.err
 
 
-def test_optuna_lines_report_each_finished_trial_and_the_study_end(capsys: pytest.CaptureFixture[str]) -> None:
-    """Print number, parameters, objective, state and duration per trial; failures go to stderr."""
-    sampled = {"batch": 16, "lr": 0.0015389379}
-    experiments.console.optuna_trial_event("completed", trial=1, sampled=sampled, duration_seconds=543.0, objective=1.379134)
-    experiments.console.optuna_trial_event("pruned", trial=2, sampled=sampled, duration_seconds=60.0, objective=2.0, step=5)
-    captured = capsys.readouterr()
-    completed, pruned = captured.out.splitlines()
-    trial_state = r"\btrial\s+(\d+)\s+(\S+)"
-    assert _field(completed, trial_state) == ("1", "completed")
-    assert float(_field(completed, r"\bval (\S+)")[0]) == pytest.approx(1.379134, rel=1e-3)
-    assert _seconds(_field(completed, f"({_DURATION})")[0]) == pytest.approx(543.0, abs=0.5)
-    assert _parameters(completed) == pytest.approx(sampled, rel=1e-3)
-    assert _field(pruned, trial_state) == ("2", "pruned@5")
-    assert captured.err == ""
-
-    experiments.console.optuna_trial_event("diverged", trial=4, sampled=sampled, duration_seconds=1.0, objective=0.9, step=3)
-    experiments.console.optuna_trial_event("failed", trial=3, sampled=sampled, duration_seconds=1.0)
-    captured = capsys.readouterr()
-    assert _field(captured.out, trial_state) == ("4", "diverged@3")
-    assert _field(captured.err, trial_state) == ("3", "failed")
-
-    trial_counts = {"completed": 4, "pruned": 3, "diverged": 2, "no_eligible_checkpoint": 0, "failed": 1}
-    experiments.console.optuna_study_event(
-        "completed",
-        study="fno_search",
-        attempted_trials=10,
-        trial_counts=trial_counts,
-        best_trial=1,
-        best_objective=1.379134,
-        best_parameters=sampled,
-        duration_seconds=590.0,
-        study_seconds=1200.0,
-        storage="sqlite://<configured>",
-    )
-    study = capsys.readouterr().out
-    assert _field(study, r"^study (\S+) (\S+)") == ("fno_search", "completed")
-    assert _field(study, r"\b(\d+) trials\b") == ("10",)
-    shown = {name: int(count) for count, name in re.findall(rf"\b(\d+) ({'|'.join(trial_counts)})\b", study)}
-    assert shown == {name: count for name, count in trial_counts.items() if count}
-    assert "no_eligible_checkpoint" not in study
-    best_trial, best_objective = _field(study, r"\bbest trial (\d+) (\S+)")
-    assert int(best_trial) == 1
-    assert float(best_objective) == pytest.approx(1.379134, rel=1e-3)
-    # The study's seconds carry their label; the other duration is the invocation's.
-    assert _seconds(_field(study, rf"\bstudy ({_DURATION})")[0]) == 1200
-    assert sorted(_seconds(duration) for duration in re.findall(_DURATION, study)) == [590, 1200]
-    assert _parameters(study) == pytest.approx(sampled, rel=1e-3)
+def test_a_study_line_names_the_study_what_happened_and_where_its_draws_stand(capsys: pytest.CaptureFixture[str]) -> None:
+    """The one line of an opening, a trial and an end carries every count of the allocation."""
+    experiments.console.study_event("fno_part-1_share-1-8", "trial 4 scored", {"total": 160, "without_value": 2})
+    line = capsys.readouterr().out
+    assert _field(line, r"^study (\S+)") == ("fno_part-1_share-1-8",)
+    assert "trial 4 scored" in line
+    assert re.findall(r"\b(\d+) (total|without value)\b", line) == [("160", "total"), ("2", "without value")]

@@ -52,13 +52,13 @@ def _allocate(config: dict[str, Any], run_dir: Path) -> None:
     ("mutate", "same_experiment"),
     [
         (lambda raw: raw.update(run={**raw["run"], "revision": "rerun"}), True),
-        (lambda raw: raw["training"].update(budget_epochs=raw["training"]["budget_epochs"] + 5), False),
+        (lambda raw: raw["training"].update(length=raw["training"]["length"] + 5), False),
         (lambda raw: raw["training"].update(units_per_update=raw["training"]["units_per_update"] + 1), False),
         (lambda raw: raw["run"].update(seed=raw["run"]["seed"] + 1), False),
         (lambda raw: raw["optimizer"].update(lr=raw["optimizer"]["lr"] * 2), False),
         (lambda raw: raw["data"].update(train_dataset="other_dataset"), False),
     ],
-    ids=["revision", "epochs", "units-per-update", "seed", "optimizer", "dataset"],
+    ids=["revision", "length", "units-per-update", "seed", "optimizer", "dataset"],
 )
 def test_allocation_digest_ignores_labels_but_binds_budget_k_and_science(
     tmp_path: Path,
@@ -75,15 +75,14 @@ def test_allocation_digest_ignores_labels_but_binds_budget_k_and_science(
     assert (loader.allocation_digest(_resolved(changed, tmp_path)) == baseline) is same_experiment
 
 
-def test_resume_admission_refuses_another_a0_epoch_budget(tmp_path: Path) -> None:
-    """A saved A0 refuses another epoch budget before any run state is touched: its schedule and validation points run over it."""
-    plan = configs.resolve_plan(configs.transient_matched_config(), output_root=tmp_path)
-    requested = copy.deepcopy(dict(plan.a0))
-    requested["training"]["budget_epochs"] = int(plan.a0["training"]["budget_epochs"]) + 1
-    requested["training"]["stage_schedule"]["a0_budget_epochs"] = requested["training"]["budget_epochs"]
+def test_resume_admission_refuses_another_length(tmp_path: Path) -> None:
+    """A saved run refuses another length before any run state is touched: its schedules and validation points run over it."""
+    saved = configs.resolve(configs.transient_config(), output_root=tmp_path)
+    requested = copy.deepcopy(saved)
+    requested["training"]["length"] += 2
 
-    with pytest.raises(ValueError, match=r"training\.budget_epochs.*never extended or changed"):
-        experiments.run.validate_resume_config(requested, plan.a0)
+    with pytest.raises(ValueError, match=r"training\.length.*never extended or changed"):
+        experiments.run.validate_resume_config(requested, saved)
 
 
 def test_allocation_digest_ignores_the_config_name_and_output_root(tmp_path: Path) -> None:

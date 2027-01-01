@@ -1,12 +1,12 @@
 """Protect lightweight, read-only notebook support services.
 
 Responsibilities:
-  - Check steady and transient plan previews, saved-run identity, and manifest-only reads
-  - Check that explicit training Dataset and Stage-B seconds selections reach their stages and that only built Datasets of the task are listed
+  - Check steady and drying previews, saved-run identity, and manifest-only reads
+  - Check that an explicit training Dataset selection is bound and that only built Datasets of the task are listed
   - Execute maintained notebook inspection cells with a tiny test-owned configuration
 
 Design principles:
-  - Resolved context preserves scientific roles and measured-budget dependencies
+  - Resolved context preserves scientific roles
   - Lightweight inspection cannot create training storage or load tensor artifacts
 
 This module does NOT:
@@ -48,21 +48,26 @@ def test_prepare_context_resolves_synthetic_dataset_requests(
     )
     assert all(not preview.metadata_validated for preview in context.dataset_previews)
     assert all(preview.path.is_relative_to(storage_root) for preview in context.dataset_previews)
-    assert context.protocol == "direct"
     support.prepare_configuration_tables(context)
     support.prepare_run_preview_table(context, project_root=tmp_path, storage_root=storage_root)
     assert not storage_root.exists()
 
 
-@pytest.mark.parametrize("matched", [False, True])
-def test_explicit_train_dataset_selection_reaches_every_stage(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    matched: bool,
-) -> None:
-    """Bind a notebook-selected Dataset like the CLI when the YAML leaves it null; B and A1 count supervised transitions."""
+def test_the_tables_of_a_steady_uno_name_its_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The maintained steady U-NO, whose settings differ from those of an FNO, shows the three numbers of its shape."""
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "absent_storage"))
-    raw = configs.transient_matched_config() if matched else configs.direct_config()
+    path = Path(__file__).resolve().parents[2] / "configs/03_learning/steady_flow/networks/uno.yaml"
+    context = support.prepare_notebook_context(path, train_dataset="selected")
+    settings = {row[0]: str(row[1]) for table in support.prepare_configuration_tables(context) for row in table.rows}
+    params = context.official_config["model"]["params"]
+    shape = [settings[name] for name in ("Halvings", "Middle layers", "End layers")]
+    assert shape == [str(params["halvings"]), str(params["middle_layers"]), "yes" if params["end_layers"] else "no"]
+
+
+def test_an_explicit_train_dataset_selection_replaces_the_null_of_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind a notebook-selected Dataset like the CLI when the YAML leaves it null."""
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "absent_storage"))
+    raw = configs.direct_config()
     raw["data"]["train_dataset"] = None
     path = configs.write_config(tmp_path, raw)
 
@@ -70,12 +75,7 @@ def test_explicit_train_dataset_selection_reaches_every_stage(
         support.prepare_notebook_context(path)
     context = support.prepare_notebook_context(path, train_dataset="selected")
 
-    assert len(context.stage_configs) == (3 if matched else 1)
-    assert {config["data"]["train_dataset"] for config in context.stage_configs} == {"selected"}
-    assert context.dataset_previews[0].dataset_id == "selected"
-    if matched:
-        units = [row[4] for row in support.prepare_protocol_table(context).rows]
-        assert units == ["units", "supervised_transitions", "supervised_transitions"]
+    assert context.official_config["data"]["train_dataset"] == context.dataset_previews[0].dataset_id == "selected"
 
 
 def test_list_built_datasets_names_only_published_datasets_of_the_task(
@@ -99,59 +99,35 @@ def test_list_built_datasets_names_only_published_datasets_of_the_task(
 
 
 @pytest.mark.parametrize("model_kind", ["fno", "rno"])
-def test_transient_plan_preview_preserves_roles_and_stage_dependencies(
+def test_a_drying_preview_shows_both_training_parts_and_the_dataset_roles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     model_kind: str,
 ) -> None:
-    """Preview a stateless and a recurrent transient plan without loading datasets or models."""
+    """Preview a stateless and a recurrent drying config without loading datasets or models."""
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "absent_storage"))
-    raw = configs.transient_matched_config(model_kind=model_kind)
+    raw = configs.transient_config(model_kind=model_kind)
+    raw["training"]["normal_share"] = 0.25
     path = configs.write_config(tmp_path, raw)
-    context = support.prepare_notebook_context(path, stage="b")
+    context = support.prepare_notebook_context(path)
 
-    assert context.protocol == "matched_a1_b"
-    assert context.official_config["training"]["comparison_arm"] == "b"
     assert tuple(preview.role for preview in context.dataset_previews) == (
         "ID train / validation / test source",
         "Dataset-declared material OOD",
     )
-    assert context.stage_configs[1]["training"]["teacher_handoff"]["source_run_name"] == context.stage_configs[0]["run"]["name"]
     tables = support.prepare_configuration_tables(context)
     settings = {row[0]: row[1] for table in tables for row in table.rows}
     assert settings["Time conditioning"] == "kind=none"
     sampling = settings["Sampling"]
     assert isinstance(sampling, str)
-    assert sampling.startswith("mode=trajectory" if model_kind == "rno" else "mode=rollout_window")
+    assert sampling.startswith("mode=trajectory" if model_kind == "rno" else "mode=one_step_transition")
+    assert (settings["Length"], settings["Normal share"]) == ("24", "0.25")
+    assert "length_h=4;" in str(settings["Rollout"])
     assert settings["Kind"] == model_kind
     assert settings["Primary objective"] == "normalized_drying_group_macro_rmse"
     assert "Physics enabled" not in settings
     support.prepare_run_preview_table(context, project_root=tmp_path, storage_root=tmp_path)
     assert not (tmp_path / "absent_storage").exists()
-    with pytest.raises(ValueError, match="unavailable"):
-        support.prepare_notebook_context(path, stage="a2")
-
-
-def test_matched_plan_preview_requires_no_material_ood_dataset(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bind A1 to B's receipt while preserving explicit empty OOD roles."""
-    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "absent_storage"))
-    raw = configs.transient_matched_config()
-    raw["data"]["material_ood_datasets"] = []
-    path = configs.write_config(tmp_path, raw)
-    context = support.prepare_notebook_context(path, stage="a1")
-    assert context.protocol == "matched_a1_b"
-    assert len(context.dataset_previews) == 1
-    protocol = support.prepare_protocol_table(context)
-    assert tuple(row[0] for row in protocol.rows) == ("a0", "b", "a1")
-    assert protocol.rows[1][4] == protocol.rows[2][4] == "supervised_transitions"
-    assert protocol.rows[1][5] is None
-    assert protocol.rows[2][5] == context.stage_configs[1]["run"]["name"]
-    assert protocol.rows[1][3] == protocol.rows[2][3] == protocol.rows[0][1]
-    support.prepare_configuration_tables(context)
-    assert not context.run_dir.exists()
 
 
 @pytest.mark.parametrize("split_state", ["absent", "ood", "corrupt"])
@@ -163,7 +139,7 @@ def test_saved_transient_run_inspection_uses_its_own_config(
     """Inspect a persisted transient leaf; the additional row follows the saved split and an inadmissible split is reported, not raised."""
     saved_ood = split_state == "ood"
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "storage"))
-    raw = configs.transient_matched_config()
+    raw = configs.transient_config()
     raw["data"]["material_ood_datasets"] = []
     path = configs.write_config(tmp_path, raw)
     config = support.prepare_notebook_context(path).official_config
@@ -206,9 +182,11 @@ def test_training_notebook_executes_inspection_only_for_a_test_owned_experiment(
     project = tmp_path / "project"
     monkeypatch.setenv("PROJECT_ROOT", str(project))
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "storage"))
-    raw = configs.transient_matched_config()
+    raw = configs.transient_config()
     raw["data"]["material_ood_datasets"] = []
     configs.write_config(project, raw, canonical_root=project)
+    network = {"task": raw["task"], "base": "../base.yaml", "model": raw["model"], "optimizer": {"lr": raw["optimizer"]["lr"]}}
+    configs.write_yaml(project / "configs/03_learning/transient_drying/networks/fno.yaml", network)
     monkeypatch.setattr(support, "list_built_datasets", lambda _config_path: ("selected_dataset",))
     notebook = json.loads((Path(__file__).resolve().parents[2] / "notebooks/04_training_pipeline.ipynb").read_text(encoding="utf-8"))
     namespace: dict[str, Any] = {}
@@ -219,9 +197,7 @@ def test_training_notebook_executes_inspection_only_for_a_test_owned_experiment(
             exec(compile(source, f"04_training_pipeline:cell{index}", "exec"), namespace)  # noqa: S102 -- execute only maintained notebook code
 
     assert namespace["CONTEXT"].task.id == "transient_drying"
-    assert namespace["CONTEXT"].protocol == "matched_a1_b"
-    assert {config["data"]["train_dataset"] for config in namespace["CONTEXT"].stage_configs} == {"selected_dataset"}
-    assert support.prepare_protocol_table(namespace["CONTEXT"]).rows[1][4] == "supervised_transitions"
+    assert namespace["CONTEXT"].official_config["data"]["train_dataset"] == "selected_dataset"
     assert "--train-dataset selected_dataset" in namespace["train_command"]
     assert not (tmp_path / "storage").exists()
 

@@ -10,7 +10,7 @@ execution_config: configs/01_generation/execution.yaml
 materials: [lentil, chickpea, kidney_bean, field_pea, rapeseed, sunflower_seed]
 sampling:
   kind: point_list
-  seed_base: 9300
+  seed_base: 2400
   # Slow corner (first point per material), at the established slow ends: coldest and most humid ID week with the heater off
   # (no mean rise and no spread), lowest superficial velocity, wettest ID bed (upper initial-moisture mean) without
   # extra start temperature, heaviest ID bed (effective lower permeability, upper dry bulk density), the lowest ID kinetics

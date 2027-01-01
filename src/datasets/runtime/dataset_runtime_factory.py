@@ -5,7 +5,9 @@ Responsibilities:
   - Dispatch steady and transient packages to their responsible runtimes
   - Bind every runtime to its admitted manifest (digest, ordered cases, fixed partition) the same way for both tasks
   - Open the canonical source HDF5 files of a transient package for whole stored-case reads
-  - Construct DataLoaders with safe worker and collation settings, from a sampler or fixed batches
+  - Construct DataLoaders with safe worker and collation settings, from a sampler or fixed batches, with the
+    caller's own collation where its batches need one
+  - Read the sampled Train batches ahead in one background thread
 
 Design principles:
   - View runtimes own their data contracts and selection behavior
@@ -13,6 +15,8 @@ Design principles:
     step-independent for stored cases; a missing shard payload is an error
   - Package identity and ordering remain independent of DataLoader behavior
   - Worker-only options are passed only when worker processes exist
+  - Reading ahead uses a thread, because items that travel between processes cost more than loading them; the sampler has
+    fixed its batches before the thread starts and never sees how far it read
 
 This module does NOT:
   - Implement steady or transient Dataset storage access
@@ -21,10 +25,12 @@ This module does NOT:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from torch.utils.data import DataLoader, Dataset, Sampler, default_collate
 
@@ -43,6 +49,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import torch
+
+# Batches a sampled loader holds or loads beyond the one the consumer works on; whole trajectories make a batch large in memory.
+_READ_AHEAD_BATCHES: Final = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +223,27 @@ def _collate_runtime_batch(batch: list[Any]) -> Any:
         }
 
 
+def _read_ahead(batches: Iterator[Any]) -> Iterator[Any]:
+    """Yield ``batches`` in order while one thread loads the next ones; an error is raised at its batch, and closing ends the thread."""
+    end = object()
+    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="read-ahead")
+    try:
+        waiting = deque(reader.submit(next, batches, end) for _ in range(_READ_AHEAD_BATCHES))
+        while (batch := waiting.popleft().result()) is not end:
+            waiting.append(reader.submit(next, batches, end))
+            yield batch
+    finally:
+        reader.shutdown(cancel_futures=True)
+
+
+class _ReadAheadLoader(DataLoader[Any]):
+    """Load the batches of a sampler in one background thread, a few ahead of the consumer."""
+
+    def __iter__(self) -> Any:
+        """Fix the batch order here, in the caller's thread, and load it in the background."""
+        return _read_ahead(super().__iter__())
+
+
 def make_data_loader(
     dataset: Dataset[Any],
     settings: LoaderSettings,
@@ -222,8 +252,13 @@ def make_data_loader(
     batches: Sequence[Sequence[int]] | Sampler[list[int]] | None = None,
     generator: torch.Generator | None = None,
     worker_init_fn: Any | None = None,
+    collate_fn: Callable[[list[Any]], Any] = _collate_runtime_batch,
 ) -> DataLoader[Any]:
-    """Construct one DataLoader while enforcing sampler/shuffle ownership; ``batches`` fixes every batch or samples them."""
+    """
+    Construct one DataLoader while enforcing sampler/shuffle ownership; ``batches`` fixes every batch or samples them.
+
+    Sampled batches are the Train microbatches: their loader reads a few of them ahead in a background thread.
+    """
     if sampler is not None and settings.shuffle:
         message = "DataLoader shuffle and an explicit sampler are mutually exclusive."
         raise ValueError(message)
@@ -234,7 +269,7 @@ def make_data_loader(
         "dataset": dataset,
         "num_workers": settings.num_workers,
         "pin_memory": settings.pin_memory,
-        "collate_fn": _collate_runtime_batch,
+        "collate_fn": collate_fn,
     }
     if batches is None:
         arguments.update(
@@ -252,4 +287,4 @@ def make_data_loader(
         arguments["worker_init_fn"] = worker_init_fn
     if settings.num_workers > 0:
         arguments["persistent_workers"] = settings.persistent_workers
-    return DataLoader(**arguments)
+    return (_ReadAheadLoader if isinstance(batches, Sampler) else DataLoader)(**arguments)

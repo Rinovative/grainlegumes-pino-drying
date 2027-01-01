@@ -4,34 +4,38 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/slurm_ml.sh [RESOURCES] train CONFIG [--epochs N] [--train-dataset ID] [--seed N] [--rollout-length-h H] [--lr-scale X] [--revision LABEL] [--train-stages a0,b,a1] [--continue-with-current-code]
-  scripts/slurm_ml.sh [RESOURCES] train --resume STAGE [--continue-with-current-code]
-  scripts/slurm_ml.sh [RESOURCES] optuna CONFIG [--epochs N] [--train-dataset ID] [--revision LABEL] [Optuna CLI options] [--continue-with-current-code]
+  scripts/slurm_ml.sh [RESOURCES] train CONFIG [--length N] [--train-dataset ID] [--seed N] [--revision LABEL] [--continue-with-current-code]
+  scripts/slurm_ml.sh [RESOURCES] train --resume RUN_DIR [--continue-with-current-code]
+  scripts/slurm_ml.sh [RESOURCES] rate-test CONFIG --train-dataset ID
+  scripts/slurm_ml.sh [RESOURCES] optuna configs/03_learning/TASK/search.yaml --architecture NAME [--physics] [--part 1|2] [--length-share 1/N]
+      [--train-dataset ID] [--drying-dataset ID] [--revision LABEL] [--n-trials N] [--dry-run] [--continue-with-current-code]
   scripts/slurm_ml.sh [RESOURCES] artifacts [artifact CLI options]
+  scripts/slurm_ml.sh [RESOURCES] score RUN_DIR... [score CLI options]
   scripts/slurm_ml.sh [RESOURCES] probe
 
-Training and Optuna never evaluate ID test or OOD and build no artifacts; the artifacts operation is
-their only, explicit evaluation, and it evaluates only the roles named by repeated --split id|material_ood|parameter_ood|validation
-(validation is not held out: build it first and alone, before any held-out role is released).
+Training and Optuna never evaluate ID test or OOD and build no artifacts, and a study scores its trials on validation
+cases only; the artifacts and score operations are the only, explicit evaluation of held-out roles. artifacts evaluates only the roles named by repeated --split id|material_ood|parameter_ood|validation
+(validation is not held out: build it first and alone, before any held-out role is released); score takes one --role.
+rate-test trains the network of CONFIG (drying: its normal part) for 200 updates with a rising learning rate and reports
+where it breaks; it creates no run.
 
 RESOURCES are all optional: [--mode cpu|gpu] [--partition PARTITION] [--cpus-per-task N] [--mem SIZE] [--time HH:MM:SS] [--gres gpu:TYPE:1].
 Defaults: mode gpu (probe: cpu); 4 CPUs; cpu: partition standard, 16G; gpu: partition gpu,
-32G, gres gpu:rtx6000ada:1; time 04:00:00 (train, optuna), 02:00:00 (artifacts), 00:10:00 (probe).
-GPU TYPE is v100, rtxa6000, or rtx6000ada. B and A1 of one pair run on one GPU
-type (training refuses another); A0 and Optuna trials may use any. The probe checks the allocated
-container and ML CLIs without opening datasets or starting workloads.
+32G, gres gpu:rtx6000ada:1; time 04:00:00 (train, optuna), 02:00:00 (artifacts, score, rate-test), 00:10:00 (probe).
+GPU TYPE is v100, rtxa6000, or rtx6000ada; a run may use any, a study v100 or rtx6000ada. The probe checks the
+allocated container and ML CLIs without opening datasets or starting workloads.
 Rerunning train CONFIG continues an interrupted run automatically; a finished
-run is never extended, and another --epochs trains a separate run beside it;
-train --resume STAGE continues one saved run from its own config.
+run is never extended, and another --length trains a separate run beside it;
+train --resume RUN_DIR continues one saved run from its own config.
+Rerunning optuna with the same options runs the trials the study still lacks.
 LABEL (--revision) names a deliberately separate run after its science changed
 (e.g. code or config content): [A-Za-z0-9][A-Za-z0-9._-]{0,63}.
-H (--rollout-length-h, matched plans) is B's rollout window in hours, for example 0.5;
-it must be a whole multiple of every model step in data.time_steps_h.
+N (--length) counts training cases (steady) or supervised transitions (drying, both parts together).
 Every job runs from a frozen, read-only copy of the code under runtime/sources/.
 A job that continues an existing run or study uses the copy the unit last ran in;
 --continue-with-current-code (train and optuna only) switches it to the current
-code and is recorded as an explicit source transition. New units, artifacts and
-probe always use the current code.
+code and is recorded as an explicit source transition. A job with new units only,
+artifacts, score, rate-test and probe always use the current code.
 EOF
 }
 
@@ -69,7 +73,7 @@ while (( $# > 0 )); do
         --gres) gres="${value}" ;;
       esac
       ;;
-    train|optuna|artifacts|probe)
+    train|rate-test|optuna|artifacts|score|probe)
       operation="$1"
       shift
       break
@@ -85,11 +89,11 @@ while (( $# > 0 )); do
   esac
 done
 
-[[ "${operation:-}" == train || "${operation:-}" == optuna || "${operation:-}" == artifacts || "${operation:-}" == probe ]] || fail 2 "Choose train, optuna, artifacts, or probe."
+[[ -n "${operation:-}" ]] || fail 2 "Choose train, rate-test, optuna, artifacts, score, or probe."
 # Defaults for every omitted resource option; an explicit option always wins.
 case "${operation}" in
   probe) mode="${mode:-cpu}"; wall_time="${wall_time:-00:10:00}" ;;
-  artifacts) mode="${mode:-gpu}"; wall_time="${wall_time:-02:00:00}" ;;
+  artifacts|score|rate-test) mode="${mode:-gpu}"; wall_time="${wall_time:-02:00:00}" ;;
   *) mode="${mode:-gpu}"; wall_time="${wall_time:-04:00:00}" ;;
 esac
 cpus="${cpus:-4}"
@@ -150,21 +154,34 @@ config_sha="none"
 bound_tree="-"
 continue_with_current_code=false
 task="probe"
+# train and optuna continue units; every other operation, rate-test with its config included, runs the current code.
+trains_units=false
+[[ "${operation}" != train && "${operation}" != optuna ]] || trains_units=true
+device=cuda
+[[ "${mode}" != cpu ]] || device=cpu
 reject_source_choice() {
   fail 2 "--continue-with-current-code applies only to train and optuna; ${operation} always runs the current code."
+}
+# Read the tab-separated preflight summary of the expected family into family, task, canonical_path, run_label and bound_tree.
+read_preflight() {
+  local extra=""
+  IFS=$'\t' read -r family task canonical_path run_label bound_tree extra <<< "$2"
+  [[ "${family}" == "$1" && -n "${task}" && -n "${canonical_path}" && -n "${run_label}" && -n "${bound_tree}" && -z "${extra:-}" ]] || fail 1 "${operation} config preflight returned an invalid summary."
+  [[ "${task}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || fail 1 "${operation} config preflight returned an unsafe task name."
+  [[ "${bound_tree}" == - || "${bound_tree}" =~ ^[0-9a-f]{12}-[0-9a-f]{12}$ ]] || fail 1 "${operation} config preflight returned an invalid source tree."
 }
 if [[ "${operation}" == probe ]]; then
   [[ "${1:-}" != --continue-with-current-code ]] || reject_source_choice
   (( $# == 0 )) || fail 2 "probe accepts no arguments."
-elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
+elif [[ "${operation}" == train || "${operation}" == rate-test || "${operation}" == optuna ]]; then
   (( $# > 0 )) || fail 2 "${operation} requires one config."
   if [[ "${operation}" == train && "$1" == --resume ]]; then
-    (( $# >= 2 )) || fail 2 "--resume requires a stage run directory."
+    (( $# >= 2 )) || fail 2 "--resume requires a run directory."
     resume_container="$(translate_path "$2")"
-    [[ "${resume_container}" == /workspace/storage/* ]] || fail 2 "--resume must name a stage below durable storage."
+    [[ "${resume_container}" == /workspace/storage/* ]] || fail 2 "--resume must name a run below durable storage."
     config_requested="${2%/}/config.yaml"
     config_container="${resume_container%/}/config.yaml"
-    # The training CLI reads the saved config of the stage itself and refuses a config beside --resume.
+    # The training CLI reads the saved config of the run itself and refuses a config beside --resume.
     semantic_args+=("--resume" "${resume_container}")
     preflight_args+=("--resume" "${resume_container}")
     shift 2
@@ -187,9 +204,12 @@ elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
     case "${operation} $1" in
       *" --resume="*|*" --revision="*|*" --n-trials="*) fail 2 "Pass the value of ${1%%=*} as a separate argument." ;;
       *" --resume")
-        fail 2 "--resume takes a stage directory instead of CONFIG (train --resume STAGE); rerun CONFIG without --resume to continue a run."
+        fail 2 "--resume takes a run directory instead of CONFIG (train --resume RUN_DIR); rerun CONFIG without --resume to continue a run."
         ;;
-      *" --continue-with-current-code") continue_with_current_code=true ;;
+      *" --continue-with-current-code")
+        [[ "${trains_units}" == true ]] || reject_source_choice
+        continue_with_current_code=true
+        ;;
       "optuna --dry-run") semantic_args+=("$1") ;;
       "optuna --n-trials")
         [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || fail 2 "--n-trials must be a positive integer."
@@ -205,14 +225,34 @@ elif [[ "${operation}" == train || "${operation}" == optuna ]]; then
     esac
     shift
   done
-  [[ "${mode}" == cpu ]] && semantic_args+=("--device" "cpu") || semantic_args+=("--device" "cuda")
-  preflight="$("${EXECUTOR}" python -m src.experiments.cli.cli_config_preflight "${operation}" "${config_container}" "${preflight_args[@]}")" || fail 2 "${operation} config preflight failed."
-  IFS=$'\t' read -r family task canonical_path run_label bound_tree extra <<< "${preflight}"
+  # The rate test knows no other option, and a job would refuse one only after waiting in the queue.
+  [[ "${operation}" != rate-test || ( ${#preflight_args[@]} -eq 2 && "${preflight_args[0]}" == --train-dataset ) ]] \
+    || fail 2 "rate-test takes CONFIG --train-dataset ID and no further option."
+  semantic_args+=("--device" "${device}")
+  # The rate test reads its config as train does.
+  workflow=train
   expected_family=experiment
-  [[ "${operation}" == optuna ]] && expected_family=optuna
-  [[ "${family}" == "${expected_family}" && -n "${task}" && -n "${canonical_path}" && -n "${run_label}" && -n "${bound_tree}" && -z "${extra:-}" ]] || fail 1 "${operation} config preflight returned an invalid summary."
-  [[ "${task}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || fail 1 "${operation} config preflight returned an unsafe task name."
-  [[ "${bound_tree}" == - || "${bound_tree}" =~ ^[0-9a-f]{12}-[0-9a-f]{12}$ ]] || fail 1 "${operation} config preflight returned an invalid source tree."
+  if [[ "${operation}" == optuna ]]; then
+    workflow=optuna
+    expected_family=optuna
+  fi
+  preflight="$("${EXECUTOR}" python -m src.experiments.cli.cli_config_preflight "${workflow}" "${config_container}" "${preflight_args[@]}")" || fail 2 "${operation} config preflight failed."
+  read_preflight "${expected_family}" "${preflight}"
+elif [[ "${operation}" == score ]]; then
+  (( $# > 0 )) || fail 2 "score requires a run directory."
+  task="score"
+  # A given --device follows the default one and wins; the parser of the command judges every option.
+  semantic_args+=("--device" "${device}")
+  while (( $# > 0 )); do
+    [[ "$1" != --continue-with-current-code ]] || reject_source_choice
+    value="$1"
+    if [[ "$1" != -* && "$1" == */* ]]; then  # a run directory, also that of --flow-run; no other option value holds a slash
+      value="$(translate_path "$1")"
+      [[ "${value}" == /workspace/storage/* ]] || fail 2 "A scored run must be below durable storage: $1"
+    fi
+    semantic_args+=("${value}")
+    shift
+  done
 else
   (( $# > 0 )) || fail 2 "artifacts requires artifact CLI options."
   task="artifacts"
@@ -244,7 +284,7 @@ else
     esac
   done
   [[ "${selection_seen}" == true ]] || fail 2 "artifacts requires --task, --runs-root, or --run-dir."
-  [[ "${mode}" == cpu ]] && semantic_args+=("--device" "cpu") || semantic_args+=("--device" "cuda")
+  semantic_args+=("--device" "${device}")
 fi
 
 # Every job runs from a frozen read-only source tree instead of this checkout; the launcher is the only step that needs Git.
@@ -254,8 +294,8 @@ trees_root="${RUNTIME_ROOT}/sources"
 [[ -f "${source_script}" ]] || fail 1 "Source freezing helper is missing: ${source_script}"
 python3 "${source_script}" --prune "${trees_root}" > /dev/null || fail 1 "Pruning unused source trees failed."
 
-# A job that continues an existing unit runs in the tree that unit last ran in; new units, artifacts and probe use the current code.
-if [[ ( "${operation}" == train || "${operation}" == optuna ) && "${bound_tree}" != - && "${continue_with_current_code}" == false ]]; then
+# A job that continues an existing unit runs in the tree that unit last ran in; a job with new units only and all other operations use the current code.
+if [[ "${trains_units}" == true && "${bound_tree}" != - && "${continue_with_current_code}" == false ]]; then
   receipt="$(python3 "${source_script}" "${PROJECT_ROOT}" --materialize-snapshot "${snapshots_root}/${bound_tree}/snapshot.json" "${trees_root}")" \
     || fail 1 "Cannot restore the source tree ${bound_tree} this ${operation} unit last ran in (its snapshot or base commit is unavailable or differs). Start a new unit with --revision, or use --continue-with-current-code if the science is unchanged."
   tree_origin="bound to the unit"
@@ -280,7 +320,7 @@ if [[ "${continue_with_current_code}" == true && "${bound_tree}" != - && "${boun
 fi
 
 # The authored config is read from the tree; a saved run config below storage stays where it is.
-if [[ "${operation}" == train || "${operation}" == optuna ]]; then
+if [[ -n "${config_container}" ]]; then
   if [[ "${config_container}" == /workspace/repo/* ]]; then
     [[ "${canonical_path}" != /* && "${canonical_path}" != .. && "${canonical_path}" != ../* && "${canonical_path}" != */../* ]] \
       || fail 1 "The ${operation} config does not resolve to a repository-relative path: ${canonical_path}"

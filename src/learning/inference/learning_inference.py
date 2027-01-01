@@ -34,7 +34,7 @@ Notes:
     Only completed runs are admitted; resume an interrupted run to completion first.
     Inference sequence:
       1. Load the saved resolved configuration
-      2. Reconstruct the model and load best-checkpoint weights
+      2. Reconstruct the model and load best-checkpoint weights, or on request of ``load_steady_model`` those of the last one
       3. Rebuild the admitted Train scaling without refitting; ``load_steady_model`` stops here
       4. Admit the requested saved train, evaluation, or OOD membership, reopen its parts by Dataset ID and apply it
       5. Build the deterministic loader and return it with the model, scaling, and device
@@ -46,7 +46,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import torch
 from torch import nn
@@ -56,9 +56,12 @@ from src import common, datasets, experiments, learning
 
 from .. import learning_device  # noqa: TID252
 from ..models import learning_models_factory  # noqa: TID252
+from . import learning_inference_grid as inference_grid
 
 if TYPE_CHECKING:
     from collections.abc import Sized
+
+    from src.datasets.contracts.dataset_contracts_grid import SpatialRepresentation
 
 
 # ======================================================================
@@ -111,7 +114,7 @@ class SteadyModelContext:
     run_name : str
         The run's scientific run name.
     model : nn.Module
-        Best-checkpoint model on ``device``.
+        Model on ``device`` with the weights of the best checkpoint, or of the last where the caller asked for it.
     scaling : datasets.preprocessing.normalization.TrainScaling
         Admitted Train scaling on ``device``. Its ``dataset_identity`` is the run's Train Dataset (ID and manifest
         digest), whose manifest records the coordinate grid the run was trained on.
@@ -121,6 +124,8 @@ class SteadyModelContext:
         Ordered model input and output channels of the run's task contract.
     identity : Mapping[str, Any]
         The run's recorded identity from :func:`steady_run_identity`, never its folder name.
+    stride : int | None
+        Stride of the grid the model predicts on, ``None`` for the one of its training.
 
     """
 
@@ -131,6 +136,12 @@ class SteadyModelContext:
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
     identity: Mapping[str, Any]
+    stride: int | None = None
+
+    @property
+    def grid(self) -> SpatialRepresentation:
+        """Return the grid on which the model runs, as a view of the full canonical grid of inputs and predictions."""
+        return inference_grid.prediction_grid(self.scaling, self.stride)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,8 +253,8 @@ class IndexedSubset(Dataset[dict[str, Any]]):
 
 
 def _validate_split_role(split: str) -> SplitRole:
-    """Validate the requested split role."""
-    allowed_roles = (*datasets.preprocessing.splits.ID_SPLIT_ROLES, *datasets.preprocessing.splits.OOD_SPLIT_ROLES)
+    """Validate the requested split role; the held-back ``confirmation`` half gets run scores and heating plans, no artifact."""
+    allowed_roles = get_args(SplitRole)
     if split not in allowed_roles:
         msg = f"Unknown inference split {split!r}. Expected one of: {', '.join(allowed_roles)}."
         raise ValueError(msg)
@@ -389,7 +400,9 @@ def _admit_steady_run(run_dir: Path, device_resolution: learning_device.DeviceRe
     return _SteadyRunAdmission(evaluable_run, device, tuple(input_channels), tuple(output_channels), seed_plan["model_init"])
 
 
-def _build_steady_model(admission: _SteadyRunAdmission) -> SteadyModelContext:
+def _build_steady_model(
+    admission: _SteadyRunAdmission, checkpoint: Literal["best", "last"] = "best", stride: int | None = None
+) -> SteadyModelContext:
     """Build the admitted run's model under its model seed, guard its channels and load its weights and Train scaling."""
     evaluable_run, device = admission.evidence, admission.device
     input_channels, output_channels = list(admission.input_names), list(admission.output_names)
@@ -406,8 +419,7 @@ def _build_steady_model(admission: _SteadyRunAdmission) -> SteadyModelContext:
         msg = f"out_channels mismatch: model.out_channels={model.out_channels} vs field contract={len(output_channels)} ({output_channels})"
         raise RuntimeError(msg)
 
-    best_checkpoint = evaluable_run["best_checkpoint"]
-    model.load_state_dict(best_checkpoint["model_state_dict"], strict=True)
+    model.load_state_dict(evaluable_run[f"{checkpoint}_checkpoint"]["model_state_dict"], strict=True)
     model = model.to(device)
 
     scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(evaluable_run["normalizer_state"]).to(device)
@@ -419,6 +431,7 @@ def _build_steady_model(admission: _SteadyRunAdmission) -> SteadyModelContext:
         input_names=admission.input_names,
         output_names=admission.output_names,
         identity=steady_run_identity(evaluable_run),
+        stride=stride,
     )
 
 
@@ -453,12 +466,18 @@ def steady_run_identity(evidence: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_steady_model(*, run_dir: str | Path, device_resolution: learning_device.DeviceResolution) -> SteadyModelContext:
+def load_steady_model(
+    *,
+    run_dir: str | Path,
+    device_resolution: learning_device.DeviceResolution,
+    checkpoint: Literal["best", "last"] = "best",
+    stride: int | None = None,
+) -> SteadyModelContext:
     """
     Rebuild a completed steady run's model and Train scaling without any saved split or Dataset.
 
     The run is admitted like :func:`load_inference_context_with_resolution` admits it: evaluable-run validation, the
-    model-code guard, seeding, the model build, the channel guards, the best-checkpoint weights and the saved Train
+    model-code guard, seeding, the model build, the channel guards, the checkpoint's weights and the saved Train
     scaling, never refitted.
 
     Parameters
@@ -467,6 +486,10 @@ def load_steady_model(*, run_dir: str | Path, device_resolution: learning_device
         Completed steady run directory.
     device_resolution : learning_device.DeviceResolution
         Immutable runtime decision resolved by the inference boundary.
+    checkpoint : {"best", "last"}, optional
+        Checkpoint whose weights are loaded. The context's ``identity`` names the best one in either case.
+    stride : int | None, optional
+        Stride of the grid the model predicts on, as :func:`learning_inference_grid.admit_stride` admitted it; by default its training grid.
 
     Returns
     -------
@@ -483,7 +506,7 @@ def load_steady_model(*, run_dir: str | Path, device_resolution: learning_device
         If the model channels contradict the run's field contract.
 
     """
-    return _build_steady_model(_admit_steady_run(Path(run_dir), device_resolution))
+    return _build_steady_model(_admit_steady_run(Path(run_dir), device_resolution), checkpoint, stride)
 
 
 def load_inference_context_with_resolution(

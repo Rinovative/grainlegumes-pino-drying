@@ -19,13 +19,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import optuna
 import pytest
 import torch
 from support import configs
-from support.synthetic_task import admitted_manifest
 
-from src import analysis, common, experiments, learning
+from src import analysis, common, datasets, experiments, learning
 from src.experiments.cli import cli_build_artifacts, cli_config_preflight, cli_optuna, cli_train
+from src.experiments.tuning import experiments_tuning_study as studies
 
 _CLI_USAGE_ERROR = 2
 
@@ -35,19 +36,19 @@ _CLI_USAGE_ERROR = 2
     [(cli_train.main, ["experiment.yaml"]), (cli_config_preflight.main, ["train", "experiment.yaml"])],
     ids=["train", "config-preflight"],
 )
-def test_the_retired_call_count_flag_is_no_abbreviation_of_the_hours_flag(main: Any, leading: list[str]) -> None:
-    """--rollout-length counted calls; no parser may read it as --rollout-length-h and take its 32 calls as 32 hours."""
+def test_an_abbreviated_option_is_refused(main: Any, leading: list[str]) -> None:
+    """No parser reads the start of an option as the option."""
     with pytest.raises(SystemExit) as captured:
-        main([*leading, "--rollout-length", "32"])
+        main([*leading, "--rev", "again"])
 
     assert captured.value.code == _CLI_USAGE_ERROR
 
 
-def test_config_preflight_cli_forwards_matched_overrides(
+def test_config_preflight_cli_forwards_its_overrides(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass the train-only rollout and continuation-scale overrides through the public preflight parser."""
+    """Pass the overrides through the public preflight parser and print the summary the launcher reads."""
     calls: dict[str, object] = {}
 
     def validate(path: str, **kwargs: object) -> SimpleNamespace:
@@ -63,10 +64,9 @@ def test_config_preflight_cli_forwards_matched_overrides(
 
     monkeypatch.setattr(experiments.config.preflight, "validate_workflow", validate)
 
-    assert cli_config_preflight.main(["train", "example.yaml", "--rollout-length-h", "0.5", "--lr-scale", "0.5"]) == 0
+    assert cli_config_preflight.main(["train", "example.yaml", "--length", "8", "--seed", "3", "--revision", "again"]) == 0
 
-    assert calls["rollout_length_h"] == pytest.approx(0.5)
-    assert calls["lr_scale"] == pytest.approx(0.5)
+    assert (calls["length"], calls["seed"], calls["revision"]) == (8, 3, "again")
     assert capsys.readouterr().out.endswith("\ttransient-example\t0123456789ab-fedcba987654\n")
 
 
@@ -128,17 +128,14 @@ def test_training_publishes_no_held_out_artifacts_and_the_artifact_cli_is_their_
     assert refused.value.code == _CLI_USAGE_ERROR
     capsys.readouterr()
 
-    options = "--device cpu --epochs 1 --train-dataset synthetic_train --seed 19 --rollout-length-h 0.5 --lr-scale 0.25 --revision fixed-loss"
-    assert cli_train.main(["experiment.yaml", *options.split(), "--train-stages", "a0,b"]) == 0
+    options = "--device cpu --length 20 --train-dataset synthetic_train --seed 19 --revision fixed-loss"
+    assert cli_train.main(["experiment.yaml", *options.split()]) == 0
     forwarded = {
         "device": "cpu",
-        "epochs": 1,
+        "length": 20,
         "train_dataset": "synthetic_train",
         "seed": 19,
-        "rollout_length_h": 0.5,
-        "lr_scale": 0.25,
         "revision": "fixed-loss",
-        "train_stages": ("a0", "b"),
     }
     assert {name: training_call[name] for name in forwarded} == forwarded
     assert "output_root" not in training_call
@@ -240,30 +237,23 @@ def test_artifact_cli_evaluates_no_held_out_role_unless_the_caller_names_it(
     assert "--split" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("option", "value"), [("--epochs", "0"), ("--seed", "-1")])
-def test_train_cli_rejects_an_impossible_budget_or_seed_before_dispatch(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, option: str, value: str
-) -> None:
+def test_train_cli_rejects_an_impossible_seed_before_dispatch(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """Name the option at the CLI boundary instead of failing later inside the run service."""
     monkeypatch.setattr(experiments.run, "run_experiment", lambda *_args, **_kwargs: pytest.fail("invalid override reached training"))
 
-    assert cli_train.main(["unused.yaml", option, value]) == 1
-    assert option in capsys.readouterr().err
+    assert cli_train.main(["unused.yaml", "--seed", "-1"]) == 1
+    assert "--seed" in capsys.readouterr().err
 
 
-def test_train_cli_rejects_an_invalid_lr_scale_before_any_run_is_allocated(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The public command surfaces the plan loader's positive-finite refusal as a config error and leaves the output root untouched."""
-    config_path = configs.write_config(tmp_path, configs.transient_matched_config(), canonical_root=tmp_path)
+def test_train_cli_rejects_an_invalid_override_before_any_run_is_allocated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The public command surfaces the loader's refusal as a config error and leaves the output root untouched."""
+    config_path = configs.write_config(tmp_path, configs.transient_config(), canonical_root=tmp_path)
 
-    assert cli_train.main([str(config_path), "--lr-scale", "0"]) == 1
+    assert cli_train.main([str(config_path), "--length", "0"]) == 1
 
     error_type, _, message = capsys.readouterr().err.strip().splitlines()[-1].partition(": ")
     assert error_type.rsplit(".", 1)[-1] == "ConfigError"
-    assert "lr_scale" in message
-    assert "positive finite" in message
+    assert "training.length" in message
     assert not (tmp_path / "storage").exists()
 
 
@@ -273,7 +263,7 @@ def test_train_cli_rejects_an_invalid_lr_scale_before_any_run_is_allocated(
         (
             {"status": "no_eligible_checkpoint", "best_epoch": None, "training_outcome": {"eligible_points": 0, "budget_progress": 1.0}},
             2,
-            # The documented marker of a stage without an eligible checkpoint, with the eligible validation points it counts.
+            # The documented marker of a run without an eligible checkpoint, with the eligible validation points it counts.
             {r"unsuccessful: no eligible checkpoint\W+(\d+) eligible": 0},
         ),
         (
@@ -302,60 +292,33 @@ def test_the_status_line_names_the_end_status_of_the_run(
         assert float(match[1]) == pytest.approx(value, rel=1e-3)
 
 
-def test_optuna_dry_run_resolves_artificial_plan_without_side_effects(
+def test_a_study_dry_run_describes_the_study_its_run_would_start_and_creates_nothing(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Resolve a test-owned study without SDK, allocator, tracking, or output writes."""
-    config_path = configs.write_yaml(tmp_path / "artificial-study.yaml", configs.optuna_config())
-    study_name = config_path.stem
-    output_root = tmp_path / "storage" / "03_experiments"
-    described: list[str] = []
-
-    def describe(task: str, dataset_id: str, **_roots: object) -> dict[str, Any]:
-        described.append(dataset_id)
-        return admitted_manifest(task, dataset_id)
-
-    def reject_side_effect(*_args: object, **_kwargs: object) -> object:
-        pytest.fail("dry-run reached a side-effecting runtime boundary")
-
-    runtime = experiments.tuning.optuna
-    monkeypatch.setattr(runtime.datasets.packages.manifest, "load_package_manifest", describe)
-    monkeypatch.setattr(runtime, "_optuna_module", reject_side_effect)
-    monkeypatch.setattr(experiments.run, "prepare_fresh_run", reject_side_effect)
-    monkeypatch.setattr(experiments.tracking, "initialize_wandb", reject_side_effect)
-
-    options = "--dry-run --device cpu --epochs 3 --train-dataset synthetic_train_override --revision short"
-    assert cli_optuna.main([str(config_path), *options.split()]) == 0
-    plan = json.loads(capsys.readouterr().out)
-    study_dir = output_root / "steady_flow" / "synthetic_train_override" / "optuna" / f"{study_name}__ep-3__rev-short"
-    assert plan["device_policy"] == "cpu"
-    assert plan["semantic_signature"]["payload"]["scientific_base_config"]["training"]["budget_epochs"] == 3
-    assert plan["study_dir"] == str(study_dir)
-    assert plan["trial_root"] == str(study_dir / "trials")
-    assert plan["storage"] == f"sqlite:///{study_dir / f'{study_name}.db'}"
-    assert plan["dataset_roles"]["train"]["dataset_id"] == "synthetic_train_override"
-    assert plan["dataset_roles"]["material_ood"][0]["dataset_id"] == "synthetic_ood"
-    assert described == ["synthetic_train_override", "synthetic_ood"]
-    assert "semantic_signature" in plan
-    assert not output_root.exists()
-
-
-def test_optuna_run_keeps_the_library_logger_at_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace the library's INFO lines by our own trial lines while keeping its warnings."""
-    optuna_sdk = pytest.importorskip("optuna")
-    previous = optuna_sdk.logging.get_verbosity()
-    runtime = experiments.tuning.optuna
-    monkeypatch.setattr(runtime, "load_optuna_study_config", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(runtime, "with_runtime_overrides", lambda study_config, **_kwargs: study_config)
-    monkeypatch.setattr(runtime, "run_optuna_study", lambda *_args, **_kwargs: None)
-    optuna_sdk.logging.set_verbosity(optuna_sdk.logging.INFO)
+    """The options reach the study, the run gets the limits of its invocation, and the library logger stays at WARNING."""
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "storage"))
+    monkeypatch.setattr(datasets.packages.manifest, "load_package_manifest", lambda *_args, **_options: {"dataset_digest": "d"})
+    started: list[tuple[studies.Study, dict[str, object]]] = []
+    monkeypatch.setattr(studies, "run_study", lambda study, **limits: started.append((study, limits)))
+    search = common.paths.get_project_root() / "configs/03_learning/transient_drying/search.yaml"
+    command = [str(search), "--architecture", "urno", "--physics", "--length-share", "1/4", "--train-dataset", "data", "--revision", "b"]
+    previous = optuna.logging.get_verbosity()
+    optuna.logging.set_verbosity(optuna.logging.INFO)
     try:
-        assert cli_optuna.main(["study.yaml"]) == 0
-        assert optuna_sdk.logging.get_verbosity() == optuna_sdk.logging.WARNING
+        assert cli_optuna.main([*command, "--dry-run"]) == 0
+        assert optuna.logging.get_verbosity() == optuna.logging.WARNING
     finally:
-        optuna_sdk.logging.set_verbosity(previous)
+        optuna.logging.set_verbosity(previous)
+    plan = json.loads(capsys.readouterr().out)
+    assert not started
+
+    assert cli_optuna.main([*command, "--n-trials", "3", "--device", "cpu"]) == 0
+    [(study, limits)] = started
+    assert (plan["study_name"], plan["folder"]) == ("urno_physics_part-1_share-1-4", str(study.folder))
+    assert limits == {"n_trials": 3, "device": "cpu"}
+    assert not (tmp_path / "storage").exists()
 
 
 def test_train_cli_prints_the_result_with_storage_relative_paths(
@@ -395,16 +358,11 @@ def test_cli_failures_are_nonzero_and_redact_credentials(
         msg = "api_key=never-disclose"
         raise RuntimeError(msg)
 
-    def fail_load(_path: str) -> object:
-        msg = "study invalid"
-        raise ValueError(msg)
-
     def fail_build(**_kwargs: object) -> dict[str, object]:
         msg = "generation failed"
         raise RuntimeError(msg)
 
     monkeypatch.setattr(experiments.run, "run_experiment", fail_run)
-    monkeypatch.setattr(experiments.tuning.optuna, "load_optuna_study_config", fail_load)
     monkeypatch.setattr(analysis.artifacts.service, "build_artifacts", fail_build)
 
     assert cli_train.main(["unused.yaml"]) == 1
@@ -412,13 +370,13 @@ def test_cli_failures_are_nonzero_and_redact_credentials(
     assert "RuntimeError" in training_error
     assert "api_key=<redacted>" in training_error
     assert "never-disclose" not in training_error
-    assert cli_optuna.main(["unused.yaml", "--dry-run"]) == 1
+    assert cli_optuna.main(["unused.yaml", "--architecture", "fno"]) == 1
     assert cli_build_artifacts.main(["--runs-root", str(tmp_path), "--split", "id"]) == 1
 
 
 def test_saved_effective_resume_cli_uses_run_config_without_repeating_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Send the immutable stage config and exact leaf to the existing service."""
-    run_dir = tmp_path / "saved stage"
+    """Send the immutable saved config and exact leaf to the existing service."""
+    run_dir = tmp_path / "saved run"
     calls: dict[str, object] = {}
 
     def run(path: object, **kwargs: object) -> dict[str, object]:
@@ -434,4 +392,4 @@ def test_saved_effective_resume_cli_uses_run_config_without_repeating_overrides(
     assert cli_train.main(["--resume", str(run_dir)]) == 0
     assert Path(str(calls["path"])) == run_dir / "config.yaml"
     assert calls["resume"] == str(run_dir)
-    assert all(calls[key] is None for key in ("epochs", "train_dataset", "rollout_length_h", "lr_scale"))
+    assert all(calls[key] is None for key in ("length", "train_dataset", "revision", "seed"))

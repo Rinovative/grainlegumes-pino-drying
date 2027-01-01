@@ -1,15 +1,20 @@
 """Justify every value set before the first training: one decision table per task from the measured component checks.
 
 Responsibilities:
-  - State every line of the plan with its value per task, kind, range, reason and the training step that checks it
+  - State every line of the plan with its values per task, kind, further values, reason and the step of the plan that decides it
   - Name every threshold once and apply it in exactly one rule
   - Set the measured number, what its rule selects and whether that survives leaving out a single case beside the planned value
+  - Join the evidence of every training grid, for the terms of the drying loss of every grid at every model step, into one row
   - State the same for settings the code fixes, with what follows where the rule finds another option
 
 Design principles:
-  - A fixed value holds for every run; a prior is a start value with a range that a training step confirms or moves
+  - A fixed value holds for every run; a prior names the values among which a step of the plan chooses, a proposal those whose numbers
+    the plan leaves open until the demo has measured memory and time
   - The planned value never changes with the measurement: a rule that selects something else is shown and makes the row provisional
-  - A change is recommended only for a measured alternative that passes the rule, at every model step that is compared
+  - A rule is applied on each training grid and at each model step; a value is confirmed only when all of them support it, and the row
+    names those that do not
+  - What one grid or one model step alone shows is named as such and confirms nothing
+  - A change is recommended only for a measured alternative that passes the rule, at every model step and grid that is compared
   - A rule reads the medians over the cases of a table with one row per case, so that it can be repeated without each single case
   - A number without a finite value supports no choice, and a diagnosis informs without supporting or contradicting the plan
   - A planned model step without a transition is named as such and leaves its row open; no rule passes over it
@@ -19,11 +24,14 @@ This module does NOT:
   - Measure anything, change a configuration, or persist results
 
 Notes:
-  Status: ``confirmed`` (fixed, and its rule or derivation agrees), ``provisional`` (a prior with a measurement, a rule that
-  disagrees or can choose nothing, or a value that waits for the slip wall), ``set by training, step Sx`` (no check on reference
-  fields can decide it).
+  Status: ``confirmed`` (fixed, and its rule or derivation agrees, or the plan decides it), ``provisional`` (a prior with a
+  measurement, a rule that disagrees, can choose nothing or was applied to one grid or model step alone, or a value that waits for the
+  slip wall), or, where no check on reference fields can decide it, the step of the plan that does: ``search part 1``,
+  ``search part 2``, ``pilot``, ``comparison``.
   Fourier check: how well the modes of one layer represent the targets directly. It is no limit of the network, whose skip
-  connections carry and whose nonlinearities create higher frequencies, so its two rows leave the choice to training.
+  connections carry and whose nonlinearities create higher frequencies, so the row of the modes leaves the choice to training. The
+  padding is fixed by it, as no training compares its sizes, and stays provisional: it takes the full grid alone, as the tenth one does
+  not hold the modes at which the paddings are compared.
 
 """
 
@@ -37,6 +45,7 @@ import pandas as pd
 
 from . import component_checks_drying as drying
 from . import component_checks_solvers as solvers
+from . import component_checks_sources as sources
 from . import component_checks_spectral as spectral
 
 if TYPE_CHECKING:
@@ -50,7 +59,6 @@ CROP_SHARE_MAX: Final = 0.01
 NO_EFFECT_RELATIVE: Final = 0.10
 # Modes represent a target directly when they miss at most this share of its variation; information, no criterion of the plan.
 MODES_ERROR_MAX: Final = 0.01
-STRIDE_FLOOR_MAX: Final = 1e-3
 # A physics term whose floor exceeds its response to the 1 % error cannot see that error.
 TERM_SHARE_MAX: Final = 1.0
 # The start hours in which fewer cases than this have a transition are named beside what the rule selects.
@@ -70,19 +78,37 @@ WALL_ZERO_MAX: Final = 1e-3
 Walls = tuple[bool | None, float, float]
 CONFIRMED: Final = "confirmed"
 PROVISIONAL: Final = "provisional"
-OPEN: Final = "set by training, step"
-_PADDING: Final = 0.05
-_MODES: Final = {"steady": "64 x 64", "drying": "40 x 64"}
+_PADDING: Final = 0.06
+# The middle one of the tested mode pairs, at which the paddings are compared.
+_MODES: Final = "40 x 64"
 _STEADY_CROP: Final = 0
-_LONGEST_STEP_H: Final = 4.0
+# The steps of the plan that decide a prior.
+PART_1: Final = "search part 1"
+PART_2: Final = "search part 2"
+PILOT: Final = "pilot"
+COMPARISON: Final = "comparison"
+# Values of the plan that both tasks share.
+_MODES_TESTED: Final = f"30 x 48, {_MODES}, 60 x 96"
+_RATES: Final = "3e-4, 1e-3, 3e-3"
+_GRIDS: Final = "full, half, every 5th and every 10th node"
+_LENGTH: Final = "L; the reference network of the pilot also 2 L"
+_NETWORKS: Final = "per architecture 1 reference on the half grid (3 seeds, 3 learning rates) and 12 drawn"
+_TRIALS: Final = "160 in part 1, 40 in part 2 on its 10 best networks"
+_LADDER: Final = "all of L, average of 2 seeds; after 1 seed only what is more than 10 % above the limit goes; at most 16 networks per search"
+_CLOSING: Final = "5 seeds; 8, 32 and 128 of 512 cases per material, ablation"
+_STARTS: Final = ", ".join(
+    f"{drying.PHYSICS_START_H[step]:g} h at {step:g} h" if step in drying.PHYSICS_START_H else f"not measured at {step:g} h"
+    for step in drying.MODEL_STEPS_H
+)
 
 
 class PlanRow(NamedTuple):
     """
     Hold one line of the plan.
 
-    A task without the line has None as its value; a line that no training checks has an empty step; a line whose reason needs
-    an equation or more than a few words has it in the derivations.
+    A task without the line has None as its value, a value that nothing names yet is ``open``; ``allowed`` holds the values checked for a fixed
+    one and, for a prior, those the plan names beyond its outermost value; a line that no training decides has an empty step, else the step of
+    the plan that decides it; a line whose reason needs an equation or more than a few words has it in the derivations.
     """
 
     name: str
@@ -103,32 +129,87 @@ _PLAN: Final = (
     PlanRow("Derivative in the physics loss", "fixed", "finite differences", "finite differences", "Fourier rejected"),
     PlanRow("Interior crop of the physics loss", "fixed", str(_STEADY_CROP), str(drying.MAINTAINED.crop), "0 to 4 checked"),
     PlanRow("Time scheme of the physics loss", "fixed", None, drying.MAINTAINED.time_scheme, "-", "", "Backward Euler is first order in time."),
-    PlanRow("Start of the physics loss", "fixed", None, f"{drying.PHYSICS_START_H:g} h", "-", "", "Worst weighted term of the step from each hour."),
+    PlanRow("Start of the physics loss", "fixed", None, _STARTS, "-", "", "Worst weighted term of the step from each hour, per model step."),
     PlanRow("Terms of the physics loss", "fixed", None, "without vapour and total water", "-", "", "Total water is the sum of the water terms."),
     PlanRow("Grain water", "fixed", None, "per volume", "dry basis rejected", "", "Surrogate fitted on one material and tested on the other."),
     PlanRow("Network output", "fixed", "field", None, "-", "", "The steady flow has no earlier state to change from."),
-    PlanRow("Network output", "fixed", None, "change per step", "-", "S3", "Zero then means that nothing changes; short runs test the state."),
-    PlanRow("Spatial stride", "fixed", None, "1 (full grid)", "-", "", "Error of the interpolation back to the full grid, worst state and time."),
-    PlanRow("Optimizer, precision, seeds", "fixed", "AdamW, float32, 9/19/29", "AdamW, float32, 9/19/29", "-", "", "The same for every run."),
-    PlanRow("Domain padding", "prior", f"{_PADDING:g}", f"{_PADDING:g}", "0 to 0.1", "S3"),
-    PlanRow("Fourier modes, along x across", "prior", _MODES["steady"], None, "48 to 128", "S3 and S6"),
-    PlanRow("Fourier modes, along x across", "prior", None, _MODES["drying"], "20 x 32 to 60 x 96", "S3 and S6"),
-    PlanRow("Width", "prior", "32", "32", "16, 24, 32, 48", "S3 and S6", "16 costs half of 24; 64 fills 91 to 92 % of the memory."),
-    PlanRow("Layers", "prior", "7", None, "5 or 7", "S3 and S6", "Tested apart from the coarsening in the U, 1/2, 1/4 or 1/8."),
-    PlanRow("Layers", "prior", None, "7", "5 or 7", "S6", "Tested apart from the coarsening in the U, 1/2, 1/4 or 1/8."),
-    PlanRow("Update size", "prior", "16 cases", None, "2 to 32", "S3 and S6", "Smaller is noisy, larger leaves few updates per epoch."),
-    PlanRow("Update size", "prior", None, "16 transitions", "2 to 32; RNO 1 to 16 trajectories", "S3 and S6", "Small is noisy, large is slow."),
-    PlanRow("Learning rate", "prior", "5e-4", "5e-4", "1e-4 to 1e-2", "S3 and S6", "Value of the demo; a test before S1 shows where it diverges."),
-    PlanRow("Weight decay", "prior", "1e-4", "1e-4", "1e-5 to 1e-3", "S3", "From practically off to ten times the usual value."),
-    PlanRow("Physics weights", "prior", "calibrated on Train", "calibrated on Train", "factor 0.01 to 100", "S6", "From off to above the data."),
-    PlanRow("Pressure field as input", "prior", None, "left out", "with or without", "S3"),
-    PlanRow("Distance to equilibrium", "prior", None, "given", "with or without", "S3", "It drives the exchange; a network could also form it."),
-    PlanRow("Kinetics", "prior", None, "as drawn", "raw or rates", "S3", "The rates are f r and (1 - f) r_is r instead of r, r_is and f."),
-    PlanRow("Lower limit of the grain water", "prior", None, "none", "without or with", "S3", "It acts only on wrong rollouts and adds water there."),
-    PlanRow("Noise on the start state", "prior", None, "as large as the one-step error", "without or with; if it wins 0.5 and 2 times", "S3"),
-    PlanRow("Model step", "prior", None, "1 h", "1, 2, 4 h, single and mixed", "S3", "A step sees only start, end and mean of the inlet."),
-    PlanRow("Rollout horizon", "prior", None, "growing from 2 to 32 h", "8, 16, 32 h", "S4", "32 h fill up to 85 % of the memory, longest case."),
-    PlanRow("Memory window", "prior", None, "32 h", "4, 8, 16, 32, 64 h; RNO and U-RNO", "S6", "The slowest exchange in the grain takes 16 to 24 h."),
+    PlanRow("Lower limit of the grain water", "fixed", None, "none", "-", "", "A limit acts only on wrong rollouts and adds water there."),
+    PlanRow("Domain padding", "fixed", f"{_PADDING:g}", f"{_PADDING:g}", "0 to 0.3 checked"),
+    PlanRow("Optimizer, precision, seeds", "fixed", "AdamW, float32, own seeds per selection", "AdamW, float32, own seeds per selection"),
+    PlanRow("Training length", "prior", _LENGTH, _LENGTH, "about 1.5 L", PILOT),
+    PlanRow("Length of a short training", "prior", "1/8, 1/4, 1/2 or all of L", "1/8, 1/4, 1/2 or all of L", "-", PILOT),
+    PlanRow("Networks of the pilot", "fixed", _NETWORKS, _NETWORKS, "-", "", "They show chance, and how well a short error tells the full one."),
+    PlanRow("Error limit", "prior", "0.1 points", "0.49 points", "10 % lower", PILOT, "For a short training times its error over that after L."),
+    PlanRow("Trials of a search", "prior", _TRIALS, _TRIALS, "-", PILOT, "At 1/8 of L; fewer where a short training is longer, for equal work."),
+    PlanRow("Fourier modes, along x across", "proposal", _MODES_TESTED, _MODES_TESTED, "-", PART_1),
+    PlanRow("Width", "proposal", "16, 32, 48", "16, 32, 48", "-", PART_1, "64 fills 91 to 92 % of the memory."),
+    PlanRow("Layers of the FNO", "proposal", "open", "open", "-", PART_1, "Each layer adds capacity and time."),
+    PlanRow("Layers of the RNO", "prior", None, "1, 2, 3", "-", PART_1, "Each layer adds one memory."),
+    PlanRow("Halvings of U-NO and U-RNO", "prior", "1 or 2", "1 or 2", "-", PART_1, "A coarser stage sees more of the bed at once."),
+    PlanRow("Layers on the coarsest grid", "prior", "1, 2, 3", "1, 2, 3", "-", PART_1, "The U-RNO keeps its memory in them."),
+    PlanRow("Own-grid layers at both ends", "prior", "without or with", "without or with", "-", PART_1, "They cost the most time per layer."),
+    PlanRow("Learning rate", "proposal", _RATES, _RATES, "-", PART_1, "The pilot first finds the highest usable rate."),
+    PlanRow("Update size", "proposal", "8, 16, 32 cases", None, "-", PART_1, "Smaller is noisy, larger leaves few updates."),
+    PlanRow(
+        "Update size",
+        "proposal",
+        None,
+        "16, 32 transitions; RNO, U-RNO 1, 2, 4 trajectories",
+        "-",
+        PART_1,
+        "One size for the whole training; an update of the rollout part holds a whole window.",
+    ),
+    PlanRow("Memory of RNO and U-RNO", "proposal", None, "8, 16, 32 h", "-", PART_1, "The slowest exchange in the grain takes 16 to 24 h."),
+    PlanRow("Shares of the training grids", "prior", _GRIDS, _GRIDS, "every 25th node", PART_1, "Errors count on the full grid."),
+    PlanRow(
+        "Shares of the model steps",
+        "prior",
+        None,
+        "1, 2, 4 and 8 h, one alone allowed",
+        "-",
+        PART_1,
+        "A step sees only start, end and mean of the inlet.",
+    ),
+    PlanRow("Rollout share", "prior", None, "0 to 75 % of the training", "90 %", PART_1, "The rollout part goes on from the normal part."),
+    PlanRow("Rollout length", "prior", None, "multiples of 8 h from 16 to 96 h", "-", PART_1, "A case of the final data runs 79 h on average."),
+    PlanRow(
+        "Physics terms and weights",
+        "prior",
+        "momentum, flux balance, boundary: each off or weighted",
+        "heat, surface and internal water, boundary: each off or weighted",
+        "-",
+        PART_1,
+        "A search with the physics loss keeps at least one term on.",
+    ),
+    PlanRow("Schedule of the learning rate", "prior", "cosine or plateau", "cosine or plateau", "-", PART_2, "Plateau halves a stalling rate."),
+    PlanRow("Weight decay", "proposal", "1e-5 or 1e-3", "1e-5 or 1e-3", "-", PART_2, "A tenth and ten times the usual value."),
+    PlanRow("Weight average", "prior", "without or with", "without or with", "-", PART_2, "Validation keeps the better weights."),
+    PlanRow("Noise on the start state", "proposal", None, "0, 1/2 and 1 one-step error", "-", PART_2),
+    PlanRow("Learning rate of the rollout", "proposal", None, "0.1, 0.3, 1 times the first", "-", PART_2, "The rollout continues a trained network."),
+    PlanRow("Data loss", "fixed", "MSE", "MSE", "H1 rejected", "", "H1 showed no gain in trained pairs of both tracks on the demo data."),
+    PlanRow("Width of the channel MLP", "proposal", "half or whole", "half or whole", "-", PART_2, "The wider one costs more time."),
+    PlanRow("Mode share on the coarsest grid", "proposal", "open", "open", "-", PART_2, "That grid holds fewer waves."),
+    PlanRow("Warm-up of the physics loss", "proposal", "open", "open", "-", PART_2, "The weights ramp up over a share of the length."),
+    PlanRow("Reference of the velocity", "prior", "P, without or with the permeability", None, "-", PART_2, "With it u and v scale exactly with K."),
+    PlanRow("Inlet pressure as input", "fixed", "on every row", None, "on the inlet row alone", "", "Lower error in trained pairs on coarse grids."),
+    PlanRow("Network output", "prior", None, "change per step or state", "-", PART_2, "A change of zero means that nothing changes."),
+    PlanRow("Pressure field as input", "prior", None, "without or with", "-", PART_2),
+    PlanRow("Distance to equilibrium", "prior", None, "without or with", "-", PART_2, "It drives the exchange; a network could also form it."),
+    PlanRow("Kinetics", "prior", None, "as drawn or as rates", "-", PART_2, "The rates are f r and (1 - f) r_is r instead of r, r_is and f."),
+    PlanRow("Ladder of full trainings", "fixed", _LADDER, _LADDER, "-", "", "From the fastest network under the short limit on."),
+    PlanRow("Comparison of the winners", "fixed", "5 new seeds, all of L", "5 new seeds, all of L", "-", "", "Without the luck of the search."),
+    PlanRow("Closing", "fixed", _CLOSING, f"{_CLOSING}, memory cleared at every step", "-", "", "It can no longer change the chosen network."),
+    PlanRow("Parts the ablation removes", "prior", "open", "open", "-", COMPARISON, "Only parts that the best network has."),
+)
+# The fixed values that neither a measurement nor an equation gives.
+_DECIDED: Final = (
+    "Optimizer, precision, seeds",
+    "Networks of the pilot",
+    "Data loss",
+    "Inlet pressure as input",
+    "Ladder of full trainings",
+    "Comparison of the winners",
+    "Closing",
 )
 _FOURIER: Final = "Diagnosis, no limit of the network: skip connections and nonlinearities can carry and create higher frequencies."
 _DERIVATIONS: Final = {
@@ -148,7 +229,12 @@ _DERIVATIONS: Final = {
     "Pressure field as input": "The equations see p only in p_ref + p, in X_v = phi p_sat / (p_ref + p) and in rho_g. The density is nearly "
     "proportional to (p_ref + p) / T, as the vapour lowers it by an amount that does not depend on p, so the relative effect of p is about "
     "p / p_ref, an approximation and no strict bound; the physics loss keeps p.",
-    "Noise on the start state": "The error is that of the trained network on Train; more noise would exceed the change over a step.",
+    "Noise on the start state": "The error is that of the demo's U-NO, 0.17 Train deviations of the change over one step.",
+    "Optimizer, precision, seeds": "Every selection has its own seeds, so that no run confirms the choice it made: what was selected is reported "
+    "with new seeds, and with and without the physics loss share them.",
+    "Training length": "L is 921 600 cases of the flow and 1 280 000 transitions of the drying. Every full training gets longer if the error of the "
+    "reference network still falls clearly at 2 L.",
+    "Length of a short training": "The shortest length that predicts the error after all of L well enough, for equal work in search part 1.",
 }
 _WALL_ROWS: Final = ("Wall in COMSOL", "Interior crop of the physics loss", "Domain padding", "Fourier modes, along x across")
 # Name of the wall by whether the air slips along it, None when nothing proves either, and what the rows that depend on it add.
@@ -208,7 +294,7 @@ _MODES_RULE: Final = (partial(select_first, limit=MODES_ERROR_MAX), f"fewest wit
 _CROP_RULE: Final = (partial(select_smallest, negligible=CROP_SHARE_MAX), f"smallest with <= {CROP_SHARE_MAX:g} or {_NEAR}")
 _LOWER_RULE: Final = (pd.Series.idxmin, "the lower one")
 _START_RULE: Final = (select_start, f"first hour from which every measured median stays <= {TERM_SHARE_MAX:g}")
-_BY_HOUR: Final = f"hours with a case above {TERM_SHARE_MAX:g}, median floor over response of the worst weighted term (cases above it of those there)"
+_BY_HOUR: Final = "start hour of the physics loss by the median floor over response of the worst weighted term, per model step and grid"
 _TERM_RULE: Final = (select_terms, f"weighed if <= {TERM_SHARE_MAX:g}")
 _STEP_RULE: Final = (select_longest, f"longest step up to which both losses stay <= {STEP_LOSS_MAX:.0%}")
 # Named where only the start hours other than full ones miss the limit of the inlet; the row chooses neither. The numbers are of one training.
@@ -260,19 +346,59 @@ def _choice(measured: str, table: pd.DataFrame, rule: tuple[Callable[[pd.Series]
     return Evidence(f"{measured}; {found}{note}", threshold, None if chosen is None else chosen in planned)
 
 
-def _start_evidence(measured: str, starts: pd.DataFrame) -> Evidence:
-    """
-    Return the evidence of the first hour of the physics loss from a case by start hour table of the worst share.
+def _by_grid(table: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Return the part of a table on each training grid under the name of the grid."""
+    return {grid: table.loc[[stride]].droplevel("stride") for stride, grid in sources.TRAINING_GRIDS.items()}
 
-    The text gives every hour in which a case exceeds the limit, with the median and how many of the cases that have a transition there do. A
-    case has transitions in every hour up to its last one, so the hours on few cases are the late ones. No hour at all is no evidence.
+
+def _on_every_grid(parts: Mapping[str, pd.DataFrame], measure: Callable[[pd.DataFrame], dict[str, Evidence]]) -> dict[str, Evidence]:
     """
-    table = pd.DataFrame({"median": starts.median(), "above": (starts > TERM_SHARE_MAX).sum(), "cases": starts.count()})
-    hours = [f"hour {row.Index:g}: {row.median:.3g} ({row.above} of {row.cases})" for row in table[table["above"] > 0].itertuples()]
-    few = table.index[table["cases"] < CASES_MIN]
-    text = ", ".join(hours) or f"none, largest median {table['median'].max():.2g}"
-    text += f"; from hour {few[0]:g} on fewer than {CASES_MIN} cases" if few.size else ""
-    return _choice(f"{measured}: {text if len(table) else 'no transition'}", starts, _START_RULE, drying.PHYSICS_START_H)
+    Return the evidence ``measure`` finds in every part of a table, one line of text per part: a training grid, or one at one model step.
+
+    A row supports the plan only where every part does and contradicts it only where every part does. Where they disagree, its last line names
+    the parts that do not support it, as nothing shows that what the rule selects in one of them passes in the others.
+    """
+    found = {name: measure(part) for name, part in parts.items()}
+    joined = {}
+    for row in next(iter(found.values())):
+        evidence = {name: rows[row] for name, rows in found.items()}
+        verdicts = {None if part.holds is None else bool(part.holds) for part in evidence.values()}
+        lines = [f"{name}: {part.measured}" for name, part in evidence.items()]
+        if len(verdicts) > 1:
+            lines.append(f"planned value not supported on the {' and the '.join(name for name, part in evidence.items() if not part.holds)}")
+        joined[row] = Evidence("\n".join(lines), next(iter(evidence.values())).threshold, verdicts.pop() if len(verdicts) == 1 else None)
+    return joined
+
+
+def _in_part(name: str, evidence: Evidence) -> Evidence:
+    """Return the evidence of one grid or model step alone: its text names the part, and what holds there leaves the plan open."""
+    return evidence._replace(measured=f"{name} alone: {evidence.measured}", holds=None if evidence.holds else evidence.holds)
+
+
+def _start_evidence(physics: pd.DataFrame) -> Evidence:
+    """
+    Return the evidence of the start hour of the physics loss, at every model step the latest one of the training grids.
+
+    One line per step gives what the rule selects on each grid and, as the hours on few cases are the late ones, from which hour on fewer
+    than :data:`CASES_MIN` cases have a transition. A step on a grid without a transition selects nothing; a step without a planned start
+    informs and leaves the row open.
+    """
+    floors, lines, held = _by_grid(physics), [f"{_BY_HOUR}:"], []
+    for step_h in drying.MODEL_STEPS_H:
+        planned = drying.PHYSICS_START_H.get(step_h)
+        shares = {grid: drying.start_shares(rows[rows["step_h"] == step_h]) for grid, rows in floors.items()}
+        found = " | ".join(_choice(grid, part, _START_RULE, planned).measured for grid, part in shares.items())
+        first = {grid: select_start(part.median()) for grid, part in shares.items()}
+        later = None if None in first.values() else max(first.values())
+        named = [grid for grid, hour in first.items() if hour == later]
+        grids = "every grid" if len(named) == len(first) else f"the {' and the '.join(named)}"
+        counts = next(iter(shares.values())).count()
+        few = f"; from hour {counts.index[counts < CASES_MIN][0]:g} on fewer than {CASES_MIN} cases" if (counts < CASES_MIN).any() else ""
+        result = f"none on {grids}" if later is None else f"latest hour {later:g}, by {grids}"
+        lines.append(f"step {step_h:g} h, planned {_named(planned)}: {found}; {result}{few}")
+        held.append(None if planned is None or later is None else bool(later == planned))
+    holds = False if False in held else None if None in held else True
+    return Evidence("\n".join(lines), _START_RULE[1], holds)
 
 
 def _bounded(measured: str, value: float, limit: float, *, least: bool = False) -> Evidence:
@@ -280,37 +406,43 @@ def _bounded(measured: str, value: float, limit: float, *, least: bool = False) 
     return Evidence(measured, f"{'>=' if least else '<='} {limit:g}", value >= limit if least else value <= limit)
 
 
-def _variant_evidence(overview: pd.DataFrame, variant: str, *, planned: bool) -> Evidence:
-    """Return the evidence of one input variant; ``planned`` states whether the plan adopts it."""
+def _variant_evidence(overview: pd.DataFrame, variant: str, *, planned: bool | None = None) -> Evidence:
+    """Return the evidence of one input variant; ``planned`` states whether the plan adopts it, None that training compares both."""
     mean, low, high = overview[["mean", "min", "max"]].to_dict("index")[variant, "w_surf"].values()
     limit = 1.0 - INPUT_GAIN_MIN
     note = "; sensitive: the draws lie on both sides" if low <= limit < high else ""
     text = f"surrogate w_surf error x {mean:.2f} ({low:.2f} to {high:.2f}); rule: {'adopt' if mean <= limit else 'leave out'}{note}"
-    return Evidence(text, f"adopt if <= {limit:g}", (mean <= limit) == planned)
+    return Evidence(text, f"adopt if <= {limit:g}", None if planned is None else (mean <= limit) == planned)
 
 
-def _shared_evidence(task: str, approximation: pd.DataFrame, solver: pd.DataFrame, walls: Walls) -> dict[str, Evidence]:
-    """Return the evidence both tasks have in common, each from the task's own measurement."""
-    mirror, modes, (recorded, along, through) = float(solver["mirror"].max(skipna=False)), _MODES[task], walls
-    paddings, pairs = _part(approximation, modes, "modes"), _part(approximation, _PADDING, "padding")
+def _mirror_evidence(solver: pd.DataFrame) -> dict[str, Evidence]:
+    """Return the evidence of the mirror symmetry from the classical solutions of the mirrored cases on one grid."""
+    worst = float(solver["mirror"].max())
+    return {"Mirror left and right": _bounded(f"largest relative difference {worst:.1e}", worst, MIRROR_DIFFERENCE_MAX)}
+
+
+def _shared_evidence(approximation: pd.DataFrame, solver: pd.DataFrame, walls: Walls, *, where: str) -> dict[str, Evidence]:
+    """Return the evidence both tasks have in common, each from the task's own measurement, the approximation taken ``where`` alone."""
+    recorded, along, through = walls
+    paddings, pairs = _part(approximation, _MODES, "modes"), _part(approximation, _PADDING, "padding")
     # Without the recorded template only air that stands still along the wall proves the no-slip layer; air too slow for slip proves neither.
     slips, stands = along >= WALL_SLIP_MIN and through <= WALL_ZERO_MAX, along <= WALL_ZERO_MAX
     slip = recorded if recorded is not None else bool(slips) if slips or stands else None
     wall = f"{_WALLS[slip][0]} by {'its velocities' if recorded is None else 'the recorded template'}; "
     wall += f"at the wall nodes |v| is {along:.2g} and |u|, through the wall, {through:.2g} of the bed's mean |v|"
-    by_padding = f"error of the direct spectral approximation with {modes} modes by padding {_ranged(paddings, '.3%')}"
+    by_padding = f"error of the direct spectral approximation with {_MODES} modes by padding {_ranged(paddings, '.3%')}"
     by_modes = f"error of the direct spectral approximation at padding {_PADDING:g} by modes {_ranged(pairs, '.3%')}"
     return {
         "Wall in COMSOL": Evidence(wall, f"recorded template, else along >= {WALL_SLIP_MIN:g} and through <= {WALL_ZERO_MAX:g}", slip),
-        "Mirror left and right": _bounded(f"largest relative difference {mirror:.1e}", mirror, MIRROR_DIFFERENCE_MAX),
-        "Optimizer, precision, seeds": Evidence("decided"),
-        "Domain padding": _choice(by_padding, paddings, _PADDING_RULE),
-        "Fourier modes, along x across": _choice(by_modes, pairs, _MODES_RULE),
+        **_on_every_grid(_by_grid(solver.set_index(["stride", "case"])), _mirror_evidence),
+        **dict.fromkeys(_DECIDED, Evidence("decided")),
+        "Domain padding": _in_part(where, _choice(by_padding, paddings, _PADDING_RULE, _PADDING)),
+        "Fourier modes, along x across": _in_part(where, _choice(by_modes, pairs, _MODES_RULE)),
     }
 
 
 def _table(task: Literal["steady", "drying"], evidence: dict[str, Evidence]) -> pd.DataFrame:
-    """Join the planned rows of a task with their evidence; a row without evidence is derived, or open if a training step checks it."""
+    """Join the planned rows of a task with their evidence; a row without evidence is derived, or open if a step of the plan decides it."""
     rows, slip = [], evidence["Wall in COMSOL"].holds
     for row in _PLAN:
         value = getattr(row, task)
@@ -320,11 +452,21 @@ def _table(task: Literal["steady", "drying"], evidence: dict[str, Evidence]) -> 
         # Medians and maxima make this a NumPy value, which no identity check recognises.
         holds, note = None if support is None else bool(support), _WALLS[slip][1] if row.name in _WALL_ROWS else ""
         measured += "; differs from the plan" if holds is False else ""
-        reason = (row.reason or _DERIVATIONS[row.name]) + (f" To be confirmed or moved in {row.step}." if row.step and holds is not None else "")
+        reason = (row.reason or _DERIVATIONS[row.name]) + (f" Decided by {row.step}." if row.step and holds is not None else "")
         agreed = CONFIRMED if row.kind == "fixed" and holds and not note else PROVISIONAL
-        status = f"{OPEN} {row.step}" if holds is None and row.step else agreed
+        status = row.step if holds is None and row.step else agreed
         rows.append((row.name, row.kind, value, row.allowed, measured, threshold, reason + note, status))
     return pd.DataFrame(rows, columns=["name", "kind", "value", "range", "measured", "threshold", "reason", "status"]).set_index("name")
+
+
+def _flow_loss_evidence(shares: pd.DataFrame) -> dict[str, Evidence]:
+    """Return the evidence of derivative and crop of the flow physics loss from its floor shares on one grid."""
+    crops, backends = _part(shares, "fd", "backend"), _part(shares, FC_CROP, "crop")
+    by_backend, by_crop = f"at crop {FC_CROP} {_ranged(backends, '.2g')}", f"by crop {_ranged(crops, '.2g')}"
+    return {
+        "Derivative in the physics loss": _choice(f"momentum floor over response {by_backend}", backends, _LOWER_RULE, "fd"),
+        "Interior crop of the physics loss": _choice(f"momentum floor over response {by_crop}", crops, _CROP_RULE, _STEADY_CROP),
+    }
 
 
 def steady_decisions(*, shares: pd.DataFrame, approximation: pd.DataFrame, solver: pd.DataFrame, walls: Walls) -> pd.DataFrame:
@@ -334,9 +476,9 @@ def steady_decisions(*, shares: pd.DataFrame, approximation: pd.DataFrame, solve
     Parameters
     ----------
     shares : pandas.DataFrame
-        :func:`component_checks_steady.crop_shares` of both backends.
+        :func:`component_checks_steady.crop_shares` of both backends, the ``stride`` of each training grid as the outer index level.
     approximation : pandas.DataFrame
-        :func:`component_checks_spectral.approximation_errors` of the outputs.
+        :func:`component_checks_spectral.approximation_errors` of the outputs on the full grid.
     solver : pandas.DataFrame
         :func:`component_checks_solvers.flow_solver_errors`.
     walls : Walls
@@ -349,22 +491,13 @@ def steady_decisions(*, shares: pd.DataFrame, approximation: pd.DataFrame, solve
         Index ``name``; columns ``kind``, ``value``, ``range``, ``measured``, ``threshold``, ``reason`` and ``status``.
 
     """
-    crops, backends = _part(shares, "fd", "backend"), _part(shares, FC_CROP, "crop")
-    evidence = {
-        **_shared_evidence("steady", approximation, solver, walls),
-        "Derivative in the physics loss": _choice(
-            f"momentum floor over response at crop {FC_CROP} {_ranged(backends, '.2g')}", backends, _LOWER_RULE, "fd"
-        ),
-        "Interior crop of the physics loss": _choice(
-            f"momentum floor over response by crop {_ranged(crops, '.2g')}", crops, _CROP_RULE, _STEADY_CROP
-        ),
-    }
-    return _table("steady", evidence)
+    loss = _on_every_grid(_by_grid(shares), _flow_loss_evidence)
+    return _table("steady", _shared_evidence(approximation, solver, walls, where="full grid") | loss)
 
 
-def _drying_loss_evidence(physics: pd.DataFrame) -> dict[str, Evidence]:
-    """Return the evidence of derivative, crop, time scheme, start and terms of the drying physics loss from its term floors."""
-    shares, plan = drying.case_shares(physics), drying.MAINTAINED
+def _drying_loss_evidence(shares: pd.DataFrame) -> dict[str, Evidence]:
+    """Return the evidence of derivative, crop, time scheme and terms of the drying physics loss from its floor shares on one grid at one step."""
+    plan = drying.MAINTAINED
 
     def worst(level: str, names: list[str]) -> pd.DataFrame:
         """Return per case the largest share of the named terms for both options of one setting."""
@@ -380,30 +513,35 @@ def _drying_loss_evidence(physics: pd.DataFrame) -> dict[str, Evidence]:
         "Derivative in the physics loss": _choice(f"largest {text} {_ranged(backends, '.3g')}", backends, _LOWER_RULE, plan.backend),
         "Interior crop of the physics loss": _choice(f"heat {text} by crop {_ranged(crops, '.2g')}", crops, _CROP_RULE, plan.crop),
         "Time scheme of the physics loss": _choice(f"largest weighted {text} {_ranged(schemes, '.2g')}", schemes, _LOWER_RULE, plan.time_scheme),
-        "Start of the physics loss": _start_evidence(_BY_HOUR, drying.start_shares(physics)),
         "Terms of the physics loss": _choice(f"{text} {_ranged(terms, '.2g')}", terms, _TERM_RULE, ", ".join(sorted(drying.WEIGHTED_TERMS))),
     }
 
 
-def _step_evidence(inlet: pd.DataFrame, ranges: pd.DataFrame) -> Evidence:
-    """Return the evidence of the model step from what longer steps lose of the inlet and of the drying time."""
+def _grid_evidence(stride: pd.DataFrame) -> dict[str, Evidence]:
+    """Return what the interpolation from one training grid to the full grid loses of the states and of their change over every model step."""
+    lost, steps = stride.pivot_table(index="case", columns="step_h", values="max_normalized_rmse", aggfunc="max"), [0.0, *drying.MODEL_STEPS_H]
+    text = "for information, largest interpolation error of the states, as step 0, and of their change by model step in h"
+    return {"Shares of the training grids": Evidence(f"{text} {_ranged(lost.reindex(columns=steps), '.2g')}", holds=None)}
+
+
+def _step_evidence(inlet: pd.DataFrame, ranges: pd.DataFrame, *, time_step_h: float) -> Evidence:
+    """Return the evidence of the model step from what longer steps lose of the inlet and of the drying time; the longest one has to pass."""
     # A step that no case has or can rebuild keeps its empty column, so that no longer one is chosen past it.
     lost = inlet.pivot_table(index="case", columns="step_h", values="loss", aggfunc="max").reindex(columns=drying.MODEL_STEPS_H)
-    read = ranges.filter(like="drying_time_loss_").set_axis(list(drying.MODEL_STEPS_H), axis=1)
-    longer = [step for step in drying.MODEL_STEPS_H if step >= _LONGEST_STEP_H]
-    left_out = int((~inlet["rebuilt"]).sum())
-    note = f"; {left_out} of {len(inlet)} steps left out, as no physical inlet of the assumed shape has their three numbers" if left_out else ""
+    read, longest = ranges.filter(like="drying_time_loss_").set_axis(list(drying.MODEL_STEPS_H), axis=1), drying.MODEL_STEPS_H[-1]
+    left_out = solvers.left_out_steps(inlet)
     text = f"change over a step missed by start, end and mean of the inlet at the worst start, by step in h {_ranged(lost, '.2%')}"
     # Full and other start hours are compared by a quantile, as the worst of the many others lies above that of the few full ones by chance alone.
     tails: dict[Any, float] = solvers.inlet_loss_overview(inlet)["90 %"].dropna().to_dict()
     kinds = ", ".join(f"{tail:.2%} ({step_h:g} h, {start})" for (step_h, start), tail in tails.items())
-    first = _choice(f"{text}; 90 % of the steps stay below {kinds}{note}", lost, _STEP_RULE, *longer)
+    text = f"{sources.TRAINING_GRIDS[solvers.INLET_STRIDE]}: {text}; 90 % of the steps stay below {kinds}{f'; {left_out}' if left_out else ''}"
+    first = _choice(text, lost, _STEP_RULE, longest)
     between = [f"{step_h:g}" for step_h in lost if tails.get((step_h, "other"), 0.0) > STEP_LOSS_MAX >= tails.get((step_h, "full hour"), np.inf)]
     ways = f"; at {' and '.join(between)} h only the other start hours miss the limit in over a tenth of the steps: {_WAYS_OUT}" if between else ""
-    second = _choice(f"Error of the drying time from steps ending with the case, by step in h {_ranged(read, '.2%')}", read, _STEP_RULE, *longer)
+    second = _choice(f"Error of the drying time from steps ending with the case, by step in h {_ranged(read, '.2%')}", read, _STEP_RULE, longest)
     change = float(ranges.filter(like="change_ratio_").median().max())
-    text = f"{first.measured}{ways}. {second.measured}. For information, the change over two model steps is {change:.2f} x that over one"
-    missed = any(table[step_h].isna().all() for table in (lost, read) for step_h in drying.LOSS_STEPS_H)
+    text = f"{first.measured}{ways}. {second.measured}. For information, two steps of {time_step_h:g} h change {change:.2f} x as much as one"
+    missed = any(table[step_h].isna().all() for table in (lost, read) for step_h in drying.MODEL_STEPS_H)
     return Evidence(text, first.threshold, None if missed else first.holds and second.holds)
 
 
@@ -417,6 +555,7 @@ def transient_decisions(
     stride: pd.DataFrame,
     solver: pd.DataFrame,
     walls: Walls,
+    time_step_h: float,
 ) -> pd.DataFrame:
     """
     Return the decision table of the transient drying.
@@ -424,7 +563,8 @@ def transient_decisions(
     Parameters
     ----------
     physics : pandas.DataFrame
-        :func:`component_checks_drying.physics_term_floors` of every case at the maintained model step.
+        :func:`component_checks_drying.physics_term_floors` of every case and every step of
+        :data:`component_checks_drying.MODEL_STEPS_H`, the ``stride`` of each training grid as the outer index level.
     approximation : pandas.DataFrame
         :func:`component_checks_spectral.approximation_errors` of the increments.
     variants : pandas.DataFrame
@@ -436,10 +576,12 @@ def transient_decisions(
     stride : pandas.DataFrame
         :func:`component_checks_spectral.stride_floor` of every case.
     solver : pandas.DataFrame
-        :func:`component_checks_solvers.drying_solver_errors` of every case.
+        :func:`component_checks_solvers.drying_mirror_differences` of every case.
     walls : Walls
         :func:`component_checks_sources.recorded_slip` of the cases' templates and
         :func:`component_checks_steady.wall_velocity_shares` of the airflow input.
+    time_step_h : float
+        The one model step in h of ``approximation``, ``variants`` and the changes in ``ranges``.
 
     Returns
     -------
@@ -447,20 +589,23 @@ def transient_decisions(
         Same columns as :func:`steady_decisions`.
 
     """
-    overview = drying.variant_overview(variants)
-    coarse = stride[(stride["stride"] > 1) & (stride["status"] == "admissible")].groupby("stride")["max_normalized_rmse"].max()
-    full = "full-grid error by stride " + ", ".join(f"{step}: {value:.2g}" for step, value in coarse.items())
+    overview, where = drying.variant_overview(variants), f"full grid at {time_step_h:g} h steps"
+    shares = {grid: drying.case_shares(floors) for grid, floors in _by_grid(physics).items()}
+    by_step = {f"{grid} at {step_h:g} h steps": _part(table, step_h, "step_h") for grid, table in shares.items() for step_h in drying.MODEL_STEPS_H}
+    # Every grid and model step takes its states from the stored ones of the full grid, so these two extremes bound them all.
     pressure, lowest = float(ranges["pressure_share"].max()), float(ranges["grain_water_min_share"].min())
-    water = f"smallest grain water {float(ranges['grain_water_min'].min()):.0f} kg/m^3, {lowest:.0%} of the initial mean w_surf"
+    gauge = f"gauge pressure at most {pressure:.2%} of the reference pressure; rule: {'leave out' if pressure <= PRESSURE_SHARE_MAX else 'give'}"
+    water = f"smallest stored grain water {float(ranges['grain_water_min'].min()):.0f} kg/m^3, {lowest:.0%} of the initial mean w_surf"
     evidence = {
-        **_shared_evidence("drying", approximation, solver, walls),
-        **_drying_loss_evidence(physics),
-        "Grain water": _variant_evidence(overview, "water per dry mass", planned=False),
-        "Distance to equilibrium": _variant_evidence(overview, "distance to equilibrium", planned=True),
-        "Kinetics": _variant_evidence(overview, "sorption rates", planned=False),
-        "Spatial stride": Evidence(full, f"coarser only if <= {STRIDE_FLOOR_MAX:g}", not (coarse <= STRIDE_FLOOR_MAX).any()),
-        "Model step": _step_evidence(inlet, ranges),
-        "Pressure field as input": _bounded(f"gauge pressure at most {pressure:.2%} of the reference pressure", pressure, PRESSURE_SHARE_MAX),
+        **_shared_evidence(approximation, solver, walls, where=where),
+        **_on_every_grid(by_step, _drying_loss_evidence),
+        "Start of the physics loss": _start_evidence(physics),
+        "Grain water": _in_part(where, _variant_evidence(overview, "water per dry mass", planned=False)),
+        "Distance to equilibrium": _in_part(where, _variant_evidence(overview, "distance to equilibrium")),
+        "Kinetics": _in_part(where, _variant_evidence(overview, "sorption rates")),
+        **_on_every_grid(_by_grid(stride.set_index(["stride", "case"])), _grid_evidence),
+        "Shares of the model steps": _step_evidence(inlet, ranges, time_step_h=time_step_h),
+        "Pressure field as input": Evidence(gauge, f"leave out if <= {PRESSURE_SHARE_MAX:g}", None),
         "Lower limit of the grain water": _bounded(water, lowest, GRAIN_WATER_SHARE_MIN, least=True),
     }
     return _table("drying", evidence)
@@ -472,9 +617,8 @@ _SETTINGS: Final = {
     "Outlet in the physics loss": ("64", "squared mean", "Take the mean of the squares, point by point."),
     "Edges of the boundary term": ("67", "eight equal parts", ""),
     "Time of the boundary term": ("66", "end of step", "Take the mean of both ends."),
-    "Physics loss at longer steps": ("66", f"from {drying.PHYSICS_START_H:g} h on", "Start the physics loss of that step at its named hour."),
-    "Padding fill, inputs": ("25", "zeros", "A fill the library lacks: a trained pair before it is built."),
-    "Padding fill, outputs": ("25", "zeros", "A fill the library lacks: a trained pair before it is built."),
+    "Padding fill, inputs": ("25", "zeros", "None: trained networks were as accurate with zeros as with the edge value."),
+    "Padding fill, outputs": ("25", "zeros", "None: trained networks were as accurate with zeros as with the edge value."),
 }
 
 
@@ -488,14 +632,21 @@ def _settings(evidence: dict[str, Evidence]) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["name", "setting", "value", "measured", "threshold", "follows", "status"]).set_index("name")
 
 
-def _fill_settings(fills: Mapping[str, pd.DataFrame]) -> dict[str, Evidence]:
-    """Return the evidence of the padding fill for the inputs and the outputs of a task."""
+def _fill_settings(fills: Mapping[str, pd.DataFrame], *, where: str) -> dict[str, Evidence]:
+    """Return the evidence of the padding fill for the inputs and the outputs of a task, measured ``where`` alone."""
     found = {}
     for part, table in fills.items():
         whole, edge = (_part(table, region, "region") for region in ("whole", "edge"))
         text = f"RMS error in Train deviations {_ranged(whole, '.2g')}; edge band {_ranged(edge, '.2g')}"
-        found[f"Padding fill, {part}"] = _choice(text, whole, _SIMPLE_RULE, "zeros")
+        found[f"Padding fill, {part}"] = _in_part(where, _choice(text, whole, _SIMPLE_RULE, "zeros"))
     return found
+
+
+def _outlet_evidence(outlet: pd.DataFrame) -> dict[str, Evidence]:
+    """Return the evidence of the outlet term of the flow physics loss from its two forms on one grid."""
+    floor, response, share = (_part(outlet, name, "quantity") for name in ("floor", "response", "share"))
+    text = f"floor {_ranged(floor, '.2g')}; response to 1 % of the inlet pressure without a mean {_ranged(response, '.2g')}"
+    return {"Outlet in the physics loss": _choice(f"{text}; floor over response {_ranged(share, '.2g')}", share, _VISIBLE_RULE, "squared mean")}
 
 
 def steady_settings(*, outlet: pd.DataFrame, fills: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
@@ -505,7 +656,7 @@ def steady_settings(*, outlet: pd.DataFrame, fills: Mapping[str, pd.DataFrame]) 
     Parameters
     ----------
     outlet : pandas.DataFrame
-        :func:`component_checks_steady.outlet_forms`.
+        :func:`component_checks_steady.outlet_forms`, the ``stride`` of each training grid as the outer index level.
     fills : Mapping[str, pandas.DataFrame]
         :func:`component_checks_spectral.padding_fill_errors` of the ``inputs`` and the ``outputs``.
 
@@ -515,34 +666,14 @@ def steady_settings(*, outlet: pd.DataFrame, fills: Mapping[str, pd.DataFrame]) 
         Index ``name``; columns ``setting``, ``value``, ``measured``, ``threshold``, ``follows`` and ``status``.
 
     """
-    floor, response, share = (_part(outlet, name, "quantity") for name in ("floor", "response", "share"))
-    text = f"floor {_ranged(floor, '.2g')}; response to 1 % of the inlet pressure without a mean {_ranged(response, '.2g')}"
-    found = {"Outlet in the physics loss": _choice(f"{text}; floor over response {_ranged(share, '.2g')}", share, _VISIBLE_RULE, "squared mean")}
-    return _settings(found | _fill_settings(fills))
+    return _settings(_on_every_grid(_by_grid(outlet), _outlet_evidence) | _fill_settings(fills, where="full grid"))
 
 
-def transient_settings(*, physics: pd.DataFrame, boundary: pd.DataFrame, fills: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
-    """
-    Return the measured settings of the transient drying.
-
-    Parameters
-    ----------
-    physics : pandas.DataFrame
-        :func:`component_checks_drying.physics_term_floors` of every case and step of :data:`component_checks_drying.LOSS_STEPS_H`.
-    boundary : pandas.DataFrame
-        :func:`component_checks_drying.boundary_term_floors` of every case.
-    fills
-        As in :func:`steady_settings`.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Same columns as :func:`steady_settings`.
-
-    """
+def _boundary_evidence(boundary: pd.DataFrame) -> dict[str, Evidence]:
+    """Return the evidence of the boundary term of the drying physics loss and of the time it is taken at from its floors on one grid."""
     ended, whole, names = boundary["form"] == drying.BOUNDARY_FORMS[0], boundary["edge"] == "all", ["floor", "response", "share"]
     # A planned step without a transition keeps its empty columns, so that no rule passes over it.
-    planned = pd.MultiIndex.from_product([names, drying.LOSS_STEPS_H, drying.BOUNDARY_FORMS], names=[None, "step_h", "form"])
+    planned = pd.MultiIndex.from_product([names, drying.MODEL_STEPS_H, drying.BOUNDARY_FORMS], names=[None, "step_h", "form"])
     sizes = boundary[whole].pivot_table(index="case", columns=["step_h", "form"], values=names, aggfunc="median").reindex(columns=planned)
     floor, response, share = (_part(sizes, (name, drying.BOUNDARY_FORMS[0]), [0, "form"]) for name in names)
     seen = f"by step in h, floor {_ranged(floor, '.2g')}; response to the 1 % error {_ranged(response, '.2g')}"
@@ -555,17 +686,32 @@ def transient_settings(*, physics: pd.DataFrame, boundary: pd.DataFrame, fills: 
     largest = f"{carried.idxmax()} carries at least {carried.max():.0%} of the floor" if carried.size else "no edge has a floor to attribute"
     beside = f"for information, by edge at the worst step {_ranged(edges, '.2g')}; {largest}"
     forms = _part(sizes, "share", 0)
-    ends = "; ".join(f"at {step_h:g} h {_ranged(_part(forms, step_h, 'step_h'), '.2g')}" for step_h in drying.LOSS_STEPS_H)
-    late = {step_h: drying.start_shares(physics[physics["step_h"] == step_h]).loc[:, drying.PHYSICS_START_H :] for step_h in drying.LOSS_STEPS_H}
-    begins = [_start_evidence(f"step {step_h:g} h", starts) for step_h, starts in late.items()]
-    held = [begin.holds for begin in begins]
-    found = {
-        "Edges of the boundary term": _choice(
-            f"{seen}; floor over response {_ranged(share, '.2g')}; {beside}", share, _WHOLE_RULE, "eight equal parts"
-        ),
+    ends = "; ".join(f"at {step_h:g} h {_ranged(_part(forms, step_h, 'step_h'), '.2g')}" for step_h in drying.MODEL_STEPS_H)
+    text = f"{seen}; floor over response {_ranged(share, '.2g')}; {beside}"
+    return {
+        "Edges of the boundary term": _choice(text, share, _WHOLE_RULE, "eight equal parts"),
         "Time of the boundary term": _choice(f"floor over response {ends}", forms, _FORM_RULE, "end of step"),
-        "Physics loss at longer steps": Evidence(
-            f"{_BY_HOUR}; {'; '.join(begin.measured for begin in begins)}", begins[0].threshold, None if None in held else all(held)
-        ),
     }
-    return _settings(found | _fill_settings(fills))
+
+
+def transient_settings(*, boundary: pd.DataFrame, fills: Mapping[str, pd.DataFrame], time_step_h: float) -> pd.DataFrame:
+    """
+    Return the measured settings of the transient drying.
+
+    Parameters
+    ----------
+    boundary : pandas.DataFrame
+        :func:`component_checks_drying.boundary_term_floors` of every case, the ``stride`` of each training grid as the outer index level.
+    fills
+        As in :func:`steady_settings`.
+    time_step_h : float
+        The one model step in h of ``fills``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Same columns as :func:`steady_settings`.
+
+    """
+    fill = _fill_settings(fills, where=f"full grid at {time_step_h:g} h steps")
+    return _settings(_on_every_grid(_by_grid(boundary), _boundary_evidence) | fill)

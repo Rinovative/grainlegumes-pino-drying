@@ -902,8 +902,8 @@ def evaluate_sensitivity(
         Published reference cases.
     settings : Sequence[tuple[str, int]], optional
         ``(backend label, interior crop)`` pairs; the defaults are FD without
-        crop, FD with crop two (the maintained setting) and Fourier continuation
-        with crop two.
+        crop (the setting of the plan), FD with crop two and Fourier
+        continuation with crop two.
     perturbations : Sequence[Perturbation], optional
         Controlled errors.
     seeds : Sequence[int], optional
@@ -1052,9 +1052,8 @@ def maintained_physics_settings(config_root: Path | str | None = None) -> pd.Dat
     Returns
     -------
     pandas.DataFrame
-        One row per experiment or Optuna study with enabled physics: source,
-        derivative kind, interior crop, the three target weights,
-        and whether the study search space varies any physics setting.
+        One row per file with enabled physics (the task's physics loss): source,
+        derivative kind, interior crop and the three target weights.
 
     """
     rows: list[dict[str, object]] = []
@@ -1062,7 +1061,6 @@ def maintained_physics_settings(config_root: Path | str | None = None) -> pd.Dat
         physics = item.config["loss"]["physics"]
         if not physics.get("enabled"):
             continue
-        searched = sorted(key for key in item.search_space if str(key).startswith("loss.physics"))
         rows.append(
             {
                 "config": item.name,
@@ -1072,7 +1070,6 @@ def maintained_physics_settings(config_root: Path | str | None = None) -> pd.Dat
                 "momentum_weight": float(physics["momentum_weight"]["target"]),
                 "continuity_weight": float(physics["continuity_weight"]["target"]),
                 "boundary_weight": float(physics["boundary_weight"]["target"]),
-                "searched_physics_keys": ", ".join(searched) or "none",
             }
         )
     return pd.DataFrame(rows)

@@ -1,14 +1,14 @@
-"""Protect transient Evaluation metrics, timing, lineage, and pipeline semantics.
+"""Protect transient Evaluation metrics, timing and pipeline semantics.
 
 Responsibilities:
   - Check per-case horizon norms, per-case grain-water metrics, target mass fractions, the moisture error of the wet end, the count of
-    invalid states, the censored cases of each side, timing formulas, and matched lineage
+    invalid states, the censored cases of each side and timing formulas
   - Check the evaluated-step contract: chains, origins and horizons in hours, common-time comparison, step labels,
     step-bound identity and resume, round-trippable step commands and per-rollout timing evidence
   - Check that the Source cross-check compares the whole stored case, not only the evaluated chain
 
 Design principles:
-  - Matched evidence, unavailable states and unavailable pipeline terms remain explicit
+  - Unavailable states and unavailable pipeline terms remain explicit
 
 This module does NOT:
   - Publish sequence payloads or run solver comparisons
@@ -238,33 +238,38 @@ def _wet_end_static() -> np.ndarray:
 
 
 @pytest.mark.parametrize(
-    ("predicted", "error"),
+    ("moisture", "end"),
     [
-        pytest.param({(1, 1): 0.40, (0, 0): 0.17}, -3.0, id="the-corner-too-dry"),
-        pytest.param({(1, 1): 0.05, (0, 1): 0.30}, 10.0, id="another-cell-is-the-wet-end"),
-        pytest.param({(1, 1): 0.90, (0, 0): 0.20}, 0.0, id="a-light-cell-above-the-quantile"),
+        pytest.param({(1, 1): 0.40, (0, 0): 0.17}, 17.0, id="a-corner"),
+        pytest.param({(1, 1): 0.05, (0, 1): 0.30}, 30.0, id="an-edge-cell"),
         pytest.param({(1, 1): math.nan}, None, id="not-finite"),
     ],
 )
-def test_the_moisture_error_of_the_wettest_grain_is_that_of_the_95_percent_quantile_over_dry_mass(
-    predicted: dict[tuple[int, int], float], error: float | None
-) -> None:
+def test_the_wettest_grain_is_the_95_percent_quantile_of_moisture_over_dry_mass(moisture: dict[tuple[int, int], float], end: float | None) -> None:
     """
     In sixteenths of the area a corner weighs 1, an edge cell 2 and the centre 4, so of 1240 of dry mass they hold 100, 200 and 40.
 
-    The reference is wettest in the centre (40 %), then in one corner (20 %). Above the corner lie 40 of dry mass, less than the 62 of 5 %,
-    above the next cell 140: the quantile is 20 %, although the centre alone is a quarter of the area. The dry-mass share above a target
-    agrees: it is within 5 % at 20 % moisture and not just below.
+    A bed is wettest in the centre (40 %), then in one corner (17 or 20 %). Above the corner lie 40 of dry mass, less than the 62 of 5 %,
+    above the next cell 140: the quantile is the corner's, although the centre alone is a quarter of the area. The dry-mass share above a
+    target agrees: it is within 5 % at 20 % moisture and not just below.
     """
     static, scalars = _wet_end_static(), np.zeros(len(transient_artifact.SCALAR_ORDER))
     scalars[transient_artifact.SCALAR_ORDER.index("f_surf")] = 0.25
     reference = _wet_end_bed({(1, 1): 0.40, (0, 0): 0.20})
-    result = rollout.wet_tail_error_points(reference, _wet_end_bed(predicted), static=static, scalars=scalars, limit=0.05)
-    assert result == (None if error is None else pytest.approx(error))
+    result = rollout.wet_end_points(_wet_end_bed(moisture), static=static, scalars=scalars, limit=0.05)
+    assert result == (None if end is None else pytest.approx(end))
     above = [
         rollout.wet_fraction_series(reference[None], static=static, scalars=scalars, target_wet_basis=target)[0] for target in (0.200001, 0.199999)
     ]
     assert above == pytest.approx([40.0 / 1240.0, 140.0 / 1240.0])
+
+
+def test_a_cell_exactly_at_the_target_is_dry() -> None:
+    """The moisture of the domain decides: 499.875 kg of water on 850 kg are not above their own wet-basis moisture."""
+    static, scalars = np.full((len(transient_artifact.STATIC_ORDER), 3, 3), 850.0), np.zeros(len(transient_artifact.SCALAR_ORDER))
+    states = np.full((1, 4, 3, 3), 499.875, dtype=np.float32)
+    target = float(domain.moisture.wet_basis_moisture(499.875, 850.0))
+    assert rollout.wet_fraction_series(states, static=static, scalars=scalars, target_wet_basis=target).tolist() == [0.0]
 
 
 def test_each_side_counts_its_censored_cases_whatever_the_other_side_shows() -> None:
@@ -466,118 +471,6 @@ def test_prepared_rollout_wall_clock_excludes_case_and_request_preparation(monke
     assert benchmark.cold_prepared_rollout_wall_seconds == 3.0
     assert benchmark.warmed_model_seconds == (3.0, 4.0)
     assert benchmark.warmed_prepared_rollout_wall_seconds == (5.0, 6.0)
-
-
-def _arm(
-    name: str,
-    strategy: str,
-    actual: float | None = None,
-    *,
-    planned: float | None = None,
-) -> comparison.TrainingArmEvidence:
-    default_compute = 0.0 if name == "A0" else 10.0
-    admitted_actual = default_compute if actual is None else actual
-    admitted_planned = default_compute if planned is None else planned
-    return comparison.TrainingArmEvidence(
-        name,
-        "parent",
-        "arch",
-        "data",
-        "split",
-        "profile",
-        "scale",
-        "boundary",
-        strategy,
-        admitted_planned,
-        admitted_actual,
-        admitted_actual - admitted_planned,
-        parent_experiment_sha256=None if name == "A0" else "p" * 64,
-        receipt_sha256=None if name == "A0" else "r" * 64,
-        # A0 carries the digest of its own handoff manifest; B and A1 name it through their receipt.
-        a0_handoff_sha256="h" * 64,
-    )
-
-
-def _matched_pair(*, b_actual: int, b_planned: int, a1_actual: int) -> tuple[comparison.TrainingArmEvidence, ...]:
-    """Return A0 and the B and A1 arms of one receipt, B with its own committed transitions and A1 planned at them."""
-    b = _arm("B", "rollout", actual=b_actual, planned=b_planned)
-    a1 = _arm("A1", "teacher_forced_matched_supervised_transitions", actual=a1_actual, planned=b_actual)
-    return _arm("A0", "stage_a"), *(replace(arm, clock_kind="supervised_transitions") for arm in (b, a1))
-
-
-def test_matched_a1_b_lineage_uses_common_origin_and_receipt_backed_time() -> None:
-    """Admit committed B/A1 supervised transitions while retaining a distinct A1 identity."""
-    a0, b, a1 = _matched_pair(b_actual=21, b_planned=20, a1_actual=22)
-    admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=a1)
-    assert admitted.a1 == a1
-    assert admitted.primary_comparison == "B_vs_A1"
-    assert comparison.matched_lineage_mismatch(a0=a0, b=b, a1=a1) is None
-    assert "branch parent identity" in str(comparison.matched_lineage_mismatch(a0=a0, b=b, a1=replace(a1, parent_experiment_sha256="different")))
-    assert "immutable lineage" in str(comparison.matched_lineage_mismatch(a0=a0, b=b, a1=replace(a1, parent_id="other")))
-    with pytest.raises(ValueError, match="immutable B receipt"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, receipt_sha256="x" * 64))
-    with pytest.raises(ValueError, match="receipt-backed committed"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=replace(a1, planned_post_handoff_compute=20, safe_boundary_overrun=2))
-    with pytest.raises(ValueError, match="completed or diverged"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=replace(b, budget_complete=False), a1=a1)
-
-
-def test_a_diverged_b_is_admitted_with_its_signed_shortfall_and_reported_by_its_status() -> None:
-    """B diverged at 30 % of 20 transitions: actual - planned is -14, admitted only for a divergence."""
-    a0, b, a1 = _matched_pair(b_actual=6, b_planned=20, a1_actual=7)
-    diverged = replace(b, budget_complete=False, training_status="diverged", budget_progress=0.3)
-
-    admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=diverged, a1=a1)
-
-    assert isinstance(admitted.b, comparison.TrainingArmEvidence)
-    assert admitted.b.training_status == "diverged"
-    assert admitted.b.safe_boundary_overrun == -14
-    with pytest.raises(ValueError, match="completed or diverged"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=replace(diverged, training_status="completed"), a1=a1)
-
-
-def test_a_diverged_a0_is_the_common_handoff_and_reported_by_its_status() -> None:
-    """A0 diverged at 40 % of its budget with its best eligible checkpoint: it keeps zero post-handoff compute and its handoff."""
-    a0, b, a1 = _matched_pair(b_actual=21, b_planned=20, a1_actual=22)
-    diverged = replace(a0, budget_complete=False, training_status="diverged", budget_progress=0.4)
-
-    admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=diverged, b=b, a1=a1)
-
-    assert (admitted.a0.training_status, admitted.a0.budget_progress) == ("diverged", 0.4)
-    with pytest.raises(ValueError, match="common handoff"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=replace(diverged, training_status="completed"), b=b, a1=a1)
-
-
-def test_an_arm_without_an_eligible_checkpoint_enters_the_comparison_with_its_status_and_no_result() -> None:
-    """A B without an eligible checkpoint enters from the shared receipt; its result is unavailable, never a refusal."""
-    a0, _b, a1 = _matched_pair(b_actual=21, b_planned=20, a1_actual=22)
-    b = comparison.UnavailableArm(
-        arm="B", training_status="no_eligible_checkpoint", budget_progress=1.0, eligible_points=0, receipt_sha256="r" * 64, a0_handoff_sha256="h" * 64
-    )
-
-    admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=a1)
-
-    assert admitted.b == b
-    assert admitted.primary_comparison == "B_vs_A1"
-    with pytest.raises(ValueError, match="receipt"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=replace(b, receipt_sha256="x" * 64), a1=a1)
-    with pytest.raises(ValueError, match="no eligible checkpoint"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=replace(b, training_status="completed"), a1=a1)
-
-
-def test_b_diverging_in_its_first_group_reports_both_statuses_without_results() -> None:
-    """B's receipt holds 0 transitions; A1 trained none and ended without an eligible checkpoint."""
-    a0 = _arm("A0", "stage_a")
-    shared = {"receipt_sha256": "r" * 64, "a0_handoff_sha256": "h" * 64}
-    b = comparison.UnavailableArm(arm="B", training_status="diverged", budget_progress=0.0, eligible_points=0, **shared)
-    a1 = comparison.UnavailableArm(arm="A1", training_status="no_eligible_checkpoint", budget_progress=1.0, eligible_points=0, **shared)
-
-    admitted = comparison.validate_matched_a1_b_lineage_comparison(a0=a0, b=b, a1=a1)
-
-    assert (admitted.b.training_status, admitted.a1.training_status) == ("diverged", "no_eligible_checkpoint")
-    # Two unavailable arms bind to the selected A0 by the handoff their shared receipt names, never to another A0.
-    with pytest.raises(ValueError, match="selected A0's handoff"):
-        comparison.validate_matched_a1_b_lineage_comparison(a0=replace(a0, a0_handoff_sha256="f" * 64), b=b, a1=a1)
 
 
 def test_pipeline_degradation_retains_truthful_absence() -> None:

@@ -10,8 +10,8 @@ Design principles:
   - Source admission and compatibility remain owned by package planning
   - Immutable publication rejects conflicting content instead of overwriting it
   - The manifest is checked once, before it is written; the publishing process reads nothing back
-  - Reuse admits the existing payload by its bytes, for the transient view every PT shard as well; a damaged
-    publication is refused, never rebuilt in place
+  - Reuse admits the existing payload by its bytes, for the transient view every PT shard by its receipt as well; a
+    damaged publication is refused, never rebuilt in place
   - One staged folder holds manifest and complete payload; one rename publishes it, a failure publishes nothing
   - The shared identity registry binds a content digest to its one Dataset directory
 

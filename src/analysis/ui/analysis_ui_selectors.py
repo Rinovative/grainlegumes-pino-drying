@@ -4,7 +4,7 @@ Responsibilities:
   - Show grouped choices as checkboxes (several) or one-of buttons (one), with a summary line that counts the selection
   - List unavailable choices in disabled groups with each item's reason
   - Group runs by architecture in the fixed run-selector order, one per line, left-aligned, each under the name its caller gives
-    (the Evaluation workspace gives its short label), a continuing run indented below its parent run
+    (the Evaluation workspace gives its short label)
   - Keep runs without valid architecture metadata visible and disabled under «Missing metadata»
   - Group datasets by role or sampling regime and offer the switch «Pool materials per role» where pooling is valid
 
@@ -36,7 +36,7 @@ from . import analysis_ui_panel as panel
 from . import analysis_ui_style as style
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
+    from collections.abc import Callable, Hashable, Iterable, Sequence
 
     from src.analysis.presentation.analysis_dataset_selection import DatasetChoice, DatasetInventory
 
@@ -47,7 +47,6 @@ MISSING_METADATA_GROUP: Final = "Missing metadata"
 UNAVAILABLE_GROUP: Final = "Unavailable"
 POOL_LABEL: Final = "Pool materials per role"
 _ONE_OF_ALLOWANCE_CH: Final = 4
-_INDENT_PX: Final = 3 * style.CH_PX  # indent of a run below its parent run
 
 
 def _heading(text: str) -> panel.Row:
@@ -86,7 +85,7 @@ class ChoiceBlock:
     ``header`` is one element of a panel row and ``body`` its popover; pass ``(header, body)`` to the panel's
     ``popovers``. Several choices use checkboxes, one choice uses one-of buttons. ``boxes`` maps each selectable key
     to its widget. ``per_line`` puts every item on its own line (long names; the buttons of a group share the width of its
-    longest); ``indented`` keys (per-line only) stand shifted right by ``_INDENT_PX``; ``footer`` rows follow the groups.
+    longest); ``footer`` rows follow the groups.
     """
 
     def __init__(
@@ -98,7 +97,6 @@ class ChoiceBlock:
         selected: Iterable[Hashable],
         disabled_groups: Sequence[DisabledGroup] = (),
         per_line: bool = False,
-        indented: Collection[Hashable] = (),
         footer: Sequence[widgets.Widget] = (),
         opened: bool = False,
         close_on_pick: bool = False,
@@ -113,16 +111,12 @@ class ChoiceBlock:
         ------
         ValueError
             If a key repeats, a selected key is not selectable, a single choice gets more than one key, or
-            ``close_on_pick`` is set for a multiple choice, or ``indented`` is given without ``per_line``.
+            ``close_on_pick`` is set for a multiple choice.
 
         """
         if close_on_pick and multiple:
             message = f"{noun}: close_on_pick applies to a single choice only."
             raise ValueError(message)
-        if indented and not per_line:
-            message = f"{noun}: indented applies to per-line choices only."
-            raise ValueError(message)
-        shifted = frozenset(indented)
         self.noun = noun
         self.multiple = multiple
         self._close_on_pick = close_on_pick
@@ -146,29 +140,15 @@ class ChoiceBlock:
         rows: list[widgets.Widget] = []
         for heading, items in groups:
             rows.append(_heading(heading))
-            # One width for the buttons of a per-line single-choice group: the longest label, an indented one counted with its indent.
-            widest = (
-                style.GRID.snap(max((_one_of_px(label) + (_INDENT_PX if key in shifted else 0) for label, key in items), default=0))
-                if per_line and not multiple
-                else 0
-            )
+            # One width for the buttons of a per-line single-choice group: the longest label.
+            widest = style.GRID.snap(max((_one_of_px(label) for label, _key in items), default=0)) if per_line and not multiple else None
             group_boxes: list[widgets.Widget] = []
             for label, key in items:
-                shift = _INDENT_PX if key in shifted else 0
-                if multiple:
-                    box = controls.checkbox(label, value=key in chosen)
-                else:
-                    box = _one_of(label, key in chosen, width_px=widest - shift if per_line else None)
+                box = controls.checkbox(label, value=key in chosen) if multiple else _one_of(label, key in chosen, width_px=widest)
                 box.observe(lambda change, key=key: self._changed(key, change), names="value")
                 self.boxes[key] = box
                 group_boxes.append(box)
-                if per_line:
-                    line = panel.row(box)
-                    if shift:
-                        line.layout.margin = f"0 0 0 {_INDENT_PX}px"
-                    rows.append(line)
-            if not per_line:
-                rows.append(panel.row(*group_boxes))
+            rows.extend([panel.row(box) for box in group_boxes] if per_line else [panel.row(*group_boxes)])
         for heading, disabled_items in disabled_groups:
             rows.append(_heading(heading))
             rows.extend(panel.row(_disabled_item(label, reason, multiple=multiple)) for label, reason in disabled_items)
@@ -248,15 +228,13 @@ class RunOption:
     One selectable run: the name its option shows, its architecture family from the saved config, its key, and a metadata issue.
 
     ``name`` is what the caller lists the run as and what a single-choice header shows (the Evaluation workspace: its short
-    label, the full name stays in its details); ``parent`` is the key of the run this one continues (a B or A1 run its A0),
-    which it stands indented below when that run is listed in the same group.
+    label, the full name stays in its details).
     """
 
     name: str
     family: str | None
     key: Hashable
     issue: str | None = None
-    parent: Hashable | None = None
 
 
 class RunSelector(ChoiceBlock):
@@ -264,9 +242,8 @@ class RunSelector(ChoiceBlock):
     «Runs: k of n selected» (single choice: «Run: <name>») with one heading per architecture in the order of ``ARCHITECTURES``.
 
     Each run stands under the name its caller gives (the Evaluation workspace: its unique short label), one per line,
-    left-aligned, in name order. A run with a listed ``parent`` stands indented directly below it; one whose parent is
-    not listed stands in the name order unindented. A run whose family is missing or unknown stays visible and disabled
-    under «Missing metadata» with its issue; it never makes the selector fail.
+    left-aligned, in name order. A run whose family is missing or unknown stays visible and disabled under «Missing
+    metadata» with its issue; it never makes the selector fail.
     """
 
     def __init__(
@@ -276,17 +253,10 @@ class RunSelector(ChoiceBlock):
         self._labels = {run.key: run.name for run in runs}  # read by ``_summary``, which the base constructor calls
         known = {spec.family: spec.label for spec in presentation.visual_semantics.ARCHITECTURES}
         groups: list[Group] = []
-        indented: list[Hashable] = []
         for spec in presentation.visual_semantics.ARCHITECTURES:
             members = sorted((run for run in runs if run.family == spec.family), key=lambda run: run.name)
-            anchors = {run.key for run in members if run.parent is None}
-            placed: list[RunOption] = []
-            for root in (run for run in members if run.parent not in anchors):
-                children = [run for run in members if root.key in anchors and run.parent == root.key]
-                placed.extend([root, *children])
-                indented.extend(child.key for child in children)
-            if placed:
-                groups.append((spec.label, [(run.name, run.key) for run in placed]))
+            if members:
+                groups.append((spec.label, [(run.name, run.key) for run in members]))
         missing = [
             (run.name, run.issue or ("architecture missing" if run.family is None else f"unknown architecture {run.family!r}"))
             for run in runs
@@ -299,7 +269,6 @@ class RunSelector(ChoiceBlock):
             selected=selected,
             disabled_groups=[(MISSING_METADATA_GROUP, missing)] if missing else (),
             per_line=True,
-            indented=indented,
             opened=opened,
             close_on_pick=close_on_pick,
         )

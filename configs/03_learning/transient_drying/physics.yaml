@@ -1,0 +1,42 @@
+# Role: the physics loss of transient_drying, stated once for the task; the selected weights of the physics study go here. No experiment of its own. Edit: rarely.
+# The weights are calibrated on the one-step errors of a teacher-forced U-NO on Train (powers of ten of data over term response; docs/08_scientific_decisions.md).
+
+loss:
+  physics:
+    enabled: true  # Add the scaled drying residuals to the data loss: the active ones are evaluated on every transition and contribute from the start_h of its model step.
+    derivatives:
+      kind: physical  # Interior derivatives: finite differences on the grid (suffix __fd), spectral adds Fourier continuation (__spec); the boundary term always uses one-sided finite differences.
+    interior_crop: 2  # Cells removed from every edge of the interior residual fields, where the wall layers are under-resolved.
+    time_scheme: trapezoid  # trapezoid averages storage plus operator at both ends of a transition (lowest probe floor); backward_euler evaluates them at its end.
+    chi: 1  # 1 keeps the phi c_sat'(T) dT/dt part of the vapour storage (exact dw/dt), 0 drops it.
+    start_h: {dt_1: 3, dt_2: 4, dt_4: 12, dt_8: null}  # Hour per model step from which a transition counts, null never; provisional, from the old Train cases; settled in notebook 03 on the new Datasets (register 272).
+    heat_weight:
+      target: 10.0  # Measured factor 13.
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.
+    vapour_weight:
+      target: 0.0  # Off: its exact-solution floor exceeds its response (F/A 8 against a 1 % error, 1.7 against model errors, also spectral and backward Euler).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.
+    surface_water_weight:
+      target: 100.0  # Measured factor 134-155.
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.
+    internal_water_weight:
+      target: 1000.0  # Measured factor 406-949.
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.
+    total_water_weight:
+      target: 0.0  # Off: its exact-solution floor is about its response (F/A 0.9 against a 1 % error, 1.1 against model errors).
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.
+    boundary_weight:
+      target: 10000.0  # Measured factor 1.1e4.
+      warmup:
+        kind: linear  # The one admitted warm-up shape.
+        budget_share: 0.2  # Share of the whole training length over which the weight ramps to its target.

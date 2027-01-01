@@ -14,7 +14,10 @@ Responsibilities:
     never steps past the schedule or the network's horizon
   - Check that a continued call takes the inlet of its own interval, and that a bed that reached the target on the reference is not
     continued
-  - Check the moisture error of the wettest grain and the count of invalid states, those of windows that never start included
+  - Check that the moisture error of the wettest grain is that of the run score, also of a coarse step that is dry before COMSOL's last
+    hour, of a lost course, of a case shorter than the step and of an erased memory
+  - Check that the batch of the run score gives each case the row it has alone, also halved for a small card
+  - Check the count of invalid states, those of windows that never start included
   - Check the medians with their numbers of cases, the case counts and the pooled share of invalid states the command prints
 
 Design principles:
@@ -38,6 +41,8 @@ from torch import nn
 
 from src import datasets, domain
 from src.analysis.evaluation import evaluation_rollout_variants as variants
+from src.analysis.evaluation import evaluation_score_runs as score_runs
+from src.analysis.evaluation import evaluation_scores as scores
 from src.analysis.evaluation import evaluation_transient_rollout as rollout
 from src.experiments.cli import cli_rollout_variants
 from src.learning.inference import learning_inference_transient as inference
@@ -77,7 +82,7 @@ class _DryingModel(nn.Module):
         if not recurrent:
             return delta
         hidden = torch.zeros_like(dt) if init_hidden_states is None else init_hidden_states[0]
-        return delta * (1.0 + 0.1 * hidden), [hidden + 1.0]
+        return (delta * (1.0 + 0.1 * hidden)).unsqueeze(1), [hidden + 1.0]
 
 
 def _context(
@@ -98,10 +103,6 @@ def _context(
         device=torch.device("cpu"),
         model_kind=model_kind,  # type: ignore[arg-type]
         precision="float32",
-        training_spatial_shape=_SHAPE,
-        evaluation_spatial_shape=_SHAPE,
-        architecture_spatial_compatibility={},
-        scaling_spatial_compatibility={},
         trained_steps_h=trained,
     )
 
@@ -228,7 +229,8 @@ def test_rows_compare_every_variant_on_the_common_full_hours_with_its_own_drying
     The plain 4 h variant leaves 4 h as the only common hour; errors, drying times and the step-doubling difference follow by hand.
 
     The grain is dry below 42.9 kg/m³ water: with 1 h steps (-4.4 per step) at 4 h, with 4 h steps (-22.4 per step) after one step. So the
-    whole bed holds 42.4 and 37.6 kg/m³ at the common hour, 29.78 and 27.33 % against the 37.5 % of the reference at 60 kg/m³.
+    whole bed holds 29.2 and 24.4 kg/m³ at 7 h, COMSOL's last full hour, with 1 h steps from the start and from 4 h on, and the 4 h variant
+    37.6 and 15.2 kg/m³ around it: 22.60, 19.61 and 16.73 % against the 37.5 % of the reference at 60 kg/m³.
     """
     hourly, coarse, fine_end = _rows(_context("fno"), "1", "4", "4,end=1")
     assert [row["variant"] for row in (hourly, coarse, fine_end)] == ["1", "4", "4,end=1"]
@@ -237,7 +239,7 @@ def test_rows_compare_every_variant_on_the_common_full_hours_with_its_own_drying
     assert hourly["normalized_rmse_w_surf"] == pytest.approx(4 * 2.0 * 1.1, rel=1e-5)
     assert coarse["normalized_rmse_w_surf"] == fine_end["normalized_rmse_w_surf"] == pytest.approx(4 * 2.0 * 1.4, rel=1e-5)
     assert hourly["normalized_rmse_phi"] == 0.0
-    assert [row["wet_tail_error_points"] for row in (hourly, coarse, fine_end)] == pytest.approx([-7.7247, -10.1744, -10.1744], rel=1e-4)
+    assert [row["moisture_error_signed_final"] for row in (hourly, coarse, fine_end)] == pytest.approx([-14.8994, -20.7728, -17.8859], rel=1e-4)
     assert [(row["invalid_state_count"], row["expected_state_count"]) for row in (hourly, coarse, fine_end)] == [(0, 7), (0, 1), (0, 4)]
     assert (hourly["drying_time_h"], coarse["drying_time_h"]) == pytest.approx((3.5, 2.0))
     assert (hourly["drying_time_error_h"], coarse["drying_time_error_h"]) == pytest.approx((0.5, -1.0))
@@ -287,9 +289,10 @@ def test_a_non_finite_variant_stops_with_its_row_and_an_invalid_one_names_its_fi
     """
     Infinity in the third 1 h call gives a row invalid since 3 h without an error or a drying time; the 4 h row before it keeps its error.
 
-    A variant whose first window ends early never runs its second one. Negative water is invalid from its first hour on, but has its error.
+    The 4 h variant takes a second call, to 8 h, for the moisture at 7 h. A variant whose first window ends early never runs its second one.
+    Negative water is invalid from its first hour on, but has its error.
     """
-    finite, stopped, joined = _rows(_context("fno", trained=(1.0, 4.0), blow_up_at=4), "4", "1", "1:4,1")
+    finite, stopped, joined = _rows(_context("fno", trained=(1.0, 4.0), blow_up_at=5), "4", "1", "1:4,1")
     assert (finite["model_calls"], finite["physically_valid"]) == (1, True)
     assert finite["normalized_rmse_T"] == pytest.approx(4 * 0.5 * 1.4, rel=1e-5)
     assert (stopped["model_calls"], stopped["physically_valid"], stopped["invalid_since_h"]) == (3, False, 3.0)
@@ -305,6 +308,7 @@ def test_a_non_finite_variant_stops_with_its_row_and_an_invalid_one_names_its_fi
     [
         # a case shorter than the coarse step
         ("4,end=1", 3.0, [(1.0, 0, 3, True)], [(1.0, 3, 21, False)]),
+        ("4", 3.0, [], [(4.0, 0, 6, True)]),
         # a case that ends inside the first entry, which goes on to its hour before the last one takes over
         ("1:8,4,end=1", 3.0, [(1.0, 0, 3, True)], [(1.0, 3, 5, False), (1.0, 8, 16, False)]),
         # its 4 h steps follow the case alone, whose hours leave their chain
@@ -365,8 +369,7 @@ def _continued(
         full,
         case.physical_times,
         ((prepared, index, False) for index in range(case.transition_count, prepared.horizon_request.length)),
-        static=stored.static,
-        scalars=stored.scalars,
+        stored=stored,
         target_wet_basis=0.3,
         target_fraction_limit=limit,
         conditions=_conditions(stored),
@@ -429,21 +432,104 @@ def test_the_row_of_a_variant_names_why_it_has_no_drying_time() -> None:
 
 
 def test_a_variant_lost_after_its_drying_time_keeps_it_with_its_measures() -> None:
-    """The 1 h variant is dry at 3.5 h and infinite in its sixth call: only its errors are missing, its row is invalid since 6 h."""
+    """The 1 h variant is dry at 3.5 h and infinite in its sixth call: only its state errors are missing, its row is invalid since 6 h."""
     (row,) = _rows(_context("fno", trained=(1.0,), blow_up_at=6), "1")
     assert (row["drying_status"], row["drying_status_h"], row["drying_time_error_h"]) == ("reached", pytest.approx(3.5), pytest.approx(0.5))
     assert (row["end_h"], row["fan_kwh"]) == pytest.approx((3.5, 0.025 * 3.5))
     assert (row["physically_valid"], row["invalid_since_h"], row["model_calls"], row["continued_calls"]) == (False, 6.0, 6, 0)
-    assert (row["normalized_rmse_T"], row["wet_tail_error_points"]) == (None, None)
+    assert (row["normalized_rmse_T"], row["moisture_error_first_invalid_hour"]) == (None, 6)
     assert (row["invalid_state_count"], row["expected_state_count"]) == (2, 7)
 
 
-def test_a_variant_lost_after_the_last_common_hour_keeps_its_wet_end_there() -> None:
-    """4 h is the only common hour: the 1 h variant is finite there and lost at 6 h, the 4 h variant is lost at 4 h itself."""
-    hourly, coarse = _rows(_context("fno", trained=(1.0, 4.0), blow_up_at=6), "1", "4")
-    assert (hourly["invalid_since_h"], coarse["invalid_since_h"]) == (6.0, 4.0)
-    assert (hourly["normalized_rmse_T"], coarse["normalized_rmse_T"]) == (None, None)
-    assert (hourly["wet_tail_error_points"], coarse["wet_tail_error_points"]) == (pytest.approx(-7.7247, rel=1e-4), None)
+@pytest.mark.parametrize(
+    ("text", "hours", "blow_up_at", "continued"),
+    [
+        pytest.param("4", 7.5, None, 1, id="dry-before-the-last-hour-a-coarse-step-has"),
+        pytest.param("1", 7.5, 3, 0, id="lost-on-the-reference"),
+        pytest.param("4", 3.0, None, 1, id="shorter-than-the-step"),
+        pytest.param("1,memory=3", 7.5, None, 0, id="memory-erased-within-the-blocks-of-the-score"),
+    ],
+)
+def test_the_moisture_error_of_a_variant_is_that_of_the_run_score(
+    text: str, hours: float, blow_up_at: int | None, continued: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row holds what the score's own rollout, course and case row give for the same network, step and case, hour for hour."""
+    monkeypatch.setattr(score_runs, "CONTINUED_CALLS", 2)  # so a memory of 3 h ends within a block and outlasts one
+    stored, (step, _, memory) = _stored(extent_h=hours, drift=(0.0, 0.0, -1.0, -1.0)), text.partition(",memory=")
+    step_h, positions = float(step), scores.whole_hours(stored.state_time, hours)
+    bed: dict[str, Any] = {"static": stored.static, "scalars": stored.scalars, "limit": 0.5}
+    truth = scores.Course(tuple(range(len(positions))), tuple(rollout.wet_end_points(stored.states[index], **bed) for index in positions), 3.0)
+    contexts = [_context("rno" if memory else "fno", trained=(step_h,), blow_up_at=blow_up_at) for _side in ("score", "variant")]
+    rule = {"target_wet_basis": 0.3, "limit": 0.5, "course": {"hours": truth.hours}}
+    options: dict[str, Any] = {"step_h": step_h, "horizon_h": _HORIZON_H, "reset_every": int(memory) if memory else None}
+    (follower,) = score_runs.follow_cases(contexts[0], [score_runs.network_case(stored, rule, None)], **options)
+    scored, _hourly = scores.score_case(follower.course(), truth)
+    (row,) = _rows(contexts[1], text, extent_h=hours, drift=(0.0, 0.0, -1.0, -1.0))
+    assert row["continued_calls"] == continued
+    assert {name: row[f"moisture_error_{name}"] for name in rollout.MOISTURE_ERROR} == {name: scored[name] for name in rollout.MOISTURE_ERROR}
+    assert (scored["valid"], row["normalized_rmse_T"] is None) == (blow_up_at is None, blow_up_at is not None or hours < step_h)
+
+
+class _HeatLimitedModel(_DryingModel):
+    """Answer infinity for a case whose scaled temperature has passed 200, whatever its batch."""
+
+    def forward(self, value: torch.Tensor, **options: Any) -> Any:
+        delta, hidden = super().forward(value, **options)
+        return torch.where((value[:, 0, 0].amax((1, 2)) > 200.0).view(-1, 1, 1, 1, 1), torch.inf, delta), hidden
+
+
+@pytest.mark.parametrize("reset_every", [None, 5])
+def test_a_batch_of_the_run_score_gives_each_case_the_row_it_has_alone(monkeypatch: pytest.MonkeyPatch, reset_every: int | None) -> None:
+    """
+    Cases of other length, start, density, surface share and inlet schedule, one of them shorter, follow one batch to their own ends.
+
+    One dries on its reference and one is wet at the end of its shorter schedule. One is lost on the reference, and one after it, whose
+    calls run to the end of its block; the blocks begin at its reference's end after seven calls and at the reset after ten.
+    """
+    context = replace(_context(), model=_HeatLimitedModel(tensorizer_spec().model_channel_names.index(STEP_CHANNEL)))
+    wet, scalars = _stored(water=300.0), np.asarray(STORED_SCALARS, dtype=np.float32)
+    scalars[rollout.SCALAR_ORDER.index("f_surf")] = 0.75
+    knots = np.arange(18.0)
+    schedule = domain.time_axis.PiecewiseLinearSchedule(knots, np.column_stack((310.0 + knots, 0.02 + 0.0 * knots)))
+    grading = np.linspace(0.0, 60.0, 25, dtype=np.float32).reshape(_SHAPE)
+    hotter = [replace(wet, states=wet.states + np.asarray([rise, 0.0, 0.0, 0.0], np.float32)[:, None, None]) for rise in (97.0, 90.0)]
+    stored = [_stored(extent_h=3.0), replace(wet, scalars=scalars, static=wet.static + grading, schedule=schedule), *hotter]
+    rules = [{"target_wet_basis": 0.3, "limit": 0.1, "course": {"hours": range(int(case.clock.extent_h) + 1)}} for case in stored]
+    options: dict[str, Any] = {"step_h": 1.0, "horizon_h": _HORIZON_H, "reset_every": reset_every}
+
+    def rows(cases: list[Any]) -> list[dict[str, Any]]:
+        followers = score_runs.follow_cases(context, cases, **options)
+        hours = [tuple(rule["course"]["hours"]) for _start, _reference, rule, _airflow in cases]
+        truth = [scores.Course(own, (40.0,) * len(own), None) for own in hours]
+        return [
+            {**scores.score_case(own.course(), course)[0], "calls": score_runs._counted_calls(own, reset_every), "squares": own.mean_squares}
+            for own, course in zip(followers, truth, strict=True)
+        ]
+
+    cases = [score_runs.network_case(case, rule, None) for case, rule in zip(stored, rules, strict=True)]
+    together, alone = rows(cases), [row for case in cases for row in rows([case])]
+    for own, single in zip(together, alone, strict=True):
+        assert own.pop("squares") == pytest.approx(single.pop("squares"), rel=1e-6, nan_ok=True)
+        assert own == pytest.approx(single, abs=1e-5)
+    assert [row["predicted_target_status"] for row in together] == ["reached", "not_reached", "nonfinite", "nonfinite"]
+    assert [row["valid"] for row in together] == [True, True, False, True]
+    assert [row["calls"] for row in together[1:]] == [17, 7, 10 if reset_every else 19]
+
+    # A card that holds one case at most rolls the same batch in halves; one that does not hold a single case ends the score.
+    follow, sizes, room = score_runs._follow_batch, [], 1
+
+    def on_a_small_card(own: Any, batch: Any, **chosen: Any) -> Any:
+        sizes.append(len(batch))
+        if len(batch) > room:
+            raise torch.cuda.OutOfMemoryError
+        return follow(own, batch, **chosen)
+
+    monkeypatch.setattr(score_runs, "_follow_batch", on_a_small_card)
+    assert [row["calls"] for row in rows(cases)] == [row["calls"] for row in together]
+    assert sizes == [4, 2, 1, 1, 2, 1, 1]
+    room = 0
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        rows(cases[:1])
 
 
 def test_the_windows_a_variant_never_starts_count_their_states_as_invalid() -> None:
@@ -492,11 +578,10 @@ def test_a_continued_call_takes_the_external_airflow_and_none_passes_the_schedul
         ("4:6,1", 11.0, "rno", "chain of its 4 h step"),
         ("1:5,4,end=1", 3.0, "rno", "chain of its 4 h step"),  # also where the case ends before the entry
         ("4:12,3", 11.0, "rno", "chain of its 3 h step"),  # where the case, ending inside the first entry, leaves room for it at 8 h
-        ("4", 3.0, "rno", "before one step"),
     ],
 )
 def test_a_variant_the_run_or_the_case_cannot_follow_is_refused(text: str, hours: float, model_kind: str, message: str) -> None:
-    """Every step is trained and starts and stops on its chain, a step on the case too, a memory ends between two calls, and one call fits."""
+    """Every step is trained and starts and stops on its chain, a step on the case too, and a memory ends between two calls."""
     with pytest.raises(ValueError, match=message):
         _plan(text, hours, model_kind=model_kind)
 

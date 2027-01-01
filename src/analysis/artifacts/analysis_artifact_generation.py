@@ -1,7 +1,8 @@
 """Create persistent evaluation artifacts from trained neural-operator runs.
 
 Responsibilities:
-  - Run inference over explicit evaluation loaders in saved membership order
+  - Run inference over explicit evaluation loaders in saved membership order, at the run's training points, and restore the
+    predictions to the full canonical grid, on which everything below is computed
   - Write Parquet scalar metrics and NPZ field artifacts
   - Compute field, physics, boundary and metadata diagnostics
   - Keep artifact columns stable for downstream analysis modules
@@ -326,8 +327,9 @@ def _iter_inferred_artifact_cases(
     Infer each loader batch once and yield deterministic size-one case views.
 
     The restored scaling follows the online evaluation lifecycle exactly: it
-    encodes the inputs of the complete loader batch on the device, the model
-    predicts encoded states, and the scaling decodes them to physical units.
+    encodes the inputs of the complete loader batch at the run's training points
+    on the device, the model predicts encoded states, the scaling decodes them to
+    physical units, and they are restored to the full grid of the batch.
     Predictions and prepared tensors are then sliced for one-row/one-NPZ storage
     without repeating model forwards. Batch forward duration is divided equally
     among its cases as an amortized throughput measurement.
@@ -357,6 +359,7 @@ def _iter_inferred_artifact_cases(
 
     """
     case_position = 0
+    training_grid = learning.inference.grid.training_grid(scaling)
     model.eval()
     for batch_index, raw_batch in enumerate(loader):
         if not isinstance(raw_batch, Mapping):
@@ -380,8 +383,9 @@ def _iter_inferred_artifact_cases(
         with torch.inference_mode():
             inputs = raw_inputs.to(device)
             targets = raw_targets.to(device)
-            reference = scaling.state_reference(inputs)
-            normalized_inputs = scaling.encode_inputs(inputs, reference=reference)
+            training_inputs = learning.inference.grid.at_grid_points(inputs, training_grid)
+            reference = scaling.state_reference(training_inputs)
+            normalized_inputs = scaling.encode_inputs(training_inputs, reference=reference)
             normalized_prediction, batch_forward_s = timing.measure_forward(
                 model=model,
                 normalized_inputs=normalized_inputs,
@@ -390,7 +394,7 @@ def _iter_inferred_artifact_cases(
             if not isinstance(normalized_prediction, torch.Tensor):
                 msg = "Artifact model output must be a tensor."
                 raise TypeError(msg)
-            prediction = scaling.decode_state(normalized_prediction, reference=reference)
+            prediction = learning.inference.grid.restore_full_grid(scaling.decode_state(normalized_prediction, reference=reference), training_grid)
 
         # Predictions stay unchecked here: case admission classifies them without changing values.
         _require_finite_artifact_tensor(normalized_inputs, label=f"Artifact batch {batch_index} normalized inputs")

@@ -19,7 +19,7 @@ Responsibilities:
 
 Design principles:
   - Saved membership order and training identity bind every artifact role
-  - Training and Evaluation spatial representations remain explicit
+  - Each network runs on its own training grid; everything is evaluated on the full canonical grid its fields are restored to
   - A selected-case subset records its own case membership, so it is never admitted as the complete role
   - C never uses COMSOL airflow and B never predicted airflow; a case C cannot run is excluded with its reason, B unaffected
   - The classical solver is a competitor, never a reference: a case it cannot solve keeps its message and is counted, never replaced
@@ -32,8 +32,6 @@ This module does NOT:
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
@@ -52,10 +50,7 @@ from src.analysis.evaluation import evaluation_transient_rollout as rollout
 from src.analysis.evaluation import evaluation_transient_timing as transient_timing
 from src.datasets.packages import dataset_packages_generated_batch as generated_batch
 from src.domain.physics import domain_physics_transient_drying as physics
-from src.experiments import experiments_matched_budget as matched_budget
-from src.experiments import experiments_run_identity as run_identity
 from src.generation.runtime import generation_runtime_node as runtime_node
-from src.learning.transient import learning_transient_handoff as transient_handoff
 
 from . import analysis_artifact_classical as classical_cases
 from . import analysis_artifact_contracts as contracts
@@ -78,7 +73,10 @@ _CANONICAL_COMPLETION_CONTEXT_FIELDS = frozenset(
 # The drying benchmark's warm-up count, so the airflow and drying components are warmed alike.
 _AIRFLOW_WARMUP_PASSES = 1
 _PIPELINE_CONDITIONS = ("A_comsol_reference", "B_drying_on_comsol_airflow", "C_drying_on_airflow_no", "D_classical")
-_PIPELINE_COMPOSITION = "per repetition: warmed steady forward plus warmed prepared drying rollout wall on the predicted airflow"
+_PIPELINE_COMPOSITION = (
+    "per repetition: warmed complete airflow prediction restored to the full grid, plus the drying request built once on it, "
+    "plus the warmed prepared drying rollout wall with its restoration"
+)
 # The airflow and full-pipeline timing lines with their reasons in a build without an airflow run, and the reason of D's lines there.
 _PIPELINE_TIMING_REASONS = {
     "airflow_no_model_seconds": "compatible_airflow_model_not_selected",
@@ -99,7 +97,7 @@ class AirflowRequest:
 
 @dataclass(frozen=True, slots=True)
 class _PipelineCaseRun:
-    """Conditions C and D of one case: their evidence, the airflow and benchmark behind C's timing, C's work and extent, and D's clocks."""
+    """Conditions C and D of one case: their evidence, the airflow, benchmark and preparation timing C, C's work and extent, and D's clocks."""
 
     evidence: Mapping[str, Any]
     airflow: learning.inference.airflow.CaseAirflow | None
@@ -109,6 +107,7 @@ class _PipelineCaseRun:
     model_seconds: float
     support: Mapping[str, Any] | None = None
     classical: Mapping[str, Any] | None = None
+    preparation_seconds: float = 0.0
 
 
 def resolve_airflow_request(run_dir: Path | str) -> AirflowRequest:
@@ -118,14 +117,14 @@ def resolve_airflow_request(run_dir: Path | str) -> AirflowRequest:
     Raises
     ------
     ValueError
-        If the directory is not a completed steady_flow run ("C requested but unavailable").
+        If the directory is not a completed steady_flow run ("airflow network requested but unavailable").
 
     """
     path = Path(run_dir).expanduser().resolve()
     try:
         identity = learning.inference.context.steady_run_identity(experiments.run.validate_evaluable_run(path))
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
-        message = f"C requested but unavailable: --airflow-run-dir {path} is not a completed steady_flow run: {error}"
+        message = f"airflow network requested but unavailable: --airflow-run-dir {path} is not a completed steady_flow run: {error}"
         raise ValueError(message) from error
     return AirflowRequest(run_dir=path, identity=identity)
 
@@ -231,7 +230,7 @@ def resolve_transient_artifact_spatial_representations(
     datasets.contracts.grid.SpatialRepresentation,
     datasets.contracts.grid.SpatialRepresentation,
 ]:
-    """Resolve the authoritative Training grid and the full canonical Evaluation grid."""
+    """Resolve the Training grid, on which the network runs, and the full canonical grid, on which its restored fields are evaluated."""
     training = _training_spatial_representation(completed)
     return training, sequence_artifact.full_grid_representation(training.source_shape)
 
@@ -241,15 +240,14 @@ def load_role_datasets(
     *,
     storage_root: Path,
     spatial_representation: datasets.contracts.grid.SpatialRepresentation,
-    time_step_h: float,
     saved_role: artifact_plan.ArtifactRolePlan | None = None,
 ) -> tuple[TransientPhysicalDataset, ...]:
     """
-    Open each package's stored cases, check it against its saved split part, select its cases and admit them at the step.
+    Open each package's stored cases, check it against its saved split part and select its cases.
 
     ``saved_role`` is the complete saved role of a scoped ``role`` subset; each package is checked against its full
     saved membership, never against the subset. Cases are assembled from their stored clocks, so the view serves stored
-    cases only; a saved case without one transition at the evaluated step refuses the role, naming the cases.
+    cases only.
     """
     loaded: list[TransientPhysicalDataset] = []
     for dataset_id, expected_identity, saved_case_ids, case_ids in zip(
@@ -287,13 +285,6 @@ def load_role_datasets(
             selected.close()
             message = f"Current package {dataset_id!r} contradicts saved complete-case membership."
             raise RuntimeError(message)
-        records = {str(record["package_case_id"]): record for record in selected.payload["cases"]}
-        interval = selected.stored_interval_h
-        counts = {case_id: int(records[case_id]["stored_state_count"]) for case_id in case_ids}
-        if short := [case_id for case_id, count in counts.items() if not domain.time_axis.RegularClock(interval, count).chains(time_step_h)]:
-            selected.close()
-            message = f"Saved {role.dataset_role} cases of {dataset_id!r} end before one model step of {time_step_h} h: {short}."
-            raise ValueError(message)
         loaded.append(selected)
     return tuple(loaded)
 
@@ -468,146 +459,6 @@ def case_conditions(admitted: Any, stored: datasets.contracts.transient.StoredTr
     )
 
 
-def _matched_budget_receipt(completed: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
-    """Bind a matched B/A1 leaf to the immutable B receipt and common A0 manifest."""
-    config = cast("Mapping[str, Any]", completed["config"])
-    run_dir = cast("Path", completed["run_dir"])
-    parent_evidence = _parent_experiment_evidence(completed)
-    if parent_evidence["kind"] != "grouped":
-        msg = "Matched branch artifact requires its validated grouped parent experiment."
-        raise ValueError(msg)
-    record_path = run_dir.parent / "experiment.json"
-    output_root = common.paths.resolve_config_output_root(config, run_dir)
-    located = run_identity.load_readonly_transient_experiment_record(record_path, experiments_root=output_root)
-    record = located["record"]
-    if record.get("topology") != "a0_to_b_and_a1":
-        msg = "Matched branch artifact requires the declared A0 matched-branch topology."
-        raise ValueError(msg)
-    children = run_identity.experiment_children(record, config)
-    a0_run, b_run = (
-        run_identity.resolve_readonly_experiment_child(record, children[stage], marker=record_path, output_root=output_root)
-        for stage in ("stage_a0", "stage_b")
-    )
-    manifest_path = a0_run / transient_handoff.HANDOFF_DIRECTORY / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("source_run_name") != parent.get("source_run_name") or manifest.get("files", {}).get("checkpoint", {}).get(
-        "sha256"
-    ) != parent.get("source_checkpoint_sha256"):
-        msg = "Matched branch teacher identity contradicts the common A0 handoff manifest."
-        raise ValueError(msg)
-    receipt = matched_budget.load_b_receipt(
-        b_run / matched_budget.RECEIPT_NAME,
-        parent_identity_sha256=str(record["parent_identity_sha256"]),
-        a0_handoff_sha256=common.serialization.file_sha256(manifest_path),
-        b_run_name=str(children["stage_b"]["run_name"]),
-    )
-    if config["training"]["comparison_arm"] == "b" and receipt["best_checkpoint_sha256"] != completed["selected_checkpoint_sha256"]:
-        msg = "B receipt selected checkpoint differs from artifact checkpoint."
-        raise ValueError(msg)
-    return receipt
-
-
-def _lineage(completed: Mapping[str, Any]) -> dict[str, Any]:
-    """Project immutable Training strategy, handoff, curriculum, and compute evidence."""
-    config = completed.get("config")
-    summary = completed.get("summary")
-    last_checkpoint = completed.get("last_checkpoint")
-    if not isinstance(config, Mapping) or not isinstance(summary, Mapping) or not isinstance(last_checkpoint, Mapping):
-        message = "Completed transient lineage requires admitted config, summary, and last checkpoint."
-        raise TypeError(message)
-    training = config.get("training")
-    adapter_state = last_checkpoint.get("adapter_state_dict")
-    if not isinstance(training, Mapping) or not isinstance(adapter_state, Mapping):
-        message = "Completed transient lineage lacks Training or adapter evidence."
-        raise TypeError(message)
-    checkpoint_controller = adapter_state.get("controller")
-    terminal_controller = summary.get("terminal_controller")
-    # Only Stage B draws rollout horizons, so only a B records a terminal curriculum.
-    terminal_curriculum = summary.get("terminal_curriculum")
-    if (
-        not isinstance(checkpoint_controller, Mapping)
-        or not isinstance(terminal_controller, Mapping)
-        or (training.get("stage") == "b") != isinstance(terminal_curriculum, Mapping)
-    ):
-        message = "Completed transient summary lacks terminal controller evidence, or curriculum evidence is not exactly Stage B's."
-        raise TypeError(message)
-    stage = training.get("stage")
-    arm = training.get("comparison_arm")
-    expected_arm = {"a0": "A0", "a1": "A1", "b": "B"}
-    if stage not in {"a", "b"} or arm not in expected_arm or checkpoint_controller.get("arm") != expected_arm[arm]:
-        message = "Completed transient stage/comparison arm identity is unsupported or contradictory."
-        raise ValueError(message)
-    matched = training.get("matched_a1_b")
-    if matched is not None and (not isinstance(matched, Mapping) or matched.get("role") != arm):
-        msg = "Completed matched branch role contradicts its comparison arm."
-        raise ValueError(msg)
-    if arm == "a1" and matched is None:
-        msg = "A1 lineage requires its explicitly selected matched_a1_b protocol."
-        raise ValueError(msg)
-    teacher_handoff = checkpoint_controller.get("teacher_handoff")
-    if arm == "a0":
-        if teacher_handoff is not None:
-            message = "A0 lineage must not consume a teacher handoff."
-            raise ValueError(message)
-        task = experiments.config.loader.validate_resolved_task_contract(config)
-        scaling = datasets.preprocessing.normalization.TrainScaling.from_state_dict(cast("Mapping[str, Any]", completed["normalizer_state"]))
-        model = cast("Mapping[str, Any]", config["model"])
-        parent = {
-            "source_run_name": completed["scientific_run_name"],
-            "source_checkpoint_sha256": completed["selected_checkpoint_sha256"],
-            "source_scaling_sha256": completed["normalizer_sha256"],
-            "task_contract_sha256": task.contract_digest,
-            "tensorizer_sha256": common.serialization.canonical_json_sha256(scaling.preprocessing["tensorizer"]),
-            "model_kind": model["kind"],
-        }
-    else:
-        if not isinstance(teacher_handoff, Mapping):
-            message = "A1 and B lineage require checkpoint-persisted teacher-handoff identity."
-            raise TypeError(message)
-        parent = dict(teacher_handoff)
-    strategy = "rollout" if arm == "b" else "teacher_forced_matched_supervised_transitions" if arm == "a1" else "stage_a_teacher_forced"
-    # The last checkpoint's budget is authoritative; validate_completed_run already required the summary to equal it.
-    budget = learning.training.budget.StageBudget(**learning.training.budget.validate_state(last_checkpoint["budget_state_dict"]))
-    # validate_completed_run admitted the outcome; a diverged stage ends before its budget with its best eligible checkpoint.
-    outcome = cast("Mapping[str, Any]", summary["training_outcome"])
-    if (not budget.complete and outcome["status"] != "diverged") or budget.unit != ("units" if arm == "a0" else "supervised_transitions"):
-        msg = "Completed transient lineage requires A0's unit budget or B/A1's supervised-transition budget, complete unless the stage diverged."
-        raise ValueError(msg)
-    manifest: dict[str, Any] = {
-        "planned": None if matched is None else dict(matched),
-        "actual": dict(terminal_controller),
-        "budget": budget.state_dict(),
-        "training_outcome": dict(outcome),
-    }
-    if matched is not None:
-        if arm == "a0":
-            parent_evidence = _parent_experiment_evidence(completed)
-            if parent_evidence["kind"] != "independent":
-                msg = "Matched A0 requires its exact shared A0 content identity."
-                raise ValueError(msg)
-            manifest["a0_semantic_config_sha256"] = parent_evidence["semantic_config_sha256"]
-        else:
-            receipt = _matched_budget_receipt(completed, parent)
-            planned = budget.total
-            actual = budget.supervised_transitions
-            if (arm == "b" and actual != receipt["supervised_transitions"]) or (
-                arm == "a1"
-                and (planned != receipt["supervised_transitions"] or checkpoint_controller.get("matched_receipt_sha256") != receipt["receipt_sha256"])
-            ):
-                msg = "Matched branch terminal budget contradicts the immutable B receipt."
-                raise ValueError(msg)
-            manifest["parent_experiment_sha256"] = receipt["parent_identity_sha256"]
-            manifest["b_train_budget_receipt"] = receipt
-    return {
-        "stage_identity": {"stage": stage, "comparison_arm": arm},
-        "training_strategy": strategy,
-        "curriculum_identity": dict(terminal_curriculum) if isinstance(terminal_curriculum, Mapping) else None,
-        "parent_checkpoint": parent,
-        "stage_a_handoff": parent,
-        "matched_compute_manifest": manifest,
-    }
-
-
 def _case_dataset_identity(role: artifact_plan.ArtifactRolePlan, case_id: str) -> dict[str, Any]:
     """Derive one case's persisted Dataset identity from its owning saved split part; the producer and the role admission share it."""
     for dataset_id, source_identity, case_ids in zip(role.source_dataset_ids, role.source_identities, role.case_ids_by_source, strict=True):
@@ -639,7 +490,6 @@ def _base_identity(
     if not isinstance(model, Mapping) or not isinstance(model.get("params"), Mapping):
         message = "Completed transient model identity is invalid."
         raise TypeError(message)
-    lineage = _lineage(completed)
     source = canonical["source"]
     metadata = canonical["meta"]
     dataset_identity = _case_dataset_identity(role, case.case_id)
@@ -682,7 +532,6 @@ def _base_identity(
         "spatial_representation": sequence_artifact.build_transient_spatial_identity(case.static_conditioning),
         "training_airflow_source": task.training_airflow_source,
         "inference_airflow_source": "comsol_reference",
-        **lineage,
         "pt_payload_identity": pt_identity,
         "evaluation_config_identity": sequence_artifact.evaluation_protocol_identity(
             cast("Mapping[str, Any]", config["evaluation"]), evaluation_step=case.evaluation_step
@@ -712,7 +561,7 @@ def _timing_case(
     if (
         isinstance(expected_model_calls, bool)
         or not isinstance(expected_model_calls, int)
-        or not 1 <= benchmark.model_calls_per_repetition <= expected_model_calls
+        or not min(1, expected_model_calls) <= benchmark.model_calls_per_repetition <= expected_model_calls
     ):
         message = "Transient timing adaptation requires bounded factual model-call support."
         raise ValueError(message)
@@ -822,7 +671,8 @@ def _pipeline_timing(pipeline: _PipelineCaseRun | None) -> tuple[dict[str, tuple
     """
     Return one case's timing lines of C and D: the durations of each available line, the cold values, and the reason of each missing line.
 
-    C's lines are the steady forward and, per repetition, its sum with C's prepared-rollout wall. Only a paired case has them, any other
+    C's lines are the steady forward and the complete case, per repetition the whole airflow prediction, the drying request built once
+    on it and C's prepared-rollout wall, restorations included. Only a paired case has them, any other
     has C's exclusion as their reason. D has one line per solver setting, the one timed solve of airflow plus drying, whatever became of
     C; a failed setting has the solver's message as its reason. A clock compares with COMSOL only when the chain reached the last stored
     regular time.
@@ -839,11 +689,11 @@ def _pipeline_timing(pipeline: _PipelineCaseRun | None) -> tuple[dict[str, tuple
         repetitions["airflow_no_model_seconds"] = tuple(airflow.warmed_model_seconds)
         cold["airflow_no_model_seconds"] = airflow.cold_model_seconds
         if pipeline.support is not None and pipeline.support["full_support"]:
-            walls = benchmark.warmed_prepared_rollout_wall_seconds
+            walls, preparation = benchmark.warmed_prepared_rollout_wall_seconds, pipeline.preparation_seconds
             repetitions["surrogate_pipeline_end_to_end_seconds"] = tuple(
-                forward + wall for forward, wall in zip(airflow.warmed_model_seconds, walls, strict=True)
+                flow + preparation + wall for flow, wall in zip(airflow.warmed_case_seconds, walls, strict=True)
             )
-            cold["surrogate_pipeline_end_to_end_seconds"] = airflow.cold_model_seconds + benchmark.cold_prepared_rollout_wall_seconds
+            cold["surrogate_pipeline_end_to_end_seconds"] = airflow.cold_case_seconds + preparation + benchmark.cold_prepared_rollout_wall_seconds
         else:
             unavailable["surrogate_pipeline_end_to_end_seconds"] = _SHORT_CHAIN_REASON
     classical = pipeline.classical or {}
@@ -891,7 +741,7 @@ def _load_airflow_model(airflow: AirflowRequest, device_resolution: DeviceResolu
     try:
         steady = learning.inference.context.load_steady_model(run_dir=airflow.run_dir, device_resolution=device_resolution)
     except (OSError, RuntimeError, TypeError, ValueError) as error:
-        message = f"C requested but unavailable: airflow run {airflow.identity['name']} does not load: {error}"
+        message = f"airflow network requested but unavailable: airflow run {airflow.identity['name']} does not load: {error}"
         raise ValueError(message) from error
     if dict(steady.identity) != dict(airflow.identity):
         message = f"Airflow run at {airflow.run_dir} changed after the build admitted it; rerun the build."
@@ -899,7 +749,7 @@ def _load_airflow_model(airflow: AirflowRequest, device_resolution: DeviceResolu
     return steady
 
 
-def _admit_airflow_cases(
+def admit_airflow_cases(
     steady: SteadyModelContext,
     case_ids: Sequence[str],
     *,
@@ -911,16 +761,14 @@ def _admit_airflow_cases(
 
     The picks come from each case's manifest record, never from a folder name, and the admitted Source identity must
     equal that record. Any run-level incompatibility (outputs, Train manifest, grid, stationary conditioning) refuses the
-    build as "C requested but unavailable" before any inference.
+    build as "airflow network requested but unavailable" before any inference.
     """
     sources = [generation_sources[case_id].source_identity for case_id in case_ids]
-    picks = [
-        {"source_name": source["campaign_name"], "material_family": source["material_family"], "case_id": source["case_id"]} for source in sources
-    ]
+    picks = [{name: source[name] for name in ("source_name", "material_family", "case_id")} for source in sources]
     try:
         admitted = learning.inference.airflow.admit_cases_airflow(steady, task="transient_drying", picks=picks, storage_root=storage_root)
     except (RuntimeError, ValueError) as error:
-        message = f"C requested but unavailable: airflow run {steady.run_name} does not fit these cases: {error}"
+        message = f"airflow network requested but unavailable: airflow run {steady.run_name} does not fit these cases: {error}"
         raise ValueError(message) from error
     for case_id, source, item in zip(case_ids, sources, admitted, strict=True):
         if dict(item.source_identity) != dict(source):
@@ -940,19 +788,22 @@ def _run_pipeline_case(
     *,
     admitted: learning.inference.airflow.AdmittedAirflowCase,
     b_full: sequence_artifact.TransientSequenceRecord,
-    representation: datasets.contracts.grid.SpatialRepresentation,
 ) -> _PipelineCaseRun:
     """
-    Run condition C for one case: steady airflow on the full grid, then the drying surrogate on it over all transitions.
+    Run condition C for one case: steady airflow restored to the full grid, then the drying surrogate on it over all transitions.
 
-    A refused airflow prediction or an incomplete B or C rollout excludes the case from C with its reason, never replacing
-    the prediction by COMSOL airflow; a steady COMSOL airflow that is not the case's own static u, v, p is a contract
-    violation. C/A, C/B and B/A are cumulative statistics of the complete autonomous rollouts against A and B.
+    The drying network reads that airflow at its own training points. A case that ends before one step, a refused airflow prediction or
+    an incomplete B or C rollout excludes the case from C with its reason, never replacing the prediction by COMSOL airflow; a steady
+    COMSOL airflow that is not the case's own static u, v, p is a contract violation.
+
+    C/A, C/B and B/A are cumulative statistics of the complete autonomous rollouts against A and B.
     """
     steady = context.airflow_model
     if steady is None:
         message = "Condition C requires the transient context's airflow model."
         raise RuntimeError(message)
+    if not case.transition_count:
+        return _PipelineCaseRun(_excluded_pipeline_case(sequence_artifact.CASE_BEFORE_ONE_STEP, None), None, None, 0, 0, 0.0)
     steady_calls = 1 + _AIRFLOW_WARMUP_PASSES + _TIMING_REPETITIONS
     try:
         airflow = learning.inference.airflow.predict_admitted_airflow(
@@ -960,21 +811,18 @@ def _run_pipeline_case(
         )
     except ValueError as error:
         return _PipelineCaseRun(_excluded_pipeline_case(f"airflow_prediction_refused: {error}", None), None, None, steady_calls, 0, 0.0)
-    if tuple(airflow.prediction.shape[-2:]) != representation.source_shape:
-        message = f"Steady airflow of case {case.case_id!r} is not on the case's canonical grid {representation.source_shape}."
-        raise RuntimeError(message)
-
-    def on_evaluation_grid(field: Any) -> np.ndarray:
-        return np.take(np.take(field.numpy(), representation.y_indices, axis=-2), representation.x_indices, axis=-1)
 
     static_airflow = case.static_conditioning[[sequence_artifact.STATIC_ORDER.index(name) for name in airflow.fields]]
     # Exact: the case's static u, v, p are this COMSOL reference airflow, so any difference means another case.
-    if not np.array_equal(on_evaluation_grid(airflow.reference), static_airflow):
+    if not np.array_equal(airflow.reference.numpy(), static_airflow):
         message = f"Steady COMSOL airflow of case {case.case_id!r} differs from the case's own static u, v, p."
         raise RuntimeError(message)
-    prepared = rollout.prepare_transient_evaluation_case(
-        context, case, airflow_source="external", external_airflow=on_evaluation_grid(airflow.prediction)
-    )
+    # Synchronized at both ends: copies to the device still running would otherwise count into the first rollout.
+    artifact_timing.synchronize_device(context.device)
+    preparation_started = perf_counter()
+    prepared = rollout.prepare_transient_evaluation_case(context, case, airflow_source="external", external_airflow=airflow.prediction.numpy())
+    artifact_timing.synchronize_device(context.device)
+    preparation_seconds = perf_counter() - preparation_started
     benchmark = rollout.benchmark_transient_full_rollout(
         context, case, airflow_source="external", prepared_case=prepared, repetitions=_TIMING_REPETITIONS
     )
@@ -1012,6 +860,7 @@ def _run_pipeline_case(
             + float(full.timing.model_seconds)
         ),
         support=_represented_support(case, calls),
+        preparation_seconds=preparation_seconds,
     )
 
 
@@ -1045,7 +894,8 @@ def _add_classical_case(
     )
     evidence, states, seconds = solved.result()
     for name, item in evidence.items():
-        item["statistics"] = _scope_statistics("cumulative", states[name], b_full.reference_states[1:], record=b_full) if name in states else None
+        compared = name in states and case.transition_count  # a case that ends before one step has no state to compare
+        item["statistics"] = _scope_statistics("cumulative", states[name], b_full.reference_states[1:], record=b_full) if compared else None
     clocks = {"available": bool(seconds), "cores": 1, "cpu_model": runtime_node.read_cpu_model(), "seconds": seconds}
     return replace(run, evidence={**run.evidence, "classical": evidence}, classical={**clocks, **_represented_support(case, case.transition_count)})
 
@@ -1127,68 +977,6 @@ def _pipeline_analysis(
     return record
 
 
-def _parent_experiment_evidence(completed: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the exact admitted parent Experiment for a current transient run."""
-    run_dir = completed.get("run_dir")
-    summary = completed.get("summary")
-    config = completed.get("config")
-    if not isinstance(run_dir, Path) or not isinstance(summary, Mapping) or not isinstance(config, Mapping):
-        message = "Completed transient evidence lacks its canonical run path, summary, or config."
-        raise TypeError(message)
-    checkpoint_identity = completed.get("checkpoint_identity")
-    saved_digest = checkpoint_identity.get("effective_config_digest") if isinstance(checkpoint_identity, Mapping) else None
-    if not isinstance(saved_digest, str) or re.fullmatch(r"[0-9a-f]{64}", saved_digest) is None:
-        message = "Completed transient parent binding requires a valid saved config identity."
-        raise ValueError(message)
-    run_evidence = summary.get("run_identity")
-    child_source: dict[str, Any] | None = None
-    if isinstance(run_evidence, Mapping):
-        source = run_evidence.get("source_repository")
-        if isinstance(source, Mapping):
-            child_source = dict(source)
-    layout = config.get("run", {}).get("layout")
-    if not isinstance(layout, Mapping):
-        message = "Completed transient run lacks its derived storage layout."
-        raise TypeError(message)
-    if layout["stage"] in {"a0", "single"}:
-        return {
-            "kind": "independent",
-            "layout": dict(layout),
-            "run_name": completed["scientific_run_name"],
-            "semantic_config_sha256": saved_digest,
-            "source_repository": child_source,
-        }
-    output_root = common.paths.resolve_config_output_root(config, run_dir)
-    marker = run_dir.parent / "experiment.json"
-    if not marker.exists():
-        message = "Current transient parent Experiment record is absent."
-        raise FileNotFoundError(message)
-    located = run_identity.load_readonly_transient_experiment_record(marker, experiments_root=output_root)
-    record = located["record"]
-    matching_children = [
-        child
-        for child in run_identity.experiment_children(record, config).values()
-        if run_identity.resolve_readonly_experiment_child(record, child, marker=marker, output_root=output_root) == run_dir.resolve()
-    ]
-    if len(matching_children) != 1:
-        message = "Transient parent experiment does not bind the exact completed child path."
-        raise ValueError(message)
-    child = matching_children[0]
-    digest_key = "semantic_config_sha256"
-    expected_digest = saved_digest
-    if child["run_name"] != completed.get("scientific_run_name") or child.get(digest_key) != expected_digest:
-        message = "Transient parent experiment child identity contradicts the completed run."
-        raise ValueError(message)
-    return {
-        "kind": "grouped",
-        "parent_available": True,
-        "parent_label": record["parent_label"],
-        "parent_identity_sha256": record["parent_identity_sha256"],
-        "source_repository": dict(record["source_repository"]),
-        "child_source_repository": child_source,
-    }
-
-
 def _scope_statistics(
     scope: str,
     prediction: np.ndarray,
@@ -1242,9 +1030,9 @@ def _record_metric_statistics(record: sequence_artifact.TransientSequenceRecord)
 
 
 def _role_spatial_shapes(completed: Mapping[str, Any]) -> dict[str, list[int]]:
-    """Return the Training and Evaluation shapes of a run, recorded with every role and compared when it is read."""
-    training, evaluation = resolve_transient_artifact_spatial_representations(completed)
-    return {"training_shape": list(training.represented_shape), "evaluation_shape": list(evaluation.represented_shape)}
+    """Return the training and canonical grid shapes of a run, recorded with every role and compared when it is read."""
+    training, _canonical = resolve_transient_artifact_spatial_representations(completed)
+    return contracts.grid_shapes(training)
 
 
 def _run_provenance(completed: Mapping[str, Any]) -> dict[str, Any]:
@@ -1256,7 +1044,6 @@ def _run_provenance(completed: Mapping[str, Any]) -> dict[str, Any]:
         "best_checkpoint_sha256": completed["selected_checkpoint_sha256"],
         "best_checkpoint_epoch": completed["selected_checkpoint_epoch"],
         "normalizer_sha256": completed["normalizer_sha256"],
-        "parent_experiment": _parent_experiment_evidence(completed),
     }
 
 
@@ -1290,7 +1077,7 @@ def _role_provenance(
     prediction_validity: Mapping[str, Any],
     pipeline_analysis: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Build role-level run, Dataset, Evaluation, runtime, and lineage provenance."""
+    """Build role-level run, Dataset, Evaluation, and runtime provenance."""
     return {
         "producer": contracts.analysis_producer("transient_drying"),
         "run": _run_provenance(completed),
@@ -1302,7 +1089,6 @@ def _role_provenance(
         },
         "spatial_representation": _role_spatial_shapes(completed),
         "runtime": contracts.runtime_provenance(device_resolution.as_dict(), inference_batch_size=1),
-        "lineage": _lineage(completed),
         "timing": {"report": dict(timing_report), "component_availability": dict(component_availability)},
     }
 
@@ -1323,9 +1109,8 @@ def generate_transient_role_artifact(  # noqa: PLR0915
     preflight_phase = nullcontext() if progress_reporter is None else progress_reporter.phase("preflight")
     with preflight_phase:
         admitted_completed = _completed_transient(run_dir) if completed is None else _require_completed_transient(completed)
-        config = cast("Mapping[str, Any]", admitted_completed["config"])
-        _training, evaluation_representation = resolve_transient_artifact_spatial_representations(admitted_completed)
-        print(f"artifact grid {evaluation_representation.source_shape} -> {evaluation_representation.represented_shape}")
+        training, evaluation_representation = resolve_transient_artifact_spatial_representations(admitted_completed)
+        print(f"artifact grid: network on {training.represented_shape}, restored to {evaluation_representation.represented_shape}")
         storage_root = common.paths.storage_root_for_datasets_root(dataset_root)
     datasets_for_role: tuple[TransientPhysicalDataset, ...] = ()
     context: Any | None = None
@@ -1341,7 +1126,6 @@ def generate_transient_role_artifact(  # noqa: PLR0915
         step = artifact_plan.admit_evaluation_step(admitted_completed, role.evaluation_step)
         resume_identity = {
             "run_name": admitted_completed["scientific_run_name"],
-            "resolved_config_sha256": run_identity.resolved_config_digest(config),
             "effective_config_digest": admitted_completed["effective_config_digest"],
             "checkpoint": {
                 "identity": dict(
@@ -1397,19 +1181,17 @@ def generate_transient_role_artifact(  # noqa: PLR0915
                 context = learning.inference.transient.build_transient_inference_context(
                     completed=admitted_completed,
                     device=device_resolution.device,
-                    evaluation_spatial_shape=evaluation_representation.represented_shape,
                     airflow_model=steady,
                 )
                 generation_sources = artifact_plan.generation_case_sources(role, task="transient_drying", storage_root=storage_root)
                 if steady is not None:
-                    airflow_cases = _admit_airflow_cases(steady, open_case_ids, generation_sources=generation_sources, storage_root=storage_root)
+                    airflow_cases = admit_airflow_cases(steady, open_case_ids, generation_sources=generation_sources, storage_root=storage_root)
                     recorded = datasets.packages.reproduction.dataset_scientific_fixed_values
                     fixed_values = {name: recorded("transient_drying", name, storage_root=storage_root) for name in role.source_dataset_ids}
                 datasets_for_role = load_role_datasets(
                     role,
                     storage_root=storage_root,
                     spatial_representation=evaluation_representation,
-                    time_step_h=step.time_step_h,
                     saved_role=saved_role,
                 )
                 runtime_metadata = artifact_timing.neural_runtime_metadata(
@@ -1487,7 +1269,7 @@ def generate_transient_role_artifact(  # noqa: PLR0915
                 pipeline = None
                 if airflow is not None:
                     admitted, fixed = airflow_cases[package_case_id], fixed_values[identity["dataset_identity"]["source_dataset_id"]]
-                    pipeline = _run_pipeline_case(context, case, admitted=admitted, b_full=b_full, representation=evaluation_representation)
+                    pipeline = _run_pipeline_case(context, case, admitted=admitted, b_full=b_full)
                     pipeline = _add_classical_case(pipeline, prepared_case, stored_case, admitted=admitted, fixed=fixed, b_full=b_full)
                 diagnostic = diagnostic_benchmark(case, benchmark)
                 timing_case = _timing_case(
@@ -1537,7 +1319,9 @@ def generate_transient_role_artifact(  # noqa: PLR0915
                 del prepared_case, canonical, stored_case
             metrics_phase = nullcontext() if progress_reporter is None else progress_reporter.work_phase("metrics")
             with metrics_phase:
-                case_statistics = {record.record_id: _record_metric_statistics(record) for record in evaluated.records}
+                case_statistics = {
+                    record.record_id: _record_metric_statistics(record) if record.available_horizon else {} for record in evaluated.records
+                }
             serialization_phase = nullcontext() if progress_reporter is None else progress_reporter.work_phase("serialization")
             with serialization_phase:
                 stager.write_case(
@@ -1665,11 +1449,8 @@ def _validate_transient_role_evidence(
     if provenance["run"] != _run_provenance(completed):
         message = "Transient artifact run/checkpoint/scaling identity is stale or incompatible."
         raise ValueError(message)
-    if provenance.get("lineage") != _lineage(completed):
-        message = "Transient artifact Training lineage is stale or incompatible."
-        raise ValueError(message)
     if provenance.get("spatial_representation") != _role_spatial_shapes(completed):
-        message = "Transient artifact Training or Evaluation grid shape is stale or incompatible."
+        message = "Transient artifact training or canonical grid shape is stale or incompatible; rebuild this artifact role with --rebuild."
         raise ValueError(message)
     if role.evaluation_step is None:
         message = "A transient artifact role must name its evaluated model step."

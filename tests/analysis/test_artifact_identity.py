@@ -205,6 +205,8 @@ def _identity_provenance() -> dict[str, Any]:
             "effective_case_limit": None,
             "inference_batch_size": 1,
             "compression": "numpy savez_compressed",
+            "training_shape": [3, 5],
+            "canonical_shape": [5, 9],
         },
         "runtime": {"requested_policy": "cpu", "resolved_device": "cpu", "inference_batch_size": 1, "source_tree_id": None},
         "timing": {"report": {"measured": False}},
@@ -382,14 +384,10 @@ _TRIAL_LAYOUT = {
     "model_label": "fno_m2x2_h4_l1",
     "seed": 17,
     "revision": None,
-    "budget_epochs": 3,
+    "length": 12,
     "units_per_update": 2,
     "schedule": "cosine",
-    "stage": "single",
-    "pair": None,
     "trial": "0001__fno_m2x2_h4_l1__lr-0p001",
-    "a0_id": "a" * 16,
-    "branch_id": None,
 }
 
 
@@ -406,7 +404,7 @@ def test_discovery_skips_valid_optuna_trials_but_rejects_malformed_layouts_and_n
     assert list(analysis.artifacts.service.iter_run_dirs(leaf(tmp_path / "trial"))) == []
     with pytest.raises(ValueError, match="trial"):
         list(analysis.artifacts.service.iter_run_dirs(leaf(tmp_path / "malformed", trial=False)))
-    normal = leaf(tmp_path / "normal", family="base", budget_epochs=None, trial=None)
+    normal = leaf(tmp_path / "normal", family="base", length=None, trial=None)
     with pytest.raises(experiments.run.RunLifecycleError, match=r"evaluation evidence|best checkpoint"):
         list(analysis.artifacts.service.iter_run_dirs(normal))
 

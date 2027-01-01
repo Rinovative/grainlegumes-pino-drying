@@ -4,6 +4,8 @@ Responsibilities:
   - Validate an exact positive spatial stride without coercion
   - Refuse a stride that does not tile the canonical grid exactly, so both physical boundaries stay on it
   - Describe and digest the exact source-index map of one strided view
+  - Name the coarser grids a transient Dataset stores beside the canonical one
+  - Validate the shares of the Train units on coarser grids and resolve them to strides and shapes
 
 Design principles:
   - One resolution mechanism serves the steady and the transient Dataset runtimes, their splits and their artifacts
@@ -11,16 +13,22 @@ Design principles:
 
 This module does NOT:
   - Read Dataset payloads or apply a view to tensors
-  - Choose the stride; ``data.spatial_stride`` of the run configuration does
+  - Choose the stride or the shares; ``data.spatial_stride`` and ``data.coarse_shares`` of the run configuration do
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
+# The coarser grids a transient Dataset stores beside the canonical one, as strides of it.
+STORED_STRIDES: Final = (2, 5, 10, 25)
+_COARSE_GRID_NAME: Final = re.compile(r"stride_([1-9][0-9]*)")
 _SPATIAL_AXIS_COUNT: Final = 2
 _MINIMUM_SPATIAL_AXIS_LENGTH: Final = 2
 
@@ -146,3 +154,67 @@ def resolve_spatial_view(
         canonical_shape,
         spatial_stride,
     ).represented_shape
+
+
+def stored_view_shapes(canonical_shape: tuple[int, int]) -> dict[int, tuple[int, int]]:
+    """Return the ``(Y, X)`` shape of every coarser grid stored beside the canonical one, by stride; a stride that does not tile it is left out."""
+    rows, columns = canonical_shape
+    return {
+        stride: ((rows - 1) // stride + 1, (columns - 1) // stride + 1)
+        for stride in STORED_STRIDES
+        if (rows - 1) % stride == 0 and (columns - 1) % stride == 0
+    }
+
+
+def validate_coarse_shares(value: Any, *, spatial_stride: int) -> dict[str, float] | None:
+    """
+    Return ``data.coarse_shares`` with its grids in ascending order, or ``None`` for a run on its one grid.
+
+    A name ``stride_<k>`` is every k-th node of the canonical grid, one of ``STORED_STRIDES`` above ``spatial_stride``.
+    Whether k tiles the canonical grid is known only with the Dataset: :func:`training_shapes` checks it.
+
+    Raises
+    ------
+    ValueError
+        If a name, a share outside (0, 1] or a sum above 1 is refused, naming its path.
+
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or not value:
+        message = f"data.coarse_shares must be null or a mapping such as {{stride_2: 0.5}}, got {value!r}."
+        raise ValueError(message)
+    shares: dict[int, float] = {}
+    for name, share in value.items():
+        named = _COARSE_GRID_NAME.fullmatch(str(name))
+        stride = int(named[1]) if named else 0
+        if stride <= spatial_stride or stride not in STORED_STRIDES:
+            message = f"data.coarse_shares.{name} must be named stride_<k> with k one of {STORED_STRIDES} above data.spatial_stride {spatial_stride}."
+            raise ValueError(message)
+        if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 < share <= 1:
+            message = f"data.coarse_shares.{name} must be a share in (0, 1], got {share!r}; leave a grid without units out."
+            raise ValueError(message)
+        shares[stride] = float(share)
+    if math.fsum(shares.values()) > 1:
+        message = f"data.coarse_shares must sum to at most 1, got {math.fsum(shares.values())}."
+        raise ValueError(message)
+    return {f"stride_{stride}": shares[stride] for stride in sorted(shares)}
+
+
+def shares_by_stride(coarse_shares: Mapping[str, float] | None) -> dict[int, float]:
+    """Return the validated shares by the stride of their grid."""
+    return {int(name.removeprefix("stride_")): share for name, share in (coarse_shares or {}).items()}
+
+
+def training_shapes(spatial_shape: tuple[int, int], *, spatial_stride: int, coarse_shares: Mapping[str, float] | None) -> list[tuple[int, int]]:
+    """
+    Return the ``(Y, X)`` shape of every grid the run trains on, its own ``spatial_shape`` first.
+
+    Raises
+    ------
+    ValueError
+        If a coarser grid would drop a physical boundary because its stride does not tile the canonical grid.
+
+    """
+    rows, columns = ((axis - 1) * spatial_stride + 1 for axis in spatial_shape)
+    return [spatial_shape, *(resolve_spatial_view((rows, columns), stride) for stride in shares_by_stride(coarse_shares))]

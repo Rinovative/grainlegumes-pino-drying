@@ -2,7 +2,8 @@
 
 Responsibilities:
   - Check each QA field on a small synthetic case with a known answer: water gap, energy closure, phi extremes,
-    grain-moisture ratio, stop offset, and the inlet steepness and ratio r (None without an interior inlet node)
+    grain-moisture ratio, stop offset, the inlet steepness and ratio r (None without an interior inlet node) and the air
+    balance gap (None without an inflow)
   - Check that a water gap and a final phi above one raise no quality flag, while a falling M_v_out still does
   - Check that a global export without one of the five energy columns is refused with the existing column error
   - Check that a field export with a missing state or grid node, and a global series or final status that misses an
@@ -200,12 +201,18 @@ def test_a_water_gap_and_final_supersaturation_raise_no_quality_flag_but_a_falli
 
 
 @pytest.mark.parametrize(
-    ("inlet_v", "expected_r"),
-    [([0.0, 1.0, 2.0, 0.0], 1.0), ([0.0, -0.5, 2.0, 0.0], -1.0), ([0.0, 0.0, 0.0, 0.0], None), ([1.0, 1.0], None)],
+    ("inlet_v", "expected_r", "expected_gap"),
+    [([0.0, 1.0, 2.0, 0.0], 1.0, 0.0), ([0.0, -0.5, 2.0, 0.0], -1.0, 100.0), ([0.0, 0.0, 0.0, 0.0], None, None), ([1.0, 1.0], None, 0.0)],
     ids=["forward", "reversed_node", "no_flow", "no_interior_node"],
 )
-def test_inlet_qa_reads_g_from_the_generator_record_and_r_from_the_inlet_row(inlet_v: list[float], expected_r: float | None) -> None:
-    """The ratio r is the interior minimum of v on y = min over the trapezoidal row mean; a reversed node gives r < 0, no flow or nx = 2 None."""
+def test_inlet_qa_reads_g_from_the_generator_record_and_r_and_the_air_balance_from_v(
+    inlet_v: list[float], expected_r: float | None, expected_gap: float | None
+) -> None:
+    """
+    The ratio r is the interior minimum of v on y = min over the trapezoidal row mean, the air gap that of the flows through both edge rows.
+
+    A reversed node gives r < 0; no flow leaves r and the gap undefined, nx = 2 leaves r undefined. The outlet row has v = 1.
+    """
     names = profiles.static_field_names(profiles.STEADY_FLOW_PROFILE)
     static = np.ones((len(names), 2, len(inlet_v)))
     static[names.index("v"), 0] = inlet_v
@@ -213,8 +220,13 @@ def test_inlet_qa_reads_g_from_the_generator_record_and_r_from_the_inlet_row(inl
     inlet = _STORAGE._inlet_qa(payload, np.arange(float(len(inlet_v))), static, profiles.STEADY_FLOW_PROFILE)
     record = _STORAGE._qa_record(inlet, _STORAGE._INLET_QA_UNITS)
     assert record == {
-        "values": {"inlet_g": 0.31, "inlet_g_drawn": 0.3, "inlet_ratio_r": None if expected_r is None else pytest.approx(expected_r)},
-        "units": {"inlet_g": "1/m", "inlet_g_drawn": "1/m", "inlet_ratio_r": "1"},
+        "values": {
+            "inlet_g": 0.31,
+            "inlet_g_drawn": 0.3,
+            "inlet_ratio_r": None if expected_r is None else pytest.approx(expected_r),
+            "air_balance_gap_percent": None if expected_gap is None else pytest.approx(expected_gap),
+        },
+        "units": {"inlet_g": "1/m", "inlet_g_drawn": "1/m", "inlet_ratio_r": "1", "air_balance_gap_percent": "%"},
     }
 
 

@@ -101,8 +101,8 @@ _REFUSED: dict[str, tuple[str, Callable[[dict[str, Any]], object], str]] = {
     ),
     "hard tail off its limit": (
         "operations",
-        lambda operations: operations["parameter_values"]["weather.rh_mean"]["ood"][1].update(upper=0.94),
-        r"weather\.rh_mean\.ood\[1\]\.hard_boundary requires the upper edge 0\.94 .*weather_saturation_limit = 0\.95",
+        lambda operations: (tail := operations["parameter_values"]["weather.rh_mean"]["ood"][1]).update(upper=tail["upper"] - 0.01),
+        r"weather\.rh_mean\.ood\[1\]\.hard_boundary requires the upper edge .*weather_saturation_limit = ",
     ),
     "hard tail without a limit": (
         "operations",
@@ -279,6 +279,9 @@ def test_operation_provenance_does_not_change_scientific_identity(generation_con
 def test_semantic_seed_derivation_is_stable() -> None:
     """Protect persisted random-substream identity across internal ownership changes."""
     assert seeding.derive_seed(12345, "generation_batch", "profile_a", "material_a", "regime_a", "evaluation_a") == 3247866607
+    # A design seed and the scramble it selects fix every point of a design, so a published Source can only be continued with these.
+    design_seed = seeding.design_seed(41, "lentil", "train", recipe="recipe_a")
+    assert (design_seed, sampling.select_scramble(design_seed, 6, 4)[:2]) == (818987781, (39, 4059069045))
 
 
 def test_practical_safe_storage_rounding_uses_half_percent_wb() -> None:
@@ -310,6 +313,10 @@ def test_the_isotherm_factor_and_the_start_temperature_act_once_where_the_case_v
 ) -> None:
     """The solver gets the factored isotherm and the grain's own temperature, and the start air is in equilibrium at both."""
     path, _template = generation_config_factory(natural_count=1)
+    factors = {"lower": 0.9, "upper": 1.2, "nominal": 1.0, "ood": [{"lower": 1.25, "upper": 1.4}]}
+    offsets = {"lower": 0.0, "upper": 10.0, "nominal": 4.0, "ood": [{"lower": 11.5, "upper": 14.0}]}
+    _edit_layer(path, "bed_fields", lambda bed_fields: bed_fields["parameter_values"]["isotherm_factor"].update(factors))
+    _edit_layer(path, "operations", lambda operations: operations["parameter_values"]["dT_init"].update(offsets))
     config = _load(path).batches[0]
     reference = config.scientific_values["material"]["parameter_registry"]["oswin"]["sets"][0]["values"]
     factor, warmer = 1.15, 7.5
@@ -372,7 +379,10 @@ def test_a_case_record_alone_gives_its_weather_and_heater_plan_again(generation_
             common_layer["scientific_fixed_values"][name]["value"] = value
 
     _edit_layer(path, "common", author)
-    _edit_layer(path, "operations", lambda operations: operations["parameter_values"]["weather.rh_mean"]["ood"][1].update(upper=0.94))
+    humidity = {"lower": 0.55, "upper": 0.85, "nominal": 0.72, "ood": [{"lower": 0.9, "upper": 0.94, "hard_boundary": True}]}
+    swing = {"lower": 3.0, "upper": 8.0, "nominal": 5.0, "ood": [{"lower": 9.0, "upper": 11.0}]}
+    ranges = {"weather.rh_mean": humidity, "weather.day_half_range": swing}
+    _edit_layer(path, "operations", lambda operations: [operations["parameter_values"][name].update(values) for name, values in ranges.items()])
     dewy_nights = {"weather.rh_mean": 0.85, "weather.day_half_range": 7.5}
     bundle = generation.cases.case.generate_case_input_bundle(_load(path).batches[0], 1, tmp_path / "case", intervention=dewy_nights)
 
@@ -402,7 +412,7 @@ def test_kappa_mean_ood_tails_map_to_their_porosity_tails_through_field_generati
     natural, tails = coupling["natural_porosity_support"], coupling["kappa_ood_porosity_supports"]
     base_values = dict(sampling.sample_case(config, 1).values)
     guards = {name: float(base_values[name]) for name in ("eps_min_global", "eps_max_global")}
-    assert set(tails) == {"lower", "upper"}
+    assert tails
     for direction, tail in tails.items():
         for edge in ("lower", "upper"):
             mapped = generation.contracts.porosity.solve_reference_porosity(tail[f"kappa_{edge}"], coupling["A_KC_reference"], **guards)

@@ -73,7 +73,6 @@ STEADY_FLOW = TaskSpec(
     normalization_axes=(0, 2, 3),
     preprocessing=PreprocessingSpec(normalization=TRAIN_SCALING_KIND, fit_split="train"),
     reference_floors=(ReferenceFloorSpec("p", 1.0), ReferenceFloorSpec("u", 1.0e-4), ReferenceFloorSpec("v", 1.0e-4)),
-    data_losses=("mse", "h1"),
     default_metrics=(
         MetricSpec(
             id="normalized_group_macro_rmse",

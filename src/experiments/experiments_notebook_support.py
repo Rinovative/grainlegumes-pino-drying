@@ -1,7 +1,7 @@
 """Prepare typed, read-only state and tables for the training control notebook.
 
 Responsibilities:
-  - Resolve steady and transient protocol children, TaskSpec, metadata, and pure paths
+  - Resolve a configuration, its TaskSpec, metadata, and pure paths
   - List the built Datasets of a configuration's task and apply explicit training-Dataset selection
   - Prepare deterministic table specifications from already resolved values
   - Inspect saved configuration, summary, and split identities with truthful artifact paths
@@ -29,7 +29,6 @@ from src import common, datasets, learning
 
 from .config import experiments_config_loader as config_loader
 from .config import experiments_config_naming as config_naming
-from .config import experiments_config_transient_plan as transient_plan
 
 if TYPE_CHECKING:
     from src.domain.tasks.domain_task_spec import TaskSpec
@@ -60,8 +59,6 @@ class NotebookContext:
     output_root: Path
     run_dir: Path
     dataset_previews: tuple[DatasetPreview, ...]
-    protocol: str = "direct"
-    stage_configs: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,35 +133,15 @@ def list_built_datasets(config_path: Path | str) -> tuple[str, ...]:
     return built
 
 
-def prepare_notebook_context(
-    config_path: Path | str,
-    *,
-    stage: str | None = None,
-    train_dataset: str | None = None,
-) -> NotebookContext:
+def prepare_notebook_context(config_path: Path | str, *, train_dataset: str | None = None) -> NotebookContext:
     """Resolve configuration, TaskSpec, metadata summaries, and paths atomically.
 
-    ``train_dataset`` replaces ``data.train_dataset`` of every stage, exactly as the
+    ``train_dataset`` replaces ``data.train_dataset``, exactly as the
     ``--train-dataset`` training option does; ``None`` keeps the configured value.
     """
     selected_path = Path(config_path)
     raw = config_loader.apply_training_overrides(config_loader.load_authored_config(selected_path), train_dataset=train_dataset)
-    config_source = config_naming.config_source_from_path(selected_path)
-    if transient_plan.is_matched_a1_b_config(raw):
-        plan = transient_plan.resolve_matched_a1_b_plan(raw, source=config_source)
-        protocol = "matched_a1_b"
-        stage_configs = tuple(dict(config) for config in plan.stages)
-    else:
-        protocol = "direct"
-        stage_configs = (config_loader.resolve_config(raw, source=config_source),)
-    if stage is None:
-        official_config = stage_configs[0]
-    else:
-        matches = [config for config in stage_configs if config["training"].get("comparison_arm") == stage]
-        if len(matches) != 1:
-            msg = f"Stage {stage!r} is unavailable in the selected {protocol} configuration."
-            raise ValueError(msg)
-        official_config = matches[0]
+    official_config = config_loader.resolve_config(raw, source=config_naming.config_source_from_path(selected_path))
     task = config_loader.validate_resolved_task_contract(official_config)
     objective = config_loader.get_resolved_objective(official_config)
 
@@ -197,8 +174,6 @@ def prepare_notebook_context(
         output_root=output_root,
         run_dir=run_dir,
         dataset_previews=previews,
-        protocol=protocol,
-        stage_configs=stage_configs,
     )
 
 
@@ -222,7 +197,6 @@ def prepare_run_inspection(run_dir: Path | str) -> RunInspection:
         ("Run directory", selected_run),
         ("Saved task", config["task"]),
         ("Saved run name", config["run"]["name"]),
-        ("Stage / comparison arm", config["training"].get("comparison_arm", "direct")),
         ("Status", summary.get("status", "not available")),
         ("Objective", objective["id"]),
         ("Completed epoch", summary.get("completed_epoch", "not available")),
@@ -256,30 +230,6 @@ def prepare_run_inspection(run_dir: Path | str) -> RunInspection:
         run_dir=selected_run,
         summary_rows=summary_rows,
         existence_rows=tuple((label, path.exists()) for label, path in expected_paths),
-    )
-
-
-def prepare_protocol_table(context: NotebookContext) -> NotebookTable:
-    """Preview authored stage dependencies and budgets without allocating runs."""
-    rows = []
-    for config in context.stage_configs or (context.official_config,):
-        training = config["training"]
-        matched = training.get("matched_a1_b", {})
-        teacher = training.get("teacher_handoff")
-        rows.append(
-            (
-                training.get("comparison_arm", "direct"),
-                config["run"]["name"],
-                training.get("budget_epochs"),
-                teacher["source_run_name"] if teacher else "none",
-                "units" if "budget_epochs" in training else "supervised_transitions",
-                matched.get("receipt_source_run_name"),
-            )
-        )
-    return _table(
-        title=f"Training protocol: {context.protocol}",
-        columns=("Arm", "Run name", "Budget epochs", "Teacher source", "Budget unit", "Receipt source"),
-        rows=rows,
     )
 
 
@@ -366,8 +316,10 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
                 ("Model inputs", config["model_inputs"], "Switches that select the network inputs from the task's candidate fields"),
                 ("Output fields", context.task.output_names, "Ordered state channels of the prediction"),
                 ("Output form", model["output"], "The network predicts each channel's increment or its next state"),
-                ("Spatial stride", data["spatial_stride"], "Endpoint-preserving training grid stride; 1 is the full grid"),
+                ("Spatial stride", data["spatial_stride"], "Endpoint-preserving stride of the run's grid; 1 is the full grid"),
+                ("Coarser training grids", data["coarse_shares"], "Share of the Train items on each coarser grid; the rest use the run's grid"),
                 ("Model steps (h)", data["time_steps_h"], "Physical steps the model is trained on; every duration below is in hours"),
+                ("Model step shares", data["time_step_shares"], "Share of each step in the supervised transitions; none: every item once per epoch"),
             ),
         ),
         _settings_table(
@@ -381,22 +333,16 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
         _settings_table(
             "Temporal protocol and training",
             (
-                ("Protocol", context.protocol, "Direct or matched A0/B/A1 request"),
-                ("Arm", training["comparison_arm"], "Selected child configuration"),
-                ("Sampling", config["temporal"]["sampling"], "Authoritative transition or rollout sampling; durations in hours"),
+                ("Length", training["length"], "Supervised transitions of the whole training"),
+                ("Normal share", training["normal_share"], "Share of the length trained teacher-forced; the rest trains self-fed"),
+                ("Sampling", config["temporal"]["sampling"], "Items of the normal part and a recurrent model's memory window in hours"),
+                ("Start-state noise", training["start_state_noise"], "Strength of the perturbed start states in the normal part"),
+                ("Rollout", training["rollout"], "Self-fed window in hours, factor on the start rate and memory batch of the rollout part"),
                 ("Time conditioning", config["temporal"]["temporal_conditioning"], "Configured temporal features"),
                 (
-                    "Budget epochs",
-                    training.get("budget_epochs"),
-                    "A0 budget K in passes over the full Train set, counted in units; B trains K x N and A1 B's supervised transitions",
-                ),
-                ("Curriculum", training.get("curriculum"), "Stage-B rollout lengths in hours and milestones; teacher-forced Stage A has none"),
-                ("Teacher handoff", training["teacher_handoff"], "Common Stage-A checkpoint dependency"),
-                ("Matched protocol", training.get("matched_a1_b"), "A1 trains the supervised transitions of B's receipt"),
-                (
                     "Validation points",
-                    learning.training.budget.VALIDATION_POINTS,
-                    "Validation at each 1/20 of the budget selects the checkpoint; physics follows; ID test and OOD only as artifacts",
+                    len(learning.training.budget.training_budget(config).points),
+                    "Each tenth of the length and the end of the normal part select the checkpoint; ID test and OOD only as artifacts",
                 ),
             ),
         ),
@@ -406,13 +352,13 @@ def _prepare_transient_configuration_tables(context: NotebookContext) -> tuple[N
                 ("Device policy", config["run"]["device"], "Resolved policy; no device probe"),
                 ("Seed", config["run"]["seed"], "Saved deterministic seed"),
                 ("Deterministic", config["run"]["deterministic"], "Deterministic runtime policy"),
-                ("Units per update", training["units_per_update"], "k: transitions, windows or trajectories per optimizer step"),
-                ("Memory batch", training["memory_batch"], "Units computed at once; accumulation up to k"),
+                ("Units per update", training["units_per_update"], "k: transitions or whole trajectories per optimizer step"),
+                ("Memory batch", training["memory_batch"], "Units computed at once in the normal part; accumulation up to k"),
                 ("Evaluation batch", data["evaluation_batch_size"], "Whole trajectories per evaluation batch"),
                 ("Workers", data["num_workers"], "Dataloader worker count"),
                 ("Optimizer", config["optimizer"], "Production optimization settings"),
-                ("Scheduler", config["scheduler"], "Learning-rate schedule over the stage budget"),
-                ("Data loss", config["loss"]["data"], "Group-weighted error of the Train-scaled reconstructed states"),
+                ("Scheduler", config["scheduler"], "Learning-rate schedule of each training part"),
+                ("Data loss", config["loss"]["data"], "Weight of the group-weighted MSE of the Train-scaled reconstructed states"),
                 ("Physics loss", config["loss"]["physics"], "Resolved transient physics selection"),
             ),
         ),
@@ -439,7 +385,6 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
     training = config["training"]
     data = config["data"]
     optimizer = config["optimizer"]
-    loss_data = config["loss"]["data"]
     physics = config["loss"]["physics"]
     wandb = config["tracking"]["wandb"]
     metrics = config["evaluation"]["metrics"]
@@ -473,7 +418,9 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                     "UNO modes on both operator axes",
                 ),
                 ("Hidden channels", model_params["hidden_channels"], "Latent channel width"),
-                ("Layers", model_params["n_layers"], "UNO operator layers"),
+                ("Halvings", model_params["halvings"], "Layers that halve the grid, and as many that double it"),
+                ("Middle layers", model_params["middle_layers"], "Layers on the coarsest grid"),
+                ("End layers", model_params["end_layers"], "One further layer each on the own grid at both ends"),
                 ("Mode ratio", model_params["mode_ratio"], "Mode scaling across UNO layers"),
                 ("Channel MLP skip", model_params["channel_mlp_skip"], "Channel MLP skip mapping"),
             ]
@@ -532,7 +479,6 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                 ("Material-OOD datasets", data["material_ood_datasets"], "Dataset-declared material holdouts"),
                 ("Input fields", task.input_names, "Ordered model input channels"),
                 ("Flow reference", data["flow_reference"], "Per-case scale of the learned flow: inlet pressure, or also the bed's permeability"),
-                ("Inlet pressure", data["inlet_pressure"], "Rows on which the network sees the prescribed inlet pressure"),
                 ("Output fields", task.output_names, "Ordered prediction channels"),
                 ("Tensor layout", task.tensor_layout, "Saved tensor dimension order"),
                 ("Normalizer fit role", task.preprocessing.fit_split, "Only ID training membership is fitted"),
@@ -547,15 +493,16 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                 ("Units per update", config["training"]["units_per_update"], "k: Train cases per optimizer step"),
                 ("Memory batch", config["training"]["memory_batch"], "Cases computed at once; accumulation up to k"),
                 ("Evaluation batch", data["evaluation_batch_size"], "Cases per evaluation batch"),
-                ("Spatial stride", data["spatial_stride"], "Endpoint-preserving training grid stride; 1 is the full grid"),
+                ("Spatial stride", data["spatial_stride"], "Endpoint-preserving stride of the run's grid; 1 is the full grid"),
+                ("Coarser training grids", data["coarse_shares"], "Share of the Train items on each coarser grid; the rest use the run's grid"),
                 ("Workers", data["num_workers"], "Dataloader worker processes"),
                 ("Pin memory", data["pin_memory"], "Host-memory transfer policy"),
                 ("Persistent workers", data["persistent_workers"], "Worker lifetime policy"),
-                ("Budget epochs", training["budget_epochs"], "Passes over the full Train set, counted in seen units"),
+                ("Length", training["length"], "Train cases the run learns from, over all epochs"),
                 (
                     "Validation points",
                     learning.training.budget.VALIDATION_POINTS,
-                    "Validation at each 1/20 of the budget selects objective and checkpoint; physics follows; ID test and OOD only as artifacts",
+                    "Validation at each tenth of the budget selects objective and checkpoint; physics follows; ID test and OOD only as artifacts",
                 ),
                 ("Seed", config["run"]["seed"], "Root deterministic seed"),
                 ("Deterministic", config["run"]["deterministic"], "Deterministic runtime policy"),
@@ -568,9 +515,8 @@ def prepare_configuration_tables(context: NotebookContext) -> tuple[NotebookTabl
                 ("Learning rate", optimizer["lr"], "Initial learning rate"),
                 ("Weight decay", optimizer["weight_decay"], "AdamW regularization"),
                 ("Betas", optimizer["betas"], "First and second moment factors"),
-                ("Scheduler", config["scheduler"]["kind"], "Learning-rate schedule over the stage budget"),
-                ("Data loss", loss_data["kind"], "Group-weighted error of the Train-scaled states"),
-                ("Data-loss weight", loss_data["weight"], "Supervised contribution weight"),
+                ("Scheduler", config["scheduler"]["kind"], "Learning-rate schedule over the length"),
+                ("Data-loss weight", config["loss"]["data"]["weight"], "Multiplier on the group-weighted MSE of the Train-scaled states"),
                 *physics_rows,
             ),
         ),
@@ -665,11 +611,7 @@ def prepare_run_preview_table(
         ("Deterministic run name", config["run"]["name"], "Generated by the production config loader"),
         ("Device policy", config["run"]["device"], "Used when the CLI has no override"),
         ("W&B mode", wandb["mode"], "Production observer mode"),
-        (
-            "Budget epochs",
-            config["training"].get("budget_epochs"),
-            "Steady and A0: passes over the full Train set, counted in seen units; B and A1 count supervised transitions",
-        ),
+        ("Training length", config["training"]["length"], "Cases in a steady run, supervised transitions in a drying run"),
         ("ID dataset", config["data"]["train_dataset"], "Train and evaluation source"),
         (
             "Material-OOD datasets",

@@ -1,4 +1,4 @@
-"""Protect the physical grid spacing handed to the H1 state loss and the relative H1 metric.
+"""Protect the physical grid spacing handed to the physics loss and the relative H1 metric.
 
 Responsibilities:
   - Check that the spacing comes from the physical coordinate channels as (rows, columns) in metres, for both tasks

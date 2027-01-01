@@ -105,7 +105,7 @@ def admit_scaling_artifact(value: Mapping[str, Any], *, identity: Mapping[str, A
 
 def read_scaling_artifact(path: Path) -> dict[str, Any]:
     """
-    Read one scaling artifact file (run ``normalizer.pt``, stage handoff copy or cache entry) under the safe unpickling policy.
+    Read one scaling artifact file (run ``normalizer.pt`` or cache entry) under the safe unpickling policy.
 
     Raises
     ------
@@ -162,7 +162,7 @@ def fit_or_load_scaling(
     storage_root : Path | str | None
         Storage root of the cache.
     restored : Mapping[str, Any] | None, optional
-        Artifact of a resumed run or stage handoff; admitted under ``identity`` instead of the cache.
+        Artifact of a resumed run; admitted under ``identity`` instead of the cache.
     startup_callback : Callable or None, optional
         Receives ``scaler_cache`` events (``hit`` or ``miss``) and the fit phase.
 

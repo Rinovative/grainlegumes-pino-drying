@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 
-from src import common, datasets, experiments
+from src import common, experiments
 from src.analysis.artifacts import contracts
 from src.analysis.artifacts import plan as artifact_plan
 from src.analysis.artifacts import tables as artifact_tables
@@ -590,12 +590,6 @@ def _load_role(role: _SavedRole, run_dir: Path, admitted: Mapping[str, Any]) -> 
     )
 
 
-def _physical_split(split: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the admitted split's Dataset identities and role memberships, without the task's item expansion."""
-    payload = datasets.preprocessing.splits.admit_split(split).as_payload()
-    return {"dataset_identity": payload["dataset_identity"], "roles": payload["roles"]}
-
-
 def _transient_role_artifact(
     run_dir: Path,
     admitted: Mapping[str, Any],
@@ -637,7 +631,6 @@ def _transient_role_artifact(
             artifact_root=str(target.resolve()),
             completed_run_config=cast("Mapping[str, Any]", admitted["config"]),
             completed_run_summary=_mapping(admitted.get("summary"), label="completed transient summary"),
-            physical_split=_physical_split(_mapping(admitted.get("split_indices"), label="admitted transient split")),
         )
     except BaseException:
         loaded.close()  # the index was admitted here and nobody else holds it yet

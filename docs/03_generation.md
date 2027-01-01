@@ -310,6 +310,49 @@ sampling:
 - **Derivation and identity.** A material's ID points form its internal `test` batch and its OOD points its `parameter_ood` batch, in list order, with zero-based design indices and the usual material-local `case_NNNN` IDs. The batch seed derives from the seed base, the recipe `authored_point_list`, the material and the support batch, and every case seed from it and the design index. The canonical list (every primitive authored or nominal, the named selector) has a digest that enters the seed key, the batch and input identities, the campaign digest and the Source name (`lentil-4__ref-param-ext__points-<12 hex>-seed-7`); point order is identity. `campaign_plan.json` freezes the authored and canonical lists and the assignment of each list position to its batch, design index and case. The plan reader refuses a digest or recipe that disagrees; a reservation must be the primary of one frozen point, with its canonical design key and frozen case ID.
 - **Lifecycle.** A finite roster: no replacement, no rate stop (a `minimum_success_rate` is refused) and no `amend-replacements`. Every point is admitted: without `--max-admission-cases` the run records the roster size as its admission cap, not the execution configuration's `run.max_admission_cases`, and an explicit cap below the roster size is refused. All points successful: ordinary completion and sealing. A terminal solver or validation outcome of a point (stalled, timed out, solver error, a missing required export or another non-retryable case error) becomes its recorded failure by itself; operational attempts retry and an interrupted point is solved again as for a Sobol case. Once every point is decided and one failed, the run drains its node jobs and settles `blocked`, and `status` and the driver name `point_list_point_failed` with the failed points. Successful case publications stay, no selected pool is sealed. Operational retries and resume keep the same frozen case.
 
+## Replays
+
+A replay solves a published transient case again on its stored inputs with one declared variant, for example on a coarser mesh. Nothing is drawn: the inputs come from the case's `inputs.h5` and `case.json` after their digests were checked, the science, template and cores per case from the frozen campaign plan. The result lies outside every Source and Dataset.
+
+```yaml
+source: SOURCE_NAME         # one published transient Source
+runs:                       # every entry applies its variants to its cases
+  - cases: [lentil/case_0041, chickpea/case_0041]
+    variants:
+      mesh_15mm: {mesh: {nx: 81, ny: 51}, relative_tolerance: 0.01}
+      less_pressure: {inlet_pressure_factor: 0.95}
+  - cases: [lentil/case_0042]
+    variants:
+      network: {heating: {rise_K: [0.0, 1.5, 3.2, …]}}    # one rise per inlet knot, 169 for hourly knots over 168 h
+```
+
+| Variant key | What changes |
+| --- | --- |
+| `mesh` | Node counts of the COMSOL mesh and of the export grid, for the airflow and the drying stage. `nx - 1` and `ny - 1` divide those of the parent grid, so the nodes coincide; the input tables stay on the parent grid. |
+| `relative_tolerance` | Template parameter `rel_tol` of the drying solver. A template that does not declare it refuses the replay. |
+| `inlet_pressure_factor` | Factor on the stored inlet-pressure profile at every node. |
+| `heating` | Heater plan `rise_K`: the rise in K at every knot of the stored inlet schedule, linear between the knots. The inlet temperature is the outside air plus the rise, up to the inlet cap of the case; the cap limits the heater, not the weather, so warmer outside air passes unheated. The humidity ratio and the start-up ramp of the case stay. |
+
+The keys combine freely. The loader refuses an unknown key, a variant that changes nothing, a repeated case and a variant name with two meanings; a heater plan belongs to the weather of its case, so one name may hold another plan in every case. An unknown Source or case, missing inputs, a digest mismatch, a heater plan with another number of knots, an unsuitable mesh or an undeclared `rel_tol` ends the command before the first solve.
+
+`generation.replay.case_inlets(source, cases, storage=...)` gives a planner the outside air and the heater of stored cases; `CaseInlet.table` is the inlet table a replay of a heater plan gives COMSOL.
+
+```bash
+# State of every run; starts nothing
+../runtime/venvs/native/bin/python -m src.generation.cli.cli_generation_replay configs/01_generation/replays/demo_coarse_mesh.yaml --list
+# Solve every run without a result, 16 at a time, in one Slurm job; the login node freezes the source and submits the frozen script
+scripts/generation_replay.sh configs/01_generation/replays/demo_coarse_mesh.yaml
+```
+
+The job loads the COMSOL module of the parent campaign (`--module` prints it), not the one configured today. A run has the licence wait, stall rule and time limit of a campaign case. A failed run writes its reason to `VARIANT.failed.json` and the others continue; the command ends with exit status 2 when a run is not done. The same command runs only what has no result, failed runs included. A finished result is never replaced: a changed variant needs a new name.
+
+Each result lies in `storage/01_generation/replays/CONFIG_NAME/MATERIAL/CASE_ID/VARIANT/` and appears there complete:
+
+- `states.h5`: `times_h` (the exact stop is the last time), the nodes `x` and `y`, `T`, `phi`, `w_surf` and `w_int` as `(time, y, x)`, and the airflow `u`, `v` and `p` as `(y, x)`.
+- `result.json`: the parent (Source, case, input digests), the variant, the template digest, whether and when the case reached the drying target, the simulated end, the solver seconds of the airflow stage, the drying stage and both, the seconds of the COMSOL process, cores, node, COMSOL version, the commit and source tree of the code and the digest of `states.h5`.
+
+`generation.replay.load_replay_result(directory)` returns the arrays and the record after checking that digest.
+
 ## Logs
 
 Every Generation and Dataset job writes its log under `runtime/logs/`, submitted with `--open-mode=append`, so a rerun or requeue appends and never truncates a linked log. Once the campaign directory exists, the logs are also hard-linked under their own names into the campaign's `_record/logs/`: a link is the same file, so it grows while the job writes and survives a cleanup of `runtime/logs/`. Nothing is copied, moved or deleted.
@@ -377,7 +420,7 @@ Sources live under `storage/01_generation/TASK/SOURCE_NAME/`. A campaign holds e
 <details>
 <summary><strong>Source name, seeds and identity</strong></summary>
 
-The printed Source name is the catalogue selector. The name is computed from the original designs: per material in registry order its slug followed by its design sizes in design-kind order (`MATERIAL-TEST` for a material with a test design alone, `MATERIAL-TRAIN-VALIDATION-TEST[-PARAMETER_OOD]` for the ID designs), joined by `+`, then `__DOMAIN` (`ref-range`, or `ref-param-ext` when any material has parameter-OOD cases), the design recipe with its seed base (`__sobol3-seed-SEED`) and for transient drying the physical horizon `__h-HOURS` only when `--duration-hours` makes it differ from the horizon configured in the common config, for example `lentil-1-1-1-1+chickpea-1-1-1-1+kidney-bean-2__ref-param-ext__sobol3-seed-9260` and the same name with `__h-4`; a deviating horizon keeps the seeds but is another Source.
+The printed Source name is the catalogue selector. The name is computed from the original designs: per material in registry order its slug followed by its design sizes in design-kind order (`MATERIAL-TEST` for a material with a test design alone, `MATERIAL-TRAIN-VALIDATION-TEST[-PARAMETER_OOD]` for the ID designs), joined by `+`, then `__DOMAIN` (`ref-range`, or `ref-param-ext` when any material has parameter-OOD cases), the design recipe with its seed base (`__sobol3-seed-SEED`) and for transient drying the physical horizon `__h-HOURS` only when `--duration-hours` makes it differ from the horizon configured in the common config, for example `lentil-1-1-1-1+chickpea-1-1-1-1+kidney-bean-2__ref-param-ext__sobol3-seed-2200` and the same name with `__h-4`; a deviating horizon keeps the seeds but is another Source.
 
 Internal scientific digests establish compatibility. A compatible repeated request reuses its Source; different science under the same name fails before writing, and the message names the fix ([Revision rule](07_reproducibility_and_validation.md#revision-rule)).
 

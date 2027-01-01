@@ -185,12 +185,14 @@ class _Recorder(torch.nn.Module):
         return {"total": prediction.new_zeros(prediction.shape[0])}
 
 
-def _group(mirrored: tuple[bool, ...], *, key: object = None) -> UnitGroup:
+def _group(mirrored: tuple[bool, ...], *, key: tuple[float, int] | None = None) -> UnitGroup:
     """Return one group of units with the given mirror decisions."""
     positions = tuple(range(len(mirrored)))
     return UnitGroup(
         items=positions,
         keys=(key,) * len(positions),
+        lengths=(1 if key is None else key[1],) * len(positions),
+        size=len(positions),
         weights=(1.0,) * len(positions),
         cases=positions,
         microbatches=(positions,),
@@ -204,7 +206,7 @@ def test_a_marked_steady_case_reaches_the_loss_mirrored_and_an_unmarked_one_unch
     x, y = (torch.randn(2, len(names), *_SHAPE, generator=generator) for names in (_STEADY.input_names, _STEADY.output_names))
     loss = _Recorder()
     task = loop._SteadyUnits(None, torch.device("cpu"))
-    task.begin_group(_group((False, True)), progress=0.0)
+    task.begin_group(_group((False, True)), self_fed=False)
     for position in (0, 1):
         batch = {"x": x[position : position + 1], "y": y[position : position + 1]}
         list(task.unit_losses(torch.nn.Identity(), batch, loss, positions=(position,)))
@@ -233,10 +235,9 @@ def test_a_marked_trajectory_is_mirrored_over_all_its_steps_and_its_airflow() ->
         raise RuntimeError(message)
 
     adapter: Any = object.__new__(adapter_module.TransientTrainingAdapter)
-    adapter.start_noise = adapter.curriculum_state = None
-    adapter.spec = SimpleNamespace(window_calls=lambda _step: None)
+    adapter.start_noise = adapter.memory_window_h = None
     adapter.tensorizer = SimpleNamespace(scaling=SimpleNamespace(device=torch.device("cpu")), tensorize=tensorize)
-    adapter.begin_group(_group((False, True), key=(1.0, 6)), progress=0.0)
+    adapter.begin_group(_group((False, True), key=(1.0, 6)), self_fed=False)
     with pytest.raises(RuntimeError, match="all this test reads"):
         next(adapter.unit_losses(torch.nn.Identity(), raw, _Recorder(), positions=(0, 1)))
 

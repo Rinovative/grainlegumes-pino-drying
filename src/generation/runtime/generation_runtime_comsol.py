@@ -56,6 +56,8 @@ TRANSIENT_FIXED_VALUE_PARAMETERS: Final = (
     "T_kin_ref",
     "t_stop_grid",
 )
+# Relative tolerance of the drying solver, passed only by a replay that changes it; otherwise the template's own value applies.
+RELATIVE_TOLERANCE_PARAMETER: Final = "rel_tol"
 
 
 def create_scratch_directories(work_directory: Path) -> Path:
@@ -78,8 +80,9 @@ def resolve_comsol_executable(config: config_contract.GenerationConfig) -> str:
 def _comsol_parameter_arguments(
     config: config_contract.GenerationConfig,
     scalar_entries: tuple[scalar_handoff_contract.ScalarHandoffEntry, ...],
+    relative_tolerance: float | None,
 ) -> list[str]:
-    """Return the transient runtime vector of the case scalars, grid, time plan and fixed values, or no steady flags."""
+    """Return the transient runtime vector of the case scalars, grid, time plan, fixed values and given tolerance, or no steady flags."""
     names = tuple(entry.name for entry in scalar_entries)
     if names != profiles.scalar_input_fields(config.profile.id):
         message = f"COMSOL runtime overrides {list(names)} do not match the case-dependent scalars of {config.profile.id!r}."
@@ -117,6 +120,9 @@ def _comsol_parameter_arguments(
     )
     parameter_names = (*names, *TRANSIENT_GRID_TIME_PARAMETERS, *TRANSIENT_FIXED_VALUE_PARAMETERS)
     parameter_values = (*values, *grid_time_values, *template_fixed_values)
+    if relative_tolerance is not None:
+        parameter_names = (*parameter_names, RELATIVE_TOLERANCE_PARAMETER)
+        parameter_values = (*parameter_values, scalar_handoff_contract.format_scalar_number(relative_tolerance))
     indices = tuple(str(index) for index in range(1, len(parameter_names) + 1))
     return [
         "-pname",
@@ -143,12 +149,14 @@ def build_comsol_command(
     scalar_entries: tuple[scalar_handoff_contract.ScalarHandoffEntry, ...] = (),
     batch_log_path: str = comsol_timing.COMSOL_BATCH_LOG_FILENAME,
     scratch_directory: str = SCRATCH_DIRNAME,
+    relative_tolerance: float | None = None,
 ) -> list[str]:
     """Build the canonical Generation COMSOL batch argument vector.
 
     The general options come before the ``batch`` target. ``scratch_directory`` locates the case-local
     directory that holds the recovery and temporary directories; a relative value resolves against the
-    COMSOL process working directory.
+    COMSOL process working directory. ``relative_tolerance`` changes the drying solver of a replay; a
+    campaign case leaves it out.
     """
     if isinstance(cores_per_case, bool) or not isinstance(cores_per_case, int) or cores_per_case < 1:
         message = f"cores_per_case must be a positive integer, got {cores_per_case!r}."
@@ -174,7 +182,7 @@ def build_comsol_command(
         "-job",
         COMSOL_JOB_TAG,
         *_save_arguments(config),
-        *_comsol_parameter_arguments(config, scalar_entries),
+        *_comsol_parameter_arguments(config, scalar_entries, relative_tolerance),
         "-np",
         str(cores_per_case),
         "-batchlog",

@@ -5,9 +5,9 @@ Responsibilities:
     memory length, as windows of one step each, cut where a step or the memory ends
   - Run the windows through the one autonomous rollout, each continuing the state and the hidden state of the window before
     it, or without a hidden state where the variant erases the memory
-  - Continue each variant after its case until its own drying time, through the one continuation of the Evaluation
+  - Continue each variant after its case until its own drying time and COMSOL's last full hour, through the continuation of the Evaluation
   - Reduce each variant and case to one row: state errors on the common full hours in Train scales, moisture error of the wettest grain
-    at the last of them, drying time and practical measures of its own course, validity with the count of invalid states, cost
+    as the run score takes it, drying time and practical measures of its own course, validity with the count of invalid states, cost
   - Measure the step-doubling difference of a case, one 2 h step against two 1 h steps from the same state
   - Write one JSON per call, named after its variants, with the identity of run, checkpoint, code and Dataset and the rows
 
@@ -76,7 +76,7 @@ def plan_variant(
     Each entry continues where the one before it stopped. Without ``UNTIL`` its step runs as far as it fits into the case, and
     ``end=STEP`` is a last such entry, so ``4,end=1`` covers with 1 h steps what 4 h steps leave of a case. ``1,memory=16``
     drops the hidden state every 16 h. After the case the entries it cut short go on to their ``UNTIL``, and the last one goes on
-    to the horizon, for a prediction that dries later than the case.
+    to the horizon, for a prediction that dries later than the case; so does every call of a case that ends before the first.
 
     Parameters
     ----------
@@ -98,8 +98,8 @@ def plan_variant(
     ------
     ValueError
         If the text is malformed, names an untrained step or the memory length of a network without a hidden state, the schedule
-        starts or stops an entry off its step's chain, whether or not the case has room for it, an entry with a call on the case
-        starts there off that chain, or the case ends before the first call. A step that only follows the case needs no room in it.
+        starts or stops an entry off its step's chain, whether or not the case has room for it, or an entry with a call on the case
+        starts there off that chain. A step that only follows the case needs no room in it.
 
     """
     match = _VARIANT.fullmatch(text)
@@ -147,9 +147,6 @@ def plan_variant(
             stop = start + max(0, min(end, limit) - start) // stride * stride
             beyond += cut(step_h, stride, start, stop)
             start = stop
-    if not windows:
-        msg = f"A case of {clock.extent_h:g} h ends before one step of variant {text!r}."
-        raise ValueError(msg)
     return tuple(windows), tuple(beyond)
 
 
@@ -162,7 +159,7 @@ def prepare_steps(context: inference.TransientInferenceContext, stored: StoredTr
     return prepared
 
 
-def _run_window(prepared: _PreparedSteps, window: RolloutWindow, state: torch.Tensor, hidden: object | None) -> inference.TransientRolloutResult:
+def run_window(prepared: _PreparedSteps, window: RolloutWindow, state: torch.Tensor, hidden: object | None) -> inference.TransientRolloutResult:
     """Run one window from ``state`` and ``hidden``; the rollout's stop leaves its last state non-finite, as evidence or uncomputed (NaN)."""
     hidden = None if window.fresh else hidden
     return rollout.roll_window(prepared[window.step_h], origin=window.origin, calls=window.calls, state=state, hidden=hidden)
@@ -172,13 +169,16 @@ def rollout_variant(prepared: _PreparedSteps, windows: Sequence[RolloutWindow]) 
     """
     Roll one case through ``windows``, each from the state the one before it reached, up to the first that ends non-finite.
 
-    The result ends with that window; its timing sums calls and seconds and names the step of the first window.
+    The result ends with that window; its timing sums calls and seconds and names the step of the first window. Without a window it
+    is the initial state alone.
     """
+    if not windows:
+        return rollout.start_alone(next(iter(prepared.values())))
     initial = state = prepared[windows[0].step_h].reference_states[:, 0]
     hidden: object | None = None
     results: list[inference.TransientRolloutResult] = []
     for window in windows:
-        results.append(_run_window(prepared, window, state, hidden))
+        results.append(run_window(prepared, window, state, hidden))
         # A copy made outside inference mode is an ordinary tensor, which the next request can admit.
         state, hidden = results[-1].states[:, -1].clone(), results[-1].final_hidden
         if not state.isfinite().all():
@@ -214,7 +214,7 @@ def _step_doubling_difference(prepared: _PreparedSteps, scales: np.ndarray) -> f
     for index in range(prepared[coarse_h].case.transition_count):
         state, shared = prepared[coarse_h].reference_states[:, index], hidden
         for window in (RolloutWindow(coarse_h, index, 1, fresh=False), RolloutWindow(fine_h, 2 * index, 2, fresh=False)):
-            result = _run_window(prepared, window, state, shared)
+            result = run_window(prepared, window, state, shared)
             if not result.states[:, -1].isfinite().all():
                 return None
             ends[window.step_h].append(result.states[:, -1])
@@ -237,10 +237,11 @@ def case_rows(
     context : TransientInferenceContext
         Loaded network of the run.
     stored : StoredTransientCase
-        Stored case on the Evaluation grid.
+        Stored case on the full canonical grid, to which the inference service restores every state.
     plans : Mapping[str, tuple[Sequence[RolloutWindow], Sequence[RolloutWindow]]]
         Windows of every named variant on the case and after it (:func:`plan_variant`). The full hours all of them reach on the
-        case are the common hours every error is taken on; those after it serve only the drying time and practical measures.
+        case are the common hours the state errors are taken on; those after it serve the moisture error, the drying time and the
+        practical measures.
     completion : Mapping[str, Any]
         The canonical completion of the case: target limit, target moisture and reference drying time.
     conditions : domain.drying_measures.CaseConditions
@@ -249,8 +250,8 @@ def case_rows(
     Yields
     ------
     dict[str, Any]
-        Rows in variant order. A missing value is ``None``: an error of a variant with a non-finite value or without a
-        common hour, a drying time that is not reached or cannot be classified, which ``drying_status`` names, and the
+        Rows in variant order. A missing value is ``None``: a state error of a variant with a non-finite value or without a
+        common hour after the start, a drying time that is not reached or cannot be classified, which ``drying_status`` names, and the
         practical measures of a variant that turned non-finite before it reached the target.
 
     """
@@ -259,7 +260,9 @@ def case_rows(
     steps.update(step for step in _DOUBLED_STEPS_H if step in context.trained_steps_h and stored.clock.chains(step))
     prepared = prepare_steps(context, stored, steps)
     reached = {
-        label: np.concatenate([prepared[window.step_h].case.stored_positions[window.origin + 1 :][: window.calls] for window in windows])
+        label: np.concatenate(
+            [np.empty(0, np.int64), *(prepared[window.step_h].case.stored_positions[window.origin + 1 :][: window.calls] for window in windows)]
+        )
         for label, (windows, _beyond) in plans.items()
     }
     common_hours = np.arange(0, stored.clock.count, domain.time_axis.steps_in(1.0, stored.stored_interval_h, label="one hour"))
@@ -284,21 +287,17 @@ def case_rows(
             result,
             times,
             ((prepared[window.step_h], window.origin + call, window.fresh and call == 0) for window in beyond for call in range(window.calls)),
-            static=stored.static,
-            scalars=stored.scalars,
+            stored=stored,
             target_wet_basis=completion["target_moisture_wb"],
             target_fraction_limit=completion["target_wet_fraction_limit"],
             conditions=conditions,
         )
         drying_time, (status, status_time) = target["predicted_time_to_target"], target_status(target, "predicted")
         course, planned = target["predicted_course"], reached[label].size  # a variant that ends early lacks the later windows whole
-        limit, wet_tail, errors = completion["target_wet_fraction_limit"], None, [None] * len(STATE_ORDER)
-        common = 1 + np.flatnonzero(np.isin(reached[label], common_hours))  # rows of the variant's states; a lost variant ends before its last ones
-        if common.size and common[-1] < len(result.predicted):
-            predicted, compared = result.predicted[common], stored.states[common_hours]
-            wet_tail = rollout.wet_tail_error_points(compared[-1], predicted[-1], static=stored.static, scalars=stored.scalars, limit=limit)
-            if validity["status"] != validity_contract.NONFINITE:
-                errors = _scaled_rmse(torch.from_numpy(predicted), torch.from_numpy(compared), scales).tolist()
+        errors: list[float | None] = [None] * len(STATE_ORDER)
+        common = 1 + np.flatnonzero(np.isin(reached[label], common_hours))  # rows of the variant's states
+        if common.size and validity["status"] != validity_contract.NONFINITE:
+            errors = _scaled_rmse(torch.from_numpy(result.predicted[common]), torch.from_numpy(stored.states[common_hours]), scales).tolist()
         yield {
             "variant": label,
             "case_id": stored.package_case_id,
@@ -309,7 +308,7 @@ def case_rows(
             "drying_time_error_h": None if drying_time is None or reference_time is None else drying_time - reference_time,
             "drying_status": status,
             "drying_status_h": status_time,
-            "wet_tail_error_points": wet_tail,
+            **{f"moisture_error_{name}": value for name, value in target["moisture_error"].items()},
             "outside_bounds_since_h": course["outside_bounds_time"],
             "invalid_state_count": course["invalid_state_count"] + planned - course["expected_state_count"],
             "expected_state_count": planned,
@@ -354,7 +353,7 @@ def build_rollout_variants(run_dir: Path | str, variants: Sequence[str], *, devi
         _training, grid = artifact_transient.resolve_transient_artifact_spatial_representations(completed)
         storage_root = common.paths.get_storage_root().resolve()
         device = learning.device.resolve_device(device_policy, path="device_policy").device
-        opened = artifact_transient.load_role_datasets(role, storage_root=storage_root, spatial_representation=grid, time_step_h=step.time_step_h)
+        opened = artifact_transient.load_role_datasets(role, storage_root=storage_root, spatial_representation=grid)
         planned = []
         rows: list[dict[str, Any]] = []
         try:
@@ -363,9 +362,7 @@ def build_rollout_variants(run_dir: Path | str, variants: Sequence[str], *, devi
                 horizon = spec.dataset.configured_regular_horizon
                 planned.append((spec, {text: plan_variant(completed, text, clock, horizon) for text in variants}))
             sources = artifact_plan.generation_case_sources(role, task=_TASK, storage_root=storage_root)
-            context = learning.inference.transient.build_transient_inference_context(
-                completed=completed, device=device, evaluation_spatial_shape=grid.represented_shape
-            )
+            context = learning.inference.transient.build_transient_inference_context(completed=completed, device=device)
             for spec, plans in planned:
                 stored, case_id = spec.dataset.read_stored_case(spec.package_case_id), spec.package_case_id
                 canonical, _runtime = artifact_transient.canonical_case_evidence(

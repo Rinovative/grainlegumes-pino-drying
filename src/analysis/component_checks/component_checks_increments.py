@@ -4,11 +4,11 @@ Responsibilities:
   - Fit the transient scaling on Train cases through the maintained scaling service, whichever membership is shown
   - Accumulate per-channel RMS, quantiles, exact zeros, and the share of the group-weighted state loss
   - Tabulate the stored intervals of every case's stored clock with a uniformity flag
-  - Scan transient reference cases once for the spectral, stride, increment, and time-step tables,
+  - Scan transient reference cases once for the spectral, increment, and time-step tables,
     the increments at one declared model step over every pair origin
 
 Design principles:
-  - Scaling, increments, loss, and stride views reuse the training services unchanged
+  - Scaling, increments, and loss reuse the training services unchanged
   - The scaling fit reads each selected stored case once, independent of the model step
   - Every count is exact; only the quantiles come from a fixed logarithmic histogram
   - Statistics describe targets only: they show how the group weights balance the channels
@@ -67,8 +67,6 @@ class TransientComponentTables:
     ----------
     spectral : pandas.DataFrame
         :func:`component_checks_spectral.transient_truncation_errors` of every case.
-    stride : pandas.DataFrame
-        :func:`component_checks_spectral.stride_floor` of every case.
     increments : pandas.DataFrame
         :func:`scaled_increment_statistics` over all cases at the scan's model step.
     time_steps : pandas.DataFrame
@@ -77,7 +75,6 @@ class TransientComponentTables:
     """
 
     spectral: pd.DataFrame
-    stride: pd.DataFrame
     increments: pd.DataFrame
     time_steps: pd.DataFrame
 
@@ -228,7 +225,7 @@ def scan_transient_cases(
     settings: pd.DataFrame,
 ) -> TransientComponentTables:
     """
-    Evaluate the spectral, stride, increment, and time-step checks in one pass over cases.
+    Evaluate the spectral, increment, and time-step checks in one pass over cases.
 
     Parameters
     ----------
@@ -248,7 +245,6 @@ def scan_transient_cases(
 
     """
     spectral_rows: list[pd.DataFrame] = []
-    stride_rows: list[pd.DataFrame] = []
     times: dict[str, np.ndarray] = {}
 
     def scaled() -> Iterable[Tensor]:
@@ -257,19 +253,13 @@ def scan_transient_cases(
             spectral_rows.append(
                 spectral.transient_truncation_errors(case, scaling=scaling, spatial_stride=spatial_stride, time_step_h=time_step_h, settings=settings)
             )
-            stride_rows.append(spectral.stride_floor(case, time_step_h=time_step_h))
             times[case.case_id] = case.time_hours
             step_stride = spectral.model_step_stride(case, time_step_h)
             states = spectral.strided_states(case, spatial_stride).to(scaling.dtype)
             yield scaling.encode_delta(states[step_stride:] - states[:-step_stride])
 
     channels = tuple(field.name for field in datasets.contracts.transient.TRANSIENT_STEP_CONTRACT.dynamic_state)
-    loss = learning.losses.factory.build_data_loss(domain.tasks.registry.get_task(_TASK_ID), "mse")
+    loss = learning.losses.factory.build_data_loss(domain.tasks.registry.get_task(_TASK_ID))
     loss.set_scaling(scaling)
     increments = scaled_increment_statistics(scaled(), channels=channels, loss=loss)
-    return TransientComponentTables(
-        spectral=pd.concat(spectral_rows, ignore_index=True),
-        stride=pd.concat(stride_rows, ignore_index=True),
-        increments=increments,
-        time_steps=time_step_table(times),
-    )
+    return TransientComponentTables(spectral=pd.concat(spectral_rows, ignore_index=True), increments=increments, time_steps=time_step_table(times))

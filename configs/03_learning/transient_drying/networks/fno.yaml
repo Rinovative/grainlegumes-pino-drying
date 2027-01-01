@@ -1,0 +1,19 @@
+# Role: the FNO of transient_drying, a complete supervised experiment; states only what differs from base.yaml and the FNO defaults. Edit: freely; the run folder's name follows the values.
+
+model:
+  kind: fno  # Architecture family; its params below are interpreted by that family.
+  params:
+    n_modes: [64, 102]  # Fourier modes retained along each spatial axis, ordered [Y, X], 1.6 times as many along the 1.2 m as along the 0.75 m; higher values increase spectral capacity and cost.
+    hidden_channels: 64  # Width of the hidden feature representation.
+    n_layers: 3  # Number of Fourier layers; affects capacity and compute.
+
+optimizer:
+  lr: 3.9e-4  # Initial learning rate.
+
+training:
+  memory_batch: 16  # Transitions computed at once in the normal part; gradients accumulate up to k, so it changes only floating-point rounding, never the science.
+  rollout:
+    memory_batch: 1  # One rollout window at a time; two exceed 48 GB on the full grid.
+
+task: transient_drying  # Selects the task contract and its compatible data, model and loss validation.
+base: ../base.yaml  # Shared task settings; every value set in this file overrides them.

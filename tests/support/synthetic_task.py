@@ -4,6 +4,7 @@ Responsibilities:
   - Construct an unregistered three-input/two-output TaskSpec and steady-source provenance
   - Describe an artificial steady Dataset the way metadata admission summarizes it
   - Build an admitted split payload of either task over synthetic Dataset identities
+  - Serve indexable items to a loader that a unit sampler drives
 
 Design principles:
   - Neutral fields expose hardcoded task assumptions; provenance uses deterministic case-bound
@@ -18,11 +19,25 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from torch.utils.data import Dataset
+
 from src import common, domain
 from src.datasets.contracts import dataset_contracts_identity as dataset_identity
 from src.datasets.contracts import dataset_contracts_partition as partition_contract
 from src.datasets.contracts import dataset_contracts_views as views
 from src.datasets.packages import dataset_packages_reproduction as reproduction
+
+
+class UnitItems(Dataset[Any]):
+    """Serve the ``(index, grid)`` pairs of a unit sampler from indexable items, the same ones on every grid."""
+
+    def __init__(self, items: Any) -> None:
+        """Keep the items."""
+        self.items = items
+
+    def __getitem__(self, pair: tuple[int, int]) -> Any:
+        """Return the item a pair names."""
+        return self.items[pair[0]]
 
 
 def build_synthetic_selection_provenance(
@@ -219,7 +234,6 @@ def build_synthetic_task() -> domain.tasks.spec.TaskSpec:
         normalization_axes=(0, 2, 3),
         preprocessing=spec.PreprocessingSpec(normalization=spec.TRAIN_SCALING_KIND, fit_split="train"),
         reference_floors=(spec.ReferenceFloorSpec("response_a", 1.0e-6), spec.ReferenceFloorSpec("response_b", 1.0e-6)),
-        data_losses=("mse",),
         default_metrics=(
             spec.MetricSpec(
                 id="normalized_group_macro_rmse",

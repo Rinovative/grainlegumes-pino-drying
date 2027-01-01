@@ -4,13 +4,15 @@ Experiment configuration, execution, tracking, and tuning services.
 Provides:
 - config: strict defaults and YAML configuration resolution
 - console: persistent line-oriented experiment lifecycle reporting
-- identity: exact parent metadata and read-only child navigation
+- identity: saved source, config and Dataset evidence of a run
+- memory: memory batches that fit the card
 - notebook_support: read-only notebook context and presentation preparation
+- rate_test: short training of one config with a rising learning rate
 - registry: one run directory per experiment identity
 - run: experiment lifecycle, identity, persistence, and resume
 - source_binding: the frozen source tree in which an experiment unit last ran
 - tracking: W&B observer lifecycle and metric publication
-- tuning: search-space and Optuna-study services
+- tuning: search spaces and the Optuna studies over them
 """
 
 from __future__ import annotations
@@ -22,8 +24,10 @@ if TYPE_CHECKING:
     from . import config, tuning
     from . import experiments_console as console
     from . import experiments_notebook_support as notebook_support
+    from . import experiments_rate_test as rate_test
     from . import experiments_run as run
     from . import experiments_run_identity as identity
+    from . import experiments_run_memory as memory
     from . import experiments_run_registry as registry
     from . import experiments_run_source_binding as source_binding
     from . import experiments_tracking as tracking
@@ -33,7 +37,9 @@ _MODULES = {
     "config": "config",
     "console": "experiments_console",
     "identity": "experiments_run_identity",
+    "memory": "experiments_run_memory",
     "notebook_support": "experiments_notebook_support",
+    "rate_test": "experiments_rate_test",
     "registry": "experiments_run_registry",
     "run": "experiments_run",
     "source_binding": "experiments_run_source_binding",
@@ -44,7 +50,9 @@ __all__ = [
     "config",
     "console",
     "identity",
+    "memory",
     "notebook_support",
+    "rate_test",
     "registry",
     "run",
     "source_binding",

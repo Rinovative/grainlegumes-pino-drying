@@ -2,7 +2,7 @@
 
 Responsibilities:
   - Read off the installed neuraloperator spectral layer which Fourier coefficients it keeps
-  - Apply the models' symmetric zero domain padding before truncation and remove it after, and compare zeros with two other fills
+  - Apply the models' zero domain padding before truncation and remove it after, and compare zeros with two other fills
   - Tabulate relative and edge-band truncation errors over mode counts, paddings, and maintained mode pairs
   - Diagnose how well the modes of one padded layer can represent the targets directly: the best approximation inside the field,
     per case for mode pairs along and across the flow
@@ -11,10 +11,10 @@ Responsibilities:
   - Encode steady cases and drying transitions as a network sees and learns them
 
 Design principles:
-  - The kept set comes from the installed SpectralConv itself; padding mirrors its DomainPadding
+  - The kept set comes from the installed SpectralConv itself; the padding is that of the built networks
   - Both Fourier checks are diagnoses, no limits of a network: it truncates lifted features, not the raw fields, and its skip
     connections and nonlinearities can carry and create higher frequencies
-  - Stride views come from the Dataset contract's index rule, never a second one
+  - Stride views and their restoration are those of the inference service, never a second one
   - Transient increments are the pairs of one declared model step on the case's stored clock
 
 This module does NOT:
@@ -25,7 +25,7 @@ Notes:
   Kept set of n_modes = (m_y, m_x) on a padded (n_y, n_x) grid, as neuralop 2.0 has it:
     y, full FFT after fftshift: frequencies -(m_y // 2) .. m_y // 2 - 1 + m_y % 2
     x, rFFT on the last axis: indices 0 .. m_x // 2, i.e. m_x // 2 + 1 coefficients
-  Padding: round(p n) zero cells per side and axis (DomainPadding, F.pad mode "constant").
+  Padding: zero nodes up to a box 1 + 2 p times as long as the bed, in whole intervals (``box_margins`` of the model factory).
   Fields are normalised as in training (steady out-normaliser, transient state encoding and
   increment scale, fitted on Train cases), without per-sample centring, so the jump
   from a nonzero sample mean to the zero padding counts; errors are divided by the mean
@@ -33,7 +33,7 @@ Notes:
   nearest edge. Stride floors divide the per-frame RMSE by the case's channel standard
   deviation (states) or RMS (increments) over all stored times.
   Best approximation: least squares on the field's own nodes by the real waves of the kept coefficients, with the padded
-  length N = n + 2 round(p n) as period. A layer may fill the padding freely, so this is the smallest error of one spectral
+  length N as period. A layer may fill the padding freely, so this is the smallest error of one spectral
   convolution on its own, unlike the truncation of a zero-padded field. The highest y frequency k of an even m_y is kept with
   one sign only: beside l > 0 it gives cos(k y + l x) and sin(k y + l x), never the waves with -l, so the space is no product
   of a y and an x space.
@@ -55,7 +55,7 @@ import torch
 from neuralop.layers.spectral_convolution import SpectralConv
 from torch.nn import functional
 
-from src import common, datasets, domain
+from src import common, datasets, domain, learning
 from src.learning import transient as transient_learning
 from src.learning.models import learning_models_factory as model_factory
 
@@ -75,13 +75,9 @@ MODE_COUNTS: Final = (4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 
 PADDINGS: Final = (0.0, 0.1)
 EDGE_CELLS: Final = 2
 TIME_SAMPLES: Final = 16
-STRIDES: Final = (1, 2, 4)
-# The candidates of the best approximation: every padding with the modes along (y) and across (x) the flow, in rising number of weights.
-APPROXIMATION_PADDINGS: Final = (0.0, 0.025, 0.05, 0.1, 0.2, 0.3)
-APPROXIMATION_MODES: Final = {
-    "steady_flow": ((48, 48), (64, 64), (52, 84), (96, 96), (128, 128)),
-    "transient_drying": ((20, 32), (30, 48), (40, 64), (64, 64), (60, 96)),
-}
+# The candidates of the best approximation: every padding with the plan's modes along (y) and across (x) the flow, in rising number of weights.
+APPROXIMATION_PADDINGS: Final = (0.0, 0.025, 0.06, 0.1, 0.2, 0.3)
+APPROXIMATION_MODES: Final = ((20, 32), (30, 48), (40, 64), (60, 96), (80, 128))
 APPROXIMATION_ORIGINS: Final = 4
 BASIS_CUTOFF: Final = 1e-6
 # The fills of the domain padding under their PyTorch names, the models' zeros first.
@@ -116,11 +112,11 @@ def kept_mode_share(shape: tuple[int, int], modes: ModePair) -> Tensor:
 def truncate_to_modes(field: Tensor, modes: ModePair, *, padding: float, fill: str = "zeros") -> Tensor:
     """Pad ``[..., y, x]`` with one of :data:`PADDING_FILLS`, by default the models' zeros, keep the layer's Fourier modes, and crop back."""
     height, width = field.shape[-2:]
-    pad_y, pad_x = round(padding * height), round(padding * width)
-    padded = functional.pad(field, (pad_x, pad_x, pad_y, pad_y), mode=PADDING_FILLS[fill])
+    (above, below), (left, right) = (model_factory.box_margins(points, padding) for points in (height, width))
+    padded = functional.pad(field, (left, right, above, below), mode=PADDING_FILLS[fill])
     spectrum = torch.fft.rfftn(padded, dim=(-2, -1)) * kept_mode_share((padded.shape[-2], padded.shape[-1]), modes)
     restored = torch.fft.irfftn(spectrum, s=padded.shape[-2:], dim=(-2, -1))
-    return restored[..., pad_y : pad_y + height, pad_x : pad_x + width]
+    return restored[..., above : above + height, left : left + width]
 
 
 def _orthonormal(vectors: Tensor) -> Tensor:
@@ -138,7 +134,8 @@ def _layer_basis(shape: tuple[int, int], modes: tuple[int, int], padding: float)
     their products. ``crest`` ``[y, c]`` holds what the y frequency kept with one sign adds to ``along``; of its products with
     ``across`` the layer reaches only the combinations ``edge`` ``[c * b, d]``.
     """
-    periods = (shape[0] + 2 * round(padding * shape[0]), shape[1] + 2 * round(padding * shape[1]))
+    height, width = shape
+    periods = (height + sum(model_factory.box_margins(height, padding)), width + sum(model_factory.box_margins(width, padding)))
     kept = kept_mode_share(periods, modes) == 1.0
     rows = torch.fft.fftfreq(periods[0], d=1.0 / periods[0], dtype=torch.float64).round()[kept.any(dim=1)]
     paired = torch.isin(-rows, rows)
@@ -211,7 +208,7 @@ def truncation_errors(
     variation = centred.square().mean(dim=(0, -2, -1))
     rows: list[dict[str, object]] = []
     for padding in paddings:
-        height, width = (size + 2 * round(padding * size) for size in shape)
+        height, width = (size + sum(model_factory.box_margins(size, padding)) for size in shape)
         candidates: list[tuple[str, str | None, ModePair]] = [
             *(("y", None, (count, None)) for count in mode_counts if count < height),
             *(("x", None, (None, count)) for count in mode_counts if count // 2 + 1 < width // 2 + 1),
@@ -243,12 +240,12 @@ def truncation_errors(
 
 def maintained_mode_settings(task: str) -> pd.DataFrame:
     """
-    Inventory the ``[Y, X]`` mode counts and domain padding of maintained experiments.
+    Inventory the ``[Y, X]`` mode counts and domain padding of the network files.
 
     Returns
     -------
     pandas.DataFrame
-        One row per experiment (Optuna studies search their modes): ``config``,
+        One row per network (the Optuna studies vary its modes): ``config``,
         ``model``, ``modes_y``, ``modes_x`` (FNO/RNO ``n_modes``, U-NO/U-RNO
         ``modes_y``/``modes_x`` of its first layer) and ``domain_padding``,
         each over the model kind's defaults as the architecture label reads them.
@@ -256,7 +253,7 @@ def maintained_mode_settings(task: str) -> pd.DataFrame:
     """
     rows: list[dict[str, object]] = []
     for item in sources.iter_maintained_configs(task):
-        if item.kind != "experiment":
+        if item.kind != "network":
             continue
         kind = item.config["model"]["kind"]
         params = {**model_factory.model_defaults(kind), **item.config["model"].get("params", {})}
@@ -291,9 +288,7 @@ def encoded_steady(reference: SteadyReference, *, train: SteadyReference) -> tup
     spatial_view = datasets.contracts.grid.resolve_spatial_representation(grid_shape, 1).view_evidence()
     scaling = normalization.fit_steady_scaling(
         ({"x": inputs, "y": outputs} for inputs, outputs in zip(train.inputs, train.outputs, strict=True)),
-        preprocessing=normalization.preprocessing_spec(
-            normalization.STEADY_TASK, spatial_view=spatial_view, flow_reference="pressure", inlet_pressure="inlet_row"
-        ),
+        preprocessing=normalization.preprocessing_spec(normalization.STEADY_TASK, spatial_view=spatial_view, flow_reference="pressure"),
         dataset_identity={"dataset_id": train.dataset_id, "membership": train.membership},
         train_membership_digest=common.serialization.canonical_json_sha256(list(train.case_ids)),
     )
@@ -348,15 +343,9 @@ def steady_truncation_errors(reference: SteadyReference, settings: pd.DataFrame,
     return pd.concat(frames, ignore_index=True)
 
 
-def stride_view(field: Tensor, stride: int) -> Tensor:
-    """Return the endpoint-preserving ``[..., y, x]`` view the transient runtime builds for ``spatial_stride``."""
-    representation = datasets.contracts.grid.resolve_spatial_representation((field.shape[-2], field.shape[-1]), stride)
-    return field[..., list(representation.y_indices), :][..., list(representation.x_indices)]
-
-
 def strided_states(case: TransientReferenceCase, spatial_stride: int) -> Tensor:
-    """Return the float32 case states ``[time, channel, y, x]`` in one stride view."""
-    return torch.stack([stride_view(torch.from_numpy(case.states[name]), spatial_stride) for name in case.states], dim=1).to(torch.float32)
+    """Return the float32 case states ``[time, channel, y, x]`` at the training points of ``spatial_stride``."""
+    return torch.stack([torch.from_numpy(values) for values in sources.at_stride(case, spatial_stride).states.values()], dim=1).to(torch.float32)
 
 
 def model_step_stride(case: TransientReferenceCase, time_step_h: float) -> int:
@@ -408,9 +397,9 @@ def transient_truncation_errors(
     ).assign(case=case.case_id)
 
 
-def approximation_errors(samples: Mapping[str, Tensor], names: Sequence[str], *, task: str) -> pd.DataFrame:
+def approximation_errors(samples: Mapping[str, Tensor], names: Sequence[str]) -> pd.DataFrame:
     """
-    Tabulate per case the best approximation of its fields over the mode pairs of a task and :data:`APPROXIMATION_PADDINGS`.
+    Tabulate per case the best approximation of its fields over :data:`APPROXIMATION_MODES` and :data:`APPROXIMATION_PADDINGS`.
 
     Parameters
     ----------
@@ -419,8 +408,6 @@ def approximation_errors(samples: Mapping[str, Tensor], names: Sequence[str], *,
         :func:`increment_targets`.
     names : Sequence[str]
         Channel names.
-    task : str
-        Key of :data:`APPROXIMATION_MODES`.
 
     Returns
     -------
@@ -429,7 +416,7 @@ def approximation_errors(samples: Mapping[str, Tensor], names: Sequence[str], *,
         the share of the target's variation that the modes alone do not represent.
 
     """
-    pairs = [(f"{modes_y} x {modes_x}", (modes_y, modes_x)) for modes_y, modes_x in APPROXIMATION_MODES[task]]
+    pairs = [(f"{modes_y} x {modes_x}", (modes_y, modes_x)) for modes_y, modes_x in APPROXIMATION_MODES]
     options: dict[str, Any] = {"mode_counts": (), "paddings": APPROXIMATION_PADDINGS, "mode_pairs": pairs}
     rows = pd.concat([truncation_errors(fields, names, **options).assign(case=case) for case, fields in samples.items()])
     table = rows.rename(columns={"config": "modes"}).pivot_table(index="case", columns=["modes", "padding"], values="best_l2", aggfunc="max")
@@ -469,51 +456,38 @@ def encoded_transitions(case: TransientReferenceCase, *, scaling: TrainScaling, 
     return inputs, scaling.encode_delta(increment_targets(case, time_step_h=time_step_h).to(scaling.dtype))
 
 
-def stride_floor(case: TransientReferenceCase, *, time_step_h: float) -> pd.DataFrame:
+def stride_floor(case: TransientReferenceCase, *, time_steps_h: Sequence[float]) -> pd.DataFrame:
     """
-    Tabulate the bilinear full-grid reconstruction error of each :data:`STRIDES` view of one case.
+    Tabulate the full-grid reconstruction error of each :data:`component_checks_sources.TRAINING_GRIDS` view of one case.
 
     Returns
     -------
     pandas.DataFrame
-        Rows with ``case``, ``stride``, ``quantity`` (``state`` or
-        ``increment``, the latter over every pair of the model step ``time_step_h``),
-        ``field``, ``status`` and ``max_normalized_rmse``, the maximum over stored
-        times. A stride that does not tile the grid exactly is refused by the grid
-        contract and reported with NaN.
+        Rows with ``case``, ``stride``, ``step_h``, ``field`` and ``max_normalized_rmse``, the maximum over stored times. ``step_h`` zero stands
+        for the states themselves, every step of ``time_steps_h`` for the changes over it from every stored start; a case shorter than a step
+        has no row for it.
 
     Notes
     -----
-    The floor applies only to evaluation on the full grid.
+    Predictions of a stride run are restored to the full grid the same way, grain water per dry mass, so this is the error such a run keeps
+    there with a perfect network. The changes are those between two restored states, as in a rollout; a single step from a stored state keeps
+    the error of the states.
 
     """
-    step_stride = model_step_stride(case, time_step_h)
-    shape = next(iter(case.states.values())).shape[-2:]
-    quantities = ("state", "increment")
+    grid, density = learning.inference.grid, torch.from_numpy(case.static["rho_bu_dry"])
+    lags = {0.0: 0, **{step_h: domain.time_axis.step_stride(step_h, case.stored_interval_h) for step_h in time_steps_h}}
     rows: list[dict[str, object]] = []
-    for stride in STRIDES:
-        try:
-            representation = datasets.contracts.grid.resolve_spatial_representation((shape[0], shape[1]), stride)
-        except ValueError as error:
-            refused = {"case": case.case_id, "stride": stride, "status": f"refused: {error}", "max_normalized_rmse": math.nan}
-            rows.extend({**refused, "quantity": quantity, "field": name} for quantity in quantities for name in case.states)
-            continue
+    for stride in sources.TRAINING_GRIDS:
+        view = datasets.contracts.grid.resolve_spatial_representation((density.shape[0], density.shape[1]), stride)
         for name, values in case.states.items():
-            states = torch.from_numpy(values)[:, None]
-            for quantity in quantities:
-                channel = states if quantity == "state" else states[step_stride:] - states[:-step_stride]
-                view = channel[..., list(representation.y_indices), :][..., list(representation.x_indices)]
-                rebuilt = view if stride == 1 else functional.interpolate(view, size=shape, mode="bilinear", align_corners=True)
-                rmse = (rebuilt - channel).square().mean(dim=(-3, -2, -1)).sqrt()
-                scale = float(channel.std() if quantity == "state" else channel.square().mean().sqrt())
-                rows.append(
-                    {
-                        "case": case.case_id,
-                        "stride": stride,
-                        "quantity": quantity,
-                        "field": name,
-                        "status": "admissible",
-                        "max_normalized_rmse": float(steady.relative_to(float(rmse.max()), scale)),
-                    }
-                )
+            states, dry = torch.from_numpy(values), density if name in ("w_surf", "w_int") else None
+            for step_h, lag in lags.items():
+                if lag >= case.time_hours.size:
+                    continue
+                channel = states[lag:] - states[:-lag] if lag else states
+                rebuilt = grid.restore_full_grid(grid.at_grid_points(channel, view), view, density=dry)
+                rmse = (rebuilt - channel).square().mean(dim=(-2, -1)).sqrt()
+                scale = float(channel.square().mean().sqrt() if lag else channel.std())
+                error = float(steady.relative_to(float(rmse.max()), scale))
+                rows.append({"case": case.case_id, "stride": stride, "step_h": step_h, "field": name, "max_normalized_rmse": error})
     return pd.DataFrame(rows)

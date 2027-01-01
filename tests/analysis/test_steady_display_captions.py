@@ -176,14 +176,14 @@ def test_every_case_map_names_the_display_case_number_its_dataset_and_the_compar
     frame, _grid = steady_frame(tmp_path)
     frame.rows["source_case_id"] = ["case_0577", "case_0578"]  # the generation case IDs of the display cases 1 and 2
     samples = _PLOTS.samples_outliers
-    named = dataset_cuts.DisplayFrames({"lentil, ID": frame}, {"lentil, ID": ("lentil, ID", "FNO · B · seed 9")})
+    named = dataset_cuts.DisplayFrames({"lentil, ID": frame}, {"lentil, ID": ("lentil, ID", "FNO · seed 9")})
     models = _models_of({"A": frame, "B": _peer(frame), "C": _peer(frame)}, "ID")
     comparison = samples.plot_pressure_velocity_comparison(datasets=models, models=("A", "B"), row_position=1)
     for figure, suffix in (
-        (samples.plot_sample_prediction_overview(datasets=named, row_position=1), " (FNO · B · seed 9)"),
+        (samples.plot_sample_prediction_overview(datasets=named, row_position=1), " (FNO · seed 9)"),
         (samples.plot_sample_prediction_overview(datasets={"lentil, ID": frame}, row_position=1), ""),
-        (samples.plot_linked_outlier_cases(datasets=named, channel="p", selection_index=0), " (FNO · B · seed 9)"),
-        (samples.plot_permeability_error_overlay(datasets=named, row_position=1), " (FNO · B · seed 9)"),
+        (samples.plot_linked_outlier_cases(datasets=named, channel="p", selection_index=0), " (FNO · seed 9)"),
+        (samples.plot_permeability_error_overlay(datasets=named, row_position=1), " (FNO · seed 9)"),
         (comparison, " (A vs B)"),
         (samples.plot_pressure_velocity_comparison(datasets=models, row_position=1), ""),
     ):

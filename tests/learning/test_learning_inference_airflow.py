@@ -3,8 +3,8 @@
 Responsibilities:
   - Check that the steady model loader admits model and Train scaling without any split or Dataset, for steady runs of the
     present model code only
-  - Check that the service predicts a steady case exactly as the steady artifact generator does, on the full grid
-    whatever the training stride
+  - Check that the service predicts a steady case exactly as the steady artifact generator does, with the network at
+    its training points and the restored fields on the full grid
   - Check that a batch of picks is admitted and Train-checked once and yields the one-pick results in pick order
   - Check the relative L2 per field against an independent formula, including a reference below its floor
   - Check that a transient case yields CPU float32 u, v, p arrays whose reference is the case's own COMSOL airflow
@@ -183,7 +183,6 @@ def _steady_context(
     model: nn.Module | None = None,
     outputs: tuple[str, ...] | None = None,
     flow_reference: str = "pressure",
-    inlet_pressure: str = "inlet_row",
 ) -> learning.inference.context.SteadyModelContext:
     """Return a steady model whose Train scaling binds the published Train Dataset and was fitted at ``stride``."""
     effective = datasets.contracts.grid.resolve_spatial_view(_CANONICAL, stride)
@@ -195,7 +194,6 @@ def _steady_context(
         membership_digest="a" * 64,
         dataset_identity=train_dataset,
         flow_reference=flow_reference,
-        inlet_pressure=inlet_pressure,
     )
     return learning.inference.context.SteadyModelContext(
         run_name="airflow-fixture",
@@ -294,6 +292,10 @@ def test_steady_model_loads_without_split_or_dataset(tmp_path: Path, monkeypatch
         tuple(_STEADY.input_names),
         tuple(_STEADY.output_names),
     )
+    completed["last_checkpoint"] = {"model_state_dict": {name: torch.full_like(value, 7.0) for name, value in model.state_dict().items()}}
+    last = context.load_steady_model(run_dir=tmp_path / "run", device_resolution=resolution, checkpoint="last", stride=1)
+    assert (loaded.stride, last.stride) == (None, 1)
+    assert all(bool((value == 7.0).all()) for value in last.model.state_dict().values())
     for task, digest, match in (("transient_drying", None, "steady_flow runs only"), ("steady_flow", "0" * 64, "implementation changed")):
         refused = _completed_run(model, task=task, model_sha256=digest)
         monkeypatch.setattr(experiments.run, "validate_evaluable_run", lambda _run_dir, run=refused: run)
@@ -302,20 +304,18 @@ def test_steady_model_loads_without_split_or_dataset(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("stride", "flow_reference", "inlet_pressure"),
-    [(1, "pressure", "inlet_row"), (3, "permeability", "full_height")],
-)
+@pytest.mark.parametrize(("stride", "flow_reference"), [(1, "pressure"), (3, "permeability")])
 def test_steady_case_prediction_equals_the_artifact_generator_on_the_full_grid(
-    airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stride: int, flow_reference: str, inlet_pressure: str
+    airflow_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch, stride: int, flow_reference: str
 ) -> None:
     """
     The service and the steady artifact generator predict one Train-Dataset case identically on the full grid at any stride and reference.
 
-    Both feed the network the inlet form its scaling was fitted with: the same profile on every row, or on the inlet row alone.
+    Both feed the network the case's training points only, with the inlet profile on every row. The restored fields
+    hold the decoded output of the linear model there and are bilinear between them.
     """
     monkeypatch.setenv("PROJECT_ROOT", str(airflow_storage["steady_project"]))
-    steady = _steady_context(airflow_storage["train_dataset"], stride=stride, flow_reference=flow_reference, inlet_pressure=inlet_pressure)
+    steady = _steady_context(airflow_storage["train_dataset"], stride=stride, flow_reference=flow_reference)
     fed: list[torch.Tensor] = []
     steady.model.register_forward_pre_hook(lambda _module, args: fed.append(args[0][0, _STEADY.input_names.index("p_in_bc")]))
 
@@ -336,8 +336,16 @@ def test_steady_case_prediction_equals_the_artifact_generator_on_the_full_grid(
     assert torch.equal(result.prediction, case["prediction"][0][order])
     assert torch.equal(result.reference, case["y"][0][order])
     assert torch.equal(result.error, result.prediction - result.reference)
-    assert len(fed) == 2
-    assert [torch.equal(field, field[:1].expand_as(field)) for field in fed] == [inlet_pressure == "full_height"] * 2
+    points = datasets.contracts.grid.resolve_spatial_view(_CANONICAL, stride)
+    assert [tuple(field.shape) for field in fed] == [points] * 2
+    assert all(torch.equal(field, field[:1].expand_as(field)) for field in fed)
+    training_inputs = case["x"][:, :, ::stride, ::stride]
+    reference = steady.scaling.state_reference(training_inputs)
+    with torch.inference_mode():
+        decoded = steady.scaling.decode_state(steady.model(steady.scaling.encode_inputs(training_inputs, reference=reference)), reference=reference)
+    nodes = result.prediction[:, ::stride, ::stride]
+    assert torch.equal(nodes, decoded[0][order])
+    torch.testing.assert_close(result.prediction[:, 1, ::stride], nodes[:, 0] + (nodes[:, 1] - nodes[:, 0]) / stride)
 
 
 @pytest.mark.integration
@@ -468,7 +476,9 @@ def test_admitted_cases_stay_predictable_after_a_refused_case_and_time_warmed_ca
     assert timed.package_case_id == single.package_case_id
     assert torch.equal(timed.prediction, single.prediction)
     assert (len(single.warmed_model_seconds), len(timed.warmed_model_seconds)) == (0, 3)
-    assert all(seconds > 0.0 for seconds in (timed.cold_model_seconds, *timed.warmed_model_seconds))
+    model_seconds = (timed.cold_model_seconds, *timed.warmed_model_seconds)
+    case_seconds = (timed.cold_case_seconds, *timed.warmed_case_seconds)
+    assert all(0.0 < model < case for model, case in zip(model_seconds, case_seconds, strict=True))
 
 
 def test_run_without_airflow_outputs_is_refused_before_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

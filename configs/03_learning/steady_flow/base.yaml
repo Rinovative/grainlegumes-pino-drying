@@ -1,8 +1,8 @@
-# Role: shared defaults of every steady_flow experiment and Optuna study. Edit: rarely; a config that sets a value overrides it.
+# Role: shared defaults of every steady_flow experiment and study. Edit: rarely; a config that sets a value overrides it.
 # The code holds no default for what this file states; configs/README.md lists every key a config chain must state.
 
 training:
-  budget_epochs: 600  # Budget K in passes over the full Train set, counted in seen units (a Train subset gets the same number); validation and the physics monitor run at each 1/20 of it; ID test and OOD are never evaluated in training, only by the separate artifact step. It names the run (seed-N__ep-E__k-k__sch-S), so another budget is another run; a study trains a fraction of it.
+  length: 921600  # Train cases the run learns from, counted over all epochs and the same for every Train set and subset; the run commits exactly this number. Validation and the physics monitor run at each tenth of it; ID test and OOD are never evaluated in training, only by the separate artifact step. --length replaces it and it names the run (seed-N__n-N__k-k__sch-S), so another length is another run; the trials of a study follow reference_length in search.yaml.
   units_per_update: 16  # k, Train cases per optimizer update (one case is one unit); every case counts once per epoch.
   memory_batch: 16  # Cases computed at once; gradients accumulate up to k, so it changes only floating-point rounding, never the science.
   weight_average: null  # Decay in (0, 1) of an exponential average of the weights, validated beside the current ones at every point; the better of the two becomes the best checkpoint. null keeps none.
@@ -11,9 +11,9 @@ data:
   train_dataset: null  # Exact built Dataset ID; null needs --train-dataset.
   train_subset: null  # null trains on every Train case; a power of two N trains on the first N Train cases per ID material (learning curve).
   evaluation_batch_size: 32  # Cases per evaluation batch; memory only, metrics accumulate over the whole role.
-  spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 only for the stride comparison, and a stride that does not tile the grid is refused.
+  spatial_stride: 1  # Endpoint-preserving grid stride of training, scaling fit and checkpoint selection; 1 is the full 251 x 401 grid, 2 the half grid of 126 x 201 points, and a stride that does not tile the grid is refused.
+  coarse_shares: null  # Shares of the Train cases, drawn anew each epoch, that train on coarser grids, for example {stride_2: 0.5, stride_5: 0.2} for every 2nd and 5th stored node; the rest, the scaling fit, validation and checkpoint selection keep spatial_stride. Strides are stored ones (2, 5, 10, 25) above spatial_stride that tile the grid, shares lie in (0, 1] and sum to at most 1. null trains every case on spatial_stride.
   flow_reference: pressure  # Per-case reference the network learns the flow relative to: pressure (u, v and p over the mean inlet pressure P), or permeability (u and v also over the bed's Darcy velocity P kappa_ref / (mu L_y), and Kxx and Kyy relative to kappa_ref, so K -> cK scales u and v exactly by c).
-  inlet_pressure: inlet_row  # Where the network sees the prescribed inlet pressure: inlet_row (the profile at y = 0, zero elsewhere, as the Dataset stores it) or full_height (that profile on every row, standardized by its own Train statistics); physics loss, metrics and Dataset keep the stored field.
   mirror: true  # Reflect each drawn Train case left to right with probability one half (u and Kxy change sign), exact for the equations; validation, tests, scaling fit and artifacts never.
   material_ood_datasets: []  # Optional built Datasets whose declared OOD cases join the training Dataset's in the material-OOD role.
   num_workers: 8  # Data-loader worker processes; the loader benchmark measured 893 items/s with 8 workers against 763 with 0.
@@ -31,22 +31,21 @@ scheduler:
 
 loss:
   data:
-    kind: mse  # Group-weighted error of the Train-scaled states (pressure 1/2, velocity vector 1/2); h1 adds squared spatial-gradient errors with length scale 1 m.
-    weight: 1.0  # Multiplier on the supervised data-loss term.
+    weight: 1.0  # Multiplier on the group-weighted MSE of the Train-scaled states (pressure 1/2, velocity vector 1/2).
 
 evaluation:
   objective:
-    id: normalized_group_macro_rmse  # Metric that compares trials and checkpoints and is the study objective.
+    id: normalized_group_macro_rmse  # Metric that compares checkpoints.
 
 model:
   params:
     positional_embedding: null  # No positional embedding: x and y are explicit input channels, and an embedding grid would give one physical point different coordinates at different strides.
-    domain_padding: 0.1  # Symmetric zero padding of 10 % per side of the lifted field; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
+    domain_padding: 0.06  # Zero padding of on average 6 % of the bed length per side: a periodic box 12 % longer than the bed, 280 x 448 nodes on the full and 140 x 224 on the half grid; the fields are not periodic, and padding keeps the FFT wrap-around away from the boundaries.
     norm: null  # Normalization inside every Fourier block; null trains without one, group_norm normalizes each case over all channels and points together (one group).
     channel_mlp_expansion: 0.5  # Width of the channel MLP in every Fourier block, relative to hidden_channels.
 
 run:
-  seed: 9  # Base seed for derived data-loader, initialization, and training randomness.
+  seed: 11  # Base seed for derived data-loader, initialization, and training randomness.
   deterministic: false  # Request deterministic kernels where supported; false keeps the faster non-deterministic kernels.
   device: auto  # Requested compute device; auto selects an available supported device.
 

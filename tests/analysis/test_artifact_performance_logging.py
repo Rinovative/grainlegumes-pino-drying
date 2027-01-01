@@ -28,7 +28,6 @@ def _reporter(*, total_cases: int) -> performance.ArtifactProgressReporter:
     return performance.ArtifactProgressReporter(
         task="transient_drying",
         run="uno_example",
-        stage_label="a0",
         checkpoint_label="best",
         device=torch.device("cpu"),
         dtype="float32",

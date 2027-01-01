@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
 transient = analysis.evaluation.plots.transient
 layout = analysis.ui.plot_layout
+gif = analysis.ui.gif
 field_maps = analysis.presentation.field_maps
 FIELDS = ("T", "phi", "w_gr")
 _MAX_DECODING_ERROR_RGB = 8.0  # Euclidean RGB distance of a decoded pixel from its source; a pale-yellow-to-pink flip is about 27
@@ -523,14 +524,14 @@ def _colormap_frames() -> tuple[list[np.ndarray], dict[str, np.ndarray], tuple[s
 def _decoded_frames(frames: list[np.ndarray]) -> list[np.ndarray]:
     """Write ``frames`` through the GIF writer and return the decoded RGB frames."""
     handle = BytesIO()
-    writer = panel._HandleGifWriter(handle, panel._GIF_FPS)
+    writer = gif.HandleGifWriter(handle, gif.DEFAULT_FPS)
     writer._frames = [Image.fromarray(frame) for frame in frames]
     writer.finish()
     handle.seek(0)
     decoded = []
     with Image.open(handle) as image:
         assert image.info["loop"] == 0
-        assert image.info["duration"] == pytest.approx(1000 / panel._GIF_FPS, abs=10)
+        assert image.info["duration"] == pytest.approx(1000 / gif.DEFAULT_FPS, abs=10)
         for index in range(len(frames)):
             image.seek(index)
             decoded.append(np.asarray(image.convert("RGB"), dtype=np.float64))
@@ -629,7 +630,7 @@ def test_gif_admission_admits_a_production_record_of_169_hourly_frames(monkeypat
     started: list[str] = []
     monkeypatch.setattr(analysis.ui.notebook, "write_export", lambda _status, *, stem, **_kwargs: started.append(stem))
     panel._export_state_map_gif(
-        analysis.ui.controls.StatusLine(), stem="production", record=record, plot_kwargs={"state_fields": fields}, fps=panel._GIF_FPS
+        analysis.ui.controls.StatusLine(), stem="production", record=record, plot_kwargs={"state_fields": fields}, fps=gif.DEFAULT_FPS
     )
     assert started == ["production"]
 
@@ -669,7 +670,7 @@ def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_la
         evaluation_assignment=None,
         case_id="lentil__case_0041__ab0c122b4995",
         case_label="case_0041",
-        frame_name="U-NO · A0 · seed 9 MATERIAL_OOD",
+        frame_name="U-NO · seed 9 MATERIAL_OOD",
     )
     single = panel._transient_sample_title(entry, outlier=False)
     largest = panel._transient_sample_title(entry, outlier=True)
@@ -677,8 +678,8 @@ def test_sample_title_names_the_view_the_compact_case_and_the_workspace_short_la
     assert single.endswith(entry.case_label)
     assert largest.endswith(entry.case_label)
     assert entry.case_id not in single
-    figure = transient.plot_state_maps(_record(), state_fields=("T",), physical_time=1.0, title_context=single, models=("U-NO · A0 · seed 9",))
-    assert figure.get_suptitle().endswith(" h (U-NO · A0 · seed 9)")
+    figure = transient.plot_state_maps(_record(), state_fields=("T",), physical_time=1.0, title_context=single, models=("U-NO · seed 9",))
+    assert figure.get_suptitle().endswith(" h (U-NO · seed 9)")
     plt.close(figure)
 
 
@@ -703,7 +704,7 @@ def test_gif_admission_refuses_an_export_whose_measured_image_peak_exceeds_the_l
 
         return call
 
-    finish = panel._HandleGifWriter.finish
+    finish = gif.HandleGifWriter.finish
     arrays = [0]
 
     def traced_finish(self: Any) -> None:
@@ -718,7 +719,7 @@ def test_gif_admission_refuses_an_export_whose_measured_image_peak_exceeds_the_l
     monkeypatch.setattr(Image.Image, "__init__", tracked_init)
     for name in ("convert", "copy"):
         monkeypatch.setattr(Image.Image, name, measured(name))
-    monkeypatch.setattr(panel._HandleGifWriter, "finish", traced_finish)
+    monkeypatch.setattr(gif.HandleGifWriter, "finish", traced_finish)
     monkeypatch.setattr(analysis.ui.notebook, "_export_destination", lambda: tmp_path)
     plot_kwargs: dict[str, Any] = {
         "state_fields": FIELDS,
@@ -731,11 +732,11 @@ def test_gif_admission_refuses_an_export_whose_measured_image_peak_exceeds_the_l
     }
     record = _record()
     status = analysis.ui.controls.StatusLine()
-    panel._export_state_map_gif(status, stem="admitted", record=record, plot_kwargs=plot_kwargs, fps=panel._GIF_FPS)
+    panel._export_state_map_gif(status, stem="admitted", record=record, plot_kwargs=plot_kwargs, fps=gif.DEFAULT_FPS)
     assert len(list(tmp_path.glob("*.gif"))) == 1
     assert peak[0] > 0
     assert arrays[0] > 0
-    monkeypatch.setattr(panel, "_GIF_MEMORY_LIMIT_BYTES", peak[0] + arrays[0] - 1)
-    panel._export_state_map_gif(status, stem="refused", record=record, plot_kwargs=plot_kwargs, fps=panel._GIF_FPS)
+    monkeypatch.setattr(gif, "MEMORY_LIMIT_BYTES", peak[0] + arrays[0] - 1)
+    panel._export_state_map_gif(status, stem="refused", record=record, plot_kwargs=plot_kwargs, fps=gif.DEFAULT_FPS)
     assert "Refused" in status.text
     assert len(list(tmp_path.glob("*.gif"))) == 1

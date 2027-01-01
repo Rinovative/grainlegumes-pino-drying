@@ -9,7 +9,7 @@ Responsibilities:
   - Check that a run without a checkpoint is restarted by its start command with its status history kept, never past an
     entry the run did not write, and that ``--resume`` refuses it naming that command
   - Check that a failed attempt ends failed, prints the one next step, and continues from its last checkpoint
-  - Check that a fresh run, but no Optuna trial and no resume refused before its attempt, records its folder as a job log owner
+  - Check that a fresh run, but no trial and no resume refused before its attempt, records its folder as a job log owner
 
 Design principles:
   - Scientific config stays immutable while permitted duration extensions are explicit
@@ -20,6 +20,7 @@ This module does NOT:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import errno
 import functools
@@ -151,7 +152,7 @@ class _ScaledMSELoss(torch.nn.MSELoss):
 
 def _stub_attempt_runtime(monkeypatch: pytest.MonkeyPatch, *, train_loop: Callable[..., Any]) -> None:
     """Replace a fresh single run's data, model, loss, metrics and training loop; its lifecycle and report stay real."""
-    scaling = SimpleNamespace(physical_state=SimpleNamespace(scale=torch.ones(1)), to=lambda _device: None)
+    scaling = SimpleNamespace(physical_state=SimpleNamespace(scale=torch.ones(1)), spatial_shape=(16, 16), to=lambda _device: None)
     sampler = datasets.runtime.units.UnitSampler(unit_kind="case", cases=(0,), keys=None, units_per_update=1, memory_batch=1, seed=0)
     train = DataLoader(TensorDataset(torch.zeros(1)), batch_sampler=sampler)
     loaders = {"train": train, "eval": [0], "scaling": scaling, "scaling_artifact": {}, "split_indices": {}}
@@ -220,7 +221,7 @@ def test_a_run_that_ended_before_its_first_checkpoint_is_restarted_by_its_start_
     leftovers = [run_dir / ".best_checkpoint.pt.staged", run_dir / "..last_checkpoint.pt.staged.k1ll3d.tmp"]
 
     def interrupted(**kwargs: Any) -> dict[str, Any]:
-        kwargs["epoch_state_callback"](1, {"global_step": 1.0, "train/loss_total": 0.5}, None)
+        kwargs["epoch_state_callback"](1, {"global_step": 1.0, "train/loss_total": 0.5}, None, True)
         for leftover in leftovers:
             leftover.touch()
         raise KeyboardInterrupt
@@ -228,8 +229,8 @@ def test_a_run_that_ended_before_its_first_checkpoint_is_restarted_by_its_start_
     def trained(**kwargs: Any) -> dict[str, Any]:
         assert not history.exists()  # the earlier attempt's record is gone
         assert not any(leftover.exists() for leftover in leftovers)
-        epoch, validation = {"global_step": 2.0, "train/loss_total": 0.25}, {"validation/point": 20.0, "checkpoint/new_best": 1.0}
-        kwargs["epoch_state_callback"](1, epoch, validation)
+        epoch, validation = {"global_step": 2.0, "train/loss_total": 0.25}, {"validation/point": 10.0, "checkpoint/new_best": 1.0}
+        kwargs["epoch_state_callback"](1, epoch, validation, True)
         for name in ("best_checkpoint.pt", "last_checkpoint.pt"):
             (kwargs["save_dir"] / name).touch()
         budget = {"unit": "units", "units": 1, "total": 1, "train_seconds": 0.0, "skipped_points": []}
@@ -237,7 +238,7 @@ def test_a_run_that_ended_before_its_first_checkpoint_is_restarted_by_its_start_
         return {
             "status": "completed", "best_epoch": 1, "best_metric": 0.1, "objective": config_loader.get_resolved_objective(config),
             "best_checkpoint_path": str(kwargs["save_dir"] / "best_checkpoint.pt"), "completed_epoch": 1, "global_step": 2,
-            "training_work": {}, "terminal_epoch": 1, "terminal_metrics": {}, "training_outcome": outcome, "budget": budget,
+            "training_work": {}, "training_units": {}, "terminal_epoch": 1, "terminal_metrics": {}, "training_outcome": outcome, "budget": budget,
         }  # fmt: skip
 
     _stub_attempt_runtime(monkeypatch, train_loop=interrupted)
@@ -282,6 +283,41 @@ def test_a_restart_never_deletes_an_entry_the_run_did_not_write(tmp_path: Path, 
     assert _files(run_dir) == before
 
 
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_training_on_a_card_starts_with_the_memory_batch_that_fits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fits: bool) -> None:
+    """The room check comes before the first write: its memory batch is that of the attempt, and without room no run directory appears."""
+    monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "training"))
+    config_path = configs.write_config(tmp_path, configs.direct_config(), canonical_root=tmp_path)
+    config, attempts = _minimal_config(tmp_path / "outputs"), []
+    run_dir = common.paths.resolve_config_run_dir(config)
+    assert config["training"]["memory_batch"] > 1
+
+    def fit(checked: dict[str, Any], device: torch.device) -> bool:
+        assert (device.type, run_dir.exists()) == ("cuda", False)
+        checked["training"]["memory_batch"] = 1
+        return fits
+
+    monkeypatch.setattr(experiments.memory, "fit_memory", fit)
+    monkeypatch.setattr(
+        experiments.run.learning.device, "resolve_device", lambda *_arguments, **_options: SimpleNamespace(device=torch.device("cuda"))
+    )
+    monkeypatch.setattr(experiments.run, "_execute_prepared_run_locked", lambda **attempt: attempts.append(attempt))
+    with contextlib.nullcontext() if fits else pytest.raises(experiments.run.RunLifecycleError, match="does not fit the card"):
+        experiments.run._run_resolved_experiment(config, config_path=config_path)
+    assert [attempt["config"]["training"]["memory_batch"] for attempt in attempts] == [1] * fits
+    assert run_dir.exists() is fits
+
+
+def test_a_network_without_room_beside_its_data_does_not_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that is full before the first update is no room, not an error of the training; any other error stays one."""
+    failures = iter([torch.cuda.OutOfMemoryError("CUDA out of memory"), RuntimeError("synthetic")])
+    monkeypatch.setattr(experiments.run, "configure_reproducibility", lambda *_arguments, **_options: (_ for _ in ()).throw(next(failures)))
+    config = _minimal_config(tmp_path)
+    assert experiments.memory.fit_memory(config, torch.device("cpu")) is False
+    with pytest.raises(RuntimeError, match="synthetic"):
+        experiments.memory.fit_memory(config, torch.device("cpu"))
+
+
 def test_a_resume_of_a_run_without_a_checkpoint_is_refused_naming_its_start_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``--resume`` continues only from a last checkpoint: a run its start would restart is refused and stays unchanged."""
     _config_path, config, run_dir = _existing_run(tmp_path, monkeypatch, status="interrupted", include_best=False)
@@ -289,7 +325,7 @@ def test_a_resume_of_a_run_without_a_checkpoint_is_refused_naming_its_start_comm
     _forbid_training(monkeypatch)
     before = _files(run_dir)
 
-    with pytest.raises(experiments.run.RunLifecycleError, match=r"start command \(train CONFIG, or its plan for a matched stage\) restarts it"):
+    with pytest.raises(experiments.run.RunLifecycleError, match=r"start command \(train CONFIG\) restarts it"):
         experiments.run._run_resolved_experiment(config, config_path=common.paths.resolve_run_config_path(run_dir), resume=run_dir)
 
     assert _files(run_dir) == before
@@ -411,29 +447,6 @@ def test_only_completed_runs_pass_the_shallow_evaluable_check(tmp_path: Path, st
     )
 
     assert common.paths.is_evaluable_run_dir(run_dir) is evaluable
-
-
-def test_optuna_trial_paths_are_study_and_trial_qualified(tmp_path: Path) -> None:
-    """
-    Resolve equal trial numbers across studies, datasets, epoch budgets and revisions and unequal trials within one study.
-
-    All leaves must be distinct and exact reallocation must fail, protecting Optuna
-    output ownership from study/trial collisions.
-    """
-    first = common.paths.resolve_study_dir("task", "data-a", "study-a", 5, output_root=tmp_path) / "trials" / "native003"
-    other_study = common.paths.resolve_study_dir("task", "data-a", "study-b", 5, output_root=tmp_path) / "trials" / "native003"
-    other_dataset = common.paths.resolve_study_dir("task", "data-b", "study-a", 5, output_root=tmp_path) / "trials" / "native003"
-    other_budget = common.paths.resolve_study_dir("task", "data-a", "study-a", 6, output_root=tmp_path) / "trials" / "native003"
-    other_revision = common.paths.resolve_study_dir("task", "data-a", "study-a", 5, "again", output_root=tmp_path) / "trials" / "native003"
-    other_trial = common.paths.resolve_study_dir("task", "data-a", "study-a", 5, output_root=tmp_path) / "trials" / "native004"
-    assert first.name == "native003"
-    assert first.parent.parent.name == "study-a__ep-5"
-    assert other_revision.parent.parent.name == "study-a__ep-5__rev-again"
-
-    assert len({first, other_study, other_dataset, other_budget, other_revision, other_trial}) == 6
-    experiments.run.allocate_run_directory(first)
-    with pytest.raises(FileExistsError):
-        experiments.run.allocate_run_directory(first)
 
 
 def test_run_status_transitions_are_atomic_and_explicit(tmp_path: Path) -> None:
@@ -569,7 +582,7 @@ def test_an_unfinished_run_continues_from_its_last_checkpoint_unless_its_history
     monkeypatch.setattr(experiments.run, "_execute_prepared_run_locked", attempt)
     binding: dict[str, Any] = {"task": "steady_flow", "run_name": str(config["run"]["name"]), "checkpoint_identity": identity}
 
-    learning.training.history.make_epoch_state_callback(run_dir, **binding)(1, {"global_step": 1.0, "train/loss_total": 0.5}, None)
+    learning.training.history.make_epoch_state_callback(run_dir, **binding)(1, {"global_step": 1.0, "train/loss_total": 0.5}, None, True)
     experiments.run.run_experiment(config_path)
     assert loads == [("last", True), ("best", False)]
     assert [arguments["saved_last"] for arguments in attempts] == [payload]
@@ -805,7 +818,7 @@ def test_saved_effective_resume_service_preserves_exact_science_and_refuses_over
     overrides: tuple[dict[str, Any], ...] = (
         {"train_dataset": "different"},
         {"seed": 19},
-        {"epochs": int(config["training"]["budget_epochs"]) + 1},
+        {"length": int(config["training"]["length"]) + 1},
         {"output_root": tmp_path / "elsewhere"},
     )
     for override in overrides:
@@ -830,26 +843,23 @@ def test_seed_override_selects_the_seed_leaf_and_seed_plan(tmp_path: Path, monke
     (requested,) = calls
     assert requested["run"]["seed"] == requested["run"]["layout"]["seed"] == 19 != authored_seed
     training = requested["training"]
-    group = f"seed-19__ep-{training['budget_epochs']}__k-{training['units_per_update']}__sch-cosine"
+    group = f"seed-19__n-{training['length']}__k-{training['units_per_update']}__sch-cosine"
     assert common.paths.resolve_config_run_dir(requested).name == group
-    assert experiments.run.build_seed_plan(requested["run"]["seed"], stage=None) == experiments.run.build_seed_plan(19, stage=None)
-    assert experiments.run.build_seed_plan(19, stage=None) != experiments.run.build_seed_plan(authored_seed, stage=None)
+    assert experiments.run.build_seed_plan(requested["run"]["seed"]) == experiments.run.build_seed_plan(19)
+    assert experiments.run.build_seed_plan(19) != experiments.run.build_seed_plan(authored_seed)
 
 
-@pytest.mark.parametrize(("stage", "status"), [("steady", "unsuccessful"), ("b", "completed")])
+@pytest.mark.parametrize(
+    ("build", "status"), [(configs.direct_config, "unsuccessful"), (configs.transient_config, "completed")], ids=["steady", "transient"]
+)
 def test_a_finished_run_is_never_extended_and_another_budget_is_another_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, status: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Callable[[], dict[str, Any]], status: str
 ) -> None:
     """A finished run is never resumed, and a longer budget names another run."""
     monkeypatch.setenv("STORAGE_ROOT", str(tmp_path / "training"))
-    if stage == "steady":
-        raw, longer_raw = configs.direct_config(), configs.direct_config()
-        longer_raw["training"]["budget_epochs"] += 1
-        config, longer = (configs.resolve(item, output_root=tmp_path) for item in (raw, longer_raw))
-    else:
-        raw, longer_raw = configs.transient_matched_config(), configs.transient_matched_config()
-        longer_raw["training"]["a0"]["budget_epochs"] *= 2  # the one K sizes B's K x N transitions
-        config, longer = (dict(configs.resolve_plan(item, output_root=tmp_path).b) for item in (raw, longer_raw))
+    raw, longer_raw = build(), build()
+    longer_raw["training"]["length"] *= 2
+    config, longer = (configs.resolve(item, output_root=tmp_path) for item in (raw, longer_raw))
     run_dir = common.paths.resolve_config_run_dir(config)
     run_state.write_lightweight_run_state(run_dir, config, status=status, completed_epoch=1)
     _forbid_training(monkeypatch)
@@ -862,12 +872,10 @@ def test_a_finished_run_is_never_extended_and_another_budget_is_another_run(
     assert learning.training.checkpoint.config_digest(longer) != learning.training.checkpoint.config_digest(config)
 
 
-def test_optuna_trial_directory_is_not_resumed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reopening the study restarts interrupted trials as fresh trials, so --resume refuses a trial before any admission."""
-    raw = configs.direct_config()
-    config = config_loader.resolve_config(
-        raw, source=config_naming.ConfigSource("steady_flow", common.paths.OPTUNA_FAMILY, "study"), output_root=tmp_path
-    )
+def test_the_directory_of_a_trial_is_not_resumed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The study repeats an interrupted draw as a new trial, so --resume refuses a trial before any admission."""
+    source = config_naming.ConfigSource("steady_flow", common.paths.OPTUNA_FAMILY, "study")
+    config = config_loader.resolve_config(configs.direct_config(), source=source, trial=0, output_root=tmp_path)
     run_dir = common.paths.resolve_config_run_dir(config)
     source = configs.write_yaml(run_dir / "config.yaml", config)
 
@@ -876,7 +884,7 @@ def test_optuna_trial_directory_is_not_resumed(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr(experiments.run, "_run_resolved_experiment", execute)
 
-    with pytest.raises(experiments.run.RunLifecycleError, match="trials are not resumed"):
+    with pytest.raises(experiments.run.RunLifecycleError, match="Trials are not resumed"):
         experiments.run.run_experiment(source, resume=run_dir)
 
 
@@ -916,7 +924,7 @@ def test_a_fresh_run_records_its_folder_as_job_log_owner_even_when_its_device_ch
     config = _minimal_config(tmp_path / "outputs")
     if start == "trial":
         source = config_naming.ConfigSource("steady_flow", common.paths.OPTUNA_FAMILY, "study")
-        config = config_loader.resolve_config(configs.direct_config(), source=source, output_root=tmp_path / "outputs")
+        config = config_loader.resolve_config(configs.direct_config(), source=source, trial=0, output_root=tmp_path / "outputs")
         assert experiments.run.is_trial_config(config)
     run_dir = experiments.run.prepare_fresh_run(config)
     before = _files(run_dir)

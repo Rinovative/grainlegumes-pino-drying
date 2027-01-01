@@ -11,7 +11,7 @@ Responsibilities:
   - Check the aggregate state rows over the drying phase: reached cases only at their nearest stored states, censored ones
     and a case whose completion record the Dataset validator refuses counted, not pooled, schedules kept in
     hours, and the phase offered only where every case carries completion evidence
-  - Check that the gate table reads a published Dataset from its case index and the retained status of its cases
+  - Check that the gate table reads a published Dataset from its manifest and the retained status of its cases
 
 Design principles:
   - Physical support and steady compatibility survive display transformations
@@ -392,16 +392,17 @@ def test_published_tensor_view_steps_stored_transitions_with_the_time_navigator(
         plt.close("all")
 
 
-def test_the_gate_table_reads_a_published_dataset_from_its_case_index_and_its_retained_status(transient_package: dict[str, Any]) -> None:
-    """The published case index names the horizon of 168 h; the water balance gap that the fake solver leaves undefined stays unknown."""
+def test_the_gate_table_reads_a_published_dataset_from_its_retained_status(transient_package: dict[str, Any]) -> None:
+    """The published manifest and the retained records give the rows; the water balance gap the fake solver leaves undefined stays unknown."""
     root = transient_package["root"]
     (manifest,) = sources.discover_published_dataset_eda_catalog(storage_root=root).packages
     _limits, *rows = eda_gate.gate_table(manifest, storage_root=root).to_dict("records")
-    names = ("Material", "Role", "Solved of attempted", "Without target after 168 h", "Shortest case [h]", "Largest water balance gap [%]", "Unknown")
+    names = ("Material", "Role", "Solved of attempted", "Without target", "Shortest case [h]", "Largest water balance gap [%]", "Unknown")
     assert [tuple(row[name] for name in names) for row in rows] == [
-        ("lentil", "train", "2 of 2", "0 of 2", "2.5", "unknown", "water balance"),
-        ("lentil", "validation", "1 of 1", "0 of 1", "2.5", "unknown", "water balance"),
-        ("lentil", "id_test", "2 of 2", "0 of 1", "2.5", "unknown", "water balance"),
+        ("lentil", "natural", "5 of 5", "0 of 4", "2.5", "unknown", "water balance"),
+        ("lentil", "train", "2 of 2", "0 of 2", "2.5", "unknown", ""),
+        ("lentil", "validation", "1 of 1", "0 of 1", "2.5", "unknown", ""),
+        ("lentil", "id_test", "2 of 2", "0 of 1", "2.5", "unknown", ""),
     ]
 
 

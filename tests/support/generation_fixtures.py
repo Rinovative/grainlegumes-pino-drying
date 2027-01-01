@@ -48,8 +48,8 @@ FIXTURE_DESIGN_KIND = "test"  # The design kind of the fixture campaign's single
 _TEST_STEADY_SEED = 41001
 _TEST_TRANSIENT_SEED = 41002
 _TEST_GRID = {"nx": 17, "ny": 11}
-# Test-owned output times in hours, so a change of the maintained horizon never reaches a synthetic campaign; the fake
-# COMSOL writes three states by default, so the 169 output times cost only schedule arrays.
+# Test-owned output and knot times in hours, so a change of the maintained horizon never reaches a synthetic campaign; the
+# fake COMSOL writes three states by default, so the 169 output times cost only schedule arrays.
 _TEST_TIME = {"start": 0.0, "stop": 168.0, "interval": 1.0}
 _SOURCE_PROJECT = "project"
 _SOURCE_STORAGE = "scientific-storage"
@@ -226,7 +226,7 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
             **_TEST_GRID,
             **({} if grid_overrides is None else dict(grid_overrides)),
         }
-        common["time"] = dict(_TEST_TIME)
+        common["time"], common["schedule_time"] = dict(_TEST_TIME), dict(_TEST_TIME)
         operations = _production_yaml("physical_model/fixed_bed.yaml")
         operations["boundary_schedule"]["startup_ramp"] = {"duration_minutes": 60.0 * startup_ramp_duration_h}
         template_relative_path = f"templates/{simulation_profile}_{campaign_number}.mph"
@@ -280,12 +280,15 @@ def make_generation_config_factory(project_root: Path) -> Callable[..., tuple[Pa
                 "comsol_executable": "comsol" if executable is None else str(executable),
             }
         )
+        bed_fields = _production_yaml("physical_model/bed_fields.yaml")
+        # Test-owned permeability spread: point lists name values inside its support, inside its band and beyond both.
+        bed_fields["parameter_values"]["kappa_cv"].update(lower=0.25, upper=0.65, nominal=0.45, ood=[{"lower": 0.8, "upper": 1.05}])
         layers = {
             "sources.yaml": sources,
             "registry.yaml": registry,
             "common.yaml": common,
             "operations.yaml": operations,
-            "bed_fields.yaml": _production_yaml("physical_model/bed_fields.yaml"),
+            "bed_fields.yaml": bed_fields,
             "profile.yaml": profile,
             "execution.yaml": execution,
         }

@@ -9,6 +9,7 @@ Design principles:
   - Property functions come from the domain's drying equations, so every coefficient exists once
   - Coarsening keeps inventories: dry mass, both grain waters and pore vapour are averaged as volumes, and the coarse state follows from them
   - Face fluxes are projected to be discretely divergence-free; conservative and advective convection then agree
+  - No air leaves at the inlet or enters at the outlet, as in COMSOL's flow: a predicted airflow that does is changed to one that does not
   - The two grain-water equations are linear in w_eq and are eliminated per volume inside each implicit solve
 
 This module does NOT:
@@ -19,6 +20,7 @@ Notes:
   Time: ``backward_euler``, or ``sdirk2``, the two-stage L-stable method with gamma = 1 - 1/sqrt(2).
   Convection: ``upwind`` (first order) or ``central`` (mean of the two nodes of a face).
   Nonlinear solve: a chord iteration that keeps one LU factorization over steps and renews it when the updates shrink too slowly.
+  Bend: the sorption isotherm is steepest just below its clip at ``phi_clip_max`` and constant above it; an update that would pass it stops there.
 
 """
 
@@ -171,9 +173,6 @@ class VolumeSolver:
         inner, inflow, outflow = self._projected_fluxes(index)
         self.inflow, self.outflow = np.zeros(self.volume.size), np.zeros(self.volume.size)
         self.inflow[index[0]], self.outflow[index[-1]] = inflow, outflow
-        if inflow.min() < 0 or outflow.min() < 0:
-            message = "Backflow through the inlet or outlet is not covered by the drying solver."
-            raise ValueError(message)
         upstream = sp.csr_matrix((ones, (faces, np.where(inner >= 0, first, second))), shape=shape)
         self.advection = (self.jump.T @ sp.diags(inner) @ (upstream if convection == "upwind" else self.mean) + sp.diags(self.outflow)).tocsr()
         wall = np.zeros(self.shape)
@@ -183,7 +182,12 @@ class VolumeSolver:
         self.factors_tau = math.nan
 
     def _projected_fluxes(self, index: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return the inner, inlet and outlet volume fluxes per metre depth, changed least to be divergence-free in every volume."""
+        """
+        Return the inner, inlet and outlet volume fluxes per metre depth, changed least to be divergence-free in every volume.
+
+        Boundary faces through which the air would then flow back are closed for good and the fluxes of the others are changed least anew,
+        until none is left that does.
+        """
         x, y, u, v = self.problem.x, self.problem.y, self.problem.static["u"], self.problem.static["v"]
         flux_x = (self.axis_y.average @ u @ grid.interpolation_matrix(self.axis_x.faces, x).T) * self.axis_y.widths[:, None]
         flux_y = (grid.interpolation_matrix(self.axis_y.faces, y) @ v @ self.axis_x.average.T) * self.axis_x.widths[None, :]
@@ -192,9 +196,16 @@ class VolumeSolver:
         columns, count = np.arange(index.shape[1]), index.shape[1]
         boundary = [sp.csr_matrix((np.full(count, sign), (index[row], columns)), shape=(index.size, count)) for row, sign in ((0, -1.0), (-1, 1.0))]
         divergence = sp.hstack([self.jump.T, *boundary]).tocsr()
-        flux = raw - divergence.T @ _factorize(divergence @ divergence.T).solve(divergence @ raw)
-        inner = self.transmissibility.size
-        return flux[:inner], flux[inner : inner + count], flux[inner + count :]
+        inner, open_faces = self.transmissibility.size, np.ones(raw.size, dtype=bool)
+        while open_faces[inner : inner + count].any() and open_faces[inner + count :].any():
+            kept, flux = divergence[:, open_faces], np.zeros(raw.size)
+            flux[open_faces] = raw[open_faces] - kept.T @ _factorize(kept @ kept.T).solve(kept @ raw[open_faces])
+            back = np.flatnonzero(flux[inner:] < 0.0) + inner
+            if not back.size:
+                return flux[:inner], flux[inner : inner + count], flux[inner + count :]
+            open_faces[back] = False
+        message = "No air passes from the inlet to the outlet."
+        raise ValueError(message)
 
     def restrict(self, field: np.ndarray) -> np.ndarray:
         """Return the volume averages of a stored field."""
@@ -253,7 +264,7 @@ class VolumeSolver:
             internal = (base[3] + tau * inner_rate * surface) / (1.0 + tau * inner_rate)
             return surface, internal, share * surface_rate * (surface - w_eq), share * surface_rate * (1.0 - slope)
 
-        previous = math.inf
+        previous, bend = math.inf, fixed.phi_clip_max
         for _iteration in range(_MAX_ITERATIONS):
             rho_v, rho_g = _vapour(phi, T, fixed.M_v), _density(phi, T, self.pressure, fixed.M_v)
             gas = rho_g * _gas_heat_capacity(phi, T, self.pressure, fixed.M_v)
@@ -269,7 +280,7 @@ class VolumeSolver:
             heat += self.wall * (T - self.problem.T_amb) + fixed.h_fg * volume * evaporation
             if self.factors is None or self.factors_tau != tau:
                 water_T = (_equilibrium(phi, T + _SLOPE_STEP_K, self.case, fixed) - w_eq) / _SLOPE_STEP_K
-                water_phi = (_equilibrium(phi + _SLOPE_STEP_PHI, T, self.case, fixed) - w_eq) / _SLOPE_STEP_PHI
+                water_phi = (w_eq - _equilibrium(phi - _SLOPE_STEP_PHI, T, self.case, fixed)) / _SLOPE_STEP_PHI
                 vapour_T = (_vapour(phi, T + _SLOPE_STEP_K, fixed.M_v) - rho_v) / _SLOPE_STEP_K
                 sink = volume * sensitivity
                 transport = sp.diags(volume * self.eps / tau) + self.advection + diffusion @ sp.diags(1.0 / rho_g)
@@ -279,11 +290,14 @@ class VolumeSolver:
                 self.factors = _factorize(sp.bmat([[heat_T, sp.diags(-fixed.h_fg * sink * water_phi)], [vapour_by_T, vapour_by_phi]]))
                 self.factors_tau, previous = tau, math.inf
             step_T, step_phi = np.split(self.factors.solve(-np.concatenate((heat, vapour))), 2)
-            T, phi = T + step_T, np.maximum(phi + step_phi, 0.0)
             size = max(np.abs(step_T).max() / TOLERANCE_T, np.abs(step_phi).max() / TOLERANCE_PHI)
-            if size < 1.0:
+            before, T, phi = phi, T + step_T, np.maximum(phi + step_phi, 0.0)
+            # The isotherm is constant above the bend: an update stops there, and the next one goes on with the slope of its side.
+            phi[(before - bend) * (phi - bend) < 0.0] = bend
+            passed = bool((np.sign(before - bend) != np.sign(phi - bend)).any())
+            if size < 1.0 and not passed:
                 break
-            if size > _SLOW_RATE * previous:
+            if passed or size > _SLOW_RATE * previous:
                 self.factors = None
             previous = size
         else:
@@ -348,8 +362,8 @@ def solve_drying(
     Raises
     ------
     ValueError
-        If an option is unknown, a duration is no whole multiple of its step, the stride does not fit the grid, or air enters at
-        the outlet or leaves at the inlet.
+        If an option is unknown, a duration is no whole multiple of its step, the stride does not fit the grid, or no air passes from
+        the inlet to the outlet.
     RuntimeError
         If the nonlinear iteration of a step does not converge.
 
